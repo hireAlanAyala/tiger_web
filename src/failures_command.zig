@@ -746,8 +746,8 @@ pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !
         handle_render_write(out, &reader, names, registry)
     else if (std.mem.eql(u8, function, "route_prefetch"))
         route_prefetch_write(out, &reader)
-    else if (std.mem.eql(u8, function, "worker_completion"))
-        worker_completion_write(out, &reader, names, registry)
+    else if (std.mem.eql(u8, function, "submitted_prefetch"))
+        submitted_prefetch_write(out, &reader, names, registry)
     else
         out.writeAll("call args         not read: an unknown function\n");
     decoded catch |err| switch (err) {
@@ -825,11 +825,12 @@ fn route_prefetch_write(out: anytype, reader: *Reader) !void {
     try body_write(out, try reader.take(try reader.int(u16, .big)));
 }
 
-/// `[operation][id][outcome][body_len][body]`.
-fn worker_completion_write(out: anytype, reader: *Reader, names: Names, registry: u32) !void {
+/// `[operation][id][body_len][body]` (`sidecar_dispatch.zig`): the
+/// operation the server submitted for a worker's run, and what it gave
+/// it. A file of a server before protocol 16 may hold a
+/// `worker_completion`, which is not read (an unknown function).
+fn submitted_prefetch_write(out: anytype, reader: *Reader, names: Names, registry: u32) !void {
     try operation_value_write(out, reader, names, registry);
-    const outcome = (try reader.take(1))[0];
-    try out.print("call outcome      {s}\n", .{enum_name(protocol.WorkerOutcome, outcome)});
     try body_write(out, try reader.take(try reader.int(u16, .big)));
 }
 

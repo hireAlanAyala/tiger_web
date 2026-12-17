@@ -364,11 +364,11 @@ pub const EventMetric = union(enum) {
     // failure page but the answer to a request the app does not serve,
     // the same as for a URL no route matches, which never takes a slot
     // and is not counted either; counting the one and not the other
-    // would split one answer between two signals. A worker completion
-    // or a cron run has no route and no page, so `unmapped` and
+    // would split one answer between two signals. An operation submitted
+    // for a worker or a cron run has no route and no page, so `unmapped` and
     // `saved_not_shown` never come for them.
     requests_by_failure: struct { outcome: CancelOutcome },
-    worker_completions_by_failure: struct { outcome: CancelOutcome },
+    submitted_by_failure: struct { outcome: CancelOutcome },
     cron_runs_by_failure: struct { outcome: CancelOutcome },
 
     // Ours: live updates (`docs/internal/decision-live-updates.md`, "Counted"). The
@@ -414,7 +414,7 @@ pub const EventMetric = union(enum) {
         .requests_by_operation = enum_count(Operation),
         .requests_by_status = enum_count(Status),
         .requests_by_failure = enum_count(CancelOutcome),
-        .worker_completions_by_failure = enum_count(CancelOutcome),
+        .submitted_by_failure = enum_count(CancelOutcome),
         .cron_runs_by_failure = enum_count(CancelOutcome),
         .streams_open = 1,
         .streams_refused = 1,
@@ -465,7 +465,7 @@ pub const EventMetric = union(enum) {
             // Ours: TB's grouping of the events that share a field
             // (`.table_count_visible, .table_count_visible_max`).
             inline .requests_by_failure,
-            .worker_completions_by_failure,
+            .submitted_by_failure,
             .cron_runs_by_failure,
             => |data| {
                 const offset = index_from_enum(data.outcome);

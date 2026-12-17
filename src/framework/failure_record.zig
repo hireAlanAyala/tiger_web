@@ -204,6 +204,9 @@ pub const Cause = enum(u8) {
     /// A worker's run threw: its failure text is the worker's.
     worker_failed = 14,
     /// A worker's run returned a result over `worker_result_max`.
+    /// Written by servers before protocol 16, which refuse such a
+    /// RESULT as one that is not a worker's (`answer_violation`): kept,
+    /// so that their records read as what they were.
     worker_result_too_large = 15,
     /// A worker's run asked more than `worker_queries_max` queries.
     worker_queries_too_many = 16,
@@ -211,6 +214,10 @@ pub const Cause = enum(u8) {
     worker_deadline = 17,
     /// A worker's run was cut off: its sidecar process ended.
     worker_process_ended = 18,
+    /// A dispatch found unresolved in the log at start: its run, if it
+    /// had one, ended with the server that started it. It is not run
+    /// again; its failure operation is submitted.
+    worker_server_restarted = 19,
 };
 
 /// Every cause's kind, in one place.
@@ -232,6 +239,7 @@ pub fn kind_of(cause: Cause) Kind {
         .sidecar_closed,
         .time_limit,
         .worker_process_ended,
+        .worker_server_restarted,
         => .infrastructure,
     };
 }
@@ -240,7 +248,11 @@ pub fn kind_of(cause: Cause) Kind {
 /// worker's run, which holds no slot.
 pub const SlotKind = enum(u8) {
     request = 1,
-    worker_completion = 2,
+    /// An operation the server submitted for a worker's run: the one
+    /// the run named, or the worker's failure operation. Before
+    /// protocol 16, a worker's completion handler: in either, a slot
+    /// that ends a dispatch.
+    submitted = 2,
     cron = 3,
     stream = 4,
     worker_run = 5,
@@ -675,7 +687,7 @@ pub const Writer = struct {
             assert(record.stage == .handle_pending or record.stage == .route_prefetch_pending);
         }
         // Pair: only a worker's run is outside the pipeline's stages,
-        // and only a run or a completion names a dispatch.
+        // and only a run or a submitted operation names a dispatch.
         assert((record.stage == null) == (record.slot_kind == .worker_run));
         if (record.slot_kind == .worker_run) assert(record.call_number == 0);
         // Pair: only a CALL a sidecar answered names the code that did.

@@ -11,22 +11,24 @@
 //!
 //! Every kind of operation is recorded: a request (its first render of a
 //! stream too, which is told to ask again and shows the user nothing), a
-//! stream's re-render, a worker's completion and a cron's run that is
-//! given up on (`slot_failed`, but a refusal for room: `record_wanted`),
-//! a cron's run whose CALL never went out (`cron_unsent`), and a
-//! worker's run that did not return (`worker_run_failed`). A worker's
-//! run holds no slot: it takes a reference of its own when its CALL is
-//! sent (`WorkerDispatch.Entry.reference`), and its record names its
-//! dispatch and its attempt.
+//! stream's re-render, an operation submitted for a worker's run, and a
+//! cron's run that is given up on (`slot_failed`, but a cron's refusal
+//! for room: `record_wanted`), a cron's run whose CALL never went out
+//! (`cron_unsent`), and a worker's run that did not return
+//! (`worker_run_failed`). A worker's run holds no slot: it takes a
+//! reference of its own when its CALL is sent
+//! (`WorkerDispatch.Entry.reference`), and its record names its
+//! dispatch and its attempt (always 1: a run is never run again).
 //!
 //! With call records kept (`--failures-calls`, `tiger-web dev`), every
 //! CALL of a slot that the sidecar answered and the server took is
 //! recorded too, when the server is done with it and nothing failed it
 //! (`call_done`): a request's (both of two round trips, or of one
-//! rerouted, a record each under its one reference), a completion's, a
-//! cron's run's, a stream's re-render's. A CALL whose operation fails
-//! is in that failure's record and in no other. A worker's run is not:
-//! it is never replayed.
+//! rerouted, a record each under its one reference), a submitted
+//! operation's (both of its two), a cron's run's, a stream's
+//! re-render's. A CALL whose operation fails is in that failure's
+//! record and in no other. A worker's run is not: it is never
+//! replayed.
 //!
 //! Every record says how long its CALL took (`failure_record.Duration`),
 //! in ticks: from the tick its CALL was sent in (`pending_since`, kept
@@ -392,12 +394,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .call = frames.call,
                 .answer = frames.answer,
             };
-            if (slot.kind == .worker_completion) {
-                record.dispatch_op = slot.sidecar.worker_completes_op;
-                record.dispatch_index = slot.sidecar.worker_completes_index;
-                assert(slot.sidecar.worker_delivery >= 1);
-                record.attempt = slot.sidecar.worker_delivery;
-            }
+            if (slot.kind == .submitted) submitted_dispatch_set(&record, slot);
             return record;
         }
 
@@ -405,7 +402,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             return switch (slot.kind) {
                 .request => .request,
                 .stream => .stream,
-                .worker_completion => .worker_completion,
+                .submitted => .submitted,
                 .cron => .cron,
                 .none => unreachable,
             };
@@ -429,14 +426,16 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// Whether a slot given up on is recorded. A request's always,
         /// as its client saw a failure (the page, or for a stream's
         /// first render a retry and nothing on the screen); a stream's
-        /// re-render always. A worker's completion and a cron's run
-        /// refused for room the server lacks now are not failures:
-        /// the completion is delivered again and the cron runs again
-        /// without counting a failure (`cron.zig`); the line says so.
+        /// re-render always. A submitted operation always: it is not
+        /// submitted again for the same cause, and the record says why
+        /// it did not commit (after the failure operation, the dispatch
+        /// ends with it). A cron's run refused for room the server
+        /// lacks now is not a failure: the cron runs again without
+        /// counting a failure (`cron.zig`); the line says so.
         fn record_wanted(slot: *const PipelineSlot, outcome: CancelOutcome) bool {
             return switch (slot.kind) {
-                .request, .stream => true,
-                .worker_completion, .cron => outcome != .no_room,
+                .request, .stream, .submitted => true,
+                .cron => outcome != .no_room,
                 .none => unreachable,
             };
         }
@@ -472,8 +471,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         }
 
         /// A worker's run that did not return: one record per run, with
-        /// its own reference, its dispatch and its attempt (the run's
-        /// number, from 1). `text` is the worker's, when it threw. A run
+        /// its own reference, its dispatch and its attempt (1: a
+        /// dispatch is run once). `text` is the worker's, when it threw,
+        /// or the server's, when it refused the run's answer. A run
         /// writes nothing: `nothing_applied`.
         pub fn worker_run_failed(
             server: *Server,
@@ -483,9 +483,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         ) void {
             assert(run.reference != 0);
             assert(run.dispatch_op > 0);
-            assert(run.attempt >= 1);
+            assert(run.attempt == 1);
             assert(text.len <= protocol.failure_text_max);
-            if (text.len > 0) assert(cause == .worker_failed);
+            if (text.len > 0) assert(cause == .worker_failed or cause == .answer_violation);
             // Pair: the run's deadline is its timeout, checked each tick.
             if (cause == .worker_deadline) assert(run.call_ticks > 0);
             _ = record_write(server, &.{
@@ -502,6 +502,19 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .call_duration = .{ .ticks = run.call_ticks, .tick_ms = constants.tick_ms },
                 .failure_text = text,
             });
+        }
+
+        /// A submitted operation's record names the dispatch it ends,
+        /// and which of its two submissions it is (`worker_attempt`).
+        fn submitted_dispatch_set(record: *failure_record.Record, slot: *const PipelineSlot) void {
+            assert(slot.kind == .submitted);
+            assert(slot.sidecar.worker_completes_op != 0);
+            assert(slot.sidecar.worker_attempt == 1 or slot.sidecar.worker_attempt == 2);
+            // The second submission is the failure operation.
+            if (slot.sidecar.worker_attempt == 2) assert(slot.sidecar.worker_failure);
+            record.dispatch_op = slot.sidecar.worker_completes_op;
+            record.dispatch_index = slot.sidecar.worker_completes_index;
+            record.attempt = slot.sidecar.worker_attempt;
         }
 
         /// What a worker's run's record names.
@@ -544,14 +557,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     if (!wal.disabled) record.applied_checksum = wal.parent;
                 }
             }
-            if (slot.kind == .worker_completion) {
-                // The dispatch it completes; its attempt is the
-                // delivery of the worker's outcome, from 1.
-                record.dispatch_op = slot.sidecar.worker_completes_op;
-                record.dispatch_index = slot.sidecar.worker_completes_index;
-                assert(slot.sidecar.worker_delivery >= 1);
-                record.attempt = slot.sidecar.worker_delivery;
-            }
+            if (slot.kind == .submitted) submitted_dispatch_set(&record, slot);
             // A Zig handler has no frame (`docs/plans/developer-primitives.md`).
             if (slot.channel != null) {
                 assert(server.sidecar_bus_wired);

@@ -1,19 +1,24 @@
 //! The server's workers and crons: a worker dispatched by a handle of
 //! either runtime, from the checks that the server can take and record
-//! it, through its CALL and its completion, to its end, dead or done;
-//! and the crons' runs. Its own file because `server.zig` is near the
-//! blob limit. Functions that take the server (`Server.Workers`), called
-//! by its tick, its poll and its commit paths.
+//! it, through its run in a worker process of its own and the end of
+//! that run, to the operation submitted for it and the entry that
+//! resolves it; and the crons' runs. Its own file because `server.zig`
+//! is near the blob limit. Functions that take the server
+//! (`Server.Workers`), called by its tick, its poll and its commit
+//! paths.
 
 const std = @import("std");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cron = @import("cron.zig");
+const failure_record = @import("failure_record.zig");
 const fw_worker = @import("worker.zig");
 const marks = @import("marks.zig");
+const pd = @import("pending_dispatch.zig");
 const server_file = @import("server.zig");
 const protocol = @import("protocol.zig");
-const WorkerOutcome = protocol.WorkerOutcome;
+const wal_file = @import("wal.zig");
 // The server's scope: these lines are the server's, wherever they are.
 const log = marks.wrap_log(std.log.scoped(.server));
 
@@ -25,6 +30,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         const PipelineSlot = Server.PipelineSlot;
         const WorkerDispatch = @FieldType(Server, "worker_dispatch");
         const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(App.body_max);
+        const SidecarAnswer = @import("sidecar_answer.zig").SidecarAnswerType(App);
 
         /// Null when what a native handle dispatched can be committed;
         /// otherwise what its client is told, with a warning. The calls
@@ -105,8 +111,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(count <= constants.dispatches_per_handle_max);
             if (count == 0) return true;
             assert(slot.sidecar.is_mutation);
-            // A completion frees the place of the dispatch it ends
-            // before its own are added, as recovery does.
+            // A submitted operation frees the place of the dispatch it
+            // resolves before its own are added, as recovery does.
             const completes: u8 = @intFromBool(slot.sidecar.worker_completes_op != 0);
             if (pending_has_room(server, count, completes)) return true;
             log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} dispatches " ++
@@ -129,13 +135,14 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// to it failed (`Wal.disabled`, kept running by the owner's
         /// decision: `decision-wal-dispatch-crash.md`), the dispatch
         /// would be queued in memory only, and lost with no record if
-        /// the server stopped before its completion committed. What it
+        /// the server stopped before the operation submitted for it
+        /// committed. What it
         /// gets instead: the operation is refused whole, before any of
         /// it is applied: a request's client is told nothing changed
         /// and that asking again will not help (`.no_log`): it will
         /// not, until the server is restarted with a log it can write.
         /// Who checks: `parse_combined_result_into_slot` for a
-        /// sidecar's answer (a request's, a worker completion's, a
+        /// sidecar's answer (a request's, a submitted operation's, a
         /// cron's), `native_dispatches_refused` for a Zig handle's.
         /// A handle that dispatches nothing is not held to it: its
         /// writes are in the database, which is the record of them.
@@ -182,62 +189,6 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             return waiting + count <= server.pending_index.entries.len;
         }
 
-        /// Send the CALL that runs a worker operation's handle and
-        /// render, now that its worker has ended. Its RESULT is a
-        /// handle_render RESULT, so from `.handle_pending` on the slot
-        /// goes the way a request's does.
-        fn send_worker_completion_for_slot(
-            server: *Server,
-            slot: *PipelineSlot,
-            msg: App.Message,
-            outcome: WorkerOutcome,
-            body: []const u8,
-        ) bool {
-            assert(slot.stage == .idle);
-            assert(slot.connection == null);
-            assert(slot.sidecar.worker_completes_op != 0);
-            assert(slot.sidecar.worker_entry != null);
-            assert(!slot.sidecar.route_requested);
-            assert(msg.operation.is_worker());
-            assert(body.len <= constants.worker_result_max);
-            if (msg.operation.is_mutation()) assert(server.mutation_turn == null);
-
-            const sd = @import("sidecar_dispatch.zig");
-            if (!server.shm_bus.ready) return false;
-            const bus = &server.shm_bus;
-            const slot_idx = server.slot_index(slot);
-            const slot_buf = bus.get_slot_request_buf(slot_idx) orelse return false;
-
-            const request_id = server.sidecar_next_request_id;
-            server.sidecar_next_request_id +%= 1;
-
-            const frame_len = sd.build_worker_completion_frame(slot_buf, request_id, &.{
-                .now_ms = slot.now_ms,
-                .seed = slot.random.seed,
-                .operation = @intFromEnum(msg.operation),
-                .id = msg.id,
-                .outcome = outcome,
-                .body = body,
-            });
-            bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
-
-            slot.msg = msg;
-            slot.sidecar.request_id = request_id;
-            Server.Failures.call_sent(slot, .handle_pending);
-            slot.sidecar.operation = msg.operation;
-            slot.sidecar.sequence = server.sidecar_next_sequence;
-            server.sidecar_next_sequence +%= 1;
-            slot.sidecar.is_mutation = msg.operation.is_mutation();
-            if (slot.sidecar.is_mutation) server.mutation_turn = slot_idx;
-            slot.stage = .handle_pending;
-            server.tracer.start(.{ .pipeline_stage = .{
-                .stage = .handle_pending,
-                .slot = slot_idx,
-                .op = @intFromEnum(msg.operation),
-            } });
-            return true;
-        }
-
         /// Add the dispatches of the entry just committed (`wal_op`) to
         /// the pending index. For a handle of either runtime:
         /// `dispatches` is the section the entry holds.
@@ -255,7 +206,6 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(dispatched_at > 0);
             assert(count > 0);
             assert(count <= constants.dispatches_per_handle_max);
-            const pd = @import("pending_dispatch.zig");
             var dpos: usize = 0;
             for (0..count) |index| {
                 // Pair: a sidecar's dispatches were parsed and their
@@ -291,14 +241,12 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             }
         }
 
-        /// A dispatch ended (completed or dead) while the log takes no
-        /// writes. If the dispatch itself is in the log, the log now
-        /// says it is unfinished, and a restart runs its worker again:
-        /// counted, to be reported (`log_off_report`).
-        pub fn log_off_count_completion(
-            server: *Server,
-            completes: @import("pending_dispatch.zig").DispatchId,
-        ) void {
+        /// A dispatch resolved (its operation committed, or entry 2 or
+        /// 3) while the log takes no writes. If the dispatch itself is
+        /// in the log, the log now says it is unfinished, and a restart ends it as not answered
+        /// and submits its failure operation (`recovered_end`): counted,
+        /// to be reported (`log_off_report`).
+        pub fn log_off_count_completion(server: *Server, completes: pd.DispatchId) void {
             assert(completes.valid());
             const wal = server.wal orelse return;
             if (!wal.disabled) return;
@@ -315,8 +263,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             if (!wal.disabled) return;
             log.mark.warn("running without the log since op {d}: {d} entries not written. " ++
                 "{d} worker dispatches are not recorded (lost if the server stops before " ++
-                "they finish); {d} workers dispatched earlier finished unrecorded (they " ++
-                "run again after a restart)", .{
+                "they finish); {d} workers dispatched earlier ended unrecorded (after a " ++
+                "restart their failure operations run)", .{
                 wal.op_unwritten_first,
                 wal.entries_unwritten,
                 server.log_off_dispatches,
@@ -324,267 +272,744 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             });
         }
 
-        /// The sidecar process `process` is gone or, when the server
-        /// gave up on it (`terminate_sidecar_connection`), is killed
-        /// before any worker is sent again (when the kernel named its
-        /// pid; when not, it may still run). Each worker that was
-        /// running in it was cut off somewhere the server cannot see:
-        /// before its call to another service, after it, or in the
-        /// middle. The decision is made here, for each, and written to
-        /// the log: run it again on another process (a worker has to
-        /// be safe to run twice), or, once it has been run
-        /// `worker_runs_max` times, end it as dead and tell its
-        /// completion handler.
-        ///
-        /// A worker that had answered is not touched: the server holds
-        /// its result, and it is not run again.
+        /// At start, once the log is recovered: every dispatch it left
+        /// unresolved ended with the server that ran it. Its run, if it
+        /// had one, cannot be known to have finished or not, so it is
+        /// not run again (a worker runs at most once per dispatch, I2):
+        /// it ends `no_answer`, with a failure record (cause
+        /// `worker_server_restarted`), and its failure operation is
+        /// submitted (`submitted_start`). Called once, when the sidecar
+        /// is wired (`wire_sidecar`, `wire_sidecar_test`): the failure
+        /// record is set by then, and nothing is dispatched before.
+        pub fn recovered_end(server: *Server) void {
+            assert(server.sidecar_bus_wired);
+            assert(server.tick_count == 0);
+            const index = &server.pending_index;
+            assert(index.len <= index.entries.len);
+            if (index.len == 0) return;
+            // The records are stamped with the time, which the first
+            // tick has not read yet.
+            server.update_time();
+            assert(server.state_machine.now_ms > 0);
+            for (index.entries[0..index.len]) |*dispatch| {
+                // Pair: recovery adds every dispatch it reads as
+                // `pending` (`wal.recover_dispatches`), and nothing has
+                // run since.
+                assert(dispatch.state == .pending);
+                assert(!dispatch.recovered);
+                assert(dispatch.reference == 0);
+                dispatch.recovered = true;
+                dispatch.end_set(.{ .failed = .no_answer }, "");
+                dispatch.reference = Server.Failures.reference_take(server);
+                const worker: App.Operation = @enumFromInt(dispatch.operation);
+                assert(worker.is_worker());
+                Server.Failures.worker_run_failed(server, .{
+                    .reference = dispatch.reference,
+                    .operation = worker,
+                    .dispatch_op = dispatch.id.op,
+                    .dispatch_index = dispatch.id.index,
+                    .attempt = 1,
+                    // No run of this server's: nothing was timed.
+                    .call_ticks = 0,
+                }, .worker_server_restarted, "");
+                log.mark.warn("ref={x:0>32}: worker .{s} (dispatch op={d} index={d}): " ++
+                    "unfinished in the log at start. Whether it ran is not known, so it " ++
+                    "is not run: its failure operation .{s} is submitted", .{
+                    dispatch.reference,
+                    @tagName(worker),
+                    dispatch.id.op,
+                    dispatch.id.index,
+                    @tagName(App.worker_failure(worker)),
+                });
+            }
+        }
+
+        /// The worker process `process` is gone: its connection closed,
+        /// on its own or because the server gave up on it
+        /// (`terminate_sidecar_connection`, `sidecar_kill_ask`). A run
+        /// that was out to it ends `no_answer` (cause
+        /// `worker_process_ended`), and is never run again: it may
+        /// have done some or all of its work. A run being stopped
+        /// (`stopping`) ended at its deadline already: its entry is
+        /// only freed. A run that had answered is not touched: its
+        /// answer is taken as any other (`runs_take`).
         pub fn workers_of_ended_process(server: *Server, process: u64) void {
             assert(server.sidecar_bus_wired);
             assert(process != 0);
-            while (server.worker_dispatch.in_flight_owned_by(process)) |entry| {
-                const dispatch_id = entry.dispatch_id();
-                // Pair: a worker is sent out from its pending entry,
-                // which stays until its completion commits.
-                const pending = server.pending_index.find_mut(dispatch_id).?;
-                assert(pending.state == .in_flight);
-                assert(pending.runs >= 1);
-                assert(pending.runs <= constants.worker_runs_max);
-
-                Server.Failures.worker_run_failed(server, .{
-                    .reference = entry.reference,
-                    .operation = @enumFromInt(pending.operation),
-                    .dispatch_op = dispatch_id.op,
-                    .dispatch_index = dispatch_id.index,
-                    .attempt = pending.runs,
-                    // Cut off now, as the server learns its process ended.
-                    .call_ticks = server.tick_count -% entry.dispatched_tick,
-                }, .worker_process_ended, "");
-                if (pending.runs < constants.worker_runs_max) {
-                    log.mark.warn("ref={x:0>32}: worker op={d} index={d}: its sidecar process " ++
-                        "ended while it ran (run {d} of {d}). It is run again", .{
-                        entry.reference,
-                        dispatch_id.op,
-                        dispatch_id.index,
-                        pending.runs,
-                        constants.worker_runs_max,
-                    });
-                    server.worker_dispatch.run_again(entry);
-                    pending.state = .pending;
-                } else {
-                    log.mark.warn("ref={x:0>32}: worker op={d} index={d}: its sidecar process " ++
-                        "ended while it ran, {d} times. It is not run again: its completion " ++
-                        "handler is told", .{
-                        entry.reference,
-                        dispatch_id.op,
-                        dispatch_id.index,
-                        pending.runs,
-                    });
-                    server.worker_dispatch.end_dead(entry);
+            // One run per process (I7): the loop runs at most once.
+            var ended: u8 = 0;
+            while (server.worker_dispatch.entry_of(process)) |entry| {
+                assert(ended == 0);
+                ended += 1;
+                assert(entry.owner == process);
+                switch (entry.state) {
+                    .in_flight => run_end(
+                        server,
+                        entry.dispatch_id(),
+                        .{ .failed = .no_answer },
+                        "",
+                        .worker_process_ended,
+                        "",
+                        // Cut off now, as the server learns its process ended.
+                        server.tick_count -% entry.dispatched_tick,
+                    ),
+                    .stopping => {},
+                    .free, .completed => unreachable,
                 }
+                server.worker_dispatch.end_lost(entry);
             }
+            assert(server.worker_dispatch.entry_of(process) == null);
         }
 
-        /// The sidecar process to give the next worker to: the ready
-        /// one with the fewest workers running. Null when none is
-        /// ready. How many processes there are decides how much runs at
-        /// once, and nothing else: a worker is given to exactly one.
-        fn worker_channel(server: *const Server) ?*const SidecarChannel {
-            var best: ?*const SidecarChannel = null;
-            var best_count: u8 = std.math.maxInt(u8);
+        /// A worker process to give a run to: ready, and holding no
+        /// entry (`WorkerDispatch.idle`): no run is out to it, none of
+        /// its answers waits, and none of its runs is being stopped. A
+        /// process runs one run at a time (I7), so that stopping a run
+        /// (killing its process) stops that run and nothing else.
+        fn worker_channel_idle(server: *const Server) ?*const SidecarChannel {
             for (&server.sidecar_channels) |*channel| {
                 if (!channel.ready) continue;
+                if (channel.role != .worker) continue;
                 assert(channel.process != 0);
-                const count = server.worker_dispatch.in_flight_count(channel.process);
-                if (count < best_count) {
-                    best = channel;
-                    best_count = count;
-                }
+                if (server.worker_dispatch.idle(channel.process)) return channel;
             }
-            return best;
+            return null;
         }
 
-        /// Scan pending index for unresolved dispatches and send CALLs.
-        /// Stops when no more pending entries or all SHM slots are full (backpressure).
-        /// Each CALL is for one sidecar process; with none ready the
-        /// dispatches wait, pending, for one.
+        /// Give `pending` dispatches to idle worker processes, oldest
+        /// first, each in a free worker slot. Stops when no process is
+        /// idle or no slot is free: the dispatch waits, pending, and
+        /// its timeout counts from when it is sent.
         pub fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
-            // A process given up on may still be running a worker that
-            // `workers_of_ended_process` has marked to run again: none
-            // is sent until that process has been killed (every kill
-            // taken, `sidecar_kill_take`). The owner takes them after
-            // each call into the server, so this waits for a moment.
-            for (server.sidecar_kills) |kill| if (kill != null) return;
-            const idx = &server.pending_index;
-            assert(idx.len <= idx.entries.len);
-            for (idx.entries[0..idx.len]) |*pd_entry| {
-                if (pd_entry.state != .pending) continue;
-                assert(pd_entry.id.valid());
+            const index = &server.pending_index;
+            assert(index.len <= index.entries.len);
+            for (index.entries[0..index.len]) |*dispatch| {
+                if (dispatch.state != .pending) continue;
+                // A worker's function is started at most once per
+                // dispatch (I2): nothing sets `running` back to
+                // `pending`, and a dispatch read from the log at start
+                // was ended there (`recovered_end`).
+                assert(!dispatch.recovered);
+                assert(dispatch.reference == 0);
+                assert(dispatch.id.valid());
 
-                const channel = worker_channel(server) orelse return;
+                const channel = worker_channel_idle(server) orelse return;
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
-                assert(pd_entry.runs < constants.worker_runs_max);
-                // Each run gets the worker's whole timeout.
-                const operation: App.Operation = @enumFromInt(pd_entry.operation);
+                const worker: App.Operation = @enumFromInt(dispatch.operation);
+                assert(worker.is_worker());
                 server.worker_dispatch.dispatch(
                     slot,
-                    pd_entry.name[0..pd_entry.name_len],
-                    pd_entry.args[0..pd_entry.args_len],
-                    pd_entry.id,
+                    dispatch.name_slice(),
+                    dispatch.args_slice(),
+                    dispatch.id,
                     channel.process,
                     server.tick_count,
-                    App.worker_timeout_ticks(operation),
+                    App.worker_timeout_ticks(worker),
                 );
-                pd_entry.state = .in_flight;
-                pd_entry.runs += 1;
-                // The run's own reference: a run is not a slot's.
+                dispatch.state = .running;
+                // The run's own reference: a run is not a slot's. The
+                // dispatch keeps it for the records of what follows.
                 const entry = &server.worker_dispatch.entries[slot];
                 assert(entry.reference == 0);
                 entry.reference = Server.Failures.reference_take(server);
+                dispatch.reference = entry.reference;
+                assert(!server.worker_dispatch.idle(channel.process));
             }
         }
 
-        /// Drain completed worker results: route through sidecar pipeline.
-        ///
-        /// Two-phase completion:
-        ///   Phase 1 (here): inject into sidecar pipeline. Set worker_completes_op
-        ///     on the ShmDispatch entry. Release the WorkerDispatch slot. Do NOT
-        ///     resolve the pending index or record the WAL entry yet.
-        ///   Phase 2 (execute_shm_writes): when the sidecar RESULT comes back,
-        ///     record a WAL completion entry (entry_flags=.completion, completes_op
-        ///     set) and resolve the pending index. This ensures the WAL completion
-        ///     is atomic with the completion handler's SQL writes.
-        pub fn process_worker_completions(server: *Server) void {
+        /// Take the runs that answered (`completed` transport entries):
+        /// each one's end goes into its pending dispatch, its failure,
+        /// if it failed, into the record, and its entry is released.
+        /// Called after `poll_completions`, so that the entry of a
+        /// process that answered is free by the next dispatch.
+        pub fn runs_take(server: *Server) void {
             assert(server.sidecar_bus_wired);
-            while (server.worker_dispatch.take_completed()) |w_entry| {
-                const dispatch_id = w_entry.dispatch_id();
-                assert(dispatch_id.valid());
-                const outcome: WorkerOutcome = w_entry.outcome;
-
-                // Look up the completion operation from the pending index.
-                const pd_entry = server.pending_index.find(dispatch_id) orelse {
-                    server.worker_dispatch.release(w_entry);
-                    continue;
-                };
-                const completion_op: App.Operation = @enumFromInt(pd_entry.operation);
-
-                log.debug("worker completed: op={d} index={d} outcome={s} → routing .{s}", .{
-                    dispatch_id.op,
-                    dispatch_id.index,
-                    @tagName(outcome),
-                    @tagName(completion_op),
-                });
-
-                // The completion handler runs in the sidecar, so this
-                // is a sidecar dispatch like any other: it holds a slot,
-                // bound to a sidecar, until the RESULT is committed. Both
-                // lookups are read-only scans, so on either miss the
-                // worker entry is left completed and retried on the
-                // next poll. No log on either: every slot busy is
-                // ordinary load, a sidecar that is down misses every
-                // time, and this runs on each pass of the event loop.
-                const slot = server.acquire_idle_slot() orelse return;
-                const channel = server.ready_channel() orelse return;
-                assert(slot.stage == .idle);
-                assert(slot.channel == null);
-                // A completion writes, so it takes the mutation turn
-                // like any mutation, and is likewise retried.
-                if (completion_op.is_mutation() and server.mutation_turn != null) return;
-
-                // The completion handler is given the id its dispatch
-                // named, whatever the worker returned: a worker that
-                // failed returned nothing, and that is the path that
-                // most needs the id.
-                var msg = std.mem.zeroes(App.Message);
-                msg.operation = completion_op;
-                msg.id = pd_entry.entity_id();
-                // The worker's result goes to the handler from the
-                // entry, which keeps it until this completion commits.
-                // A failed worker's data is its error text: for the
-                // log, never for the handler to read as a result.
-                const result = w_entry.result_data[0..w_entry.result_len];
-                if (outcome == .no_answer) assert(result.len == 0);
-                if (outcome == .failed and w_entry.deliveries == 0) {
-                    worker_failed_report(server, w_entry, pd_entry.runs, completion_op, result);
+            // Bounded: each pass releases one entry.
+            while (server.worker_dispatch.take_completed()) |entry| {
+                assert(entry.state == .completed);
+                const id = entry.dispatch_id();
+                // Pair: a run is sent from its pending dispatch, which
+                // stays until an entry resolves it.
+                const dispatch = server.pending_index.find(id).?;
+                assert(dispatch.state == .running);
+                assert(dispatch.reference == entry.reference);
+                const call_ticks = entry.answered_tick -% entry.dispatched_tick;
+                switch (entry.run_failure) {
+                    .none => switch (entry.result_kind) {
+                        .none => run_end(server, id, .none, "", null, "", call_ticks),
+                        .named => named_take(server, entry, call_ticks),
+                        .threw => unreachable,
+                    },
+                    .threw => {
+                        assert(entry.result_kind == .threw);
+                        const text = entry.result_data_slice();
+                        run_end(
+                            server,
+                            id,
+                            .{ .failed = .threw },
+                            "",
+                            .worker_failed,
+                            text[0..@min(text.len, protocol.failure_text_max)],
+                            call_ticks,
+                        );
+                    },
+                    .queries_too_many => run_end(
+                        server,
+                        id,
+                        .{ .failed = .threw },
+                        "",
+                        .worker_queries_too_many,
+                        "",
+                        call_ticks,
+                    ),
+                    .answer_malformed => run_end(
+                        server,
+                        id,
+                        .{ .failed = .threw },
+                        "",
+                        .answer_violation,
+                        "",
+                        call_ticks,
+                    ),
                 }
-                const body = if (outcome == .returned) result else "";
-                server.worker_dispatch.deliver(w_entry);
-
-                // Worker completion: no HTTP connection. Tag the slot
-                // so commit_execute_writes records a WAL completion
-                // entry (not a normal mutation) and resolves the
-                // pending index.
-                slot.kind = .worker_completion;
-                slot.connection = null;
-                slot.channel = channel;
-                slot.pending_since = server.tick_count;
-                // A new operation, with its own time: not its dispatch's.
-                assert(slot.now_ms == 0);
-                slot.now_ms = server.state_machine.now_ms;
-                Server.Failures.slot_reference_take(server, slot);
-                slot.sidecar.worker_completes_op = dispatch_id.op;
-                slot.sidecar.worker_completes_index = dispatch_id.index;
-                slot.sidecar.worker_entry = server.worker_dispatch.entry_index(w_entry);
-                slot.sidecar.worker_delivery = w_entry.deliveries;
-
-                if (!send_worker_completion_for_slot(server, slot, msg, outcome, body)) {
-                    log.warn(
-                        "ref={x:0>32}: worker completion: send failed for op={d}, slot reset",
-                        .{ slot.reference, dispatch_id.op },
-                    );
-                    server.pipeline_reset(slot);
-                }
+                server.worker_dispatch.release(entry);
             }
         }
 
-        /// A worker's run that failed, said once (on its outcome's first
-        /// delivery) and recorded once: one line and one record per run.
-        fn worker_failed_report(
+        const named_unknown_format = "worker .{s} named operation {d} (.{s}), which its " ++
+            "source does not name";
+
+        comptime {
+            var longest: usize = 0;
+            for (std.meta.fieldNames(App.Operation)) |name| longest = @max(longest, name.len);
+            // The text of a named operation refused (`named_take`) fits
+            // a record's: two names, a number of five digits at most.
+            assert(named_unknown_format.len + 2 * longest + 5 <= protocol.failure_text_max);
+        }
+
+        /// A run that named an operation: taken if the worker's source
+        /// names it (I6: `App.worker_names`, the build's table), else
+        /// the run failed (`answer_violation`): a value that is no
+        /// operation, or one this worker does not name, is one the SDK
+        /// should have refused (`operation.ts`).
+        fn named_take(server: *Server, entry: *const WorkerDispatch.Entry, call_ticks: u32) void {
+            assert(entry.result_kind == .named);
+            assert(entry.run_failure == .none);
+            assert(entry.result_operation != 0);
+            const id = entry.dispatch_id();
+            const worker: App.Operation = @enumFromInt(server.pending_index.find(id).?.operation);
+            assert(worker.is_worker());
+            const value = entry.result_operation;
+            const target: ?App.Operation = std.meta.intToEnum(App.Operation, value) catch null;
+            if (target) |operation| {
+                if (App.worker_names(worker, operation)) {
+                    // Pair: the build gives a worker only targets that
+                    // can be submitted (I12).
+                    assert(App.is_submitted(operation));
+                    assert(operation.is_mutation());
+                    run_end(
+                        server,
+                        id,
+                        .{ .named = .{ .operation = value, .id = entry.result_id } },
+                        entry.result_data_slice(),
+                        null,
+                        "",
+                        call_ticks,
+                    );
+                    return;
+                }
+            }
+            var text_buf: [protocol.failure_text_max]u8 = undefined;
+            const text = std.fmt.bufPrint(&text_buf, named_unknown_format, .{
+                @tagName(worker),
+                value,
+                if (target) |operation| @tagName(operation) else "none",
+            }) catch unreachable; // The comptime block above.
+            run_end(
+                server,
+                id,
+                .{ .failed = .threw },
+                "",
+                .answer_violation,
+                text,
+                call_ticks,
+            );
+        }
+
+        /// The end of one run: the pending dispatch is `ended` (I3:
+        /// once), and the worker slot is done with it: nothing that
+        /// arrives later for the run is read. A failed run has a
+        /// failure record and a warning, `cause` saying why; any other
+        /// end is not a failure, and has neither.
+        fn run_end(
             server: *Server,
-            entry: *const WorkerDispatch.Entry,
-            runs: u8,
-            operation: App.Operation,
-            result: []const u8,
+            id: pd.DispatchId,
+            end: pd.PendingDispatch.End,
+            data: []const u8,
+            cause: ?failure_record.Cause,
+            text: []const u8,
+            call_ticks: u32,
         ) void {
-            assert(entry.outcome == .failed);
-            assert(entry.deliveries == 0);
-            const cause: @import("failure_record.zig").Cause = switch (entry.run_failure) {
-                .threw => .worker_failed,
-                .result_too_large => .worker_result_too_large,
-                .queries_too_many => .worker_queries_too_many,
-                .none => unreachable,
+            assert(id.valid());
+            assert(text.len <= protocol.failure_text_max);
+            assert((cause != null) == (end == .failed));
+            if (cause == null) assert(text.len == 0);
+            const dispatch = server.pending_index.find_mut(id).?;
+            assert(dispatch.state == .running);
+            assert(!dispatch.recovered);
+            assert(!dispatch.in_slot);
+            dispatch.end_set(end, data);
+            assert(dispatch.state == .ended);
+            const worker: App.Operation = @enumFromInt(dispatch.operation);
+            assert(worker.is_worker());
+            switch (end) {
+                .none => log.debug("ref={x:0>32}: worker .{s} (dispatch op={d} index={d}): " ++
+                    "ended, naming no operation", .{
+                    dispatch.reference,
+                    @tagName(worker),
+                    id.op,
+                    id.index,
+                }),
+                .named => |named| log.debug("ref={x:0>32}: worker .{s} (dispatch op={d} " ++
+                    "index={d}): ended, naming .{s}", .{
+                    dispatch.reference,
+                    @tagName(worker),
+                    id.op,
+                    id.index,
+                    @tagName(@as(App.Operation, @enumFromInt(named.operation))),
+                }),
+                .failed => {
+                    Server.Failures.worker_run_failed(server, .{
+                        .reference = dispatch.reference,
+                        .operation = worker,
+                        .dispatch_op = id.op,
+                        .dispatch_index = id.index,
+                        .attempt = 1,
+                        .call_ticks = call_ticks,
+                    }, cause.?, text);
+                    log.mark.warn("ref={x:0>32}: worker failed: .{s} (dispatch op={d} " ++
+                        "index={d}): {s}{s}{s}. Its failure operation .{s} is submitted", .{
+                        dispatch.reference,
+                        @tagName(worker),
+                        id.op,
+                        id.index,
+                        cause_said(cause.?),
+                        if (text.len > 0) ": " else "",
+                        text,
+                        @tagName(App.worker_failure(worker)),
+                    });
+                },
+            }
+        }
+
+        /// Why a run failed, in the words of its warning.
+        fn cause_said(cause: failure_record.Cause) []const u8 {
+            return switch (cause) {
+                .worker_failed => "it threw",
+                .worker_deadline => "it ran past its timeout, and is stopped",
+                .worker_process_ended => "its process ended while it ran",
+                .worker_queries_too_many => "it asked more queries than a worker may",
+                .answer_violation => "its answer is not one a worker may give",
+                else => unreachable,
             };
-            log.mark.warn("ref={x:0>32}: worker failed: .{s} (dispatch op={d} index={d}, " ++
-                "{s}): {s}", .{
-                entry.reference,
-                @tagName(operation),
-                entry.dispatch_op,
-                entry.dispatch_index,
-                @tagName(cause),
-                result,
+        }
+
+        /// Deadlines. A run past its timeout ends `no_answer` now (its
+        /// failure operation can be submitted at once) and its process
+        /// is told to stop (`WorkerDispatch.stop`: the slot no longer
+        /// names it). A process that has not stopped within the grace
+        /// (`constants.worker_stop_grace_ticks`) is killed: asked for
+        /// once (I9), and its connection's close frees the entry
+        /// (`workers_of_ended_process`).
+        pub fn check_worker_deadlines(server: *Server) void {
+            assert(server.sidecar_bus_wired);
+            comptime assert(constants.worker_stop_grace_ticks > 0);
+            // Bounded: each pass moves one entry out of `in_flight`.
+            while (server.worker_dispatch.expire_past_deadline(server.tick_count)) |entry| {
+                assert(entry.state == .in_flight);
+                const id = entry.dispatch_id();
+                const worker: App.Operation =
+                    @enumFromInt(server.pending_index.find(id).?.operation);
+                assert(entry.timeout_ticks == App.worker_timeout_ticks(worker));
+                const call_ticks = server.tick_count -% entry.dispatched_tick;
+                assert(call_ticks >= entry.timeout_ticks);
+                run_end(
+                    server,
+                    id,
+                    .{ .failed = .no_answer },
+                    "",
+                    .worker_deadline,
+                    "",
+                    call_ticks,
+                );
+                server.worker_dispatch.stop(
+                    entry,
+                    server.tick_count,
+                    constants.worker_stop_grace_ticks,
+                );
+                assert(entry.state == .stopping);
+            }
+            // Bounded: each pass marks one entry `kill_asked`.
+            while (server.worker_dispatch.stop_overdue(server.tick_count)) |entry| {
+                assert(entry.state == .stopping);
+                assert(entry.kill_asked);
+                log.mark.warn("ref={x:0>32}: worker process {d}: did not stop within {d} ms " ++
+                    "of its run's deadline: it is killed", .{
+                    entry.reference,
+                    entry.owner,
+                    @as(u64, constants.worker_stop_grace_ticks) * constants.tick_ms,
+                });
+                server.sidecar_kill_ask(entry.owner);
+            }
+        }
+
+        /// Submit the operations of ended runs: for each `ended`
+        /// dispatch that no slot serves, oldest first (`id.op`, then
+        /// `id.index`). A run that named none is resolved by entry 3,
+        /// and nothing runs. Any other takes an idle pipeline slot and
+        /// a ready request process; with either missing it waits, and
+        /// is tried again on the next poll. Called where a slot or a
+        /// process may have come free (`poll_sidecar`,
+        /// `resume_mutation_waiter`).
+        pub fn submitted_start(server: *Server) void {
+            assert(server.sidecar_bus_wired);
+            assert(!server.commit_dispatch_entered);
+            if (comptime !App.has_workers) return;
+            // Bounded: each pass resolves one dispatch or puts one in a
+            // slot, and neither is looked at again.
+            for (0..server.pending_index.entries.len) |_| {
+                const dispatch = submitted_next(server) orelse return;
+                assert(dispatch.state == .ended);
+                assert(!dispatch.in_slot);
+                if (dispatch.end == .none) {
+                    log.debug("worker op={d} index={d}: named no operation: resolved", .{
+                        dispatch.id.op,
+                        dispatch.id.index,
+                    });
+                    dispatch_end(server, dispatch.id, .run_named_none);
+                    continue;
+                }
+                // On a CALL that could not be sent the dispatch is out
+                // of its slot again, its end changed or resolved
+                // (`submitted_not_committed`): not looked at here.
+                if (!submitted_send(server, dispatch)) return;
+            }
+        }
+
+        /// The oldest `ended` dispatch that no slot serves, or null.
+        fn submitted_next(server: *Server) ?*pd.PendingDispatch {
+            const index = &server.pending_index;
+            var oldest: ?*pd.PendingDispatch = null;
+            for (index.entries[0..index.len]) |*dispatch| {
+                if (dispatch.state != .ended) continue;
+                if (dispatch.in_slot) continue;
+                if (oldest) |other| {
+                    assert(!other.id.eql(dispatch.id));
+                    const older = dispatch.id.op < other.id.op or
+                        (dispatch.id.op == other.id.op and dispatch.id.index < other.id.index);
+                    if (!older) continue;
+                }
+                oldest = dispatch;
+            }
+            return oldest;
+        }
+
+        /// The operation submitted for an ended run, in an idle slot:
+        /// the one the run named, with its id and data, or the worker's
+        /// failure operation, with the dispatched id and the failure
+        /// data (`submitted_message`). Its first CALL is
+        /// `submitted_prefetch`, whose RESULT is its prefetch's
+        /// declarations (`submitted_prefetch_result`); from there it
+        /// goes the way a request's does after its route result
+        /// (`.execute_route_prefetch`). False, with nothing taken, when
+        /// no slot is idle or no request process is ready.
+        fn submitted_send(server: *Server, dispatch: *pd.PendingDispatch) bool {
+            assert(dispatch.state == .ended);
+            assert(dispatch.end != .none);
+            assert(!dispatch.in_slot);
+            assert(dispatch.reference != 0);
+            // Read-only scans and checks first: on a miss nothing is
+            // taken, and no log (every slot busy is ordinary load, a
+            // sidecar that is down misses every time, and this runs on
+            // each pass of the event loop).
+            const slot = server.acquire_idle_slot() orelse return false;
+            const channel = server.ready_channel() orelse return false;
+            const bus = &server.shm_bus;
+            if (!bus.is_connection_ready(0) or !bus.can_send_to(0)) return false;
+            assert(slot.stage == .idle);
+            assert(slot.kind == .none);
+            assert(slot.channel == null);
+            assert(channel.role == .requests);
+
+            var msg = std.mem.zeroes(App.Message);
+            const body_len = submitted_message(dispatch, &msg);
+            submitted_slot_take(server, slot, channel, dispatch, msg, body_len);
+            assert(dispatch.in_slot);
+
+            const sd = @import("sidecar_dispatch.zig");
+            var args_buf: [sd.submitted_prefetch_args_max(App.body_max)]u8 = undefined;
+            const args_len = sd.build_submitted_prefetch_args(&args_buf, &.{
+                .context = Server.operation_context(slot),
+                .operation = @intFromEnum(msg.operation),
+                .id = msg.id,
+                .body = msg.body[0..body_len],
             });
-            const text = if (cause == .worker_failed)
-                result[0..@min(result.len, protocol.failure_text_max)]
-            else
-                "";
-            Server.Failures.worker_run_failed(server, .{
-                .reference = entry.reference,
-                .operation = operation,
-                .dispatch_op = entry.dispatch_op,
-                .dispatch_index = entry.dispatch_index,
-                .attempt = runs,
-                // To its answer, not to now: the completion it is
-                // reported with may have waited for a slot.
-                .call_ticks = entry.answered_tick -% entry.dispatched_tick,
-            }, cause, text);
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            const slot_index = server.slot_index(slot);
+            if (!sd.send_call(
+                @TypeOf(bus.*),
+                bus,
+                slot_index,
+                channel.process,
+                "submitted_prefetch",
+                args_buf[0..args_len],
+                request_id,
+            )) {
+                // The bus was ready and had room (above): what is left
+                // is a CALL that does not fit, which the build's limits
+                // rule out. Were it to happen, the operation did not
+                // commit, as any that ends early (`pipeline_reset`).
+                log.mark.warn("ref={x:0>32}: worker op={d} index={d}: the CALL of .{s} " ++
+                    "could not be sent", .{
+                    slot.reference,
+                    slot.sidecar.worker_completes_op,
+                    slot.sidecar.worker_completes_index,
+                    @tagName(msg.operation),
+                });
+                server.pipeline_reset(slot);
+                return true;
+            }
+            slot.sidecar.request_id = request_id;
+            Server.Failures.call_sent(slot, .route_prefetch_pending);
+            slot.stage = .route_prefetch_pending;
+            server.tracer.start(.{ .pipeline_stage = .{
+                .stage = .route_prefetch_pending,
+                .slot = slot_index,
+                .op = null,
+            } });
+            return true;
+        }
+
+        /// The message of the operation submitted for `dispatch` into
+        /// `msg`, and its body's length:
+        ///
+        /// |           | named                | failed                        |
+        /// |-----------|----------------------|-------------------------------|
+        /// | operation | the one named        | `App.worker_failure(worker)`  |
+        /// | id        | the one named        | the dispatched id             |
+        /// | body      | the run's data       | `pd.failure_body_build(...)`  |
+        fn submitted_message(dispatch: *const pd.PendingDispatch, msg: *App.Message) usize {
+            assert(dispatch.state == .ended);
+            const worker: App.Operation = @enumFromInt(dispatch.operation);
+            assert(worker.is_worker());
+            var failure_body: [protocol.worker_failure_body_max]u8 = undefined;
+            const body: []const u8 = switch (dispatch.end) {
+                .none => unreachable,
+                .named => |named| body: {
+                    msg.operation = @enumFromInt(named.operation);
+                    msg.id = named.id;
+                    break :body dispatch.end_data_slice();
+                },
+                .failed => |ended| body: {
+                    msg.operation = App.worker_failure(worker);
+                    msg.id = dispatch.entity_id();
+                    const len = pd.failure_body_build(
+                        &failure_body,
+                        dispatch.name_slice(),
+                        ended,
+                        dispatch.body_slice(),
+                    );
+                    break :body failure_body[0..len];
+                },
+            };
+            // I5: what may be submitted. I11: the body fits.
+            assert(App.is_submitted(msg.operation));
+            assert(msg.operation.is_mutation());
+            assert(!msg.operation.is_worker());
+            assert(!App.is_cron(msg.operation));
+            assert(body.len <= App.body_max);
+            stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
+            return body.len;
+        }
+
+        /// Take `slot` for the operation submitted for `dispatch`: no
+        /// connection, no identity, no route (I5); its own time,
+        /// reference and seed, as a cron's run takes them; the dispatch
+        /// it resolves, which no other slot serves (I4).
+        fn submitted_slot_take(
+            server: *Server,
+            slot: *PipelineSlot,
+            channel: *SidecarChannel,
+            dispatch: *pd.PendingDispatch,
+            msg: App.Message,
+            body_len: usize,
+        ) void {
+            assert(slot.stage == .idle);
+            assert(!dispatch.in_slot);
+            assert(body_len <= App.body_max);
+            slot.kind = .submitted;
+            slot.channel = channel;
+            slot.pending_since = server.tick_count;
+            // An operation of its own, with its own time.
+            assert(slot.now_ms == 0);
+            slot.now_ms = server.state_machine.now_ms;
+            Server.Failures.slot_reference_take(server, slot);
+            slot.msg = msg;
+            slot.sidecar.operation = msg.operation;
+            slot.sidecar.is_mutation = true;
+            slot.sidecar.body_len = @intCast(body_len);
+            slot.sidecar.worker_completes_op = dispatch.id.op;
+            slot.sidecar.worker_completes_index = dispatch.id.index;
+            slot.sidecar.worker_failure = dispatch.end == .failed;
+            // The failure operation that follows a named one that did
+            // not commit is the dispatch's second submission.
+            slot.sidecar.worker_attempt =
+                if (dispatch.end == .failed and dispatch.end.failed == .operation_failed) 2 else 1;
+            dispatch.in_slot = true;
+            assert(slot.connection == null);
+            assert(slot.identity == null);
+            assert(!slot.sidecar.route_requested);
+            log.debug("ref={x:0>32}: worker .{s} (dispatch op={d} index={d}): submits .{s}", .{
+                slot.reference,
+                @tagName(@as(App.Operation, @enumFromInt(dispatch.operation))),
+                dispatch.id.op,
+                dispatch.id.index,
+                @tagName(msg.operation),
+            });
+        }
+
+        /// The RESULT of a submitted operation's `submitted_prefetch`
+        /// CALL: its prefetch's declarations. Null when taken: the slot
+        /// goes on to `.execute_route_prefetch`, where it waits for the
+        /// mutation turn as a routed mutation does, in the order of its
+        /// sequence, taken here. Otherwise what the slot is cancelled
+        /// with (`shm_route_result`).
+        pub fn submitted_prefetch_result(
+            server: *Server,
+            slot: *PipelineSlot,
+            data: []const u8,
+        ) ?CancelOutcome {
+            assert(slot.kind == .submitted);
+            assert(slot.stage == .route_prefetch_pending);
+            assert(slot.sidecar.is_mutation);
+            assert(slot.sidecar.worker_completes_op != 0);
+            assert(slot.msg.?.operation == slot.sidecar.operation);
+            if (SidecarAnswer.parse_submitted_prefetch(
+                &slot.sidecar,
+                data,
+                slot.reference,
+            )) |refusal| {
+                return switch (refusal) {
+                    .violation => .violation,
+                    .failed => .failed,
+                };
+            }
+            slot.sidecar.sequence = server.sidecar_next_sequence;
+            server.sidecar_next_sequence +%= 1;
+            return null;
+        }
+
+        /// The slot of a submitted operation is being let go and did not
+        /// commit: its handler threw, its answer was refused, its
+        /// sidecar died or ran past the time limit, a query or a write
+        /// failed, or the log is off. If the run named the operation,
+        /// the dispatch is to be submitted again, once, as the worker's
+        /// failure operation (`end_fail_named`). If this was the failure
+        /// operation, nothing more is submitted: entry 2 resolves the
+        /// dispatch, and the slot's own failure record names it.
+        pub fn submitted_not_committed(server: *Server, slot: *PipelineSlot) void {
+            assert(slot.kind == .submitted);
+            assert(slot.sidecar.worker_completes_op != 0);
+            assert(!slot.sidecar.worker_committed);
+            const id: pd.DispatchId = .{
+                .op = slot.sidecar.worker_completes_op,
+                .index = slot.sidecar.worker_completes_index,
+            };
+            const dispatch = server.pending_index.find_mut(id).?;
+            assert(dispatch.state == .ended);
+            // I4: this slot is the one that serves it.
+            assert(dispatch.in_slot);
+            dispatch.in_slot = false;
+            const worker: App.Operation = @enumFromInt(dispatch.operation);
+            switch (dispatch.end) {
+                .none => unreachable,
+                .named => |named| {
+                    assert(!slot.sidecar.worker_failure);
+                    assert(slot.sidecar.worker_attempt == 1);
+                    assert(@intFromEnum(slot.sidecar.operation) == named.operation);
+                    dispatch.end_fail_named();
+                    log.mark.warn("ref={x:0>32}: .{s}, named by worker .{s} (dispatch op={d} " ++
+                        "index={d}), did not commit: its failure operation .{s} is submitted " ++
+                        "in its place", .{
+                        slot.reference,
+                        @tagName(slot.sidecar.operation),
+                        @tagName(worker),
+                        id.op,
+                        id.index,
+                        @tagName(App.worker_failure(worker)),
+                    });
+                },
+                .failed => {
+                    assert(slot.sidecar.worker_failure);
+                    assert(slot.sidecar.operation == App.worker_failure(worker));
+                    // An error by its meaning (a failure operation that
+                    // did not commit is a dispatch nothing handled), a
+                    // warning by its level: the test runner fails a
+                    // test that logs an error, and the simulation makes
+                    // this happen on purpose.
+                    log.mark.warn("ref={x:0>32}: dispatch dead: worker .{s} (dispatch op={d} " ++
+                        "index={d}) ended {s}, and its failure operation .{s} did not " ++
+                        "commit. Nothing more is submitted for it", .{
+                        slot.reference,
+                        @tagName(worker),
+                        id.op,
+                        id.index,
+                        @tagName(dispatch.end.failed),
+                        @tagName(slot.sidecar.operation),
+                    });
+                    dispatch_end(server, id, .dead_dispatch);
+                },
+            }
+        }
+
+        /// A dispatch resolved by an entry of its own, outside any
+        /// operation's transaction: entry 3 (its run named none) or
+        /// entry 2 (its failure operation did not commit). Written in
+        /// the log, so that a restart does not end it again, and
+        /// resolved (I1).
+        fn dispatch_end(server: *Server, id: pd.DispatchId, flags: wal_file.EntryFlags) void {
+            assert(flags == .dead_dispatch or flags == .run_named_none);
+            const dispatch = server.pending_index.find(id).?;
+            assert(dispatch.state == .ended);
+            assert(!dispatch.in_slot);
+            if (flags == .run_named_none) assert(dispatch.end == .none);
+            if (flags == .dead_dispatch) assert(dispatch.end == .failed);
+            const worker: App.Operation = @enumFromInt(dispatch.operation);
+            if (server.wal) |wal| {
+                // Not an operation's: the server's own record, at the
+                // server's time.
+                assert(server.state_machine.now_ms > 0);
+                wal.append_dispatch_end(
+                    worker,
+                    @divFloor(server.state_machine.now_ms, std.time.ms_per_s),
+                    id,
+                    flags,
+                    &server.wal_scratch,
+                );
+                log_off_count_completion(server, id);
+            }
+            server.pending_index.resolve(id);
+            assert(server.pending_index.find(id) == null);
         }
 
         /// Start the cron that is due, if one is and it can run now:
         /// a sidecar is ready, no cron runs (one at a time, server
         /// wide), an idle slot is free and, for a cron that writes, the
         /// mutation turn is free. Otherwise it stays due, and nothing
-        /// is taken. Tried where a worker's completion is, after it
+        /// is taken. Tried where a submitted operation is, after it
         /// (`poll_sidecar`, `resume_mutation_waiter`), and before the
         /// requests that wait for the turn: a cron that writes would
         /// otherwise wait for as long as requests keep coming.
@@ -702,116 +1127,6 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     wait_ms,
                 }),
             }
-        }
-
-        /// A worker that has not answered within its timeout will not
-        /// be waited for: its completion handler runs, told the outcome
-        /// is `no_answer`, as it would for a worker that answered. The
-        /// dispatch is resolved when that handler commits.
-        pub fn check_worker_deadlines(server: *Server) void {
-            assert(server.sidecar_bus_wired);
-            while (server.worker_dispatch.expire_past_deadline(server.tick_count)) |entry| {
-                assert(entry.state == .completed);
-                assert(entry.outcome == .no_answer);
-                // Pair: a worker is sent from its pending entry, which
-                // stays until its completion commits.
-                const pending = server.pending_index.find(entry.dispatch_id()).?;
-                const operation: App.Operation = @enumFromInt(pending.operation);
-                assert(entry.timeout_ticks == App.worker_timeout_ticks(operation));
-                Server.Failures.worker_run_failed(server, .{
-                    .reference = entry.reference,
-                    .operation = operation,
-                    .dispatch_op = entry.dispatch_op,
-                    .dispatch_index = entry.dispatch_index,
-                    .attempt = pending.runs,
-                    .call_ticks = server.tick_count -% entry.dispatched_tick,
-                }, .worker_deadline, "");
-                log.mark.warn("ref={x:0>32}: worker missed its deadline: .{s} ran past its " ++
-                    "timeout of {d} s (dispatch op={d} index={d}). Its completion handler " ++
-                    "is told", .{
-                    entry.reference,
-                    @tagName(operation),
-                    entry.timeout_ticks * constants.tick_ms / std.time.ms_per_s,
-                    entry.dispatch_op,
-                    entry.dispatch_index,
-                });
-            }
-        }
-
-        /// A completion handler was given this worker's result and did
-        /// not commit, for a cause asking again can mend: its sidecar
-        /// died, or its answer never came (a refused answer is dead at
-        /// once, `cancel_slot`). Delivered again, a bounded number of
-        /// times.
-        pub fn worker_completion_abandoned(
-            server: *Server,
-            entry: *WorkerDispatch.Entry,
-            reference: u128,
-        ) void {
-            assert(entry.state == .delivering);
-            assert(entry.dispatch_op > 0);
-            assert(reference != 0);
-            if (entry.deliveries < constants.worker_completion_deliveries_max) {
-                log.mark.warn("ref={x:0>32}: worker completion: op={d} did not commit, " ++
-                    "delivery {d} of {d}. Delivering the result again", .{
-                    reference,
-                    entry.dispatch_op,
-                    entry.deliveries,
-                    constants.worker_completion_deliveries_max,
-                });
-                server.worker_dispatch.redeliver(entry);
-            } else {
-                worker_resolve_dead(
-                    server,
-                    entry,
-                    reference,
-                    "its completion handler never committed",
-                );
-            }
-        }
-
-        /// The end of a dispatch that will not complete: recorded in the
-        /// log, so that a restart does not run the worker again, and
-        /// forgotten.
-        /// `reference` is the operation's that ended it: a completion's
-        /// slot, which can be zero only where the dispatch ends with no
-        /// operation of its own (stop 2: the worker's run).
-        pub fn worker_resolve_dead(
-            server: *Server,
-            entry: *WorkerDispatch.Entry,
-            reference: u128,
-            comptime reason: []const u8,
-        ) void {
-            assert(entry.state != .free);
-            const dispatch_id = entry.dispatch_id();
-            assert(dispatch_id.valid());
-
-            var completion: ?App.Operation = null;
-            if (server.pending_index.find(dispatch_id)) |pd_entry| {
-                completion = @enumFromInt(pd_entry.operation);
-                if (server.wal) |wal| {
-                    // Not an operation's: the server's own record, at
-                    // the server's time.
-                    wal.append_dead_dispatch(
-                        completion.?,
-                        @divFloor(server.state_machine.now_ms, std.time.ms_per_s),
-                        dispatch_id,
-                        &server.wal_scratch,
-                    );
-                    log_off_count_completion(server, dispatch_id);
-                }
-            }
-
-            server.pending_index.resolve(dispatch_id, .dead);
-            server.worker_dispatch.release(entry);
-            // The reason is in the format, where a mark can find it.
-            log.mark.warn("ref={x:0>32}: worker dispatch dead: .{s} op={d} index={d}: " ++
-                reason, .{
-                reference,
-                if (completion) |operation| @tagName(operation) else "(not pending)",
-                dispatch_id.op,
-                dispatch_id.index,
-            });
         }
     };
 }

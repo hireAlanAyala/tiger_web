@@ -84,7 +84,7 @@ pub fn append_writes_revoke(
     wal.transaction_committed();
 }
 
-/// A completion's entry, committed.
+/// The entry of the operation a worker's run named, committed.
 pub fn append_completion(
     wal: anytype,
     marker: *Marker,
@@ -105,6 +105,7 @@ pub fn append_completion(
         dispatches_data,
         dispatch_count,
         completes,
+        .completion,
         null,
         buf,
     );

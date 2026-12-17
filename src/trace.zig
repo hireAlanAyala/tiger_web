@@ -627,13 +627,11 @@ test "failure counters: one slot per counter and outcome, named in the metric li
 
     tracer.count(.{ .requests_by_failure = .{ .outcome = .no_room } }, 1);
     tracer.count(.{ .requests_by_failure = .{ .outcome = .no_room } }, 1);
-    tracer.count(.{ .worker_completions_by_failure = .{ .outcome = .failed } }, 1);
+    tracer.count(.{ .submitted_by_failure = .{ .outcome = .failed } }, 1);
     tracer.count(.{ .cron_runs_by_failure = .{ .outcome = .violation } }, 1);
 
     const requests: EventMetric = .{ .requests_by_failure = .{ .outcome = .no_room } };
-    const completions: EventMetric = .{
-        .worker_completions_by_failure = .{ .outcome = .failed },
-    };
+    const completions: EventMetric = .{ .submitted_by_failure = .{ .outcome = .failed } };
     const crons: EventMetric = .{ .cron_runs_by_failure = .{ .outcome = .violation } };
     const other: EventMetric = .{ .requests_by_failure = .{ .outcome = .failed } };
     try std.testing.expect(requests.slot() != completions.slot());
@@ -647,7 +645,7 @@ test "failure counters: one slot per counter and outcome, named in the metric li
         metric_line(tracer.events_metric[requests.slot()].?, &line_buf),
     );
     try std.testing.expectEqualStrings(
-        "metric: worker_completions_by_failure outcome=failed value=1",
+        "metric: submitted_by_failure outcome=failed value=1",
         metric_line(tracer.events_metric[completions.slot()].?, &line_buf),
     );
     try std.testing.expectEqualStrings(

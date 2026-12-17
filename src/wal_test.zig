@@ -444,7 +444,13 @@ test "WAL: a write that fails stops the writing, not the counting" {
         );
         try testing.expect(wal.disabled);
         try testing.expectEqual(@as(u64, 2), wal.op_unwritten_first);
-        wal.append_dead_dispatch(.charge_payment, 1002, .{ .op = 1, .index = 0 }, &scratch);
+        wal.append_dispatch_end(
+            .charge_payment,
+            1002,
+            .{ .op = 1, .index = 0 },
+            .dead_dispatch,
+            &scratch,
+        );
         wt.append_writes(
             &wal,
             &marker,
@@ -817,10 +823,11 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
         );
 
         // Op 2: dead-dispatch entry referencing dispatch at op 1.
-        wal.append_dead_dispatch(
+        wal.append_dispatch_end(
             .slow_worker,
             5100,
             .{ .op = 1, .index = 0 },
+            .dead_dispatch,
             &scratch,
         );
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -982,7 +989,13 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
         try testing.expectEqualSlices(u8, "charge_payment", first.name_slice());
 
         // The first one is given up on.
-        wal.append_dead_dispatch(.charge_payment, 7002, .{ .op = 1, .index = 0 }, &scratch);
+        wal.append_dispatch_end(
+            .charge_payment,
+            7002,
+            .{ .op = 1, .index = 0 },
+            .dead_dispatch,
+            &scratch,
+        );
     }
     {
         var pending = Wal.PendingIndex{};

@@ -120,12 +120,39 @@ const Fixture = struct {
             "",
             0,
             .{ .op = op, .index = 0 },
+            .completion,
             null,
             &f.scratch,
         );
         var lost = f.marker;
         assert(wal.commit_prepared(&lost, &f.scratch));
         wal.deinit();
+    }
+
+    /// The entry of kind `flags` that resolves the dispatch at `op`:
+    /// in the transaction of an operation's writes (1, 4), committed,
+    /// or on its own (2, 3).
+    fn resolve(f: *Fixture, wal: *Wal, op: u64, flags: wal_mod.EntryFlags) void {
+        assert(flags != .normal);
+        const completes: pd.DispatchId = .{ .op = op, .index = 0 };
+        if (flags.in_transaction()) {
+            wal.prepare_completion(
+                .create_order,
+                1,
+                "",
+                0,
+                "",
+                0,
+                completes,
+                flags,
+                null,
+                &f.scratch,
+            );
+            assert(wal.commit_prepared(&f.marker, &f.scratch));
+            wal.transaction_committed();
+        } else {
+            wal.append_dispatch_end(.charge_payment, 1, completes, flags, &f.scratch);
+        }
     }
 
     /// The files set aside from the log: how many, and the bytes of
@@ -278,7 +305,8 @@ test "marker: a completion whose transaction did not commit leaves its worker pe
     defer wal.deinit();
 
     // The first is done. The second's completion is not in the
-    // database, so the second is not done: its worker runs again.
+    // database, so the second is not resolved: the server that starts
+    // ends it (`Workers.recovered_end`), never running its worker.
     try testing.expectEqual(@as(u8, 1), f.pending.len);
     try testing.expect(pending_has(&f.pending, second));
     try testing.expectEqual(@as(u64, 4), wal.recovery.aside_op);
@@ -322,7 +350,7 @@ test "marker: a dead-dispatch entry past the marker is kept, and its worker stay
         defer wal.deinit();
 
         const op = f.dispatch(&wal);
-        wal.append_dead_dispatch(.charge_payment, 1, .{ .op = op, .index = 0 }, &f.scratch);
+        f.resolve(&wal, op, .dead_dispatch);
     }
     try testing.expectEqual(@as(u64, 1), f.marker.op);
 
@@ -332,6 +360,67 @@ test "marker: a dead-dispatch entry past the marker is kept, and its worker stay
     try testing.expectEqual(@as(u8, 0), f.pending.len);
     try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
     try testing.expectEqual(@as(u64, 3), wal.op);
+}
+
+test "recovery: each of the four entries that end a dispatch resolves it, once (I1)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const kinds = [_]wal_mod.EntryFlags{
+        .completion,
+        .dead_dispatch,
+        .run_named_none,
+        .completion_failure,
+    };
+    var ops: [kinds.len]u64 = undefined;
+    var open: u64 = 0;
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+        for (&ops) |*op| op.* = f.dispatch(&wal);
+        open = f.dispatch(&wal);
+        for (kinds, ops) |flags, op| f.resolve(&wal, op, flags);
+    }
+
+    var wal = try f.start();
+    defer wal.deinit();
+
+    // Each resolved its own; the one no entry ends is unresolved.
+    try testing.expectEqual(@as(u8, 1), f.pending.len);
+    try testing.expect(pending_has(&f.pending, open));
+    for (ops) |op| try testing.expect(!pending_has(&f.pending, op));
+    try testing.expectEqual(@as(u32, 0), wal.recovery.resolves_unmatched);
+    try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
+    // Every entry is kept: four dispatches, the open one, four ends.
+    try testing.expectEqual(@as(u64, 2 * kinds.len + 2), wal.op);
+}
+
+test "recovery: a second resolve of one dispatch, and one of none, are counted (I1)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+        const op = f.dispatch(&wal);
+        f.resolve(&wal, op, .dead_dispatch);
+        // The same dispatch again: a server that resolved it twice.
+        f.resolve(&wal, op, .run_named_none);
+        // An entry that dispatched nothing, resolved.
+        f.plain(&wal);
+        f.resolve(&wal, wal.op - 1, .completion);
+    }
+
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u8, 0), f.pending.len);
+    try testing.expectEqual(@as(u32, 2), wal.recovery.resolves_unmatched);
+    // Counted, not refused: the log is read whole, and kept.
+    try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
+    try testing.expectEqual(@as(u64, 6), wal.op);
 }
 
 test "marker: a database restored from an older copy sets aside everything it does not hold" {

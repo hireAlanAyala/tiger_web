@@ -2,7 +2,7 @@
 //!
 //! **One role: durable event log.** Each entry records one mutation's
 //! effects — SQL writes plus any worker dispatches it declared — along
-//! with the kind of event (normal / completion / dead_dispatch). Replay
+//! with the kind of event (`EntryFlags`). Replay
 //! re-executes the SQL; no handlers or sidecar needed.
 //!
 //! Do **not** think of this module as "a WAL plus a dispatch queue" —
@@ -14,12 +14,17 @@
 //! become durable (at log append) versus observable (at index rebuild).
 //!
 //! Entry kinds (entry_flags):
-//!   - normal        — mutation: SQL writes + optional dispatches
-//!   - completion    — a worker's completion handler committed: its SQL
-//!                     writes, the dispatches it made, and which dispatch
-//!                     it ends (completes_op, completes_index)
-//!   - dead_dispatch — a dispatch that will not complete (deadline, or
-//!                     its completion could not commit)
+//!   - normal             — mutation: SQL writes + optional dispatches
+//!   - completion         — the operation a worker's run named committed:
+//!                          its SQL writes, the dispatches it made, and
+//!                          which dispatch it ends (completes_op,
+//!                          completes_index)
+//!   - dead_dispatch      — neither the named operation nor the worker's
+//!                          failure operation committed
+//!   - run_named_none     — the run returned having named no operation
+//!   - completion_failure — the worker's failure operation committed: as
+//!                          `completion`, for the failure operation
+//! Every dispatch is resolved by exactly one entry of the last four.
 //!
 //! A dispatch is known by the entry that recorded it and its place
 //! among that entry's dispatches: (op, index). One handler can dispatch
@@ -33,13 +38,13 @@
 //!   [u64 op]              sequential counter
 //!   [i64 timestamp]       seconds since the epoch: the operation's time
 //!                         (`PipelineSlot.now_ms`), or the server's clock
-//!                         for a dead dispatch it records itself
+//!                         for a dispatch's end it records itself
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
 //!   [u32 entry_len]       total bytes including this header
 //!   [u16 operation]       Operation enum value
 //!   [u8 write_count]      number of SQL write statements
 //!   [u8 dispatch_count]   number of worker dispatch entries
-//!   [u8 entry_flags]      0=normal, 1=completion, 2=dead_dispatch
+//!   [u8 entry_flags]      `EntryFlags`: 0 to 4
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
 //!   [u8 version]          `format_version`, in every entry
 //!   [u8 revoke]           1: the body ends with a revocation; else 0
@@ -125,8 +130,10 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// A revocation's record (24 bytes) is logged for a RESULT whose
 /// session byte names a user (16 bytes, not logged as such): such a
 /// RESULT has 31 bytes not logged, so its body fits the bound too.
-/// A worker's completion is a RESULT of the same layout. A
-/// dead-dispatch entry has no body, the root entry 16 bytes.
+/// The operation submitted for a worker's run answers with a RESULT of
+/// the same layout. An entry that ends a dispatch outside a transaction
+/// (`dead_dispatch`, `run_named_none`) has no body, the root entry 16
+/// bytes.
 ///
 /// A native handler is held to the same bound: its writes, as they
 /// are recorded (`WriteView.writes_size_max`, this size), and its
@@ -147,11 +154,28 @@ pub const body_max = protocol.frame_max;
 /// every entry a smaller one wrote.
 pub const entry_max = @sizeOf(EntryHeader) + body_max;
 
-/// Entry flags — distinguishes normal mutations from completion/dead-dispatch entries.
+/// The kind of an entry. Every kind but `normal` resolves the dispatch
+/// `completes_op`, `completes_index` names: the log says which way each
+/// dispatch ended, explicitly. `completion` and `completion_failure`
+/// are written in the transaction of the operation's writes
+/// (`prepare_completion`) and move the marker; `dead_dispatch` and
+/// `run_named_none` belong to no transaction (`append_dispatch_end`).
 pub const EntryFlags = enum(u8) {
-    normal = 0, // regular mutation (writes only, or writes + dispatches)
-    completion = 1, // completion entry (references dispatch via completes_op)
-    dead_dispatch = 2, // deadline expiry (references dispatch via completes_op)
+    /// A mutation: writes only, or writes and dispatches.
+    normal = 0,
+    /// The operation a worker's run named committed.
+    completion = 1,
+    /// Neither the named operation nor the failure operation committed.
+    dead_dispatch = 2,
+    /// The run returned having named no operation.
+    run_named_none = 3,
+    /// The worker's failure operation committed.
+    completion_failure = 4,
+
+    /// Written in the transaction of an operation's writes.
+    pub fn in_transaction(flags: EntryFlags) bool {
+        return flags == .completion or flags == .completion_failure;
+    }
 };
 
 /// The layout of an entry: this header and the two body sections. It
@@ -184,10 +208,15 @@ pub const Recovery = struct {
     gaps: u32 = 0,
     gap_ops: u64 = 0,
     /// The database committed worker work whose entry is not in the
-    /// log: a dispatch that will not run again, or a completion whose
-    /// worker will. It cannot be rebuilt: what was dispatched is only
-    /// in the entry that is missing.
+    /// log: a dispatch that will not run, or the operation that ended a
+    /// dispatch, which then ends again (`no_answer`). It cannot be
+    /// rebuilt: what was dispatched is only in the entry that is
+    /// missing.
     marker_missing: bool = false,
+    /// Entries that resolve a dispatch that no entry before them left
+    /// unresolved: resolved already (I1: a dispatch is resolved once),
+    /// or skipped by recovery (not a worker of this project, no room).
+    resolves_unmatched: u32 = 0,
     /// Bytes moved from the end of the log to a file of their own.
     aside_bytes: u64 = 0,
     /// The first entry moved, when the tail began with a worker entry
@@ -261,7 +290,8 @@ pub const EntryHeader = extern struct {
     version: u8 = format_version, // 1 byte, @66
     /// 1: the handle revoked a user's sessions, and the body ends with
     /// the revocation (`revocations.record_size`); 0 otherwise. Only a
-    /// normal or completion entry has one. Read from disk as a number.
+    /// normal entry, or one in an operation's transaction, has one. Read
+    /// from disk as a number.
     revoke: u8 = 0, // 1 byte, @67
     /// Zero. Room for the header to grow without moving a field.
     reserved: [12]u8 = [_]u8{0} ** 12, // 12 bytes, @68
@@ -277,18 +307,23 @@ pub const EntryHeader = extern struct {
         assert(stdx.no_padding(EntryHeader));
     }
 
-    /// The dispatch a completion or dead-dispatch entry resolves.
+    /// The dispatch an entry of any kind but `normal` resolves.
     pub fn completes(self: *const EntryHeader) pd.DispatchId {
         assert(self.entry_flags != .normal);
         return .{ .op = self.completes_op, .index = self.completes_index };
     }
 
-    /// The entry dispatches or completes a worker: the kind whose
-    /// transaction moves the marker. Read from disk too, so the flag
-    /// is compared as a number.
+    /// The entry dispatches a worker, or ends a dispatch in its
+    /// operation's transaction: the kinds whose transaction moves the
+    /// marker. The two kinds that end a dispatch outside a transaction
+    /// do not: the database knows nothing of them, so recovery must not
+    /// hold one past the marker to be uncommitted. Read from disk too,
+    /// so the flag is compared as a number.
     pub fn worker_related(self: *const EntryHeader) bool {
         if (self.dispatch_count > 0) return true;
-        return @intFromEnum(self.entry_flags) == @intFromEnum(EntryFlags.completion);
+        const flags = @intFromEnum(self.entry_flags);
+        return flags == @intFromEnum(EntryFlags.completion) or
+            flags == @intFromEnum(EntryFlags.completion_failure);
     }
 
     /// The body's writes and dispatches: the body without the
@@ -643,6 +678,7 @@ pub fn WalType(comptime Operation: type) type {
                 .gaps = scan.gaps,
                 .gap_ops = scan.gap_ops,
                 .aside_bytes = file_size - scan.end,
+                .resolves_unmatched = scan.resolves_unmatched,
             };
         }
 
@@ -787,6 +823,7 @@ pub fn WalType(comptime Operation: type) type {
                 .entries = scan.entries,
                 .gaps = scan.gaps,
                 .gap_ops = scan.gap_ops,
+                .resolves_unmatched = scan.resolves_unmatched,
             };
             if (scan.end < file_size) {
                 try set_aside(path, scan.end, file_size, set_aside_steps.len);
@@ -806,8 +843,9 @@ pub fn WalType(comptime Operation: type) type {
             assert(marker_op > 0);
             log.mark.warn("the database committed worker work at op {d} that the log does " ++
                 "not hold (the log's last entry is op {d}). What is missing cannot be " ++
-                "rebuilt: a worker dispatched there will not run, and a worker whose end " ++
-                "was recorded there runs again. Look for rows left in a waiting state", .{
+                "rebuilt: a worker dispatched there will not run, and a dispatch whose end " ++
+                "was recorded there ends again, with no answer. Look for rows left in a " ++
+                "waiting state", .{
                 marker_op,
                 op_last,
             });
@@ -859,6 +897,8 @@ pub fn WalType(comptime Operation: type) type {
             marker_conflict: bool = false,
             /// The worker entry past the marker that ended the scan.
             uncommitted_op: u64 = 0,
+            /// `Recovery.resolves_unmatched`.
+            resolves_unmatched: u32 = 0,
         };
 
         /// Forward-scan the entries after the root: checksums, the
@@ -904,7 +944,9 @@ pub fn WalType(comptime Operation: type) type {
                 }
                 if (hdr.op != scan.op_last + 1) scan_gap(&scan, hdr.op);
                 if (pending) |idx| {
-                    recover_dispatches(idx, hdr, recovery_buffer[0..hdr.entry_len]);
+                    if (!recover_dispatches(idx, hdr, recovery_buffer[0..hdr.entry_len])) {
+                        scan.resolves_unmatched += 1;
+                    }
                 }
 
                 scan.checksum_last = hdr.checksum;
@@ -1111,43 +1153,70 @@ pub fn WalType(comptime Operation: type) type {
             try std.posix.fsync(fd);
         }
 
-        /// Parse dispatch/completion/dead entries and update the pending index.
-        /// Called during init() recovery scan for each valid entry.
+        /// Update the pending index from one entry: a normal entry adds
+        /// its dispatches; the other four resolve the dispatch they
+        /// name, and the two written in an operation's transaction add
+        /// that operation's dispatches too. Called by the recovery scan
+        /// for each entry kept. False when the entry resolves a
+        /// dispatch the index does not hold (`resolves_unmatched`, I1).
         fn recover_dispatches(
             idx: *PendingIndex,
             hdr: *const EntryHeader,
             entry_data: []const u8,
-        ) void {
+        ) bool {
             assert(entry_data.len == hdr.entry_len);
             assert(entry_data.len >= @sizeOf(EntryHeader));
             // Switch on raw u8 — entry_flags is read from disk (untrusted).
-            // Exhaustive enum switch would be UB on corrupt values outside 0/1/2.
-            switch (@intFromEnum(hdr.entry_flags)) {
+            // An exhaustive enum switch would be UB on a corrupt value.
+            const flags = @intFromEnum(hdr.entry_flags);
+            switch (flags) {
                 @intFromEnum(EntryFlags.normal) => {
                     recover_entry_dispatches(idx, hdr, entry_data);
+                    return true;
                 },
-                @intFromEnum(EntryFlags.completion) => {
-                    const completes = recover_completes(hdr) orelse return;
-                    idx.resolve(completes, .completed);
-                    // A completion handler may have dispatched the next
-                    // worker: its entry carries dispatches of its own.
+                @intFromEnum(EntryFlags.completion),
+                @intFromEnum(EntryFlags.completion_failure),
+                => {
+                    const completes = recover_completes(hdr) orelse return true;
+                    const matched = recover_resolve(idx, hdr, completes);
+                    // The operation may have dispatched the next worker:
+                    // its entry carries dispatches of its own.
                     recover_entry_dispatches(idx, hdr, entry_data);
+                    return matched;
                 },
-                @intFromEnum(EntryFlags.dead_dispatch) => {
-                    const completes = recover_completes(hdr) orelse return;
-                    idx.resolve(completes, .dead);
+                @intFromEnum(EntryFlags.dead_dispatch),
+                @intFromEnum(EntryFlags.run_named_none),
+                => {
+                    const completes = recover_completes(hdr) orelse return true;
+                    return recover_resolve(idx, hdr, completes);
                 },
                 else => {
-                    log.warn(
-                        "unknown entry_flags={d} at op={d}, skipping",
-                        .{ @intFromEnum(hdr.entry_flags), hdr.op },
-                    );
-                    return;
+                    log.warn("unknown entry_flags={d} at op={d}, skipping", .{ flags, hdr.op });
+                    return true;
                 },
             }
         }
 
-        /// The dispatch a completion or dead-dispatch entry resolves, or
+        /// Resolve the dispatch an entry names. False, with a warning,
+        /// when no unresolved dispatch has its id.
+        fn recover_resolve(
+            idx: *PendingIndex,
+            hdr: *const EntryHeader,
+            completes: pd.DispatchId,
+        ) bool {
+            assert(completes.valid());
+            assert(completes.op < hdr.op);
+            if (idx.resolve_recovered(completes)) return true;
+            log.warn("recovery: op={d} resolves dispatch op={d} index={d}, which is not " ++
+                "unresolved (resolved before, or skipped)", .{
+                hdr.op,
+                completes.op,
+                completes.index,
+            });
+            return false;
+        }
+
+        /// The dispatch an entry of any kind but `normal` resolves, or
         /// null (with a warning) when the entry names none that can
         /// exist: read from disk, so checked and not asserted.
         fn recover_completes(hdr: *const EntryHeader) ?pd.DispatchId {
@@ -1283,9 +1352,11 @@ pub fn WalType(comptime Operation: type) type {
             wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
 
-        /// Assemble a completion entry: a worker's completion handler
-        /// ran. Carries its writes, the dispatches it made, and the
-        /// dispatch it ends. It is written by `commit_prepared`.
+        /// Assemble the entry of an operation submitted for a worker's
+        /// run: the operation it named (`completion`), or its failure
+        /// operation (`completion_failure`). Carries the writes, the
+        /// dispatches it made, and the dispatch it ends. It is written
+        /// by `commit_prepared`.
         pub fn prepare_completion(
             wal: *Wal,
             operation: Operation,
@@ -1295,10 +1366,12 @@ pub fn WalType(comptime Operation: type) type {
             dispatches_data: []const u8,
             dispatch_count: u8,
             completes: pd.DispatchId,
+            flags: EntryFlags,
             revoke: ?revocations.Cutoff,
             buf: []u8,
         ) void {
             assert(operation.is_mutation());
+            assert(flags.in_transaction());
             assert(completes.valid());
             assert(completes.op < wal.op);
             assert(dispatch_count <= constants.dispatches_per_handle_max);
@@ -1313,7 +1386,7 @@ pub fn WalType(comptime Operation: type) type {
                 .operation = @intFromEnum(operation),
                 .write_count = write_count,
                 .dispatch_count = dispatch_count,
-                .entry_flags = .completion,
+                .entry_flags = flags,
             };
             wal.entry_prepare(&hdr, writes_data, dispatches_data, revoke, buf);
         }
@@ -1366,16 +1439,21 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.op_uncommitted == 0);
         }
 
-        /// Append a dead-dispatch entry — marks a dispatch resolved-dead
-        /// (deadline). It belongs to no transaction and does not move
-        /// the marker: the database knows nothing of it.
-        pub fn append_dead_dispatch(
+        /// Append the entry that ends a dispatch outside a transaction:
+        /// its run named no operation (`run_named_none`), or neither the
+        /// named nor the failure operation committed (`dead_dispatch`).
+        /// It belongs to no transaction and does not move the marker:
+        /// the database knows nothing of it.
+        pub fn append_dispatch_end(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
             completes: pd.DispatchId,
+            flags: EntryFlags,
             buf: []u8,
         ) void {
+            assert(flags == .dead_dispatch or flags == .run_named_none);
+            assert(!flags.in_transaction());
             assert(completes.valid());
             assert(completes.op < wal.op);
             var hdr = EntryHeader{
@@ -1389,7 +1467,7 @@ pub fn WalType(comptime Operation: type) type {
                 .operation = @intFromEnum(operation),
                 .write_count = 0,
                 .dispatch_count = 0,
-                .entry_flags = .dead_dispatch,
+                .entry_flags = flags,
             };
             wal.entry_prepare(&hdr, "", "", null, buf);
             assert(!wal.prepared.?.worker);
@@ -1410,7 +1488,7 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.prepared == null);
             assert(hdr.revoke == 0);
             if (revoke) |cutoff| {
-                assert(hdr.entry_flags != .dead_dispatch);
+                assert(hdr.entry_flags == .normal or hdr.entry_flags.in_transaction());
                 assert(cutoff.user != 0);
                 assert(cutoff.before_ms > 0);
                 hdr.revoke = 1;

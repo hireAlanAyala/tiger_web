@@ -74,23 +74,29 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// or `rerouted`.
             route_requested: bool = false,
 
-            /// Worker completion: WAL op of the dispatch this slot
-            /// completes. 0 = normal HTTP request. Non-zero = worker
-            /// completion: `commit_execute_writes` records a WAL
-            /// completion entry and resolves the pending index.
+            /// A submitted operation: the log op of the dispatch whose
+            /// end this slot runs the operation for. 0: not one.
+            /// `commit_execute_writes` writes its terminal entry
+            /// (`wal.EntryFlags.completion` or `completion_failure`) and
+            /// resolves the dispatch.
             worker_completes_op: u64 = 0,
             /// With `worker_completes_op`: which of that entry's
             /// dispatches (`worker_completes`).
             worker_completes_index: u8 = 0,
-            /// Worker completion: the worker entry that holds the result
-            /// this slot's handler was given, until that is decided:
-            /// released when the completion commits, delivered again or
-            /// given up as dead when it does not (`pipeline_reset`).
-            worker_entry: ?u8 = null,
-            /// Worker completion: which delivery of the worker's outcome
-            /// this is, from 1: its attempt in a failure record, kept
-            /// after `worker_entry` is let go.
-            worker_delivery: u8 = 0,
+            /// A submitted operation whose writes committed, and with
+            /// them its dispatch's terminal entry: a reset after it ends
+            /// nothing (`pipeline_reset`).
+            worker_committed: bool = false,
+            /// A submitted operation that is the worker's failure
+            /// operation (its terminal entry is `completion_failure`),
+            /// not the one the run named.
+            worker_failure: bool = false,
+            /// A submitted operation: which of the dispatch's two
+            /// submissions this is, 1 (what the run named, or the
+            /// failure operation when the run named none) or 2 (the
+            /// failure operation after the named one did not commit):
+            /// its attempt in a failure record.
+            worker_attempt: u8 = 0,
 
             /// The ticks from the slot's last CALL being sent to its
             /// answer arriving (`Failures.call_answered`), or to the
@@ -225,11 +231,16 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// number, and answers false: the RESULT is refused whole.
         /// What passes is trusted when it runs
         /// (`commit_execute_route_prefetch`).
-        fn declarations_check(op: App.Operation, data: []const u8, reference: u128) bool {
+        fn declarations_check(
+            op: App.Operation,
+            data: []const u8,
+            reference: u128,
+            comptime call_name: []const u8,
+        ) bool {
             const proto = @import("protocol.zig");
             if (data.len > proto.declarations_max) {
                 log.mark.warn("ref={x:0>32}: " ++
-                    "route_prefetch: declarations of .{s} are {d} bytes, limit {d}", .{
+                    call_name ++ ": declarations of .{s} are {d} bytes, limit {d}", .{
                     reference,
                     @tagName(op),
                     data.len,
@@ -239,13 +250,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             if (data.len == 0) {
                 log.mark.warn("ref={x:0>32}: " ++
-                    "route_prefetch: .{s} has no query count", .{ reference, @tagName(op) });
+                    call_name ++ ": .{s} has no query count", .{ reference, @tagName(op) });
                 return false;
             }
             const query_count = data[0];
             if (query_count > proto.queries_max) {
                 log.mark.warn("ref={x:0>32}: " ++
-                    "route_prefetch: .{s} declares {d} queries, limit {d}", .{
+                    call_name ++ ": .{s} declares {d} queries, limit {d}", .{
                     reference,
                     @tagName(op),
                     query_count,
@@ -260,7 +271,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const declaration = parse_prefetch_declaration(data, &pos) catch |err| {
                     switch (err) {
                         error.Malformed => log.mark.warn("ref={x:0>32}: " ++
-                            "route_prefetch: .{s} query {d}: " ++
+                            call_name ++ ": .{s} query {d}: " ++
                             "declaration malformed at byte {d} of {d}", .{
                             reference,
                             @tagName(op),
@@ -269,11 +280,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
                             data.len,
                         }),
                         error.SqlEmpty => log.mark.warn("ref={x:0>32}: " ++
-                            "route_prefetch: .{s} query {d}: " ++
+                            call_name ++ ": .{s} query {d}: " ++
                             "has no SQL", .{ reference, @tagName(op), index + 1 }),
                         // A declaration's SQL length is after its mode.
                         error.SqlTooLong => log.mark.warn("ref={x:0>32}: " ++
-                            "route_prefetch: .{s} query {d}: " ++
+                            call_name ++ ": .{s} query {d}: " ++
                             "SQL of {d} bytes, limit {d}", .{
                             reference,
                             @tagName(op),
@@ -287,7 +298,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 mode.* = declaration.mode;
             }
             assert(pos <= data.len);
-            return declarations_keys_check(op, data, pos, modes[0..query_count], reference);
+            return declarations_keys_check(
+                op,
+                data,
+                pos,
+                modes[0..query_count],
+                reference,
+                call_name,
+            );
         }
 
         /// The keys of a two-trip prefetch's declarations, from `start`:
@@ -305,12 +323,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             start: usize,
             modes: []const @import("protocol.zig").QueryMode,
             reference: u128,
+            comptime call_name: []const u8,
         ) bool {
             assert(start <= data.len);
             assert(modes.len <= @import("protocol.zig").queries_max);
             if (start == data.len or data[start] != modes.len) {
                 log.mark.warn("ref={x:0>32}: " ++
-                    "route_prefetch: .{s} names {d} keys for {d} queries", .{
+                    call_name ++ ": .{s} names {d} keys for {d} queries", .{
                     reference,
                     @tagName(op),
                     if (start == data.len) 0 else data[start],
@@ -323,14 +342,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const key_len: usize = if (pos < data.len) data[pos] else 0;
                 if (pos + 1 + key_len + 1 > data.len) {
                     log.mark.warn("ref={x:0>32}: " ++
-                        "route_prefetch: .{s} key {d}: keys cut short at byte " ++
+                        call_name ++ ": .{s} key {d}: keys cut short at byte " ++
                         "{d} of {d}", .{ reference, @tagName(op), index + 1, pos, data.len });
                     return false;
                 }
                 pos += 1 + key_len;
                 if (data[pos] != @intFromEnum(mode)) {
                     log.mark.warn("ref={x:0>32}: " ++
-                        "route_prefetch: .{s} key {d}: mode {d}, its query's {d}", .{
+                        call_name ++ ": .{s} key {d}: mode {d}, its query's {d}", .{
                         reference,
                         @tagName(op),
                         index + 1,
@@ -343,7 +362,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             assert(pos <= data.len);
             if (pos != data.len) {
-                log.mark.warn("ref={x:0>32}: route_prefetch: .{s}: {d} bytes after the keys", .{
+                log.mark.warn("ref={x:0>32}: " ++ call_name ++
+                    ": .{s}: {d} bytes after the keys", .{
                     reference,
                     @tagName(op),
                     data.len - pos,
@@ -469,7 +489,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// the user id after it when it names one
         /// (`protocol.SessionByte`). Refused: a byte that is none of
         /// them, an id of zero, and any change but a plain revoke from a
-        /// worker's completion or a cron's run, which have no browser.
+        /// submitted operation or a cron's run, which have no browser.
         /// A revoke from a read operation is refused with its writes
         /// (`parse_handle_answer`).
         fn parse_session_into_slot(
@@ -511,7 +531,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const no_browser = slot.worker_completes_op != 0 or App.is_cron(slot.operation);
                 if (no_browser) {
                     log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} changes a " ++
-                        "session, and has no browser (a worker's completion or a cron)", .{
+                        "session, and has no browser (submitted by a worker, or a cron)", .{
                         reference,
                         @tagName(slot.operation),
                     });
@@ -670,7 +690,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     });
                     return error.Violation;
                 };
-                if (pd.completion_operation(App.Operation, parsed.name) == null) {
+                if (pd.worker_operation(App.Operation, parsed.name) == null) {
                     log.mark.warn("ref={x:0>32}: " ++
                         "sidecar: handle RESULT refused: .{s} dispatches '{s}', " ++
                         "which names no worker of this project", .{
@@ -721,10 +741,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 });
                 return .violation;
             }
-            // A worker's handle completes the worker, given its result:
-            // no request runs it. The build refuses a route on one, and
-            // the SDK a route table that names one (`registryCheck` in
-            // dispatch.ts).
+            // A worker is one function, run in a worker process: it has
+            // no handle, and no request runs it. The build refuses a
+            // route on one, and the SDK a route table that names one
+            // (`registryCheck` in dispatch.ts).
             if (op.is_worker()) {
                 log.mark.warn("ref={x:0>32}: " ++
                     "route_prefetch: route result names .{s}, a worker's operation", .{
@@ -772,12 +792,43 @@ pub fn SidecarAnswerType(comptime App: type) type {
             pos += body_len;
             message.* = msg;
 
-            // The declarations (queries and keys), checked whole before
-            // the request waits for the mutation turn or runs a query:
-            // refused, not cut, when they are over a limit or are not
-            // declarations.
-            const declarations = data[pos..];
-            if (!declarations_check(op, declarations, reference)) return .violation;
+            if (!declarations_take(slot, op, data[pos..], reference, "route_prefetch")) {
+                return .violation;
+            }
+            slot.is_mutation = op.is_mutation();
+            return null;
+        }
+
+        /// A submitted operation's prefetch RESULT (the
+        /// `submitted_prefetch` CALL's): its declarations, whole, in
+        /// the layout a route result's have after the body. Null when
+        /// taken (`declarations_buf`, `declarations_len` set); the
+        /// slot's operation, id and body are the server's, set when it
+        /// sent the CALL (`Workers.submitted_start`).
+        pub fn parse_submitted_prefetch(slot: *Slot, data: []const u8, reference: u128) ?Refusal {
+            assert(reference != 0);
+            assert(slot.worker_completes_op != 0);
+            assert(slot.is_mutation);
+            assert(slot.operation != .root);
+            if (!declarations_take(slot, slot.operation, data, reference, "submitted_prefetch")) {
+                return .violation;
+            }
+            return null;
+        }
+
+        /// The declarations (queries and keys), checked whole before
+        /// the operation waits for the mutation turn or runs a query,
+        /// and copied into the slot: false, with a warning, when they
+        /// are over a limit or are not declarations (refused, not cut).
+        fn declarations_take(
+            slot: *Slot,
+            op: App.Operation,
+            declarations: []const u8,
+            reference: u128,
+            comptime call_name: []const u8,
+        ) bool {
+            assert(op != .root);
+            if (!declarations_check(op, declarations, reference, call_name)) return false;
             const declarations_buf = &slot.declarations_buf;
             assert(declarations.len <= declarations_buf.len);
             stdx.copy_disjoint(
@@ -787,9 +838,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 declarations,
             );
             slot.declarations_len = @intCast(declarations.len);
-
-            slot.is_mutation = op.is_mutation();
-            return null;
+            return true;
         }
     };
 }

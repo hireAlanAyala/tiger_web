@@ -141,8 +141,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// in the pending index (`dispatch_id`).
             dispatch_op: u64 = 0,
             dispatch_index: u8 = 0,
-            /// The sidecar process the worker was given to
-            /// (`SlotHeader.owner`). Kept after the run is over.
+            /// The worker process the run was given to
+            /// (`SlotHeader.owner`). Kept after the run is over, until
+            /// the entry is free: a process with an entry that is not
+            /// free is not idle (`idle`, I7).
             owner: u64 = 0,
             /// The server's tick count when the CALL was sent: the
             /// run's timeout counts from it.
@@ -153,17 +155,18 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// record says the run took (`failure_record.Duration`).
             answered_tick: u32 = 0,
             /// The worker's timeout, in ticks: its operation's, given
-            /// by the server with the CALL (`dispatch`). The run is
-            /// ended when it passes (`expire_past_deadline`).
+            /// by the server with the CALL (`dispatch`). Past it the
+            /// caller ends the run (`expire_past_deadline`, `stop`).
             timeout_ticks: u32 = 0,
-            /// How it ended. `no_answer`: no answer by the deadline,
-            /// or before its process ended its last run.
-            outcome: protocol.WorkerOutcome = .returned,
+            /// What the RESULT said, when `completed` with
+            /// `run_failure` none or threw: `protocol.WorkerResult`,
+            /// whose slices are copied here (`result_data`).
+            result_kind: ResultKind = .none,
+            result_operation: protocol.OperationValue = 0,
+            result_id: u128 = 0,
+            /// A named operation's data, or the text the worker threw.
             result_data: [constants.worker_result_max]u8 = undefined,
-            result_len: usize = 0,
-            /// How many times the result was handed to the completion
-            /// handler (`deliver`).
-            deliveries: u8 = 0,
+            result_len: u16 = 0,
             /// How many queries the worker has been answered.
             queries: u8 = 0,
             /// The run's reference (`failure_record.zig`), in its log
@@ -171,19 +174,32 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// server once the CALL is out (`Server.Workers`). Each run
             /// has its own; in memory only, never in the log or a frame.
             reference: u128 = 0,
-            /// Why the run failed, when `outcome` is `failed`: the
-            /// server's refusals here are told apart from the worker's
-            /// own failure, whose text is its result.
+            /// Why the run failed: the server's refusals here are told
+            /// apart from the worker's own failure, whose text is its
+            /// result.
             run_failure: RunFailure = .none,
+            /// When `stopping`: the tick `stop` was called and the
+            /// grace the process has to answer. `stop_grace_ticks` is
+            /// not zero exactly when `stopping`; the two are kept apart
+            /// (not one deadline) so the comparison wraps as the tick
+            /// count does.
+            stop_tick: u32 = 0,
+            stop_grace_ticks: u32 = 0,
+            /// The grace passed and the server was asked to kill the
+            /// process (`stop_overdue`): once (I9).
+            kill_asked: bool = false,
+
+            pub const ResultKind = enum(u8) { none, named, threw };
 
             pub const RunFailure = enum(u8) {
                 none,
                 /// The worker answered with the failure flag.
                 threw,
-                /// Its result was over `constants.worker_result_max`.
-                result_too_large,
                 /// It asked more than `constants.worker_queries_max`.
                 queries_too_many,
+                /// Its RESULT is not a worker's
+                /// (`protocol.parse_worker_result` refused it).
+                answer_malformed,
             };
 
             pub fn dispatch_id(entry: *const Entry) DispatchId {
@@ -191,18 +207,26 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 return .{ .op = entry.dispatch_op, .index = entry.dispatch_index };
             }
 
+            pub fn result_data_slice(entry: *const Entry) []const u8 {
+                assert(entry.state == .completed);
+                assert(entry.result_len <= constants.worker_result_max);
+                return entry.result_data[0..entry.result_len];
+            }
+
             pub const State = enum(u8) {
                 free = 0,
                 /// The CALL is out; the worker has not answered.
                 in_flight = 1,
-                /// The worker answered, or its deadline passed. The
-                /// result waits here, the only copy, for a completion
-                /// handler to take it.
+                /// The worker answered (or failed in a way this side
+                /// sees: `run_failure`). The answer waits here for the
+                /// server to take it (`take_completed`, `release`).
                 completed = 2,
-                /// The result is with a completion handler that has
-                /// not committed yet. From here: `release` when it
-                /// commits, `redeliver` when it does not.
-                delivering = 3,
+                /// The run is over without an answer (its deadline):
+                /// the slot no longer names the process, and the entry
+                /// waits for the process to say it is free (an answer,
+                /// not read), its close, or its kill. Never given to
+                /// another dispatch until then.
+                stopping = 3,
             };
         };
 
@@ -383,27 +407,35 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.next_request_id += 1;
         }
 
-        /// Poll all in-flight slots for RESULT or QUERY frames from the sidecar.
-        /// RESULT terminates the exchange (entry → completed).
-        /// QUERY executes SQL and writes QUERY_RESULT (entry stays in_flight).
-        /// `tick` is the server's tick count, for `Entry.answered_tick`.
+        /// Poll the slots for frames from worker processes. For an
+        /// `in_flight` entry: a RESULT ends the exchange (entry →
+        /// `completed`); a QUERY is run and answered (entry stays
+        /// `in_flight`). For a `stopping` entry, an answer only says
+        /// that the process is free: the entry is released and nothing
+        /// in the slot is read (I8). `tick` is the server's tick count,
+        /// for `Entry.answered_tick`.
         pub fn poll_completions(self: *WorkerDispatch, storage: anytype, tick: u32) void {
             const region = self.region orelse return;
 
             for (&self.entries, 0..) |*entry, i| {
-                if (entry.state != .in_flight) continue;
+                if (entry.state != .in_flight and entry.state != .stopping) continue;
 
-                // In-flight entries must have a non-zero server_seq.
+                // An active entry has had a CALL: a non-zero server_seq.
                 assert(self.server_seqs[i] > 0);
 
                 const slot = &region.slots[i];
                 const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
                 if (sidecar_seq < self.server_seqs[i]) continue;
 
+                if (entry.state == .stopping) {
+                    self.stop_answered(entry, slot);
+                    continue;
+                }
+
                 const bytes = validate_response(slot) orelse continue;
                 // Anything but a RESULT or a QUERY for this dispatch is
                 // not an answer to it: ignored, and the deadline ends
-                // the dispatch if no answer comes.
+                // the run if no answer comes.
                 const frame = protocol.parse_sidecar_frame(bytes) orelse continue;
                 if (frame.request_id != entry.request_id) continue;
                 switch (frame.tag) {
@@ -412,10 +444,33 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
                 }
                 if (entry.state != .in_flight) {
+                    assert(entry.state == .completed);
                     entry.answered_tick = tick;
                     withdraw(slot);
                 }
             }
+        }
+
+        /// A `stopping` entry's process has written to the slot since
+        /// the last frame the server sent. The answer of a stopped run
+        /// is empty (`response_len` 0): the process has settled the
+        /// run's function and runs nothing, so the entry is freed.
+        /// Only the length is looked at, never the bytes: a non-empty
+        /// answer is a frame the process wrote before the stop (a
+        /// QUERY the server did not read in time, or a RESULT that
+        /// came after the deadline) and the process may still be in
+        /// the run (waiting for that QUERY's answer); it is waited on
+        /// until it writes the empty answer, its connection closes, or
+        /// the grace passes and it is killed.
+        fn stop_answered(self: *WorkerDispatch, entry: *Entry, slot: *const SlotPair) void {
+            assert(entry.state == .stopping);
+            assert(entry.stop_grace_ticks > 0);
+            if (@atomicLoad(u32, &slot.header.response_len, .acquire) != 0) return;
+            log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process is free", .{
+                entry.reference,
+                self.entry_index(entry),
+            });
+            self.release(entry);
         }
 
         /// The worker's run in this slot is over: no process is to run
@@ -429,47 +484,71 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u64, &slot.header.owner, 0, .release);
         }
 
-        /// The first worker that is running in the process `owner`, or
-        /// null. For the server to decide what becomes of each when
-        /// that process has ended: `run_again` or `end_dead`, either of
-        /// which takes it out of this search.
-        pub fn in_flight_owned_by(self: *WorkerDispatch, owner: u64) ?*Entry {
-            assert(owner != 0);
+        /// The run in `entry` is over without an answer (its deadline):
+        /// its process is told so by the slot no longer naming it, and
+        /// has `grace_ticks` to stop and say it is free. The entry keeps
+        /// its owner: the process is not idle until then (I7).
+        pub fn stop(self: *WorkerDispatch, entry: *Entry, tick: u32, grace_ticks: u32) void {
+            assert(entry.state == .in_flight);
+            assert(entry.owner != 0);
+            assert(grace_ticks > 0);
+            assert(!entry.kill_asked);
+            withdraw(&self.region.?.slots[self.entry_index(entry)]);
+            entry.state = .stopping;
+            entry.stop_tick = tick;
+            entry.stop_grace_ticks = grace_ticks;
+        }
+
+        /// The first `stopping` entry whose grace has passed and whose
+        /// process the server has not yet been asked to kill, or null.
+        /// It is marked asked: the kill is asked for once (I9). The
+        /// entry is freed when the killed process's connection closes
+        /// (`entry_of`).
+        pub fn stop_overdue(self: *WorkerDispatch, tick: u32) ?*Entry {
             for (&self.entries) |*entry| {
-                if (entry.state == .in_flight and entry.owner == owner) return entry;
+                if (entry.state != .stopping) continue;
+                if (entry.kill_asked) continue;
+                assert(entry.stop_grace_ticks > 0);
+                if (tick -% entry.stop_tick < entry.stop_grace_ticks) continue;
+                assert(!entry.kill_asked);
+                entry.kill_asked = true;
+                return entry;
             }
             return null;
         }
 
-        /// How many workers are running in the process `owner`.
-        pub fn in_flight_count(self: *const WorkerDispatch, owner: u64) u8 {
+        /// The process `owner` holds no entry: no run is out to it, no
+        /// answer of its waits to be taken, and no run of its is being
+        /// stopped. A process runs one run at a time (I7).
+        pub fn idle(self: *const WorkerDispatch, owner: u64) bool {
             assert(owner != 0);
-            var count: u8 = 0;
             for (&self.entries) |*entry| {
-                if (entry.state == .in_flight and entry.owner == owner) count += 1;
+                if (entry.state != .free and entry.owner == owner) return false;
             }
-            return count;
+            return true;
         }
 
-        /// The worker's process ended and the worker is to be run
-        /// again: its slot is given back, and the dispatch is the
-        /// caller's to send out anew.
-        pub fn run_again(self: *WorkerDispatch, entry: *Entry) void {
-            assert(entry.state == .in_flight);
+        /// The entry whose run is out to the process `owner` and not
+        /// answered (`in_flight`), or being stopped (`stopping`), or
+        /// null. For the server to decide what becomes of it when that
+        /// process has ended (`Workers.workers_of_ended_process`), which
+        /// frees it. A `completed` entry is not one: its answer came,
+        /// and is taken as any other.
+        pub fn entry_of(self: *WorkerDispatch, owner: u64) ?*Entry {
+            assert(owner != 0);
+            for (&self.entries) |*entry| {
+                if (entry.owner != owner) continue;
+                if (entry.state == .in_flight or entry.state == .stopping) return entry;
+            }
+            return null;
+        }
+
+        /// The process of an `in_flight` entry ended: no answer will
+        /// come, and nothing is left to stop. The slot is given back.
+        pub fn end_lost(self: *WorkerDispatch, entry: *Entry) void {
+            assert(entry.state == .in_flight or entry.state == .stopping);
             withdraw(&self.region.?.slots[self.entry_index(entry)]);
             self.release(entry);
-        }
-
-        /// The worker's process ended and the worker is not run again:
-        /// it ends as one past its deadline does, with the outcome
-        /// `no_answer` and no result.
-        pub fn end_dead(self: *WorkerDispatch, entry: *Entry) void {
-            assert(entry.state == .in_flight);
-            assert(entry.deliveries == 0);
-            withdraw(&self.region.?.slots[self.entry_index(entry)]);
-            entry.outcome = .no_answer;
-            entry.result_len = 0;
-            entry.state = .completed;
         }
 
         /// Validate CRC and bounds on the response area. Returns the frame
@@ -483,41 +562,42 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return slot.response[0..response_length];
         }
 
-        /// Handle a RESULT — mark the entry completed with result data.
+        /// Handle a RESULT: the entry is `completed`, with what the
+        /// worker answered copied in. A RESULT that is not a worker's
+        /// (`protocol.parse_worker_result`) completes it too, failed:
+        /// an answer came, and it is not one the server can act on.
         fn handle_result(entry: *Entry, payload: []const u8) void {
             assert(entry.state == .in_flight);
-            const result = protocol.parse_result_payload(payload) orelse return;
-            const flag = std.meta.intToEnum(ResultFlag, @intFromEnum(result.flag)) catch return;
-
-            // A result that does not fit is not cut to size: half a
-            // document is not what the worker returned. The worker
-            // failed to return something its completion can be given.
-            if (result.data.len > constants.worker_result_max) {
-                log.warn("ref={x:0>32}: worker result is {d} bytes, the limit is {d}: " ++
-                    "taken as a failure", .{
-                    entry.reference,
-                    result.data.len,
-                    constants.worker_result_max,
-                });
-                entry.outcome = .failed;
-                entry.run_failure = .result_too_large;
-                entry.result_len = 0;
-                entry.state = .completed;
-                return;
-            }
-            entry.outcome = switch (flag) {
-                .success => .returned,
-                .failure => .failed,
-            };
-            if (flag == .failure) entry.run_failure = .threw;
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                entry.result_data[0..result.data.len],
-                result.data,
-            );
-            entry.result_len = @intCast(result.data.len);
+            assert(entry.result_len == 0);
             entry.state = .completed;
+            const result = protocol.parse_worker_result(payload) orelse {
+                log.warn("ref={x:0>32}: worker RESULT of {d} bytes is not a worker's " ++
+                    "answer: taken as a failure", .{ entry.reference, payload.len });
+                entry.run_failure = .answer_malformed;
+                return;
+            };
+            const data: []const u8 = switch (result) {
+                .none => "",
+                .named => |named| named.data,
+                .threw => |text| text,
+            };
+            // `parse_worker_result` refuses data over the limit.
+            assert(data.len <= constants.worker_result_max);
+            switch (result) {
+                .none => entry.result_kind = .none,
+                .named => |named| {
+                    assert(named.data.len > 0);
+                    entry.result_kind = .named;
+                    entry.result_operation = named.operation;
+                    entry.result_id = named.id;
+                },
+                .threw => {
+                    entry.result_kind = .threw;
+                    entry.run_failure = .threw;
+                },
+            }
+            stdx.copy_disjoint(.exact, u8, entry.result_data[0..data.len], data);
+            entry.result_len = @intCast(data.len);
         }
 
         /// Handle a QUERY frame — execute SQL, write QUERY_RESULT, bump seq.
@@ -582,7 +662,6 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             if (over_limit) {
-                entry.outcome = .failed;
                 entry.run_failure = .queries_too_many;
                 entry.result_len = 0;
                 entry.state = .completed;
@@ -597,6 +676,12 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// database. Not in `parse_query_payload`: a QUERY that does not
         /// parse is not answered at all, and this one is answered as
         /// any query that could not run.
+        ///
+        /// A `query` (one row) that has a second row fails: a worker's
+        /// reads are not one snapshot, and taking the first of several
+        /// rows would hide a question that has more than one answer.
+        /// The storage's `query` takes the first row and stops, so the
+        /// read is run as `query_all` and its count looked at.
         fn query_run(
             query: protocol.QueryPayload,
             slot_index: u8,
@@ -623,14 +708,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // Null when the database refuses the SQL, a value is over
             // `protocol.cell_value_max`, or the rows do not fit what a
             // QUERY_RESULT carries (`buffer`): never a part of them.
-            return storage.query_raw(
+            const rows = storage.query_raw(
                 query.sql,
                 query.params_buf,
                 query.param_count,
-                switch (query.mode) {
-                    .query => @as(QueryMode, .query),
-                    .query_all => @as(QueryMode, .query_all),
-                },
+                @as(QueryMode, .query_all),
                 buffer,
             ) orelse {
                 log.mark.warn("worker slot {d}: query failed, its rows given {d} bytes: " ++
@@ -640,6 +722,24 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 });
                 return null;
             };
+            if (query.mode == .query) {
+                const row_count = row_set_count(rows);
+                if (row_count > 1) {
+                    log.mark.warn("worker slot {d}: query for one row found {d}: " ++
+                        "answered as a failed query (read a list with queryAll)", .{
+                        slot_index,
+                        row_count,
+                    });
+                    return null;
+                }
+            }
+            return rows;
+        }
+
+        /// The number of rows in a row set the storage wrote.
+        fn row_set_count(rows: []const u8) u32 {
+            const header = protocol.read_row_set_header(rows, 0).?;
+            return protocol.read_row_count(rows, header.pos).?.count;
         }
 
         /// Return the first completed entry, or null.
@@ -650,43 +750,20 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// End the first in-flight entry whose run is past its own
-        /// timeout (its deadline), and return it, or null. It ends as
-        /// an answered one does, with the outcome `no_answer` and no
-        /// result: its completion handler runs, and an answer that comes later
-        /// finds nobody waiting. `current_tick` is the server's
-        /// monotonic tick count.
-        pub fn expire_past_deadline(self: *WorkerDispatch, current_tick: u32) ?*const Entry {
+        /// The first `in_flight` entry whose run is past its own
+        /// timeout (its deadline), or null. The caller ends the run
+        /// (`no_answer`) and stops it (`stop`), which takes it out of
+        /// this search: an answer that comes later is not read.
+        /// `current_tick` is the server's monotonic tick count.
+        pub fn expire_past_deadline(self: *WorkerDispatch, current_tick: u32) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
                 // Pair: `dispatch` set it, in range.
                 assert(entry.timeout_ticks > 0);
                 if (current_tick -% entry.dispatched_tick < entry.timeout_ticks) continue;
-                self.end_dead(entry);
                 return entry;
             }
             return null;
-        }
-
-        /// The result is handed to a completion handler. The entry keeps
-        /// it until that handler's writes are committed.
-        pub fn deliver(self: *WorkerDispatch, entry: *Entry) void {
-            assert(entry.state == .completed);
-            assert(entry.dispatch_op > 0);
-            assert(entry.deliveries < constants.worker_completion_deliveries_max);
-            assert(self.entry_index(entry) < max_entries);
-            entry.state = .delivering;
-            entry.deliveries += 1;
-        }
-
-        /// The completion handler did not commit: the result is to be
-        /// delivered again.
-        pub fn redeliver(self: *WorkerDispatch, entry: *Entry) void {
-            assert(entry.state == .delivering);
-            assert(entry.deliveries >= 1);
-            assert(entry.deliveries < constants.worker_completion_deliveries_max);
-            assert(self.entry_index(entry) < max_entries);
-            entry.state = .completed;
         }
 
         /// Release an entry back to free.
@@ -710,44 +787,46 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         pub fn invariants(self: *const WorkerDispatch) void {
-            var in_flight: u8 = 0;
-            var completed: u8 = 0;
             for (&self.entries, 0..) |*entry, i| {
-                if (entry.state == .in_flight) assert(entry.owner != 0);
-                switch (entry.state) {
-                    .free => {
-                        assert(entry.request_id == 0);
-                        assert(entry.dispatch_op == 0);
-                        assert(entry.queries == 0);
-                    },
-                    .in_flight => {
-                        assert(entry.request_id > 0);
-                        assert(entry.dispatch_op > 0);
-                        assert(entry.timeout_ticks > 0);
-                        assert(entry.timeout_ticks <= constants.worker_timeout_max_ticks);
-                        in_flight += 1;
-                        // No dispatch twice among active entries.
-                        for (self.entries[i + 1 ..]) |*other| {
-                            if (other.state == .free) continue;
-                            assert(!other.dispatch_id().eql(entry.dispatch_id()));
-                        }
-                    },
-                    .completed => {
-                        assert(entry.request_id > 0);
-                        assert(entry.dispatch_op > 0);
-                        assert(entry.deliveries < constants.worker_completion_deliveries_max);
-                        completed += 1;
-                    },
-                    .delivering => {
-                        assert(entry.request_id > 0);
-                        assert(entry.dispatch_op > 0);
-                        assert(entry.deliveries >= 1);
-                        assert(entry.deliveries <= constants.worker_completion_deliveries_max);
-                        completed += 1;
-                    },
+                if (entry.state == .free) {
+                    assert(entry.request_id == 0);
+                    assert(entry.dispatch_op == 0);
+                    assert(entry.owner == 0);
+                    assert(entry.queries == 0);
+                    assert(entry.result_len == 0);
+                    assert(entry.stop_grace_ticks == 0);
+                    assert(!entry.kill_asked);
+                    continue;
+                }
+                assert(entry.request_id > 0);
+                assert(entry.dispatch_op > 0);
+                assert(entry.owner != 0);
+                assert(entry.timeout_ticks > 0);
+                assert(entry.timeout_ticks <= constants.worker_timeout_max_ticks);
+                assert(entry.queries <= constants.worker_queries_max);
+                // `stop_grace_ticks` is set exactly when stopping.
+                assert((entry.state == .stopping) == (entry.stop_grace_ticks > 0));
+                if (entry.kill_asked) assert(entry.state == .stopping);
+                if (entry.state != .completed) {
+                    assert(entry.result_len == 0);
+                    assert(entry.run_failure == .none);
+                }
+                if (entry.state == .completed) {
+                    if (entry.result_kind == .named) {
+                        assert(entry.result_operation != 0);
+                        assert(entry.result_len > 0);
+                    }
+                    if (entry.result_kind == .none) assert(entry.result_len == 0);
+                    if (entry.result_kind == .threw) assert(entry.run_failure == .threw);
+                }
+                for (self.entries[i + 1 ..]) |*other| {
+                    if (other.state == .free) continue;
+                    // No dispatch twice among active entries.
+                    assert(!other.dispatch_id().eql(entry.dispatch_id()));
+                    // A process runs one run at a time (I7).
+                    assert(other.owner != entry.owner);
                 }
             }
-            assert(in_flight + completed <= max_entries);
         }
     };
 }
@@ -758,10 +837,16 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
 const testing = std.testing;
 
-/// The sidecar process these tests give their workers to.
+/// The worker processes these tests give their runs to.
 const test_owner: u64 = 0x51DE;
-/// The default timeout: what a worker that declares none is given.
-const test_timeout_ticks: u32 = constants.worker_timeout_default_ticks;
+const test_owner_other: u64 = 0x51DF;
+/// A worker's timeout, 30 seconds: any in range would do.
+const test_timeout_ticks: u32 = 3000;
+/// The grace a stopped run's process is given.
+const test_grace_ticks: u32 = 500;
+
+const TestDispatch = WorkerDispatchType(4);
+const State = TestDispatch.Entry.State;
 
 // Local DummyStorage for tests — can't import fuzz_lib.zig (outside module path).
 const DummyStorage = struct {
@@ -779,7 +864,7 @@ const DummyStorage = struct {
 };
 
 test "WorkerDispatch: create and deinit" {
-    var wd = WorkerDispatchType(4).init_test();
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     try testing.expect(wd.region != null);
@@ -799,7 +884,7 @@ test "WorkerDispatch: header init — slot_count and frame_max written after mem
 }
 
 test "WorkerDispatch: dispatch writes CALL to SHM" {
-    var wd = WorkerDispatchType(4).init_test();
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     const slot: u8 = 0;
@@ -813,14 +898,16 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
         test_timeout_ticks,
     );
 
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[slot].state);
+    try testing.expectEqual(State.in_flight, wd.entries[slot].state);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
     try testing.expectEqual(@as(u64, 1), wd.entries[slot].dispatch_op);
     try testing.expectEqual(@as(u32, 100), wd.entries[slot].dispatched_tick);
+    try testing.expectEqual(test_owner, wd.region.?.slots[slot].header.owner);
+    try testing.expect(!wd.idle(test_owner));
+    try testing.expect(wd.idle(test_owner_other));
 
     // Verify CALL frame in SHM.
-    const region = wd.region.?;
-    const request = region.slots[slot].request;
+    const request = wd.region.?.slots[slot].request;
     try testing.expectEqual(@as(u8, 0x10), request[0]); // call tag
     const request_id = std.mem.readInt(u64, request[1..9], .big);
     try testing.expectEqual(@as(u64, 1), request_id);
@@ -829,8 +916,8 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
     try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
 }
 
-test "WorkerDispatch: poll detects completion" {
-    var wd = WorkerDispatchType(4).init_test();
+test "WorkerDispatch: a RESULT naming an operation completes the run" {
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     wd.dispatch(
@@ -842,68 +929,64 @@ test "WorkerDispatch: poll detects completion" {
         200,
         test_timeout_ticks,
     );
+    simulate_named(&wd, 0, 1, 7, 0xAB, "{\"ok\":true}");
+    wd.poll_completions(&DummyStorage{}, 250);
 
-    // Simulate sidecar writing a RESULT.
-    simulate_result(&wd, 0, 1, .success, "result_data_123");
+    const entry = &wd.entries[0];
+    try testing.expectEqual(State.completed, entry.state);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.named, entry.result_kind);
+    try testing.expectEqual(@as(protocol.OperationValue, 7), entry.result_operation);
+    try testing.expectEqual(@as(u128, 0xAB), entry.result_id);
+    try testing.expectEqualSlices(u8, "{\"ok\":true}", entry.result_data_slice());
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.none, entry.run_failure);
+    try testing.expectEqual(@as(u32, 250), entry.answered_tick);
+    // The slot no longer names the process; the process is not idle
+    // until the answer is taken.
+    try testing.expectEqual(@as(u64, 0), wd.region.?.slots[0].header.owner);
+    try testing.expect(!wd.idle(test_owner));
+    wd.invariants();
 
-    wd.poll_completions(&DummyStorage{}, 0);
-
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
-    try testing.expectEqual(protocol.WorkerOutcome.returned, wd.entries[0].outcome);
-    try testing.expectEqualSlices(
-        u8,
-        "result_data_123",
-        wd.entries[0].result_data[0..wd.entries[0].result_len],
-    );
-}
-
-test "WorkerDispatch: take_completed returns entry" {
-    var wd = WorkerDispatchType(4).init_test();
-    defer wd.deinit_test();
-
-    // No completed entries yet.
-    try testing.expect(wd.take_completed() == null);
-
-    wd.dispatch(0, "worker_a", "", .{ .op = 10, .index = 0 }, test_owner, 300, test_timeout_ticks);
-    simulate_result(&wd, 0, 1, .success, "done");
-    wd.poll_completions(&DummyStorage{}, 0);
-
-    const entry = wd.take_completed();
-    try testing.expect(entry != null);
-    try testing.expectEqual(@as(u64, 10), entry.?.dispatch_op);
-
-    // Release and verify it's free.
-    wd.release(entry.?);
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.free, wd.entries[0].state);
+    try testing.expect(wd.take_completed().? == entry);
+    wd.release(entry);
+    try testing.expectEqual(State.free, wd.entries[0].state);
+    try testing.expect(wd.idle(test_owner));
     try testing.expectEqual(@as(?u8, 0), wd.acquire_slot());
+    wd.invariants();
 }
 
-test "WorkerDispatch: failure result" {
-    var wd = WorkerDispatchType(4).init_test();
+test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no worker's" {
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
-    wd.dispatch(
-        0,
-        "flaky_worker",
-        "",
-        .{ .op = 15, .index = 0 },
-        test_owner,
-        400,
-        test_timeout_ticks,
-    );
-    simulate_result(&wd, 0, 1, .failure, "error: timeout");
-    wd.poll_completions(&DummyStorage{}, 0);
+    wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, test_owner, 10, test_timeout_ticks);
+    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner_other, 10, test_timeout_ticks);
+    wd.dispatch(2, "c", "", .{ .op = 3, .index = 0 }, 0x5E00, 10, test_timeout_ticks);
 
-    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
-    try testing.expectEqualSlices(
-        u8,
-        "error: timeout",
-        wd.entries[0].result_data[0..wd.entries[0].result_len],
+    simulate_result(&wd, 0, 1, .success, &.{ 0, 0 }); // operation 0: none.
+    simulate_result(&wd, 1, 2, .failure, "error: card declined");
+    simulate_result(&wd, 2, 3, .success, &.{0}); // cut short.
+    wd.poll_completions(&DummyStorage{}, 20);
+    wd.invariants();
+
+    try testing.expectEqual(State.completed, wd.entries[0].state);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, wd.entries[0].result_kind);
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.none, wd.entries[0].run_failure);
+    try testing.expectEqual(@as(usize, 0), wd.entries[0].result_data_slice().len);
+
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.threw, wd.entries[1].result_kind);
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.threw, wd.entries[1].run_failure);
+    try testing.expectEqualSlices(u8, "error: card declined", wd.entries[1].result_data_slice());
+
+    try testing.expectEqual(State.completed, wd.entries[2].state);
+    try testing.expectEqual(
+        TestDispatch.Entry.RunFailure.answer_malformed,
+        wd.entries[2].run_failure,
     );
+    try testing.expectEqual(@as(usize, 0), wd.entries[2].result_data_slice().len);
 }
 
-test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answer is ignored" {
-    var wd = WorkerDispatchType(4).init_test();
+test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is read" {
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     wd.dispatch(
@@ -916,34 +999,80 @@ test "WorkerDispatch: a dispatch past its deadline ends as dead, and a late answ
         test_timeout_ticks,
     );
 
-    comptime assert(test_timeout_ticks == 3000);
-    try testing.expectEqual(test_timeout_ticks, wd.entries[0].timeout_ticks);
+    // Not past its deadline yet.
+    try testing.expect(wd.expire_past_deadline(100 + test_timeout_ticks - 1) == null);
+    try testing.expectEqual(State.in_flight, wd.entries[0].state);
 
-    // Not past deadline yet.
-    try testing.expect(wd.expire_past_deadline(3099) == null);
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
-
-    // Past deadline: it ends as an answered one does.
-    const expired = wd.expire_past_deadline(3100).?;
+    // Past it: returned, and still the caller's to stop.
+    const expired = wd.expire_past_deadline(100 + test_timeout_ticks).?;
     try testing.expectEqual(@as(u64, 20), expired.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.no_answer, expired.outcome);
-    try testing.expectEqual(@as(usize, 0), expired.result_len);
-    try testing.expect(wd.take_completed().? == expired);
-    // Once.
+    try testing.expectEqual(State.in_flight, expired.state);
+    wd.stop(expired, 100 + test_timeout_ticks, test_grace_ticks);
+    try testing.expectEqual(State.stopping, expired.state);
+    try testing.expectEqual(@as(u64, 0), wd.region.?.slots[0].header.owner);
     try testing.expect(wd.expire_past_deadline(9000) == null);
+    try testing.expect(wd.take_completed() == null);
+    // The slot is not given out, and the process is not idle.
+    try testing.expect(!wd.idle(test_owner));
+    try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
+    wd.invariants();
 
-    // The worker answers after all.
-    simulate_result(&wd, 0, 1, .success, "late");
-    wd.poll_completions(&DummyStorage{}, 0);
-    try testing.expectEqual(protocol.WorkerOutcome.no_answer, wd.entries[0].outcome);
-    try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
+    // The worker's RESULT comes after all: not read, and the process
+    // may still be in its run, so the entry waits.
+    simulate_named(&wd, 0, 1, 7, 1, "{}");
+    wd.poll_completions(&DummyStorage{}, 3200);
+    try testing.expectEqual(State.stopping, wd.entries[0].state);
+    try testing.expectEqual(@as(u16, 0), wd.entries[0].result_len);
+
+    // The process says it is free: the empty answer.
+    simulate_stopped_answer(&wd, 0);
+    wd.poll_completions(&DummyStorage{}, 3201);
+    try testing.expectEqual(State.free, wd.entries[0].state);
+    try testing.expect(wd.idle(test_owner));
+    try testing.expect(wd.stop_overdue(1_000_000) == null);
     wd.invariants();
 }
 
-test "WorkerDispatch: each dispatch is ended at its own timeout" {
-    // There was one deadline for every worker. Each now has its
-    // operation's, given with its CALL.
-    var wd = WorkerDispatchType(4).init_test();
+test "WorkerDispatch: a stopped run's process that does not answer is killed once" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    wd.dispatch(0, "stuck", "", .{ .op = 21, .index = 0 }, test_owner, 0, test_timeout_ticks);
+    const stop_tick = test_timeout_ticks;
+    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
+
+    try testing.expect(wd.stop_overdue(stop_tick + test_grace_ticks - 1) == null);
+    const overdue = wd.stop_overdue(stop_tick + test_grace_ticks).?;
+    try testing.expect(overdue.kill_asked);
+    try testing.expectEqual(test_owner, overdue.owner);
+    // Asked once (I9).
+    try testing.expect(wd.stop_overdue(stop_tick + 2 * test_grace_ticks) == null);
+    wd.invariants();
+
+    // Its connection closes: the entry is freed.
+    const lost = wd.entry_of(test_owner).?;
+    try testing.expect(lost == overdue);
+    wd.end_lost(lost);
+    try testing.expect(wd.entry_of(test_owner) == null);
+    try testing.expect(wd.idle(test_owner));
+    wd.invariants();
+}
+
+test "WorkerDispatch: a stop's grace is counted across the tick count's wrap" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    const start: u32 = std.math.maxInt(u32) - 100;
+    wd.dispatch(0, "late", "", .{ .op = 22, .index = 0 }, test_owner, start, test_timeout_ticks);
+    const stop_tick = start +% test_timeout_ticks;
+    try testing.expect(wd.expire_past_deadline(stop_tick -% 1) == null);
+    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
+    try testing.expect(wd.stop_overdue(stop_tick +% test_grace_ticks -% 1) == null);
+    try testing.expect(wd.stop_overdue(stop_tick +% test_grace_ticks) != null);
+}
+
+test "WorkerDispatch: each run is past its deadline at its own timeout" {
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     const timeout_short_ticks = constants.worker_timeout_min_ms / constants.tick_ms;
@@ -956,7 +1085,7 @@ test "WorkerDispatch: each dispatch is ended at its own timeout" {
         "short_job",
         "",
         .{ .op = 41, .index = 0 },
-        test_owner,
+        test_owner_other,
         200,
         timeout_short_ticks,
     );
@@ -965,42 +1094,51 @@ test "WorkerDispatch: each dispatch is ended at its own timeout" {
     try testing.expect(wd.expire_past_deadline(200 + timeout_short_ticks - 1) == null);
     const short = wd.expire_past_deadline(200 + timeout_short_ticks).?;
     try testing.expectEqual(@as(u64, 41), short.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.no_answer, short.outcome);
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
+    wd.stop(short, 200 + timeout_short_ticks, test_grace_ticks);
+    try testing.expectEqual(State.in_flight, wd.entries[0].state);
 
-    // Past the default and everything short of its own: still running.
-    try testing.expect(wd.expire_past_deadline(100 + test_timeout_ticks) == null);
+    // Everything short of its own: still running.
     try testing.expect(wd.expire_past_deadline(100 + timeout_long_ticks - 1) == null);
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
+    try testing.expectEqual(State.in_flight, wd.entries[0].state);
     const long = wd.expire_past_deadline(100 + timeout_long_ticks).?;
     try testing.expectEqual(@as(u64, 40), long.dispatch_op);
-    try testing.expectEqual(protocol.WorkerOutcome.no_answer, long.outcome);
+    wd.stop(long, 100 + timeout_long_ticks, test_grace_ticks);
     try testing.expect(wd.expire_past_deadline(100 + 2 * timeout_long_ticks) == null);
     wd.invariants();
 }
 
-/// Answers every query with a row set of no columns and no rows, and
-/// counts them.
+/// Answers every query with a row set of no columns and `rows` rows
+/// (a row of no columns writes nothing), and counts them.
 const CountingStorage = struct {
     pub const QueryMode = enum { query, query_all };
     calls: *u32,
+    rows: u32 = 0,
 
     pub fn query_raw(
         storage: *const CountingStorage,
         _: []const u8,
         _: []const u8,
         _: u8,
-        _: QueryMode,
+        mode: QueryMode,
         out: []u8,
     ) ?[]const u8 {
+        // The worker's reads ask for every row.
+        assert(mode == .query_all);
         storage.calls.* += 1;
-        @memset(out[0..6], 0); // column_count: u16, row_count: u32.
+        std.mem.writeInt(u16, out[0..2], 0, .big); // column_count.
+        std.mem.writeInt(u32, out[2..6], storage.rows, .big); // row_count.
         return out[0..6];
     }
 };
 
 /// Play the worker asking the database something.
-fn simulate_query(wd: anytype, slot_index: u8, request_id: u64, query_id: u16) void {
+fn simulate_query(
+    wd: anytype,
+    slot_index: u8,
+    request_id: u64,
+    query_id: u16,
+    mode: protocol.QueryMode,
+) void {
     const sql = "SELECT 1";
     const slot = &wd.region.?.slots[slot_index];
     var pos: usize = 0;
@@ -1014,7 +1152,7 @@ fn simulate_query(wd: anytype, slot_index: u8, request_id: u64, query_id: u16) v
     pos += 2;
     stdx.copy_disjoint(.exact, u8, slot.response[pos..][0..sql.len], sql);
     pos += sql.len;
-    slot.response[pos] = 0x00; // mode: one row.
+    slot.response[pos] = @intFromEnum(mode);
     slot.response[pos + 1] = 0; // param_count.
     pos += 2;
 
@@ -1025,7 +1163,7 @@ fn simulate_query(wd: anytype, slot_index: u8, request_id: u64, query_id: u16) v
 }
 
 test "WorkerDispatch: a worker's queries are answered up to the limit, and one more ends it" {
-    var wd = WorkerDispatchType(4).init_test();
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
     var calls: u32 = 0;
@@ -1045,11 +1183,11 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
 
     for (0..constants.worker_queries_max) |query| {
         const query_id: u16 = @intCast(query);
-        simulate_query(&wd, 0, request_id, query_id);
+        simulate_query(&wd, 0, request_id, query_id, .query);
         wd.poll_completions(&storage, 0);
 
         try testing.expectEqual(@as(u32, query_id) + 1, calls);
-        try testing.expectEqual(WorkerDispatchType(4).Entry.State.in_flight, wd.entries[0].state);
+        try testing.expectEqual(State.in_flight, wd.entries[0].state);
         // The answer: [tag][request_id][query_id][row set of 6 bytes].
         try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
         try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
@@ -1059,12 +1197,15 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
 
     // One more. The database is not asked; the worker is told its
     // query failed (no row set), and has failed.
-    simulate_query(&wd, 0, request_id, constants.worker_queries_max);
+    simulate_query(&wd, 0, request_id, constants.worker_queries_max, .query);
     wd.poll_completions(&storage, 0);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
-    try testing.expectEqual(WorkerDispatchType(4).Entry.State.completed, wd.entries[0].state);
-    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
-    try testing.expectEqual(@as(usize, 0), wd.entries[0].result_len);
+    try testing.expectEqual(State.completed, wd.entries[0].state);
+    try testing.expectEqual(
+        TestDispatch.Entry.RunFailure.queries_too_many,
+        wd.entries[0].run_failure,
+    );
+    try testing.expectEqual(@as(u16, 0), wd.entries[0].result_len);
     try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
     try testing.expectEqual(
         @as(u16, constants.worker_queries_max),
@@ -1072,28 +1213,67 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     );
 
     // Whatever it then returns is not its result.
-    simulate_result(&wd, 0, request_id, .success, "{}");
+    simulate_named(&wd, 0, request_id, 7, 1, "{}");
     wd.poll_completions(&storage, 0);
-    try testing.expectEqual(protocol.WorkerOutcome.failed, wd.entries[0].outcome);
+    try testing.expectEqual(
+        TestDispatch.Entry.RunFailure.queries_too_many,
+        wd.entries[0].run_failure,
+    );
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, wd.entries[0].result_kind);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
     wd.invariants();
 }
 
-test "WorkerDispatch: invariants" {
-    var wd = WorkerDispatchType(4).init_test();
+test "WorkerDispatch: a read of one row that finds two fails; a list may hold any number" {
+    var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
+    var calls: u32 = 0;
+    const slot = &wd.region.?.slots[0];
+    wd.dispatch(0, "reads", "", .{ .op = 31, .index = 0 }, test_owner, 100, test_timeout_ticks);
+    const request_id = wd.entries[0].request_id;
+
+    // One row, or none: the row set.
+    for ([_]u32{ 0, 1 }) |rows| {
+        simulate_query(&wd, 0, request_id, @intCast(rows), .query);
+        wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = rows }, 0);
+        try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
+    }
+    // Two: a failed query, answered with no row set. The run goes on.
+    simulate_query(&wd, 0, request_id, 2, .query);
+    wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = 2 }, 0);
+    try testing.expectEqual(@as(u32, 1 + 8 + 2), slot.header.request_len);
+    try testing.expectEqual(State.in_flight, wd.entries[0].state);
+    // A list of two: the row set.
+    simulate_query(&wd, 0, request_id, 3, .query_all);
+    wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = 2 }, 0);
+    try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
+    try testing.expectEqual(@as(u32, 4), calls);
     wd.invariants();
+}
+
+test "WorkerDispatch: a process that ended loses its run" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
 
     wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, test_owner, 10, test_timeout_ticks);
-    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner, 20, test_timeout_ticks);
+    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner_other, 20, test_timeout_ticks);
     wd.invariants();
 
-    simulate_result(&wd, 0, 1, .success, "");
-    wd.poll_completions(&DummyStorage{}, 0);
-    wd.invariants();
+    const lost = wd.entry_of(test_owner).?;
+    try testing.expectEqual(@as(u64, 1), lost.dispatch_op);
+    wd.end_lost(lost);
+    try testing.expect(wd.entry_of(test_owner) == null);
+    try testing.expectEqual(State.free, wd.entries[0].state);
+    try testing.expectEqual(State.in_flight, wd.entries[1].state);
 
-    wd.release(&wd.entries[0]);
+    // An answered run is not lost with its process: its answer is
+    // taken as any other.
+    simulate_result(&wd, 1, 2, .failure, "boom");
+    wd.poll_completions(&DummyStorage{}, 30);
+    try testing.expect(wd.entry_of(test_owner_other) == null);
+    try testing.expect(!wd.idle(test_owner_other));
+    wd.release(wd.take_completed().?);
     wd.invariants();
 }
 
@@ -1144,5 +1324,31 @@ fn simulate_result(
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
 
     // Bump sidecar_seq to signal response ready.
+    @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
+}
+
+/// A worker's RESULT that names `operation` with `id` and `data`.
+fn simulate_named(
+    wd: anytype,
+    slot_index: u8,
+    request_id: u64,
+    operation: protocol.OperationValue,
+    id: u128,
+    data: []const u8,
+) void {
+    var bytes: [2 + 16 + 64]u8 = undefined;
+    assert(data.len <= 64);
+    std.mem.writeInt(protocol.OperationValue, bytes[0..2], operation, .big);
+    std.mem.writeInt(u128, bytes[2..18], id, .little);
+    stdx.copy_disjoint(.exact, u8, bytes[18..][0..data.len], data);
+    simulate_result(wd, slot_index, request_id, .success, bytes[0 .. 18 + data.len]);
+}
+
+/// A stopped run's process says it is free: nothing, and the checksum
+/// of nothing, at the server's sequence number.
+fn simulate_stopped_answer(wd: anytype, slot_index: u8) void {
+    const slot = &wd.region.?.slots[slot_index];
+    slot.header.response_len = 0;
+    slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
     @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
 }
