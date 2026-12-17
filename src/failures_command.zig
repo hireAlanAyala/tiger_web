@@ -463,6 +463,8 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
     try fields.append(.{ .label = "flag", .value = enum_name(protocol.ResultFlag, flag) });
     var page: ?[]const u8 = null;
     const route = std.mem.eql(u8, function, "route_prefetch");
+    const submitted = std.mem.eql(u8, function, "submitted_prefetch");
+    assert(!(route and submitted));
     const decoded = switch (std.meta.intToEnum(protocol.ResultFlag, flag) catch {
         try fields.append(.{ .label = "data", .value = try bytes_text(arena, reader.bytes) });
         return .{ .fields = fields.items, .page = null };
@@ -472,6 +474,8 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
         .rerouted => route_answer_decode(arena, &fields, &reader),
         .success => if (route)
             route_answer_decode(arena, &fields, &reader)
+        else if (submitted)
+            declarations_decode(arena, &fields, &reader)
         else
             handle_answer_decode(arena, &fields, &reader, &page),
     };
@@ -574,6 +578,16 @@ fn route_answer_decode(
     }) });
     const body = try reader.take(try reader.int(u16, .big));
     try fields.append(.{ .label = "body", .value = try bytes_text(arena, body) });
+    try declarations_decode(arena, fields, reader);
+}
+
+/// A prefetch's declarations: the end of a route's answer, and the
+/// whole of a submitted_prefetch's (`declarationsEncode`, `answer.ts`).
+fn declarations_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+) !void {
     const query_count = (try reader.take(1))[0];
     try fields.append(.{
         .label = "queries",

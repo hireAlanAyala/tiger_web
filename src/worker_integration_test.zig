@@ -180,6 +180,7 @@ test "worker lifecycle: dispatch → CALL → RESULT → WAL completion → pend
         "", // and dispatches nothing further
         0,
         dispatch_id,
+        .completion,
         &scratch,
     );
 

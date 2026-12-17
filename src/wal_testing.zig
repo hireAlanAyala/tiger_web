@@ -95,8 +95,10 @@ pub fn append_completion(
     dispatches_data: []const u8,
     dispatch_count: u8,
     completes: pd.DispatchId,
+    flags: wal_mod.EntryFlags,
     buf: []u8,
 ) void {
+    assert(flags.in_transaction());
     wal.prepare_completion(
         operation,
         timestamp,
@@ -105,7 +107,7 @@ pub fn append_completion(
         dispatches_data,
         dispatch_count,
         completes,
-        .completion,
+        flags,
         null,
         buf,
     );

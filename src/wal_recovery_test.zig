@@ -95,6 +95,7 @@ const Fixture = struct {
             "",
             0,
             .{ .op = op, .index = 0 },
+            .completion,
             &f.scratch,
         );
     }

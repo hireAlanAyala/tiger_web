@@ -781,6 +781,7 @@ test "WAL completion resolves dispatch in pending index" {
             "",
             0,
             .{ .op = 1, .index = 0 },
+            .completion,
             &scratch,
         );
         try testing.expectEqual(@as(u64, 3), wal.op);
@@ -893,6 +894,7 @@ test "WAL mixed entries: dispatch + complete + dispatch stays pending" {
             "",
             0,
             .{ .op = 1, .index = 0 },
+            .completion,
             &scratch,
         );
     }
@@ -975,6 +977,7 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
             "",
             0,
             .{ .op = 1, .index = 1 },
+            .completion,
             &scratch,
         );
     }
@@ -1042,6 +1045,7 @@ test "WAL: a dispatch made by a completion is recovered" {
             pair.data[0..pair.len],
             2,
             .{ .op = 1, .index = 0 },
+            .completion,
             &scratch,
         );
     }

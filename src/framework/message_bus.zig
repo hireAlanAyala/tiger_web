@@ -739,7 +739,10 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
 
         comptime {
             assert(connections_max >= 1);
-            assert(connections_max <= 8); // bounded — no unbounded arrays
+            // Bounded: no unbounded arrays. The server's sidecar bus holds
+            // every request process (`sidecar_count`, at most 32) and every
+            // worker process (`worker_processes_max`, at most 16).
+            assert(connections_max <= 48);
         }
 
         /// Initialize pool and state. Does NOT start listening.
