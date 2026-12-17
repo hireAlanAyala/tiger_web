@@ -43,6 +43,7 @@ application.
     **Reviewed 2026-12-17.**
 14. Project files: `.tigerweb`, `package.json`, the generated
     `tigerweb/` directory.
+    **Reviewed 2026-12-17.**
 15. The CLI and its flags.
 16. The text form of a CALL (`failures --export`, `replay`).
 
@@ -1766,3 +1767,86 @@ answer. Recorded as the verdict:
   numbered migrations.
 - `schema reset`, if it stays, removes the database's logs too
   (already in `docs/plans/todo.md`).
+
+## 14. Project files
+
+As written today (`docs/guide/build-dev-deploy.md`, `templates/ts/`,
+`cli.zig`). The template's `.tigerweb`:
+
+```
+build = npx tigerweb-codegen tigerweb/manifest.json tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts
+start = npx tigerweb-sidecar $SHM $SOCK
+```
+
+```
+tiger-web dev src/
+tiger-web start --port=3000 --db=app.db -- sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'
+```
+
+- The framework's TypeScript package, `tigerweb-node`, is not in
+  `package.json`. Every build copies it out of the `tiger-web` binary
+  into `node_modules/tigerweb-node` (`ensure_package`), so it always
+  matches the server. npm does not know it is there.
+- `.tigerweb` holds a `build` hook, the framework's own code
+  generation naming four files in `tigerweb/`, and a `start` hook that
+  runs the sidecar, beside `db` and `body_max`. The sidecar command is
+  written again after `--` in `start` and in the Dockerfile.
+- `tigerweb/` is generated and ignored by git, except
+  `tigerweb/operations.json`, which is committed: it gives each
+  operation its number in the write-ahead log. It only grows, a number
+  is never reused, a renamed operation is a new one, and `build
+  --check` fails in CI if a build would add to it.
+- Handlers are in `src/` in the template and `handlers/` in the shop;
+  every command takes the folder.
+- Nothing says which version of `tiger-web` a project expects.
+
+### The review's questions, and the chat's answer
+
+The review asked four things, and ChatGPT was asked them on
+2026-12-17 before the owner ruled:
+
+1. The binary stays the package's only source, but the package is
+   copied into `tigerweb/` and named in `package.json` as a local
+   file, so that npm keeps it. The chat agreed, and pointed out that a
+   fresh clone has no copy yet, so `npm install` alone would fail: the
+   framework should own the order of the first steps.
+2. Both hooks go: the framework runs its own code generation and
+   sidecar, and `start` takes no command after `--`. The chat agreed;
+   the Dockerfile then needs no sidecar, shared memory or socket.
+3. `operations.json` moves to the project's root, so that everything
+   in `tigerweb/` is generated. The chat agreed.
+4. Handlers always live in `src/`, and commands take no path. The chat
+   agreed.
+
+Of the gaps the chat listed, one is new: a project names the version
+of `tiger-web` it expects (5 below). The rest are already built: every
+build copies the package out of the binary afresh and makes the
+generated files again, and operation numbers are guarded as above.
+
+### The owner's verdict, 2026-12-17
+
+The owner: "Record it", to the session's account after the chat's
+answer. Recorded as the verdict:
+
+1. **The binary stays the package's only source.** The package is
+   copied into `tigerweb/` and named in `package.json` as a local
+   file. `tiger-web dev` and `build` copy it out first and then run
+   `npm install` themselves, so a fresh clone needs only `tiger-web
+   dev`.
+2. **`.tigerweb` has no hooks.** The framework runs its own code
+   generation and its sidecar; `start` takes no command after `--`,
+   and the Dockerfile starts the server alone.
+3. **`operations.json` lives at the project's root.** Everything in
+   `tigerweb/` is generated, and all of it is ignored by git.
+4. **Handlers live in `src/`.** Commands take no path.
+5. **`.tigerweb` names the version of `tiger-web` the project
+   expects**, and the build refuses another.
+
+### Owed
+
+- Rulings 1 to 5 in `cli.zig`, the template, the shop (its
+  `handlers/` becomes `src/`), the Dockerfile and the guide's tables.
+- A test that a fresh clone of the template runs with `tiger-web dev`
+  alone.
+- How npm's lock file records a local package, checked before ruling
+  1's mechanism is settled.
