@@ -176,8 +176,18 @@ pub const worker_failures = project.worker_failures;
 pub const worker_operations = project.worker_operations;
 
 comptime {
-    project_shapes.worker_failures_check(Operation, &worker_failures, &cron_intervals_ms);
-    project_shapes.worker_operations_check(Operation, &worker_operations, &cron_intervals_ms);
+    project_shapes.worker_failures_check(
+        Operation,
+        &worker_failures,
+        &cron_intervals_ms,
+        &live_operations,
+    );
+    project_shapes.worker_operations_check(
+        Operation,
+        &worker_operations,
+        &cron_intervals_ms,
+        &live_operations,
+    );
     // One entry per operation value in each table (the checks above and
     // `worker_timeouts_check`), so the tables are as long as one another.
     assert(worker_failures.len == worker_operations.len);

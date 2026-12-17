@@ -204,13 +204,17 @@ fn operation_at(comptime Operation: type, comptime value: usize) ?Operation {
 /// What the framework submits for a run of `worker` (`target`, its
 /// failure operation or one its body names), against what it can
 /// submit: an operation of the project, not `root`, not a worker, not a
-/// cron, and a mutation, so that its commit is in the log with the end
-/// of the run it records.
+/// cron, not live, and a mutation, so that its commit is in the log
+/// with the end of the run it records. Each pairs a refusal of the
+/// scanner's (`worker_target_refusal`). Not live is also implied by a
+/// mutation (`live_operations_check`), and is checked on its own all
+/// the same: a page sent again would run the operation again.
 fn worker_target_check(
     comptime Operation: type,
     comptime worker: Operation,
     comptime target: Operation,
     comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
 ) void {
     const said = "worker " ++ @tagName(worker) ++ " names " ++ @tagName(target) ++ ", ";
     if (@intFromEnum(target) == 0) @compileError(said ++ "the root, which is no operation");
@@ -218,6 +222,9 @@ fn worker_target_check(
     const value = @intFromEnum(target);
     if (value < cron_intervals_ms.len and cron_intervals_ms[value] != null) {
         @compileError(said ++ "a cron");
+    }
+    if (value < live_operations.len and live_operations[value]) {
+        @compileError(said ++ "which is live");
     }
     if (!target.is_mutation()) @compileError(said ++ "which is not a mutation");
 }
@@ -233,6 +240,7 @@ pub fn worker_failures_check(
     comptime Operation: type,
     comptime failures: anytype,
     comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
 ) void {
     comptime {
         @setEvalBranchQuota(1_000 + failures.len * failures.len * 4);
@@ -246,7 +254,13 @@ pub fn worker_failures_check(
                 ));
             }
             const failure = failure_maybe orelse continue;
-            worker_target_check(Operation, operation.?, failure, cron_intervals_ms);
+            worker_target_check(
+                Operation,
+                operation.?,
+                failure,
+                cron_intervals_ms,
+                live_operations,
+            );
         }
         // Every operation has an entry: the table is as long as the
         // highest operation value.
@@ -270,6 +284,7 @@ pub fn worker_operations_check(
     comptime Operation: type,
     comptime operations: anytype,
     comptime cron_intervals_ms: anytype,
+    comptime live_operations: anytype,
 ) void {
     comptime {
         @setEvalBranchQuota(1_000 + operations.len * operations.len * 4);
@@ -284,7 +299,13 @@ pub fn worker_operations_check(
                     "only a worker does");
             }
             for (named, 0..) |target, index| {
-                worker_target_check(Operation, worker, target, cron_intervals_ms);
+                worker_target_check(
+                    Operation,
+                    worker,
+                    target,
+                    cron_intervals_ms,
+                    live_operations,
+                );
                 if (index == 0) continue;
                 if (@intFromEnum(named[index - 1]) >= @intFromEnum(target)) {
                     @compileError("worker " ++ @tagName(worker) ++ ": the operations it " ++
