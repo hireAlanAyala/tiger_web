@@ -42,4 +42,5 @@ pub const names_sidecar = [_][]const u8{
     "sidecar_answer",
     "mutation_turn",
     "streams",
+    "worker_lifecycle",
 };
