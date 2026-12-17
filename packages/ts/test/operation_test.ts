@@ -198,6 +198,37 @@ function thrown(fn: () => unknown): string {
   check("and the run it outlived named nothing", scope.call === null);
 }
 
+// --- A call whose execution lost its run's scope (a library runs the
+// callback from a queue it set up outside the run) finds no scope while
+// the run is open. One run per process: it is that run's, and is
+// refused, and the run fails with it though the callback swallows it.
+{
+  console.log("a call that lost its run's scope:");
+  // A pool's resource, made before any run: what runs in it runs in
+  // the execution the pool was made in, which no run's scope reaches.
+  const pool = new AsyncResource("pool");
+  const scope = scopeOf();
+  let caught = "";
+  const refused = await runRefused(scope, async () => {
+    await Promise.resolve();
+    pool.runInAsyncScope(() => {
+      try {
+        operation.payment_charged(id, {});
+      } catch (e: any) {
+        caught = String(e?.message ?? e);
+      }
+    });
+  });
+  check("the call throws, naming the run it lost",
+    caught.startsWith("operation.payment_charged: the worker .charge is running, but this " +
+      "call lost its run"), caught);
+  check("the run fails with it, though it was swallowed", refused === caught, refused);
+  check("and named nothing", scope.call === null);
+  const after = thrown(() => pool.runInAsyncScope(() => operation.payment_charged(id, {})));
+  check("once the run is over, the same call is in no run",
+    after.startsWith("operation.payment_charged: only a worker can name an operation"), after);
+}
+
 // --- Decision 3, as it is meant to fail: a listener bound in run A,
 // fired while run B is on, is run A's. It is refused as A's (ended),
 // and B is untouched: a run's scope is the execution it is made in,
