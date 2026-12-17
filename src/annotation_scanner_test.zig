@@ -849,7 +849,7 @@ test "worker uses: a helper cannot dispatch, in any of the ways it could be writ
         \\}
     , &buffer));
     // The handle hands `worker` to a helper, stores it, picks the name
-    // at run time, or reaches it through something else.
+    // at run time, or spreads it into something else.
     try std.testing.expectEqualStrings("5:only,6:only,7:only,8:only", try test_worker_uses(
         \\import { worker } from "tigerweb-node";
         \\
@@ -858,7 +858,7 @@ test "worker uses: a helper cannot dispatch, in any of the ways it could be writ
         \\  helper(worker, ctx.id);
         \\  const dispatch = worker;
         \\  worker[ctx.body.name](ctx.id);
-        \\  sdk.worker.charge_payment(ctx.id);
+        \\  helper({ ...worker });
         \\  return "ok";
         \\}
     , &buffer));
@@ -883,7 +883,16 @@ test "worker uses: the name cannot be given to anything else" {
     try std.testing.expectEqualStrings("1:only", try test_worker_uses(
         \\import { worker as jobs } from "tigerweb-node";
     , &buffer));
+    try std.testing.expectEqualStrings("2:only", try test_worker_uses(
+        \\import type { HandleContext } from "tigerweb-node";
+        \\import { esc, worker as w } from "tigerweb-node";
+    , &buffer));
     try std.testing.expectEqualStrings("1:only", try test_worker_uses(
+        \\import { jobs as worker } from "tigerweb-node";
+    , &buffer));
+    // Another module's `worker`: the name is the SDK's.
+    try std.testing.expectEqualStrings("1:imported,2:imported", try test_worker_uses(
+        \\import { worker } from "./jobs.ts";
         \\import { jobs as worker } from "./jobs.ts";
     , &buffer));
     // The old form: `worker` as a parameter of handle.
@@ -891,6 +900,31 @@ test "worker uses: the name cannot be given to anything else" {
         \\// [handle] .create_order
         \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
         \\  return "ok";
+        \\}
+    , &buffer));
+}
+
+test "worker uses: a member is a field of something else, not the SDK's" {
+    var buffer: [256]u8 = undefined;
+    // What the framework hands a failure operation names the worker
+    // that failed: `failure.worker`. The SDK's `worker` is never a
+    // member, because its module is imported only by name
+    // (`sdk_imports_check`).
+    try std.testing.expectEqualStrings("", try test_worker_uses(
+        \\import type { HandleContext, WorkerFailure } from "tigerweb-node";
+        \\
+        \\// [handle] .charge_failed
+        \\export function handle(ctx: HandleContext): string {
+        \\  const failure = ctx.body as WorkerFailure;
+        \\  if (failure.worker !== "charge_payment") return "ignored";
+        \\  if (ctx.body?.worker === undefined) return "ignored";
+        \\  const named = ctx.body
+        \\    .worker;
+        \\  return `<p>${failure.worker.charge(1)}</p>` ? "ok" : named;
+        \\}
+        \\
+        \\function describe(failure: WorkerFailure): string {
+        \\  return failure.worker;
         \\}
     , &buffer));
 }

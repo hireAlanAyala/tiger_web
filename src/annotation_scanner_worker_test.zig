@@ -1,10 +1,12 @@
 //! The build's tests of workers: a worker's `// failed` directive, and
 //! that it has a timeout and a failure operation; where `operation` may
-//! be used (`operation_uses_check`); what a worker reads
+//! be used (`operation_uses_check`), and the SDK's module that it is
+//! imported from (`sdk_imports_check`); what a worker reads
 //! (`worker_reads_check`); the operations workers name
 //! (`worker_targets`) and what each may be (`worker_targets_check`);
 //! and the project file's tables of them (`worker_failures`,
-//! `worker_operations`). In a file of their own because the scanner's
+//! `worker_operations`) and the body limit they need
+//! (`body_max_check`). In a file of their own because the scanner's
 //! tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -26,6 +28,9 @@ const failed_message = scanner.failed_message;
 const Function = annotation_binding.Function;
 const worker_targets_check = annotation_binding.worker_targets_check;
 const operation_uses_check = body_checks.operation_uses_check;
+const sdk_imports_check = body_checks.sdk_imports_check;
+const sdk_import_message = body_checks.sdk_import_message;
+const SdkImport = body_checks.SdkImport;
 const worker_reads_check = body_checks.worker_reads_check;
 const worker_read_message = body_checks.worker_read_message;
 const worker_targets = body_checks.worker_targets;
@@ -271,7 +276,7 @@ test "operation uses: called in a worker's body, imported, a field of something 
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings("", try test_operation_uses(arena,
-        \\import { operation, type WorkerContext } from "tiger-web";
+        \\import { operation, type WorkerContext } from "tigerweb-node";
         \\
         \\// [worker] .charge
         \\// timeout 30s
@@ -311,7 +316,7 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             "error: src/a.ts:14: " ++ outside_worker ++
             "error: src/a.ts:14: " ++ outside_worker,
         try test_operation_uses(arena,
-            \\import { operation } from "tiger-web";
+            \\import { operation } from "tigerweb-node";
             \\
             \\// [handle] .create
             \\export function handle(ctx, db) {
@@ -336,7 +341,7 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             "error: src/b.ts:8: `operation` is called inside a template literal, where the " ++
             "build does not read it: make the call a statement of its own\n",
         try test_operation_uses(arena,
-            \\import { operation as submit } from "tiger-web";
+            \\import { operation as submit } from "tigerweb-node";
             \\// [worker] .charge
             \\// timeout 30s
             \\// failed .charge_failed
@@ -346,6 +351,171 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
             \\  await log(`sent ${operation.charged(ctx.id, {})}`);
             \\}
         , "src/b.ts"),
+    );
+}
+
+test "operation uses: another module's name, renamed or not, is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const imported = "`operation` is imported from another module: in these files the " ++
+        "name is the SDK's\n";
+    try std.testing.expectEqualStrings(
+        "error: src/c.ts:1: " ++ imported ++ "error: src/c.ts:2: " ++ imported,
+        try test_operation_uses(arena,
+            \\import { operation } from "./operations.ts";
+            \\import { submit as operation } from "./operations.ts";
+        , "src/c.ts"),
+    );
+}
+
+// --- The SDK's one door ---
+
+/// What `sdk_imports_check` reports for one TypeScript file.
+fn test_sdk_imports(arena: std.mem.Allocator, content: []const u8) ![]u8 {
+    var report = std.ArrayList(u8).init(arena);
+    const file: FileRecord = .{ .path = "src/a.ts", .content = content };
+    const errors = try sdk_imports_check(file, report.writer());
+    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
+    return report.items;
+}
+
+/// The line `sdk_imports_check` reports for `module` at `line`.
+fn test_sdk_refused(
+    arena: std.mem.Allocator,
+    line: u32,
+    module: []const u8,
+    shape: SdkImport,
+) ![]u8 {
+    return std.fmt.allocPrint(arena, "error: src/a.ts:{d}: \"{s}\" {s}: the SDK is " ++
+        "imported by name, as import {{ worker }} from \"tigerweb-node\", so that the " ++
+        "build reads every use of `worker` and `operation`\n", .{
+        line,
+        module,
+        sdk_import_message(shape),
+    });
+}
+
+test "sdk imports: a static named import is the one door" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("", try test_sdk_imports(arena,
+        \\import type { HandleContext, WriteDb } from "tigerweb-node";
+        \\import {
+        \\  // The SDK's two primitives.
+        \\  worker, operation,
+        \\  type WorkerContext,
+        \\} from 'tigerweb-node';
+        \\import { esc } from "./esc.ts";
+        \\// import * as tw from "tigerweb-node", said in a comment.
+        \\const note = "tigerweb-node-extra";
+        \\export function handle(ctx: HandleContext, db: WriteDb) {
+        \\  return ctx.body.from === note ? "ok" : "invalid";
+        \\}
+    ));
+    // A native file imports no SDK: it is given the project's `worker`.
+    const file: FileRecord = .{ .path = "src/a.zig", .content = "const s = \"tigerweb-node\";" };
+    var report = std.ArrayList(u8).init(arena);
+    try std.testing.expectEqual(@as(u32, 0), try sdk_imports_check(file, report.writer()));
+}
+
+test "sdk imports: every other door is refused, each with its own message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const sdk = "tigerweb-node";
+    const cases = [_]struct { content: []const u8, module: []const u8, shape: SdkImport }{
+        .{
+            .content = "import * as tw from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .namespace,
+        },
+        .{
+            .content = "import type * as tw from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .namespace,
+        },
+        .{ .content = "import tw from \"tigerweb-node\";", .module = sdk, .shape = .default },
+        .{
+            .content = "import tw, { worker } from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .default,
+        },
+        .{
+            .content = "const tw = require(\"tigerweb-node\");",
+            .module = sdk,
+            .shape = .require,
+        },
+        .{
+            .content = "import tw = require( /* the SDK */ 'tigerweb-node');",
+            .module = sdk,
+            .shape = .require,
+        },
+        .{
+            .content = "const tw = await import(\"tigerweb-node\");",
+            .module = sdk,
+            .shape = .dynamic,
+        },
+        .{
+            .content = "export { worker } from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .reexport,
+        },
+        .{
+            .content = "import { esc } from \"./esc.ts\";\nexport * from \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .reexport,
+        },
+        .{
+            .content = "import { worker } from \"tigerweb-node/src/worker.ts\";",
+            .module = "tigerweb-node/src/worker.ts",
+            .shape = .subpath,
+        },
+        .{
+            .content = "const name = \"tigerweb-node\";",
+            .module = sdk,
+            .shape = .other,
+        },
+        .{ .content = "import \"tigerweb-node\";", .module = sdk, .shape = .other },
+    };
+    for (cases) |case| {
+        const line: u32 = @intCast(1 + std.mem.count(u8, case.content, "\n"));
+        try std.testing.expectEqualStrings(
+            try test_sdk_refused(arena, line, case.module, case.shape),
+            try test_sdk_imports(arena, case.content),
+        );
+    }
+}
+
+test "sdk imports: an operation reached through a namespace is refused at its import" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    const content =
+        \\import * as tw from "tigerweb-node";
+        \\
+        \\// [worker] .charge
+        \\// timeout 30s
+        \\// failed .charge_failed
+        \\export async function charge(ctx, db) {
+        \\  tw.operation.charged(ctx.id, {});
+        \\}
+    ;
+    // A member is not the SDK's binding, so the word's check passes it
+    // by; the namespace import it was reached through is the error.
+    try std.testing.expectEqualStrings("", try test_operation_uses(arena, content, "src/a.ts"));
+    try std.testing.expectEqualStrings(
+        try test_sdk_refused(arena, 1, "tigerweb-node", .namespace),
+        try test_sdk_imports(arena, content),
     );
 }
 
@@ -371,9 +541,13 @@ fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) 
 }
 
 fn test_reads(body: []const u8, report: *std.ArrayList(u8)) !u32 {
+    return test_reads_of("export async function charge(ctx, db)", body, report);
+}
+
+fn test_reads_of(header: []const u8, body: []const u8, report: *std.ArrayList(u8)) !u32 {
     report.clearRetainingCapacity();
     const worker = test_phase(.worker, "charge", "src/charge.ts", 3);
-    const errors = try worker_reads_check(report.writer(), worker, body, "//");
+    const errors = try worker_reads_check(report.writer(), worker, header, body, "//");
     try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
     return errors;
 }
@@ -425,6 +599,72 @@ test "worker reads: each a SELECT written out as one string literal" {
         "{ await db.query(a); await db.query(\"SELECT 1\"); await db.query(\"INSERT 1\"); }",
         &report,
     ));
+
+    // A read in a template's `${...}` is code, and read.
+    try std.testing.expectEqual(@as(u32, 1), try test_reads(
+        "{ log(`deleted ${await db.query(\"DELETE FROM orders\")}`); }",
+        &report,
+    ));
+    try std.testing.expectEqualStrings(not_select, report.items);
+}
+
+test "worker reads: through a second parameter named db" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const body = "{ await db.query(\"SELECT 1\"); }";
+    for ([_][]const u8{
+        // A worker that reads nothing may take its context alone.
+        "export async function charge(ctx)",
+        "export const charge = async ctx =>",
+        "export async function charge(ctx: WorkerContext<{ a: number, b: string }>, db: ReadDb)",
+        "export async function charge(\n  ctx: WorkerContext,\n  db: ReadDb,\n)",
+        "export const charge = async (ctx: (a: number, b: number) => void, db) =>",
+        "export async function charge(ctx, /* reads */ db?: ReadDb): Promise<void>",
+    }) |header| {
+        try std.testing.expectEqual(@as(u32, 0), try test_reads_of(header, body, &report));
+    }
+
+    const not_named = "error: src/charge.ts:3: [worker] .charge " ++
+        comptime worker_read_message(error.DbNotNamed) ++ "\n";
+    for ([_][]const u8{
+        "export async function charge(ctx, reader)",
+        "export async function charge(ctx, { query })",
+        "export async function charge(ctx, ...rest)",
+        "export async function charge(ctx: WorkerContext<{ a: number }>, database: ReadDb)",
+        "export const charge = async (ctx, dbx) =>",
+    }) |header| {
+        try std.testing.expectEqual(@as(u32, 1), try test_reads_of(header, "{}", &report));
+        try std.testing.expectEqualStrings(not_named, report.items);
+    }
+}
+
+test "worker reads: db is only called, so every read is one the build sees" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    // A member is a field of something else.
+    try std.testing.expectEqual(@as(u32, 0), try test_reads(
+        "{ const a = ctx.data.db; const b = ctx\n  .db; const c = ctx?.db; }",
+        &report,
+    ));
+
+    const not_a_call = "error: src/charge.ts:3: [worker] .charge " ++
+        comptime worker_read_message(error.DbNotACall) ++ "\n";
+    for ([_][]const u8{
+        "{ const read = db.query; await read(sql); }",
+        "{ await helper(db); }",
+        "{ const reader = db; }",
+        "{ await db[\"query\"](sql); }",
+        "{ await db.query (sql); }",
+        "{ await db?.query(sql); }",
+        "{ const { query } = db; }",
+        "{ const more = { ...db }; }",
+        "{ log(`${db.query}`); }",
+    }) |body| {
+        try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
+        try std.testing.expectEqualStrings(not_a_call, report.items);
+    }
 }
 
 // --- The operations workers name ---
@@ -679,4 +919,39 @@ test "worker tables: each worker's failure operation, and what it names in value
     try scanner.emit_manifest_worker(entry.writer(), charge, &targets);
     try std.testing.expectEqualStrings(", \"timeout_ms\": 30000, \"failed\": " ++
         "\"charge_failed\", \"operations\": [\"audited\", \"charged\"]", entry.items);
+}
+
+test "worker body limit: a project with a worker holds its failure operation's body" {
+    var report = std.ArrayList(u8).init(std.testing.allocator);
+    defer report.deinit();
+
+    const charge = test_phase(.worker, "charge", "src/charge.ts", 3);
+    const handle = test_phase(.execute, "create", "src/create.ts", 1);
+
+    // No worker: any limit in the range, or none.
+    for ([_]?u32{ null, 1_024 }) |body_max| {
+        const errors = try scanner.body_max_check(report.writer(), &.{handle}, body_max);
+        try std.testing.expectEqual(@as(u32, 0), errors);
+    }
+    for ([_]?u32{ 4_208, 8_192 }) |body_max| {
+        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
+        try std.testing.expectEqual(@as(u32, 0), errors);
+    }
+    try std.testing.expectEqualStrings("", report.items);
+
+    const said = "error: .tigerweb: body_max ({d}) is less than 4208, the most a worker's " ++
+        "failure operation is given (the data it was dispatched with, its name and how it " ++
+        "ended), and src/charge.ts:3 has [worker] .charge: set `body_max = 8192` in .tigerweb";
+    var expected: [512]u8 = undefined;
+    for ([_]?u32{ null, 4_207 }) |body_max| {
+        report.clearRetainingCapacity();
+        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
+        try std.testing.expectEqual(@as(u32, 1), errors);
+        const line = if (body_max) |limit|
+            try std.fmt.bufPrint(&expected, said ++ "\n", .{limit})
+        else
+            try std.fmt.bufPrint(&expected, said ++ ", which sets none (the default is " ++
+                "4096)\n", .{4_096});
+        try std.testing.expectEqualStrings(line, report.items);
+    }
 }

@@ -78,6 +78,7 @@ const operation_uses_check = body_checks.operation_uses_check;
 const worker_reads_check = body_checks.worker_reads_check;
 const worker_targets = body_checks.worker_targets;
 const worker_uses_check = body_checks.worker_uses_check;
+const sdk_imports_check = body_checks.sdk_imports_check;
 
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
@@ -1125,6 +1126,11 @@ pub const LanguageAdapter = struct {
     /// before it (TypeScript's `): {` and `Promise<{`), or by the
     /// keyword (Zig's `error{`, `struct {`).
     type_braces: enum { after_type_punctuation, after_type_keyword },
+    /// The module a handler imports the SDK from, `worker` and
+    /// `operation` among it (`sdk_imports_check`): the package's own
+    /// name. Empty: the language's handlers are native and take the
+    /// project's `worker` by its name (`const worker = t.worker;`).
+    sdk_specifier: []const u8,
 };
 
 /// Zig adapter.
@@ -1151,6 +1157,7 @@ pub const zig_adapter = LanguageAdapter{
     .constant_keyword = "",
     .declaration_forms = "`pub fn name(`",
     .type_braces = .after_type_keyword,
+    .sdk_specifier = "",
 };
 
 /// TypeScript adapter.
@@ -1183,6 +1190,8 @@ pub const ts_adapter = LanguageAdapter{
     .declaration_forms = "`export function name(`, `export async function name(` or " ++
         "`export const name =`",
     .type_braces = .after_type_punctuation,
+    // `packages/ts/package.json`'s name, which exports only ".".
+    .sdk_specifier = "tigerweb-node",
 };
 
 const adapters = [_]LanguageAdapter{ zig_adapter, ts_adapter };
@@ -1203,6 +1212,9 @@ comptime {
         assert(a.function_keyword.len > 0);
         assert(a.declaration_forms.len > 0);
         assert(!std.mem.eql(u8, a.export_keyword, a.function_keyword));
+        // A sidecar's handlers import the SDK; native ones are given it.
+        assert((a.runtime == .sidecar) == (a.sdk_specifier.len > 0));
+        for (a.sdk_specifier) |char| assert(char != '"' and char != '\'' and char != '/');
     }
 }
 
@@ -1804,6 +1816,41 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
     return errors;
 }
 
+/// Refuses a body limit too small for the project's workers, in
+/// `.tigerweb`'s terms, before the project file is written. A worker's
+/// failure operation is given the data the worker was dispatched with,
+/// its name and how it ended, up to `protocol.worker_failure_body_max`
+/// bytes; an operation a worker names, the worker's data, up to
+/// `protocol.worker_result_max`. Each is a message body, at most the
+/// project's limit (`body_max`; `http.body_max` when `.tigerweb` sets
+/// none). Pair: `src/app.zig` refuses the same when the project file is
+/// compiled, whoever wrote it. Returns the errors reported.
+pub fn body_max_check(writer: anytype, annotations: []const Annotation, body_max: ?u32) !u32 {
+    comptime assert(protocol.worker_result_max <= protocol.worker_failure_body_max);
+    comptime assert(http.body_max < protocol.worker_failure_body_max);
+    if (body_max) |given| assert(given >= http.body_max_floor and given <= http.body_max_ceiling);
+
+    const worker = for (annotations) |ann| {
+        if (ann.phase == .worker) break ann;
+    } else return 0;
+    const limit = body_max orelse http.body_max;
+    if (limit >= protocol.worker_failure_body_max) return 0;
+    try writer.print("error: .tigerweb: body_max ({d}) is less than {d}, the most a worker's " ++
+        "failure operation is given (the data it was dispatched with, its name and how it " ++
+        "ended), and {s}:{d} has [worker] .{s}: set `body_max = 8192` in .tigerweb", .{
+        limit,
+        protocol.worker_failure_body_max,
+        worker.file,
+        worker.line,
+        worker.operation,
+    });
+    if (body_max == null) {
+        try writer.print(", which sets none (the default is {d})", .{http.body_max});
+    }
+    try writer.writeAll("\n");
+    return 1;
+}
+
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
@@ -2089,8 +2136,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // other phase has writes. Where else the name `worker` appears in
     // a file is `worker_uses_check`'s; where `operation` does,
     // `operation_uses_check`'s, which keeps every operation a worker
-    // names one the build reads (`worker_targets`).
+    // names one the build reads (`worker_targets`). Both read a bare
+    // word as the SDK's because its module is imported only by name
+    // (`sdk_imports_check`).
     for (files.items) |file| {
+        errors += try sdk_imports_check(file, stderr);
         errors += try worker_uses_check(file, annotations.items, stderr);
         errors += try operation_uses_check(file, annotations.items, stderr);
     }
@@ -2123,8 +2173,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // --- A worker's reads ---
     //
-    // A worker reads one query after another, with SQL written out
-    // (`worker_reads_check`): the rule a prefetch's SQL holds to.
+    // A worker reads one query after another, through `db`, with SQL
+    // written out (`worker_reads_check`): the rule a prefetch's SQL
+    // holds to.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
         // A [worker] binds its function, or was refused (`file_scan`).
@@ -2137,6 +2188,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         errors += try worker_reads_check(
             stderr,
             ann,
+            function.header.text(content),
             function.body.text(content),
             adapter.comment_prefix,
         );
@@ -2360,6 +2412,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // the queries are extracted, above.
     errors += try cron_prefetch_check(stderr, annotations.items);
     errors += try live_check(stderr, annotations.items, files.items);
+    // The body limit the project file is written with, against its
+    // workers. A scan that writes no project file is given no limit.
+    if (project_zig_path != null) {
+        errors += try body_max_check(stderr, annotations.items, opts.body_max);
+    }
 
     // Summary.
     const stdout = std.io.getStdOut().writer();

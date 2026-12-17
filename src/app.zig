@@ -176,8 +176,18 @@ pub const worker_failures = project.worker_failures;
 pub const worker_operations = project.worker_operations;
 
 comptime {
-    project_shapes.worker_failures_check(Operation, &worker_failures, &cron_intervals_ms);
-    project_shapes.worker_operations_check(Operation, &worker_operations, &cron_intervals_ms);
+    project_shapes.worker_failures_check(
+        Operation,
+        &worker_failures,
+        &cron_intervals_ms,
+        &live_operations,
+    );
+    project_shapes.worker_operations_check(
+        Operation,
+        &worker_operations,
+        &cron_intervals_ms,
+        &live_operations,
+    );
     // One entry per operation value in each table (the checks above and
     // `worker_timeouts_check`), so the tables are as long as one another.
     assert(worker_failures.len == worker_operations.len);
@@ -231,7 +241,9 @@ comptime {
     // worker's, up to `worker_result_max`, or the failure operation's,
     // `{ "worker", "ended", "data" }` around the data the worker was
     // dispatched with, up to `worker_failure_body_max`. A project with
-    // a worker holds both.
+    // a worker holds both. The scanner refuses the same sooner, in
+    // `.tigerweb`'s terms (`body_max_check`); this holds a project file
+    // to it whoever wrote it.
     if (has_workers and body_max < protocol.worker_failure_body_max) {
         @compileError(std.fmt.comptimePrint(
             "body_max ({d}) is less than {d}, the most a worker's failure operation is " ++
