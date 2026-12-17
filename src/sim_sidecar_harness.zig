@@ -1777,19 +1777,38 @@ pub const TestHarness = struct {
     /// Connect every worker process that is not connected, each with
     /// its READY as a worker, and wait until the server has it ready.
     pub fn connect_workers(h: *TestHarness) void {
-        for (&h.workers) |*worker| {
+        for (&h.workers, 0..) |*worker, index| {
             if (worker.connected()) continue;
-            worker.connect();
-            for (0..max_wait_ticks) |_| {
-                h.tick_all();
-                if (h.io.clients[worker.client].accepted) break;
-            } else @panic("connect_workers: the worker process was not accepted");
-            worker.inject_ready();
+            h.worker_connect_ready_sent(index);
             for (0..max_wait_ticks) |_| {
                 h.tick_all();
                 if (h.worker_channel_index(worker.process) != null) break;
             } else @panic("connect_workers: the worker process was not made ready");
         }
+    }
+
+    /// Connect the worker process `index` and send its READY, and no
+    /// more: whether the server makes it ready is the caller's to see.
+    pub fn worker_connect_ready_sent(h: *TestHarness, index: usize) void {
+        const worker = &h.workers[index];
+        worker.connect();
+        for (0..max_wait_ticks) |_| {
+            h.tick_all();
+            if (h.io.clients[worker.client].accepted) break;
+        } else @panic("worker_connect_ready_sent: the worker process was not accepted");
+        worker.inject_ready();
+    }
+
+    /// The worker process `process` sends `payload` as a frame on its
+    /// socket, where after its READY it has nothing to say.
+    pub fn worker_socket_frame(h: *TestHarness, process: u64, payload: []const u8) void {
+        assert(payload.len > 0);
+        const worker = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else unreachable;
+        assert(worker.connected());
+        var wire_buf: [8 + 64]u8 = undefined;
+        h.io.inject_bytes(worker.client, build_wire_frame(&wire_buf, payload));
     }
 
     /// The index of the ready channel of the worker process `process`.

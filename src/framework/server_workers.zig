@@ -335,15 +335,20 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             }
         }
 
-        /// The worker process `process` is gone: its connection closed,
-        /// on its own or because the server gave up on it
-        /// (`terminate_sidecar_connection`, `sidecar_kill_ask`). A run
+        /// The worker process `process` is gone: its connection closed.
+        /// Either the process closed it, which it does only as it exits
+        /// (`controlConnect` in the SDK's `sidecar.ts`), or the server
+        /// ended it and asked for the process's kill
+        /// (`terminate_sidecar_connection`: a worker process is paired
+        /// only with a pid to kill, `sidecar_ready_refused`). So no
+        /// function of its runs on, and its entry can be freed. A run
         /// that was out to it ends `no_answer` (cause
-        /// `worker_process_ended`), and is never run again: it may
-        /// have done some or all of its work. A run being stopped
-        /// (`stopping`) ended at its deadline already: its entry is
-        /// only freed. A run that had answered is not touched: its
-        /// answer is taken as any other (`runs_take`).
+        /// `worker_process_ended`), and is never run again: it may have
+        /// done some or all of its work. A run being stopped
+        /// (`stopping`) was ended by the server already: its entry is
+        /// only freed. There is no entry of a run that answered, was
+        /// cut short, or settled: each is taken in the poll that read it
+        /// (`runs_take`), and a close comes between polls.
         pub fn workers_of_ended_process(server: *Server, process: u64) void {
             assert(server.sidecar_bus_wired);
             assert(process != 0);

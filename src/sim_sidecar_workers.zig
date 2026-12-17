@@ -1603,6 +1603,71 @@ test "sidecar: a READY with no process id, or another sidecar's, is refused" {
     try std.testing.expectEqual(h.sidecar.process, h.server.sidecar_channels[0].process);
 }
 
+test "worker: a frame on a worker process's socket after its READY ends its connection" {
+    // A worker process says one thing on its socket, its READY: its
+    // runs are in the worker region. Anything more breaks the protocol.
+    // Its connection is ended and its kill asked, and the run out to it
+    // ends as one whose process ended. Nothing of the frame reaches the
+    // request pipeline, and the request process is not disturbed.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const op_dispatched = (try h.dispatch_worker()) - 1;
+    const index = h.worker_in_flight_index().?;
+    const process = worker_process_of(&h, index);
+    const pid = worker_pid(&h, process);
+
+    const violation = marks.check("on its socket after READY: a violation");
+    h.worker_socket_frame(process, "\x01not a READY");
+    h.run_until(submitted_settled);
+    try violation.expect_hit();
+    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    try std.testing.expectEqual(pid, h.kills()[0]);
+    try std.testing.expect(h.worker_channel_index(process) == null);
+    try expect_failure_operation_committed(&h, worker_operation, .no_answer, op_dispatched);
+    const cause = @intFromEnum(failure_record.Cause.worker_process_ended);
+    try std.testing.expectEqual(cause, h.failure_newest().?.cause);
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expect(h.server.sidecar_channels[0].ready);
+    try std.testing.expectEqual(h.sidecar.process, h.server.sidecar_channels[0].process);
+}
+
+test "worker: a worker process whose pid the kernel does not give is refused" {
+    // A run that does not stop is stopped by killing its process, named
+    // by the pid the kernel gave for its connection. A process with
+    // none could not be killed, and the close of its connection (all
+    // the server could do) would free its run's slot while its function
+    // may still run: it is not paired. A request process with none is.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    const process = h.workers[0].process;
+    h.worker_process_close(process);
+    try std.testing.expect(h.workers[0].process != process);
+
+    h.io.peer_pid_known = false;
+    const refused = marks.check("Refusing to pair");
+    h.worker_connect_ready_sent(0);
+    const client = h.workers[0].client;
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.clients[client].server_closed) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    try refused.expect_hit();
+    try std.testing.expect(h.worker_channel_index(h.workers[0].process) == null);
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+
+    // The others are not disturbed.
+    try std.testing.expect(h.worker_channel_index(h.workers[1].process) != null);
+    try std.testing.expect(h.server.sidecar_channels[0].ready);
+}
+
 test "worker: the operations runs submit do not leak pipeline slots" {
     // More lifecycles than there are pipeline slots: a submitted
     // operation that kept its slot would leave none for the next.

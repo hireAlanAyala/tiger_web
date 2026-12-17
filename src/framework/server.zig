@@ -4378,10 +4378,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // wire_sidecar, which sets the flag.
             assert(server.sidecar_bus_wired);
 
-            if (!server.sidecar_channels[connection_index].ready) {
+            const channel = &server.sidecar_channels[connection_index];
+            if (!channel.ready) {
                 server.sidecar_on_ready_frame(connection_index, frame);
                 return;
             }
+            // A worker process says one thing on its socket, its READY:
+            // its runs' frames are in the worker region, read by
+            // `poll_completions`. Anything after is a violation, and
+            // never reaches the request pipeline, which would take it
+            // for a request process's RESULT.
+            if (channel.role == .worker) {
+                log.mark.warn("sidecar: worker process 0x{x} on slot {d} sent a frame of " ++
+                    "{d} bytes on its socket after READY: a violation. Its connection is " ++
+                    "ended", .{ channel.process, connection_index, frame.len });
+                server.terminate_sidecar_connection(connection_index);
+                return;
+            }
+            assert(channel.role == .requests);
 
             // SHM dispatch — route frame via slot-based on_frame.
             shm_on_frame(@ptrCast(server), connection_index, frame);
@@ -4441,8 +4455,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Whether a READY of this protocol version is refused, having said why
-        /// in the log: another registry, another build, or a process id that is
-        /// none or taken.
+        /// in the log: another registry, another build, a process id that is
+        /// none or taken, a worker process the server could not kill, or one
+        /// more process than its role may have.
         fn sidecar_ready_refused(
             server: *const Server,
             connection_index: u8,
@@ -4498,6 +4513,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
                 return true;
             }
+            if (ready.role == .worker and server.sidecar_worker_unkillable(connection_index)) {
+                return true;
+            }
             // Each role has its own connections: a process past its
             // role's most would take one the other role is owed.
             const role_max: u8 = switch (ready.role) {
@@ -4514,6 +4532,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return true;
             }
             return false;
+        }
+
+        /// Whether the worker process on `connection_index` is one the
+        /// server could not kill, having said so in the log. A run past
+        /// its deadline is stopped by killing its process, named by the
+        /// pid the kernel gave for its connection. A worker process with
+        /// none could not be stopped, and the close of its connection
+        /// (all the server could do) would free its run's slot while its
+        /// function may still run (`Workers.workers_of_ended_process`).
+        fn sidecar_worker_unkillable(server: *const Server, connection_index: u8) bool {
+            assert(connection_index < sidecar_connections_max);
+            if (server.sidecar_bus.connections[connection_index].peer_pid != null) return false;
+            log.mark.warn("sidecar: slot {d}: a worker process, and the kernel gave no " ++
+                "process for its connection: one the server could not kill if a run of it " ++
+                "did not stop. Refusing to pair", .{connection_index});
+            return true;
         }
 
         /// How many ready processes have `role`.
@@ -4649,6 +4683,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(server.sidecar_kills[connection_idx] == null);
                     server.sidecar_kills[connection_idx] = pid;
                 } else {
+                    // Pair: a worker process is paired only with a pid
+                    // (`sidecar_ready_refused`): its close frees its
+                    // run's slot, which is right only for one killed.
+                    const channel = &server.sidecar_channels[connection_idx];
+                    assert(!(channel.ready and channel.role == .worker));
                     log.mark.warn("sidecar: connection {d} is given up on; the kernel gave " ++
                         "no process for it, so none is killed", .{connection_idx});
                 }
