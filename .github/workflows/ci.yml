@@ -101,7 +101,12 @@ jobs:
           # _abort, __availability_version_check). Fixed in Zig by PR
           # #31673 (master, 2026-03-27). Return to macos-latest when
           # zig/download.sh moves past that fix.
-          - { os: 'macos-15', node: '22' }
+          #
+          # Off until Kissly makes revenue: we don't pay for macOS
+          # runners yet, and GitHub's free macOS queue often never
+          # gives the job a machine, so PRs sat waiting on it. To turn
+          # it back on, uncomment the line below.
+          # - { os: 'macos-15', node: '22' }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
