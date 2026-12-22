@@ -1038,7 +1038,17 @@ run.
 
 ### Owed
 
-- Nothing enforces escaping today.
+- Nothing enforces escaping today. **Not to be built now.** The owner,
+  2026-12-22, asked which road the TypeScript adapter takes (a build
+  check, the build inserting the escape, a tagged template): "I think
+  we should skip the templates as the entire client render will be
+  rewritten." The rule stands (what a render interpolates is escaped
+  unless marked trusted); how TypeScript meets it is decided with the
+  render's rewrite. Both reviews asked that day chose the tagged
+  template, and both noted that HTML escaping does not make a value
+  safe inside a URL or a Datastar expression
+  (`examples/ecommerce-ts/handlers/get_order.ts`): for whoever takes
+  it up.
 - The closing `throw` after the `switch` is written by hand; removing
   it is for the source rewriting, later.
 - The guide says a render "runs after the commit"; for the TypeScript

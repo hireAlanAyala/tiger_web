@@ -276,9 +276,9 @@ is kept as an alias: a project that still writes `msg` gets
 - **The example gives an account its own id**
   (`ctx.random.id("user")`), and the guide with it.
 
-Not in this part: **escaping in render** (piece 6) waits on how the
-TypeScript adapter escapes (a build check, the build inserting the
-escape, or a tagged template).
+Not in this part, and not to be built now: **escaping in render**
+(piece 6). The owner, 2026-12-22: "I think we should skip the
+templates as the entire client render will be rewritten."
 
 ## Order of building
 
@@ -334,4 +334,3 @@ Where a reviewer was not followed:
   path parameter writes. Until ruled, the reserved names are built.
 - **A write's row expectation**: its spelling.
 - **Writes before a status that is not `ok`**: commit, or discard.
-- **How the TypeScript adapter escapes** in a render.

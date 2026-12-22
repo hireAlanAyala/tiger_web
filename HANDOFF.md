@@ -42,7 +42,7 @@ machine." The order the owner set, with where each is written down:
    | 3 Prefetch | a required limit on lists; a second row failing `db.query`; SQL as a literal; `msg` to `ctx` |
    | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
    | 5 Statuses | the four rulings (literal returns, a missing return and an unknown status as errors, render checked both ways) |
-   | 6 Render | escaping is not enforced |
+   | 6 Render | escaping is not enforced; waits for the render's rewrite (owner, 2026-12-22) |
    | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
@@ -185,8 +185,6 @@ piece first.
 
 - Whether writes recorded before a non-`ok` status commit (today) or
   are discarded (piece 5).
-- How the TypeScript adapter escapes automatically: a build check, the
-  build inserting the escape, or a tagged template (piece 6).
 - The spelling of a write's row expectation (piece 4).
 - What `// query q` means, and the names of the body-reading helpers
   (piece 2).
