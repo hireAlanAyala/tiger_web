@@ -347,7 +347,7 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 </code></pre></div>
 
 <p>It's async now, it can fail, and it needs a connection. Every function that calls it has to change the same way, and so does every function that calls those. One side effect spreads to everything around it, until most of your code is hard to test or play back.</p>
-<p>Every style of programming runs into this. Object-oriented code hides the side effect inside a method. Functional code wraps it in a type, and that type spreads the same way. Functional core, imperative shell and hexagonal architecture push it to the edges, but only by agreement, and nothing shows you when a line crosses over.</p>
+<p>Every style of programming runs into this. Object-oriented code hides the side effect inside a method. Functional code wraps it in a type, and that type spreads the same way. Functional core, imperative shell and hexagonal architecture push it to the edges. None of them has figured out how to stop unsafe, hard-to-test side effect code from spreading.</p>
 <p>Kissly gives side effects their own place, between the phases. Prefetch says what it needs and stays pure. Kissly runs the queries. Handle gets the rows and stays pure. Nothing on either side of a side effect has to change shape to use it.</p>
 <p>And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every operation, whoever wrote it.</p></section>
 <section id="a-bug-played-back" data-title="A bug, played back"><h1>A bug, played back</h1>
@@ -399,29 +399,43 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 <p>Every one of these is enforced, not suggested. The compiler refuses code that breaks a rule, and the runtime stops anything that slips past it, so a broken rule never reaches your users.</p></section>
 <section id="limits" data-title="Limits"><h1>Limits</h1>
 <p>Everything in Kissly has a limit, and every limit is known ahead of time. Going over one gives you a clear failure, never a slow or stuck server.</p>
-<h2>Requests</h2>
+<h2>Limits you set</h2>
+<p>Some limits are yours to choose, right where the code is.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [worker] .send_welcome</span>
+<span class="c1">// timeout 30s</span>
+</code></pre></div>
+
 <ul>
-<li><strong>Request body:</strong> 4 KB by default. You can set it anywhere from 1 KB to 64 KB in <code>.kissly</code>.</li>
+<li><strong>Rows per list:</strong> each list query sets its own <code>LIMIT</code>.</li>
+<li><strong>Worker time limits:</strong> each worker says how long it may run, with <code>// timeout</code>.</li>
+<li><strong>How often a cron runs:</strong> each cron says it with <code>// every</code>.</li>
+<li><strong>Request body size:</strong> set <code>body_max</code> in <code>.kissly</code>.</li>
+<li><strong>Worker processes:</strong> choose how many run, up to 16.</li>
+</ul>
+<h2>Limits Kissly sets</h2>
+<h3>Requests</h3>
+<ul>
+<li><strong>Request body:</strong> 4 KB by default, and 1 KB to 64 KB when you set it.</li>
 <li><strong>Open connections:</strong> 128 at once.</li>
 </ul>
-<h2>Database</h2>
+<h3>Database</h3>
 <ul>
 <li><strong>Queries per prefetch:</strong> 16.</li>
-<li><strong>Rows per list:</strong> every list query says its own <code>LIMIT</code>. One without it won't build.</li>
+<li><strong>Lists:</strong> a list query with no <code>LIMIT</code> won't build.</li>
 <li><strong>Saves per handle:</strong> 21.</li>
 <li><strong>One SQL statement:</strong> 4,096 bytes, with up to 255 values.</li>
 <li><strong>Columns per row:</strong> 32, each name up to 128 characters.</li>
 <li><strong>All the data for one operation:</strong> 256 KB, including the rows prefetch read.</li>
 </ul>
-<h2>Time</h2>
+<h3>Time</h3>
 <ul>
 <li><strong>Each phase:</strong> has 5 seconds to answer, or the request fails.</li>
 <li><strong>Sessions:</strong> last 30 days.</li>
-<li><strong>Workers:</strong> each one sets its own time limit, from 1 second to 10 minutes. Up to 16 run at once.</li>
+<li><strong>Workers:</strong> a time limit from 1 second to 10 minutes, and up to 16 running at once.</li>
 </ul>
-<h2>Scheduled and live work</h2>
+<h3>Scheduled and live work</h3>
 <ul>
-<li><strong>Crons:</strong> up to 16, each running every 1 second to 24 hours.</li>
+<li><strong>Crons:</strong> up to 16, each running between once a second and once a day.</li>
 <li><strong>Live pages:</strong> up to 64 open at once, 4 per visitor, and each lasts up to 10 minutes before it reconnects.</li>
 </ul></section>
 <section id="dev-tools" data-title="Dev tools"><h1>Dev tools</h1>
