@@ -1,7 +1,8 @@
 'use strict';
 
-// Only the section most in view plays its animation. It starts from the
-// beginning each time it becomes the active one; every other section
+// Only the section most in view plays its animation, on a loop: it starts
+// from the beginning when it becomes the active one and again each time it
+// finishes, after a short pause on its last frame. Every other section
 // stays reset (its still picture).
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -51,9 +52,9 @@ const replay = (() => {
     timers.forEach(clearTimeout); timers = [];
     blocks.forEach(e => { e.classList.remove('ri-waiting'); e.disabled = false; });
   }
-  blocks.forEach((e, i) => e.addEventListener('click', () => { finish(); select(i); }));
-  select(3);
-  return {
+  // Clicking an operation stops the loop here, so it stays on what was picked.
+  const self = {
+    held: false,
     start() {
       finish();
       blocks.forEach(e => { e.classList.add('ri-waiting'); e.disabled = true; });
@@ -63,27 +64,39 @@ const replay = (() => {
       timers.push(setTimeout(() => select(2), 3290));
       timers.push(setTimeout(() => select(3), 3870));
     },
-    stop() { finish(); select(3); },
+    stop() { self.held = false; finish(); select(3); },
   };
+  blocks.forEach((e, i) => e.addEventListener('click', () => { self.held = true; finish(); select(i); }));
+  select(3);
+  return self;
 })();
 
+// Each section with how long one play lasts, in ms (from its CSS or timers).
 const sections = new Map([
-  ['feature-agents', cssSection('kissly-agent-feedback', 'af-playing')],
-  ['feature-replay', replay],
-  ['feature-simulation', cssSection('kissly-simulation-minimal', 'sm-animate')],
-  ['feature-assertions', cssSection('kissly-assertions-minimal', 'as-playing')],
-  ['feature-fuzzing', cssSection('kissly-fuzzing', 'extra-playing')],
-  ['feature-patrol', cssSection('kissly-patrol-orchestrated', 'po-playing')],
-  ['feature-limits', cssSection('kissly-fixed-limits', 'extra-playing')],
-  ['feature-languages', cssSection('kissly-any-language-extended', 'al-playing')],
-  ['feature-fast', cssSection('kissly-fast-comparison', 'fc-playing')],
-  ['feature-cli', cssSection('kissly-cli-real', 'cr-playing')],
+  ['feature-agents', [cssSection('kissly-agent-feedback', 'af-playing'), 3750]],
+  ['feature-replay', [replay, 3900]],
+  ['feature-simulation', [cssSection('kissly-simulation-minimal', 'sm-animate'), 2250]],
+  ['feature-assertions', [cssSection('kissly-assertions-minimal', 'as-playing'), 2400]],
+  ['feature-fuzzing', [cssSection('kissly-fuzzing', 'extra-playing'), 1400]],
+  ['feature-patrol', [cssSection('kissly-patrol-orchestrated', 'po-playing'), 1850]],
+  ['feature-limits', [cssSection('kissly-fixed-limits', 'extra-playing'), 1100]],
+  ['feature-languages', [cssSection('kissly-any-language-extended', 'al-playing'), 1750]],
+  ['feature-fast', [cssSection('kissly-fast-comparison', 'fc-playing'), 1000]],
+  ['feature-cli', [cssSection('kissly-cli-real', 'cr-playing'), 2450]],
 ]);
+const HOLD = 2200; // pause on the last frame before playing again
 
 if (!reduced) {
   const cells = Array.from(document.querySelectorAll('.feature-cell'));
   let active = null;
   let pending = false;
+  let loop = 0;
+
+  function play(cell) {
+    const [section, length] = sections.get(cell.id);
+    section.start();
+    loop = setTimeout(() => { if (!section.held) play(cell); }, length + HOLD);
+  }
 
   // The active section is the one with the largest share of itself on
   // screen, as long as at least half of it (or half the screen) shows.
@@ -99,9 +112,10 @@ if (!reduced) {
       if (share > bestShare) { best = cell; bestShare = share; }
     }
     if (best === active) return;
-    if (active) sections.get(active.id).stop();
+    clearTimeout(loop);
+    if (active) sections.get(active.id)[0].stop();
     active = best;
-    if (active) sections.get(active.id).start();
+    if (active) play(active);
   }
   function schedule() {
     if (!pending) { pending = true; requestAnimationFrame(pick); }
