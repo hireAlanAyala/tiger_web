@@ -7,7 +7,7 @@ a{color:inherit;text-decoration:none}
 a:hover{text-decoration:underline;text-underline-offset:4px}
 button{font:inherit;color:inherit;cursor:pointer}
 button:focus-visible,a:focus-visible{outline:3px solid #84847f;outline-offset:4px}
-.header{height:85px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--edge)}
+.header{height:85px;display:flex;align-items:center;justify-content:space-between}
 .wordmark{font-size:34px;font-weight:900;letter-spacing:-2.6px;line-height:1;transform:rotate(-1.4deg)}
 .wordmark:hover{text-decoration:none}
 .wordmark span{font-size:40px}
