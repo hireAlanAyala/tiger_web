@@ -1,22 +1,91 @@
-# Handoff: Tiger Web, 2026-12-14
+# Handoff: Kissly (formerly Tiger Web), 2026-12-22
 
-For whoever picks this work up from the repository. It covers the
-session of 2026-12-12 and 13: the debugging tools that were built, the
-syntax audit that followed, and the two fixes that are ruled and not
-built. Read `CLAUDE.md` first; this page assumes it.
+For whoever picks this work up from the repository. It covers
+2026-12-12 to 2026-12-22: the debugging tools, the syntax audit, the
+three fixes that followed it, and the site. Read `CLAUDE.md` first;
+this page assumes it. The project is now named Kissly; the code, the
+binary and most documents still say Tiger Web.
 
 ## Where things stand
 
-- `main` is pushed and every commit passed the gates. The newest commit
-  before this page is `337ad3b`.
-- **No code changed on 2026-12-13.** That day was design: the owner
-  audited the developer-facing syntax piece by piece and ruled on it.
-  The rulings are recorded; none is built.
-- **The next work is two fixes the owner called mission critical**
-  (top of `docs/plans/todo.md`). Both are ruled and ready to build.
+- **Every lifecycle of the MVP is built** in the TypeScript SDK:
+  request, worker, cron, live page, handler time limits.
+- **The syntax audit is finished**: all 16 pieces are ruled
+  (`docs/plans/syntax-audit.md`). Most rulings are not built yet.
+- **The three mission-critical fixes are built** (2026-12-17, sidecar
+  protocol 16): an annotation binds the function under it, a sidecar
+  with another build's table is refused, and a worker names an
+  ordinary operation.
+- **The next work is building what the audit ruled**, then the order
+  under "Left for the MVP" below.
+- **One gate is red on `main`**: `zig build test-sidecar` does not
+  compile (see `docs/plans/todo.md`, "Mission critical"). CI does not
+  run that gate, so `main` shows green there.
 - The one file to leave alone: `src/scripts/cfo_supervisor.sh` shows as
   modified in the owner's checkout. It is the owner's own uncommitted
   change. Never commit it and never stash the whole tree.
+
+## Left for the MVP
+
+The owner's definition (2026-12-07): every lifecycle in the TypeScript
+SDK, done as designed; Zig handlers need not match. And (2026-12-13):
+"Part of the mvp is getting someone else to run this on their
+machine." The order the owner set, with where each is written down:
+
+1. **Build what the audit ruled.** Each piece of
+   `docs/plans/syntax-audit.md` ends with an "Owed" list: what the code
+   does not yet do. Pieces 1 and 10 are done; the rest are open:
+
+   | Piece | Owed, in short |
+   |---|---|
+   | 2 Route | `null` still reroutes; two operations may share an address; silent defaults; `body` to `data` |
+   | 3 Prefetch | a required limit on lists; a second row failing `db.query`; SQL as a literal; `msg` to `ctx` |
+   | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
+   | 5 Statuses | the four rulings (literal returns, a missing return and an unknown status as errors, render checked both ways) |
+   | 6 Render | escaping is not enforced |
+   | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
+   | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
+   | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
+   | 11 Crons | a computed prefetch parameter; per-cron statistics |
+   | 12 Live pages | the build's refusal (ruling 2); streams ending with their session or access |
+   | 13 Schema | numbered migrations and their record; foreign keys on |
+   | 14 Project files | rulings 1 to 5: the CLI, the template, `handlers/` to `src/` |
+   | 15 CLI | rulings 1 to 5; `benchmark` on a database it can throw away |
+   | 16 A CALL as text | rulings 1 to 6 in `failures` and `replay` |
+
+   The ones a first user would hit soonest: a second sign-up from the
+   same browser fails for good in the example, a handle that forgets to
+   return commits as `ok`, nothing refuses a cross-site POST, and
+   `db.query` keeps the first of several rows without a word.
+2. **The adapters for other languages**
+   (`docs/plans/multi-language-adapters.md`), to prove the adapter's
+   primitives are right for every language, TypeScript included.
+3. **An agent builds a small project in an isolated machine**, its
+   issues written down and worked.
+4. **A real application**, only after those.
+
+Also approved by the owner and not built (`docs/plans/todo.md`,
+"Approved, not built"): a conditional prefetch over two trips, and
+protection against a restored copy of the database or its log.
+
+What waits until after the MVP is in `docs/plans/todo.md`, "Deferred
+until after the MVP". `docs/plans/roadmap.md` and its two versions are
+older plans; where they differ from this order, this order holds.
+
+## What was built (2026-12-17 to 22, all on `main`)
+
+| Built | Commit | Where to read |
+|---|---|---|
+| An annotation binds the function under it, in TypeScript and in Zig | `cb539a6` | `src/annotation_binding.zig`, `packages/ts/test/binding_test.ts` |
+| A sidecar whose generated table is from another build is refused (protocol 15) | `381c2bf` | `build_digest` in `src/annotation_scanner.zig` |
+| A worker is one function that names the operation taking its result; a failed run runs its failure operation once; nothing reruns (protocol 16) | `49b399e` | `docs/guide/workers.md`, `docs/plans/worker-operations.md` |
+| The site: a home page and the docs, served at kissly.dev | `efaa680`, `9c969aa` | `site/` |
+| The site's deploy: a push to `main` that changes `site/out` publishes it | `b54b212` | `.github/workflows/site.yml` |
+| CI skips the heavy jobs for a change under `site/` only | `289537a` | `.github/workflows/ci.yml` |
+
+The site is served as files from `site/out`, with no build step in the
+deploy. `site/landing/` and `site/docs/` hold the sources; their
+output is copied or built into `site/out` and committed.
 
 ## What was built (2026-12-12, all on `main`)
 
@@ -47,6 +116,9 @@ The procedure: show the surface as it is today, ask the owner's
 architecture chat and a TigerBeetle-minded review whether it is right,
 the owner rules, the ruling is recorded, nothing is built.
 
+The table is the rulings of 2026-12-13. Pieces 8, 9 and 11 to 16 were
+ruled on 2026-12-16 and 17 and are not summarised here.
+
 **The record is `docs/plans/syntax-audit.md`.** Each piece has the
 syntax as written, the owner's verdict in their words, what was left
 and why, and an "Owed" list of what the code does not yet do.
@@ -61,10 +133,6 @@ and why, and an "Owed" list of what the code does not yet do.
 | 6 Render | A plain function returning a string. **It reads nothing, in any language.** Escaping belongs to each language's adapter. Datastar is to be replaced by the project's own client engine, so its specifics are not polished. |
 | 7 Sessions | The server refuses cross-site writes. The build refuses a GET that writes. The cookie is always `Secure`. Authorization stays in the handler. |
 | 10 Workers | Settled ahead of its turn; see below. |
-
-Pieces 8, 9, 11 to 16 are not reviewed: time and randomness,
-assertions and helpers, crons (one question: keep as built or reshape),
-live pages, schema, project files, the CLI, the text form of a call.
 
 Two pages were written to hold the reasoning:
 
@@ -109,51 +177,19 @@ Two pages were written to hold the reasoning:
 
 ## What is open or unfinished
 
-**Ruled, ready to build, in this order:**
+**Owed from the audit:** see "Left for the MVP" above.
 
-1. **Workers name ordinary operations.** The plan is
-   `docs/plans/worker-operations.md`: the rules, what stays underneath,
-   six decisions (all ruled), the work by layer and the build order.
-   About 70 tests encode today's shape. Two traps from the inventory:
-   an operation a worker submits must leave a log entry even when it
-   writes nothing, and its prefetch has no route to trace parameters
-   through.
-2. **A phase is bound to its annotation.** Today the TypeScript adapter
-   calls `mod.route`, `mod.prefetch`, `mod.handle`, `mod.render` by
-   fixed name in one module per operation, so a `[handle]` above a
-   function of another name never runs and its writes are lost with no
-   error. Read from the code, not yet reproduced in a test. See the top
-   of `docs/plans/todo.md`.
-
-**Owed from the audit, not built:** the "Owed" list under each piece in
-`syntax-audit.md`. The ones a user would hit first:
-
-- The example's sign-up makes an account's id equal to the browser's
-  visitor id, which is the table's primary key: a second sign-up from
-  the same browser fails for good. The guide teaches the same pattern.
-- A handle that forgets to return is treated as `ok` and its writes
-  commit.
-- Nothing refuses a cross-site POST; the cookie has no `Secure`.
-- `db.query` silently keeps the first of several rows.
-- The Zig render can still be given a database handle
-  (`render(ctx, db)`, used once in `complete_order.zig`); it is to go.
-
-**Not ruled; ask the owner, do not decide:**
+**Not ruled as of 2026-12-14; ask the owner, do not decide.** These
+were not checked against the rulings of 2026-12-16 and 17: read the
+piece first.
 
 - Whether writes recorded before a non-`ok` status commit (today) or
-  are discarded.
+  are discarded (piece 5).
 - How the TypeScript adapter escapes automatically: a build check, the
-  build inserting the escape, or a tagged template.
-- The spelling of a write's row expectation (`.expectRows(1)` was a
-  suggestion).
-- What `// query q` means, and the names of the body-reading helpers.
-- Crons: keep as built or reshape like workers.
-- Foreign keys are not enforced (SQLite's checking was never turned
-  on).
-
-**After the audit, in the owner's order:** the poly-language adapters,
-an agent building a small project in an isolated machine with its
-issues written down, then a real application.
+  build inserting the escape, or a tagged template (piece 6).
+- The spelling of a write's row expectation (piece 4).
+- What `// query q` means, and the names of the body-reading helpers
+  (piece 2).
 
 **Known caveats in what was written:**
 

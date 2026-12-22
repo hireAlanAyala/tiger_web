@@ -134,6 +134,20 @@ before anyone outside is handed the framework.
   scaffolded project's server refuses an older table of the same
   operations and pairs with the new one).
 
+- [ ] **`zig build test-sidecar` does not compile on `main`** (found
+  2026-12-22, seen again at `9c969aa`). Two tests give `.raw` the
+  address of a value that is already a pointer:
+  `h.worker_answer(.{ .raw = &result_data_over })` at
+  `src/sim_sidecar_workers.zig:1437` and the same at
+  `src/sim_sidecar_failures.zig:652` ("expected type '[]const u8',
+  found '*const *const [4116:0]u8'"; `result_data_over` ends in
+  `"x" ** n`, so it is a pointer to an array). Both came with the
+  worker change (`49b399e`). `gates.sh` runs this gate and fails on
+  it; CI does not run it, so pull requests pass. Until it is fixed no
+  commit of code can pass the gates, and the sidecar simulation's
+  tests do not run. Not fixed here: the fix is to be run through the
+  full gates.
+
 ~~**A worker's result does not run an ordinary operation.**~~ **Done**
 (2026-12-17, sidecar protocol 16): a worker is one function and names
 the operation that takes its result; a run that fails runs the
@@ -669,6 +683,30 @@ rest is deferred, each with why and what would start it.
   writes not yet committed; the race between a page's first render and
   its subscription is handled; signing out closes that visitor's
   streams; a reconnect is checked again.
+
+### Approved, not built
+
+In the MVP by the owner's word of 2026-12-07; each was investigated on
+2026-12-05 and nothing has been built since.
+
+- [ ] **A conditional prefetch, over two trips.** A prefetch whose
+  queries depend on the request (a condition, several returns) is
+  allowed and takes the two-trip path, the build saying so; the server
+  sends each query's name back with its rows, so the second trip names
+  the rows from this request's declarations and not from the build's
+  list. A frame change in Zig, TypeScript and the simulated sidecar.
+  The investigation and the measurements: below, "Investigated for the
+  owner, 2026-12-05", "Prefetch: lifting the restrictions on its
+  shape". Piece 3 of the syntax audit ruled prefetch since: read it
+  first, and ask the owner where the two differ.
+- [ ] **A database or log put back from a copy.** A start compares the
+  log's lineage with the database's, which catches a log of another
+  database. It does not catch two files of one lineage whose histories
+  parted (one file restored without the other, a copy run elsewhere).
+  What a start does with each case today, and the model:
+  `docs/internal/decision-wal-dispatch-crash.md`, "Investigated:
+  backups, restores and histories that part". What to build is not
+  designed: it is the owner's to rule.
 
 ### Deferred until after the MVP
 
