@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kissly docs</title>
+<meta name="claude:search" content="Draft documentation for Kissly, a framework built so that correct software is the easy path. Six short pages: why Kissly, a stock bug played back with a short code example, what you gain, the phases of a request, the rules Kissly asks of your code, and the promises it gives in return. A side menu and next and previous links step through them in order, like the opening of a developer guide.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#111111);--ink:light-dark(#111111,#eeeeea);--soft:light-dark(#666666,#a3a39e);--line:light-dark(#e4e4e1,#2b2b2b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 Inter,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+header{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:12px;height:56px;padding:0 max(3vw,16px);background:var(--bg);border-bottom:1px solid var(--line)}
+header b{font-size:18px;margin-right:auto}
+header a{font-size:14px;color:var(--soft);text-decoration:none;padding:10px 0}
+#menu{display:none;font:inherit;font-size:14px;background:none;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+.wrap{display:flex;max-width:1040px;margin:0 auto}
+nav.side{flex:0 0 230px;position:sticky;top:56px;align-self:flex-start;height:calc(100vh - 56px);overflow-y:auto;padding:28px 20px 28px max(3vw,16px);border-right:1px solid var(--line);background:var(--bg)}
+nav.side p{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--soft);margin:0 0 10px}
+nav.side ol{list-style:none;margin:0 0 22px;padding:0;counter-reset:s}
+nav.side li{margin:0}
+nav.side a{display:block;font-size:14px;line-height:1.4;color:var(--soft);text-decoration:none;padding:7px 10px;border-radius:6px;counter-increment:s}
+nav.side a::before{content:counter(s) ". "}
+nav.side a:hover{color:var(--ink)}
+nav.side a[aria-current=page]{color:var(--ink);font-weight:600;background:light-dark(#f1f1ee,#1d1d1d)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+main{flex:1;max-width:720px;padding:8px max(4vw,16px) 72px}
+section{padding-top:32px}
+section[hidden]{display:none}
+.pager{display:flex;justify-content:space-between;gap:12px;margin-top:40px;padding-top:20px;border-top:1px solid var(--line)}
+.pager a{display:block;flex:1;max-width:48%;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600}
+.pager a span{display:block;font-size:12px;font-weight:400;color:var(--soft)}
+.pager a.next{text-align:right;margin-left:auto}
+.pager a:hover{border-color:var(--soft)}
+@media (max-width:760px){#menu{display:block}nav.side{display:none;position:fixed;top:56px;left:0;right:0;height:auto;max-height:calc(100vh - 56px);border-right:0;border-bottom:1px solid var(--line);z-index:2;padding:16px}body.open nav.side{display:block}}
+h1{font-size:clamp(28px,5vw,38px);line-height:1.1;letter-spacing:-.02em;margin:0 0 16px}
+p{margin:0 0 16px}
+ul{margin:0 0 16px;padding-left:22px}
+li{margin:0 0 10px}
+.codehilite{border:1px solid var(--line);border-radius:8px;margin:0 0 16px;overflow-x:auto}
+.codehilite pre{margin:0;padding:14px 16px;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:none}
+{{CODECSS}}
+.codehilite{background:light-dark(#f7f7f5,#161616)!important}
+.admonition{border:1px solid var(--line);border-left:3px solid var(--ink);border-radius:8px;padding:10px 16px;margin:0 0 16px;background:light-dark(#f7f7f5,#161616)}
+.admonition-title{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--soft);margin:0 0 4px}
+.admonition p{margin:0 0 6px}
+.pill{position:relative}
+.pill::before{content:"";position:absolute;left:calc(100% + 6px);top:50%;transform:translateY(-50%);border:5px solid transparent;border-right-color:var(--ink)}
+.pill::after{content:attr(data-pill);position:absolute;left:calc(100% + 15px);top:50%;transform:translateY(-50%);white-space:nowrap;font:600 10.5px/1.5 Inter,system-ui,sans-serif;font-style:normal;background:var(--ink);color:var(--bg);padding:1px 8px;border-radius:999px}
+table{border-collapse:collapse;margin:12px 0;font-size:.95em}th,td{padding:6px 14px;border-bottom:1px solid #ddd;text-align:left}td:not(:first-child),th:not(:first-child){text-align:right}
+.compare select{font:inherit;padding:3px 6px;margin-left:6px}#cmp-note{font-size:.85em;color:#666}
+.lang-pick select{font:inherit;padding:3px 6px;margin-left:6px}.lang-pick label{display:block;margin-bottom:6px}
+.er{color:#d73a49;font-weight:600}.eb{font-weight:600}.ep{color:#0366d6}.eh{color:#22863a;font-weight:600}
+header a.home{color:var(--ink);text-decoration:none}header nav.top{display:flex;gap:16px;margin-left:auto}header nav.top a{font-size:14px;color:var(--soft);text-decoration:none}header nav.top a:hover{color:var(--ink)}
+</style>
+</head>
+<body>
+<header><a class="home" href="https://kissly.dev/"><b>Kissly</b></a><nav class="top"><a href="https://kissly.dev/">Home</a><a href="#why-kissly">Docs</a><a href="kissly-docs.md">Markdown</a></nav><button id="menu" aria-expanded="false" aria-controls="side">Menu</button></header>
+<div class="wrap">
+<nav class="side" id="side" aria-label="Docs">{{LINKS}}</nav>
+<main>
+{{SECTIONS}}
+<div class="pager" id="pager"></div>
+</main>
+</div>
+<script>
+const secs=[...document.querySelectorAll('main section')];
+const links=[...document.querySelectorAll('nav.side a')];
+const pager=document.getElementById('pager');
+const menu=document.getElementById('menu');
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function show(){
+  let i=secs.findIndex(s=>'#'+s.id===location.hash);if(i<0)i=0;
+  secs.forEach((s,j)=>s.hidden=j!==i);
+  links.forEach((a,j)=>j===i?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  let h='';
+  if(i>0)h+='<a class="prev" href="#'+secs[i-1].id+'"><span>Previous</span>'+esc(secs[i-1].dataset.title)+'</a>';
+  if(i<secs.length-1)h+='<a class="next" href="#'+secs[i+1].id+'"><span>Next</span>'+esc(secs[i+1].dataset.title)+'</a>';
+  pager.innerHTML=h;
+  document.title=secs[i].dataset.title+' · Kissly docs';
+  document.body.classList.remove('open');menu.setAttribute('aria-expanded','false');
+  window.scrollTo(0,0);
+}
+menu.onclick=()=>{const o=document.body.classList.toggle('open');menu.setAttribute('aria-expanded',o)};
+addEventListener('hashchange',show);show();
+</script>
+<script>document.querySelectorAll('.lang-pick').forEach(function(p){var s=p.querySelector('select');s.addEventListener('change',function(){p.querySelectorAll('.lang-code').forEach(function(d){d.hidden=d.dataset.lang!==s.value})})});</script>
+</body>
+</html>
