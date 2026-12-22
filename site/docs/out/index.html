@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kissly docs</title>
+<meta name="claude:search" content="Draft documentation for Kissly, a framework built so that correct software is the easy path. Six short pages: why Kissly, a stock bug played back with a short code example, what you gain, the phases of a request, the rules Kissly asks of your code, and the promises it gives in return. A side menu and next and previous links step through them in order, like the opening of a developer guide.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#111111);--ink:light-dark(#111111,#eeeeea);--soft:light-dark(#666666,#a3a39e);--line:light-dark(#e4e4e1,#2b2b2b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 Inter,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+header{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:12px;height:56px;padding:0 max(3vw,16px);background:var(--bg);border-bottom:1px solid var(--line)}
+header b{font-size:18px;margin-right:auto}
+header a{font-size:14px;color:var(--soft);text-decoration:none;padding:10px 0}
+#menu{display:none;font:inherit;font-size:14px;background:none;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+.wrap{display:flex;max-width:1040px;margin:0 auto}
+nav.side{flex:0 0 230px;position:sticky;top:56px;align-self:flex-start;height:calc(100vh - 56px);overflow-y:auto;padding:28px 20px 28px max(3vw,16px);border-right:1px solid var(--line);background:var(--bg)}
+nav.side p{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--soft);margin:0 0 10px}
+nav.side ol{list-style:none;margin:0;padding:0;counter-reset:s}
+nav.side li{margin:0}
+nav.side a{display:block;font-size:14px;line-height:1.4;color:var(--soft);text-decoration:none;padding:7px 10px;border-radius:6px;counter-increment:s}
+nav.side a::before{content:counter(s) ". "}
+nav.side a:hover{color:var(--ink)}
+nav.side a[aria-current=page]{color:var(--ink);font-weight:600;background:light-dark(#f1f1ee,#1d1d1d)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+main{flex:1;max-width:720px;padding:8px max(4vw,16px) 72px}
+section{padding-top:32px}
+section[hidden]{display:none}
+.pager{display:flex;justify-content:space-between;gap:12px;margin-top:40px;padding-top:20px;border-top:1px solid var(--line)}
+.pager a{display:block;flex:1;max-width:48%;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600}
+.pager a span{display:block;font-size:12px;font-weight:400;color:var(--soft)}
+.pager a.next{text-align:right;margin-left:auto}
+.pager a:hover{border-color:var(--soft)}
+@media (max-width:760px){#menu{display:block}nav.side{display:none;position:fixed;top:56px;left:0;right:0;height:auto;max-height:calc(100vh - 56px);border-right:0;border-bottom:1px solid var(--line);z-index:2;padding:16px}body.open nav.side{display:block}}
+h1{font-size:clamp(28px,5vw,38px);line-height:1.1;letter-spacing:-.02em;margin:0 0 16px}
+p{margin:0 0 16px}
+ul{margin:0 0 16px;padding-left:22px}
+li{margin:0 0 10px}
+.codehilite{border:1px solid var(--line);border-radius:8px;margin:0 0 16px;overflow-x:auto}
+.codehilite pre{margin:0;padding:14px 16px;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:none}
+pre { line-height: 125%; }
+td.linenos .normal { color: #666666; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+span.linenos { color: #666666; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+td.linenos .special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+.codehilite .hll { background-color: #ffffcc }
+.codehilite { background: #f0f0f0; }
+.codehilite .c { color: #60A0B0; font-style: italic } /* Comment */
+.codehilite .err { border: 1px solid #F00 } /* Error */
+.codehilite .k { color: #007020; font-weight: bold } /* Keyword */
+.codehilite .o { color: #666 } /* Operator */
+.codehilite .ch { color: #60A0B0; font-style: italic } /* Comment.Hashbang */
+.codehilite .cm { color: #60A0B0; font-style: italic } /* Comment.Multiline */
+.codehilite .cp { color: #007020 } /* Comment.Preproc */
+.codehilite .cpf { color: #60A0B0; font-style: italic } /* Comment.PreprocFile */
+.codehilite .c1 { color: #60A0B0; font-style: italic } /* Comment.Single */
+.codehilite .cs { color: #60A0B0; background-color: #FFF0F0 } /* Comment.Special */
+.codehilite .gd { color: #A00000 } /* Generic.Deleted */
+.codehilite .ge { font-style: italic } /* Generic.Emph */
+.codehilite .ges { font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.codehilite .gr { color: #F00 } /* Generic.Error */
+.codehilite .gh { color: #000080; font-weight: bold } /* Generic.Heading */
+.codehilite .gi { color: #00A000 } /* Generic.Inserted */
+.codehilite .go { color: #888 } /* Generic.Output */
+.codehilite .gp { color: #C65D09; font-weight: bold } /* Generic.Prompt */
+.codehilite .gs { font-weight: bold } /* Generic.Strong */
+.codehilite .gu { color: #800080; font-weight: bold } /* Generic.Subheading */
+.codehilite .gt { color: #04D } /* Generic.Traceback */
+.codehilite .kc { color: #007020; font-weight: bold } /* Keyword.Constant */
+.codehilite .kd { color: #007020; font-weight: bold } /* Keyword.Declaration */
+.codehilite .kn { color: #007020; font-weight: bold } /* Keyword.Namespace */
+.codehilite .kp { color: #007020 } /* Keyword.Pseudo */
+.codehilite .kr { color: #007020; font-weight: bold } /* Keyword.Reserved */
+.codehilite .kt { color: #902000 } /* Keyword.Type */
+.codehilite .m { color: #40A070 } /* Literal.Number */
+.codehilite .s { color: #4070A0 } /* Literal.String */
+.codehilite .na { color: #4070A0 } /* Name.Attribute */
+.codehilite .nb { color: #007020 } /* Name.Builtin */
+.codehilite .nc { color: #0E84B5; font-weight: bold } /* Name.Class */
+.codehilite .no { color: #60ADD5 } /* Name.Constant */
+.codehilite .nd { color: #555; font-weight: bold } /* Name.Decorator */
+.codehilite .ni { color: #D55537; font-weight: bold } /* Name.Entity */
+.codehilite .ne { color: #007020 } /* Name.Exception */
+.codehilite .nf { color: #06287E } /* Name.Function */
+.codehilite .nl { color: #002070; font-weight: bold } /* Name.Label */
+.codehilite .nn { color: #0E84B5; font-weight: bold } /* Name.Namespace */
+.codehilite .nt { color: #062873; font-weight: bold } /* Name.Tag */
+.codehilite .nv { color: #BB60D5 } /* Name.Variable */
+.codehilite .ow { color: #007020; font-weight: bold } /* Operator.Word */
+.codehilite .w { color: #BBB } /* Text.Whitespace */
+.codehilite .mb { color: #40A070 } /* Literal.Number.Bin */
+.codehilite .mf { color: #40A070 } /* Literal.Number.Float */
+.codehilite .mh { color: #40A070 } /* Literal.Number.Hex */
+.codehilite .mi { color: #40A070 } /* Literal.Number.Integer */
+.codehilite .mo { color: #40A070 } /* Literal.Number.Oct */
+.codehilite .sa { color: #4070A0 } /* Literal.String.Affix */
+.codehilite .sb { color: #4070A0 } /* Literal.String.Backtick */
+.codehilite .sc { color: #4070A0 } /* Literal.String.Char */
+.codehilite .dl { color: #4070A0 } /* Literal.String.Delimiter */
+.codehilite .sd { color: #4070A0; font-style: italic } /* Literal.String.Doc */
+.codehilite .s2 { color: #4070A0 } /* Literal.String.Double */
+.codehilite .se { color: #4070A0; font-weight: bold } /* Literal.String.Escape */
+.codehilite .sh { color: #4070A0 } /* Literal.String.Heredoc */
+.codehilite .si { color: #70A0D0; font-style: italic } /* Literal.String.Interpol */
+.codehilite .sx { color: #C65D09 } /* Literal.String.Other */
+.codehilite .sr { color: #235388 } /* Literal.String.Regex */
+.codehilite .s1 { color: #4070A0 } /* Literal.String.Single */
+.codehilite .ss { color: #517918 } /* Literal.String.Symbol */
+.codehilite .bp { color: #007020 } /* Name.Builtin.Pseudo */
+.codehilite .fm { color: #06287E } /* Name.Function.Magic */
+.codehilite .vc { color: #BB60D5 } /* Name.Variable.Class */
+.codehilite .vg { color: #BB60D5 } /* Name.Variable.Global */
+.codehilite .vi { color: #BB60D5 } /* Name.Variable.Instance */
+.codehilite .vm { color: #BB60D5 } /* Name.Variable.Magic */
+.codehilite .il { color: #40A070 } /* Literal.Number.Integer.Long */
+@media (prefers-color-scheme: dark){pre { line-height: 125%; }
+td.linenos .normal { color: #6e7681; background-color: #0d1117; padding-left: 5px; padding-right: 5px; }
+span.linenos { color: #6e7681; background-color: #0d1117; padding-left: 5px; padding-right: 5px; }
+td.linenos .special { color: #e6edf3; background-color: #6e7681; padding-left: 5px; padding-right: 5px; }
+span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 5px; padding-right: 5px; }
+.codehilite .hll { background-color: #6e7681 }
+.codehilite { background: #0d1117; color: #E6EDF3 }
+.codehilite .c { color: #8B949E; font-style: italic } /* Comment */
+.codehilite .err { color: #F85149 } /* Error */
+.codehilite .esc { color: #E6EDF3 } /* Escape */
+.codehilite .g { color: #E6EDF3 } /* Generic */
+.codehilite .k { color: #FF7B72 } /* Keyword */
+.codehilite .l { color: #A5D6FF } /* Literal */
+.codehilite .n { color: #E6EDF3 } /* Name */
+.codehilite .o { color: #FF7B72; font-weight: bold } /* Operator */
+.codehilite .x { color: #E6EDF3 } /* Other */
+.codehilite .p { color: #E6EDF3 } /* Punctuation */
+.codehilite .ch { color: #8B949E; font-style: italic } /* Comment.Hashbang */
+.codehilite .cm { color: #8B949E; font-style: italic } /* Comment.Multiline */
+.codehilite .cp { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Preproc */
+.codehilite .cpf { color: #8B949E; font-style: italic } /* Comment.PreprocFile */
+.codehilite .c1 { color: #8B949E; font-style: italic } /* Comment.Single */
+.codehilite .cs { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Special */
+.codehilite .gd { color: #FFA198; background-color: #490202 } /* Generic.Deleted */
+.codehilite .ge { color: #E6EDF3; font-style: italic } /* Generic.Emph */
+.codehilite .ges { color: #E6EDF3; font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.codehilite .gr { color: #FFA198 } /* Generic.Error */
+.codehilite .gh { color: #79C0FF; font-weight: bold } /* Generic.Heading */
+.codehilite .gi { color: #56D364; background-color: #0F5323 } /* Generic.Inserted */
+.codehilite .go { color: #8B949E } /* Generic.Output */
+.codehilite .gp { color: #8B949E } /* Generic.Prompt */
+.codehilite .gs { color: #E6EDF3; font-weight: bold } /* Generic.Strong */
+.codehilite .gu { color: #79C0FF } /* Generic.Subheading */
+.codehilite .gt { color: #FF7B72 } /* Generic.Traceback */
+.codehilite .g-Underline { color: #E6EDF3; text-decoration: underline } /* Generic.Underline */
+.codehilite .kc { color: #79C0FF } /* Keyword.Constant */
+.codehilite .kd { color: #FF7B72 } /* Keyword.Declaration */
+.codehilite .kn { color: #FF7B72 } /* Keyword.Namespace */
+.codehilite .kp { color: #79C0FF } /* Keyword.Pseudo */
+.codehilite .kr { color: #FF7B72 } /* Keyword.Reserved */
+.codehilite .kt { color: #FF7B72 } /* Keyword.Type */
+.codehilite .ld { color: #79C0FF } /* Literal.Date */
+.codehilite .m { color: #A5D6FF } /* Literal.Number */
+.codehilite .s { color: #A5D6FF } /* Literal.String */
+.codehilite .na { color: #E6EDF3 } /* Name.Attribute */
+.codehilite .nb { color: #E6EDF3 } /* Name.Builtin */
+.codehilite .nc { color: #F0883E; font-weight: bold } /* Name.Class */
+.codehilite .no { color: #79C0FF; font-weight: bold } /* Name.Constant */
+.codehilite .nd { color: #D2A8FF; font-weight: bold } /* Name.Decorator */
+.codehilite .ni { color: #FFA657 } /* Name.Entity */
+.codehilite .ne { color: #F0883E; font-weight: bold } /* Name.Exception */
+.codehilite .nf { color: #D2A8FF; font-weight: bold } /* Name.Function */
+.codehilite .nl { color: #79C0FF; font-weight: bold } /* Name.Label */
+.codehilite .nn { color: #FF7B72 } /* Name.Namespace */
+.codehilite .nx { color: #E6EDF3 } /* Name.Other */
+.codehilite .py { color: #79C0FF } /* Name.Property */
+.codehilite .nt { color: #7EE787 } /* Name.Tag */
+.codehilite .nv { color: #79C0FF } /* Name.Variable */
+.codehilite .ow { color: #FF7B72; font-weight: bold } /* Operator.Word */
+.codehilite .pm { color: #E6EDF3 } /* Punctuation.Marker */
+.codehilite .w { color: #6E7681 } /* Text.Whitespace */
+.codehilite .mb { color: #A5D6FF } /* Literal.Number.Bin */
+.codehilite .mf { color: #A5D6FF } /* Literal.Number.Float */
+.codehilite .mh { color: #A5D6FF } /* Literal.Number.Hex */
+.codehilite .mi { color: #A5D6FF } /* Literal.Number.Integer */
+.codehilite .mo { color: #A5D6FF } /* Literal.Number.Oct */
+.codehilite .sa { color: #79C0FF } /* Literal.String.Affix */
+.codehilite .sb { color: #A5D6FF } /* Literal.String.Backtick */
+.codehilite .sc { color: #A5D6FF } /* Literal.String.Char */
+.codehilite .dl { color: #79C0FF } /* Literal.String.Delimiter */
+.codehilite .sd { color: #A5D6FF } /* Literal.String.Doc */
+.codehilite .s2 { color: #A5D6FF } /* Literal.String.Double */
+.codehilite .se { color: #79C0FF } /* Literal.String.Escape */
+.codehilite .sh { color: #79C0FF } /* Literal.String.Heredoc */
+.codehilite .si { color: #A5D6FF } /* Literal.String.Interpol */
+.codehilite .sx { color: #A5D6FF } /* Literal.String.Other */
+.codehilite .sr { color: #79C0FF } /* Literal.String.Regex */
+.codehilite .s1 { color: #A5D6FF } /* Literal.String.Single */
+.codehilite .ss { color: #A5D6FF } /* Literal.String.Symbol */
+.codehilite .bp { color: #E6EDF3 } /* Name.Builtin.Pseudo */
+.codehilite .fm { color: #D2A8FF; font-weight: bold } /* Name.Function.Magic */
+.codehilite .vc { color: #79C0FF } /* Name.Variable.Class */
+.codehilite .vg { color: #79C0FF } /* Name.Variable.Global */
+.codehilite .vi { color: #79C0FF } /* Name.Variable.Instance */
+.codehilite .vm { color: #79C0FF } /* Name.Variable.Magic */
+.codehilite .il { color: #A5D6FF } /* Literal.Number.Integer.Long */}
+.codehilite{background:light-dark(#f7f7f5,#161616)!important}
+.admonition{border:1px solid var(--line);border-left:3px solid var(--ink);border-radius:8px;padding:10px 16px;margin:0 0 16px;background:light-dark(#f7f7f5,#161616)}
+.admonition-title{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--soft);margin:0 0 4px}
+.admonition p{margin:0 0 6px}
+.pill{position:relative}
+.pill::before{content:"";position:absolute;left:calc(100% + 6px);top:50%;transform:translateY(-50%);border:5px solid transparent;border-right-color:var(--ink)}
+.pill::after{content:attr(data-pill);position:absolute;left:calc(100% + 15px);top:50%;transform:translateY(-50%);white-space:nowrap;font:600 10.5px/1.5 Inter,system-ui,sans-serif;font-style:normal;background:var(--ink);color:var(--bg);padding:1px 8px;border-radius:999px}
+</style>
+</head>
+<body>
+<header><b>Kissly</b><a href="kissly-docs.md">Markdown</a><button id="menu" aria-expanded="false" aria-controls="side">Menu</button></header>
+<div class="wrap">
+<nav class="side" id="side" aria-label="Docs"><p>Docs</p><ol><li><a href="#why-kissly">Why Kissly</a></li><li><a href="#operations">Operations</a></li><li><a href="#constraints">Constraints</a></li><li><a href="#why-side-effects-spread">Why side effects spread</a></li><li><a href="#a-bug-played-back">A bug, played back</a></li><li><a href="#software-that-cant-fail">Software that can&#x27;t fail</a></li><li><a href="#limits">Limits</a></li><li><a href="#dev-tools">Dev tools</a></li><li><a href="#what-kissly-promises">What Kissly promises</a></li></ol></nav>
+<main>
+<section id="why-kissly" data-title="Why Kissly"><h1>Why Kissly</h1>
+<p>All software is mission-critical. When it fails, someone loses money, time or trust, and you lose customers and reputation.</p>
+<p>Kissly is a framework built around one idea: correct software should be the easy path. It gives you a simple way of working that rules out whole families of mistakes, and tools that help you prove your code does what you meant.</p>
+<p>When something does go wrong, Kissly keeps the failure with everything it saw, so you can play it back exactly, fix it, and keep it as a test.</p></section>
+<section id="operations" data-title="Operations"><h1>Operations</h1>
+<p>An operation is one thing a user can do, like adding a todo.</p>
+<p>If you've used other frameworks, it's an API route: a request comes in, and an answer goes back.</p>
+<p>You give each operation a name that starts with a dot, like <code>.add_todo</code>. It's like naming a variable: call it anything you want.</p>
+<p>An operation is made of four small functions, called phases. You mark each one with a comment that names its phase and its operation:</p>
+<div class="codehilite"><pre><span></span><code>// [handle] .add_todo
+   ───┬──── ────┬────
+      │         └── the operation
+      └── the phase
+</code></pre></div>
+
+<p>Here's a whole operation at a glance:</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [route] .add_todo</span>
+<span class="c1 pill" data-pill="Generates the URL for this route">// match POST /todos</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">a</span><span class="p">(</span><span class="n">req</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* read the request */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="c1">// [prefetch] .add_todo</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">b</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* query the database */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="c1">// [handle] .add_todo</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">c</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* decide and save to the database */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="c1">// [render] .add_todo</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">d</span><span class="p">(</span><span class="n">ctx</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* build the answer */</span><span class="w"> </span><span class="p">}</span>
+</code></pre></div>
+
+<p>The shared name, <code>.add_todo</code>, chains the four functions together. Call it anything you like. The function names don't matter.</p>
+<h2>Phases</h2>
+<p>Every operation moves through four phases. Each phase may do only certain things, so side effects happen only where they're safe.</p>
+<p><strong>1. Route:</strong> takes in the user's input and names the action the other phases carry out.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">route</span><span class="p">(</span><span class="n">req</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Request</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">AddTodo</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nb">Some</span><span class="p">(</span><span class="n">AddTodo</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="nc">req</span><span class="p">.</span><span class="n">param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)</span><span class="o">?</span><span class="p">.</span><span class="n">to_string</span><span class="p">()</span><span class="w"> </span><span class="p">})</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>2. Prefetch:</strong> runs queries on the database to get the data the action needs.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [prefetch] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Prefetched</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">same</span><span class="p">:</span><span class="w"> </span><span class="nc">db</span><span class="p">.</span><span class="n">query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">)</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>3. Handle:</strong> makes the decision, the same way every time, from that data alone.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [handle] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">prefetched</span><span class="p">.</span><span class="n">same</span><span class="p">.</span><span class="n">is_some</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="p">;</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>4. Render:</strong> controls what goes back to the user.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [render] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">render</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">String</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">match</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;That todo is already on your list.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<div class="admonition note">
+<p class="admonition-title">Notes</p>
+<p>An operation's phases can live in any file.</p>
+</div></section>
+<section id="constraints" data-title="Constraints"><h1>Constraints</h1>
+<p>Here's <code>.add_todo</code> again. Each phase can do only one thing.</p>
+<p><strong>Route</strong> only reads the request.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">route</span><span class="p">(</span><span class="n">req</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Request</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">AddTodo</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span><span class="w">  </span><span class="c1">// ← the request</span>
+<span class="w">    </span><span class="nb">Some</span><span class="p">(</span><span class="n">AddTodo</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="nc">req</span><span class="p">.</span><span class="n">param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)</span><span class="o">?</span><span class="p">.</span><span class="n">to_string</span><span class="p">()</span><span class="w"> </span><span class="p">})</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>Prefetch</strong> is the only phase that reads the database.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [prefetch] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w">  </span><span class="c1">// ← reads</span>
+<span class="w">    </span><span class="n">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">same</span><span class="p">:</span><span class="w"> </span><span class="nc">db</span><span class="p">.</span><span class="n">query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">)</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>Handle</strong> is the only phase that saves to the database. Everything it saves goes in together, or not at all.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [handle] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span><span class="w">  </span><span class="c1">// ← saves</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">prefetched</span><span class="p">.</span><span class="n">same</span><span class="p">.</span><span class="n">is_some</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="p">;</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><strong>Render</strong> only builds the answer.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [render] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">render</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">String</span><span class="w"> </span><span class="p">{</span><span class="w">  </span><span class="c1">// ← the answer</span>
+<span class="w">    </span><span class="k">match</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;That todo is already on your list.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>Kissly checks these limits when it builds, so code that breaks one never runs.</p>
+<p>The result: every phase of an operation is a pure function. Given the same input, it gives the same output and touches nothing else, so you can test each one on its own.</p>
+<p>Kissly runs the side effects between the phases, and safely passes the data from one phase to the next. Programmers have chased this for decades, and until now it has been a discipline you had to keep by hand.</p>
+<h2>What this allows</h2>
+<ul>
+<li><strong>Exact playback:</strong> Kissly keeps every phase's inputs and outputs, so any request can be played back exactly and inspected.</li>
+<li><strong>Testing without a database:</strong> give the handle phase some rows and check what it decides.</li>
+<li><strong>Bug hunting at scale:</strong> Kissly can run your code against simulated user inputs millions of times, because none of it touches the real world.</li>
+<li><strong>Checks before you run:</strong> Kissly knows every query an operation will make, so it can check them when it builds.</li>
+<li><strong>And more.</strong></li>
+</ul></section>
+<section id="why-side-effects-spread" data-title="Why side effects spread"><h1>Why side effects spread</h1>
+<p>Here's a plain function that checks whether a todo is taken. It's pure and easy to test:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">fn</span><span class="w"> </span><span class="nf">is_taken</span><span class="p">(</span><span class="n">todos</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="p">[</span><span class="n">Todo</span><span class="p">],</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span>
+</code></pre></div>
+
+<p>Now say it has to look in the database itself:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">is_taken</span><span class="p">(</span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Db</span><span class="p">,</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="kt">bool</span><span class="o">&gt;</span>
+</code></pre></div>
+
+<p>It's async now, it can fail, and it needs a connection. Every function that calls it has to change the same way, and so does every function that calls those. One side effect spreads to everything around it, until most of your code is hard to test or play back.</p>
+<p>Every style of programming runs into this. Object-oriented code hides the side effect inside a method. Functional code wraps it in a type, and that type spreads the same way. Functional core, imperative shell and hexagonal architecture push it to the edges, but only by agreement, and nothing shows you when a line crosses over.</p>
+<p>Kissly gives side effects their own place, between the phases. Prefetch says what it needs and stays pure. Kissly runs the queries. Handle gets the rows and stays pure. Nothing on either side of a side effect has to change shape to use it.</p>
+<p>And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every operation, whoever wrote it.</p></section>
+<section id="a-bug-played-back" data-title="A bug, played back"><h1>A bug, played back</h1>
+<p>A shop shows 2 mugs left. Someone orders 3. The order goes through, and stock now reads -1.</p>
+<p>You try it yourself and can't make it happen, because your test shop always has plenty of mugs.</p>
+<p>In Kissly, a check that stock can never go below zero stops that order before anything is saved, and Kissly keeps the failure with everything it saw.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [handle] .order_mugs</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">left</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">prefetched</span><span class="p">.</span><span class="n">mugs</span><span class="p">.</span><span class="n">stock</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">wanted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">quantity</span><span class="p">;</span>
+
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">left</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">SoldOut</span><span class="p">;</span><span class="w"> </span><span class="p">}</span><span class="w">   </span><span class="c1">// asks "is there any?"</span>
+
+<span class="w">    </span><span class="fm">assert!</span><span class="p">(</span><span class="n">left</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">wanted</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">);</span><span class="w">               </span><span class="c1">// stock never goes below zero</span>
+<span class="w">    </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"UPDATE products SET stock = stock - ?1 WHERE id = 'mug'"</span><span class="p">,</span><span class="w"> </span><span class="n">wanted</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>Play it back and you see why: 2 left, 3 wanted. The code only asked "is there any stock?" instead of "is there enough?". It fails the same way every time.</p>
+<p>Change that one question:</p>
+<div class="codehilite"><pre><span></span><code><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">left</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="n">wanted</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">NotEnough</span><span class="p">;</span><span class="w"> </span><span class="p">}</span><span class="w">   </span><span class="c1">// asks "is there enough?"</span>
+</code></pre></div>
+
+<p>Play it back, and the order is turned away with "only 2 left". The recording stays as a test, so the bug can't quietly come back.</p></section>
+<section id="software-that-cant-fail" data-title="Software that can&#x27;t fail"><h1>Software that can't fail</h1>
+<p>Kissly borrows its rules from code that isn't allowed to fail: NASA's Power of 10 rules for spacecraft, and TigerBeetle, a database built to keep track of money. These rules aren't advice. Kissly enforces them twice: its compiler checks the code you write, and its runtime checks that code as it runs. Break a rule, and Kissly stops it before it can do harm.</p>
+<p>Here's how each rule shows up in your code.</p>
+<h2>Assert what must be true</h2>
+<div class="codehilite"><pre><span></span><code><span class="fm">assert!</span><span class="p">(</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">.</span><span class="n">len</span><span class="p">()</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="mi">200</span><span class="p">);</span><span class="w">  </span><span class="c1">// a title is never longer than 200</span>
+</code></pre></div>
+
+<p>Write down what must always be true. If it's ever false, the work stops and Kissly keeps the case for you. An assert can't be caught or skipped, and it takes no message: the line itself says what went wrong.</p>
+<h2>Put a limit on everything</h2>
+<div class="codehilite"><pre><span></span><code><span class="n">db</span><span class="p">.</span><span class="n">query_all</span><span class="p">(</span><span class="s">"SELECT id, title FROM todos ORDER BY id LIMIT 50"</span><span class="p">)</span>
+</code></pre></div>
+
+<p>Every list says how long it can get, and every operation has a time limit. A query with no <code>LIMIT</code> won't build.</p>
+<h2>No hidden inputs</h2>
+<div class="codehilite"><pre><span></span><code><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title, added_at) VALUES (?1, ?2)"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">,</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">now</span><span class="p">);</span>
+</code></pre></div>
+
+<p>The time and random numbers come with the request, as <code>ctx.now</code> and <code>ctx.random</code>. Reading the system clock won't build, so a request played back sees the same time it saw the first time.</p>
+<h2>Handle every outcome</h2>
+<div class="codehilite"><pre><span></span><code>render for .add_todo is missing status: TooLong
+</code></pre></div>
+
+<p>Add a new status to handle and forget it in render, and the build tells you which one is missing.</p>
+<p>Every one of these is enforced, not suggested. The compiler refuses code that breaks a rule, and the runtime stops anything that slips past it, so a broken rule never reaches your users.</p></section>
+<section id="limits" data-title="Limits"><h1>Limits</h1>
+<p>Everything in Kissly has a limit, and every limit is known ahead of time. Going over one gives you a clear failure, never a slow or stuck server.</p>
+<h2>Requests</h2>
+<ul>
+<li><strong>Request body:</strong> 4 KB by default. You can set it anywhere from 1 KB to 64 KB in <code>.kissly</code>.</li>
+<li><strong>Open connections:</strong> 128 at once.</li>
+</ul>
+<h2>Database</h2>
+<ul>
+<li><strong>Queries per prefetch:</strong> 16.</li>
+<li><strong>Rows per list:</strong> every list query says its own <code>LIMIT</code>. One without it won't build.</li>
+<li><strong>Saves per handle:</strong> 21.</li>
+<li><strong>One SQL statement:</strong> 4,096 bytes, with up to 255 values.</li>
+<li><strong>Columns per row:</strong> 32, each name up to 128 characters.</li>
+<li><strong>All the data for one operation:</strong> 256 KB, including the rows prefetch read.</li>
+</ul>
+<h2>Time</h2>
+<ul>
+<li><strong>Each phase:</strong> has 5 seconds to answer, or the request fails.</li>
+<li><strong>Sessions:</strong> last 30 days.</li>
+<li><strong>Workers:</strong> each one sets its own time limit, from 1 second to 10 minutes. Up to 16 run at once.</li>
+</ul>
+<h2>Scheduled and live work</h2>
+<ul>
+<li><strong>Crons:</strong> up to 16, each running every 1 second to 24 hours.</li>
+<li><strong>Live pages:</strong> up to 64 open at once, 4 per visitor, and each lasts up to 10 minutes before it reconnects.</li>
+</ul></section>
+<section id="dev-tools" data-title="Dev tools"><h1>Dev tools</h1>
+<p>Because every phase is pure, Kissly can run your code in ways other frameworks can't. Here's what comes with it.</p>
+<ul>
+<li><strong>Replay:</strong> play any failure back exactly as it happened, and step through what each phase saw and decided.</li>
+<li><strong>The REPL:</strong> run any single phase on its own, with recorded, generated or hand-written inputs. Replay one handle, try a different row in prefetch, or check what render shows for a status.</li>
+<li><strong>Replay diffs:</strong> when a replay's answer changes, Kissly shows exactly what moved, like <code>stock: 8</code> becoming <code>stock: 9</code>.</li>
+<li><strong>Editable recordings:</strong> save a request as plain text, change it, and run it again to try a "what if".</li>
+<li><strong>Regression tests:</strong> keep the recordings of bugs you fixed. <code>kissly replay tests/</code> runs them all after every change.</li>
+<li><strong>Fuzzing:</strong> Kissly throws random but valid user inputs at your operations to find the cases you didn't think of.</li>
+<li><strong>Simulation:</strong> days of traffic, crashes and slow disks, run in minutes. The same seed gives the same run every time, so anything it finds can be played back.</li>
+<li><strong>Workload generators:</strong> describe how your users behave in ordinary code, like signing up, adding todos and deleting them, and simulation plays it out at scale.</li>
+<li><strong>Fault injection:</strong> worker timeouts, dropped connections and storage errors, injected on purpose and the same way every run.</li>
+<li><strong>Failures by hash:</strong> every failure simulation finds gets a short reference that brings back the exact run.</li>
+<li><strong>Failure shrinking:</strong> a failure found after fifty thousand steps is cut down to the few steps that still cause it.</li>
+<li><strong>The CFO:</strong> short for continuous fuzzing orchestrator. It keeps fuzzing and simulating your code around the clock, and saves every failure it finds for you to replay.</li>
+<li><strong>Load testing:</strong> <code>kissly benchmark</code> runs a mix of your operations at full speed and tells you how they hold up.</li>
+<li><strong>Tracing:</strong> follow a single request through every phase, with the reference from its failure page.</li>
+</ul></section>
+<section id="what-kissly-promises" data-title="What Kissly promises"><h1>What Kissly promises</h1>
+<p>Each promise has an edge, and we'd rather tell you where it is.</p>
+<ul>
+<li><strong>Every failure can be played back exactly.</strong> Playback runs your code on what it saw, and never sends an email or calls another service again.</li>
+<li><strong>Nothing is half saved.</strong> A change is saved completely or not at all. An email that already went out can't be taken back, which is why it only goes after the save.</li>
+<li><strong>Checks always stop the work.</strong> Write down what must always be true, like stock never going below zero. The moment it isn't, Kissly stops and keeps the case for you.</li>
+<li><strong>Bugs turn up before your users find them.</strong> Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.</li>
+<li><strong>Whole families of mistakes never run.</strong> Kissly catches them before your code starts. Your own checks catch the rest.</li>
+<li><strong>Fixed bugs stay fixed.</strong> Every recording you keep runs again after each change. It guards the bugs you kept.</li>
+<li><strong>One bad case can't sink the rest.</strong> Every operation has limits, so no single one can run forever or take everything down with it.</li>
+</ul></section>
+<div class="pager" id="pager"></div>
+</main>
+</div>
+<script>
+const secs=[...document.querySelectorAll('main section')];
+const links=[...document.querySelectorAll('nav.side a')];
+const pager=document.getElementById('pager');
+const menu=document.getElementById('menu');
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function show(){
+  let i=secs.findIndex(s=>'#'+s.id===location.hash);if(i<0)i=0;
+  secs.forEach((s,j)=>s.hidden=j!==i);
+  links.forEach((a,j)=>j===i?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  let h='';
+  if(i>0)h+='<a class="prev" href="#'+secs[i-1].id+'"><span>Previous</span>'+esc(secs[i-1].dataset.title)+'</a>';
+  if(i<secs.length-1)h+='<a class="next" href="#'+secs[i+1].id+'"><span>Next</span>'+esc(secs[i+1].dataset.title)+'</a>';
+  pager.innerHTML=h;
+  document.title=secs[i].dataset.title+' · Kissly docs';
+  document.body.classList.remove('open');menu.setAttribute('aria-expanded','false');
+  window.scrollTo(0,0);
+}
+menu.onclick=()=>{const o=document.body.classList.toggle('open');menu.setAttribute('aria-expanded',o)};
+addEventListener('hashchange',show);show();
+</script>
+</body>
+</html>
