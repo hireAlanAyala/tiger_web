@@ -88,6 +88,7 @@ const HOLD = 2200; // pause on the last frame before playing again
 
 if (!reduced) {
   const cells = Array.from(document.querySelectorAll('.feature-cell'));
+  const header = document.querySelector('.header');
   let active = null;
   let pending = false;
   let loop = 0;
@@ -102,12 +103,13 @@ if (!reduced) {
   // screen, as long as at least half of it (or half the screen) shows.
   function pick() {
     pending = false;
-    const vh = innerHeight;
+    const top = header.getBoundingClientRect().bottom; // the sticky bar covers what's above
+    const vh = innerHeight - top;
     let best = null;
     let bestShare = 0.5;
     for (const cell of cells) {
       const r = cell.getBoundingClientRect();
-      const seen = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      const seen = Math.min(r.bottom, innerHeight) - Math.max(r.top, top);
       const share = seen / Math.min(r.height, vh);
       if (share > bestShare) { best = cell; bestShare = share; }
     }
