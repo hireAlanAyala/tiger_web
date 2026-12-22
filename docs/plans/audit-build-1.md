@@ -1,0 +1,337 @@
+# Building the audit, part 1: the build's errors, silent mistakes, cross-site writes
+
+A design, not yet built. It covers the first work after the syntax
+audit (`syntax-audit.md`): one format for what the build says when it
+refuses a project, then the owed items where a developer's mistake
+passes without a word, then the owed items of piece 7. Every rule here
+is a ruling already recorded in `syntax-audit.md`, except where a
+section says "to rule". The design is how each is built and what the
+developer reads.
+
+The owner, 2026-12-22: "when a mistake is done by the user during
+development and caught on the build compiler the error messages need
+to be rust inspired. clear and actionable."
+
+## 1. One format for the build's errors
+
+### Today
+
+The scanner has about 70 places that print an error, each with its own
+`writer.print("error: ...")`. An error is a string: a path and a line,
+no column, no source text. Three shapes are in use (one line with
+`file:line:`, a line with no place at all, and two with `-->` rows).
+Tests compare whole messages as text, so a change of wording breaks
+tests that were checking a rule, not its wording.
+
+### The diagnostic
+
+One type, in a file of its own (`src/build_diagnostic.zig`; the scanner
+is near the blob limit):
+
+```zig
+pub const Diagnostic = struct {
+    kind: Kind,          // which rule; an enum, one tag per rule
+    file: u16,           // index into the scan's files
+    span: Span,          // u32 byte offsets in that file: start, end
+    annotation: ?u32,    // index of the annotation it is under: its phase and operation
+    name: Name,          // at most one name the kind's label is filled with, bounded
+    related: ?Related,   // one other place (file, span): a duplicate, the return a render misses
+};
+```
+
+It holds indexes and offsets, never slices of the source, so a
+diagnostic cannot outlive or misname its file. The label under the
+caret comes from the kind's table, with at most that one name put in.
+
+Every check returns diagnostics into one bounded list
+(`diagnostics_max`, 64 errors; past it the build says how many more it
+did not show; warnings have a list and a count of their own, so they
+never push an error out). Nothing prints while checking. At the end the list is sorted by
+path, then offset, and one function writes it. The same list and
+writer serve warnings.
+
+What each `Kind` says is one comptime table beside the enum: its
+title, its reason and its help. A kind without all three does not
+compile. Wording is changed in that one table.
+
+### What the developer reads
+
+```
+error[status_not_literal]: a handle returns a status the build cannot read
+  --> src/orders.ts:41:10
+   |
+40 |   const status = pick(rows);
+41 |   return status;
+   |          ^^^^^^ a variable
+   |
+   = in: [handle] .place_order
+   = why: an operation's statuses are collected from its returns, so each is written out
+   = help: return the status itself: `return "sold_out";` or `return full ? "sold_out" : "ok";`
+```
+
+The parts, and why each is there:
+
+- **`error[kind]: title`**. The title states the fault as a fact about
+  the code, in the developer's words, never the build's internals. The
+  kind is the rule's name: a developer or an agent searches the guide
+  for it, and tests assert on it.
+- **`--> path:line:column`**, the form editors and terminals open. The
+  column counts characters, as editors do, not bytes.
+- **The source**, the offending line with the line above it, and a
+  caret under the exact text with a label of a few words.
+- **`in`**: the phase and operation, as the annotation writes them.
+- **`why`**: one clause, the reason the rule exists. A rule a
+  developer understands is a rule they stop breaking.
+- **`help`**: what to write instead, as code where it can be. Every
+  kind has one. If a rule cannot say what to write instead, the rule
+  is not ready.
+
+A second place is shown as a second `-->` block with its own label
+("first written here"). After the last error:
+
+```
+error: the build stopped: 3 errors in 2 files
+```
+
+Bounds: a source line is shown to 160 columns and cut with `...`; tabs
+are written as one space so the caret lines up; bytes that are not
+printable are written as `?`. No colour: one output, the same in a
+terminal, a log and a test.
+
+### What changes around it
+
+- **All existing errors move to it** in one change, before any new
+  rule, so the build never speaks in two formats. An
+  annotation-level error, which has only a line today, gets the span of
+  its annotation's text.
+- **Tests assert on the diagnostic** (kind, path, line, column,
+  operation), not on rendered text. One test renders one diagnostic of
+  every kind and compares it with a file kept beside it
+  (`src/testdata/build_diagnostics.txt`), so the wording of every rule
+  is reviewed in one place and a missing help is seen.
+- **The guide** has one page listing every kind with its example,
+  generated from the same table and checked fresh by the gate, as the
+  generated project files are.
+- **Codegen's errors are not the developer's**: they are faults in the
+  manifest the scanner wrote. They stay plain, without the stack, and
+  say "this is a fault in the framework, not in your code".
+- The exit code stays 1.
+
+### Decided here
+
+- **The kind is a name** (`status_not_literal`), not a number. It
+  needs no table of numbers and reads without a lookup; TigerBeetle
+  names its results and its fatal reasons the same way.
+- **No machine-readable form now.** `error[kind]:` and `-->` are
+  already read by tools and agents. A JSON form would be a new flag
+  and is the owner's to ask for.
+
+## 2. Mistakes that pass without a word
+
+Each is a ruling of pieces 3, 4 and 5. The table says where the rule
+is enforced; the build is first wherever the build can know.
+
+| Mistake | Today | Built as |
+|---|---|---|
+| A handle returns something that is not a literal status | accepted; the build guesses | build error `status_not_literal` |
+| A handle with a path that returns nothing | taken as `ok`, writes commit | build error `handle_return_missing` when the function has no `return` at all or ends without one; at run time a missing or empty status fails the operation and commits nothing |
+| A handle returns a status the build never collected | logged, relabelled `storage_error`, render already ran | the operation fails before its render; nothing commits; the failure record's cause is `status_unknown` |
+| A render names a status its handle never returns | passes | build error `render_status_unreturned`, pointing at the case |
+| A render "covers" a status by any `=== "x"` or a comment | passes | covering is a comparison with `ctx.status` (a `case` of a `switch (ctx.status)` or `ctx.status === "x"`), comments not read; `render_status_missing` points at the render and shows the return it does not cover as the second place |
+| `db.query` matches several rows | keeps the first | the server asks for two rows; a second fails the request, cause `query_several_rows`, the SQL in the record |
+| `db.queryAll` without a limit | accepted | build error `list_without_limit`; the limit is a number written in the SQL |
+| SQL built at run time, in prefetch or handle | accepted | build error `sql_not_literal`: the first argument of `db.query`, `db.queryAll` and `db.execute` is a string literal, or a template with no `${}` |
+| A prefetch whose parameters have other names | finds no queries, no error | build error `prefetch_parameters` naming the two expected |
+| A route parameter named `id`, `body` or `operation` | overwrites that field | build error `route_parameter_reserved` |
+
+The rules, exactly. The reviews found that each of these, written
+loosely, refuses correct code or passes a mistake; the cases they gave
+are the tests.
+
+- **Which returns are a handle's.** Only those of the handle function
+  itself. A `return` inside a function or arrow nested in it
+  (`items.filter(function (i) { return i.qty > 5; })`) is not read.
+- **A literal status** is a string literal that is wholly
+  `[a-z0-9_]+`, or an object literal whose own `status:` is one, or a
+  conditional (`a ? "x" : "y"`) of those; `as const` after it is
+  allowed. `return "sold-out"` and `return ""` are refused
+  (`status_spelling`), where today the first is read as `sold`. A
+  `status:` inside a nested object or a call's argument
+  (`worker.notify(id, { status: "pending" })`) is not a status.
+- **An arrow whose body is an expression** returns that expression:
+  `(ctx) => ctx.prefetched.p ? "ok" : "not_found"` passes.
+- **A handle ends by returning.** Its last statement is a `return`, a
+  `throw`, or an `if`/`else`, a `switch` or a `try`/`catch` whose
+  every branch ends so. A `switch` needs a `default` to count; an
+  `if` needs an `else`. This is control flow read from tokens, which
+  the body checks already do; it is stricter than "some path is
+  missing" on purpose. An annotation with no function under it still
+  answers `ok`.
+- **At run time**, behind the build: a handle that returns nothing, an
+  empty string, or anything that is not a string or an object with a
+  string `status`, fails the operation and commits nothing. A status
+  the registry does not hold for that operation is refused in the
+  sidecar before the render runs, and by the server when the answer
+  arrives (a second check, from the other side of the wire); either
+  way nothing commits and the page is discarded.
+- **A render covers a status** by a `case "x":` of a
+  `switch (ctx.status)` or by `ctx.status === "x"` / `"x" === ctx.status`,
+  in the render function itself, comments not read. A `switch` on
+  anything else (`switch (ctx.prefetched.kind)`) is not read, at any
+  depth. Whether the covered branch produces a page is not checked:
+  that is the render's business.
+- **The second row.** The server steps the statement once more after
+  the first row; it does not rewrite the SQL. A second row fails the
+  request with the framework's page; the record names the query's key
+  and its SQL. To check when built: that a one-trip query failing this
+  way does not fall back to two trips and run again.
+- **The limit.** `LIMIT <integer>` at the end of the outer statement:
+  outside every bracket, not in a comment or a string, followed only
+  by `OFFSET` or the end. A limit in a subquery does not count. A
+  limit above the rows a CALL can carry is refused
+  (`list_limit_too_large`), saying the most. A parameter is not a
+  limit: the build must read the number. (The number, not a parameter,
+  is the session's reading in piece 3, marked there "to be
+  confirmed".) A list that reaches its limit is not a failure.
+- **Literal SQL.** The first argument is one string literal or one
+  template literal with no `${}`. A constant (`const SQL = "..."`),
+  strings joined with `+` and a tagged template are refused; the help
+  says to write the SQL at the call, in backticks when it spans
+  lines.
+- **Reserved route parameters.** Everything `ctx` carries: `id`,
+  `data` (after the rename), `operation`, `now`, `visitor`, `user`,
+  `random`, `prefetched`, `status`. Today a parameter of one of the
+  later names is silently lost.
+- **Literal SQL in the example.** The order's `IN` list becomes one
+  parameter (`WHERE id IN (SELECT value FROM json_each(?1))`, after
+  checking the index on the id is still used) and the search's `%q%`
+  moves into the SQL (`'%' || ?1 || '%'`).
+
+Not in this part, because each waits on a ruling:
+
+- **A write's row expectation** (piece 4): the rule is approved, its
+  spelling is not (`.expectRows(1)` was the chat's).
+- **Writes recorded before a status that is not `ok`** (pieces 4, 5):
+  commit as today, or discard.
+- **Route's silent defaults** (piece 2): built with piece 2's other
+  owed items, after the renames.
+
+## 3. The renames, before the rules that name them
+
+`msg` becomes `ctx` in prefetch, and `body` becomes `data` in every
+phase (pieces 2 and 3). The new errors name these (`ctx`, `db`,
+`ctx.data`), so the rename lands first, as one change across the SDK's
+types, the scanner (which reads `msg.id` and `msg.body.<field>` to
+keep one trip), the template, the example and the guide. No old name
+is kept as an alias: a project that still writes `msg` gets
+`prefetch_parameters`, whose help says the new names.
+
+## 4. Cross-site writes and the cookie (piece 7)
+
+- **The cookie is read by its exact name.** Today the parser looks
+  for `tiger_id=` anywhere in the `Cookie` header, so a cookie named
+  `x__Host-tiger_id`, which a sibling subdomain can set, would be read
+  as ours and the `__Host-` prefix would protect nothing. The header
+  is split on `;`, each name trimmed and compared whole; a request
+  that carries our name twice is treated as carrying none. This lands
+  with the rename, not after it.
+- **The server refuses a cross-site write.** The parser keeps three
+  more header values, each bounded: `Sec-Fetch-Site`, `Origin` and
+  `Host`. A request that repeats `Sec-Fetch-Site` or `Origin` is
+  refused. For a request that is not a GET (the parser accepts no
+  HEAD or OPTIONS), before any slot is taken or handler runs:
+  - `Sec-Fetch-Site` present: it decides alone. `same-origin` and
+    `none` pass; anything else is refused.
+  - Absent, `Origin` present: `Origin: null` is refused. Otherwise its
+    host and port must be the request's `Host`: both lowercased, a
+    missing port taken as the scheme's default, an IPv6 host compared
+    in its brackets. No `Host` to compare with is refused.
+  - Neither present: passes. A script, `curl`, or a browser older
+    than both headers, which `SameSite=Lax` still covers for
+    everything but the sign-in case.
+  `X-Forwarded-Host` is never read. A proxy in front must pass `Host`
+  on (nginx does not by default); the guide's deploy page says so, and
+  it only matters for a browser that sends no `Sec-Fetch-Site`.
+  The answer is the failure page with outcome "failed" (asking again
+  cannot work), one warning per refusal, bounded per tick, and with
+  `--failures-on-page` the page names the cause and the header values.
+  No failure record: no slot was taken.
+  Not taken: comparing with a configured origin (the chat's proposal).
+  It is exact behind any proxy, at the price of a setting every
+  deployment must get right; it is the owner's if wanted.
+- **The build refuses a GET that writes**: a route whose match is GET
+  and whose handle calls `db.execute`, dispatches a worker, or returns
+  a `session`. The server holds the same rule at run time for what the
+  build cannot see. Error `get_writes`, pointing at the write, the route's
+  `// match` as the second place; help: "match POST".
+- **The cookie is `__Host-tiger_id`, always `Secure`**, `Path=/`, no
+  `Domain`. A cookie under the old name is not read: every browser is
+  a new visitor once, acceptable before anyone outside runs it.
+  `HttpOnly` and `SameSite=Lax` stay. Checked when built: Chromium and
+  Firefox accept it on `http://localhost`; if WebKit does not, the
+  guide says so. A browser drops a `Secure` cookie on plain HTTP to
+  any other host (a phone on the local network), so every request
+  would be a new visitor with no word: the server warns once when a
+  plain-HTTP request's `Host` is not localhost.
+- **The example gives an account its own id**
+  (`ctx.random.id("user")`), and the guide with it.
+
+Not in this part: **escaping in render** (piece 6) waits on how the
+TypeScript adapter escapes (a build check, the build inserting the
+escape, or a tagged template).
+
+## Order of building
+
+Each step is one pull request through the full gates.
+
+1. The two failing sidecar simulation tests on `main`, found
+   2026-12-22 behind a compile error: understood and fixed first,
+   since no gate run passes until they are.
+2. The server's side of section 4: the cookie read by its exact name
+   and renamed, the cross-site refusal. Security fixes that depend on
+   nothing else here.
+3. The diagnostic: the type, the writer, the table, every existing
+   error moved, the tests moved to assert on kinds.
+4. The renames.
+5. Section 2's rules. The literal status first, since both render
+   checks need exact status sets; then the rest of the build's; then
+   the three at run time (missing status, unknown status, second
+   row). Each with the reviews' cases as tests and a mutation check
+   that the test fails without the rule.
+6. `get_writes` and the example's account id.
+
+## The reviews (2026-12-22)
+
+A TigerBeetle-minded review (told to read TIGER_STYLE first and given
+no hint) and the owner's architecture chat both read the first draft.
+Both: agree with changes. What changed is above; in short:
+
+- Both found the cross-site rule incomplete (`Origin: null`, repeated
+  headers, ports, proxies) and several text rules inexact, each with
+  code that was wrongly refused or wrongly passed.
+- The review found the cookie's substring match, which would have
+  made `__Host-` worthless, and that "nothing applied" was the wrong
+  outcome for a refusal that can never succeed.
+- The review asked for a tighter diagnostic (indexes not slices,
+  labels from the table, warnings counted apart, no colour) and no
+  JSON form; TigerBeetle names its errors, which settled the kind's
+  spelling.
+
+Where a reviewer was not followed:
+
+- The chat would let a prefetch name its parameters anything. The
+  owner ruled the names fixed (piece 3).
+- The chat would require a configured origin, and refuse a write with
+  neither header. Not taken, for the reasons under section 4.
+- The chat would have the build check that a covered status renders
+  something. A render's content is the application's.
+
+## To rule (the owner)
+
+- **Route parameters under `ctx.params`**, not spread into `ctx` (the
+  review's). It removes the reserved-name rule and the lost
+  parameters with it, and changes what every handler that reads a
+  path parameter writes. Until ruled, the reserved names are built.
+- **A write's row expectation**: its spelling.
+- **Writes before a status that is not `ok`**: commit, or discard.
+- **How the TypeScript adapter escapes** in a render.
