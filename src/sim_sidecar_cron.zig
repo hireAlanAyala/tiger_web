@@ -294,7 +294,7 @@ test "cron: a run waits for a free slot, and takes none while it waits" {
     _ = try cron_run_next(&h, purge);
 }
 
-test "cron: when the turn is given back, a submitted operation, then a cron, then a request" {
+test "cron: the turn given back: a submitted operation starts, then a cron, then waiting slots" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -327,16 +327,20 @@ test "cron: when the turn is given back, a submitted operation, then a cron, the
     try both.a.expect_ok();
     try both.b.expect_ok();
     try std.testing.expect(h.worker_lifecycle_settles());
-    // The first request's CALL; the submitted operation's two (its
-    // prefetch takes a slot without the turn, its handle waits for
-    // it); the cron's; the second request's.
+    // The first request's CALL; the submitted operation's prefetch
+    // (it takes a slot without the turn); the cron's, which is given
+    // the turn ahead of every slot that waits for it
+    // (`decision-mutation-turn.md`, "Who goes next"); then the
+    // submitted operation's handle and the second request's.
     try std.testing.expect(h.sidecar.calls_order_count >= calls_before + 5);
     const order = h.sidecar.calls_order[calls_before..][0..5];
     try std.testing.expect(order[0] == .request);
     const cron_at = std.mem.indexOfScalar(CallFor, order, .cron).?;
     const request_last = std.mem.lastIndexOfScalar(CallFor, order, .request).?;
     const submitted_last = std.mem.lastIndexOfScalar(CallFor, order, .submitted).?;
-    try std.testing.expect(submitted_last < cron_at);
+    const submitted_first = std.mem.indexOfScalar(CallFor, order, .submitted).?;
+    try std.testing.expect(submitted_first < cron_at);
+    try std.testing.expect(cron_at < submitted_last);
     try std.testing.expect(cron_at < request_last);
     try std.testing.expectEqual(
         @as(usize, 2),

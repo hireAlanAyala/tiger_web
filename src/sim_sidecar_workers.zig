@@ -1253,7 +1253,12 @@ test "worker: with no worker process idle a dispatch waits; its deadline counts 
     try resp.expect_ok();
     h.sidecar.dispatch_worker_name_second = null;
     h.prepare_next_request();
-    _ = try h.dispatch_worker();
+    // Not `dispatch_worker`: it expects its dispatch to be the only
+    // one pending, and here two already are.
+    h.inject_post();
+    const resp_third = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_third.expect_ok();
+    h.sidecar.dispatch_worker_name = null;
     try std.testing.expectEqual(@as(u8, 3), h.server.pending_index.len);
     h.run_until(TestHarness.two_workers_in_flight);
 
@@ -1434,7 +1439,7 @@ test "worker: named data of exactly the size limit is given whole; one byte over
     // Not cut to the limit and handed over: half a document.
     h.prepare_next_request();
     const op_over = (try h.dispatch_worker()) - 1;
-    h.worker_answer(.{ .raw = &result_data_over });
+    h.worker_answer(.{ .raw = result_data_over });
     try std.testing.expect(h.worker_lifecycle_settles());
     try expect_failure_operation_committed(&h, worker_operation, .threw, op_over);
 }
