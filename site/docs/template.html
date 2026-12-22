@@ -56,10 +56,11 @@ table{border-collapse:collapse;margin:12px 0;font-size:.95em}th,td{padding:6px 1
 .compare select{font:inherit;padding:3px 6px;margin-left:6px}#cmp-note{font-size:.85em;color:#666}
 .lang-pick select{font:inherit;padding:3px 6px;margin-left:6px}.lang-pick label{display:block;margin-bottom:6px}
 .er{color:#d73a49;font-weight:600}.eb{font-weight:600}.ep{color:#0366d6}.eh{color:#22863a;font-weight:600}
+header a.home{color:var(--ink);text-decoration:none}header nav.top{display:flex;gap:16px;margin-left:auto}header nav.top a{font-size:14px;color:var(--soft);text-decoration:none}header nav.top a:hover{color:var(--ink)}
 </style>
 </head>
 <body>
-<header><b>Kissly</b><a href="kissly-docs.md">Markdown</a><button id="menu" aria-expanded="false" aria-controls="side">Menu</button></header>
+<header><a class="home" href="/"><b>Kissly</b></a><nav class="top"><a href="/">Home</a><a href="#why-kissly">Docs</a><a href="kissly-docs.md">Markdown</a></nav><button id="menu" aria-expanded="false" aria-controls="side">Menu</button></header>
 <div class="wrap">
 <nav class="side" id="side" aria-label="Docs">{{LINKS}}</nav>
 <main>
