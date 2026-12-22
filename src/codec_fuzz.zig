@@ -18,6 +18,12 @@
 //!   - `app.translate` must accept any (method, path, body) triple
 //!     `parse_request` returned without crashing — null is fine,
 //!     a typed Message is fine, panic is not.
+//!   - The identity cookie and the cross-site headers, when kept, are
+//!     slices of the input; `cross_site.decide` is total over them, and
+//!     a GET is refused only for a repeated header.
+//!   - A request generated unmutated with a known cookie and cross-site
+//!     headers (`cookie_cases`, `cross_site_cases`) is read exactly as
+//!     the case says: the cookie's value, and the decision.
 //!
 //! Follows TigerBeetle's per-protocol fuzz pattern (see
 //! `src/message_bus_fuzz.zig`): cluster sim covers behavior; per-
@@ -27,6 +33,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const http = @import("framework/http.zig");
+const cross_site = @import("framework/cross_site.zig");
 const app = @import("app.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const stdx = @import("stdx");
@@ -47,6 +54,62 @@ const paths = [_][]const u8{
     "/logout",
 };
 
+/// Cookie headers, and the identity cookie each must be read as: the
+/// name compared whole, our name twice none, the name before the rename
+/// none.
+const cookie_cases = [_]struct { header: []const u8, value: ?[]const u8 }{
+    .{ .header = "", .value = null },
+    .{ .header = "Cookie: __Host-tiger_id=abc\r\n", .value = "abc" },
+    .{ .header = "Cookie: a=1; __Host-tiger_id = abc ;b=2\r\n", .value = "abc" },
+    .{ .header = "Cookie: x__Host-tiger_id=evil\r\n", .value = null },
+    .{ .header = "Cookie: x__Host-tiger_id=evil; __Host-tiger_id=ok\r\n", .value = "ok" },
+    .{ .header = "Cookie: tiger_id=old\r\n", .value = null },
+    .{ .header = "Cookie: __Host-tiger_id=a; __Host-tiger_id=a\r\n", .value = null },
+    .{ .header = "Cookie: __Host-tiger_id=a\r\nCookie: __Host-tiger_id=b\r\n", .value = null },
+    .{ .header = "Cookie: __Host-tiger_id=\r\n", .value = null },
+};
+
+/// Cross-site headers, and the decision for a request that is not a
+/// GET. A GET passes but for a repeated `Sec-Fetch-Site` or `Origin`.
+const cross_site_cases = [_]struct { headers: []const u8, decision: cross_site.Decision }{
+    .{ .headers = "", .decision = .pass },
+    .{ .headers = "Host: shop.example\r\n", .decision = .pass },
+    .{ .headers = "Sec-Fetch-Site: same-origin\r\n", .decision = .pass },
+    .{ .headers = "Sec-Fetch-Site: none\r\nOrigin: null\r\n", .decision = .pass },
+    .{ .headers = "Sec-Fetch-Site: cross-site\r\n", .decision = .sec_fetch_site_cross },
+    .{ .headers = "Sec-Fetch-Site: same-site\r\n", .decision = .sec_fetch_site_cross },
+    .{ .headers = "Host: shop.example\r\nOrigin: https://shop.example\r\n", .decision = .pass },
+    .{ .headers = "Host: SHOP.example:443\r\nOrigin: https://shop.example\r\n", .decision = .pass },
+    .{ .headers = "Host: [::1]:3000\r\nOrigin: http://[::1]:3000\r\n", .decision = .pass },
+    .{
+        .headers = "X-Forwarded-Host: shop.example\r\nHost: evil.example\r\n" ++
+            "Origin: https://shop.example\r\n",
+        .decision = .origin_other_host,
+    },
+    .{
+        .headers = "Host: shop.example\r\nOrigin: https://evil.example\r\n",
+        .decision = .origin_other_host,
+    },
+    .{
+        .headers = "Host: shop.example:80\r\nOrigin: https://shop.example\r\n",
+        .decision = .origin_other_host,
+    },
+    .{ .headers = "Origin: https://shop.example\r\n", .decision = .host_missing },
+    .{ .headers = "Host: shop.example\r\nOrigin: null\r\n", .decision = .origin_null },
+    .{ .headers = "Origin: a\r\norigin: a\r\n", .decision = .origin_repeated },
+    .{
+        .headers = "Sec-Fetch-Site: none\r\nSEC-FETCH-SITE: none\r\n",
+        .decision = .sec_fetch_site_repeated,
+    },
+    .{ .headers = "Host: a\r\nHost: a\r\nOrigin: http://a\r\n", .decision = .host_repeated },
+};
+
+/// What an unmutated `mostly_valid` request must be read as.
+const Expected = struct {
+    identity_cookie: ?[]const u8,
+    decision_write: cross_site.Decision,
+};
+
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     const seed = args.seed;
     const events_max = args.events_max orelse 50_000;
@@ -58,6 +121,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var invalids: u64 = 0;
     var incompletes: u64 = 0;
     var translates_ok: u64 = 0;
+    var expectations_checked: u64 = 0;
 
     for (0..events_max) |_| {
         const mode_roll = prng.range_inclusive(u32, 0, 99);
@@ -68,7 +132,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         else
             .boundary;
 
-        const len = generate(allocator, &prng, mode, &buf);
+        var expected: ?Expected = null;
+        const len = generate(allocator, &prng, mode, &buf, &expected);
         const input = buf[0..len];
 
         const result = http.parse_request(input, app.request_body_max);
@@ -85,6 +150,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 // `max_header_size` bytes however the bytes arrived.
                 assert(c.total_len - c.body.len <= http.max_header_size);
                 completes += 1;
+                if (headers_check(input, &c, expected)) expectations_checked += 1;
 
                 // Boundary check 2 — translate must not crash on whatever
                 // the parser accepts. Null is a valid outcome (unmapped
@@ -102,8 +168,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     }
 
     log.info(
-        "Codec fuzz done: iters={d} complete={d} invalid={d} incomplete={d} translated={d}",
-        .{ iterations, completes, invalids, incompletes, translates_ok },
+        "Codec fuzz done: iters={d} complete={d} invalid={d} incomplete={d} translated={d} " ++
+            "expected={d}",
+        .{ iterations, completes, invalids, incompletes, translates_ok, expectations_checked },
     );
     assert(iterations == events_max);
     // Generator-coverage asserts — only meaningful at sample sizes
@@ -116,14 +183,66 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(completes > 0);
         assert(invalids > 0);
         assert(translates_ok > 0);
+        assert(expectations_checked > 0);
     }
+}
+
+/// The identity cookie and cross-site headers of a parsed request:
+/// slices of the input, a decision for any of them, a GET refused only
+/// for a repeat; and, for an unmutated request, exactly what its case
+/// says. Returns whether there was an expectation to check.
+fn headers_check(input: []const u8, parsed: anytype, expected: ?Expected) bool {
+    if (parsed.identity_cookie) |value| assert(slice_within(input, value));
+    const headers = &parsed.cross_site;
+    inline for (.{ headers.sec_fetch_site, headers.origin, headers.host }) |header| {
+        switch (header) {
+            .one => |value| assert(slice_within(input, value)),
+            .absent, .repeated => {},
+        }
+    }
+    const decision = cross_site.decide(parsed.method, headers);
+    if (parsed.method == .get) {
+        assert(decision == .pass or decision == .sec_fetch_site_repeated or
+            decision == .origin_repeated);
+    }
+    if (headers.sec_fetch_site == .repeated) assert(decision == .sec_fetch_site_repeated);
+    const case = expected orelse return false;
+    if (case.identity_cookie) |value| {
+        assert(std.mem.eql(u8, parsed.identity_cookie.?, value));
+    } else {
+        assert(parsed.identity_cookie == null);
+    }
+    const decision_expected: cross_site.Decision = switch (parsed.method) {
+        .get => switch (case.decision_write) {
+            .sec_fetch_site_repeated, .origin_repeated => case.decision_write,
+            else => .pass,
+        },
+        .put, .post, .delete => case.decision_write,
+    };
+    assert(decision == decision_expected);
+    return true;
+}
+
+/// Whether `inner` lies inside `outer`'s bytes (or is empty).
+fn slice_within(outer: []const u8, inner: []const u8) bool {
+    if (inner.len == 0) return true;
+    const outer_start = @intFromPtr(outer.ptr);
+    const inner_start = @intFromPtr(inner.ptr);
+    return inner_start >= outer_start and inner_start + inner.len <= outer_start + outer.len;
 }
 
 /// Build one fuzz input into `out`. Returns the number of bytes written.
 /// Capped at the receive buffer's size (`http.recv_buf_size`) since
 /// longer inputs can only test the "header too large → invalid" path,
 /// which is already covered by shapes in the boundary mode.
-fn generate(_: std.mem.Allocator, prng: *PRNG, mode: Mode, out: []u8) usize {
+fn generate(
+    _: std.mem.Allocator,
+    prng: *PRNG,
+    mode: Mode,
+    out: []u8,
+    expected: *?Expected,
+) usize {
+    assert(expected.* == null);
     switch (mode) {
         .random_bytes => {
             const len = prng.range_inclusive(usize, 0, @min(out.len, 1024));
@@ -140,6 +259,10 @@ fn generate(_: std.mem.Allocator, prng: *PRNG, mode: Mode, out: []u8) usize {
             pos += writeAll(out[pos..], " ");
             pos += writeAll(out[pos..], path);
             pos += writeAll(out[pos..], " HTTP/1.1\r\n");
+            const cookie_case = cookie_cases[prng.index(&cookie_cases)];
+            const cross_site_case = cross_site_cases[prng.index(&cross_site_cases)];
+            pos += writeAll(out[pos..], cookie_case.header);
+            pos += writeAll(out[pos..], cross_site_case.headers);
             if (body_len > 0) {
                 var lenbuf: [32]u8 = undefined;
                 const lenstr = std.fmt.bufPrint(
@@ -160,6 +283,11 @@ fn generate(_: std.mem.Allocator, prng: *PRNG, mode: Mode, out: []u8) usize {
             if (prng.range_inclusive(u32, 0, 99) < 70 and pos > 0) {
                 const idx = prng.range_inclusive(usize, 0, pos - 1);
                 out[idx] = prng.int(u8);
+            } else {
+                expected.* = .{
+                    .identity_cookie = cookie_case.value,
+                    .decision_write = cross_site_case.decision,
+                };
             }
             return pos;
         },

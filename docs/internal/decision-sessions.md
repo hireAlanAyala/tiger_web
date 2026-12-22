@@ -11,18 +11,30 @@ Every browser is a **visitor**, and on it a **user** may be signed in.
 Both are 128-bit ids, held by one cookie the server signs:
 
 ```
-tiger_id=<visitor: 32 hex>.<user: 32 hex>.<issued: 16 hex>.<HMAC-SHA256: 64 hex>
+__Host-tiger_id=<visitor: 32 hex>.<user: 32 hex>.<issued: 16 hex>.<HMAC-SHA256: 64 hex>
 ```
 
-147 bytes, lowercase hex only, `Path=/; HttpOnly; SameSite=Lax;
-Max-Age=31536000` (`src/framework/auth.zig`). `issued` is the server's
+147 bytes, lowercase hex only, `Path=/; Secure; HttpOnly; SameSite=Lax;
+Max-Age=31536000` (`src/framework/auth.zig`). The `__Host-` prefix and
+`Secure` since 2026-12-22 (`docs/plans/audit-build-1.md`, section 4):
+a browser keeps it only when the host itself set it over HTTPS or on
+`http://localhost`, with `Path=/` and no `Domain`, so a sibling
+subdomain can neither set nor shadow it. The parser reads it by its
+exact name (`http.cookie_pairs_scan`: the header split on `;`, each
+name trimmed and compared whole, with case); a request that carries
+the name twice carries none, and the name before (`tiger_id`) is not
+read, so every browser was a new visitor once. `issued` is the server's
 time in milliseconds when it wrote the cookie. The MAC is over the 40
 raw bytes of the three. A user of 0 means nobody is signed in. A cookie
 of any other length (the 130-byte one before expiry, the 97-byte one
 before visitors) is refused by its length, so its browser becomes a new
 visitor.
 
-- **Resolved once per request**, in `try_dispatch`, before anything can
+- **A cross-site write is refused first** (`cross_site.zig`), before
+  the identity is resolved: no visitor is minted and no cookie set, so
+  a browser whose cookie the cross-site request did not carry keeps it.
+  The failure page, outcome `failed`, no slot and no record.
+- **Resolved once per request**, in `try_dispatch`, before anything else can
   answer it, and kept on the connection (`Connection.identity`) until
   the next request: a request that waits for the mutation turn, its
   connection or its slot, keeps the identity it had. Each slot takes it

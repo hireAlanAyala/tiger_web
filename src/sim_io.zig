@@ -98,7 +98,7 @@ pub const SimIO = struct {
     /// a test of what the server does with bytes that arrive together
     /// (a request whose headers end inside the read that passes a limit).
     recv_whole: bool,
-    /// The `tiger_id` cookie every injected request sends: one this
+    /// The `__Host-tiger_id` cookie every injected request sends: one this
     /// key signed for these ids (by default a visitor and a user, both
     /// 1), these bytes as they are (a forged or old cookie), or none.
     cookie: RequestCookie,
@@ -277,6 +277,18 @@ pub const SimIO = struct {
         );
     }
 
+    /// Inject an HTTP POST with `extra_headers` (each line ending in
+    /// CRLF), as a browser sends `Origin` and `Sec-Fetch-Site`.
+    pub fn inject_post_with_headers(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        body: []const u8,
+        extra_headers: []const u8,
+    ) void {
+        self.inject_with_body(client_index, "POST ", path, body, extra_headers);
+    }
+
     /// Inject an HTTP PUT request to a path with a body.
     pub fn inject_put(self: *SimIO, client_index: usize, path: []const u8, body: []const u8) void {
         self.inject_with_body(client_index, "PUT ", path, body, "");
@@ -349,7 +361,7 @@ pub const SimIO = struct {
         );
     }
 
-    fn inject_get_with_headers(
+    pub fn inject_get_with_headers(
         self: *SimIO,
         client_index: usize,
         path: []const u8,
@@ -427,8 +439,8 @@ pub const SimIO = struct {
     pub const HttpResponse = struct {
         status_code: u16,
         body: []const u8,
-        /// The value of the `tiger_id` cookie the response sets, or null
-        /// when it sets none.
+        /// The value of the `__Host-tiger_id` cookie the response sets,
+        /// or null when it sets none.
         set_cookie: ?[]const u8,
 
         /// The identity the response's cookie names, verified with the
@@ -945,7 +957,7 @@ pub fn write_cookie_header(cookie: SimIO.RequestCookie, buf: []u8) usize {
     return prefix.len + value.len + crlf.len;
 }
 
-/// The `tiger_id` value a response's headers set, or null.
+/// The `__Host-tiger_id` value a response's headers set, or null.
 fn set_cookie_value(headers: []const u8) ?[]const u8 {
     const marker = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
     assert(std.mem.indexOf(u8, headers, marker) ==

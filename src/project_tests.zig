@@ -2801,7 +2801,7 @@ test "example shop: an open order page is sent again when its order is written" 
 /// has a deadline.
 const LiveStream = struct {
     socket: std.net.Stream,
-    /// The `tiger_id` the stream's headers set, if they set one.
+    /// The `__Host-tiger_id` the stream's headers set, if they set one.
     set_cookie: ?[]const u8,
     /// The bytes received, headers first; `chunks_pos` is the first not
     /// decoded yet.
@@ -2840,7 +2840,7 @@ const LiveStream = struct {
         errdefer stream.socket.close();
 
         const cookie_line = if (cookie) |value|
-            try dev.shell.fmt("Cookie: tiger_id={s}\r\n", .{value})
+            try dev.shell.fmt("Cookie: __Host-tiger_id={s}\r\n", .{value})
         else
             "";
         try stream.socket.writeAll(try dev.shell.fmt(
@@ -2886,7 +2886,7 @@ const LiveStream = struct {
                 unbuffered = std.mem.eql(u8, value, "no");
             }
             if (std.ascii.eqlIgnoreCase(name, "set-cookie")) {
-                const prefix = "tiger_id=";
+                const prefix = "__Host-tiger_id=";
                 assert(std.mem.startsWith(u8, value, prefix));
                 const value_end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
                 stream.set_cookie = try shell.arena.allocator().dupe(
@@ -3034,7 +3034,7 @@ const stream_retry_first_max_ms = 6_000;
 /// The first line of a page's event (`src/framework/sse.zig`).
 const patch_event_head = "event: datastar-patch-elements\n";
 
-/// A `tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
+/// A `__Host-tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
 /// each id 32 hex digits, the stamp 16 (`auth.zig`).
 const cookie_value_len = 32 + 1 + 32 + 1 + 16 + 1 + 64;
 
@@ -4141,7 +4141,7 @@ pub const ProjectServer = struct {
         return dev.wait_until_body_as(method, path, null, expected);
     }
 
-    /// `wait_until_body` for the browser whose `tiger_id` is `cookie`
+    /// `wait_until_body` for the browser whose `__Host-tiger_id` is `cookie`
     /// (a new visitor each time when null).
     fn wait_until_body_as(
         dev: *const ProjectServer,
@@ -4170,8 +4170,8 @@ pub const ProjectServer = struct {
         return error.ProjectNeverServedExpected;
     }
 
-    /// A request that sends `cookie` as its `tiger_id`, and the
-    /// `tiger_id` its response sets, if any.
+    /// A request that sends `cookie` as its `__Host-tiger_id`, and the
+    /// `__Host-tiger_id` its response sets, if any.
     fn request_with_cookie(
         dev: *const ProjectServer,
         method: std.http.Method,
@@ -4189,7 +4189,7 @@ pub const ProjectServer = struct {
         const url = try dev.shell.fmt("http://127.0.0.1:{d}{s}", .{ dev.port, path });
         const cookie_header: []const std.http.Header = if (cookie) |value| &.{.{
             .name = "Cookie",
-            .value = try dev.shell.fmt("tiger_id={s}", .{value}),
+            .value = try dev.shell.fmt("__Host-tiger_id={s}", .{value}),
         }} else &.{};
         var header_buffer: [16 * 1024]u8 = undefined;
         var http_request = try client.open(method, try std.Uri.parse(url), .{
@@ -4209,7 +4209,7 @@ pub const ProjectServer = struct {
         var headers = http_request.response.iterateHeaders();
         while (headers.next()) |header| {
             if (!std.ascii.eqlIgnoreCase(header.name, "set-cookie")) continue;
-            const prefix = "tiger_id=";
+            const prefix = "__Host-tiger_id=";
             assert(set_cookie == null);
             assert(std.mem.startsWith(u8, header.value, prefix));
             const end = std.mem.indexOfScalar(u8, header.value, ';') orelse header.value.len;

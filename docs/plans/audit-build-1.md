@@ -289,7 +289,14 @@ Each step is one pull request through the full gates.
    since no gate run passes until they are.
 2. The server's side of section 4: the cookie read by its exact name
    and renamed, the cross-site refusal. Security fixes that depend on
-   nothing else here.
+   nothing else here. Built 2026-12-22 (`cross_site.zig`, `http.zig`,
+   `auth.zig`), but for the warning when a plain-HTTP request's `Host`
+   is not localhost: the server has no TLS and reads no forwarded
+   header, so every request it receives is plain HTTP to it, and
+   behind a TLS proxy it would warn on every request. Open: how the
+   server learns the scheme (a setting, or the proxy's word), or drop
+   the warning. Read as built: a repeated `Sec-Fetch-Site` or `Origin`
+   refuses a GET too; a repeated `Host` is no `Host` to compare with.
 3. The diagnostic: the type, the writer, the table, every existing
    error moved, the tests moved to assert on kinds.
 4. The renames.

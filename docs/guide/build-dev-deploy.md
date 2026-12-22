@@ -229,6 +229,15 @@ Two rules today:
   when you build where you run.
 - **The server needs io_uring.** Linux 5.5 or newer, and not blocked by
   the container runtime.
+- **Serve it over HTTPS, with a proxy that passes `Host` on.** The
+  session cookie is `Secure`: over plain HTTP a browser keeps it only
+  for `localhost`. A write from another site is refused, and for a
+  browser that does not send `Sec-Fetch-Site` the server compares the
+  request's `Origin` with its `Host`, port included: a proxy that
+  rewrites `Host` to its upstream (nginx's default; `proxy_set_header
+  Host $http_host;` keeps it, port and all) makes those browsers'
+  writes refused. `X-Forwarded-Host` is never
+  read.
 
 ### In a container
 
