@@ -61,8 +61,11 @@ def demote(md):
             fenced = not fenced
         out.append("#" + line if not fenced and line.startswith("#") else line)
     return "\n".join(out) + "\n"
-open(os.path.join(OUT, "kissly-docs.md"), "w").write(
-    "# Kissly docs\n\n" + "\n".join(demote(md) for md in mds))
+def langs_md(m):
+    name = m.group(1)
+    return "\n\n".join(f"**{label}**\n\n```{k}\n" + open(os.path.join(HERE, "snippets", name, f"{k}.{ext}")).read().rstrip() + "\n```" for k, label, ext in LANGS)
+open(os.path.join(OUT, "kissly-docs.md"), "w").write(re.sub(r"<!--LANGS (\w+)-->", langs_md,
+    "# Kissly docs\n\n" + "\n".join(demote(md) for md in mds)))
 open(os.path.join(OUT, "llms.txt"), "w").write(
     "# Kissly docs\n\n- [Kissly docs](kissly-docs.md): " +
     ", ".join(md.splitlines()[0][2:] for md in mds) + "\n")

@@ -181,7 +181,155 @@ Kissly isn't tied to one language. You write your operations in the language you
 
 Here's the same operation in each:
 
-<!--LANGS add_todo-->
+**Rust**
+
+```rust
+// [route] .add_todo
+// match POST /todos
+pub fn route(req: &Request) -> Option<AddTodo> {
+    Some(AddTodo { title: req.param("title")?.to_string() })
+}
+
+// [prefetch] .add_todo
+pub fn prefetch(ctx: &PrefetchCtx, db: &PrefetchDb) -> Prefetched {
+    Prefetched { same: db.query("SELECT id FROM todos WHERE title = ?1", &ctx.data.title) }
+}
+
+// [handle] .add_todo
+pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
+    if ctx.prefetched.same.is_some() { return Status::Taken; }
+    db.execute("INSERT INTO todos (title) VALUES (?1)", &ctx.data.title);
+    Status::Ok
+}
+
+// [render] .add_todo
+pub fn render(ctx: &RenderCtx) -> String {
+    match ctx.status {
+        Status::Ok => "<p>Added.</p>".into(),
+        Status::Taken => "<p>Already on your list.</p>".into(),
+    }
+}
+```
+
+**TypeScript**
+
+```typescript
+// [route] .add_todo
+// match POST /todos
+export function route(req: Request) {
+  return { title: req.param("title") };
+}
+
+// [prefetch] .add_todo
+export function prefetch(ctx: PrefetchCtx, db: PrefetchDb) {
+  return { same: db.query("SELECT id FROM todos WHERE title = ?1", ctx.data.title) };
+}
+
+// [handle] .add_todo
+export function handle(ctx: HandleCtx, db: WriteDb) {
+  if (ctx.prefetched.same) return "taken";
+  db.execute("INSERT INTO todos (title) VALUES (?1)", ctx.data.title);
+  return "ok";
+}
+
+// [render] .add_todo
+export function render(ctx: RenderCtx) {
+  switch (ctx.status) {
+    case "ok": return "<p>Added.</p>";
+    case "taken": return "<p>Already on your list.</p>";
+  }
+}
+```
+
+**Go**
+
+```go
+// [route] .add_todo
+// match POST /todos
+func Route(req *kissly.Request) *AddTodo {
+	return &AddTodo{Title: req.Param("title")}
+}
+
+// [prefetch] .add_todo
+func Prefetch(ctx *kissly.PrefetchCtx, db *kissly.PrefetchDb) Prefetched {
+	return Prefetched{Same: db.Query("SELECT id FROM todos WHERE title = ?1", ctx.Data.Title)}
+}
+
+// [handle] .add_todo
+func Handle(ctx *kissly.HandleCtx, db *kissly.WriteDb) Status {
+	if ctx.Prefetched.Same != nil {
+		return Taken
+	}
+	db.Execute("INSERT INTO todos (title) VALUES (?1)", ctx.Data.Title)
+	return Ok
+}
+
+// [render] .add_todo
+func Render(ctx *kissly.RenderCtx) string {
+	switch ctx.Status {
+	case Ok:
+		return "<p>Added.</p>"
+	default:
+		return "<p>Already on your list.</p>"
+	}
+}
+```
+
+**Python**
+
+```python
+# [route] .add_todo
+# match POST /todos
+def route(req):
+    return AddTodo(title=req.param("title"))
+
+# [prefetch] .add_todo
+def prefetch(ctx, db):
+    return Prefetched(same=db.query("SELECT id FROM todos WHERE title = ?1", ctx.data.title))
+
+# [handle] .add_todo
+def handle(ctx, db):
+    if ctx.prefetched.same:
+        return Status.TAKEN
+    db.execute("INSERT INTO todos (title) VALUES (?1)", ctx.data.title)
+    return Status.OK
+
+# [render] .add_todo
+def render(ctx):
+    match ctx.status:
+        case Status.OK: return "<p>Added.</p>"
+        case Status.TAKEN: return "<p>Already on your list.</p>"
+```
+
+**C**
+
+```c
+// [route] .add_todo
+// match POST /todos
+bool route(const Request *req, AddTodo *out) {
+    return req_param(req, "title", out->title, sizeof out->title);
+}
+
+// [prefetch] .add_todo
+void prefetch(const PrefetchCtx *ctx, PrefetchDb *db, Prefetched *out) {
+    out->same = db_query(db, "SELECT id FROM todos WHERE title = ?1", ctx->data.title);
+}
+
+// [handle] .add_todo
+Status handle(const HandleCtx *ctx, WriteDb *db) {
+    if (ctx->prefetched.same.found) return STATUS_TAKEN;
+    db_execute(db, "INSERT INTO todos (title) VALUES (?1)", ctx->data.title);
+    return STATUS_OK;
+}
+
+// [render] .add_todo
+const char *render(const RenderCtx *ctx) {
+    switch (ctx->status) {
+    case STATUS_OK: return "<p>Added.</p>";
+    case STATUS_TAKEN: return "<p>Already on your list.</p>";
+    }
+}
+```
 
 These docs use Rust, but every idea on every page holds in any language.
 
