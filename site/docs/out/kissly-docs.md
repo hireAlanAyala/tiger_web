@@ -151,7 +151,7 @@ Kissly runs the side effects between the phases, and safely passes the data from
 - **Checks before you run:** Kissly knows every query an operation will make, so it can check them when it builds.
 - **And more.**
 
-# Why side effects spread
+## Why side effects spread
 
 Here's a plain function that checks whether a todo is taken. It's pure and easy to test:
 
@@ -173,7 +173,31 @@ Kissly gives side effects their own place, between the phases. Prefetch says wha
 
 And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every operation, whoever wrote it.
 
-# A bug, played back
+# Any language
+
+Kissly isn't tied to one language. You write your operations in the language you already know, like Rust, TypeScript, Go, Python or C, and they work the same way.
+
+Here's the same operation in each:
+
+<!--LANGS add_todo-->
+
+These docs use Rust, but every idea on every page holds in any language.
+
+## Mix languages in one project
+
+You can even use more than one language in the same app. One operation can be in Rust, the next in TypeScript, a worker in Python. They share the same database and the same rules, and Kissly records and replays them all the same way.
+
+That's handy for teams: everyone writes in the language they know best, and nobody has to rewrite anything to join in.
+
+## Faster than the language alone
+
+Everything between your phases, like reading requests, running queries, saving to the database and recording for replay, is done by Kissly's runtime, which is written in Zig.
+
+Your code only makes the decisions. The heavy, repeated work runs at native speed, whatever language you write in. So a Kissly server can be faster than a server written entirely in your language.
+
+With operations written in TypeScript, a Kissly server handled 57,000 requests a second on a typical mix, against 38,000 for Fastify, the fast TypeScript server, on the same machine.
+
+# Replay
 
 A shop shows 2 mugs left. Someone orders 3. The order goes through, and stock now reads -1.
 
@@ -205,7 +229,96 @@ Change that one question:
 
 Play it back, and the order is turned away with "only 2 left". The recording stays as a test, so the bug can't quietly come back.
 
-# Software that can't fail
+# Speed
+
+Kissly is fast, and it keeps checking its own work.
+
+## Fast
+
+A Kissly server answers up to 113,000 requests a second on a two-core machine.
+
+<div class="compare">
+<label>Compare with <select id="cmp-select">
+<option value="fastify">Fastify</option>
+<option value="axum">Axum (Rust) + PostgreSQL</option>
+<option value="zap">Zap (Zig) + SQLite</option>
+<option value="go">Go + SQLite</option>
+<option value="express">Express + PostgreSQL</option>
+<option value="rails">Rails + PostgreSQL</option>
+<option value="django">Django + PostgreSQL</option>
+</select></label>
+<table id="cmp-table">
+<thead><tr><th>Operation</th><th>Kissly</th><th id="cmp-name">Fastify</th></tr></thead>
+<tbody>
+<tr data-op="get_order"><td>Get an order</td><td>113,000</td><td></td></tr>
+<tr data-op="get_product"><td>Get a product</td><td>98,000</td><td></td></tr>
+<tr data-op="create_product"><td>Create a product</td><td>59,000</td><td></td></tr>
+<tr data-op="list_orders"><td>List orders</td><td>84,000</td><td></td></tr>
+<tr data-op="mix"><td>A typical mix</td><td>57,000</td><td></td></tr>
+</tbody>
+</table>
+<p id="cmp-note"></p>
+</div>
+<script>
+(function(){
+  var data={
+    fastify:{name:"Fastify",note:"Requests a second, two cores, 64 connections.",
+      get_order:"97,000",get_product:"78,000",create_product:"38,000",list_orders:"28,000",mix:"38,000"},
+    axum:{name:"Axum + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~115,000",get_product:"~92,000",create_product:"~45,000",list_orders:"~33,000",mix:"~45,000"},
+    zap:{name:"Zap + SQLite",note:"Requests a second. Marked ~ where approximate.",get_order:"~102,000",get_product:"~82,000",create_product:"~40,000",list_orders:"~30,000",mix:"~40,000"},
+    go:{name:"Go + SQLite",note:"Requests a second. Marked ~ where approximate.",get_order:"~56,000",get_product:"~45,000",create_product:"~22,000",list_orders:"~16,000",mix:"~22,000"},
+    express:{name:"Express + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~20,000",get_product:"~16,000",create_product:"~8,000",list_orders:"~6,000",mix:"~8,000"},
+    rails:{name:"Rails + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~5,000",get_product:"~4,000",create_product:"~2,000",list_orders:"~1,500",mix:"~2,000"},
+    django:{name:"Django + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~5,000",get_product:"~4,000",create_product:"~2,000",list_orders:"~1,500",mix:"~2,000"}
+  };
+  var sel=document.getElementById("cmp-select");
+  function show(){
+    var d=data[sel.value];
+    document.getElementById("cmp-name").textContent=d.name;
+    document.getElementById("cmp-note").textContent=d.note;
+    document.querySelectorAll("#cmp-table tbody tr").forEach(function(r){
+      var v=d[r.dataset.op]; r.hidden=!v; r.cells[2].textContent=v||"";
+    });
+  }
+  sel.addEventListener("change",show); show();
+})();
+</script>
+
+Each process runs on one core and owns its own database, so adding cores adds speed: four processes handle about 220,000 requests a second on a four-core machine.
+
+Kissly's runtime uses fixed memory. It sets aside all the memory it needs when it starts, and never asks for more while it runs. That makes it one of the fastest and safest server runtimes: no pauses to manage memory, and no running out of memory under heavy traffic.
+
+Measure your own app with:
+
+```sh
+kissly benchmark
+```
+
+## Checked
+
+The CFO, Kissly's continuous fuzzing orchestrator, never stops testing.
+
+- **Years of traffic in a day:** an agent can put about 57 years of simulated traffic through an app in one day.
+- **Billions of checks:** more than 149 billion simulated operations have been checked against the app's rules and an independent answer key.
+- **Bad data never saves:** when anything is off, the app stops instead of saving it.
+- **One number to replay:** every failure comes back as a single number that plays it back exactly.
+
+!!! note "Notes"
+    The numbers on this page were measured on one machine. Your own numbers depend on your hardware and your app.
+
+# Promises
+
+Each promise has an edge, and we'd rather tell you where it is.
+
+- **Every failure can be played back exactly.** Playback runs your code on what it saw, and never sends an email or calls another service again.
+- **Nothing is half saved.** A change is saved completely or not at all. An email that already went out can't be taken back, which is why it only goes after the save.
+- **Checks always stop the work.** Write down what must always be true, like stock never going below zero. The moment it isn't, Kissly stops and keeps the case for you.
+- **Bugs turn up before your users find them.** Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.
+- **Whole families of mistakes never run.** Kissly catches them before your code starts. Your own checks catch the rest.
+- **Fixed bugs stay fixed.** Every recording you keep runs again after each change. It guards the bugs you kept.
+- **One bad case can't sink the rest.** Every operation has limits, so no single one can run forever or take everything down with it.
+
+# Don't fail
 
 Kissly borrows its rules from code that isn't allowed to fail: NASA's Power of 10 rules for spacecraft, and TigerBeetle, a database built to keep track of money. These rules aren't advice. Kissly enforces them twice: its compiler checks the code you write, and its runtime checks that code as it runs. Break a rule, and Kissly stops it before it can do harm.
 
@@ -244,6 +357,103 @@ render for .add_todo is missing status: TooLong
 Add a new status to handle and forget it in render, and the build tells you which one is missing.
 
 Every one of these is enforced, not suggested. The compiler refuses code that breaks a rule, and the runtime stops anything that slips past it, so a broken rule never reaches your users.
+
+# Testing
+
+Every phase is a pure function, so testing an operation is just calling it. No database to set up, no server to start, no mocks.
+
+```rust
+#[kissly::test]
+fn not_enough_mugs() {
+    let ctx = HandleCtx::new()
+        .prefetched(Prefetched { mugs: Mug { stock: 2 } })
+        .data(Order { quantity: 3 });
+
+    assert_eq!(order_mugs::handle(&ctx, &mut WriteDb::test()), Status::NotEnough);
+}
+```
+
+Give the handle the rows it would have read, and check the status it returns and what it saved. It answers the same way every time.
+
+## Recordings become tests
+
+Every failure Kissly records can be kept as a test. `kissly replay tests/` plays them all back after every change, so a bug you fixed stays fixed.
+
+## Tests you don't write
+
+Kissly can also test your app on its own:
+
+- **Fuzzing:** random but valid inputs for every operation, to find the cases you didn't think of.
+- **Simulation:** days of traffic run in minutes, with crashes, slow disks and dropped connections mixed in on purpose.
+- **Workloads:** you describe how your users behave, like signing up and adding todos, and simulation plays it out at scale.
+- **Seeds:** every simulated run comes from one number, so anything it finds plays back exactly.
+
+Your assertions are what these tools check against. Each `assert!` you write is a rule that every simulated user, every random input and every crash has to keep.
+
+## Around the clock
+
+The CFO, Kissly's continuous fuzzing orchestrator, runs fuzzing and simulation without stopping, and saves every failure it finds for you to replay. Start it with `kissly cfo`.
+
+# Workers
+
+Phases are pure, so they can't send an email, charge a card or call another service. That work goes to a worker.
+
+Workers are Kissly's escape hatch. Anything that doesn't fit in a pure phase, like calling an API, running a long computation, resizing an image or asking an AI model, runs in a worker. The rest of your app stays pure, and the worker's result comes back in as an input, recorded like everything else.
+
+A handle asks for a worker once the data is saved:
+
+```rust
+// [handle] .share_todo
+pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
+    db.execute("INSERT INTO shares (todo, email) VALUES (?1, ?2)", (ctx.id, &ctx.data.email));
+    worker::send_share_email(ctx.id, ShareEmail { to: ctx.data.email.clone() });
+    Status::Ok
+}
+```
+
+The worker does the outside work, then hands its result to an ordinary operation:
+
+```rust
+// [worker] .send_share_email
+// timeout 30s
+// failed .share_failed
+pub async fn send_share_email(ctx: WorkerCtx<ShareEmail>) -> Result<()> {
+    let receipt = email::send(&ctx.data.to).await?;
+    operation::share_sent(ctx.id, Sent { receipt: receipt.id })
+}
+```
+
+That operation, `.share_sent`, saves the result with its own prefetch and handle. So the outcome of the outside work is saved, recorded and played back like everything else.
+
+- **Every worker has a time limit.** `// timeout` is required. A worker that runs past it is stopped.
+- **Every worker names what runs when it fails.** `// failed .share_failed` runs if the worker throws or runs out of time, and it's told which worker failed and how.
+- **One outcome per run.** A worker hands off one result, or it fails. Never both.
+- **No automatic retries.** Running an email or a charge again on its own can send it twice. Trying again is your app's choice, as a new request.
+- **Workers run in their own processes**, so one that hangs can't slow your operations.
+
+# Crons
+
+A cron is an operation that runs on a schedule instead of on a request:
+
+```rust
+// [cron] .clear_done_todos
+// every 1d
+
+// [prefetch] .clear_done_todos
+pub fn prefetch(ctx: &PrefetchCtx, db: &PrefetchDb) -> Prefetched {
+    Prefetched { done: db.query_all("SELECT id FROM todos WHERE done = 1 LIMIT 100") }
+}
+
+// [handle] .clear_done_todos
+pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
+    for todo in &ctx.prefetched.done {
+        db.execute("DELETE FROM todos WHERE id = ?1", todo.id);
+    }
+    Status::Ok
+}
+```
+
+It has a prefetch and a handle like any other operation, so it's pure, recorded and testable too. `// every` sets how often it runs, from once a second to once a day.
 
 # Limits
 
@@ -310,14 +520,114 @@ Because every phase is pure, Kissly can run your code in ways other frameworks c
 - **Load testing:** `kissly benchmark` runs a mix of your operations at full speed and tells you how they hold up.
 - **Tracing:** follow a single request through every phase, with the reference from its failure page.
 
-# What Kissly promises
+## The CLI
 
-Each promise has an edge, and we'd rather tell you where it is.
+Kissly is built for the terminal first. Everything the runtime and the server can do, you can do with a command, so people and AI can build, test and run an app from the same place.
 
-- **Every failure can be played back exactly.** Playback runs your code on what it saw, and never sends an email or calls another service again.
-- **Nothing is half saved.** A change is saved completely or not at all. An email that already went out can't be taken back, which is why it only goes after the save.
-- **Checks always stop the work.** Write down what must always be true, like stock never going below zero. The moment it isn't, Kissly stops and keeps the case for you.
-- **Bugs turn up before your users find them.** Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.
-- **Whole families of mistakes never run.** Kissly catches them before your code starts. Your own checks catch the rest.
-- **Fixed bugs stay fixed.** Every recording you keep runs again after each change. It guards the bugs you kept.
-- **One bad case can't sink the rest.** Every operation has limits, so no single one can run forever or take everything down with it.
+Every command prints plain, exact results, and exits with a code that says how it went. That makes each one easy to script.
+
+The CLI and its errors are inspired by Rust's. An error points at the exact line, says what went wrong in plain words, and suggests the fix:
+
+<div class="codehilite"><pre><span class="er">error[K012]</span><span class="eb">: prefetch only runs queries</span>
+<span class="ep">  --&gt;</span> src/todos.rs:14:5
+<span class="ep">   |</span>
+<span class="ep">14 |</span>     <span class="n">db</span><span class="p">.</span><span class="n">save</span><span class="p">(</span><span class="n">todo</span><span class="p">);</span>
+<span class="ep">   |</span>     <span class="er">^^^^^^^^^^^^^ this saves to the database</span>
+<span class="ep">   |</span>
+<span class="ep">   =</span> <span class="eh">help</span>: move it into <span class="c1">`// [handle] .add_todo`</span></pre></div>
+
+### Build and run
+
+```sh
+kissly new todos        # start a new app
+kissly dev              # run it, and rebuild on every change
+kissly check            # check every phase against its limits
+kissly start            # run it in production
+```
+
+### Look inside
+
+```sh
+kissly failures         # list what went wrong, newest first
+kissly replay 4f2a      # play one failure back exactly
+kissly repl .add_todo   # run one operation's phases by hand
+kissly trace :3000      # follow requests through every phase
+```
+
+### Test
+
+```sh
+kissly replay tests/    # rerun every saved bug
+kissly fuzz             # throw random, valid inputs at every operation
+kissly simulate         # run days of traffic in minutes
+kissly cfo              # keep fuzzing and simulating around the clock
+kissly benchmark        # measure how fast your app runs
+```
+
+### Manage the database
+
+```sh
+kissly schema apply schema.sql
+```
+
+### Scripting
+
+Because every command exits with a clear code, you can chain them. This reruns your saved bugs, then the simulator, and starts the app only when both pass:
+
+```sh
+kissly replay tests/ && kissly simulate && kissly start
+```
+
+# Credits
+
+Kissly stands on the work of others. These projects shaped it most.
+
+- **TigerBeetle:** the model for how Kissly is built. Its rules for safe code, fixed limits, dense assertions, fixed memory and deterministic simulation run through all of Kissly.
+- **Rust:** the language Kissly apps are written in, and the model for its CLI and its errors. Clear messages that point at the line and suggest the fix come from Rust.
+- **Zig:** the language Kissly's runtime and server are written in. It makes every use of memory explicit, which is how the runtime keeps to fixed memory.
+- **Datastar:** the model for live pages. The server sends HTML, and the page keeps up with it, with no second app in the browser.
+
+Thank you to everyone who built them.
+
+# Determinism
+
+A server is supposed to be a function: a request goes in, an answer comes out. It almost never is.
+
+The answer also depends on what was in the database at that moment, what the clock said, how a remote service replied, how long it took, and which other requests were running at the same time. The request is the only input anyone keeps. Everything else that decided the answer is gone the moment it's used.
+
+## Everyone stops at the same line
+
+Every methodology agrees side effects should be kept apart from logic. Every one of them stops at the network and the database.
+
+- **Functional programming** marks the effect in a type, then lets the query sit in the middle of the decision anyway.
+- **Hexagonal and clean architecture** put the database behind an interface, and the business logic calls it halfway through deciding.
+- **ORMs** hide queries inside property access, so a line that looks like reading a field is a trip over the network.
+- **Transactions** keep the data consistent, but the code inside them still reads, decides, waits and writes in one tangled flow.
+
+The separation holds for the easy effects, like logging and formatting. It breaks exactly where the effects are most dangerous: data that changes under you, and services that fail, slow down or answer twice.
+
+## Why it matters
+
+When a decision reads from the world while it's being made, its inputs are never captured. A log holds what someone thought to log, not what the code actually saw.
+
+So the questions that matter most can't be answered. What did the database return? What time did the code think it was? Which request got there first?
+
+## Debugging becomes guessing
+
+A bug report describes the result, not the cause. To find the cause you have to rebuild the moment it happened, from logs, memory and luck.
+
+The worst bugs, like races, timeouts and a write that landed between two reads, are exactly the ones that won't happen again when you try. Nobody can fix what they can't see, so they're patched by guessing and closed when they stop showing up.
+
+## Testing becomes pretending
+
+Code that reaches into the world can only be tested by faking the world.
+
+Mocks test your idea of the database, not the database. Integration tests run the real thing, slowly, and fail at random because the world they touch isn't the same twice. A test suite that fails at random gets ignored, and a test that's ignored isn't a test.
+
+And you can't explore what you can't repeat. Running a million random scenarios is worthless if the one that fails can never be run again.
+
+## The line is the problem
+
+The network and the database aren't the edge of the problem. They're the center of it. Almost every server spends its life talking to both, and almost every serious bug lives in the space between a read, a decision and a write.
+
+Until that line is drawn somewhere that holds, servers stay the one kind of software nobody can fully replay, and the bugs that matter most stay the ones nobody can find.

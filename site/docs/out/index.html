@@ -22,7 +22,7 @@ header a{font-size:14px;color:var(--soft);text-decoration:none;padding:10px 0}
 .wrap{display:flex;max-width:1040px;margin:0 auto}
 nav.side{flex:0 0 230px;position:sticky;top:56px;align-self:flex-start;height:calc(100vh - 56px);overflow-y:auto;padding:28px 20px 28px max(3vw,16px);border-right:1px solid var(--line);background:var(--bg)}
 nav.side p{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--soft);margin:0 0 10px}
-nav.side ol{list-style:none;margin:0;padding:0;counter-reset:s}
+nav.side ol{list-style:none;margin:0 0 22px;padding:0;counter-reset:s}
 nav.side li{margin:0}
 nav.side a{display:block;font-size:14px;line-height:1.4;color:var(--soft);text-decoration:none;padding:7px 10px;border-radius:6px;counter-increment:s}
 nav.side a::before{content:counter(s) ". "}
@@ -212,12 +212,16 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 .pill{position:relative}
 .pill::before{content:"";position:absolute;left:calc(100% + 6px);top:50%;transform:translateY(-50%);border:5px solid transparent;border-right-color:var(--ink)}
 .pill::after{content:attr(data-pill);position:absolute;left:calc(100% + 15px);top:50%;transform:translateY(-50%);white-space:nowrap;font:600 10.5px/1.5 Inter,system-ui,sans-serif;font-style:normal;background:var(--ink);color:var(--bg);padding:1px 8px;border-radius:999px}
+table{border-collapse:collapse;margin:12px 0;font-size:.95em}th,td{padding:6px 14px;border-bottom:1px solid #ddd;text-align:left}td:not(:first-child),th:not(:first-child){text-align:right}
+.compare select{font:inherit;padding:3px 6px;margin-left:6px}#cmp-note{font-size:.85em;color:#666}
+.lang-pick select{font:inherit;padding:3px 6px;margin-left:6px}.lang-pick label{display:block;margin-bottom:6px}
+.er{color:#d73a49;font-weight:600}.eb{font-weight:600}.ep{color:#0366d6}.eh{color:#22863a;font-weight:600}
 </style>
 </head>
 <body>
 <header><b>Kissly</b><a href="kissly-docs.md">Markdown</a><button id="menu" aria-expanded="false" aria-controls="side">Menu</button></header>
 <div class="wrap">
-<nav class="side" id="side" aria-label="Docs"><p>Docs</p><ol><li><a href="#why-kissly">Why Kissly</a></li><li><a href="#operations">Operations</a></li><li><a href="#constraints">Constraints</a></li><li><a href="#why-side-effects-spread">Why side effects spread</a></li><li><a href="#a-bug-played-back">A bug, played back</a></li><li><a href="#software-that-cant-fail">Software that can&#x27;t fail</a></li><li><a href="#limits">Limits</a></li><li><a href="#dev-tools">Dev tools</a></li><li><a href="#what-kissly-promises">What Kissly promises</a></li></ol></nav>
+<nav class="side" id="side" aria-label="Docs"><p>Fast track</p><ol><li><a href="#why-kissly">Why Kissly</a></li><li><a href="#operations">Operations</a></li><li><a href="#constraints">Constraints</a></li><li><a href="#any-language">Any language</a></li><li><a href="#a-bug-played-back">Replay</a></li><li><a href="#fast-and-checked">Speed</a></li><li><a href="#what-kissly-promises">Promises</a></li></ol><p>Deep dive</p><ol><li><a href="#software-that-cant-fail">Don&#x27;t fail</a></li><li><a href="#testing">Testing</a></li><li><a href="#workers">Workers</a></li><li><a href="#crons">Crons</a></li><li><a href="#limits">Limits</a></li><li><a href="#dev-tools-and-the-cli">Dev tools</a></li><li><a href="#credits">Credits</a></li></ol><p>Essays</p><ol><li><a href="#determinism">Determinism</a></li></ol></nav>
 <main>
 <section id="why-kissly" data-title="Why Kissly"><h1>Why Kissly</h1>
 <p>All software is mission-critical. When it fails, someone loses money, time or trust, and you lose customers and reputation.</p>
@@ -336,8 +340,8 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 <li><strong>Bug hunting at scale:</strong> Kissly can run your code against simulated user inputs millions of times, because none of it touches the real world.</li>
 <li><strong>Checks before you run:</strong> Kissly knows every query an operation will make, so it can check them when it builds.</li>
 <li><strong>And more.</strong></li>
-</ul></section>
-<section id="why-side-effects-spread" data-title="Why side effects spread"><h1>Why side effects spread</h1>
+</ul>
+<h2>Why side effects spread</h2>
 <p>Here's a plain function that checks whether a todo is taken. It's pure and easy to test:</p>
 <div class="codehilite"><pre><span></span><code><span class="k">fn</span><span class="w"> </span><span class="nf">is_taken</span><span class="p">(</span><span class="n">todos</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="p">[</span><span class="n">Todo</span><span class="p">],</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span>
 </code></pre></div>
@@ -350,7 +354,150 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 <p>Every style of programming runs into this. Object-oriented code hides the side effect inside a method. Functional code wraps it in a type, and that type spreads the same way. Functional core, imperative shell and hexagonal architecture push it to the edges. None of them has figured out how to stop unsafe, hard-to-test side effect code from spreading.</p>
 <p>Kissly gives side effects their own place, between the phases. Prefetch says what it needs and stays pure. Kissly runs the queries. Handle gets the rows and stays pure. Nothing on either side of a side effect has to change shape to use it.</p>
 <p>And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every operation, whoever wrote it.</p></section>
-<section id="a-bug-played-back" data-title="A bug, played back"><h1>A bug, played back</h1>
+<section id="any-language" data-title="Any language"><h1>Any language</h1>
+<p>Kissly isn't tied to one language. You write your operations in the language you already know, like Rust, TypeScript, Go, Python or C, and they work the same way.</p>
+<p>Here's the same operation in each:</p>
+<div class="lang-pick"><label>Language <select class="lang-select"><option value="rust">Rust</option><option value="typescript">TypeScript</option><option value="go">Go</option><option value="python">Python</option><option value="c">C</option></select></label><div class="lang-code" data-lang="rust"><div class="codehilite"><pre><span></span><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">route</span><span class="p">(</span><span class="n">req</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">Request</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">AddTodo</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nb">Some</span><span class="p">(</span><span class="n">AddTodo</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">title</span><span class="p">:</span><span class="w"> </span><span class="nc">req</span><span class="p">.</span><span class="n">param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)</span><span class="o">?</span><span class="p">.</span><span class="n">to_string</span><span class="p">()</span><span class="w"> </span><span class="p">})</span>
+<span class="p">}</span>
+
+<span class="c1">// [prefetch] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Prefetched</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">same</span><span class="p">:</span><span class="w"> </span><span class="nc">db</span><span class="p">.</span><span class="n">query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">)</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+
+<span class="c1">// [handle] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">prefetched</span><span class="p">.</span><span class="n">same</span><span class="p">.</span><span class="n">is_some</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="p">;</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+
+<span class="c1">// [render] .add_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">render</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">String</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">match</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">        </span><span class="n">Status</span><span class="p">::</span><span class="n">Taken</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div><div class="lang-code" data-lang="typescript" hidden><div class="codehilite"><pre><span></span><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">route</span><span class="p">(</span><span class="nx">req</span><span class="o">:</span><span class="w"> </span><span class="kt">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">title</span><span class="o">:</span><span class="w"> </span><span class="kt">req.param</span><span class="p">(</span><span class="s2">"title"</span><span class="p">)</span><span class="w"> </span><span class="p">};</span>
+<span class="p">}</span>
+
+<span class="c1">// [prefetch] .add_todo</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">prefetch</span><span class="p">(</span><span class="nx">ctx</span><span class="o">:</span><span class="w"> </span><span class="kt">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="o">:</span><span class="w"> </span><span class="kt">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">same</span><span class="o">:</span><span class="w"> </span><span class="kt">db.query</span><span class="p">(</span><span class="s2">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">data</span><span class="p">.</span><span class="nx">title</span><span class="p">)</span><span class="w"> </span><span class="p">};</span>
+<span class="p">}</span>
+
+<span class="c1">// [handle] .add_todo</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">handle</span><span class="p">(</span><span class="nx">ctx</span><span class="o">:</span><span class="w"> </span><span class="kt">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="o">:</span><span class="w"> </span><span class="kt">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">ctx</span><span class="p">.</span><span class="nx">prefetched</span><span class="p">.</span><span class="nx">same</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="s2">"taken"</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">db</span><span class="p">.</span><span class="nx">execute</span><span class="p">(</span><span class="s2">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">data</span><span class="p">.</span><span class="nx">title</span><span class="p">);</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="s2">"ok"</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="c1">// [render] .add_todo</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">render</span><span class="p">(</span><span class="nx">ctx</span><span class="o">:</span><span class="w"> </span><span class="kt">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">switch</span><span class="w"> </span><span class="p">(</span><span class="nx">ctx</span><span class="p">.</span><span class="nx">status</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="s2">"ok"</span><span class="o">:</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="s2">"&lt;p&gt;Added.&lt;/p&gt;"</span><span class="p">;</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="s2">"taken"</span><span class="o">:</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="s2">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div><div class="lang-code" data-lang="go" hidden><div class="codehilite"><pre><span></span><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">Route</span><span class="p">(</span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="nx">AddTodo</span><span class="w"> </span><span class="p">{</span>
+<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">AddTodo</span><span class="p">{</span><span class="nx">Title</span><span class="p">:</span><span class="w"> </span><span class="nx">req</span><span class="p">.</span><span class="nx">Param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)}</span>
+<span class="p">}</span>
+
+<span class="c1">// [prefetch] .add_todo</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">Prefetch</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="nx">Prefetched</span><span class="w"> </span><span class="p">{</span>
+<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="nx">Prefetched</span><span class="p">{</span><span class="nx">Same</span><span class="p">:</span><span class="w"> </span><span class="nx">db</span><span class="p">.</span><span class="nx">Query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)}</span>
+<span class="p">}</span>
+
+<span class="c1">// [handle] .add_todo</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">Handle</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="nx">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">	</span><span class="k">if</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Prefetched</span><span class="p">.</span><span class="nx">Same</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="nx">Taken</span>
+<span class="w">	</span><span class="p">}</span>
+<span class="w">	</span><span class="nx">db</span><span class="p">.</span><span class="nx">Execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)</span>
+<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="nx">Ok</span>
+<span class="p">}</span>
+
+<span class="c1">// [render] .add_todo</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">Render</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="kt">string</span><span class="w"> </span><span class="p">{</span>
+<span class="w">	</span><span class="k">switch</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">	</span><span class="k">case</span><span class="w"> </span><span class="nx">Ok</span><span class="p">:</span>
+<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span>
+<span class="w">	</span><span class="k">default</span><span class="p">:</span>
+<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span>
+<span class="w">	</span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div><div class="lang-code" data-lang="python" hidden><div class="codehilite"><pre><span></span><span class="c1"># [route] .add_todo</span>
+<span class="c1"># match POST /todos</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">route</span><span class="p">(</span><span class="n">req</span><span class="p">):</span>
+    <span class="k">return</span> <span class="n">AddTodo</span><span class="p">(</span><span class="n">title</span><span class="o">=</span><span class="n">req</span><span class="o">.</span><span class="n">param</span><span class="p">(</span><span class="s2">"title"</span><span class="p">))</span>
+
+<span class="c1"># [prefetch] .add_todo</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">db</span><span class="p">):</span>
+    <span class="k">return</span> <span class="n">Prefetched</span><span class="p">(</span><span class="n">same</span><span class="o">=</span><span class="n">db</span><span class="o">.</span><span class="n">query</span><span class="p">(</span><span class="s2">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span> <span class="n">ctx</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">title</span><span class="p">))</span>
+
+<span class="c1"># [handle] .add_todo</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">db</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">ctx</span><span class="o">.</span><span class="n">prefetched</span><span class="o">.</span><span class="n">same</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">Status</span><span class="o">.</span><span class="n">TAKEN</span>
+    <span class="n">db</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span><span class="s2">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span> <span class="n">ctx</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">title</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">Status</span><span class="o">.</span><span class="n">OK</span>
+
+<span class="c1"># [render] .add_todo</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">render</span><span class="p">(</span><span class="n">ctx</span><span class="p">):</span>
+    <span class="k">match</span> <span class="n">ctx</span><span class="o">.</span><span class="n">status</span><span class="p">:</span>
+        <span class="k">case</span> <span class="n">Status</span><span class="o">.</span><span class="n">OK</span><span class="p">:</span> <span class="k">return</span> <span class="s2">"&lt;p&gt;Added.&lt;/p&gt;"</span>
+        <span class="k">case</span> <span class="n">Status</span><span class="o">.</span><span class="n">TAKEN</span><span class="p">:</span> <span class="k">return</span> <span class="s2">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span>
+</pre></div>
+</div><div class="lang-code" data-lang="c" hidden><div class="codehilite"><pre><span></span><span class="c1">// [route] .add_todo</span>
+<span class="c1">// match POST /todos</span>
+<span class="kt">bool</span><span class="w"> </span><span class="nf">route</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">Request</span><span class="w"> </span><span class="o">*</span><span class="n">req</span><span class="p">,</span><span class="w"> </span><span class="n">AddTodo</span><span class="w"> </span><span class="o">*</span><span class="n">out</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">req_param</span><span class="p">(</span><span class="n">req</span><span class="p">,</span><span class="w"> </span><span class="s">"title"</span><span class="p">,</span><span class="w"> </span><span class="n">out</span><span class="o">-&gt;</span><span class="n">title</span><span class="p">,</span><span class="w"> </span><span class="k">sizeof</span><span class="w"> </span><span class="n">out</span><span class="o">-&gt;</span><span class="n">title</span><span class="p">);</span>
+<span class="p">}</span>
+
+<span class="c1">// [prefetch] .add_todo</span>
+<span class="kt">void</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">PrefetchCtx</span><span class="w"> </span><span class="o">*</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">PrefetchDb</span><span class="w"> </span><span class="o">*</span><span class="n">db</span><span class="p">,</span><span class="w"> </span><span class="n">Prefetched</span><span class="w"> </span><span class="o">*</span><span class="n">out</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">out</span><span class="o">-&gt;</span><span class="n">same</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">db_query</span><span class="p">(</span><span class="n">db</span><span class="p">,</span><span class="w"> </span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">);</span>
+<span class="p">}</span>
+
+<span class="c1">// [handle] .add_todo</span>
+<span class="n">Status</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">HandleCtx</span><span class="w"> </span><span class="o">*</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">WriteDb</span><span class="w"> </span><span class="o">*</span><span class="n">db</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">prefetched</span><span class="p">.</span><span class="n">same</span><span class="p">.</span><span class="n">found</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="n">STATUS_TAKEN</span><span class="p">;</span>
+<span class="w">    </span><span class="n">db_execute</span><span class="p">(</span><span class="n">db</span><span class="p">,</span><span class="w"> </span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">data</span><span class="p">.</span><span class="n">title</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">STATUS_OK</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="c1">// [render] .add_todo</span>
+<span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="nf">render</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">RenderCtx</span><span class="w"> </span><span class="o">*</span><span class="n">ctx</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">switch</span><span class="w"> </span><span class="p">(</span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">status</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="no">STATUS_OK</span><span class="p">:</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span><span class="p">;</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="no">STATUS_TAKEN</span><span class="p">:</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div></div>
+
+<p>These docs use Rust, but every idea on every page holds in any language.</p>
+<h2>Mix languages in one project</h2>
+<p>You can even use more than one language in the same app. One operation can be in Rust, the next in TypeScript, a worker in Python. They share the same database and the same rules, and Kissly records and replays them all the same way.</p>
+<p>That's handy for teams: everyone writes in the language they know best, and nobody has to rewrite anything to join in.</p>
+<h2>Faster than the language alone</h2>
+<p>Everything between your phases, like reading requests, running queries, saving to the database and recording for replay, is done by Kissly's runtime, which is written in Zig.</p>
+<p>Your code only makes the decisions. The heavy, repeated work runs at native speed, whatever language you write in. So a Kissly server can be faster than a server written entirely in your language.</p>
+<p>With operations written in TypeScript, a Kissly server handled 57,000 requests a second on a typical mix, against 38,000 for Fastify, the fast TypeScript server, on the same machine.</p></section>
+<section id="a-bug-played-back" data-title="Replay"><h1>Replay</h1>
 <p>A shop shows 2 mugs left. Someone orders 3. The order goes through, and stock now reads -1.</p>
 <p>You try it yourself and can't make it happen, because your test shop always has plenty of mugs.</p>
 <p>In Kissly, a check that stock can never go below zero stops that order before anything is saved, and Kissly keeps the failure with everything it saw.</p>
@@ -373,7 +520,87 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 </code></pre></div>
 
 <p>Play it back, and the order is turned away with "only 2 left". The recording stays as a test, so the bug can't quietly come back.</p></section>
-<section id="software-that-cant-fail" data-title="Software that can&#x27;t fail"><h1>Software that can't fail</h1>
+<section id="fast-and-checked" data-title="Speed"><h1>Speed</h1>
+<p>Kissly is fast, and it keeps checking its own work.</p>
+<h2>Fast</h2>
+<p>A Kissly server answers up to 113,000 requests a second on a two-core machine.</p>
+<div class="compare">
+<label>Compare with <select id="cmp-select">
+<option value="fastify">Fastify</option>
+<option value="axum">Axum (Rust) + PostgreSQL</option>
+<option value="zap">Zap (Zig) + SQLite</option>
+<option value="go">Go + SQLite</option>
+<option value="express">Express + PostgreSQL</option>
+<option value="rails">Rails + PostgreSQL</option>
+<option value="django">Django + PostgreSQL</option>
+</select></label>
+<table id="cmp-table">
+<thead><tr><th>Operation</th><th>Kissly</th><th id="cmp-name">Fastify</th></tr></thead>
+<tbody>
+<tr data-op="get_order"><td>Get an order</td><td>113,000</td><td></td></tr>
+<tr data-op="get_product"><td>Get a product</td><td>98,000</td><td></td></tr>
+<tr data-op="create_product"><td>Create a product</td><td>59,000</td><td></td></tr>
+<tr data-op="list_orders"><td>List orders</td><td>84,000</td><td></td></tr>
+<tr data-op="mix"><td>A typical mix</td><td>57,000</td><td></td></tr>
+</tbody>
+</table>
+<p id="cmp-note"></p>
+</div>
+<script>
+(function(){
+  var data={
+    fastify:{name:"Fastify",note:"Requests a second, two cores, 64 connections.",
+      get_order:"97,000",get_product:"78,000",create_product:"38,000",list_orders:"28,000",mix:"38,000"},
+    axum:{name:"Axum + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~115,000",get_product:"~92,000",create_product:"~45,000",list_orders:"~33,000",mix:"~45,000"},
+    zap:{name:"Zap + SQLite",note:"Requests a second. Marked ~ where approximate.",get_order:"~102,000",get_product:"~82,000",create_product:"~40,000",list_orders:"~30,000",mix:"~40,000"},
+    go:{name:"Go + SQLite",note:"Requests a second. Marked ~ where approximate.",get_order:"~56,000",get_product:"~45,000",create_product:"~22,000",list_orders:"~16,000",mix:"~22,000"},
+    express:{name:"Express + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~20,000",get_product:"~16,000",create_product:"~8,000",list_orders:"~6,000",mix:"~8,000"},
+    rails:{name:"Rails + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~5,000",get_product:"~4,000",create_product:"~2,000",list_orders:"~1,500",mix:"~2,000"},
+    django:{name:"Django + PostgreSQL",note:"Requests a second. Marked ~ where approximate.",get_order:"~5,000",get_product:"~4,000",create_product:"~2,000",list_orders:"~1,500",mix:"~2,000"}
+  };
+  var sel=document.getElementById("cmp-select");
+  function show(){
+    var d=data[sel.value];
+    document.getElementById("cmp-name").textContent=d.name;
+    document.getElementById("cmp-note").textContent=d.note;
+    document.querySelectorAll("#cmp-table tbody tr").forEach(function(r){
+      var v=d[r.dataset.op]; r.hidden=!v; r.cells[2].textContent=v||"";
+    });
+  }
+  sel.addEventListener("change",show); show();
+})();
+</script>
+
+<p>Each process runs on one core and owns its own database, so adding cores adds speed: four processes handle about 220,000 requests a second on a four-core machine.</p>
+<p>Kissly's runtime uses fixed memory. It sets aside all the memory it needs when it starts, and never asks for more while it runs. That makes it one of the fastest and safest server runtimes: no pauses to manage memory, and no running out of memory under heavy traffic.</p>
+<p>Measure your own app with:</p>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>benchmark
+</code></pre></div>
+
+<h2>Checked</h2>
+<p>The CFO, Kissly's continuous fuzzing orchestrator, never stops testing.</p>
+<ul>
+<li><strong>Years of traffic in a day:</strong> an agent can put about 57 years of simulated traffic through an app in one day.</li>
+<li><strong>Billions of checks:</strong> more than 149 billion simulated operations have been checked against the app's rules and an independent answer key.</li>
+<li><strong>Bad data never saves:</strong> when anything is off, the app stops instead of saving it.</li>
+<li><strong>One number to replay:</strong> every failure comes back as a single number that plays it back exactly.</li>
+</ul>
+<div class="admonition note">
+<p class="admonition-title">Notes</p>
+<p>The numbers on this page were measured on one machine. Your own numbers depend on your hardware and your app.</p>
+</div></section>
+<section id="what-kissly-promises" data-title="Promises"><h1>Promises</h1>
+<p>Each promise has an edge, and we'd rather tell you where it is.</p>
+<ul>
+<li><strong>Every failure can be played back exactly.</strong> Playback runs your code on what it saw, and never sends an email or calls another service again.</li>
+<li><strong>Nothing is half saved.</strong> A change is saved completely or not at all. An email that already went out can't be taken back, which is why it only goes after the save.</li>
+<li><strong>Checks always stop the work.</strong> Write down what must always be true, like stock never going below zero. The moment it isn't, Kissly stops and keeps the case for you.</li>
+<li><strong>Bugs turn up before your users find them.</strong> Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.</li>
+<li><strong>Whole families of mistakes never run.</strong> Kissly catches them before your code starts. Your own checks catch the rest.</li>
+<li><strong>Fixed bugs stay fixed.</strong> Every recording you keep runs again after each change. It guards the bugs you kept.</li>
+<li><strong>One bad case can't sink the rest.</strong> Every operation has limits, so no single one can run forever or take everything down with it.</li>
+</ul></section>
+<section id="software-that-cant-fail" data-title="Don&#x27;t fail"><h1>Don't fail</h1>
 <p>Kissly borrows its rules from code that isn't allowed to fail: NASA's Power of 10 rules for spacecraft, and TigerBeetle, a database built to keep track of money. These rules aren't advice. Kissly enforces them twice: its compiler checks the code you write, and its runtime checks that code as it runs. Break a rule, and Kissly stops it before it can do harm.</p>
 <p>Here's how each rule shows up in your code.</p>
 <h2>Assert what must be true</h2>
@@ -397,6 +624,82 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 
 <p>Add a new status to handle and forget it in render, and the build tells you which one is missing.</p>
 <p>Every one of these is enforced, not suggested. The compiler refuses code that breaks a rule, and the runtime stops anything that slips past it, so a broken rule never reaches your users.</p></section>
+<section id="testing" data-title="Testing"><h1>Testing</h1>
+<p>Every phase is a pure function, so testing an operation is just calling it. No database to set up, no server to start, no mocks.</p>
+<div class="codehilite"><pre><span></span><code><span class="cp">#[kissly::test]</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">not_enough_mugs</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">ctx</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HandleCtx</span><span class="p">::</span><span class="n">new</span><span class="p">()</span>
+<span class="w">        </span><span class="p">.</span><span class="n">prefetched</span><span class="p">(</span><span class="n">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">mugs</span><span class="p">:</span><span class="w"> </span><span class="nc">Mug</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">stock</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">})</span>
+<span class="w">        </span><span class="p">.</span><span class="n">data</span><span class="p">(</span><span class="n">Order</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">quantity</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="w"> </span><span class="p">});</span>
+
+<span class="w">    </span><span class="fm">assert_eq!</span><span class="p">(</span><span class="n">order_mugs</span><span class="p">::</span><span class="n">handle</span><span class="p">(</span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">::</span><span class="n">test</span><span class="p">()),</span><span class="w"> </span><span class="n">Status</span><span class="p">::</span><span class="n">NotEnough</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>Give the handle the rows it would have read, and check the status it returns and what it saved. It answers the same way every time.</p>
+<h2>Recordings become tests</h2>
+<p>Every failure Kissly records can be kept as a test. <code>kissly replay tests/</code> plays them all back after every change, so a bug you fixed stays fixed.</p>
+<h2>Tests you don't write</h2>
+<p>Kissly can also test your app on its own:</p>
+<ul>
+<li><strong>Fuzzing:</strong> random but valid inputs for every operation, to find the cases you didn't think of.</li>
+<li><strong>Simulation:</strong> days of traffic run in minutes, with crashes, slow disks and dropped connections mixed in on purpose.</li>
+<li><strong>Workloads:</strong> you describe how your users behave, like signing up and adding todos, and simulation plays it out at scale.</li>
+<li><strong>Seeds:</strong> every simulated run comes from one number, so anything it finds plays back exactly.</li>
+</ul>
+<p>Your assertions are what these tools check against. Each <code>assert!</code> you write is a rule that every simulated user, every random input and every crash has to keep.</p>
+<h2>Around the clock</h2>
+<p>The CFO, Kissly's continuous fuzzing orchestrator, runs fuzzing and simulation without stopping, and saves every failure it finds for you to replay. Start it with <code>kissly cfo</code>.</p></section>
+<section id="workers" data-title="Workers"><h1>Workers</h1>
+<p>Phases are pure, so they can't send an email, charge a card or call another service. That work goes to a worker.</p>
+<p>Workers are Kissly's escape hatch. Anything that doesn't fit in a pure phase, like calling an API, running a long computation, resizing an image or asking an AI model, runs in a worker. The rest of your app stays pure, and the worker's result comes back in as an input, recorded like everything else.</p>
+<p>A handle asks for a worker once the data is saved:</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [handle] .share_todo</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"INSERT INTO shares (todo, email) VALUES (?1, ?2)"</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="n">ctx</span><span class="p">.</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">email</span><span class="p">));</span>
+<span class="w">    </span><span class="n">worker</span><span class="p">::</span><span class="n">send_share_email</span><span class="p">(</span><span class="n">ctx</span><span class="p">.</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">ShareEmail</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">to</span><span class="p">:</span><span class="w"> </span><span class="nc">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">email</span><span class="p">.</span><span class="n">clone</span><span class="p">()</span><span class="w"> </span><span class="p">});</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>The worker does the outside work, then hands its result to an ordinary operation:</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [worker] .send_share_email</span>
+<span class="c1">// timeout 30s</span>
+<span class="c1">// failed .share_failed</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">send_share_email</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="nc">WorkerCtx</span><span class="o">&lt;</span><span class="n">ShareEmail</span><span class="o">&gt;</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="p">()</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">receipt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">email</span><span class="p">::</span><span class="n">send</span><span class="p">(</span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">data</span><span class="p">.</span><span class="n">to</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="n">operation</span><span class="p">::</span><span class="n">share_sent</span><span class="p">(</span><span class="n">ctx</span><span class="p">.</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">Sent</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">receipt</span><span class="p">:</span><span class="w"> </span><span class="nc">receipt</span><span class="p">.</span><span class="n">id</span><span class="w"> </span><span class="p">})</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>That operation, <code>.share_sent</code>, saves the result with its own prefetch and handle. So the outcome of the outside work is saved, recorded and played back like everything else.</p>
+<ul>
+<li><strong>Every worker has a time limit.</strong> <code>// timeout</code> is required. A worker that runs past it is stopped.</li>
+<li><strong>Every worker names what runs when it fails.</strong> <code>// failed .share_failed</code> runs if the worker throws or runs out of time, and it's told which worker failed and how.</li>
+<li><strong>One outcome per run.</strong> A worker hands off one result, or it fails. Never both.</li>
+<li><strong>No automatic retries.</strong> Running an email or a charge again on its own can send it twice. Trying again is your app's choice, as a new request.</li>
+<li><strong>Workers run in their own processes</strong>, so one that hangs can't slow your operations.</li>
+</ul></section>
+<section id="crons" data-title="Crons"><h1>Crons</h1>
+<p>A cron is an operation that runs on a schedule instead of on a request:</p>
+<div class="codehilite"><pre><span></span><code><span class="c1">// [cron] .clear_done_todos</span>
+<span class="c1">// every 1d</span>
+
+<span class="c1">// [prefetch] .clear_done_todos</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">prefetch</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Prefetched</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Prefetched</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">done</span><span class="p">:</span><span class="w"> </span><span class="nc">db</span><span class="p">.</span><span class="n">query_all</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE done = 1 LIMIT 100"</span><span class="p">)</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+
+<span class="c1">// [handle] .clear_done_todos</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="n">db</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">todo</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ctx</span><span class="p">.</span><span class="n">prefetched</span><span class="p">.</span><span class="n">done</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">db</span><span class="p">.</span><span class="n">execute</span><span class="p">(</span><span class="s">"DELETE FROM todos WHERE id = ?1"</span><span class="p">,</span><span class="w"> </span><span class="n">todo</span><span class="p">.</span><span class="n">id</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">Status</span><span class="p">::</span><span class="nb">Ok</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>It has a prefetch and a handle like any other operation, so it's pure, recorded and testable too. <code>// every</code> sets how often it runs, from once a second to once a day.</p></section>
 <section id="limits" data-title="Limits"><h1>Limits</h1>
 <p>Everything in Kissly has a limit, and every limit is known ahead of time. Going over one gives you a clear failure, never a slow or stuck server.</p>
 <h2>Limits you set</h2>
@@ -438,7 +741,7 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 <li><strong>Crons:</strong> up to 16, each running between once a second and once a day.</li>
 <li><strong>Live pages:</strong> up to 64 open at once, 4 per visitor, and each lasts up to 10 minutes before it reconnects.</li>
 </ul></section>
-<section id="dev-tools" data-title="Dev tools"><h1>Dev tools</h1>
+<section id="dev-tools-and-the-cli" data-title="Dev tools"><h1>Dev tools</h1>
 <p>Because every phase is pure, Kissly can run your code in ways other frameworks can't. Here's what comes with it.</p>
 <ul>
 <li><strong>Replay:</strong> play any failure back exactly as it happened, and step through what each phase saw and decided.</li>
@@ -455,18 +758,83 @@ span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 
 <li><strong>The CFO:</strong> short for continuous fuzzing orchestrator. It keeps fuzzing and simulating your code around the clock, and saves every failure it finds for you to replay.</li>
 <li><strong>Load testing:</strong> <code>kissly benchmark</code> runs a mix of your operations at full speed and tells you how they hold up.</li>
 <li><strong>Tracing:</strong> follow a single request through every phase, with the reference from its failure page.</li>
-</ul></section>
-<section id="what-kissly-promises" data-title="What Kissly promises"><h1>What Kissly promises</h1>
-<p>Each promise has an edge, and we'd rather tell you where it is.</p>
+</ul>
+<h2>The CLI</h2>
+<p>Kissly is built for the terminal first. Everything the runtime and the server can do, you can do with a command, so people and AI can build, test and run an app from the same place.</p>
+<p>Every command prints plain, exact results, and exits with a code that says how it went. That makes each one easy to script.</p>
+<p>The CLI and its errors are inspired by Rust's. An error points at the exact line, says what went wrong in plain words, and suggests the fix:</p>
+<div class="codehilite"><pre><span class="er">error[K012]</span><span class="eb">: prefetch only runs queries</span>
+<span class="ep">  --&gt;</span> src/todos.rs:14:5
+<span class="ep">   |</span>
+<span class="ep">14 |</span>     <span class="n">db</span><span class="p">.</span><span class="n">save</span><span class="p">(</span><span class="n">todo</span><span class="p">);</span>
+<span class="ep">   |</span>     <span class="er">^^^^^^^^^^^^^ this saves to the database</span>
+<span class="ep">   |</span>
+<span class="ep">   =</span> <span class="eh">help</span>: move it into <span class="c1">`// [handle] .add_todo`</span></pre></div>
+
+<h3>Build and run</h3>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>new<span class="w"> </span>todos<span class="w">        </span><span class="c1"># start a new app</span>
+kissly<span class="w"> </span>dev<span class="w">              </span><span class="c1"># run it, and rebuild on every change</span>
+kissly<span class="w"> </span>check<span class="w">            </span><span class="c1"># check every phase against its limits</span>
+kissly<span class="w"> </span>start<span class="w">            </span><span class="c1"># run it in production</span>
+</code></pre></div>
+
+<h3>Look inside</h3>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>failures<span class="w">         </span><span class="c1"># list what went wrong, newest first</span>
+kissly<span class="w"> </span>replay<span class="w"> </span>4f2a<span class="w">      </span><span class="c1"># play one failure back exactly</span>
+kissly<span class="w"> </span>repl<span class="w"> </span>.add_todo<span class="w">   </span><span class="c1"># run one operation's phases by hand</span>
+kissly<span class="w"> </span>trace<span class="w"> </span>:3000<span class="w">      </span><span class="c1"># follow requests through every phase</span>
+</code></pre></div>
+
+<h3>Test</h3>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>replay<span class="w"> </span>tests/<span class="w">    </span><span class="c1"># rerun every saved bug</span>
+kissly<span class="w"> </span>fuzz<span class="w">             </span><span class="c1"># throw random, valid inputs at every operation</span>
+kissly<span class="w"> </span>simulate<span class="w">         </span><span class="c1"># run days of traffic in minutes</span>
+kissly<span class="w"> </span>cfo<span class="w">              </span><span class="c1"># keep fuzzing and simulating around the clock</span>
+kissly<span class="w"> </span>benchmark<span class="w">        </span><span class="c1"># measure how fast your app runs</span>
+</code></pre></div>
+
+<h3>Manage the database</h3>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>schema<span class="w"> </span>apply<span class="w"> </span>schema.sql
+</code></pre></div>
+
+<h3>Scripting</h3>
+<p>Because every command exits with a clear code, you can chain them. This reruns your saved bugs, then the simulator, and starts the app only when both pass:</p>
+<div class="codehilite"><pre><span></span><code>kissly<span class="w"> </span>replay<span class="w"> </span>tests/<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>kissly<span class="w"> </span>simulate<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>kissly<span class="w"> </span>start
+</code></pre></div></section>
+<section id="credits" data-title="Credits"><h1>Credits</h1>
+<p>Kissly stands on the work of others. These projects shaped it most.</p>
 <ul>
-<li><strong>Every failure can be played back exactly.</strong> Playback runs your code on what it saw, and never sends an email or calls another service again.</li>
-<li><strong>Nothing is half saved.</strong> A change is saved completely or not at all. An email that already went out can't be taken back, which is why it only goes after the save.</li>
-<li><strong>Checks always stop the work.</strong> Write down what must always be true, like stock never going below zero. The moment it isn't, Kissly stops and keeps the case for you.</li>
-<li><strong>Bugs turn up before your users find them.</strong> Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.</li>
-<li><strong>Whole families of mistakes never run.</strong> Kissly catches them before your code starts. Your own checks catch the rest.</li>
-<li><strong>Fixed bugs stay fixed.</strong> Every recording you keep runs again after each change. It guards the bugs you kept.</li>
-<li><strong>One bad case can't sink the rest.</strong> Every operation has limits, so no single one can run forever or take everything down with it.</li>
-</ul></section>
+<li><strong>TigerBeetle:</strong> the model for how Kissly is built. Its rules for safe code, fixed limits, dense assertions, fixed memory and deterministic simulation run through all of Kissly.</li>
+<li><strong>Rust:</strong> the language Kissly apps are written in, and the model for its CLI and its errors. Clear messages that point at the line and suggest the fix come from Rust.</li>
+<li><strong>Zig:</strong> the language Kissly's runtime and server are written in. It makes every use of memory explicit, which is how the runtime keeps to fixed memory.</li>
+<li><strong>Datastar:</strong> the model for live pages. The server sends HTML, and the page keeps up with it, with no second app in the browser.</li>
+</ul>
+<p>Thank you to everyone who built them.</p></section>
+<section id="determinism" data-title="Determinism"><h1>Determinism</h1>
+<p>A server is supposed to be a function: a request goes in, an answer comes out. It almost never is.</p>
+<p>The answer also depends on what was in the database at that moment, what the clock said, how a remote service replied, how long it took, and which other requests were running at the same time. The request is the only input anyone keeps. Everything else that decided the answer is gone the moment it's used.</p>
+<h2>Everyone stops at the same line</h2>
+<p>Every methodology agrees side effects should be kept apart from logic. Every one of them stops at the network and the database.</p>
+<ul>
+<li><strong>Functional programming</strong> marks the effect in a type, then lets the query sit in the middle of the decision anyway.</li>
+<li><strong>Hexagonal and clean architecture</strong> put the database behind an interface, and the business logic calls it halfway through deciding.</li>
+<li><strong>ORMs</strong> hide queries inside property access, so a line that looks like reading a field is a trip over the network.</li>
+<li><strong>Transactions</strong> keep the data consistent, but the code inside them still reads, decides, waits and writes in one tangled flow.</li>
+</ul>
+<p>The separation holds for the easy effects, like logging and formatting. It breaks exactly where the effects are most dangerous: data that changes under you, and services that fail, slow down or answer twice.</p>
+<h2>Why it matters</h2>
+<p>When a decision reads from the world while it's being made, its inputs are never captured. A log holds what someone thought to log, not what the code actually saw.</p>
+<p>So the questions that matter most can't be answered. What did the database return? What time did the code think it was? Which request got there first?</p>
+<h2>Debugging becomes guessing</h2>
+<p>A bug report describes the result, not the cause. To find the cause you have to rebuild the moment it happened, from logs, memory and luck.</p>
+<p>The worst bugs, like races, timeouts and a write that landed between two reads, are exactly the ones that won't happen again when you try. Nobody can fix what they can't see, so they're patched by guessing and closed when they stop showing up.</p>
+<h2>Testing becomes pretending</h2>
+<p>Code that reaches into the world can only be tested by faking the world.</p>
+<p>Mocks test your idea of the database, not the database. Integration tests run the real thing, slowly, and fail at random because the world they touch isn't the same twice. A test suite that fails at random gets ignored, and a test that's ignored isn't a test.</p>
+<p>And you can't explore what you can't repeat. Running a million random scenarios is worthless if the one that fails can never be run again.</p>
+<h2>The line is the problem</h2>
+<p>The network and the database aren't the edge of the problem. They're the center of it. Almost every server spends its life talking to both, and almost every serious bug lives in the space between a read, a decision and a write.</p>
+<p>Until that line is drawn somewhere that holds, servers stay the one kind of software nobody can fully replay, and the bugs that matter most stay the ones nobody can find.</p></section>
 <div class="pager" id="pager"></div>
 </main>
 </div>
@@ -491,5 +859,6 @@ function show(){
 menu.onclick=()=>{const o=document.body.classList.toggle('open');menu.setAttribute('aria-expanded',o)};
 addEventListener('hashchange',show);show();
 </script>
+<script>document.querySelectorAll('.lang-pick').forEach(function(p){var s=p.querySelector('select');s.addEventListener('change',function(){p.querySelectorAll('.lang-code').forEach(function(d){d.hidden=d.dataset.lang!==s.value})})});</script>
 </body>
 </html>

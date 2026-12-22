@@ -1,4 +1,4 @@
-# What Kissly promises
+# Promises
 
 Each promise has an edge, and we'd rather tell you where it is.
 

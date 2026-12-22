@@ -1,4 +1,4 @@
-# A bug, played back
+# Replay
 
 A shop shows 2 mugs left. Someone orders 3. The order goes through, and stock now reads -1.
 
