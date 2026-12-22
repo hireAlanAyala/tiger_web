@@ -39,7 +39,7 @@ def langs(m):
     opts = "".join(f'<option value="{k}">{label}</option>' for k, label, _ in LANGS)
     blocks = "".join(
         f'<div class="lang-code" data-lang="{k}"{"" if i == 0 else " hidden"}>'
-        + highlight(open(os.path.join(HERE, "snippets", name, f"{k}.{ext}")).read(), get_lexer_by_name(k), HtmlFormatter(cssclass="codehilite"))
+        + highlight(open(os.path.join(HERE, "snippets", name, f"{k}.{ext}")).read().expandtabs(4), get_lexer_by_name(k), HtmlFormatter(cssclass="codehilite"))
         + "</div>" for i, (k, _, ext) in enumerate(LANGS))
     return f'<div class="lang-pick"><label>Language <select class="lang-select">{opts}</select></label>{blocks}</div>'
 parts = [re.sub(r"<!--LANGS (\w+)-->", langs, p) for p in parts]
@@ -53,7 +53,16 @@ page = (open(os.path.join(HERE, "template.html")).read()
         .replace("{{CODECSS}}", css))
 os.makedirs(OUT, exist_ok=True)
 open(os.path.join(OUT, "index.html"), "w").write(page)
-open(os.path.join(OUT, "kissly-docs.md"), "w").write("\n".join(mds))
+def demote(md):
+    # one '# Title' per Markdown file (repo tidy rule): pages become '## ...'
+    out, fenced = [], False
+    for line in md.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        out.append("#" + line if not fenced and line.startswith("#") else line)
+    return "\n".join(out) + "\n"
+open(os.path.join(OUT, "kissly-docs.md"), "w").write(
+    "# Kissly docs\n\n" + "\n".join(demote(md) for md in mds))
 open(os.path.join(OUT, "llms.txt"), "w").write(
     "# Kissly docs\n\n- [Kissly docs](kissly-docs.md): " +
     ", ".join(md.splitlines()[0][2:] for md in mds) + "\n")

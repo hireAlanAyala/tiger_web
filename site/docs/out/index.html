@@ -412,31 +412,31 @@ table{border-collapse:collapse;margin:12px 0;font-size:.95em}th,td{padding:6px 1
 </div><div class="lang-code" data-lang="go" hidden><div class="codehilite"><pre><span></span><span class="c1">// [route] .add_todo</span>
 <span class="c1">// match POST /todos</span>
 <span class="kd">func</span><span class="w"> </span><span class="nx">Route</span><span class="p">(</span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="nx">AddTodo</span><span class="w"> </span><span class="p">{</span>
-<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">AddTodo</span><span class="p">{</span><span class="nx">Title</span><span class="p">:</span><span class="w"> </span><span class="nx">req</span><span class="p">.</span><span class="nx">Param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">AddTodo</span><span class="p">{</span><span class="nx">Title</span><span class="p">:</span><span class="w"> </span><span class="nx">req</span><span class="p">.</span><span class="nx">Param</span><span class="p">(</span><span class="s">"title"</span><span class="p">)}</span>
 <span class="p">}</span>
 
 <span class="c1">// [prefetch] .add_todo</span>
 <span class="kd">func</span><span class="w"> </span><span class="nx">Prefetch</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">PrefetchCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">PrefetchDb</span><span class="p">)</span><span class="w"> </span><span class="nx">Prefetched</span><span class="w"> </span><span class="p">{</span>
-<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="nx">Prefetched</span><span class="p">{</span><span class="nx">Same</span><span class="p">:</span><span class="w"> </span><span class="nx">db</span><span class="p">.</span><span class="nx">Query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">Prefetched</span><span class="p">{</span><span class="nx">Same</span><span class="p">:</span><span class="w"> </span><span class="nx">db</span><span class="p">.</span><span class="nx">Query</span><span class="p">(</span><span class="s">"SELECT id FROM todos WHERE title = ?1"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)}</span>
 <span class="p">}</span>
 
 <span class="c1">// [handle] .add_todo</span>
 <span class="kd">func</span><span class="w"> </span><span class="nx">Handle</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">HandleCtx</span><span class="p">,</span><span class="w"> </span><span class="nx">db</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">WriteDb</span><span class="p">)</span><span class="w"> </span><span class="nx">Status</span><span class="w"> </span><span class="p">{</span>
-<span class="w">	</span><span class="k">if</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Prefetched</span><span class="p">.</span><span class="nx">Same</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
-<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="nx">Taken</span>
-<span class="w">	</span><span class="p">}</span>
-<span class="w">	</span><span class="nx">db</span><span class="p">.</span><span class="nx">Execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)</span>
-<span class="w">	</span><span class="k">return</span><span class="w"> </span><span class="nx">Ok</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Prefetched</span><span class="p">.</span><span class="nx">Same</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="nx">Taken</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="nx">db</span><span class="p">.</span><span class="nx">Execute</span><span class="p">(</span><span class="s">"INSERT INTO todos (title) VALUES (?1)"</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Data</span><span class="p">.</span><span class="nx">Title</span><span class="p">)</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">Ok</span>
 <span class="p">}</span>
 
 <span class="c1">// [render] .add_todo</span>
 <span class="kd">func</span><span class="w"> </span><span class="nx">Render</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="o">*</span><span class="nx">kissly</span><span class="p">.</span><span class="nx">RenderCtx</span><span class="p">)</span><span class="w"> </span><span class="kt">string</span><span class="w"> </span><span class="p">{</span>
-<span class="w">	</span><span class="k">switch</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Status</span><span class="w"> </span><span class="p">{</span>
-<span class="w">	</span><span class="k">case</span><span class="w"> </span><span class="nx">Ok</span><span class="p">:</span>
-<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span>
-<span class="w">	</span><span class="k">default</span><span class="p">:</span>
-<span class="w">		</span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span>
-<span class="w">	</span><span class="p">}</span>
+<span class="w">    </span><span class="k">switch</span><span class="w"> </span><span class="nx">ctx</span><span class="p">.</span><span class="nx">Status</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="nx">Ok</span><span class="p">:</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Added.&lt;/p&gt;"</span>
+<span class="w">    </span><span class="k">default</span><span class="p">:</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="s">"&lt;p&gt;Already on your list.&lt;/p&gt;"</span>
+<span class="w">    </span><span class="p">}</span>
 <span class="p">}</span>
 </pre></div>
 </div><div class="lang-code" data-lang="python" hidden><div class="codehilite"><pre><span></span><span class="c1"># [route] .add_todo</span>
