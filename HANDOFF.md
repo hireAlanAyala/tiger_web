@@ -18,9 +18,9 @@ binary and most documents still say Tiger Web.
   ordinary operation.
 - **The next work is building what the audit ruled**, then the order
   under "Left for the MVP" below.
-- **One gate is red on `main`**: `zig build test-sidecar` does not
-  compile (see `docs/plans/todo.md`, "Mission critical"). CI does not
-  run that gate, so `main` shows green there.
+- **The design for the first of that work is written and reviewed**:
+  `docs/plans/audit-build-1.md` (the build's errors, silent mistakes,
+  cross-site writes).
 - The one file to leave alone: `src/scripts/cfo_supervisor.sh` shows as
   modified in the owner's checkout. It is the owner's own uncommitted
   change. Never commit it and never stash the whole tree.
