@@ -1428,3 +1428,53 @@ The owner, asked whether "every language" excluded a rewrite of
 source by the build: "We can rewrite files. Continue with the rules
 ensure we are staying pragmatic". The server's pass is dropped for a
 rewrite of the project's literals by the build.
+
+## The sixth experiment: the build's rewrite, run (2026-12-23)
+
+Throwaway, outside the repository. The build's rewrite of a project's
+string literals, in place of the server's pass over markup.
+
+What held: 118 of 118 rewrite cases; 3,078 attack pages, in which a
+visitor's text tries to become a marker, none dangerous; the pages a
+browser builds from the rewritten literals the same as from the
+fourth experiment's pass. The server's part falls from a pass over
+the page (493 µs) to one appended element (18 µs).
+
+What it settled: the markers (a comment pair around text, an
+attribute for an attribute's value, one for a handler); a literal is
+markup when it holds a tag, a comment or a doctype, or sits in a hole
+of one, and is not known SQL; the build writes the engine's script
+element after `<head>`.
+
+## The advisers' sixth round, 2026-12-23: four build questions
+
+The same three advisers, two of them simulated. Asked without a
+recommendation.
+
+1. A query parameter passed on by `route` unchanged: one trip? All
+   three: yes, narrowly (`req.params.q`, or with a literal default).
+   The TigerBeetle view found the server and the sidecar read a query
+   string differently; one reader, tested across both, came first.
+2. Which writes state their rows? All three: every write but a plain
+   one-row INSERT. Two of three: refuse REPLACE, whose count cannot
+   see the rows it deletes (measured: two rows deleted, 1 reported).
+   Chosen: refused, the owner's to change.
+3. SQL in which quotes? All three: every form, one reader.
+4. How a project names its own files. Split: a directory and
+   `asset("app.css")` (the chat); a directory and the plain path
+   `/assets/app.css`, rewritten by the build (TigerBeetle's view); a
+   file of declarations and a generated `asset()` (Zig's view). All:
+   the address holds the digest, served from the binary; files named
+   in a stylesheet resolved by the build; no bundler, no compression;
+   a bound as a build error.
+
+The owner, asked to pick on 4: "Use your own judgment and don't ask
+me for feedback. Just continue." Chosen, the owner's to change: the
+`assets/` directory and the plain path, rewritten by the build. No
+function to learn, and it is the rewrite the build already does for
+markup. A file not there is a build error where it is named. Its
+cost: a path put together at run time is not rewritten, and is found
+in development, not by the build. Bounds: 4 MiB a file, 16 MiB in
+all.
+
+Questions 1 to 3 were built at once (`build-sql-rules`).
