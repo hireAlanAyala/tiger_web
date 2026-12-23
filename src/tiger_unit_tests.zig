@@ -60,6 +60,7 @@ comptime {
     _ = @import("framework/limits.zig");
     _ = @import("docs_check.zig");
     _ = @import("framework/supervisor.zig");
+    _ = @import("framework/admin.zig");
 
     // SQLite-backed modules.
     _ = @import("framework/storage.zig");

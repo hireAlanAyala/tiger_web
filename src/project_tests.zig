@@ -3396,11 +3396,11 @@ test "scaffolded project: a sidecar restart fails a running worker and reruns no
     try std.testing.expectEqual(@as(usize, 1), ended + unfinished);
 }
 
-test "scaffolded project: dev restarts a worker process the server killed at a timeout" {
+test "scaffolded project: dev's server restarts a worker process it killed at a timeout" {
     // A worker that heeds no signal and never ends. At its timeout (1 s)
     // the server ends its run `no_answer` and its failure operation runs;
-    // 5 s on, its process has not stopped, and the server has it killed.
-    // `dev` starts the process again: a later worker still runs. Both of
+    // 5 s on, its process has not stopped, and the server kills its
+    // group and starts it again: a later worker still runs. Both of
     // dev's two worker processes are taken this way, so the later one
     // runs in a process started again.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -3449,10 +3449,10 @@ test "scaffolded project: dev restarts a worker process the server killed at a t
     }
     try dev.wait_until_log_count("worker failed: .stamp_stuck (dispatch op=", stuck_ids.len);
 
-    // Each process, killed after the grace, and started again by dev.
+    // Each process, killed after the grace, its group by the server's
+    // supervisor, which starts it again.
     try dev.wait_until_log_count("of its run's deadline: it is killed", stuck_ids.len);
-    try dev.wait_until_log_count("worker process 0 exited (code ", 1);
-    try dev.wait_until_log_count("worker process 1 exited (code ", 1);
+    try dev.wait_until_log_count("killed (SIGKILL), as the server asked", stuck_ids.len);
 
     // A later worker runs, in a process started again.
     const created = try dev.request(
@@ -3469,6 +3469,129 @@ test "scaffolded project: dev restarts a worker process the server killed at a t
         "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
     );
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+}
+
+test "scaffolded project: dev's reload has its server replace every sidecar process" {
+    // `dev` runs the server as production does: the server starts the
+    // sidecar and the worker processes, and only it kills them. A
+    // handler's edit has it replace them all (`sidecars-restart`, on its
+    // admin socket): each group is killed and started again with the
+    // new code, and the server goes on. A worker that heeds no signal,
+    // run in a process started so, is still ended at its timeout and its
+    // process killed after the grace, and started again.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    const server = (try dev.dev_server_pid()).?;
+    const requests_first = try role_processes_wait(shell, server, "requests", 1, &.{});
+    const workers_first = try role_processes_wait(shell, server, "worker", 2, &.{});
+
+    try handler_edit(shell, dir, "src/list_items.ts", "No items yet", "Nothing here yet");
+    try dev.wait_until_log_count("sidecar and worker processes restarted", 1);
+    try dev.wait_until_body(.GET, "/", "Nothing here yet");
+
+    // Each process is a new one, and each group before is gone whole.
+    // The server is the same one.
+    const workers_second = try role_processes_wait(shell, server, "worker", 2, workers_first);
+    _ = try role_processes_wait(shell, server, "requests", 1, requests_first);
+    for ([_][]const std.posix.pid_t{ requests_first, workers_first }) |groups| {
+        for (groups) |group| try group_gone_wait(group);
+    }
+    try std.testing.expectEqual(@as(?std.posix.pid_t, server), try dev.dev_server_pid());
+
+    // Runs that heed no signal, in the processes started again.
+    const stuck_ids = [_][]const u8{
+        "000000000000000000000000000005d1",
+        "000000000000000000000000000005d2",
+    };
+    for (stuck_ids) |id| {
+        const created = try dev.request(
+            .POST,
+            "/",
+            try shell.fmt("{{\"id\":\"{s}\",\"name\":\"stuck\"}}", .{id}),
+        );
+        try created.expect_ok();
+        const stuck = try dev.request(
+            .POST,
+            "/late",
+            try shell.fmt("{{\"id\":\"{s}\",\"mode\":\"stuck\"}}", .{id}),
+        );
+        try stuck.expect_ok();
+    }
+    try dev.wait_until_log_count("worker failed: .stamp_stuck (dispatch op=", stuck_ids.len);
+    try dev.wait_until_log_count("of its run's deadline: it is killed", stuck_ids.len);
+    try dev.wait_until_log_count("killed (SIGKILL), as the server asked", stuck_ids.len);
+    _ = try role_processes_wait(shell, server, "worker", 2, workers_second);
+    for (workers_second) |group| try group_gone_wait(group);
+
+    // A later worker runs, in a process started again.
+    const created = try dev.request(
+        .POST,
+        "/",
+        "{\"id\":\"" ++ item_id ++ "\",\"name\":\"" ++ item_name ++ "\"}",
+    );
+    try created.expect_ok();
+    const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
+    try stamped.expect_ok();
+    try dev.wait_until_body(
+        .GET,
+        "/",
+        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+    );
+    try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
+
+    const log_text = try dev.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "server rebuilt") == null);
+}
+
+/// Until `parent` has exactly `count` children of `role`, none of them in
+/// `before`. Returns their pids, each its group's (the server starts each
+/// in a group of its own).
+fn role_processes_wait(
+    shell: *Shell,
+    parent: std.posix.pid_t,
+    role: []const u8,
+    count: u32,
+    before: []const std.posix.pid_t,
+) ![]const std.posix.pid_t {
+    assert(count > 0);
+    for (0..ready_poll_count_max) |_| {
+        const pids = try ProjectServer.processes_of_role(shell, parent, role);
+        const fresh = for (pids) |pid| {
+            if (std.mem.indexOfScalar(std.posix.pid_t, before, pid) != null) break false;
+        } else true;
+        if (pids.len == count and fresh) return pids;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    }
+    return error.RoleProcessesNeverRan;
+}
+
+/// Until no process is left in the group `group`.
+fn group_gone_wait(group: std.posix.pid_t) !void {
+    assert(group > 0);
+    for (0..ready_poll_count_max) |_| {
+        std.posix.kill(-group, 0) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    }
+    return error.GroupOutlivedItsKill;
 }
 
 /// Replace `before` by `after` in a handler file of the project.
@@ -3729,8 +3852,8 @@ test "scaffolded project: the built server kills a sidecar stuck in a handler an
 }
 
 test "scaffolded project: dev kills a sidecar stuck in a handler and starts another" {
-    // No supervisor in the server here: the server kills the process
-    // that holds its socket, and `dev` sees its sidecar exit.
+    // As the built server does (above): `dev` runs the server with its
+    // supervisor, which kills the sidecar's group and starts another.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -4059,9 +4182,8 @@ pub const ProjectServer = struct {
         // read from its log before the new process has emptied it.
         std.fs.cwd().deleteFile(try shell.fmt("{s}/dev.log", .{project})) catch {};
         // `exec` so the child's pid is the CLI's, and SIGTERM reaches
-        // its own shutdown path (which stops the server and the
-        // sidecar's `sh`, by its pid: what that `sh` started is left to
-        // exit when the server's socket closes). Output goes to a file,
+        // its own shutdown path (which stops the server, which kills the
+        // groups of the processes it started). Output goes to a file,
         // not a pipe: nothing here drains a pipe while the server runs.
         var child = std.process.Child.init(&.{
             "sh",
@@ -4156,15 +4278,47 @@ pub const ProjectServer = struct {
         server: *const ProjectServer,
         role: []const u8,
     ) ![]const std.posix.pid_t {
-        const arena = server.shell.arena.allocator();
-        const pid = server.child.?.id;
-        const path = try server.shell.fmt("/proc/{d}/task/{d}/children", .{ pid, pid });
+        return processes_of_role(server.shell, server.child.?.id, role);
+    }
+
+    /// The server `dev` runs: the CLI's child that runs `start`. Null
+    /// while there is none (a rebuild between two).
+    fn dev_server_pid(dev: *const ProjectServer) !?std.posix.pid_t {
+        const arena = dev.shell.arena.allocator();
+        const pid = dev.child.?.id;
+        const path = try dev.shell.fmt("/proc/{d}/task/{d}/children", .{ pid, pid });
         const text = try std.fs.cwd().readFileAlloc(arena, path, 4096);
+        var pids = std.mem.tokenizeScalar(u8, text, ' ');
+        while (pids.next()) |child_text| {
+            const child = try std.fmt.parseInt(std.posix.pid_t, child_text, 10);
+            const cmdline_path = try dev.shell.fmt("/proc/{d}/cmdline", .{child});
+            const cmdline = std.fs.cwd().readFileAlloc(arena, cmdline_path, 64 * 1024) catch
+                continue;
+            if (std.mem.indexOf(u8, cmdline, "tigerweb/dev/") == null) continue;
+            if (std.mem.indexOf(u8, cmdline, "\x00start\x00") == null) continue;
+            return child;
+        }
+        return null;
+    }
+
+    /// The children of `parent` started with `TIGERWEB_ROLE=<role>`.
+    fn processes_of_role(
+        shell: *Shell,
+        parent: std.posix.pid_t,
+        role: []const u8,
+    ) ![]const std.posix.pid_t {
+        const arena = shell.arena.allocator();
+        const path = try shell.fmt("/proc/{d}/task/{d}/children", .{ parent, parent });
+        // The server's children may end while it is read.
+        const text = std.fs.cwd().readFileAlloc(arena, path, 4096) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
         var children = std.ArrayList(std.posix.pid_t).init(arena);
         var pids = std.mem.tokenizeScalar(u8, text, ' ');
         while (pids.next()) |child_text| {
             const child = try std.fmt.parseInt(std.posix.pid_t, child_text, 10);
-            if (try process_role_is(server.shell, child, role)) try children.append(child);
+            if (try process_role_is(shell, child, role)) try children.append(child);
         }
         return children.items;
     }
@@ -4172,8 +4326,8 @@ pub const ProjectServer = struct {
     /// The processes of the sidecar that answers requests, now running:
     /// those whose command line names `tigerweb-sidecar`, that run in the
     /// project's directory (the `sh` of the start hook, `npx`, `node`),
-    /// and that `dev` started with `TIGERWEB_ROLE=requests` (not its worker
-    /// processes, started the same way with `TIGERWEB_ROLE=worker`).
+    /// and that the server started with `TIGERWEB_ROLE=requests` (not its
+    /// worker processes, started the same way with `TIGERWEB_ROLE=worker`).
     fn sidecar_processes(dev: *const ProjectServer) ![]const std.posix.pid_t {
         const arena = dev.shell.arena.allocator();
         var pids = std.ArrayList(std.posix.pid_t).init(arena);
@@ -4192,11 +4346,9 @@ pub const ProjectServer = struct {
             const cwd_path = try dev.shell.fmt("/proc/{d}/cwd", .{pid});
             const cwd = std.fs.readLinkAbsolute(cwd_path, &cwd_buffer) catch continue;
             if (!std.mem.eql(u8, cwd, dev.project)) continue;
-            // `dev` exports TIGERWEB_ROLE in the start hook's `sh -c` line: the
-            // `sh` has it in its command line, what it starts in its
-            // environment.
-            const role_in_cmdline = std.mem.indexOf(u8, cmdline, "TIGERWEB_ROLE=requests;") != null;
-            if (!role_in_cmdline and !try process_role_is(dev.shell, pid, "requests")) continue;
+            // The server starts the start hook's `sh` with TIGERWEB_ROLE
+            // in its environment, and what it starts inherits it.
+            if (!try process_role_is(dev.shell, pid, "requests")) continue;
             try pids.append(pid);
         }
         return pids.items;

@@ -465,9 +465,9 @@ reach a reused pid) is PR C.
    Copy via `cp` when >128 connections is needed. Connections would
    hold pool buffer pointers instead of embedded arrays.
 
-16. **Extract admin socket from main.zig** — cleanup (trigger: second admin command)
-   AdminSocket struct + trace toggle logic inline in main.zig.
-   Fine for one command. Extract when a second admin command is added.
+16. **Extract admin socket from main.zig** — DONE (2026-12-23)
+   The second command, `sidecars-restart` (`tiger-web dev`'s reload),
+   came with worker gaps PR D: `src/framework/admin.zig`.
 
 21. **build.zig: extract per-artifact builder functions** — DONE / promoted
    Done as a prerequisite of the per-operation dispatch work

@@ -5,7 +5,8 @@
 //! its run within the grace (`sidecar_kill_ask`), one whose run did not
 //! end cleanly (`worker_process_replace`) and one whose connection
 //! closed with no word of the server's (`sidecar_worker_closed`) have
-//! their kill recorded, once a connection (`sidecar_kill_record`). The
+//! their kill recorded, once a connection (`sidecar_kill_record`); so
+//! has every one at a restart of them all (`sidecars_restart`). The
 //! server makes no syscall to kill: whoever runs it takes each kill
 //! (`Server.sidecar_kill_take`, in `server.zig`, with
 //! `sidecar_kill_waits` and `tick`'s check that every kill was taken).
@@ -127,6 +128,48 @@ pub fn ServerProcessesType(comptime Server: type) type {
             }
             channel.ready = false;
             server.sidecar_bus.terminate_connection(connection_idx);
+        }
+
+        /// Every sidecar process is replaced by one started now, from
+        /// the code on the disk: the admin socket's `sidecars-restart`
+        /// (`tiger-web dev`, after a handler changed). Each connection
+        /// not yet closed is given up on, as one is for cause
+        /// (`terminate_sidecar_connection`): not ready from now on, so
+        /// that no CALL goes to the code being replaced, and its
+        /// process's kill asked, once. What a process held comes to
+        /// what it comes to at any process's end, at its close, read in
+        /// the IO after this (`sidecar_on_close`): a request waiting on
+        /// it is answered the failure page, nothing applied; a worker's
+        /// run ends `no_answer` and its failure operation is submitted,
+        /// to a request process started in its place; an operation a
+        /// run submitted is sent again, a counted loss
+        /// (`Workers.submitted_let_go`). No worker's run is run again,
+        /// and none is sent until the kills are taken
+        /// (`Workers.dispatch_pending_workers`). The processes that
+        /// hold no connection (still starting, or waiting to be started
+        /// again) are the supervisor's to replace (`Supervisor.restart`,
+        /// in main.zig). How many connections were given up on.
+        pub fn sidecars_restart(server: *Server) u8 {
+            assert(server.sidecar_bus_wired);
+            var count: u8 = 0;
+            for (&server.sidecar_bus.connections, 0..) |*connection, index| {
+                if (connection.state == .closed) continue;
+                terminate_sidecar_connection(server, @intCast(index));
+                assert(connection.state != .connected);
+                count += 1;
+            }
+            const connections = &server.sidecar_bus.connections;
+            for (&server.sidecar_channels, connections) |*channel, *connection| {
+                assert(!channel.ready);
+                // Pair: every process that holds a connection, and has a
+                // pid, is to be killed.
+                if (connection.state != .closed and connection.peer_pid != null) {
+                    assert(channel.kill_asked);
+                }
+            }
+            log.mark.info("sidecar: restart asked: {d} connections given up on, their processes " ++
+                "killed", .{count});
+            return count;
         }
 
         /// The worker process `process` did not stop its run within the

@@ -235,8 +235,8 @@ Why:
   stopped may leave timers, listeners and rejections behind that would
   fail the next run. Its process runs nothing more: it exits once the
   server has its answer (`packages/ts/src/worker_host.ts`), and the
-  server's supervisor, or `dev`, starts a fresh one, as it does for a
-  process the server killed.
+  server's supervisor starts a fresh one (under `dev` too), as it does
+  for a process the server killed.
 - **A worker's reads follow prefetch's rules** (ruling 5): SQL written
   out, a second row fails the read. They are one after another, each
   seeing what is committed when it runs, not one snapshot: a worker is

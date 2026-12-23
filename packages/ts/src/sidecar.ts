@@ -87,7 +87,7 @@ export function readyPayload(
 /// gone, or refused the READY (the reason is in the server's log, not
 /// on this socket). Either way nothing will arrive, and a process that
 /// stayed would poll the shared memory for ever. It exits, and whoever
-/// started it starts another (the server's supervisor, or `tiger-web dev`).
+/// started it starts another (the server's supervisor, under `tiger-web dev` too).
 export function controlConnect(socketPath: string, payload: Uint8Array): void {
   const sock = net.createConnection(socketPath, () => {
     const frame = Buffer.alloc(8 + payload.length);
