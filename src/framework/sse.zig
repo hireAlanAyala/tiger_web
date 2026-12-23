@@ -716,7 +716,7 @@ test "encode_signal_event: every line has its own data line" {
 test "stream: the opening answer is the headers, then the page as one chunk" {
     var buf: [64 * 1024]u8 = undefined;
     const page = "<ul>\n  <li>a</li>\n</ul>";
-    const cookie = "Set-Cookie: tiger_id=abc; Path=/\r\n";
+    const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/\r\n";
     const encoded = encode_stream_open(&buf, cookie, page);
     const answer = buf[encoded.offset..][0..encoded.len];
     const headers = stream_status_and_headers ++ cookie ++ "\r\n";

@@ -9,7 +9,7 @@ pub const key_length = HmacSha256.key_length;
 
 // --- Cookie-based identity ---
 //
-// One cookie, `tiger_id`, holds who a browser is: its visitor id (one
+// One cookie, `__Host-tiger_id`, holds who a browser is: its visitor id (one
 // per browser, minted for anyone who arrives without a valid cookie),
 // its user id (zero when nobody is signed in) and the time it was
 // issued, signed together. Signed in is `user != 0`; there is no kind
@@ -22,8 +22,14 @@ pub const key_length = HmacSha256.key_length;
 // The checks against the time and the cutoffs are the state
 // machine's (`resolve_identity`); this file signs and verifies.
 
-/// Cookie name used for identity.
-pub const cookie_name = "tiger_id";
+/// Cookie name used for identity. The `__Host-` prefix makes a browser
+/// keep it only when it was set `Secure`, with `Path=/` and no
+/// `Domain`, by the host itself over HTTPS (or `http://localhost`, which
+/// browsers treat as secure): a sibling subdomain cannot set or shadow
+/// it. That holds only because the parser compares a cookie's name
+/// whole (`http.cookie_pairs_scan`). A cookie under the name before
+/// (`tiger_id`) is not read: its browser is a new visitor once.
+pub const cookie_name = "__Host-tiger_id";
 
 /// Cookie value: "<32 hex visitor>.<32 hex user>.<16 hex issued>.<64
 /// hex HMAC>", 147 bytes, lowercase hex only, so that one identity has
@@ -38,9 +44,14 @@ const signed_size = 16 + 16 + 8;
 
 const cookie_separator = '.';
 
-const cookie_suffix = "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
+/// `Secure`, `Path=/` and no `Domain`: what the `__Host-` prefix
+/// requires, or the browser drops the cookie. `HttpOnly`: no script
+/// reads it. `SameSite=Lax`: a cross-site request other than a top-level
+/// GET is sent without it (the cross-site refusal, `cross_site.zig`,
+/// covers what Lax does not).
+const cookie_suffix = "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
 
-/// Full Set-Cookie header line including CRLF: 220 bytes. Signing out
+/// Full Set-Cookie header line including CRLF: 235 bytes. Signing out
 /// writes the same header (the user id zero), not an expired cookie:
 /// the browser stays the same visitor.
 pub const set_cookie_header_max = "Set-Cookie: ".len + cookie_name.len + "=".len +
@@ -48,8 +59,13 @@ pub const set_cookie_header_max = "Set-Cookie: ".len + cookie_name.len + "=".len
 
 comptime {
     assert(cookie_value_max == 147);
-    assert(cookie_suffix.len == 52);
-    assert(set_cookie_header_max == 220);
+    assert(cookie_suffix.len == 60);
+    assert(set_cookie_header_max == 235);
+    // The prefix's rules, held by the header this file writes.
+    assert(std.mem.startsWith(u8, cookie_name, "__Host-"));
+    assert(std.mem.indexOf(u8, cookie_suffix, "; Secure;") != null);
+    assert(std.mem.indexOf(u8, cookie_suffix, "; Path=/;") != null);
+    assert(std.mem.indexOf(u8, cookie_suffix, "Domain") == null);
 }
 
 /// What a cookie says: the browser's visitor id, never zero, the user
@@ -290,8 +306,13 @@ test "format_set_cookie_header: the whole header, its value verifies" {
     const identity: CookieIdentity = .{ .visitor = 42, .user = 9, .issued_ms = 1_000 };
     const hdr = format_set_cookie_header(&buf, identity, test_key);
     try std.testing.expectEqual(set_cookie_header_max, hdr.len);
-    const prefix = "Set-Cookie: tiger_id=";
+    const prefix = "Set-Cookie: __Host-tiger_id=";
     try std.testing.expect(std.mem.startsWith(u8, hdr, prefix));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        hdr,
+        "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n",
+    ));
     try std.testing.expect(std.mem.endsWith(u8, hdr, cookie_suffix));
     const cookie_val = hdr[prefix.len .. hdr.len - cookie_suffix.len];
     try std.testing.expectEqual(identity, verify_cookie(cookie_val, test_key).?);

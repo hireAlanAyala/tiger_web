@@ -335,7 +335,7 @@ this value, written as an integer: the server writes it into the params
 of a 1-RT `handle_render`, and the adapter works it out from the time
 it was sent.
 
-`visitor` and `user` come from the request's signed cookie, `tiger_id`,
+`visitor` and `user` come from the request's signed cookie, `__Host-tiger_id`,
 checked by the server once per request. A request without one, or
 with one that does not verify, is a new visitor: the server makes an
 id for it, the user is 0, and the response sets the cookie. The

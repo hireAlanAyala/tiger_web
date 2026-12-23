@@ -89,12 +89,43 @@ pub const ParseResult = union(enum) {
         /// The request line says HTTP/1.0: no chunked response, so no
         /// stream (`Server.try_dispatch`).
         http_1_0: bool,
-        /// Identity cookie value, or null if absent.
-        /// Points into buf — valid only while buf is live.
+        /// The identity cookie's value (`auth.cookie_name`, its name
+        /// compared whole), or null: absent, empty, or sent more than
+        /// once (`cookie_pairs_scan`). Points into buf — valid only
+        /// while buf is live.
         identity_cookie: ?[]const u8,
         /// Whether the client sent Datastar-Request: true.
         is_datastar_request: bool,
+        /// The headers that say where a request comes from, for the
+        /// cross-site refusal (`cross_site.zig`).
+        cross_site: CrossSiteHeaders,
     },
+};
+
+/// A header the server reads for one decision and that a request may
+/// not send twice: absent, sent once (its value, spaces and tabs around
+/// it trimmed, pointing into the buffer), or sent more than once (no
+/// value: which one counts would be a guess).
+pub const HeaderValue = union(enum) {
+    absent,
+    one: []const u8,
+    repeated,
+
+    fn add(header: *HeaderValue, value: []const u8) void {
+        header.* = switch (header.*) {
+            .absent => .{ .one = value },
+            .one, .repeated => .repeated,
+        };
+    }
+};
+
+/// The three headers `cross_site.decide` is given. Each is kept as it
+/// was sent, at most `max_header_size` bytes as every header is; the
+/// bounds a decision holds them to are `cross_site.zig`'s.
+pub const CrossSiteHeaders = struct {
+    sec_fetch_site: HeaderValue,
+    origin: HeaderValue,
+    host: HeaderValue,
 };
 
 pub const Method = enum {
@@ -158,8 +189,13 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     // in the same pass.
     var conn_value: ?[]const u8 = null;
     var content_length_value: ?[]const u8 = null;
-    var cookie_value: ?[]const u8 = null;
+    var identity_cookie_found: HeaderValue = .absent;
     var datastar_value: ?[]const u8 = null;
+    var cross_site: CrossSiteHeaders = .{
+        .sec_fetch_site = .absent,
+        .origin = .absent,
+        .host = .absent,
+    };
     {
         var pos: usize = request_line_end + 2;
         while (pos < headers.len) {
@@ -179,15 +215,29 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
             // majority of header lines (Host, User-Agent, Accept, etc.)
             // after a single integer comparison.
             switch (hdr_name.len) {
+                4 => {
+                    if (ascii_eql_ignore_case(hdr_name, "Host")) {
+                        cross_site.host.add(std.mem.trim(u8, val, " \t"));
+                    }
+                },
                 10 => {
                     if (ascii_eql_ignore_case(hdr_name, "Connection")) conn_value = val;
                 },
                 6 => {
-                    if (ascii_eql_ignore_case(hdr_name, "Cookie")) cookie_value = val;
+                    // Every Cookie line is read: our name in two of
+                    // them is our name twice.
+                    if (ascii_eql_ignore_case(hdr_name, "Cookie")) {
+                        cookie_pairs_scan(val, &identity_cookie_found);
+                    } else if (ascii_eql_ignore_case(hdr_name, "Origin")) {
+                        cross_site.origin.add(std.mem.trim(u8, val, " \t"));
+                    }
                 },
                 14 => {
-                    if (ascii_eql_ignore_case(hdr_name, "Content-Length"))
+                    if (ascii_eql_ignore_case(hdr_name, "Content-Length")) {
                         content_length_value = val;
+                    } else if (ascii_eql_ignore_case(hdr_name, "Sec-Fetch-Site")) {
+                        cross_site.sec_fetch_site.add(std.mem.trim(u8, val, " \t"));
+                    }
                 },
                 16 => {
                     if (ascii_eql_ignore_case(hdr_name, "Datastar-Request"))
@@ -236,20 +286,10 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
 
     const body = if (content_length > 0) buf[body_start..total_len] else &[_]u8{};
 
-    // Extract identity cookie value (if present).
-    const identity_cookie = blk: {
-        const cv = cookie_value orelse break :blk null;
-        const needle = auth.cookie_name ++ "=";
-        const needle_pos = std.mem.indexOf(u8, cv, needle) orelse break :blk null;
-        const val_start = needle_pos + needle.len;
-        const remaining = cv[val_start..];
-        // Value extends to ';' or end of string.
-        const val_end = std.mem.indexOf(u8, remaining, ";") orelse remaining.len;
-        // Trim trailing whitespace.
-        var end = val_end;
-        while (end > 0 and remaining[end - 1] == ' ') end -= 1;
-        if (end == 0) break :blk null;
-        break :blk remaining[0..end];
+    // Our cookie sent once, with a value: anything else names nobody.
+    const identity_cookie: ?[]const u8 = switch (identity_cookie_found) {
+        .absent, .repeated => null,
+        .one => |value| if (value.len > 0) value else null,
     };
 
     // Detect Datastar-Request: true header.
@@ -267,7 +307,27 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .http_1_0 = is_http10,
         .identity_cookie = identity_cookie,
         .is_datastar_request = is_datastar_request,
+        .cross_site = cross_site,
     } };
+}
+
+/// Read one Cookie header's pairs (`name=value; name=value`) into
+/// `found`: each pair trimmed, its name compared whole and with case
+/// (RFC 6265, 5.4) to `auth.cookie_name`. Never a search for the name in
+/// the header: `x__Host-tiger_id`, which a sibling subdomain can set,
+/// would be read as ours, and the `__Host-` prefix would protect
+/// nothing. A pair with no `=` is no cookie of ours. Bounded by the
+/// header's bytes: one pair per `;`.
+fn cookie_pairs_scan(header_value: []const u8, found: *HeaderValue) void {
+    assert(header_value.len < max_header_size);
+    var pairs = std.mem.splitScalar(u8, header_value, ';');
+    while (pairs.next()) |pair| {
+        const pair_trimmed = std.mem.trim(u8, pair, " \t");
+        const equals = std.mem.indexOfScalar(u8, pair_trimmed, '=') orelse continue;
+        const name = std.mem.trim(u8, pair_trimmed[0..equals], " \t");
+        if (!std.mem.eql(u8, name, auth.cookie_name)) continue;
+        found.add(std.mem.trim(u8, pair_trimmed[equals + 1 ..], " \t"));
+    }
 }
 
 // --- Internal helpers ---
@@ -516,7 +576,7 @@ test "Datastar-Request absent defaults to false" {
 }
 
 test "identity_cookie parsed from Cookie header" {
-    const req = "GET / HTTP/1.1\r\nCookie: tiger_id=abc123\r\n\r\n";
+    const req = "GET / HTTP/1.1\r\nCookie: __Host-tiger_id=abc123\r\n\r\n";
     const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "abc123");
@@ -529,39 +589,75 @@ test "identity_cookie null when no Cookie header" {
     try std.testing.expect(result.complete.identity_cookie == null);
 }
 
-test "identity_cookie extracted among multiple cookies" {
-    const req = "GET / HTTP/1.1\r\nCookie: session=xyz; tiger_id=deadbeef; other=123\r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "deadbeef");
+test "identity_cookie: the cookie's name is compared whole" {
+    // Each request with what the parser must read as our cookie's
+    // value, null for none. A name that only contains ours (a sibling
+    // subdomain can set `x__Host-tiger_id`), the name before the rename,
+    // ours twice (in one header or two), and an empty value name nobody.
+    const cases = [_]struct { request: []const u8, value: ?[]const u8 }{
+        .{ .request = "Cookie: s=xyz; __Host-tiger_id=deadbeef; other=123", .value = "deadbeef" },
+        .{ .request = "Cookie: __Host-tiger_id=deadbeef;", .value = "deadbeef" },
+        .{ .request = "Cookie:   __Host-tiger_id = abc123 \t", .value = "abc123" },
+        .{ .request = "Cookie: a=1;__Host-tiger_id=abc;b=2", .value = "abc" },
+        .{ .request = "cookie: \t__Host-tiger_id=abc", .value = "abc" },
+        .{ .request = "Cookie: x__Host-tiger_id=evil", .value = null },
+        .{ .request = "Cookie: x__Host-tiger_id=evil; __Host-tiger_id=ok", .value = "ok" },
+        .{ .request = "Cookie: __Host-tiger_idx=evil", .value = null },
+        .{ .request = "Cookie: __host-tiger_id=evil", .value = null },
+        .{ .request = "Cookie: tiger_id=old", .value = null },
+        .{ .request = "Cookie: a=__Host-tiger_id=evil", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=", .value = null },
+        .{ .request = "Cookie: session=xyz; other=123", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=a; __Host-tiger_id=b", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=a; __Host-tiger_id=a", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=a\r\nCookie: __Host-tiger_id=b", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=\r\nCookie: __Host-tiger_id=b", .value = null },
+        .{ .request = "Cookie: __Host-tiger_id=a\r\nCookie: other=b", .value = "a" },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const request = try std.fmt.bufPrint(
+            &buffer,
+            "GET / HTTP/1.1\r\n{s}\r\n\r\n",
+            .{case.request},
+        );
+        const result = parse_request(request, body_max);
+        try std.testing.expect(result == .complete);
+        if (case.value) |value| {
+            try std.testing.expectEqualStrings(value, result.complete.identity_cookie.?);
+        } else {
+            try std.testing.expect(result.complete.identity_cookie == null);
+        }
+    }
 }
 
-test "identity_cookie null when Cookie header lacks tiger_id" {
-    const req = "GET / HTTP/1.1\r\nCookie: session=xyz; other=123\r\n\r\n";
+test "cross-site headers: kept trimmed, a repeat kept as repeated, others ignored" {
+    const req = "POST /x HTTP/1.1\r\n" ++
+        "host:  Shop.Example:8080 \t\r\n" ++
+        "ORIGIN: https://shop.example:8080\r\n" ++
+        "Sec-Fetch-Site: same-origin\r\n" ++
+        "Sec-Fetch-Site: cross-site\r\n" ++
+        "X-Forwarded-Host: other.example\r\n" ++
+        "Sec-Fetch-Mode: navigate\r\n" ++
+        "\r\n";
     const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
-    try std.testing.expect(result.complete.identity_cookie == null);
-}
+    const headers = result.complete.cross_site;
+    try std.testing.expectEqualStrings("Shop.Example:8080", headers.host.one);
+    try std.testing.expectEqualStrings("https://shop.example:8080", headers.origin.one);
+    try std.testing.expect(headers.sec_fetch_site == .repeated);
 
-test "identity_cookie null when value is empty" {
-    const req = "GET / HTTP/1.1\r\nCookie: tiger_id=\r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expect(result.complete.identity_cookie == null);
-}
+    const bare = parse_request("POST /x HTTP/1.0\r\nOrigin: a\r\nOrigin: a\r\n\r\n", body_max);
+    try std.testing.expect(bare == .complete);
+    try std.testing.expect(bare.complete.cross_site.host == .absent);
+    try std.testing.expect(bare.complete.cross_site.sec_fetch_site == .absent);
+    try std.testing.expect(bare.complete.cross_site.origin == .repeated);
 
-test "identity_cookie trims trailing whitespace" {
-    const req = "GET / HTTP/1.1\r\nCookie: tiger_id=abc123   \r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "abc123");
-}
-
-test "identity_cookie at end with semicolon" {
-    const req = "GET / HTTP/1.1\r\nCookie: session=xyz; tiger_id=deadbeef;\r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expectEqualSlices(u8, result.complete.identity_cookie.?, "deadbeef");
+    const empty = parse_request("GET / HTTP/1.1\r\nHost:\r\nOrigin: \r\n\r\n", body_max);
+    try std.testing.expect(empty == .complete);
+    try std.testing.expectEqualStrings("", empty.complete.cross_site.host.one);
+    try std.testing.expectEqualStrings("", empty.complete.cross_site.origin.one);
 }
 
 // =====================================================================
@@ -709,8 +805,9 @@ test "fuzz — parse_request at every truncation point" {
         "DELETE /x HTTP/1.0\r\n\r\n",
         "GET /path HTTP/1.1\r\nConnection: close\r\n\r\n",
         "POST /data HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc",
-        "GET / HTTP/1.1\r\nCookie: tiger_id=aabbccdd11223344\r\n\r\n",
-        "GET / HTTP/1.1\r\nCookie: session=xyz; tiger_id=aabbccdd\r\n\r\n",
+        "GET / HTTP/1.1\r\nCookie: __Host-tiger_id=aabbccdd11223344\r\n\r\n",
+        "GET / HTTP/1.1\r\nCookie: session=xyz; __Host-tiger_id=aabbccdd\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nSec-Fetch-Site: none\r\n\r\n",
     };
 
     for (requests) |req| {

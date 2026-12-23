@@ -47,6 +47,7 @@ const auth = @import("auth.zig");
 const sse = @import("sse.zig");
 const protocol = @import("protocol.zig");
 const failure_record = @import("failure_record.zig");
+const cross_site = @import("cross_site.zig");
 
 /// What the server knows about a request it could not carry out, and
 /// so what the page may tell the reader.
@@ -486,6 +487,96 @@ pub fn write_development(
     return len;
 }
 
+/// The longest section of a cross-site write refused
+/// (`write_refused_development`): its words, and each header escaped up
+/// to the most of it shown, with the note that says how long it was.
+const refused_section_size_max = section_words_max +
+    (cross_site.sec_fetch_site_shown_max + cross_site.origin_max + cross_site.host_max) *
+        escaped_growth_max +
+    3 * refused_value_cut_note_max;
+
+/// "... (N bytes, cut)", N at most the header limit's 4 digits.
+const refused_value_cut_note_max = 32;
+
+comptime {
+    // Inside the record's section, which the response is sized by.
+    assert(refused_section_size_max <= section_size_max);
+    assert(std.fmt.count("{d}", .{http.max_header_size}) == 4);
+}
+
+/// The failure page of a cross-site write refused (`cross_site.zig`), in
+/// development: outcome `failed`, no cookie and no reference (refused
+/// before it was anyone's, or held a slot), and under the message the
+/// cause and the three headers as they were sent. `cause` is the
+/// decision's name.
+pub fn write_refused_development(
+    buffer: []u8,
+    is_datastar_request: bool,
+    cause: []const u8,
+    headers: *const http.CrossSiteHeaders,
+) u32 {
+    assert(buffer.len >= development_response_size_max);
+    assert(cause.len > 0);
+    assert(cause.len <= name_max);
+    var section_buffer: [refused_section_size_max]u8 = undefined;
+    var section_out = Out{ .buffer = &section_buffer };
+    section_out.raw(section_open);
+    section_out.raw(section_preface);
+    section_out.raw("<p>This write was refused as cross-site (<code>");
+    section_out.escaped(cause);
+    section_out.raw("</code>) before it held a slot: no handler ran, nothing was " ++
+        "recorded, and it has no reference. A request that is not a GET passes when its " ++
+        "<code>Sec-Fetch-Site</code> is <code>same-origin</code> or <code>none</code>; " ++
+        "without that header, when its <code>Origin</code> names the request&#39;s " ++
+        "<code>Host</code> (host and port); with neither. Neither header may be sent " ++
+        "twice. A proxy in front of the server must pass <code>Host</code> on.</p>");
+    section_out.raw(pre_open ++ "Sec-Fetch-Site  ");
+    refused_value_write(&section_out, headers.sec_fetch_site, cross_site.sec_fetch_site_shown_max);
+    section_out.raw("&#10;Origin          ");
+    refused_value_write(&section_out, headers.origin, cross_site.origin_max);
+    section_out.raw("&#10;Host            ");
+    refused_value_write(&section_out, headers.host, cross_site.host_max);
+    section_out.raw("</pre></section>");
+    const section = section_out.written();
+    // One line, as a Datastar event's data line must be.
+    assert(std.mem.indexOfAny(u8, section, "\r\n") == null);
+
+    const len = switch (is_datastar_request) {
+        inline else => |datastar_comptime| development_assemble(
+            buffer,
+            .failed,
+            datastar_comptime,
+            false,
+            null,
+            0,
+            section,
+        ),
+    };
+    assert(len <= development_response_size_max);
+    return len;
+}
+
+/// A header as the page shows it: not sent, sent twice, or its value
+/// escaped, cut at `shown_max` bytes.
+fn refused_value_write(out: *Out, value: http.HeaderValue, shown_max: u32) void {
+    assert(shown_max > 0);
+    switch (value) {
+        .absent => out.raw("(not sent)"),
+        .repeated => out.raw("(sent more than once)"),
+        .one => |text| {
+            assert(text.len < http.max_header_size);
+            if (text.len == 0) {
+                out.raw("(empty)");
+            } else if (text.len <= shown_max) {
+                out.escaped(text);
+            } else {
+                out.escaped(text[0..shown_max]);
+                out.print("... ({d} bytes, cut)", .{text.len});
+            }
+        },
+    }
+}
+
 /// The production response with `section` put in: before `</body>` in a
 /// navigation's document (its Content-Length counted again), before the
 /// notice's `</div>` in a Datastar event.
@@ -565,6 +656,11 @@ const section_open = "<section data-tiger-web-record onclick=\"event.stopPropaga
     "cursor:auto;user-select:text;max-height:70vh;overflow:auto\">";
 const pre_open = "<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere;margin:0.5rem 0\">";
 
+/// What every section begins with: why the page shows more.
+const section_preface = "<p><strong>For the developer.</strong> This server was started " ++
+    "with <code>--failures-on-page</code> (<code>tiger-web dev</code> starts it so): its " ++
+    "failure pages show their record. Without it, a page ends above.</p>";
+
 /// The record, under the message: what went wrong, and the commands
 /// that read and replay it. One line: a line break is `&#10;`.
 fn section_write(
@@ -574,9 +670,7 @@ fn section_write(
     db_path: []const u8,
 ) void {
     out.raw(section_open);
-    out.raw("<p><strong>For the developer.</strong> This server was started with " ++
-        "<code>--failures-on-page</code> (<code>tiger-web dev</code> starts it so): its " ++
-        "failure pages show their record. Without it, a page ends above.</p>");
+    out.raw(section_preface);
     const shown = shown_maybe orelse {
         out.raw("<p>No record: this request was answered before it held a slot (no " ++
             "sidecar was ready, or every slot was busy). It has no reference and " ++
@@ -850,8 +944,8 @@ test "failure page: outcome_of finds none in a page that is not one" {
 }
 
 test "failure page: a cookie's header sits among the headers, the body unchanged" {
-    const cookie = "Set-Cookie: tiger_id=" ++ "a" ** auth.cookie_value_max ++
-        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
+    const cookie = "Set-Cookie: __Host-tiger_id=" ++ "a" ** auth.cookie_value_max ++
+        "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
     comptime assert(cookie.len == auth.set_cookie_header_max);
     var plain: [response_size_max]u8 = undefined;
     var with_cookie: [response_size_max]u8 = undefined;
@@ -1173,8 +1267,8 @@ test "failure page: the record's section: the worst case fits" {
     var longest = Out{ .buffer = &section_buffer };
     section_write(&longest, .saved_not_shown, &development.shown.?, development.db_path());
     try testing.expect(longest.written().len <= section_size_max);
-    const cookie = "Set-Cookie: tiger_id=" ++ "a" ** auth.cookie_value_max ++
-        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
+    const cookie = "Set-Cookie: __Host-tiger_id=" ++ "a" ** auth.cookie_value_max ++
+        "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";
     for ([_]bool{ false, true }) |is_datastar_request| {
         const len = write_development(
             buffer,
@@ -1186,5 +1280,54 @@ test "failure page: the record's section: the worst case fits" {
         );
         try testing.expect(len <= development_response_size_max);
         try testing.expect(len <= http.send_buf_max);
+    }
+}
+
+test "failure page: a cross-site write refused, in development, names the cause and headers" {
+    var buffer: [development_response_size_max]u8 = undefined;
+    // Each header at the parser's most, of the byte that grows most: cut
+    // at its bound, escaped, and the whole inside the response.
+    const long = "\"" ** (http.max_header_size - 64);
+    const cases = [_]http.CrossSiteHeaders{
+        .{
+            .sec_fetch_site = .{ .one = long },
+            .origin = .{ .one = long },
+            .host = .{ .one = long },
+        },
+        .{ .sec_fetch_site = .absent, .origin = .repeated, .host = .{ .one = "" } },
+        .{
+            .sec_fetch_site = .absent,
+            .origin = .{ .one = "https://<b>\r\n.example" },
+            .host = .{ .one = "shop.example" },
+        },
+    };
+    for (cases, 0..) |headers, index| {
+        for ([_]bool{ false, true }) |is_datastar_request| {
+            const len = write_refused_development(
+                &buffer,
+                is_datastar_request,
+                "origin_other_host",
+                &headers,
+            );
+            try testing.expect(len <= development_response_size_max);
+            const body = body_of(buffer[0..len]);
+            try testing.expectEqual(@as(?Outcome, .failed), outcome_of(body));
+            try testing.expectEqual(@as(?u128, null), reference_of(body));
+            try testing.expect(std.mem.indexOf(u8, body, "<code>origin_other_host</code>") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "tiger-web failures") == null);
+            if (is_datastar_request) {
+                try testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "\ndata:"));
+                try testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
+            }
+            const expected: []const u8 = switch (index) {
+                0 => "Host            " ++ "&quot;" ** cross_site.host_max ++
+                    "... (8128 bytes, cut)</pre>",
+                1 => "Sec-Fetch-Site  (not sent)&#10;Origin          (sent more than once)" ++
+                    "&#10;Host            (empty)</pre>",
+                2 => "Origin          https://&lt;b&gt;&#13;&#10;.example&#10;",
+                else => unreachable,
+            };
+            try testing.expect(std.mem.indexOf(u8, body, expected) != null);
+        }
     }
 }

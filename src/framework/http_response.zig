@@ -25,8 +25,8 @@ pub const Response = struct {
 /// buffer's page; 28 for the 10 of any u32) +
 /// "Cache-Control: no-cache\r\n" (25) +
 /// "Connection: keep-alive\r\n" (24) +
-/// "Set-Cookie: tiger_id=...;...\r\n" (`auth.set_cookie_header_max`, 220) +
-/// "\r\n" (2) = 356 at most (a Content-Length of 10 digits). Round up
+/// "Set-Cookie: __Host-tiger_id=...;...\r\n" (`auth.set_cookie_header_max`,
+/// 235) + "\r\n" (2) = 371 at most (a Content-Length of 10 digits). Round up
 /// for safety; checked below.
 pub const header_reserve: u32 = 384;
 
@@ -39,7 +39,7 @@ comptime {
         "Content-Length: ".len + 10 + "\r\nConnection: keep-alive\r\n".len +
         "Cache-Control: no-cache\r\n".len +
         auth.set_cookie_header_max + "\r\n".len;
-    assert(headers_max == 356);
+    assert(headers_max == 371);
     assert(headers_max <= header_reserve);
 }
 

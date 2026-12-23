@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const http = @import("http.zig");
 const failure_page = @import("failure_page.zig");
+const cross_site = @import("cross_site.zig");
 const http_response = @import("http_response.zig");
 const ConnectionType = @import("connection.zig").ConnectionType;
 const ResponsePool = @import("response_pool.zig").ResponsePool;
@@ -481,6 +482,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         failures: ?*FailureWriter = null,
         /// Failure pages show their record (`--failures-on-page`).
         failure_development: ?*failure_page.Development = null,
+        /// Cross-site writes refused: their warnings (`cross_site.zig`).
+        cross_site_refusals: cross_site.Refusals = .{},
         /// Since the log stopped taking writes (`Wal.disabled`): the
         /// dispatches made, which exist in memory only, and the
         /// dispatches of before that ended, which the log still holds
@@ -909,6 +912,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // its cookie will name.
             const dispatch_first = conn.identity == null;
             if (dispatch_first) {
+                // Before it is anyone's: no visitor minted, no slot.
+                const decision = cross_site.decide(parsed.method, &parsed.cross_site);
+                if (decision != .pass) {
+                    return Failures.cross_site_refuse(server, conn, decision, &parsed.cross_site);
+                }
                 conn.identity = server.state_machine.resolve_identity(parsed.identity_cookie);
             }
 

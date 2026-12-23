@@ -87,6 +87,7 @@ comptime {
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");
     _ = @import("framework/cron.zig");
+    _ = @import("framework/cross_site.zig");
     _ = @import("framework/live.zig");
     _ = @import("framework/server_streams.zig");
     _ = @import("framework/failure_record.zig");

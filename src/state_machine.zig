@@ -133,7 +133,7 @@ pub fn StateMachineType(comptime Storage: type) type {
             self.storage.rollback();
         }
 
-        /// Resolve the request's cookie (`tiger_id`'s value, null when
+        /// Resolve the request's cookie (`__Host-tiger_id`'s value, null when
         /// it sent none) → identity, at the server's clock (`now_ms`,
         /// the tick the request was dispatched in). Cross-cutting auth
         /// concern owned by the SM, not the handlers. A cookie that does
