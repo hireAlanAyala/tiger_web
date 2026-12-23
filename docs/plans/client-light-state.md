@@ -548,6 +548,58 @@ and 7 (each is small, and 2 is a security hole); take of 5 only that
 the swap and the rule are one synchronous step; leave 3 as a
 documented convention with no build check. To be ruled.
 
+## The three advisers on the two rulings, 2026-12-22
+
+The owner: the Zig founder's point of view, TigerBeetle's and the
+architecture chat "are all our advisors reach out to them about the
+ruling". Each was given one brief with the options and no
+recommendation. The first two are points of view simulated from
+public positions, not the people.
+
+**Derived signals: all three say no** (against the session's view).
+
+- `sig x = <expr>` would mean two things, a stored value or a
+  relationship worked out again at each read, chosen by what the
+  expression happens to read: not seen from the line, and changed in
+  silence by adding one read to it.
+- Substitution changes an initializer: `sig id = nextId()` calls at
+  every read; one that reads a `let` shows an old value, with no
+  redraw and no error.
+- `sig minimum = quantity`, meant as a copy to change, gets "cannot
+  assign to a derived signal" for what looks like a variable.
+- So: an initializer that reads a signal is a build error, not a
+  snapshot taken once in silence. Its help: write `{{quantity *
+  price}}`, or for an expression used more than once an ordinary
+  function, `{{total()}}`. That needs every `{{}}` to be worked out
+  again when any signal changes, not only those whose names the build
+  traced: to be confirmed in the building.
+
+**The base rule: all three keep it.** Resetting every signal at each
+page loses what a person types at every live update; never touching
+them leaves old values standing.
+
+| | Zig | TigerBeetle | The chat |
+|---|---|---|---|
+| 1. A commit number, older pages dropped | close | close, navigations too | close; the number of the state read, not of when the render ended |
+| 2. A server value in the script | close | close | close; an encoder for a script, plain JSON is not enough |
+| 3. Identity, duplicates refused | close; hiding refused | close; perhaps a name once per page | close; a page as rendered checked at run time too |
+| 4. Another address is a navigation | close; the record's key in it | close | close; a change of session too |
+| 5. Strict comparison | yes | yes, `Object.is` | yes; NaN and Infinity refused |
+| 6. One uninterrupted step | yes | yes | yes |
+| 6. Events queued and run after | unsure | no | no |
+| 7. A signal and its input | the build check | a narrow build check | close what the framework binds |
+
+On 7 all three would close it (against the session's view), narrowly:
+when an input's handler assigns a signal from `this.value` or
+`this.checked`, that input's value is `{{thatSignal}}`, or the build
+refuses with the fix; what goes through a helper is documented, not
+checked.
+
+Also named: a value worked out in the browser and sent (a hidden
+`{{total}}`) is never what the server commits, the server works it
+out again (the guide); an old stream that delivers after a
+navigation is dropped; a signal that ends and returns starts anew.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
