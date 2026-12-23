@@ -3,11 +3,11 @@
 // worker's answer, not a failure: the outcome is known, and the order's
 // page offers to try again, as a new attempt (retry_payment.ts).
 
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [prefetch] .payment_declined
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // [handle] .payment_declined

@@ -179,7 +179,7 @@ function call(name: string, id: unknown, data: unknown): void {
   if (typeof id !== "string" || !idPattern.test(id)) {
     refuse(`the first argument is the id, 32 hex characters; got ${JSON.stringify(id)}`);
   }
-  const checked = bodyJson(data, "the data", "the body the operation is given");
+  const checked = bodyJson(data, "the data", "the operation's ctx.data");
   if ("refused" in checked) return refuse(checked.refused);
   const dataBytes = encoder.encode(checked.json);
   if (dataBytes.length > worker_result_max) {

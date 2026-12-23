@@ -649,7 +649,7 @@ fn worker_run_fault(fault: RunFault) !void {
     const mark = marks.check("worker failed: .");
     switch (fault) {
         .threw => h.worker_answer(.{ .threw = "card declined" }),
-        .result_too_large => h.worker_answer(.{ .raw = &result_too_large }),
+        .result_too_large => h.worker_answer(.{ .raw = result_too_large }),
         .queries_too_many => {
             for (0..constants.worker_queries_max + 1) |query_id| {
                 _ = sidecar_harness.worker_query(&h, @intCast(query_id), "SELECT 1");

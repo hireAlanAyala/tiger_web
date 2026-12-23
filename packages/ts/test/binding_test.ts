@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { runCodegen } from "../src/codegen.ts";
+import { CodegenSetupError, codegenFailureSay, runCodegen } from "../src/codegen.ts";
 import {
   generatedLoad, registryCheck, registryFrom, sidecarDispatch, submittedOf,
 } from "../src/dispatch.ts";
@@ -263,19 +263,19 @@ const report = (reason: string) => { reports.push(reason); };
     "src/save_item.ts": `
 // [route] .save_item
 // match POST /items
-export function accept(req) { return { body: JSON.parse(req.body) }; }
+export function accept(req) { return { data: JSON.parse(req.body) }; }
 
 // [prefetch] .save_item
-export function reads(msg, db) { return {}; }
+export function reads(ctx, db) { return {}; }
 
 // [handle] .save_item
 export function save(ctx, db) {
-  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
+  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name);
   return "ok";
 }
 
 // [render] .save_item
-export function page(ctx) { return "<p>saved " + ctx.body.name + "</p>"; }
+export function page(ctx) { return "<p>saved " + ctx.data.name + "</p>"; }
 `,
   });
   const generated = await generate(project, "cwd");
@@ -313,7 +313,7 @@ function unroutedSource(operation: string, prefix: string): string {
 export function ${prefix}Accept(req) { return null; }
 
 // [prefetch] .${operation}
-export function ${prefix}Reads(msg, db) { return {}; }
+export function ${prefix}Reads(ctx, db) { return {}; }
 `;
 }
 
@@ -376,11 +376,11 @@ export function rightPage(ctx) { return "<p>right</p>"; }
     "src/split_a.ts": `
 // [route] .split_note
 // match POST /notes
-export function accept(req) { return { body: { name: "fig" } }; }
+export function accept(req) { return { data: { name: "fig" } }; }
 
 // [prefetch] .split_note
-export function reads(msg, db) {
-  return { note: db.query("SELECT id FROM notes WHERE name = ?1", msg.body.name) };
+export function reads(ctx, db) {
+  return { note: db.query("SELECT id FROM notes WHERE name = ?1", ctx.data.name) };
 }
 `,
     "src/split_b.ts": `
@@ -391,7 +391,7 @@ export function save(ctx, db) {
 }
 
 // [render] .split_note
-export function page(ctx) { return "<p>split " + ctx.body.name + " " + ctx.prefetched.note.id + "</p>"; }
+export function page(ctx) { return "<p>split " + ctx.data.name + " " + ctx.prefetched.note.id + "</p>"; }
 `,
   });
   const answer = sidecarDispatch(registryFrom(await generate(project)), report);
@@ -534,8 +534,8 @@ import { operation } from "tigerweb-node";
 export async function deliver(ctx, db) { operation.note_sent(ctx.id, { at: 1 }); }
 
 // [prefetch] .note_sent
-export function sentReads(msg, db) {
-  return { note: db.query("SELECT id FROM notes WHERE id = ?1 AND at = ?2", msg.id, msg.body.at) };
+export function sentReads(ctx, db) {
+  return { note: db.query("SELECT id FROM notes WHERE id = ?1 AND at = ?2", ctx.id, ctx.data.at) };
 }
 
 // [handle] .note_sent
@@ -545,11 +545,11 @@ export function sentSave(ctx, db) {
 }
 
 // [prefetch] .note_failed
-export function failedReads(msg, db) { return {}; }
+export function failedReads(ctx, db) { return {}; }
 
 // [handle] .note_failed
 export function failedSave(ctx, db) {
-  db.execute("UPDATE notes SET failed = ?2 WHERE id = ?1", ctx.id, ctx.body.ended);
+  db.execute("UPDATE notes SET failed = ?2 WHERE id = ?1", ctx.id, ctx.data.ended);
   return "ok";
 }
 `,
@@ -585,7 +585,7 @@ export function failedSave(ctx, db) {
   check("the submitted handle writes, and renders nothing",
     handled.flag === ResultFlag.success && handled.writeCount === 1 && handled.text.endsWith("\0"),
     `${handled.flag} ${handled.writeCount} ${handled.text}`);
-  check("the failure operation's handle is given the failure body",
+  check("the failure operation's handle is given the failure data",
     failure.flag === ResultFlag.success && failure.writeCount === 1 &&
     failure.text.includes("threw"), `${failure.flag} ${failure.text}`);
 }
@@ -614,7 +614,7 @@ export function page(ctx) { return "<p>refund</p>"; }
 // [worker] .check_refund
 export async function check(ctx, db) {}
 // [prefetch] .refund_failed
-export function failedReads(msg, db) { return {}; }
+export function failedReads(ctx, db) { return {}; }
 // [handle] .refund_failed
 export function failedSave(ctx, db) { return "ok"; }
 `,
@@ -648,7 +648,7 @@ export function failedSave(ctx, db) { return "ok"; }
 // every 1m
 
 // [prefetch] .sweep
-export function gather(msg, db) { return {}; }
+export function gather(ctx, db) { return {}; }
 
 // [handle] .sweep
 export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires < ?1", ctx.now); return "ok"; }
@@ -824,7 +824,8 @@ export function page(ctx) { return "<p>here</p>"; }
   const digestRefusals: Array<[string, unknown, (path: string) => string]> = [
     ["a manifest with no build_digest (an older scanner's)", undefined, (path) =>
       `manifest: ${path} has no build_digest: the manifest is from an older tiger-web. ` +
-        "Build again with this one"],
+        "Build again with this one, and check that `build =` names the manifest this " +
+        "build writes."],
     ["a build_digest that is not hex digits", "XYZ", notHex],
     ["a build_digest in upper case", "0000000000000000000000000000000A", notHex],
     ["a build_digest that is a number", 1, notHex],
@@ -839,8 +840,80 @@ export function page(ctx) { return "<p>here</p>"; }
     const error = await thrown(() => codegen(project));
     const written = existsSync(join(project, "tigerweb/handlers.generated.ts"));
     rmSync(project, { recursive: true });
-    check(name, error === message(manifestPath) && !written, `${error} (written: ${written})`);
+    check(name, error.startsWith(message(manifestPath)) && !written,
+      `${error} (written: ${written})`);
   }
+}
+
+// --- What fails in the codegen, and whose it is: a path in `build =` in
+// `.tigerweb` that leads to no manifest, to a file that is not one, to
+// an older build's or to where nothing can be written is the
+// developer's, said plainly with the path; anything else is the
+// framework's.
+{
+  console.log("the codegen's failures, whose they are:");
+  const file = "src/t.ts";
+  const valid = manifestFiles([
+    ...unrouted("t", file, "t"),
+    annotation("execute", "t", file, null),
+    annotation("render", "t", file, "page"),
+  ]);
+  const source = unroutedSource("t", "t") + "// [handle] .t\n// [render] .t\n" +
+    "export function page() { return \"\"; }\n";
+  async function failure(
+    files: Record<string, string>,
+    paths: { manifest?: string; output?: string },
+  ): Promise<{ error: unknown; project: string }> {
+    const project = projectMake({ ...files, [file]: source });
+    let error: unknown = null;
+    try {
+      runCodegen({
+        manifestPath: join(project, paths.manifest ?? "tigerweb/manifest.json"),
+        outputPath: join(project, paths.output ?? "tigerweb/handlers.generated.ts"),
+        opsRegistryPath: join(project, "tigerweb/operations.json"),
+        projectDir: project,
+      });
+    } catch (e) {
+      error = e;
+    }
+    return { error, project };
+  }
+  const setupCases: Array<[string, Record<string, string>, { manifest?: string; output?: string },
+    string[]]> = [
+    ["a manifest path that leads nowhere", valid, { manifest: "tigerweb/manifests.json" },
+      ["cannot read the manifest", "tigerweb/manifests.json", "it does not exist",
+        "`build =` in `.tigerweb`"]],
+    ["a manifest path that is a directory", valid, { manifest: "tigerweb" },
+      ["cannot read the manifest", "it is a directory"]],
+    ["a file that is not JSON", { ...valid, "tigerweb/manifest.json": "not json" }, {},
+      ["is not a manifest the build wrote", "`build =`"]],
+    ["JSON that is not a manifest", { ...valid, "tigerweb/manifest.json": "{\"a\": 1}" }, {},
+      ["is not a manifest the build wrote"]],
+    ["an output whose directory does not exist", valid, { output: "gone/handlers.ts" },
+      ["cannot write", "gone/handlers.ts", "its directory does not exist",
+        "`build =` in `.tigerweb`"]],
+    ["an older build's manifest",
+      { ...valid, "tigerweb/manifest.json": JSON.stringify({ annotations: [] }) }, {},
+      ["has no build_digest", "older tiger-web", "Build again"]],
+  ];
+  for (const [name, files, paths, words] of setupCases) {
+    const { error, project } = await failure(files, paths);
+    rmSync(project, { recursive: true });
+    const said = codegenFailureSay(error);
+    check(name, error instanceof CodegenSetupError && said.startsWith("error: ") &&
+      !said.includes("framework") && words.every((word) => said.includes(word)), said);
+  }
+
+  // A manifest the build wrote that the codegen refuses: the build's own
+  // files disagree, which is the framework's fault.
+  const { error, project } = await failure({
+    ...manifestFiles([annotation("paint", "t", file, "page")]),
+  }, {});
+  rmSync(project, { recursive: true });
+  const said = codegenFailureSay(error);
+  check("a manifest the codegen refuses is the framework's fault",
+    !(error instanceof CodegenSetupError) && said.includes("a fault in the framework") &&
+      said.includes("`paint` is not a phase"), said);
 }
 
 // --- Strings the manifest gives are the generated module's values, as
@@ -859,7 +932,7 @@ export function page(ctx) { return "<p>here</p>"; }
     ]),
     [file]: `
 export function accept(req) { return null; }
-export function reads(msg, db) { return {}; }
+export function reads(ctx, db) { return {}; }
 export function save(ctx, db) { return "ok"; }
 export function page(ctx) { return ""; }
 `,

@@ -18,9 +18,9 @@ binary and most documents still say Tiger Web.
   ordinary operation.
 - **The next work is building what the audit ruled**, then the order
   under "Left for the MVP" below.
-- **One gate is red on `main`**: `zig build test-sidecar` does not
-  compile (see `docs/plans/todo.md`, "Mission critical"). CI does not
-  run that gate, so `main` shows green there.
+- **The design for the first of that work is written and reviewed**:
+  `docs/plans/audit-build-1.md` (the build's errors, silent mistakes,
+  cross-site writes).
 - The one file to leave alone: `src/scripts/cfo_supervisor.sh` shows as
   modified in the owner's checkout. It is the owner's own uncommitted
   change. Never commit it and never stash the whole tree.
@@ -42,7 +42,7 @@ machine." The order the owner set, with where each is written down:
    | 3 Prefetch | a required limit on lists; a second row failing `db.query`; SQL as a literal; `msg` to `ctx` |
    | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
    | 5 Statuses | the four rulings (literal returns, a missing return and an unknown status as errors, render checked both ways) |
-   | 6 Render | escaping is not enforced |
+   | 6 Render | escaping is not enforced; waits for the render's rewrite (owner, 2026-12-22) |
    | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
@@ -179,17 +179,24 @@ Two pages were written to hold the reasoning:
 
 **Owed from the audit:** see "Left for the MVP" above.
 
-**Not ruled as of 2026-12-14; ask the owner, do not decide.** These
-were not checked against the rulings of 2026-12-16 and 17: read the
-piece first.
+**Not ruled as of 2026-12-14; ask the owner, do not decide.** Not
+checked against the rulings of 2026-12-16 and 17: read the piece
+first.
 
-- Whether writes recorded before a non-`ok` status commit (today) or
-  are discarded (piece 5).
-- How the TypeScript adapter escapes automatically: a build check, the
-  build inserting the escape, or a tagged template (piece 6).
-- The spelling of a write's row expectation (piece 4).
 - What `// query q` means, and the names of the body-reading helpers
   (piece 2).
+
+Ruled on 2026-12-22 (`docs/plans/audit-build-1.md`, "Ruled by the
+owner"): a route's returned `params` goes; the build refuses a status
+that is not `ok` after a write unless marked; a write's row
+expectation is required, `.expectRows(n)`.
+
+**Parked: a write's reference made by the server** when it renders
+the form, one commit per reference (ruled), so a write sent twice by
+a browser is caught and "did this commit" can be answered.
+`docs/plans/draft_client-engine.md`. The owner, 2026-12-22: "park the
+full design for this new decision". Its cost is not measured and its
+design is not written.
 
 **Known caveats in what was written:**
 

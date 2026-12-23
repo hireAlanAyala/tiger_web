@@ -46,11 +46,11 @@ export async function charge_payment(
 
 ```ts
 // payment_charged.ts
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [prefetch] .payment_charged
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // [handle] .payment_charged
@@ -59,7 +59,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!order) return "not_found";
   if (order.payment_status !== "charging" && order.payment_status !== "unknown") return "ignored";
   db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
-    ctx.id, ctx.body.charge_id);
+    ctx.id, ctx.data.charge_id);
   return "ok";
 }
 ```
@@ -99,16 +99,15 @@ again when they are.
 | `worker.<name>(id, data)` | `id`: the 32 hex characters of the thing the work is about (the order). `data`: an object, sent as JSON. Optional |
 | The worker's `ctx` | `ctx.id` and `ctx.data`: what the dispatch passed. `ctx.signal`: an `AbortSignal`, aborted when the worker's time is up ("How long a worker may run"). No `now` and no `random`: a worker runs outside any operation, and may read the clock and use the platform's randomness |
 | `operation.<name>(id, data)` | `id`: 32 hex characters, usually `ctx.id`. `data`: an object, sent as JSON. Optional |
-| The named operation's `msg` and `ctx` | `id` and `body`: what the worker passed to `operation`. `now`: the time of this operation, taken when it starts; not the time of the request that dispatched the worker ([`now`](prefetch.md#the-time-now)). `random`: its own ([`random`](prefetch.md#randomness-random)). `visitor` and `user`: `null` |
-| The failure operation's `msg` and `ctx` | `id`: the id that was dispatched. `body`: `{ worker, ended, data }` (below). The rest as for a named operation |
+| The named operation's `ctx` | `id` and `data`: what the worker passed to `operation`. `now`: the time of this operation, taken when it starts; not the time of the request that dispatched the worker ([`now`](prefetch.md#the-time-now)). `random`: its own ([`random`](prefetch.md#randomness-random)). `visitor` and `user`: `null` |
+| The failure operation's `ctx` | `id`: the id that was dispatched. `data`: `{ worker, ended, data }` (below). The rest as for a named operation |
 
 A named operation and a failure operation read what they were given
-from `body`, as every other `prefetch` and `handle` does. Only the
-worker's own `ctx` calls it `data`: the rename of `body` to `data` for
-every handler is decided and not yet made.
+from `ctx.data`, as every other `prefetch` and `handle` does, and as
+the worker's own `ctx` does.
 
 Nothing checks the shape of what a worker passes to `operation` before
-the named operation reads it. Both ends are your code: read `body` as
+the named operation reads it. Both ends are your code: read `ctx.data` as
 you would any input, and let the handle return a status when a field
 is missing.
 
@@ -146,7 +145,7 @@ out: a worker that truly has nothing to undo still records that it
 failed, in your own tables, where a person or a [cron](cron.md) can
 find it.
 
-The failure operation is given, as its `body`:
+The failure operation is given, as its `ctx.data`:
 
 ```ts
 {
@@ -163,8 +162,8 @@ SDK.
 
 ```ts
 // [prefetch] .payment_failed
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // [handle] .payment_failed
@@ -199,7 +198,7 @@ What `ended` tells you, and what it does not:
   never happened.
 
 The worker's `data` under `data` and the framework's two fields beside
-it make the body larger than what was dispatched: up to 4,208 bytes. A
+it make its data larger than what was dispatched: up to 4,208 bytes. A
 project with a worker must allow that much: set `body_max` in
 `.tigerweb` to at least 4,208 (`body_max = 8192`). The default is
 4,096, and the build stops with a message that says what to write.
@@ -598,7 +597,7 @@ What it cannot do, and you should plan for:
 | A dispatch's `data`, as JSON | 4,080 bytes |
 | Calls to `operation` in one run | 1 |
 | Its `data`, as JSON | 4,096 bytes |
-| A failure operation's `body` | up to 4,208 bytes: the project's `body_max` must be at least that |
+| A failure operation's `data` | up to 4,208 bytes: the project's `body_max` must be at least that |
 | A worker's SQL | 4,096 bytes per query |
 | Queries by one run | 64 |
 | Time a worker has | its own `// timeout`, 1 second to 10 minutes, required |

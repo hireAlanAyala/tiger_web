@@ -65,7 +65,7 @@ const archive_item_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, data: { id } };
     \\}
     \\
     \\// [prefetch] .archive_item
@@ -73,7 +73,7 @@ const archive_item_source =
     \\
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.body.id);
+    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id);
     \\  return "archived";
     \\}
     \\
@@ -99,7 +99,7 @@ const archive_item_source =
 /// synchronous loop, which sees nothing until it is killed.
 const find_item_source =
     \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .find_item
     \\// match GET /find
@@ -107,12 +107,12 @@ const find_item_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const q = req.params.q || "";
     \\  if (q.length === 0) return null;
-    \\  return { id: "0".repeat(32), body: { query: q } };
+    \\  return { id: "0".repeat(32), data: { query: q } };
     \\}
     \\
     \\// [prefetch] .find_item
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const like = `%${String(msg.body.query || "")}%`;
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const like = `%${String(ctx.data.query || "")}%`;
     \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
     \\  return {
     \\    found: db.queryAll(sql, like),
@@ -122,7 +122,7 @@ const find_item_source =
     \\
     \\// [handle] .find_item
     \\export function handle(ctx: HandleContext): string {
-    \\  if (ctx.body.query === "hang") for (;;) {}
+    \\  if (ctx.data.query === "hang") for (;;) {}
     \\  return "ok";
     \\}
     \\
@@ -142,7 +142,7 @@ const find_item_source =
 /// pattern and takes those.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_items
     \\// match GET /count
@@ -153,7 +153,7 @@ const count_items_source =
     \\}
     \\
     \\// [prefetch] .count_items
-    \\export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const first = db.query("SELECT name FROM items ORDER BY name LIMIT ?1", 1);
     \\  const names = db.queryAll("SELECT name FROM items ORDER BY name LIMIT ?1", 50);
     \\  return { first, names };
@@ -179,7 +179,7 @@ const count_items_source =
 /// rows.
 const count_named_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_named
     \\// match GET /count
@@ -187,12 +187,12 @@ const count_named_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const by = req.params.by || "";
     \\  if (by.length === 0) return null;
-    \\  return { id: "0".repeat(32), body: { by } };
+    \\  return { id: "0".repeat(32), data: { by } };
     \\}
     \\
     \\// [prefetch] .count_named
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const like = `%${String(msg.body.by)}%`;
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const like = `%${String(ctx.data.by)}%`;
     \\  const one = "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name";
     \\  return {
     \\    lowest: db.query(one + " LIMIT 1", like),
@@ -217,14 +217,14 @@ const count_named_source =
     \\
 ;
 
-/// The operation's time, in every phase. `msg.now` as it is is a
+/// The operation's time, in every phase. `ctx.now` as it is is a
 /// parameter the server writes itself (one round trip): `clock` hands
 /// it back, and `due` compares it with the items whose name is a time
 /// in milliseconds. The handle writes what it was given into an item
 /// named `clock-<prefetch>-<handle>`.
 const clock_item_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, RenderContext } from "tigerweb-node";
     \\
     \\// [route] .clock_item
     \\// match POST /clock
@@ -232,15 +232,15 @@ const clock_item_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, data: { id } };
     \\}
     \\
     \\// [prefetch] .clock_item
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const clock = db.query("SELECT ?1 AS now", msg.now);
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const clock = db.query("SELECT ?1 AS now", ctx.now);
     \\  const due = db.queryAll(
     \\    "SELECT name FROM items WHERE CAST(name AS INTEGER) BETWEEN 1 AND ?1 ORDER BY name",
-    \\    msg.now,
+    \\    ctx.now,
     \\  );
     \\  return { clock, due };
     \\}
@@ -262,23 +262,23 @@ const clock_item_source =
     \\
 ;
 
-/// Arithmetic on `msg.now` in a prefetch: the scanner does not read it,
+/// Arithmetic on `ctx.now` in a prefetch: the scanner does not read it,
 /// so the sidecar declares the query with the value it computed (two
 /// round trips). Its `route` runs in the sidecar and passes `req.now`
 /// on in the body.
 const clock_back_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .clock_back
     \\// match GET /clock-back
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: { at: req.now } };
+    \\  return { id: "0".repeat(32), data: { at: req.now } };
     \\}
     \\
     \\// [prefetch] .clock_back
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { back: db.query("SELECT ?1 AS before", msg.now - 86_400_000) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { back: db.query("SELECT ?1 AS before", ctx.now - 86_400_000) };
     \\}
     \\
     \\// [handle] .clock_back
@@ -289,7 +289,7 @@ const clock_back_source =
     \\// [render] .clock_back
     \\export function render(ctx: RenderContext): string {
     \\  const back = ctx.prefetched.back as { before: number };
-    \\  return `<p>route=${ctx.body.at} before=${back.before} render=${ctx.now}</p>`;
+    \\  return `<p>route=${ctx.data.at} before=${back.before} render=${ctx.now}</p>`;
     \\}
     \\
 ;
@@ -315,7 +315,7 @@ const stamp_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
+    \\  return { id, data: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_stamp
@@ -323,9 +323,9 @@ const stamp_request_source =
     \\
     \\// [handle] .request_stamp
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
-    \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
-    \\  if (ctx.body.mode === "throw") throw new Error("handle failed after its dispatch");
-    \\  if (ctx.body.mode === "clock") stamped();
+    \\  worker.stamp_item(ctx.data.id, { suffix: "-stamped", mode: ctx.data.mode });
+    \\  if (ctx.data.mode === "throw") throw new Error("handle failed after its dispatch");
+    \\  if (ctx.data.mode === "clock") stamped();
     \\  return "ok";
     \\}
     \\
@@ -396,13 +396,13 @@ const stamp_item_source =
     \\
     \\// [handle] .item_stamped
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  if (ctx.body.types) {
+    \\  if (ctx.data.types) {
     \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
     \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\    db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
+    \\    db.execute(sql, 2.5, true, ctx.data.name, ctx.id);
     \\    return "ok";
     \\  }
-    \\  const seen = `done:${JSON.stringify(ctx.body)}`;
+    \\  const seen = `done:${JSON.stringify(ctx.data)}`;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id);
     \\  return "ok";
     \\}
@@ -412,7 +412,7 @@ const stamp_item_source =
     \\
     \\// [handle] .stamp_failed
     \\export function handle_failed(ctx: HandleContext, db: WriteDb): string {
-    \\  const failure = ctx.body as WorkerFailure<{ mode?: string }>;
+    \\  const failure = ctx.data as WorkerFailure<{ mode?: string }>;
     \\  const name = `failed:${failure.ended}:${failure.data.mode || "stamp"}`;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
     \\  return "ok";
@@ -432,7 +432,7 @@ const late_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
+    \\  return { id, data: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_late
@@ -440,10 +440,10 @@ const late_request_source =
     \\
     \\// [handle] .request_late
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
-    \\  if (ctx.body.mode === "stuck") {
-    \\    worker.stamp_stuck(ctx.body.id, {});
+    \\  if (ctx.data.mode === "stuck") {
+    \\    worker.stamp_stuck(ctx.data.id, {});
     \\  } else {
-    \\    worker.stamp_late(ctx.body.id, {});
+    \\    worker.stamp_late(ctx.data.id, {});
     \\  }
     \\  return "ok";
     \\}
@@ -493,7 +493,7 @@ const stamp_late_source =
     \\
     \\// [handle] .late_failed
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  const failure = ctx.body as WorkerFailure;
+    \\  const failure = ctx.data as WorkerFailure;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${failure.ended}`, ctx.id);
     \\  return "ok";
     \\}
@@ -525,7 +525,7 @@ const big_page_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, size: Number(parsed.size) } };
+    \\  return { id, data: { id, size: Number(parsed.size) } };
     \\}
     \\
     \\// [prefetch] .big_page
@@ -533,14 +533,14 @@ const big_page_source =
     \\
     \\// [handle] .big_page
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id,
-    \\    "big-page-" + ctx.body.size);
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.data.id,
+    \\    "big-page-" + ctx.data.size);
     \\  return "ok";
     \\}
     \\
     \\// [render] .big_page
     \\export function render(ctx: RenderContext): string {
-    \\  return "<p>" + "x".repeat(ctx.body.size) + "</p>";
+    \\  return "<p>" + "x".repeat(ctx.data.size) + "</p>";
     \\}
     \\
 ;
@@ -557,7 +557,7 @@ const store_long_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, size: Number(parsed.size || 0) } };
+    \\  return { id, data: { id, size: Number(parsed.size || 0) } };
     \\}
     \\
     \\// [prefetch] .store_long
@@ -565,8 +565,8 @@ const store_long_source =
     \\
     \\// [handle] .store_long
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  const name = "t".repeat(ctx.body.size);
-    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id, name);
+    \\  const name = "t".repeat(ctx.data.size);
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.data.id, name);
     \\  return "ok";
     \\}
     \\
@@ -586,7 +586,7 @@ const echo_body_source =
     \\// match POST /echo
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const parsed = JSON.parse(req.body || "{}");
-    \\  return { body: { text: String(parsed.text || "") } };
+    \\  return { data: { text: String(parsed.text || "") } };
     \\}
     \\
     \\// [prefetch] .echo_body
@@ -599,7 +599,7 @@ const echo_body_source =
     \\
     \\// [render] .echo_body
     \\export function render(ctx: RenderContext): string {
-    \\  return `<p>echoed=${ctx.body.text.length}</p>`;
+    \\  return `<p>echoed=${ctx.data.text.length}</p>`;
     \\}
     \\
 ;
@@ -609,7 +609,7 @@ const echo_body_source =
 /// renders its length, not the name: a page is at most 64 KiB.
 const read_long_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .read_long
     \\// match GET /long/:id
@@ -618,8 +618,8 @@ const read_long_source =
     \\}
     \\
     \\// [prefetch] .read_long
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { item: db.query("SELECT name FROM items WHERE id = ?1", msg.id) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { item: db.query("SELECT name FROM items WHERE id = ?1", ctx.id) };
     \\}
     \\
     \\// [handle] .read_long
@@ -644,7 +644,7 @@ const ping_source =
     \\// [route] .ping
     \\// match GET /ping
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "", body: {} };
+    \\  return { id: "", data: {} };
     \\}
     \\
     \\// [prefetch] .ping
@@ -663,21 +663,21 @@ const ping_source =
 ;
 
 /// A cron, every second. Each run reads its time back through its
-/// prefetch (`msg.now`, the one parameter a cron's query may take as it
+/// prefetch (`ctx.now`, the one parameter a cron's query may take as it
 /// is), writes an item named by that time and the handle's, and
 /// dispatches the fixture's worker for the item: the operation it names
 /// writes the item again, with the worker's result. The item's id is the time
 /// in hex, so that the list (ordered by id) is in the order of the runs.
 const tick_items_source =
-    \\import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
     \\
     \\// [cron] .tick_items
     \\// every 1s
     \\
     \\// [prefetch] .tick_items
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { clock: db.query("SELECT ?1 AS now", msg.now) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { clock: db.query("SELECT ?1 AS now", ctx.now) };
     \\}
     \\
     \\// [handle] .tick_items
@@ -702,9 +702,21 @@ const tick_items_unit_refused_source = tick_items_unit_refused: {
 /// The cron with arithmetic on its time in a query's parameter: the
 /// server, which runs a cron's prefetch, has no value to give it.
 const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
-    const accepted = "msg.now) };";
+    const accepted = "ctx.now) };";
     const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
-    break :tick_items_arithmetic_refused tick_items_source[0..at] ++ "msg.now - 1000) };" ++
+    break :tick_items_arithmetic_refused tick_items_source[0..at] ++ "ctx.now - 1000) };" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's prefetch under the names it had before `ctx` (`msg`, and
+/// its type `PrefetchMessage`): refused, its help naming the new ones.
+const tick_items_old_names_refused_source = tick_items_old_names_refused: {
+    const accepted = "prefetch(ctx: PrefetchContext, db: PrefetchDb) {\n" ++
+        "  return { clock: db.query(\"SELECT ?1 AS now\", ctx.now) };";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_old_names_refused tick_items_source[0..at] ++
+        "prefetch(msg: PrefetchMessage, db: PrefetchDb) {\n" ++
+        "  return { clock: db.query(\"SELECT ?1 AS now\", msg.now) };" ++
         tick_items_source[at + accepted.len ..];
 };
 
@@ -752,9 +764,7 @@ test "scaffolded project: its own operations are executed and recorded" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "src/stamp_late.ts:5: [worker] .stamp_late timeout `11m` is over the " ++
-            "most a worker may have, 10 minutes.";
-        if (std.mem.indexOf(u8, build.stderr, said) == null) {
+        if (!build_said(build.stderr, "worker_timeout_too_long", "src/stamp_late.ts:5:12")) {
             std.debug.print("stderr: {s}\n", .{build.stderr});
             return error.TestUnexpectedResult;
         }
@@ -1121,7 +1131,7 @@ pub const count_seen_source =
     \\// [route] .count_seen
     \\// match GET /seen
     \\export function route(_req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: {} };
+    \\  return { id: "0".repeat(32), data: {} };
     \\}
     \\
     \\// [prefetch] .count_seen
@@ -1149,7 +1159,7 @@ pub const count_seen_source =
 /// never set.
 const wait_primed_source =
     \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\let primed = false;
     \\
@@ -1157,13 +1167,13 @@ const wait_primed_source =
     \\// match GET /primed
     \\// query q
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: { query: req.params.q || "" } };
+    \\  return { id: "0".repeat(32), data: { query: req.params.q || "" } };
     \\}
     \\
     \\// [prefetch] .wait_primed
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  primed = true;
-    \\  const like = `%${String(msg.body.query || "")}%`;
+    \\  const like = `%${String(ctx.data.query || "")}%`;
     \\  return { total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like) };
     \\}
     \\
@@ -1802,7 +1812,7 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_item") == null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_back") != null);
 
-    // One trip. The server wrote `msg.now` into both queries; the
+    // One trip. The server wrote `ctx.now` into both queries; the
     // handle and the render were given the same time.
     const id = "c10c" ++ "0" ** 28;
     const before_ms = std.time.milliTimestamp();
@@ -1856,12 +1866,18 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
 
     // A cron the build refuses stops it, saying why.
     const tick_path = "src/tick_items.ts";
-    try build_refused(shell, project, tick_path, tick_items_unit_refused_source, tick_path ++
-        ":5: [cron] .tick_items every `2d` has a unit that is not s (seconds), m (minutes) " ++
-        "or h (hours).");
-    try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, tick_path ++
-        ":7: [prefetch] .tick_items is a cron's: the server runs it with no request, so each " ++
-        "query's parameters must be exactly `msg.now` or a number. Do any arithmetic in SQL");
+    try build_refused(shell, project, tick_path, tick_items_unit_refused_source, .{
+        .kind = "cron_every_unit",
+        .place = tick_path ++ ":5:10",
+    });
+    try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, .{
+        .kind = "cron_prefetch_needs_request",
+        .place = tick_path ++ ":7:4",
+    });
+    try build_refused(shell, project, tick_path, tick_items_old_names_refused_source, .{
+        .kind = "prefetch_parameters",
+        .place = tick_path ++ ":8:26",
+    });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});
         defer dir.close();
@@ -1917,7 +1933,7 @@ fn build_refused(
     project: []const u8,
     path: []const u8,
     refused: []const u8,
-    said: []const u8,
+    said: struct { kind: []const u8, place: []const u8 },
 ) !void {
     var dir = try std.fs.openDirAbsolute(project, .{});
     defer dir.close();
@@ -1933,10 +1949,49 @@ fn build_refused(
     const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
     try std.testing.expect(build.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-    if (std.mem.indexOf(u8, build.stderr, said) == null) {
+    if (!build_said(build.stderr, said.kind, said.place)) {
         std.debug.print("stderr: {s}\n", .{build.stderr});
         return error.TestUnexpectedResult;
     }
+}
+
+/// The build's output has an error or warning of `kind` whose first
+/// place (`--> path:line:column`) is `place`, exactly: the diagnostic
+/// as the build writes it, by its kind and where it points.
+pub fn build_said(stderr: []const u8, kind: []const u8, place: []const u8) bool {
+    assert(kind.len > 0);
+    assert(place.len > 0);
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    var header = false;
+    while (lines.next()) |line| {
+        if (header) {
+            const arrow = std.mem.indexOf(u8, line, "--> ") orelse return false;
+            if (std.mem.eql(u8, line[arrow + "--> ".len ..], place)) return true;
+        }
+        header = false;
+        for ([_][]const u8{ "error[", "warning[" }) |severity| {
+            if (!std.mem.startsWith(u8, line, severity)) continue;
+            const rest = line[severity.len..];
+            header = std.mem.startsWith(u8, rest, kind) and
+                std.mem.startsWith(u8, rest[kind.len..], "]: ");
+        }
+    }
+    return false;
+}
+
+test "build_said: the kind and the place are matched exactly" {
+    const stderr =
+        \\error[worker_timeout_zero]: a worker's timeout is zero
+        \\ --> src/a.ts:5:120
+        \\  |
+        \\
+    ;
+    try std.testing.expect(build_said(stderr, "worker_timeout_zero", "src/a.ts:5:120"));
+    // A place that the said one begins with is another place.
+    try std.testing.expect(!build_said(stderr, "worker_timeout_zero", "src/a.ts:5:12"));
+    try std.testing.expect(!build_said(stderr, "worker_timeout_zero", "src/a.ts:5:1200"));
+    // A kind that the said one begins with is another kind.
+    try std.testing.expect(!build_said(stderr, "worker_timeout", "src/a.ts:5:120"));
 }
 
 /// The times of the cron's runs in the list page, in its order: each
@@ -2093,7 +2148,9 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
     }
 
     // The default is less than a worker's failure operation is given:
-    // the build stops, saying what to set.
+    // the build stops, saying what to set, at the first worker in order
+    // of paths (`src/stamp_item.ts` before `src/stamp_late.ts`), on
+    // every file system.
     {
         try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb_new });
         try shell.pushd(project);
@@ -2102,13 +2159,13 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "body_max (4096) is less than 4208, the most a worker's failure " ++
-            "operation is given";
-        for ([_][]const u8{ said, "set `body_max = 8192` in .tigerweb" }) |expected| {
-            if (std.mem.indexOf(u8, build.stderr, expected) == null) {
-                std.debug.print("stderr: {s}\n", .{build.stderr});
-                return error.TestUnexpectedResult;
-            }
+        const said = "a worker, and a body limit of 4096 (the default)";
+        const ok = build_said(build.stderr, "body_max_too_small", "src/stamp_item.ts:7:4") and
+            std.mem.indexOf(u8, build.stderr, said) != null and
+            std.mem.indexOf(u8, build.stderr, "set `body_max = 4208` or more") != null;
+        if (!ok) {
+            std.debug.print("stderr: {s}\n", .{build.stderr});
+            return error.TestUnexpectedResult;
         }
     }
 
@@ -2518,7 +2575,7 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings(visitor, cookie_user(user_cookie));
 
     // A later request is the user's: its prefetch reads the account by
-    // `msg.user`, and its render sees `ctx.user`.
+    // `ctx.user`, and its render sees it too.
     const signed_in = try dev.request_with_cookie(.GET, "/login", null, user_cookie);
     try signed_in.response.expect_ok();
     const expected = try shell.fmt(
@@ -2801,7 +2858,7 @@ test "example shop: an open order page is sent again when its order is written" 
 /// has a deadline.
 const LiveStream = struct {
     socket: std.net.Stream,
-    /// The `tiger_id` the stream's headers set, if they set one.
+    /// The `__Host-tiger_id` the stream's headers set, if they set one.
     set_cookie: ?[]const u8,
     /// The bytes received, headers first; `chunks_pos` is the first not
     /// decoded yet.
@@ -2840,7 +2897,7 @@ const LiveStream = struct {
         errdefer stream.socket.close();
 
         const cookie_line = if (cookie) |value|
-            try dev.shell.fmt("Cookie: tiger_id={s}\r\n", .{value})
+            try dev.shell.fmt("Cookie: __Host-tiger_id={s}\r\n", .{value})
         else
             "";
         try stream.socket.writeAll(try dev.shell.fmt(
@@ -2886,7 +2943,7 @@ const LiveStream = struct {
                 unbuffered = std.mem.eql(u8, value, "no");
             }
             if (std.ascii.eqlIgnoreCase(name, "set-cookie")) {
-                const prefix = "tiger_id=";
+                const prefix = "__Host-tiger_id=";
                 assert(std.mem.startsWith(u8, value, prefix));
                 const value_end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
                 stream.set_cookie = try shell.arena.allocator().dupe(
@@ -3034,7 +3091,7 @@ const stream_retry_first_max_ms = 6_000;
 /// The first line of a page's event (`src/framework/sse.zig`).
 const patch_event_head = "event: datastar-patch-elements\n";
 
-/// A `tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
+/// A `__Host-tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
 /// each id 32 hex digits, the stamp 16 (`auth.zig`).
 const cookie_value_len = 32 + 1 + 32 + 1 + 16 + 1 + 64;
 
@@ -4141,7 +4198,7 @@ pub const ProjectServer = struct {
         return dev.wait_until_body_as(method, path, null, expected);
     }
 
-    /// `wait_until_body` for the browser whose `tiger_id` is `cookie`
+    /// `wait_until_body` for the browser whose `__Host-tiger_id` is `cookie`
     /// (a new visitor each time when null).
     fn wait_until_body_as(
         dev: *const ProjectServer,
@@ -4170,8 +4227,8 @@ pub const ProjectServer = struct {
         return error.ProjectNeverServedExpected;
     }
 
-    /// A request that sends `cookie` as its `tiger_id`, and the
-    /// `tiger_id` its response sets, if any.
+    /// A request that sends `cookie` as its `__Host-tiger_id`, and the
+    /// `__Host-tiger_id` its response sets, if any.
     fn request_with_cookie(
         dev: *const ProjectServer,
         method: std.http.Method,
@@ -4189,7 +4246,7 @@ pub const ProjectServer = struct {
         const url = try dev.shell.fmt("http://127.0.0.1:{d}{s}", .{ dev.port, path });
         const cookie_header: []const std.http.Header = if (cookie) |value| &.{.{
             .name = "Cookie",
-            .value = try dev.shell.fmt("tiger_id={s}", .{value}),
+            .value = try dev.shell.fmt("__Host-tiger_id={s}", .{value}),
         }} else &.{};
         var header_buffer: [16 * 1024]u8 = undefined;
         var http_request = try client.open(method, try std.Uri.parse(url), .{
@@ -4209,7 +4266,7 @@ pub const ProjectServer = struct {
         var headers = http_request.response.iterateHeaders();
         while (headers.next()) |header| {
             if (!std.ascii.eqlIgnoreCase(header.name, "set-cookie")) continue;
-            const prefix = "tiger_id=";
+            const prefix = "__Host-tiger_id=";
             assert(set_cookie == null);
             assert(std.mem.startsWith(u8, header.value, prefix));
             const end = std.mem.indexOfScalar(u8, header.value, ';') orelse header.value.len;

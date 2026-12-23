@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .request_login_code
 // match POST /login/request
@@ -6,11 +6,11 @@ export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
   const email = String(parsed.email || "");
   if (email.length === 0) return null;
-  return { id: "0".repeat(32), body: { email } };
+  return { id: "0".repeat(32), data: { email } };
 }
 
 // [prefetch] .request_login_code
-export function prefetch(_msg: PrefetchMessage, _db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {};
 }
 
@@ -23,7 +23,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const expires_at = ctx.now + 600_000; // 10 minutes
   db.execute(
     "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, ?3) ON CONFLICT(email) DO UPDATE SET code = ?2, expires_at = ?3",
-    ctx.body.email, code, expires_at,
+    ctx.data.email, code, expires_at,
   );
   return "ok";
 }

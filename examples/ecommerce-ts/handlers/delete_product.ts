@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .delete_product
 // match DELETE /products/:id
@@ -7,9 +7,9 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .delete_product
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    product: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", msg.id),
+    product: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", ctx.id),
   };
 }
 

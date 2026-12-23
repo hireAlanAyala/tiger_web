@@ -30,19 +30,19 @@ const zig_exe = project_tests.zig_exe;
 /// says to write it; the schema's CHECK is what stops it.
 const oversell_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
     \\
     \\// [route] .oversell
     \\// match POST /products/:id/oversell
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const parsed = JSON.parse(req.body || "{}");
-    \\  return { id: req.params.id, body: { quantity: Number(parsed.quantity) } };
+    \\  return { id: req.params.id, data: { quantity: Number(parsed.quantity) } };
     \\}
     \\
     \\// [prefetch] .oversell
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  return {
-    \\    product: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.id),
+    \\    product: db.query("SELECT id, inventory FROM products WHERE id = ?1", ctx.id),
     \\  };
     \\}
     \\
@@ -52,7 +52,7 @@ const oversell_source =
     \\  // The bug: the stock is never compared with the quantity.
     \\  db.execute(
     \\    "UPDATE products SET inventory = inventory - ?2 WHERE id = ?1",
-    \\    ctx.id, ctx.body.quantity,
+    \\    ctx.id, ctx.data.quantity,
     \\  );
     \\  return "ok";
     \\}

@@ -129,7 +129,7 @@ function thrown(fn: () => unknown): string {
       "operation.payment_charged: the first argument is the id, 32 hex characters; got 7"],
     ["data that is an array", ["payment_charged"],
       () => operation.payment_charged(id, [1] as any),
-      "operation.payment_charged: the data is an object, the body the operation is given; " +
+      "operation.payment_charged: the data is an object, the operation's ctx.data; " +
         "got [1]"],
     ["data that is null", ["payment_charged"],
       () => operation.payment_charged(id, null as any),
@@ -139,11 +139,11 @@ function thrown(fn: () => unknown): string {
       "operation.payment_charged: the data is an object"],
     ["data that writes as an array", ["payment_charged"],
       () => operation.payment_charged(id, { toJSON: () => [1] }),
-      "operation.payment_charged: the data is an object, the body the operation is given; " +
+      "operation.payment_charged: the data is an object, the operation's ctx.data; " +
         "written as JSON it is [1]"],
     ["data that is a bigint", ["payment_charged"],
       () => operation.payment_charged(id, 5n as any),
-      "operation.payment_charged: the data is an object, the body the operation is given; " +
+      "operation.payment_charged: the data is an object, the operation's ctx.data; " +
         "got a bigint"],
     ["data JSON cannot write", ["payment_charged"],
       () => operation.payment_charged(id, { amount: 1n }),

@@ -4,8 +4,9 @@
 //!
 //! The text names what a CALL holds in a developer's terms: the kind of
 //! CALL, the operation by name, its id, the operation's context (time,
-//! visitor, user, seed), the request a route runs on, the body, the
-//! rows each query returned under the key its prefetch gave it. It is
+//! visitor, user, seed), the request a route runs on, the request's
+//! body (`body`) or the operation's data (`data`), the rows each query
+//! returned under the key its prefetch gave it. It is
 //! not a second wire format: a frame is encoded from it by the builders
 //! the server sends CALLs with (`framework/sidecar_dispatch.zig`), and
 //! nothing in TypeScript writes a CALL. The handlers answer it through
@@ -465,7 +466,8 @@ pub fn CallTextType(comptime Project: type) type {
                 .submitted_prefetch => .{ Project.body_max, "body_max" },
             };
             if (call.body.len > max) {
-                return refuse(arena, d, "body: {d} bytes; the most is {d} ({s})", .{
+                return refuse(arena, d, "{s}: {d} bytes; the most is {d} ({s})", .{
+                    bytes_names(call.route != null).json,
                     call.body.len,
                     max,
                     name,
@@ -999,11 +1001,17 @@ pub fn CallTextType(comptime Project: type) type {
                 },
                 .submitted_prefetch => &.{ "tiger_web_call", "kind", "operation", "id", "context" },
             };
+            // A CALL that carries a request holds the request's own body
+            // (`req.body`); one that does not, the operation's data
+            // (`ctx.data`): the field is named for which it is, and the
+            // other name is a field that does not belong.
+            const names = bytes_names(kind != .submitted_prefetch and
+                (top.get("route") orelse .null) != .null);
             try fields_known(arena, d, top, "", fields, &.{
                 "request_id",
-                "body",
-                "body_text",
-                "body_hex",
+                names.json,
+                names.text,
+                names.hex,
             });
             // Past `fields_known`, a required field is there: `get(...).?`.
 
@@ -1014,7 +1022,7 @@ pub fn CallTextType(comptime Project: type) type {
                 .operation = null,
                 .id = 0,
                 .route = null,
-                .body = try body_read(arena, d, top),
+                .body = try body_read(arena, d, top, names),
                 .rows = &.{},
             };
             if (top.get("request_id")) |value| {
@@ -1116,29 +1124,44 @@ pub fn CallTextType(comptime Project: type) type {
             return route;
         }
 
-        /// The body, from exactly one of `body` (JSON, written compact
-        /// as `JSON.stringify` writes it), `body_text` and `body_hex`.
+        /// The names of a CALL's bytes in its three encodings: `body`
+        /// for the request's own body, when the CALL carries the
+        /// request a route runs on (`req.body`), else `data`, the
+        /// operation's data (`ctx.data`).
+        const BytesNames = struct { json: []const u8, text: []const u8, hex: []const u8 };
+
+        fn bytes_names(carries_request: bool) BytesNames {
+            return if (carries_request)
+                .{ .json = "body", .text = "body_text", .hex = "body_hex" }
+            else
+                .{ .json = "data", .text = "data_text", .hex = "data_hex" };
+        }
+
+        /// The CALL's bytes, from exactly one of `names.json` (JSON,
+        /// written compact as `JSON.stringify` writes it), `names.text`
+        /// and `names.hex`.
         fn body_read(
             arena: std.mem.Allocator,
             d: *Diagnostic,
             top: std.json.ObjectMap,
+            names: BytesNames,
         ) Error![]const u8 {
-            const given = @as(u8, @intFromBool(top.contains("body"))) +
-                @intFromBool(top.contains("body_text")) + @intFromBool(top.contains("body_hex"));
+            const given = @as(u8, @intFromBool(top.contains(names.json))) +
+                @intFromBool(top.contains(names.text)) + @intFromBool(top.contains(names.hex));
             if (given != 1) {
-                return refuse(arena, d, "body: give one of body (JSON), body_text or body_hex; " ++
-                    "{d} are given", .{given});
+                return refuse(arena, d, "{s}: give one of {s} (JSON), {s} or {s}; " ++
+                    "{d} are given", .{ names.json, names.json, names.text, names.hex, given });
             }
-            if (top.get("body")) |body| {
+            if (top.get(names.json)) |body| {
                 var bytes = std.ArrayList(u8).init(arena);
                 std.json.stringify(body, .{}, bytes.writer()) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                 };
                 return bytes.items;
             }
-            if (top.get("body_text")) |body| return string_of(arena, d, body, "body_text");
-            const hex = try string_of(arena, d, top.get("body_hex").?, "body_hex");
-            return hex_bytes(arena, d, hex, "body_hex");
+            if (top.get(names.text)) |body| return string_of(arena, d, body, names.text);
+            const hex = try string_of(arena, d, top.get(names.hex).?, names.hex);
+            return hex_bytes(arena, d, hex, names.hex);
         }
 
         fn rows_read(
@@ -1453,7 +1476,7 @@ pub fn CallTextType(comptime Project: type) type {
                 .route_prefetch, .handle_render => try route_write(w, call.route),
                 .submitted_prefetch => assert(call.route == null),
             }
-            try body_write(arena, w, call.body);
+            try body_write(arena, w, call.body, bytes_names(call.route != null));
             if (call.kind == .handle_render) {
                 try w.writeAll(",\n  \"rows\": [");
                 for (call.rows, 0..) |row_set, index| {
@@ -1515,13 +1538,18 @@ pub fn CallTextType(comptime Project: type) type {
         /// The body: as JSON when it is JSON written as the text writes
         /// it (compact, as `JSON.stringify` writes it), so that it reads
         /// and edits as JSON; else its text, or its hex.
-        fn body_write(arena: std.mem.Allocator, w: anytype, body: []const u8) !void {
-            if (try body_json(arena, body)) return w.print("  \"body\": {s}", .{body});
+        fn body_write(
+            arena: std.mem.Allocator,
+            w: anytype,
+            body: []const u8,
+            names: BytesNames,
+        ) !void {
+            if (try body_json(arena, body)) return w.print("  \"{s}\": {s}", .{ names.json, body });
             if (std.unicode.utf8ValidateSlice(body)) {
-                try w.writeAll("  \"body_text\": ");
+                try w.print("  \"{s}\": ", .{names.text});
                 return std.json.encodeJsonString(body, .{}, w);
             }
-            try w.print("  \"body_hex\": \"{s}\"", .{std.fmt.fmtSliceHexLower(body)});
+            try w.print("  \"{s}\": \"{s}\"", .{ names.hex, std.fmt.fmtSliceHexLower(body) });
         }
 
         /// Whether `body` is JSON that, parsed and written compact, is
@@ -1881,11 +1909,11 @@ test "call text: the text names its fields in a developer's terms" {
     // is its text, and bytes that are not UTF-8 are hex.
     len = try TestText.call_encode(arena, frame, &calls[1]);
     text = try TestText.export_text(arena, frame[0..len], &diagnostic);
-    try test_contains(text, "\"body\": {\"name\":\"x\",\"n\":[1,2.5e3,-0]}");
+    try test_contains(text, "\"data\": {\"name\":\"x\",\"n\":[1,2.5e3,-0]}");
     try test_contains(text, "\"visitor\": \"00000000000000000000000000000001\"");
     len = try TestText.call_encode(arena, frame, &calls[2]);
     text = try TestText.export_text(arena, frame[0..len], &diagnostic);
-    try test_contains(text, "\"body_hex\": \"006e6f742074657874ff\"");
+    try test_contains(text, "\"data_hex\": \"006e6f742074657874ff\"");
     try test_contains(text, "\"route\": null");
     // A submitted operation's first trip: no request, no browser.
     len = try TestText.call_encode(arena, frame, &calls[3]);
@@ -1894,12 +1922,12 @@ test "call text: the text names its fields in a developer's terms" {
     try test_contains(text, "\"operation\": \"thing_made\"");
     try test_contains(text, "\"id\": \"ffffffffffffffffffffffffffffffff\"");
     try test_contains(text, "\"visitor\": null");
-    try test_contains(text, "\"body_text\": \"{ \\\"spaced\\\": true }\"");
+    try test_contains(text, "\"data_text\": \"{ \\\"spaced\\\": true }\"");
     try testing.expect(std.mem.indexOf(u8, text, "\"route\"") == null);
     try testing.expect(std.mem.indexOf(u8, text, "\"rows\"") == null);
     len = try TestText.call_encode(arena, frame, &calls[5]);
     text = try TestText.export_text(arena, frame[0..len], &diagnostic);
-    try test_contains(text, "\"body\": {\"worker\":\"make_thing\",\"ended\":\"no_answer\",");
+    try test_contains(text, "\"data\": {\"worker\":\"make_thing\",\"ended\":\"no_answer\",");
 }
 
 test "call text: an edited text is encoded as edited" {
@@ -1918,7 +1946,7 @@ test "call text: an edited text is encoded as edited" {
         \\    "visitor": "00000000000000000000000000000001", "user": null,
         \\    "seed": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"},
         \\  "route": null,
-        \\  "body": { "name": "edited", "n": [1, 2] },
+        \\  "data": { "name": "edited", "n": [1, 2] },
         \\  "rows": [
         \\    {"key": "things", "columns": ["id"], "rows": [[1], [2]]},
         \\    {"key": "count", "columns": ["n"], "rows": [[{"real": 2}]]}
@@ -1995,7 +2023,10 @@ test "call text: what is not a CALL is refused, naming the field" {
             "context.time: \"1970-02-30",
         },
         .{ "\"seed\": \"5e", "\"seed\": \"5", "context.seed: 64 hex digits" },
-        .{ "\"body\": {", "\"body_text\": \"\", \"body\": {", "body: give one of" },
+        .{ "\"data\": {", "\"data_text\": \"\", \"data\": {", "data: give one of" },
+        // `body` is the request's own body: on a CALL with no request,
+        // the field's name before `data` does not belong.
+        .{ "\"data\": {", "\"body\": {", "body: not a field" },
         .{ "\"key\": \"count\"", "\"key\": \"total\"", "rows[1].key: \"total\"" },
         .{
             "\"columns\": [\"n\"]",
@@ -2006,25 +2037,32 @@ test "call text: what is not a CALL is refused, naming the field" {
         .{ "[2]", "[{\"real\": 1e999}]", "past the largest real" },
         .{ "[2]", "[true]", "rows[1].rows[0][0]: a cell is" },
         .{ "[2]", "[{\"blob\": \"0g\"}]", "rows[1].rows[0][0].blob: not hex" },
+        // A CALL that carries the request holds its body as `body`.
         .{
-            "\"route\": null",
-            "\"route\": {\"method\": \"GET\", \"path\": \"/x\"}",
+            "\"route\": null,\n  \"data\":",
+            "\"route\": {\"method\": \"GET\", \"path\": \"/x\"},\n  \"body\":",
             "route.params: missing",
         },
         .{
-            "\"route\": null",
-            "\"route\": {\"method\": \"GET\", \"path\": \"x\", \"params\": [[], []]}",
+            "\"route\": null,\n  \"data\":",
+            "\"route\": {\"method\": \"GET\", \"path\": \"x\", \"params\": [[], []]},\n  \"body\":",
             "route.path: a path begins",
         },
         .{
-            "\"route\": null",
-            "\"route\": {\"method\": \"GOT\", \"path\": \"/x\", \"params\": [[], []]}",
+            "\"route\": null,\n  \"data\":",
+            "\"route\": {\"method\": \"GOT\", \"path\": \"/x\", \"params\": [[], []]}," ++
+                "\n  \"body\":",
             "route.method: \"GOT\"",
         },
         .{
-            "\"route\": null",
-            "\"route\": {\"method\": \"GET\", \"path\": \"/x\", \"params\": [[]]}",
+            "\"route\": null,\n  \"data\":",
+            "\"route\": {\"method\": \"GET\", \"path\": \"/x\", \"params\": [[]]},\n  \"body\":",
             "route.params: 1 lists; the prefetch of .list_things makes 2",
+        },
+        .{
+            "\"route\": null",
+            "\"route\": {\"method\": \"GET\", \"path\": \"/x\", \"params\": [[], []]}",
+            "data: not a field",
         },
         .{ "\"rows\": [", "\"rows\": [], \"x\": [", "x: not a field" },
         .{ "\n}\n", "\n", "not JSON, at line" },
@@ -2137,7 +2175,7 @@ test "call text: the limits a server holds its CALLs to" {
     cases[0].message = "body: 65 bytes; the most is 64 (request_body_max)";
     cases[1].call = calls[1];
     cases[1].call.body = long[0 .. TestProject.body_max + 1];
-    cases[1].message = "body: 129 bytes; the most is 128 (body_max)";
+    cases[1].message = "data: 129 bytes; the most is 128 (body_max)";
     cases[2].call.rows = &.{.{
         .key = "thing",
         .columns = &.{"x"},
@@ -2159,7 +2197,7 @@ test "call text: the limits a server holds its CALLs to" {
     cases[5].message = "route.path: 8193 bytes; the most is 8192";
     cases[6].call = calls[3];
     cases[6].call.body = long[0 .. TestProject.body_max + 1];
-    cases[6].message = "body: 129 bytes; the most is 128 (body_max)";
+    cases[6].message = "data: 129 bytes; the most is 128 (body_max)";
     for (cases) |case| {
         diagnostic = .{};
         try testing.expectError(error.Refused, TestText.call_check(arena, &case.call, &diagnostic));

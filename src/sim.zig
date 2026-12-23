@@ -25,6 +25,7 @@ const tick_ms = @import("framework/constants.zig").tick_ms;
 const init_time = time_mod.init_time;
 const Trace = @import("trace.zig");
 const auth = @import("framework/auth.zig");
+const failure_page = @import("framework/failure_page.zig");
 const sim_io = @import("sim_io.zig");
 pub const SimIO = sim_io.SimIO;
 
@@ -662,9 +663,9 @@ test "first request without cookie gets identity + Set-Cookie" {
         return error.TestUnexpectedResult;
     try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "<!DOCTYPE html>"));
-    // Response headers should include Set-Cookie with tiger_id.
+    // Response headers should include Set-Cookie with __Host-tiger_id.
     const full = io.clients[0].recv_buf[0..io.clients[0].recv_len];
-    assert(std.mem.indexOf(u8, full, "Set-Cookie: tiger_id=") != null);
+    assert(std.mem.indexOf(u8, full, "Set-Cookie: __Host-tiger_id=") != null);
 }
 
 test "request with valid cookie — no Set-Cookie header" {
@@ -701,6 +702,102 @@ test "request with valid cookie — no Set-Cookie header" {
     try resp.expect_ok();
     const full = io.clients[0].recv_buf[0..io.clients[0].recv_len];
     assert(std.mem.indexOf(u8, full, "Set-Cookie:") == null);
+}
+
+test "cross-site: a write from another site is refused and changes nothing; others pass" {
+    // Each write creates a collection of its own name, then the list
+    // says which were applied. A refused one gets the failure page,
+    // outcome failed, no cookie (`Failures.cross_site_refuse`).
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    const writes = [_]struct { headers: []const u8, name: []const u8, applied: bool }{
+        .{ .headers = "Sec-Fetch-Site: cross-site\r\n", .name = "RefusedSite", .applied = false },
+        .{ .headers = "Sec-Fetch-Site: same-site\r\n", .name = "RefusedSame", .applied = false },
+        .{
+            .headers = "Host: shop.example\r\nOrigin: https://evil.example\r\n",
+            .name = "RefusedOrigin",
+            .applied = false,
+        },
+        .{ .headers = "Host: shop.example\r\nOrigin: null\r\n", .name = "RefusedNull", .applied = false },
+        .{
+            .headers = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
+            .name = "RefusedTwice",
+            .applied = false,
+        },
+        .{ .headers = "Sec-Fetch-Site: same-origin\r\n", .name = "SameOrigin", .applied = true },
+        .{
+            .headers = "Host: Shop.Example\r\nOrigin: https://shop.example:443\r\n",
+            .name = "OriginIsHost",
+            .applied = true,
+        },
+        .{ .headers = "", .name = "Neither", .applied = true },
+    };
+    const ids = [_][]const u8{
+        "c1000000000000000000000000000001", "c1000000000000000000000000000002",
+        "c1000000000000000000000000000003", "c1000000000000000000000000000004",
+        "c1000000000000000000000000000005", "c1000000000000000000000000000006",
+        "c1000000000000000000000000000007", "c1000000000000000000000000000008",
+    };
+    comptime assert(ids.len == writes.len);
+    for (writes, ids) |write, id| {
+        var body_buffer: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &body_buffer,
+            "{{\"id\":\"{s}\",\"name\":\"{s}\"}}",
+            .{ id, write.name },
+        );
+        const mark = marks.check("cross-site write refused");
+        io.inject_post_with_headers(0, "/collections", body, write.headers);
+        const resp = run_until_response(&server, &io, 0, 300) orelse
+            return error.TestUnexpectedResult;
+        if (write.applied) {
+            try mark.expect_not_hit();
+            try resp.expect_ok();
+        } else {
+            try mark.expect_hit();
+            try resp.expect_failure(.failed);
+            try std.testing.expect(failure_page.reference_of(resp.body) == null);
+            try std.testing.expect(resp.set_cookie == null);
+        }
+        clear_and_reconnect(&io, &server, 0);
+    }
+
+    // A GET from another site is served: a link to the shop works.
+    io.inject_get_with_headers(
+        0,
+        "/collections",
+        "Sec-Fetch-Site: cross-site\r\nHost: shop.example\r\nOrigin: https://evil.example\r\n",
+    );
+    const resp = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    for (writes) |write| {
+        try std.testing.expectEqual(write.applied, body_contains(resp.body, write.name));
+    }
 }
 
 test "mark: accept failure logs warning" {

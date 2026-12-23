@@ -6,8 +6,9 @@
 //! (`Server.Failures`).
 //!
 //! Where a failure is answered without a slot (no sidecar ready, every
-//! slot stuck: `dispatch_sidecar`), there is no reference: its page has
-//! none, and no record is written.
+//! slot stuck: `dispatch_sidecar`; a cross-site write refused:
+//! `cross_site_refuse`), there is no reference: its page has none, and
+//! no record is written.
 //!
 //! Every kind of operation is recorded: a request (its first render of a
 //! stream too, which is told to ask again and shows the user nothing), a
@@ -47,6 +48,8 @@ const failure_record = @import("failure_record.zig");
 const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
 const failure_page = @import("failure_page.zig");
+const cross_site = @import("cross_site.zig");
+const http = @import("http.zig");
 const handler_random = @import("handler_random.zig");
 const server_file = @import("server.zig");
 // The server's scope: these lines are the server's, wherever they are.
@@ -58,6 +61,7 @@ const CommitStage = server_file.CommitStage;
 pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
     return struct {
         const PipelineSlot = Server.PipelineSlot;
+        const Connection = std.meta.Child(@FieldType(Server, "connections"));
 
         /// Why a slot is given up on: the cause, and the sidecar's own
         /// text when it answered with the failure flag, or the
@@ -255,6 +259,47 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 reference,
                 development,
             );
+        }
+
+        /// Refuse a cross-site write (`cross_site.zig`): the failure
+        /// page, outcome `failed` (asking again cannot work), before the
+        /// request is anyone's. No visitor is minted and no cookie set:
+        /// a browser whose cookie the cross-site request did not carry
+        /// keeps it. No slot, so no reference and no record. One warning,
+        /// at most `cross_site.refusals_warned_per_tick_max` a tick; its
+        /// headers are someone else's bytes and are not logged. With
+        /// `--failures-on-page` the page names the cause and the headers.
+        pub fn cross_site_refuse(
+            server: *Server,
+            conn: *Connection,
+            decision: cross_site.Decision,
+            headers: *const http.CrossSiteHeaders,
+        ) void {
+            assert(decision != .pass);
+            assert(conn.state == .ready);
+            // Pair: refused before `try_dispatch` resolved who asks.
+            assert(conn.identity == null);
+            if (server.cross_site_refusals.warn_wanted()) {
+                log.mark.warn("cross-site write refused: {s} fd={d}", .{
+                    @tagName(decision),
+                    conn.fd,
+                });
+            }
+            server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, 1);
+            comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
+            const len = if (server.failure_development != null)
+                failure_page.write_refused_development(
+                    &conn.send_buf,
+                    conn.is_datastar_request,
+                    @tagName(decision),
+                    headers,
+                )
+            else
+                failure_page.write(&conn.send_buf, .failed, conn.is_datastar_request, null, null);
+            assert(len > 0);
+            // Before set_response, which may send at once and reads it.
+            conn.keep_alive = false;
+            conn.set_response(0, len);
         }
 
         /// A CALL was sent for the slot: its number in the operation,
@@ -620,6 +665,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// The tick's end for the record: a tick's drops are said in one
         /// line (`Writer.tick`); each was counted when it was dropped.
         pub fn tick(server: *Server) void {
+            server.cross_site_refusals.tick();
             const writer = server.failures orelse return;
             const dropped = writer.tick();
             assert(dropped <= writer.dropped);

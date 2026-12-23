@@ -15,7 +15,7 @@ const stdx = @import("stdx");
 /// fit: a path or body value can be as long as the request.
 ///
 /// `context` is the operation's context, the one its CALL carries:
-/// `msg.now`, `msg.visitor` and `msg.user` are taken from it exactly.
+/// `ctx.now`, `ctx.visitor` and `ctx.user` are taken from it exactly.
 pub fn assemble_query_params(
     comptime Message: type,
     params: []const @import("project.zig").ParamSpec,
@@ -75,7 +75,7 @@ pub fn assemble_query_params(
             .literal_int => {
                 pos = param_write_integer(param_buf, pos, p.int_val) orelse return null;
             },
-            // An integer, as the SDK writes the number `msg.now`
+            // An integer, as the SDK writes the number `ctx.now`
             // (serde.ts, `writeTypedParam`): the sidecar's check of
             // these parameters compares the bytes.
             .now => {
@@ -92,7 +92,7 @@ pub fn assemble_query_params(
                 stdx.write_uuid_to_buf(&visitor_hex, context.visitor);
                 pos = param_write_text(param_buf, pos, &visitor_hex) orelse return null;
             },
-            // Nobody signed in is `msg.user === null`: SQL NULL.
+            // Nobody signed in is `ctx.user === null`: SQL NULL.
             .user => {
                 if (context.user == 0) {
                     pos = param_write_null(param_buf, pos) orelse return null;
@@ -274,7 +274,7 @@ fn json_extract_string(body: []const u8, field: []const u8) ?[]const u8 {
     return null;
 }
 
-test "assemble_query_params: msg.now is the operation's time, an integer as the SDK writes it" {
+test "assemble_query_params: ctx.now is the operation's time, an integer as the SDK writes it" {
     const Message = struct {
         operation: enum { root, list },
         id: u128,
@@ -305,7 +305,7 @@ test "assemble_query_params: msg.now is the operation's time, an integer as the 
     try std.testing.expectEqual(@as(i64, 7), std.mem.readInt(i64, param_buf[10..18], .little));
 }
 
-test "assemble_query_params: msg.visitor and msg.user are the context's ids; no user is NULL" {
+test "assemble_query_params: ctx.visitor and ctx.user are the context's ids; no user is NULL" {
     const Message = struct {
         operation: enum { root, list },
         id: u128,

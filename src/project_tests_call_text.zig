@@ -40,7 +40,7 @@ const grade_item_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const score = Number(parsed.score || 0);
-    \\  return { id: "0".repeat(32), body: { score, mode: String(parsed.mode || "") } };
+    \\  return { id: "0".repeat(32), data: { score, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .grade_item
@@ -48,10 +48,10 @@ const grade_item_source =
     \\
     \\// [handle] .grade_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  if (ctx.body.mode === "throw") throw new Error("grade_item: told to throw");
+    \\  if (ctx.data.mode === "throw") throw new Error("grade_item: told to throw");
     \\  const sql = "INSERT OR IGNORE INTO items (id, name) VALUES (?1, ?2)";
     \\  db.execute(sql, "f".repeat(32), "graded");
-    \\  if (ctx.body.score >= 50) return "passed";
+    \\  if (ctx.data.score >= 50) return "passed";
     \\  return "low";
     \\}
     \\

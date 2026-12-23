@@ -134,19 +134,17 @@ before anyone outside is handed the framework.
   scaffolded project's server refuses an older table of the same
   operations and pairs with the new one).
 
-- [ ] **`zig build test-sidecar` does not compile on `main`** (found
-  2026-12-22, seen again at `9c969aa`). Two tests give `.raw` the
-  address of a value that is already a pointer:
-  `h.worker_answer(.{ .raw = &result_data_over })` at
-  `src/sim_sidecar_workers.zig:1437` and the same at
-  `src/sim_sidecar_failures.zig:652` ("expected type '[]const u8',
-  found '*const *const [4116:0]u8'"; `result_data_over` ends in
-  `"x" ** n`, so it is a pointer to an array). Both came with the
-  worker change (`49b399e`). `gates.sh` runs this gate and fails on
-  it; CI does not run it, so pull requests pass. Until it is fixed no
-  commit of code can pass the gates, and the sidecar simulation's
-  tests do not run. Not fixed here: the fix is to be run through the
-  full gates.
+- [x] **`zig build test-sidecar` did not compile on `main`** (found
+  2026-12-22). Two tests gave `.raw` the address of a value that was
+  already a pointer; both came with the worker change (`49b399e`).
+  `gates.sh` runs this gate and failed on it; CI does not, so pull
+  requests passed. **Done** (`d14345f`). Behind the compile error two
+  tests of that change had never run and both were wrong: one misused
+  a helper, the other expected a submitted operation's handle ahead of
+  a due cron, against `decision-mutation-turn.md`. No production code
+  changed.
+- [x] **CI does not run `test-sidecar`**, which is how the above
+  stayed on `main` for five days. **Done**: `ci -- test` runs it.
 
 ~~**A worker's result does not run an ordinary operation.**~~ **Done**
 (2026-12-17, sidecar protocol 16): a worker is one function and names

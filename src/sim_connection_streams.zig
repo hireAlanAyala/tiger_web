@@ -243,7 +243,7 @@ test "stream: the headers, with a cookie, and no length or close" {
     defer h.destroy();
 
     try h.request();
-    const cookie = "Set-Cookie: tiger_id=abc; Path=/; HttpOnly\r\n";
+    const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/; HttpOnly\r\n";
     h.conn.stream_open("<p>a</p>", cookie);
     try h.tick_until_sent(1);
     const received = h.received();
@@ -460,7 +460,7 @@ test "stream: a refusal is the headers and a retry, held until ended, without th
     const h = try Harness.create(seed_testing());
     defer h.destroy();
 
-    const cookie = "Set-Cookie: tiger_id=abc; Path=/; HttpOnly\r\n";
+    const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/; HttpOnly\r\n";
     try refuse_sent(h, 5_250, cookie);
     // Held: ticks pass, and it is neither ended nor sent anything more.
     const sent_len = h.received().len;

@@ -44,6 +44,94 @@ export interface CodegenArgs {
   projectDir?: string;
 }
 
+/** A failure of the developer's setup, not of the framework: a path in
+ *  `build =` in `.tigerweb` (the command the build runs, which names
+ *  the manifest and the files written) that leads to no manifest, to a
+ *  file that is not one, to an older build's, or to where nothing can
+ *  be written. Its message says what, which path, and what to do. Any
+ *  other failure of the codegen is the framework's: the build checked
+ *  every handler before it, so what is left is the build's own files
+ *  disagreeing (`codegenFailureSay`). */
+export class CodegenSetupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CodegenSetupError";
+  }
+}
+
+/** Where `build =` is, which names the manifest and the outputs. */
+const buildLineHelp = "The paths are the ones `build =` in `.tigerweb` gives " +
+  "`tigerweb-codegen`; the scaffold's is `build = npx tigerweb-codegen tigerweb/manifest.json " +
+  "tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts`.";
+
+/** Why the file system refused, in words: Node's code, or its message. */
+function fileSystemReason(error: unknown, writing: boolean): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  switch (code) {
+    case "ENOENT": return writing ? "its directory does not exist" : "it does not exist";
+    case "EACCES":
+    case "EPERM": return "permission denied";
+    case "EISDIR": return "it is a directory";
+    case "ENOTDIR": return "a part of its path is a file, not a directory";
+    case "EROFS": return "the file system is read-only";
+    case "ENOSPC": return "the disk is full";
+    default: return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/** The manifest the build wrote, read and parsed: a setup error when it
+ *  is not there or is not a manifest. */
+function manifestRead(manifestPath: string): Record<string, unknown> {
+  let text: string;
+  try {
+    text = readFileSync(manifestPath, "utf-8");
+  } catch (error) {
+    throw new CodegenSetupError(`cannot read the manifest ${manifestPath}: ` +
+      `${fileSystemReason(error, false)}. \`tiger-web build\` writes it before it runs ` +
+      `\`build =\`; check that \`build =\` names it where the build writes it. ${buildLineHelp}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    value = undefined;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+    !Array.isArray((value as { annotations?: unknown }).annotations)) {
+    throw new CodegenSetupError(`${manifestPath} is not a manifest the build wrote: check ` +
+      `that \`build =\` names the manifest first. ${buildLineHelp}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** `text` written to `path`: a setup error when it cannot be. */
+function outputWrite(path: string, text: string): void {
+  try {
+    writeFileSync(path, text);
+  } catch (error) {
+    throw new CodegenSetupError(`cannot write ${path}: ${fileSystemReason(error, true)}. ` +
+      `Check that its directory exists and can be written. ${buildLineHelp}`);
+  }
+}
+
+/** A manifest from an older tiger-web: the developer's to build again. */
+function olderManifest(what: string): CodegenSetupError {
+  return new CodegenSetupError(`${what}: the manifest is from an older tiger-web. Build ` +
+    `again with this one, and check that \`build =\` names the manifest this build writes. ` +
+    buildLineHelp);
+}
+
+/** What the codegen's command says when it fails: the developer's
+ *  setup plainly, anything else as the framework's fault, with its
+ *  cause. Without a stack: the developer cannot act on one. */
+export function codegenFailureSay(error: unknown): string {
+  if (error instanceof CodegenSetupError) return `error: ${error.message}`;
+  const message = error instanceof Error ? error.message : String(error);
+  return "error: the framework failed to write your project's generated files. This is a " +
+    "fault in the framework, not in your code; please report it with the cause below.\n" +
+    `  cause: ${message}`;
+}
+
 export type ManifestPhase = "translate" | "prefetch" | "execute" | "render" | "worker" | "cron";
 
 export interface ManifestAnnotation {
@@ -92,10 +180,7 @@ const manifestPhaseKeys: Record<ManifestPhase, PhaseName | null> = {
  *  32 lower-case hex digits. Refused before anything is written: a
  *  table without it would be refused by every server. */
 export function manifestBuildDigest(value: unknown, manifestPath: string): string {
-  if (value === undefined) {
-    throw new Error(`manifest: ${manifestPath} has no build_digest: the manifest is from an ` +
-      "older tiger-web. Build again with this one");
-  }
+  if (value === undefined) throw olderManifest(`manifest: ${manifestPath} has no build_digest`);
   if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
     throw new Error(`manifest: ${manifestPath}: build_digest is not 32 lower-case hex digits`);
   }
@@ -167,8 +252,7 @@ export function manifestAnnotationsCheck(
     }
     if (ann.has_body) {
       if (typeof ann.function !== "string") {
-        throw new Error(`manifest: ${where} has a function and no name for it: ` +
-          "the manifest is from an older tiger-web. Build again with this one");
+        throw olderManifest(`manifest: ${where} has a function and no name for it`);
       }
       if (!functionNamePattern.test(ann.function)) {
         throw new Error(`manifest.json: annotation ${i}: \`${ann.function}\` is not a ` +
@@ -208,8 +292,7 @@ function workerDirectivesCheck(ann: ManifestAnnotation, where: string): void {
   }
   operationNameRefuse("manifest.json", ann.failed);
   if (!Array.isArray(ann.operations)) {
-    throw new Error(`manifest: ${where} has no operations: the manifest is from an older ` +
-      "tiger-web. Build again with this one");
+    throw olderManifest(`manifest: ${where} has no operations`);
   }
   const named = new Set<string>();
   for (const name of ann.operations) {
@@ -365,7 +448,7 @@ function phasesTable(operations: OperationShape[]): string {
   let out = `
 export interface OperationPhases {
   route?: (req: any) => any | null;
-  prefetch?: (msg: any, db: any) => any;
+  prefetch?: (ctx: any, db: any) => any;
   /** A status, or a status and a session. null: the request's handle
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;
@@ -411,12 +494,9 @@ const projectDir = args.projectDir ?? process.cwd();
 
 // Read manifest. `body_max` is there only when the project sets it
 // (`body_max` in .tigerweb).
-const manifest: { build_digest?: unknown; body_max?: number; annotations: unknown } = JSON.parse(
-  readFileSync(manifestPath, "utf-8")
-);
-if (!Array.isArray(manifest.annotations)) {
-  throw new Error(`manifest: ${manifestPath} has no annotations`);
-}
+const manifest = manifestRead(manifestPath) as {
+  build_digest?: unknown; body_max?: number; annotations: unknown[];
+};
 const buildDigest = manifestBuildDigest(manifest.build_digest, manifestPath);
 const annotations: unknown[] = manifest.annotations;
 manifestAnnotationsCheck(annotations);
@@ -599,7 +679,7 @@ out += `
 export const buildDigest = 0x${buildDigest}n;
 `;
 
-writeFileSync(outputPath, out);
+outputWrite(outputPath, out);
 console.log(`Generated: ${outputPath}`);
 
 // Generate operations.ts as a separate file (if output path given).
@@ -612,7 +692,7 @@ if (opsOutputPath && Object.keys(opsJson).length > 0) {
     `// Generated from operations.json — do not edit.\n` +
     `export type Operation = ${opUnion};\n` +
     `export const OperationValues: Record<string, number> = ${JSON.stringify(opsJson)};\n`;
-  writeFileSync(opsOutputPath, opsOut);
+  outputWrite(opsOutputPath, opsOut);
   console.log(`Generated: ${opsOutputPath}`);
 }
 

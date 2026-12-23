@@ -24,7 +24,7 @@ tiger-web dev src/
 |---|---|
 | `src/*.ts` | Your handlers: `route`, `prefetch`, `handle`, `render` per operation |
 | `schema.sql` | Your tables. Written so that it can be applied again (`CREATE TABLE IF NOT EXISTS`) |
-| `.tigerweb` | Four settings: the `build` hook, the `start` hook that launches the sidecar, `db` (the database file, `tiger_web.db` if absent), and `body_max`: the most bytes of a request's body, and of the body a `route` returns, from 1,024 to 65,535 (4,096 if absent). A longer request body closes the connection unanswered; a longer route body fails the request at the `route` that returned it. Each byte more costs memory per connection and per request in flight; it takes effect when the server is next built (`build`, or `dev` started again). A value that is not a number in the range stops the build. So does any other key, a key given twice, or a line that is neither `key = value`, blank, nor a `#` comment, with the line it is on |
+| `.tigerweb` | Four settings: the `build` hook, the `start` hook that launches the sidecar, `db` (the database file, `tiger_web.db` if absent), and `body_max`: the most bytes of a request's body, and of the data a `route` returns, from 1,024 to 65,535 (4,096 if absent). A longer request body closes the connection unanswered; a longer route's data fails the request at the `route` that returned it. Each byte more costs memory per connection and per request in flight; it takes effect when the server is next built (`build`, or `dev` started again). A value that is not a number in the range stops the build. So does any other key, a key given twice, or a line that is neither `key = value`, blank, nor a `#` comment, with the line it is on |
 | `Dockerfile`, `.dockerignore` | A container image for the built project (see Deploy) |
 | `package.json`, `tsconfig.json`, `.gitignore` | The usual |
 | `package-lock.json` | The exact packages the project runs on (tsx 4.21.0, TypeScript 5.9.3, and what they need, down to esbuild), the ones the framework's own tests passed with. `npm install` installs those and no newer ones; it writes your project's name into the file the first time. Commit it. To move to newer packages, change the versions in `package.json` and run `npm install` |
@@ -60,7 +60,11 @@ tiger-web build src/
 ```
 
 Scans the handlers, writes the generated files, and compiles the server
-you ship to `tigerweb/bin/tiger-web` (optimized, assertions on).
+you ship to `tigerweb/bin/tiger-web` (optimized, assertions on). When a
+handler breaks one of the framework's rules, the build stops before it
+compiles anything and says where, why and what to write instead, once
+for each mistake: [What the build says when it refuses a
+project](build-errors.md).
 
 In `tigerweb/`:
 
@@ -229,6 +233,15 @@ Two rules today:
   when you build where you run.
 - **The server needs io_uring.** Linux 5.5 or newer, and not blocked by
   the container runtime.
+- **Serve it over HTTPS, with a proxy that passes `Host` on.** The
+  session cookie is `Secure`: over plain HTTP a browser keeps it only
+  for `localhost`. A write from another site is refused, and for a
+  browser that does not send `Sec-Fetch-Site` the server compares the
+  request's `Origin` with its `Host`, port included: a proxy that
+  rewrites `Host` to its upstream (nginx's default; `proxy_set_header
+  Host $http_host;` keeps it, port and all) makes those browsers'
+  writes refused. `X-Forwarded-Host` is never
+  read.
 
 ### In a container
 

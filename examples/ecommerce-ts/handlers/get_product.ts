@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // [route] .get_product
@@ -8,9 +8,9 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .get_product
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    product: db.query("SELECT id, name, description, price_cents, inventory, version, active, image_status, thumbnail_url FROM products WHERE id = ?1", msg.id),
+    product: db.query("SELECT id, name, description, price_cents, inventory, version, active, image_status, thumbnail_url FROM products WHERE id = ?1", ctx.id),
   };
 }
 

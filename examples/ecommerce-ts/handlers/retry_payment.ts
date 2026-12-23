@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 import { worker } from "tigerweb-node";
 
 // A person's retry of an order's payment: the button on the order's
@@ -26,9 +26,9 @@ export function route(req: RouteRequest): RouteResult | null {
 // Only whoever placed the order may act on it, as complete_order.ts.
 
 // [prefetch] .retry_payment
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", msg.id, msg.visitor, msg.user),
+    order: db.query("SELECT id, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", ctx.id, ctx.visitor, ctx.user),
   };
 }
 

@@ -49,7 +49,7 @@ const route_request_name = scanner.route_request_name;
 const pattern_path_params = scanner.pattern_path_params;
 const prefetch_plan = scanner.prefetch_plan;
 const declaration_async = body_checks.declaration_async;
-const synchronous_message = body_checks.synchronous_message;
+const synchronous_kind = body_checks.synchronous_kind;
 const NondeterminismIterator = body_checks.NondeterminismIterator;
 const nondeterminism_check = body_checks.nondeterminism_check;
 const prefetch_declared_max = body_checks.prefetch_declared_max;
@@ -85,12 +85,22 @@ const emit_cron_intervals_section = scanner.emit_cron_intervals_section;
 const emit_manifest_cron = scanner.emit_manifest_cron;
 const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
+const route_body_returned_check = scanner.route_body_returned_check;
+const operations_check = scanner.operations_check;
 const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
 const function_declared = scanner.function_declared;
 const duplicate_check = scanner.duplicate_check;
 const emit_manifest_function = scanner.emit_manifest_function;
 const protocol = @import("framework/protocol.zig");
+const build_diagnostic = @import("build_diagnostic.zig");
+const Diagnostics = build_diagnostic.List;
+const Expected = build_diagnostic.Expected;
+const Kind = build_diagnostic.Kind;
+const DirectiveContext = scanner.DirectiveContext;
+const Span = build_diagnostic.Span;
+const expect_errors = build_diagnostic.expect_errors;
+const expect_warnings = build_diagnostic.expect_warnings;
 
 test "parse_annotation valid" {
     const result = parse_annotation("// [handle] .create_product", "//");
@@ -325,29 +335,48 @@ test "pattern: valid paths" {
     try std.testing.expect(validate_route_pattern("/go/:slug") == null);
 }
 
-test "pattern: rejects empty" {
-    try std.testing.expect(validate_route_pattern("") != null);
+// An empty pattern, and one without its leading slash, are refused
+// where the pattern is read (`parse_match_directive`): the pattern's
+// check is given neither.
+test "pattern: an empty one is not read as a pattern" {
+    try std.testing.expect(parse_match_directive("// match GET ", "//") == null);
+    try std.testing.expect(parse_match_directive("// match GET", "//") == null);
 }
 
-test "pattern: rejects no leading slash" {
-    try std.testing.expect(validate_route_pattern("products") != null);
+test "pattern: one with no leading slash is not read as a pattern" {
+    try std.testing.expect(parse_match_directive("// match GET products", "//") == null);
 }
 
 test "pattern: rejects trailing slash" {
-    try std.testing.expect(validate_route_pattern("/products/") != null);
+    try std.testing.expectEqual(
+        @as(?Kind, .route_pattern_trailing_slash),
+        validate_route_pattern("/products/"),
+    );
 }
 
 test "pattern: rejects double slash" {
-    try std.testing.expect(validate_route_pattern("/products//list") != null);
+    try std.testing.expectEqual(
+        @as(?Kind, .route_pattern_empty_segment),
+        validate_route_pattern("/products//list"),
+    );
 }
 
 test "pattern: rejects empty param name" {
-    try std.testing.expect(validate_route_pattern("/products/:") != null);
+    try std.testing.expectEqual(
+        @as(?Kind, .route_parameter_name_empty),
+        validate_route_pattern("/products/:"),
+    );
 }
 
 test "pattern: rejects invalid param characters" {
-    try std.testing.expect(validate_route_pattern("/products/:id-name") != null);
-    try std.testing.expect(validate_route_pattern("/products/:id.format") != null);
+    try std.testing.expectEqual(
+        @as(?Kind, .route_parameter_name_invalid),
+        validate_route_pattern("/products/:id-name"),
+    );
+    try std.testing.expectEqual(
+        @as(?Kind, .route_parameter_name_invalid),
+        validate_route_pattern("/products/:id.format"),
+    );
 }
 
 test "pattern: accepts underscore in param" {
@@ -404,7 +433,13 @@ test "scan: match directive on non-route phase is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    try std.testing.expectEqual(@as(u32, 1), result.errors);
+    try result.expect(&.{.{
+        .kind = .comment_under_annotation,
+        .path = "test.zig",
+        .line = 2,
+        .column = 1,
+        .operation = "get_product",
+    }});
 }
 
 test "scan: match directive without annotation is error" {
@@ -414,7 +449,9 @@ test "scan: match directive without annotation is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    try std.testing.expectEqual(@as(u32, 1), result.errors);
+    try result.expect(&.{
+        .{ .kind = .match_without_route, .path = "test.zig", .line = 1, .column = 1 },
+    });
 }
 
 test "scan: duplicate match directive is error" {
@@ -426,7 +463,13 @@ test "scan: duplicate match directive is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    try std.testing.expectEqual(@as(u32, 1), result.errors);
+    try result.expect(&.{.{
+        .kind = .match_repeated,
+        .path = "test.zig",
+        .line = 3,
+        .column = 1,
+        .operation = "get_product",
+    }});
 }
 
 test "scan: invalid route pattern is error" {
@@ -437,7 +480,14 @@ test "scan: invalid route pattern is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    try std.testing.expectEqual(@as(u32, 1), result.errors);
+    // At the pattern.
+    try result.expect(&.{.{
+        .kind = .route_pattern_empty_segment,
+        .path = "test.zig",
+        .line = 2,
+        .column = 14,
+        .operation = "get_product",
+    }});
     // Invalid pattern — annotation registered without route_match.
     try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
     try std.testing.expect(result.annotations.items[0].route_match == null);
@@ -453,7 +503,13 @@ test "scan: route with match followed by another annotation does not leak" {
     defer free_test_scan(&result.annotations);
 
     // Route had no body — error. Match pattern must be freed.
-    try std.testing.expect(result.errors > 0);
+    try result.expect(&.{.{
+        .kind = .annotation_without_function,
+        .path = "test.zig",
+        .line = 1,
+        .column = 4,
+        .operation = "get_product",
+    }});
 }
 
 test "scan: route with match at EOF does not leak" {
@@ -463,9 +519,13 @@ test "scan: route with match at EOF does not leak" {
     );
     defer free_test_scan(&result.annotations);
 
-    // No function body follows — warning, no registration.
-    // The duped pattern must be freed (std.testing.allocator catches leaks).
-    try std.testing.expectEqual(@as(usize, 0), result.annotations.items.len);
+    // No function follows: refused, and registered as refused, so that
+    // the operation is not also said to lack a route. The duped pattern
+    // is the annotation's, freed with it (std.testing.allocator catches
+    // leaks).
+    try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
+    try std.testing.expect(result.annotations.items[0].binding == .refused);
+    try std.testing.expect(result.annotations.items[0].route_match != null);
 }
 
 // --- body_uses_identifier: a name read as code ---
@@ -612,7 +672,7 @@ test "function body: braces in the signature are not the body" {
     // A promise of an object, and an arrow function.
     const promised = test_body(
         \\// [prefetch] .a
-        \\export const prefetch = async (msg: Message, db: Db): Promise<{ a: number }> => {
+        \\export const prefetch = async (ctx: Message, db: Db): Promise<{ a: number }> => {
         \\  return { a: 1 };
         \\};
     );
@@ -624,7 +684,7 @@ test "function body: braces in the signature are not the body" {
     // literal's inside, as they did (`prefetch_reading`).
     const expression_content =
         \\// [prefetch] .a
-        \\export const prefetch = (msg: Message, db: Db) => ({ a: db.query("SELECT 1") });
+        \\export const prefetch = (ctx: Message, db: Db) => ({ a: db.query("SELECT 1") });
         \\
         \\// [handle] .a
         \\export function handle(ctx, db) { return "ok"; }
@@ -715,7 +775,7 @@ test "worker calls: each call in a handle body is found, in order" {
         \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
         \\  db.execute("INSERT INTO orders (id) VALUES (?1)", ctx.id);
         \\  worker.charge_payment(ctx.id, { amount: 5 });
-        \\  if (ctx.body.email) worker.send_order_email (ctx.id, { email: ctx.body.email });
+        \\  if (ctx.data.email) worker.send_order_email (ctx.id, { email: ctx.data.email });
         \\  return "ok";
         \\}
     , &buffer));
@@ -771,6 +831,8 @@ test "worker calls: a call names a declared worker or it does not" {
             .operation = "charge_payment",
             .file = "a.ts",
             .line = 1,
+            .file_index = 0,
+            .span = test_span,
             .binding = test_bound,
         },
         .{
@@ -778,6 +840,8 @@ test "worker calls: a call names a declared worker or it does not" {
             .operation = "create_order",
             .file = "b.ts",
             .line = 1,
+            .file_index = 1,
+            .span = test_span,
             .binding = test_bound,
         },
     };
@@ -787,50 +851,25 @@ test "worker calls: a call names a declared worker or it does not" {
     try std.testing.expect(!worker_declared(&annotations, "charge"));
 }
 
-/// The lines `worker_uses_check` reports for one TypeScript file, each
-/// as `<line>:<first word of the reason>`, joined by commas.
-fn test_worker_uses(content: []const u8, buffer: []u8) ![]const u8 {
+/// `worker_uses_check` refuses exactly `expected` in one file, `path`,
+/// which scans with no error.
+fn test_worker_uses(path: []const u8, content: []const u8, expected: []const Expected) !void {
     var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
     defer free_test_scan(&annotations);
 
-    const scan_errors = try scan_file_content(
-        std.testing.allocator,
-        content,
-        "//",
-        "file.ts",
-        &annotations,
-    );
-    try std.testing.expectEqual(@as(u32, 0), scan_errors);
+    var scanned: Diagnostics = .{};
+    const allocator = std.testing.allocator;
+    _ = try scan_file_content(allocator, &scanned, 0, content, "//", path, &annotations);
+    const files = [_]FileRecord{.{ .path = path, .content = content }};
+    try expect_errors(&files, &scanned, &.{});
 
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    const file: FileRecord = .{ .path = "file.ts", .content = content };
-    const errors = try worker_uses_check(file, annotations.items, report.writer());
-
-    var stream = std.io.fixedBufferStream(buffer);
-    var lines = std.mem.splitScalar(u8, report.items, '\n');
-    var count: u32 = 0;
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        var parts = std.mem.splitScalar(u8, line, ':');
-        try std.testing.expectEqualStrings("error", parts.next().?);
-        try std.testing.expectEqualStrings(" file.ts", parts.next().?);
-        const number = parts.next().?;
-        var words = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
-        try std.testing.expectEqualStrings("`worker`", words.next().?);
-        _ = words.next().?;
-        if (stream.pos > 0) try stream.writer().writeByte(',');
-        try stream.writer().print("{s}:{s}", .{ number, words.next().? });
-        count += 1;
-    }
-    try std.testing.expectEqual(errors, count);
-    return stream.getWritten();
+    var diagnostics: Diagnostics = .{};
+    worker_uses_check(&diagnostics, 0, files[0], annotations.items);
+    try expect_errors(&files, &diagnostics, expected);
 }
 
 test "worker uses: the import and a call in a handle are what is allowed" {
-    var buffer: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import type { HandleContext, WriteDb } from "tigerweb-node";
         \\import {
         \\  worker,
@@ -844,14 +883,13 @@ test "worker uses: the import and a call in a handle are what is allowed" {
         \\  worker.send_order_email (ctx.id);
         \\  return `<p>the worker.charge_payment is on its way</p>`;
         \\}
-    , &buffer));
+    , &.{});
 }
 
 test "worker uses: a helper cannot dispatch, in any of the ways it could be written" {
-    var buffer: [256]u8 = undefined;
     // A helper that dispatches, called from the handle: the indirect
-    // call. Refused where the helper names `worker`.
-    try std.testing.expectEqualStrings("4:used", try test_worker_uses(
+    // call. Refused where the helper names `worker`, under no annotation.
+    try test_worker_uses("file.ts",
         \\import { worker } from "tigerweb-node";
         \\
         \\function charge(id: string) {
@@ -863,23 +901,54 @@ test "worker uses: a helper cannot dispatch, in any of the ways it could be writ
         \\  charge(ctx.id);
         \\  return "ok";
         \\}
-    , &buffer));
+    , &.{
+        .{ .kind = .worker_used_outside_handle, .path = "file.ts", .line = 4, .column = 3 },
+    });
     // The handle hands `worker` to a helper, stores it, picks the name
     // at run time, or spreads it into something else.
-    try std.testing.expectEqualStrings("5:only,6:only,7:only,8:only", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import { worker } from "tigerweb-node";
         \\
         \\// [handle] .create_order
         \\export function handle(ctx: HandleContext): string {
         \\  helper(worker, ctx.id);
         \\  const dispatch = worker;
-        \\  worker[ctx.body.name](ctx.id);
+        \\  worker[ctx.data.name](ctx.id);
         \\  helper({ ...worker });
         \\  return "ok";
         \\}
-    , &buffer));
+    , &.{
+        .{
+            .kind = .worker_not_called,
+            .path = "file.ts",
+            .line = 5,
+            .column = 10,
+            .operation = "create_order",
+        },
+        .{
+            .kind = .worker_not_called,
+            .path = "file.ts",
+            .line = 6,
+            .column = 20,
+            .operation = "create_order",
+        },
+        .{
+            .kind = .worker_not_called,
+            .path = "file.ts",
+            .line = 7,
+            .column = 3,
+            .operation = "create_order",
+        },
+        .{
+            .kind = .worker_not_called,
+            .path = "file.ts",
+            .line = 8,
+            .column = 15,
+            .operation = "create_order",
+        },
+    });
     // Another phase, and a file with no handler in it at all.
-    try std.testing.expectEqualStrings("5:used", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import { worker } from "tigerweb-node";
         \\
         \\// [render] .create_order
@@ -887,54 +956,79 @@ test "worker uses: a helper cannot dispatch, in any of the ways it could be writ
         \\  worker.charge_payment(ctx.id);
         \\  return "";
         \\}
-    , &buffer));
-    try std.testing.expectEqualStrings("2:used", try test_worker_uses(
+    , &.{.{
+        .kind = .worker_used_outside_handle,
+        .path = "file.ts",
+        .line = 5,
+        .column = 3,
+        .operation = "create_order",
+    }});
+    try test_worker_uses("file.ts",
         \\import { worker } from "tigerweb-node";
         \\export const charge = (id: string) => worker.charge_payment(id);
-    , &buffer));
+    , &.{
+        .{ .kind = .worker_used_outside_handle, .path = "file.ts", .line = 2, .column = 39 },
+    });
 }
 
 test "worker uses: the name cannot be given to anything else" {
-    var buffer: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("1:only", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import { worker as jobs } from "tigerweb-node";
-    , &buffer));
-    try std.testing.expectEqualStrings("2:only", try test_worker_uses(
+    , &.{.{ .kind = .worker_not_called, .path = "file.ts", .line = 1, .column = 10 }});
+    try test_worker_uses("file.ts",
         \\import type { HandleContext } from "tigerweb-node";
         \\import { esc, worker as w } from "tigerweb-node";
-    , &buffer));
-    try std.testing.expectEqualStrings("1:only", try test_worker_uses(
+    , &.{.{ .kind = .worker_not_called, .path = "file.ts", .line = 2, .column = 15 }});
+    try test_worker_uses("file.ts",
         \\import { jobs as worker } from "tigerweb-node";
-    , &buffer));
+    , &.{.{ .kind = .worker_not_called, .path = "file.ts", .line = 1, .column = 18 }});
     // Another module's `worker`: the name is the SDK's.
-    try std.testing.expectEqualStrings("1:imported,2:imported", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import { worker } from "./jobs.ts";
         \\import { jobs as worker } from "./jobs.ts";
-    , &buffer));
+    , &.{
+        .{
+            .kind = .name_imported_from_other_module,
+            .path = "file.ts",
+            .line = 1,
+            .column = 10,
+        },
+        .{
+            .kind = .name_imported_from_other_module,
+            .path = "file.ts",
+            .line = 2,
+            .column = 18,
+        },
+    });
     // The old form: `worker` as a parameter of handle.
-    try std.testing.expectEqualStrings("2:used", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\// [handle] .create_order
         \\export function handle(ctx: HandleContext, db: WriteDb, worker: Workers): string {
         \\  return "ok";
         \\}
-    , &buffer));
+    , &.{.{
+        .kind = .worker_used_outside_handle,
+        .path = "file.ts",
+        .line = 2,
+        .column = 57,
+        .operation = "create_order",
+    }});
 }
 
 test "worker uses: a member is a field of something else, not the SDK's" {
-    var buffer: [256]u8 = undefined;
     // What the framework hands a failure operation names the worker
     // that failed: `failure.worker`. The SDK's `worker` is never a
     // member, because its module is imported only by name
     // (`sdk_imports_check`).
-    try std.testing.expectEqualStrings("", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import type { HandleContext, WorkerFailure } from "tigerweb-node";
         \\
         \\// [handle] .charge_failed
         \\export function handle(ctx: HandleContext): string {
-        \\  const failure = ctx.body as WorkerFailure;
+        \\  const failure = ctx.data as WorkerFailure;
         \\  if (failure.worker !== "charge_payment") return "ignored";
-        \\  if (ctx.body?.worker === undefined) return "ignored";
-        \\  const named = ctx.body
+        \\  if (ctx.data?.worker === undefined) return "ignored";
+        \\  const named = ctx.data
         \\    .worker;
         \\  return `<p>${failure.worker.charge(1)}</p>` ? "ok" : named;
         \\}
@@ -942,12 +1036,11 @@ test "worker uses: a member is a field of something else, not the SDK's" {
         \\function describe(failure: WorkerFailure): string {
         \\  return failure.worker;
         \\}
-    , &buffer));
+    , &.{});
 }
 
 test "worker uses: a call inside a template literal is refused, not missed" {
-    var buffer: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("5:called", try test_worker_uses(
+    try test_worker_uses("file.ts",
         \\import { worker } from "tigerweb-node";
         \\
         \\// [handle] .create_order
@@ -955,32 +1048,18 @@ test "worker uses: a call inside a template literal is refused, not missed" {
         \\  const note = `it's ${worker.charge_payment(ctx.id)}`;
         \\  return "ok";
         \\}
-    , &buffer));
-}
-
-/// What `worker_uses_check` reports for one Zig file: the number of
-/// errors and the report.
-fn test_worker_uses_zig(content: []const u8, report: *std.ArrayList(u8)) !u32 {
-    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
-    defer free_test_scan(&annotations);
-
-    const scan_errors = try scan_file_content(
-        std.testing.allocator,
-        content,
-        "//",
-        "file.zig",
-        &annotations,
-    );
-    try std.testing.expectEqual(@as(u32, 0), scan_errors);
-    const file: FileRecord = .{ .path = "file.zig", .content = content };
-    return worker_uses_check(file, annotations.items, report.writer());
+    , &.{.{
+        // At the template literal the build does not read.
+        .kind = .worker_call_in_template,
+        .path = "file.ts",
+        .line = 5,
+        .column = 16,
+        .operation = "create_order",
+    }});
 }
 
 test "worker uses: a Zig handler binds the name and calls it in its handle" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    try std.testing.expectEqual(@as(u32, 0), try test_worker_uses_zig(
+    try test_worker_uses("file.zig",
         \\const t = @import("../prelude.zig");
         \\const worker = t.worker;
         \\
@@ -991,15 +1070,11 @@ test "worker uses: a Zig handler binds the name and calls it in its handle" {
         \\    worker.charge_payment(ctx.prefetched.order.id, .{ .amount = 5 });
         \\    return .{ .status = .ok };
         \\}
-    , &report));
-    try std.testing.expectEqualStrings("", report.items);
+    , &.{});
 }
 
 test "worker uses: in a Zig file too, only a handle dispatches, and only by that name" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    try std.testing.expectEqual(@as(u32, 4), try test_worker_uses_zig(
+    try test_worker_uses("file.zig",
         \\const t = @import("../prelude.zig");
         \\const worker = t.worker;
         \\const other = t.worker;
@@ -1016,25 +1091,78 @@ test "worker uses: in a Zig file too, only a handle dispatches, and only by that
         \\    t.worker.charge_payment(1, .{});
         \\    return .{ .status = .ok };
         \\}
-    , &report));
-    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:3:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:6:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:13:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report.items, "file.zig:14:") != null);
+    , &.{
+        .{ .kind = .worker_used_outside_handle, .path = "file.zig", .line = 3, .column = 17 },
+        .{ .kind = .worker_used_outside_handle, .path = "file.zig", .line = 6, .column = 5 },
+        .{
+            .kind = .worker_not_called,
+            .path = "file.zig",
+            .line = 13,
+            .column = 15,
+            .operation = "create_order",
+        },
+        .{
+            .kind = .worker_not_called,
+            .path = "file.zig",
+            .line = 14,
+            .column = 7,
+            .operation = "create_order",
+        },
+    });
 }
 
 // --- scan_file_content tests ---
 
-fn test_scan(content: []const u8) !struct { annotations: std.ArrayList(Annotation), errors: u32 } {
-    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
-    const errors = try scan_file_content(
+const TestScan = struct {
+    annotations: std.ArrayList(Annotation),
+    errors: u32,
+    diagnostics: Diagnostics,
+    files: [1]FileRecord,
+
+    /// The scan refused exactly `expected`.
+    fn expect(result: *const TestScan, expected: []const Expected) !void {
+        try expect_errors(&result.files, &result.diagnostics, expected);
+        try std.testing.expectEqual(result.diagnostics.errors_total, result.errors);
+    }
+
+    /// The scan refused one thing, in its file, under the annotation of
+    /// operation `a`.
+    fn expect_one(result: *const TestScan, error_at: TestScanError) !void {
+        try result.expect(&.{.{
+            .kind = error_at.kind,
+            .path = result.files[0].path,
+            .line = error_at.line,
+            .column = error_at.column,
+            .operation = "a",
+        }});
+    }
+};
+
+const TestScanError = struct { kind: Kind, line: u32, column: u32 };
+
+/// `content` scanned as `test.zig`, the scan's one file.
+fn test_scan(content: []const u8) !TestScan {
+    return test_scan_path(content, "test.zig");
+}
+
+/// `content` scanned as `path`, the scan's one file.
+fn test_scan_path(content: []const u8, path: []const u8) !TestScan {
+    var result: TestScan = .{
+        .annotations = std.ArrayList(Annotation).init(std.testing.allocator),
+        .errors = 0,
+        .diagnostics = .{},
+        .files = .{.{ .path = path, .content = content }},
+    };
+    result.errors = try scan_file_content(
         std.testing.allocator,
+        &result.diagnostics,
+        0,
         content,
         "//",
-        "test.zig",
-        &annotations,
+        path,
+        &result.annotations,
     );
-    return .{ .annotations = annotations, .errors = errors };
+    return result;
 }
 
 fn free_test_scan(result: *std.ArrayList(Annotation)) void {
@@ -1045,6 +1173,156 @@ fn free_test_scan(result: *std.ArrayList(Annotation)) void {
         if (ann.route_match) |rm| rm.deinit(std.testing.allocator);
     }
     result.deinit();
+}
+
+// --- One mistake, one error ---
+
+/// `content` scanned as `src/t.ts`, then checked as a build checks it
+/// across operations (`operations_check`, `live_check`): the scan
+/// refused exactly `expected`, and nothing follows from it.
+fn test_scan_one_error(content: []const u8, expected: TestScanError, operation: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
+
+    _ = try operations_check(
+        arena.allocator(),
+        &result.diagnostics,
+        result.annotations.items,
+        &result.files,
+    );
+    live_check(&result.diagnostics, result.annotations.items, &result.files);
+    try expect_errors(&result.files, &result.diagnostics, &.{.{
+        .kind = expected.kind,
+        .path = "src/t.ts",
+        .line = expected.line,
+        .column = expected.column,
+        .operation = operation,
+    }});
+    try std.testing.expectEqual(@as(u32, 1), result.diagnostics.errors_total);
+}
+
+const test_item_phases =
+    \\
+    \\// [prefetch] .create_item
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .create_item
+    \\export function handle() { return "ok"; }
+    \\
+    \\// [render] .create_item
+    \\export function render() { return ""; }
+    \\
+;
+
+/// The worker's function, exported: the first line of
+/// `test_failed_phases`, which then has its failure operation's phases.
+const test_charge_exported = "export async function charge(ctx) {}\n";
+comptime {
+    assert(std.mem.startsWith(u8, test_failed_phases, test_charge_exported));
+}
+const test_failed_phases =
+    \\export async function charge(ctx) {}
+    \\
+    \\// [prefetch] .charge_failed
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .charge_failed
+    \\export function handle() { return "ok"; }
+    \\
+;
+
+test "scan: a mistyped directive is one error, its annotation still the operation's phase" {
+    // A mistyped `// match`: the [route] is still the operation's, so
+    // it is not also said to have none.
+    try test_scan_one_error(
+        "// [route] .create_item\n// mtach POST /\nexport function route() { return null; }\n" ++
+            test_item_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A live route whose `// match` is mistyped is not also said to have
+    // none.
+    try test_scan_one_error(
+        "// [route] .create_item\n// mtach GET /items\n// live\n" ++
+            "export function route() { return null; }\n" ++ test_item_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A `// match` the build cannot read, under a live route.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match FETCH /items\n// live\n" ++
+            "export function route() { return null; }\n" ++ test_item_phases,
+        .{ .kind = .match_malformed, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A mistyped `// timeout`: the worker is not also said to have none.
+    try test_scan_one_error(
+        "// [worker] .charge\n// tiemout 30s\n// failed .charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "charge",
+    );
+    // A `// failed` that names nothing: the operation it meant is not
+    // said to be a request with no route and no render.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// failed charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .worker_failed_names_nothing, .line = 3, .column = 11 },
+        "charge",
+    );
+    // A mistyped `// failed`, the same.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// fialed .charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .comment_under_annotation, .line = 3, .column = 1 },
+        "charge",
+    );
+    // A mistyped `// every`: the cron is not also said to have none.
+    try test_scan_one_error(
+        "// [cron] .purge\n// evry 1m\n\n// [prefetch] .purge\n" ++
+            "export function prefetch() { return {}; }\n\n// [handle] .purge\n" ++
+            "export function handle() { return \"ok\"; }\n",
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "purge",
+    );
+}
+
+test "scan: a refused declaration is one error, its annotation still the operation's phase" {
+    // Not exported: the [route] is still the operation's.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\nfunction route() { return null; }\n" ++
+            test_item_phases,
+        .{ .kind = .function_not_exported, .line = 3, .column = 10 },
+        "create_item",
+    );
+    // Nothing under it but the next annotation.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\n" ++ test_item_phases,
+        .{ .kind = .annotation_without_function, .line = 1, .column = 4 },
+        "create_item",
+    );
+    // A [render] refused: the [handle]'s statuses are not checked
+    // against a body it does not have, and the operation has its render.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\n" ++
+            "export function route() { return null; }\n" ++
+            "// [prefetch] .create_item\nexport function prefetch() { return {}; }\n" ++
+            "// [handle] .create_item\nexport function handle() { return \"ok\"; }\n" ++
+            "// [render] .create_item\nexport default function () { return \"\"; }\n",
+        .{ .kind = .declaration_not_a_function, .line = 9, .column = 1 },
+        "create_item",
+    );
+    // A [worker] refused: what it names is still checked by its
+    // `// failed`, so its failure operation is not a request.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// failed .charge_failed\n" ++
+            "async function charge(ctx) {}\n" ++ test_failed_phases[test_charge_exported.len..],
+        .{ .kind = .function_not_exported, .line = 4, .column = 16 },
+        "charge",
+    );
 }
 
 test "scan: annotation followed by code" {
@@ -1093,10 +1371,20 @@ test "scan: non-handle without body followed by annotation is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    // Route without body is an error, prefetch with body succeeds.
-    try std.testing.expectEqual(@as(u32, 1), result.errors);
-    try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
-    try std.testing.expectEqual(Phase.prefetch, result.annotations.items[0].phase);
+    // Route without body is an error, registered as refused; prefetch
+    // with body succeeds.
+    try result.expect(&.{.{
+        .kind = .annotation_without_function,
+        .path = "test.zig",
+        .line = 1,
+        .column = 4,
+        .operation = "get_product",
+    }});
+    try std.testing.expectEqual(@as(usize, 2), result.annotations.items.len);
+    try std.testing.expectEqual(Phase.translate, result.annotations.items[0].phase);
+    try std.testing.expect(result.annotations.items[0].binding == .refused);
+    try std.testing.expectEqual(Phase.prefetch, result.annotations.items[1].phase);
+    try std.testing.expect(result.annotations.items[1].binding == .function);
 }
 
 test "scan: all 4 phases with bodyless handle" {
@@ -1472,9 +1760,9 @@ test "render: Zig multi-status with other switches" {
 
 test "sql: SqlStringIterator extracts SQL from TS prefetch" {
     const content =
-        \\export function prefetch(msg) {
+        \\export function prefetch(ctx) {
         \\  return {
-        \\    product: { sql: "SELECT id, name FROM products WHERE id = ?1", params: [msg.id], mode: "one" },
+        \\    product: { sql: "SELECT id, name FROM products WHERE id = ?1", params: [ctx.id], mode: "one" },
         \\  };
         \\}
     ;
@@ -1514,7 +1802,7 @@ test "sql: SqlStringIterator skips non-SQL strings" {
 test "sql: SqlStringIterator scoped to function body" {
     // Two functions — SQL in the second must not be found when scanning the first.
     const content =
-        \\export function prefetch(msg) {
+        \\export function prefetch(ctx) {
         \\  return { x: { sql: "SELECT 1", params: [], mode: "one" } };
         \\}
         \\export function handle(ctx, db) {
@@ -1566,7 +1854,7 @@ test "sql: body_references_sql detects execute calls" {
 
 test "sql: braces inside strings don't break body scoping" {
     const content =
-        \\export function prefetch(msg) {
+        \\export function prefetch(ctx) {
         \\  return { x: { sql: "SELECT json_col FROM t WHERE data = '{}'", params: [], mode: "one" } };
         \\}
         \\export function handle(ctx, db) {
@@ -1646,6 +1934,7 @@ test "registry: a file that cannot be trusted is an error, never an empty regist
         "{ \"a\": 0, \"root\": 1 }", // 0 is not root
         "{ \"root\": 0, \"Create-Item\": 1 }", // not an operation name
         "{ \"root\": 0, \"\": 1 }",
+        "{ \"root\": 0, \"__proto__\": 1 }", // no key of a JavaScript object
     };
     for (invalid) |content| {
         try std.testing.expectError(error.RegistryInvalid, test_registry_parse(content));
@@ -1658,9 +1947,20 @@ fn test_annotation(phase: Phase, operation: []const u8) Annotation {
         .operation = operation,
         .file = "t.ts",
         .line = 1,
+        .file_index = 0,
+        .span = test_span,
         .binding = test_bound,
     };
 }
+
+/// What a worker names, where no diagnostic is read from.
+fn test_target(worker: []const u8, operation: []const u8, failure: bool) WorkerTarget {
+    return .{ .worker = worker, .operation = operation, .failure = failure, .site = test_span };
+}
+
+/// The text of a test's annotation that no diagnostic is read from: the
+/// first byte of any file.
+const test_span: Span = .{ .start = 0, .end = 1 };
 
 /// A function bound under a test's annotation that no check reads: its
 /// spans are empty, at the start of any file.
@@ -1673,17 +1973,23 @@ const test_bound: annotation_binding.Binding = .{ .function = .{
     .body_kind = .block,
 } };
 
+/// `registry_assign`, which refuses nothing: an operation it refuses is
+/// `test_registry_assign_refused`'s.
 fn test_registry_assign(
     registry: *std.ArrayList(OperationEntry),
     annotations: []const Annotation,
 ) !u32 {
-    return registry_assign(
+    var diagnostics: Diagnostics = .{};
+    const added = try registry_assign(
         registry.allocator,
+        &diagnostics,
         registry,
         annotations,
         std.io.null_writer,
         std.io.null_writer,
     );
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
+    return added;
 }
 
 test "registry: new operations are numbered by name, not by scan order" {
@@ -1759,12 +2065,43 @@ test "registry: an operation past the last number is an error, not a wrapped num
     );
     try std.testing.expectEqual(@as(usize, 2), registry.items.len);
 
-    const bad_name = [_]Annotation{test_annotation(.execute, "Bad-Name")};
+    // A name that is not an operation's is refused at its annotation,
+    // by the rule it breaks.
     registry.items[1].value = 1;
-    try std.testing.expectError(
-        error.RegistryInvalid,
-        test_registry_assign(&registry, &bad_name),
-    );
+    const long = "a" ** (build_diagnostic.operation_name_size_max + 1);
+    for ([_]struct { name: []const u8, kind: Kind }{
+        .{ .name = "BadName", .kind = .operation_name_uppercase },
+        .{ .name = "1st_order", .kind = .operation_name_starts_with_digit },
+        .{ .name = long, .kind = .operation_name_too_long },
+        .{ .name = "__proto__", .kind = .operation_name_reserved },
+        // Of two rules, the first: its length, then its first digit.
+        .{ .name = "1" ++ long, .kind = .operation_name_too_long },
+        .{ .name = "1St", .kind = .operation_name_starts_with_digit },
+    }) |case| {
+        const content = try std.fmt.allocPrint(arena.allocator(), "// [handle] .{s}\n", .{
+            case.name,
+        });
+        const files = [_]FileRecord{.{ .path = "t.ts", .content = content }};
+        var bad_name = [_]Annotation{test_annotation(.execute, case.name)};
+        bad_name[0].span = Span.of(content, content[3 .. content.len - 1]);
+        var diagnostics: Diagnostics = .{};
+        try std.testing.expectError(error.RegistryInvalid, registry_assign(
+            registry.allocator,
+            &diagnostics,
+            &registry,
+            &bad_name,
+            std.io.null_writer,
+            std.io.null_writer,
+        ));
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = case.kind,
+            .path = "t.ts",
+            .line = 1,
+            .column = 4,
+            .operation = case.name,
+        }});
+    }
+    try std.testing.expectEqual(@as(?Kind, null), scanner.operation_name_kind("place_order"));
 }
 
 // --- Which operations write ---
@@ -1876,7 +2213,12 @@ test "registry_derive_mutations: root, body-less, worker, submitted and unscanne
     annotations[4].file = "sent.ts";
     annotations[4].binding = .{ .function = test_function(files[2].content, 1) };
     const targets = [_]WorkerTarget{
-        .{ .worker = "send_email", .operation = "email_sent", .failure = false },
+        .{
+            .worker = "send_email",
+            .operation = "email_sent",
+            .failure = false,
+            .site = test_span,
+        },
     };
 
     registry_derive_mutations(&registry, &annotations, &files, &targets);
@@ -1934,20 +2276,23 @@ test "handlers table: what the scanner writes is the fixture's table" {
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    var report = std.ArrayList(u8).init(arena);
-    const writer = report.writer();
+    var diagnostics: Diagnostics = .{};
+    var files: [test_binding_sources.len]FileRecord = undefined;
     var annotations = std.ArrayList(Annotation).init(arena);
-    for (test_binding_sources) |source| {
+    for (test_binding_sources, &files, 0..) |source, *file, index| {
+        file.* = .{ .path = source.path, .content = source.content };
         const errors = try scanner.file_scan(
             arena,
-            writer.any(),
+            &diagnostics,
+            @intCast(index),
             source.content,
             source.path,
             &annotations,
         );
         try std.testing.expectEqual(@as(u32, 0), errors);
     }
-    try std.testing.expectEqualStrings("", report.items);
+    try expect_errors(&files, &diagnostics, &.{});
+    try expect_warnings(&files, &diagnostics, &.{});
     try std.testing.expectEqual(@as(usize, 12), annotations.items.len);
 
     // As `prelude.zig`'s `Operation`: `root` runs in the sidecar.
@@ -2047,8 +2392,17 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
         .{ .operation = "get_item", .statuses = a },
         .{ .operation = "archive_item", .statuses = b },
     };
-    var statuses = try statuses_collect(std.testing.allocator, &op_statuses, std.io.null_writer);
+    var diagnostics: Diagnostics = .{};
+    var statuses = try statuses_collect(
+        std.testing.allocator,
+        &diagnostics,
+        &.{},
+        &.{},
+        &op_statuses,
+    );
     defer statuses.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
 
     const expected = [_][]const u8{ "ok", "storage_error", "archived", "not_found" };
     try std.testing.expectEqual(expected.len, statuses.items.len);
@@ -2057,20 +2411,114 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
     }
 
     // No handlers at all: the framework's statuses still exist.
-    var none = try statuses_collect(std.testing.allocator, &.{}, std.io.null_writer);
+    var none = try statuses_collect(std.testing.allocator, &diagnostics, &.{}, &.{}, &.{});
     defer none.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
 
     try std.testing.expectEqual(statuses_framework.len, none.items.len);
 }
 
-test "statuses_collect: a status that cannot be an enum field is an error" {
-    var a = StatusSet{};
-    a.add("Not Found");
-    const op_statuses = [_]OperationStatuses{.{ .operation = "get_item", .statuses = a }};
-    try std.testing.expectError(
-        error.StatusInvalid,
-        statuses_collect(std.testing.allocator, &op_statuses, std.io.null_writer),
+test "statuses_collect: a status that cannot be an enum field is an error, at its name" {
+    const content =
+        \\// [handle] .get_item
+        \\export function handle(ctx, db) {
+        \\  return "1st_try";
+        \\  return "SoldOut";
+        \\}
+        \\
+    ;
+    const files = [_]FileRecord{.{ .path = "t.ts", .content = content }};
+    var handle = test_annotation(.execute, "get_item");
+    handle.span = Span.of(content, content[3..std.mem.indexOfScalar(u8, content, '\n').?]);
+    handle.binding = .{ .function = test_function(content, 2) };
+    const op_statuses = [_]OperationStatuses{.{
+        .operation = "get_item",
+        .statuses = extract_statuses_from_handle(
+            handle.binding.function.body.text(content),
+            ts_status_patterns,
+        ),
+    }};
+    var diagnostics: Diagnostics = .{};
+    var statuses = try statuses_collect(
+        std.testing.allocator,
+        &diagnostics,
+        &.{handle},
+        &files,
+        &op_statuses,
     );
+    defer statuses.deinit();
+
+    // Refused at the status's name in the [handle], under its annotation.
+    try expect_errors(&files, &diagnostics, &.{ .{
+        .kind = .status_name_invalid,
+        .path = "t.ts",
+        .line = 3,
+        .column = 11,
+        .operation = "get_item",
+    }, .{
+        .kind = .status_name_invalid,
+        .path = "t.ts",
+        .line = 4,
+        .column = 11,
+        .operation = "get_item",
+    } });
+}
+
+test "statuses_collect: the status past the limit is an error, at its name" {
+    // Statuses `s0` .. `s253`, each returned by a handle of its own: a
+    // status is a byte numbered from 1, so 253 with the framework's two
+    // is the most, and the 254th passes it.
+    const statuses_max = std.math.maxInt(u8);
+    const count = statuses_max - statuses_framework.len + 1;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const allocator = arena.allocator();
+    var files: [count]FileRecord = undefined;
+    var annotations: [count]Annotation = undefined;
+    var op_statuses: [count]OperationStatuses = undefined;
+    for (0..count) |index| {
+        const operation = try std.fmt.allocPrint(allocator, "op{d}", .{index});
+        const content = try std.fmt.allocPrint(
+            allocator,
+            "// [handle] .{s}\nexport function handle(ctx, db) {{\n  return \"s{d}\";\n}}\n",
+            .{ operation, index },
+        );
+        const path = try std.fmt.allocPrint(allocator, "s{d}.ts", .{index});
+        files[index] = .{ .path = path, .content = content };
+        var handle = test_annotation(.execute, operation);
+        handle.file = files[index].path;
+        handle.file_index = @intCast(index);
+        handle.span = Span.of(content, content[3..std.mem.indexOfScalar(u8, content, '\n').?]);
+        handle.binding = .{ .function = test_function(content, 2) };
+        annotations[index] = handle;
+        op_statuses[index] = .{
+            .operation = operation,
+            .statuses = extract_statuses_from_handle(
+                handle.binding.function.body.text(content),
+                ts_status_patterns,
+            ),
+        };
+    }
+    var diagnostics: Diagnostics = .{};
+    var statuses = try statuses_collect(
+        std.testing.allocator,
+        &diagnostics,
+        &annotations,
+        &files,
+        &op_statuses,
+    );
+    defer statuses.deinit();
+
+    const last = std.fmt.comptimePrint("s{d}.ts", .{count - 1});
+    try expect_errors(&files, &diagnostics, &.{.{
+        .kind = .statuses_too_many,
+        .path = last,
+        .line = 3,
+        .column = 11,
+        .operation = std.fmt.comptimePrint("op{d}", .{count - 1}),
+    }});
 }
 
 // --- Route table ---
@@ -2082,7 +2530,7 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
         .method = .get,
         .pattern = "/items",
         .query_params = .{},
-        .line = 1,
+        .span = test_span,
     };
     var get_item = test_annotation(.translate, "get_item");
     get_item.file = "src/handlers/get_item.zig";
@@ -2090,7 +2538,7 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
         .method = .get,
         .pattern = "/items/:id",
         .query_params = .{},
-        .line = 1,
+        .span = test_span,
     };
 
     var text = std.ArrayList(u8).init(std.testing.allocator);
@@ -2186,7 +2634,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     // The SQL is a template literal: no string literal to extract.
     const templated =
         \\{
-        \\  const ids = msg.body.items.map(it => it.product_id);
+        \\  const ids = ctx.data.items.map(it => it.product_id);
         \\  return { products: db.queryAll(`SELECT id FROM products WHERE id IN (${ids})`, ...ids) };
         \\}
     ;
@@ -2202,7 +2650,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
     // A literal with parameters the scanner knows: one trip.
     const literal =
         \\{
-        \\  const product = db.query("SELECT id FROM products WHERE id = ?1", msg.id);
+        \\  const product = db.query("SELECT id FROM products WHERE id = ?1", ctx.id);
         \\  return { product };
         \\}
     ;
@@ -2221,21 +2669,21 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         .two_trips);
 
     // An arrow that is the object it returns: the same, one trip.
-    const arrow = " product: db.query(\"SELECT id FROM products WHERE id = ?1\", msg.id) }";
+    const arrow = " product: db.query(\"SELECT id FROM products WHERE id = ?1\", ctx.id) }";
     const plan_arrow = try test_plan(arena.allocator(), arrow, true, true);
     try std.testing.expectEqual(@as(usize, 1), plan_arrow.one_trip.len);
     try std.testing.expectEqualStrings("product", plan_arrow.one_trip[0].key);
     try std.testing.expect(plan_arrow.one_trip[0].params[0].source == .id);
 }
 
-test "prefetch_plan: msg.now as it is runs in one trip; arithmetic on it takes two" {
+test "prefetch_plan: ctx.now as it is runs in one trip; arithmetic on it takes two" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
     // The operation's time, given as it is: the server writes it.
     const as_is =
         \\{
-        \\  return { due: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", msg.now) };
+        \\  return { due: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", ctx.now) };
         \\}
     ;
     const plan = try test_plan(arena.allocator(), as_is, false, true);
@@ -2257,7 +2705,7 @@ test "prefetch_plan: msg.now as it is runs in one trip; arithmetic on it takes t
     const computed =
         \\{
         \\  return {
-        \\    old: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", msg.now - 86_400_000),
+        \\    old: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", ctx.now - 86_400_000),
         \\  };
         \\}
     ;
@@ -2265,7 +2713,7 @@ test "prefetch_plan: msg.now as it is runs in one trip; arithmetic on it takes t
         .two_trips);
 }
 
-test "prefetch_plan: msg.visitor and msg.user as they are run in one trip" {
+test "prefetch_plan: ctx.visitor and ctx.user as they are run in one trip" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -2273,8 +2721,8 @@ test "prefetch_plan: msg.visitor and msg.user as they are run in one trip" {
     const as_is =
         \\{
         \\  return {
-        \\    seen: db.query("SELECT 1 FROM visits WHERE visitor = ?1", msg.visitor),
-        \\    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+        \\    seen: db.query("SELECT 1 FROM visits WHERE visitor = ?1", ctx.visitor),
+        \\    account: db.query("SELECT email FROM users WHERE user_id = ?1", ctx.user),
         \\  };
         \\}
     ;
@@ -2296,7 +2744,7 @@ test "prefetch_plan: msg.visitor and msg.user as they are run in one trip" {
     // Anything made from them is the sidecar's to compute: two trips.
     const computed =
         \\{
-        \\  return { account: db.query("SELECT 1 FROM users WHERE user_id = ?1", msg.user + "") };
+        \\  return { account: db.query("SELECT 1 FROM users WHERE user_id = ?1", ctx.user + "") };
         \\}
     ;
     try std.testing.expect(try test_plan(arena.allocator(), computed, false, true) ==
@@ -2314,17 +2762,17 @@ test "prefetch_plan: two trips says why" {
         .{ .found_sql = true, .reason = .loop, .body = 
         \\{
         \\  const rows = {};
-        \\  for (const id of msg.body.ids) rows[id] = db.query("SELECT id FROM t WHERE id = ?1", id);
+        \\  for (const id of ctx.data.ids) rows[id] = db.query("SELECT id FROM t WHERE id = ?1", id);
         \\  return rows;
         \\}
         },
         .{ .found_sql = false, .reason = .sql_built, .body = 
-        \\{ return { rows: db.queryAll(`SELECT id FROM t WHERE id IN (${msg.body.ids})`) }; }
+        \\{ return { rows: db.queryAll(`SELECT id FROM t WHERE id IN (${ctx.data.ids})`) }; }
         },
         .{ .found_sql = true, .reason = .sql_built, .body = 
         \\{
         \\  const sql = "SELECT id FROM t WHERE kind = ?1";
-        \\  return { rows: db.queryAll(names[msg.body.kind], "users") };
+        \\  return { rows: db.queryAll(names[ctx.data.kind], "users") };
         \\}
         },
         .{ .found_sql = true, .reason = .queries_many, .body = 
@@ -2340,7 +2788,7 @@ test "prefetch_plan: two trips says why" {
         },
         .{ .found_sql = true, .reason = .returned_object, .body = 
         \\{
-        \\  const rows = db.queryAll("SELECT id FROM t WHERE id = ?1", msg.id);
+        \\  const rows = db.queryAll("SELECT id FROM t WHERE id = ?1", ctx.id);
         \\  return rows;
         \\}
         },
@@ -2383,10 +2831,10 @@ test "prefetch_plan: a comment does not change how a request runs" {
         \\  return {
         \\    // The order, if it is the visitor's.
         \\    order: db.query("SELECT id FROM orders WHERE id = ?1 AND visitor = ?2",
-        \\      msg.id, // its id
-        \\      /* who asks */ msg.visitor),
+        \\      ctx.id, // its id
+        \\      /* who asks */ ctx.visitor),
         \\    /* and its lines, return { x } */ lines: db.queryAll(
-        \\      "SELECT id FROM lines WHERE order_id = ?1", msg.id), // all of them
+        \\      "SELECT id FROM lines WHERE order_id = ?1", ctx.id), // all of them
         \\  }; // done, for now
         \\}
     ;
@@ -2409,9 +2857,9 @@ test "prefetch_plan: a comment does not change how a request runs" {
         \\{
         \\  return {
         \\    order: db.query("SELECT id FROM orders WHERE id = ?1 AND visitor = ?2",
-        \\      msg.id,
-        \\      msg.visitor),
-        \\    lines: db.queryAll("SELECT id FROM lines WHERE order_id = ?1", msg.id),
+        \\      ctx.id,
+        \\      ctx.visitor),
+        \\    lines: db.queryAll("SELECT id FROM lines WHERE order_id = ?1", ctx.id),
         \\  };
         \\}
     ;
@@ -2426,7 +2874,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
     // A comment opener inside a string is text, and a real loop is
     // still a loop.
     const in_string =
-        \\{ return { page: db.query("SELECT id FROM pages WHERE url = 'http://x' AND id = ?1", msg.id) }; }
+        \\{ return { page: db.query("SELECT id FROM pages WHERE url = 'http://x' AND id = ?1", ctx.id) }; }
     ;
     const plan_string = try test_plan(arena.allocator(), in_string, false, true);
     try std.testing.expectEqualStrings(
@@ -2436,7 +2884,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
     const looped =
         \\{
         \\  // one query per id
-        \\  for (const id of msg.body.ids) db.query("SELECT id FROM t WHERE id = ?1", id);
+        \\  for (const id of ctx.data.ids) db.query("SELECT id FROM t WHERE id = ?1", id);
         \\  return {};
         \\}
     ;
@@ -2489,13 +2937,14 @@ test "project_zig_text: the project file is as zig fmt writes it" {
 
     const arena = arena_state.allocator();
     var annotations = std.ArrayList(Annotation).init(arena);
-    const errors = try scan_file_content(arena,
+    var diagnostics: Diagnostics = .{};
+    const errors = try scan_file_content(arena, &diagnostics, 0,
         \\// [route] .get_item
         \\// match GET /items/:id
         \\// live
         \\export function route(req) { return { id: req.params.id }; }
         \\// [prefetch] .get_item
-        \\export function prefetch(msg, db) { return {}; }
+        \\export function prefetch(ctx, db) { return {}; }
         \\// [handle] .get_item
         \\export function handle(ctx) { return "ok"; }
         \\// [render] .get_item
@@ -2521,21 +2970,21 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         \\  operation.charged(ctx.id, {});
         \\}
         \\// [prefetch] .charge_failed
-        \\export function prefetch(msg, db) { return {}; }
+        \\export function prefetch(ctx, db) { return {}; }
         \\// [handle] .charge_failed
         \\export function handle(ctx, db) { return "ok"; }
         \\// [prefetch] .charged
-        \\export function prefetch(msg, db) { return {}; }
+        \\export function prefetch(ctx, db) { return {}; }
         \\// [handle] .charged
         \\export function handle(ctx, db) { return "ok"; }
         \\// [prefetch] .refunded
-        \\export function prefetch(msg, db) { return {}; }
+        \\export function prefetch(ctx, db) { return {}; }
         \\// [handle] .refunded
         \\export function handle(ctx, db) { return "ok"; }
         \\// [cron] .purge
         \\// every 1m
         \\// [prefetch] .purge
-        \\export function prefetch(msg, db) { return {}; }
+        \\export function prefetch(ctx, db) { return {}; }
         \\// [handle] .purge
         \\export function handle(ctx, db) { return "ok"; }
         \\
@@ -2544,11 +2993,11 @@ test "project_zig_text: the project file is as zig fmt writes it" {
     // As `worker_targets` reads them: each worker's failure, then the
     // operations its body names, in the order it names them.
     const targets = [_]WorkerTarget{
-        .{ .worker = "charge", .operation = "charge_failed", .failure = true },
-        .{ .worker = "charge", .operation = "charged", .failure = false },
-        .{ .worker = "refund", .operation = "charge_failed", .failure = true },
-        .{ .worker = "refund", .operation = "refunded", .failure = false },
-        .{ .worker = "refund", .operation = "charged", .failure = false },
+        test_target("charge", "charge_failed", true),
+        test_target("charge", "charged", false),
+        test_target("refund", "charge_failed", true),
+        test_target("refund", "refunded", false),
+        test_target("refund", "charged", false),
     };
 
     // A query with each number of parameters the server takes, and one
@@ -2717,11 +3166,20 @@ test "build digest: a bound function renamed changes the manifest and not the pr
         const content = try std.mem.concat(arena, u8, &.{
             "// [route] .get_item\n// match GET /items/:id\n",
             route_source,
-            "// [prefetch] .get_item\nexport function prefetch(msg, db) { return {}; }\n",
+            "// [prefetch] .get_item\nexport function prefetch(ctx, db) { return {}; }\n",
             "// [handle] .get_item\nexport function handle(ctx) { return \"ok\"; }\n",
             "// [render] .get_item\nexport function render(ctx) { return \"\"; }\n",
         });
-        const errors = try scan_file_content(arena, content, "//", "h/items.ts", &annotations);
+        var diagnostics: Diagnostics = .{};
+        const errors = try scan_file_content(
+            arena,
+            &diagnostics,
+            0,
+            content,
+            "//",
+            "h/items.ts",
+            &annotations,
+        );
         try std.testing.expectEqual(@as(u32, 0), errors);
         project_text.* = try scanner.project_zig_text(
             arena,
@@ -2767,19 +3225,19 @@ test "route trace: the shapes the example app's routes take" {
     const expectEqualStrings = std.testing.expectEqualStrings;
     const expect = std.testing.expect;
 
-    // The id is the path's; no body returned.
+    // The id is the path's; no data returned.
     const by_path = test_route_trace(arena,
         \\  return { id: req.params.id };
     , "/products/:id");
     try expectEqualStrings("id", by_path.id.path_param);
-    try expect(by_path.body == .request);
+    try expect(by_path.body.fields.len == 0);
 
-    // Nothing returned: the zero id, the request's own body.
+    // Nothing returned: the zero id, and no data: `ctx.data` is `{}`,
+    // never the request's body, so no field of it is the request's.
     const nothing = test_route_trace(arena, "  return {};", "/products");
     try expect(nothing.id == .zero_id);
-    try expect(nothing.body == .request);
-    try expectEqualStrings("name", nothing.field("name").body_field.field);
-    try expect(nothing.field("name").body_field.absent == .null_value);
+    try expect(nothing.body.fields.len == 0);
+    try expect(nothing.field("name") == .unknown);
 
     // The id is in the body, zero when absent; a guard returns null.
     const by_body = test_route_trace(arena,
@@ -2789,7 +3247,7 @@ test "route trace: the shapes the example app's routes take" {
         \\  const id = String(parsed.id || "0".repeat(32));
         \\  return {
         \\    id,
-        \\    body: {
+        \\    data: {
         \\      id, name,
         \\      price_cents: Number(parsed.price_cents ?? 0),
         \\    },
@@ -2806,11 +3264,18 @@ test "route trace: the shapes the example app's routes take" {
 
     // A body field that is another path parameter, and a constant id.
     const by_sub = test_route_trace(arena,
-        \\  return { id: "0".repeat(32), body: { target_id: req.params.sub_id, quantity } };
+        \\  return { id: "0".repeat(32), data: { target_id: req.params.sub_id, quantity } };
     , "/products/:id/transfer-inventory/:sub_id");
     try expect(by_sub.id == .zero_id);
     try expectEqualStrings("sub_id", by_sub.field("target_id").path_param);
     try expect(by_sub.field("quantity") == .unknown);
+
+    // `body`, the key's name before `data`, is not read as it.
+    const old_key = test_route_trace(arena,
+        \\  return { id: req.params.id, body: { target_id: req.params.id } };
+    , "/products/:id");
+    try expect(old_key.body.fields.len == 0);
+    try expect(old_key.field("target_id") == .unknown);
 }
 
 test "route trace: a shape that is not followed is unknown, never guessed" {
@@ -2837,7 +3302,7 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
     // A query parameter is not a path parameter.
     const query = test_route_trace(arena,
         \\  const q = req.params.q || "";
-        \\  return { id: "0".repeat(32), body: { query: q } };
+        \\  return { id: "0".repeat(32), data: { query: q } };
     , "/products");
     try expect(query.field("query") == .unknown);
 
@@ -2859,7 +3324,7 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
     // The body is not an object literal.
     const opaque_body = test_route_trace(arena,
         \\  const parsed = JSON.parse(req.body || "{}");
-        \\  return { id: req.params.id, body: parsed };
+        \\  return { id: req.params.id, data: parsed };
     , "/products/:id");
     try expect(opaque_body.body == .unknown);
 
@@ -2934,7 +3399,7 @@ test "route_request_name: the route function's own name for the request" {
 
 // --- What a sidecar handler's prefetch may be ---
 
-const test_prefetch_header = "export function prefetch(msg: PrefetchMessage, db: PrefetchDb) ";
+const test_prefetch_header = "export function prefetch(ctx: PrefetchContext, db: PrefetchDb) ";
 
 var test_prefetch_keys_buffer: [512]u8 = undefined;
 
@@ -2949,13 +3414,13 @@ fn test_prefetch_keys(body: []const u8) PrefetchContractError![]const u8 {
 
 test "prefetch_declared: queries are named in the order they are made" {
     try std.testing.expectEqualStrings("order:query ", try test_prefetch_keys(
-        \\  return { order: db.query("SELECT id, total FROM orders WHERE id = ?1", msg.id) };
+        \\  return { order: db.query("SELECT id, total FROM orders WHERE id = ?1", ctx.id) };
     ));
     const three = "source:query target:query all:query_all ";
     try std.testing.expectEqualStrings(three, try test_prefetch_keys(
-        \\  const like = `%${msg.body.q}%`; // db.query( in a comment is no query
+        \\  const like = `%${ctx.data.q}%`; // db.query( in a comment is no query
         \\  return {
-        \\    source: db.query("SELECT a, b FROM t WHERE x IN (?1, ?2)", msg.id, like),
+        \\    source: db.query("SELECT a, b FROM t WHERE x IN (?1, ?2)", ctx.id, like),
         \\    /* target: the other one */
         \\    target: db.query("SELECT ')' FROM t"),
         \\    all: db.queryAll("SELECT id FROM t LIMIT ?1", 50),
@@ -2977,9 +3442,9 @@ test "prefetch_declared: queries are named in the order they are made" {
 }
 
 test "prefetch_declared: an arrow that is the object it returns" {
-    const header = "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => (";
+    const header = "export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => (";
     const declared = try prefetch_declared(header,
-        \\ order: db.query("SELECT id FROM orders WHERE id = ?1", msg.id),
+        \\ order: db.query("SELECT id FROM orders WHERE id = ?1", ctx.id),
         \\  items: db.queryAll("SELECT id FROM items") }
     , "//");
     try std.testing.expectEqual(@as(u8, 2), declared.count);
@@ -2994,31 +3459,72 @@ test "prefetch_declared: an arrow that is the object it returns" {
         "//",
     ));
     try std.testing.expectError(error.Async, prefetch_declared(
-        "export const prefetch = async (msg, db) => (",
+        "export const prefetch = async (ctx, db) => (",
         " a: db.query(\"SELECT 1\") }",
         "//",
     ));
 }
 
+test "prefetch parameters: `ctx` then `db`, or fewer; any other name is refused" {
+    const named = [_][]const u8{
+        "export function prefetch(ctx: PrefetchContext, db: PrefetchDb) ",
+        "export function prefetch(ctx, db): Record<string, PrefetchQuery> ",
+        "export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => (",
+        "export const prefetch = async (ctx, db) => (",
+        "export function prefetch(\n  ctx: PrefetchContext,\n  db: PrefetchDb,\n) ",
+        "export function prefetch(ctx: Record<string, unknown>, db) ",
+        "export function prefetch(ctx: { id: string, now: number }, db: PrefetchDb) ",
+        "export function prefetch(ctx: (a: number, b: number) => void, db) ",
+        "export function prefetch(ctx) ",
+        "export function prefetch() ",
+        "export const prefetch = ctx => (",
+        "export const prefetch = async ctx => (",
+    };
+    for (named) |header| {
+        try std.testing.expect(body_checks.prefetch_parameter_misnamed(header) == null);
+    }
+
+    // The old names, another name, an underscore, a pattern, a rest, a
+    // third parameter and the two swapped: the place is the parameter.
+    const function = "export function prefetch";
+    try test_misnamed(function ++ "(msg: Message, db: PrefetchDb) ", "msg: Message");
+    try test_misnamed(function ++ "(_msg, _db) ", "_msg");
+    try test_misnamed(function ++ "(ctx, _db) ", "_db");
+    try test_misnamed(function ++ "(context, db) ", "context");
+    try test_misnamed(function ++ "({ id }: PrefetchContext, db) ", "{ id }: PrefetchContext");
+    try test_misnamed(function ++ "(ctx, ...rest) ", "...rest");
+    try test_misnamed(function ++ "(ctx, db, extra) ", "extra");
+    try test_misnamed(function ++ "(db, ctx) ", "db");
+    try test_misnamed(function ++ "(ctx: Record<string, unknown>, d) ", "d");
+    try test_misnamed(function ++ "(, db) ", ",");
+    try test_misnamed("export const prefetch = (msg, db) => (", "msg");
+    try test_misnamed("export const prefetch = msg => (", "msg");
+}
+
+fn test_misnamed(header: []const u8, at: []const u8) !void {
+    const span = body_checks.prefetch_parameter_misnamed(header) orelse return error.NotRefused;
+    try std.testing.expectEqualStrings(at, header[span.start..span.end]);
+}
+
 test "prefetch_declared: async, and every other way to wait, is refused" {
     const body = "  return { a: db.query(\"SELECT 1\") };";
     try std.testing.expectError(error.Async, prefetch_declared(
-        "export async function prefetch(msg: PrefetchMessage, db: PrefetchDb) ",
+        "export async function prefetch(ctx: PrefetchContext, db: PrefetchDb) ",
         body,
         "//",
     ));
     try std.testing.expectError(error.Async, prefetch_declared(
-        "export const prefetch = async (msg: PrefetchMessage, db: PrefetchDb) => ",
+        "export const prefetch = async (ctx: PrefetchContext, db: PrefetchDb) => ",
         body,
         "//",
     ));
     try std.testing.expectError(error.Async, prefetch_declared(
-        "export function prefetch(msg: Msg, db: Db): Promise<unknown> ",
+        "export function prefetch(ctx: Msg, db: Db): Promise<unknown> ",
         body,
         "//",
     ));
     // The word in a comment above the function is not the keyword.
-    _ = try prefetch_declared("// not async\nexport function prefetch(msg, db) ", body, "//");
+    _ = try prefetch_declared("// not async\nexport function prefetch(ctx, db) ", body, "//");
 
     try std.testing.expectError(error.Waits, test_prefetch_keys(
         \\  const a = await db.query("SELECT 1");
@@ -3047,7 +3553,7 @@ test "prefetch_declared: an arrow's header ends at its `=>`" {
     // function, an async worker.
     const content =
         \\// [prefetch] .charge
-        \\export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => none;
+        \\export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => none;
         \\
         \\// [worker] .charge
         \\export async function charge(ctx: WorkerContext): Promise<unknown> {
@@ -3059,7 +3565,7 @@ test "prefetch_declared: an arrow's header ends at its `=>`" {
     const declared = try prefetch_declared(header, bound.body.text(content), "//");
     try std.testing.expectEqual(@as(u8, 0), declared.count);
     try std.testing.expectEqualStrings(
-        "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ",
+        "export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => ",
         header,
     );
     try std.testing.expectEqualStrings("none", bound.body.text(content));
@@ -3103,7 +3609,7 @@ test "prefetch_declared: what is returned is the queries, each once, in order" {
         "  db.query(\"SELECT 1\");",
     ));
     try std.testing.expectError(error.ReturnsMore, test_prefetch_keys(
-        \\  if (!msg.id) return {};
+        \\  if (!ctx.id) return {};
         \\  return { a: db.query("SELECT 1") };
     ));
 
@@ -3158,14 +3664,17 @@ test "declaration_async: an async route, handle or render is refused" {
     try std.testing.expect(!declaration_async(bound, "//"));
 }
 
-test "synchronous_message: says what to do instead" {
+test "synchronous_kind: one kind per phase, each saying what to do instead" {
+    try std.testing.expectEqual(build_diagnostic.Kind.route_async, synchronous_kind(.translate));
+    try std.testing.expectEqual(build_diagnostic.Kind.handle_async, synchronous_kind(.execute));
+    try std.testing.expectEqual(build_diagnostic.Kind.render_async, synchronous_kind(.render));
     for ([_]Phase{ .translate, .execute, .render }) |phase| {
-        const message = synchronous_message(phase);
-        try std.testing.expect(std.mem.startsWith(u8, message, "must not be async"));
-        try std.testing.expect(std.mem.indexOf(u8, message, "remove `async`") != null);
+        const text = build_diagnostic.text_of(synchronous_kind(phase));
+        try std.testing.expectEqualStrings("async", text.label);
+        try std.testing.expect(std.mem.indexOf(u8, text.help, "remove `async`") != null);
     }
-    const handle = synchronous_message(.execute);
-    try std.testing.expect(std.mem.indexOf(u8, handle, "belongs in a worker") != null);
+    const handle = build_diagnostic.text_of(synchronous_kind(.execute));
+    try std.testing.expect(std.mem.indexOf(u8, handle.help, "belongs in a [worker]") != null);
 }
 
 // --- What a sidecar handler may not call ---
@@ -3183,21 +3692,28 @@ fn test_nondeterministic(body: []const u8, buffer: []u8) ![]const u8 {
     return stream.getWritten();
 }
 
-/// What `nondeterminism_check` reports for one TypeScript file.
-fn test_nondeterminism_check(content: []const u8, report: *std.ArrayList(u8)) !u32 {
+/// `nondeterminism_check` refuses exactly `expected` in one TypeScript
+/// file, `file.ts`, which scans with no error.
+fn test_nondeterminism_check(content: []const u8, expected: []const Expected) !void {
     var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
     defer free_test_scan(&annotations);
 
-    const scan_errors = try scan_file_content(
+    var scanned: Diagnostics = .{};
+    _ = try scan_file_content(
         std.testing.allocator,
+        &scanned,
+        0,
         content,
         "//",
         "file.ts",
         &annotations,
     );
-    try std.testing.expectEqual(@as(u32, 0), scan_errors);
-    const file: FileRecord = .{ .path = "file.ts", .content = content };
-    return nondeterminism_check(file, annotations.items, report.writer());
+    const files = [_]FileRecord{.{ .path = "file.ts", .content = content }};
+    try expect_errors(&files, &scanned, &.{});
+
+    var diagnostics: Diagnostics = .{};
+    nondeterminism_check(&diagnostics, 0, files[0], annotations.items);
+    try expect_errors(&files, &diagnostics, expected);
 }
 
 test "nondeterminism: each form is refused, whitespace between its parts" {
@@ -3235,7 +3751,7 @@ test "nondeterminism: each form is refused, whitespace between its parts" {
 
 test "nondeterminism: what only looks like a form is not one" {
     const accepted = [_][]const u8{
-        "const q = prefetch(msg);",
+        "const q = prefetch(ctx);",
         "const o = fetchOrder(1); const f = refetch(2); const s = mySetTimeout(f);",
         "const o = order.fetch(1); const p = api . fetch(2);",
         "const d = new Date(ctx.now); const e = new Date(row.created_at * 1000);",
@@ -3282,19 +3798,16 @@ test "nondeterminism: a template's `${...}` parts are code" {
     ));
 }
 
-test "nondeterminism: refused in a handle and a render, with what to use instead" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    const errors = try test_nondeterminism_check(
+test "nondeterminism: refused in a handle and a render, at what it calls" {
+    try test_nondeterminism_check(
         \\// [route] .a
         \\export function route(req) {
         \\  return { id: crypto.randomUUID() };
         \\}
         \\// [prefetch] .a
-        \\export function prefetch(msg) {
+        \\export function prefetch(ctx) {
         \\  setTimeout(f, 1);
-        \\  return { a: db.query("SELECT 1 WHERE x = ?1", msg.id) };
+        \\  return { a: db.query("SELECT 1 WHERE x = ?1", ctx.id) };
         \\}
         \\// [handle] .a
         \\export function handle(ctx, db) {
@@ -3305,28 +3818,49 @@ test "nondeterminism: refused in a handle and a render, with what to use instead
         \\export function render(ctx) {
         \\  return `<p>${new Date()}</p><p>${fetch(ctx.id)}</p>`;
         \\}
-    , &report);
-    try std.testing.expectEqual(@as(u32, 5), errors);
-    try std.testing.expectEqualStrings(
-        "error: file.ts:3: [route] .a uses `crypto.randomUUID()`, which is not the " ++
-            "operation's randomness: use `req.random`\n" ++
-            "error: file.ts:7: [prefetch] .a uses `setTimeout()`, which waits: work that " ++
-            "waits belongs in a [worker]\n" ++
-            "error: file.ts:12: [handle] .a uses `Math.random()`, which is not the " ++
-            "operation's randomness: use `ctx.random`\n" ++
-            "error: file.ts:17: [render] .a uses `new Date()`, which reads the machine's " ++
-            "clock: use `ctx.now`, the operation's time\n" ++
-            "error: file.ts:17: [render] .a uses `fetch()`, which reaches outside the " ++
-            "server: do it in a [worker]\n",
-        report.items,
-    );
+    , &.{
+        .{
+            .kind = .randomness_unseeded,
+            .path = "file.ts",
+            .line = 3,
+            .column = 16,
+            .operation = "a",
+        },
+        .{ .kind = .handler_waits, .path = "file.ts", .line = 7, .column = 3, .operation = "a" },
+        .{
+            .kind = .randomness_unseeded,
+            .path = "file.ts",
+            .line = 12,
+            .column = 7,
+            .operation = "a",
+        },
+        .{ .kind = .clock_read, .path = "file.ts", .line = 17, .column = 16, .operation = "a" },
+        .{
+            .kind = .outside_reached,
+            .path = "file.ts",
+            .line = 17,
+            .column = 36,
+            .operation = "a",
+        },
+    });
 
-    // Each form, in a handle and in a render.
-    const forms = [_][]const u8{
-        "await x",                   "Date.now()",    "new Date()",          "Date()",
-        "performance.now()",         "Math.random()", "crypto.randomUUID()", "fetch(u)",
-        "crypto.getRandomValues(b)", "setTimeout(f)", "setInterval(f)",      "setImmediate(f)",
-        "queueMicrotask(f)",         "p.then(f)",     "new Promise(f)",
+    // Each form, in a handle and in a render: one error, at the form.
+    const forms = [_]struct { code: []const u8, kind: build_diagnostic.Kind, column: u32 = 13 }{
+        .{ .code = "await x", .kind = .handler_waits },
+        .{ .code = "Date.now()", .kind = .clock_read },
+        .{ .code = "new Date()", .kind = .clock_read },
+        .{ .code = "Date()", .kind = .clock_read },
+        .{ .code = "performance.now()", .kind = .clock_read },
+        .{ .code = "Math.random()", .kind = .randomness_unseeded },
+        .{ .code = "crypto.randomUUID()", .kind = .randomness_unseeded },
+        .{ .code = "fetch(u)", .kind = .outside_reached },
+        .{ .code = "crypto.getRandomValues(b)", .kind = .randomness_unseeded },
+        .{ .code = "setTimeout(f)", .kind = .handler_waits },
+        .{ .code = "setInterval(f)", .kind = .handler_waits },
+        .{ .code = "setImmediate(f)", .kind = .handler_waits },
+        .{ .code = "queueMicrotask(f)", .kind = .handler_waits },
+        .{ .code = "p.then(f)", .kind = .handler_waits, .column = 15 },
+        .{ .code = "new Promise(f)", .kind = .handler_waits },
     };
     for (forms) |form| {
         for ([_][]const u8{ "handle(ctx, db)", "render(ctx)" }) |function| {
@@ -3335,30 +3869,30 @@ test "nondeterminism: refused in a handle and a render, with what to use instead
             const source = try std.fmt.bufPrint(
                 &content,
                 "// [{s}] .a\nexport function {s} {{\n  const x = {s};\n  return \"ok\";\n}}\n",
-                .{ phase, function, form },
+                .{ phase, function, form.code },
             );
-            report.clearRetainingCapacity();
-            try std.testing.expectEqual(@as(u32, 1), try test_nondeterminism_check(
-                source,
-                &report,
-            ));
+            try test_nondeterminism_check(source, &.{.{
+                .kind = form.kind,
+                .path = "file.ts",
+                .line = 3,
+                .column = form.column,
+                .operation = "a",
+            }});
         }
     }
 }
 
 test "nondeterminism: a prefetch's waits are its contract's, a worker's are its own" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
     // `await` in a prefetch: `prefetch_declared` refuses it, with its
-    // own message; this check says nothing more.
-    try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
+    // own kind; this check says nothing more.
+    try test_nondeterminism_check(
         \\// [prefetch] .a
-        \\export function prefetch(msg) {
+        \\export function prefetch(ctx) {
         \\  const p = new Promise(f); p.then(g);
-        \\  return { a: await db.query("SELECT 1 WHERE x = ?1", msg.id) };
+        \\  return { a: await db.query("SELECT 1 WHERE x = ?1", ctx.id) };
         \\}
-    , &report));
-    try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
+    , &.{});
+    try test_nondeterminism_check(
         \\// [worker] .charge
         \\// timeout 30s
         \\// failed .charge_failed
@@ -3368,17 +3902,13 @@ test "nondeterminism: a prefetch's waits are its contract's, a worker's are its 
         \\  const answer = await fetch(`https://example.com/${ctx.id}?t=${Date.now()}`);
         \\  return answer.json().then((x) => x);
         \\}
-    , &report));
-    try std.testing.expectEqualStrings("", report.items);
+    , &.{});
 }
 
 test "nondeterminism: every handler of the example passes, its workers included" {
     const allocator = std.testing.allocator;
     var dir = try std.fs.cwd().openDir("examples/ecommerce-ts/handlers", .{ .iterate = true });
     defer dir.close();
-
-    var report = std.ArrayList(u8).init(allocator);
-    defer report.deinit();
 
     var files: u32 = 0;
     var workers_waiting: u32 = 0;
@@ -3389,10 +3919,7 @@ test "nondeterminism: every handler of the example passes, its workers included"
         const content = try dir.readFileAlloc(allocator, entry.name, 1024 * 1024);
         defer allocator.free(content);
 
-        try std.testing.expectEqual(@as(u32, 0), try test_nondeterminism_check(
-            content,
-            &report,
-        ));
+        try test_nondeterminism_check(content, &.{});
         files += 1;
         if (std.mem.indexOf(u8, content, "// [worker]") != null and
             std.mem.indexOf(u8, content, "await new Promise") != null)
@@ -3400,7 +3927,6 @@ test "nondeterminism: every handler of the example passes, its workers included"
             workers_waiting += 1;
         }
     }
-    try std.testing.expectEqualStrings("", report.items);
     try std.testing.expect(files >= 26);
     // The three workers wait: their exemption is what lets them pass.
     try std.testing.expectEqual(@as(u32, 3), workers_waiting);
@@ -3412,7 +3938,7 @@ test "function header: from the declaration to the body, types and all" {
         \\export function route(req: Req): Result | null { return {}; }
         \\
         \\// [prefetch] .get_thing
-        \\export async function prefetch(msg: { id: string }, db: Db): Promise<{ a: number }> {
+        \\export async function prefetch(ctx: { id: string }, db: Db): Promise<{ a: number }> {
         \\  return {};
         \\}
     ;
@@ -3483,111 +4009,106 @@ test "timeout directive: what is not a timeout, and why" {
     }
 }
 
+/// What the walk gives a directive's take: `line` under the annotation
+/// `[phase] .operation`, the file's first line, both written into
+/// `buffer`, the file's content.
+fn test_directive_context(
+    buffer: []u8,
+    phase: Phase,
+    operation: []const u8,
+    line: []const u8,
+) DirectiveContext {
+    const content = std.fmt.bufPrint(buffer, "// [{s}] .{s}\n{s}\n", .{
+        user_phase_name(phase),
+        operation,
+        line,
+    }) catch unreachable;
+    const annotation_end = std.mem.indexOfScalar(u8, content, '\n').?;
+    return .{
+        .file = 0,
+        .content = content,
+        .line = content[annotation_end + 1 .. content.len - 1],
+        .phase = phase,
+        .annotation = .{ .start = 3, .end = @intCast(annotation_end) },
+    };
+}
+
+/// A timeout directive's take, under `[phase] .process_image`. Returns
+/// the file's content, `src/process_image.ts`.
 fn test_timeout_take(
-    report: *std.ArrayList(u8),
+    buffer: []u8,
+    diagnostics: *Diagnostics,
     phase: Phase,
     line: []const u8,
     pending: *PendingTimeout,
-) !u32 {
-    report.clearRetainingCapacity();
-    return timeout_directive_take(
-        report.writer(),
-        "src/process_image.ts",
-        8,
-        phase,
-        "process_image",
-        parse_timeout_directive(line, "//").?,
-        pending,
-    );
+) []const u8 {
+    const context = test_directive_context(buffer, phase, "process_image", line);
+    const directive = parse_timeout_directive(context.line, "//").?;
+    timeout_directive_take(diagnostics, context, directive, pending);
+    return context.content;
 }
 
-test "timeout directive: the build's errors say what is wrong and what is accepted" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+fn test_timeout_expect(content: []const u8, diagnostics: *const Diagnostics, kind: ?Kind) !void {
+    const files = [_]FileRecord{.{ .path = "src/process_image.ts", .content = content }};
+    const refused = kind orelse return expect_errors(&files, diagnostics, &.{});
+    // A timeout that is not one is refused at its text; a directive
+    // that cannot be there, at the whole comment.
+    const at_text = switch (refused) {
+        .worker_timeout_repeated => false,
+        else => true,
+    };
+    try expect_errors(&files, diagnostics, &.{.{
+        .kind = refused,
+        .path = "src/process_image.ts",
+        .line = 2,
+        .column = if (at_text) "// timeout ".len + 1 else 1,
+        .operation = "process_image",
+    }});
+}
 
-    const cases = [_]struct { line: []const u8, said: []const u8 }{
-        .{
-            .line = "// timeout 2 m",
-            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `2 m` " ++
-                "is not a duration. Write a whole number and its unit with no space " ++
-                "between them, from 1s to 10m: `// timeout 30s`, `// timeout 2m`\n",
-        },
-        .{
-            .line = "// timeout 500ms",
-            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `500ms` " ++
-                "has a unit that is not s (seconds) or m (minutes). A timeout is from 1s " ++
-                "to 10m: `// timeout 30s`, `// timeout 2m`\n",
-        },
-        .{
-            .line = "// timeout 0s",
-            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `0s` " ++
-                "is zero. A timeout is from 1s to 10m\n",
-        },
-        .{
-            .line = "// timeout 1h",
-            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `1h` " ++
-                "has a unit that is not s (seconds) or m (minutes). A timeout is from 1s " ++
-                "to 10m: `// timeout 30s`, `// timeout 2m`\n",
-        },
-        .{
-            .line = "// timeout 20m",
-            .said = "error: src/process_image.ts:8: [worker] .process_image timeout `20m` " ++
-                "is over the most a worker may have, 10 minutes. A running worker holds " ++
-                "one of the server's 16 places for workers for as long as it runs, and " ++
-                "while every place is held no other worker runs\n",
-        },
+test "timeout_kind: one kind per way a timeout is not one" {
+    try std.testing.expectEqual(Kind.worker_timeout_not_a_duration, scanner.timeout_kind(
+        error.NotADuration,
+    ));
+    try std.testing.expectEqual(Kind.worker_timeout_unit, scanner.timeout_kind(error.Unit));
+    try std.testing.expectEqual(Kind.worker_timeout_zero, scanner.timeout_kind(error.Zero));
+    try std.testing.expectEqual(Kind.worker_timeout_too_long, scanner.timeout_kind(error.OverMax));
+}
+
+test "timeout directive: the build refuses each, at what is wrong" {
+    var buffer: [256]u8 = undefined;
+    const cases = [_]struct { line: []const u8, kind: Kind }{
+        .{ .line = "// timeout 2 m", .kind = .worker_timeout_not_a_duration },
+        .{ .line = "// timeout 500ms", .kind = .worker_timeout_unit },
+        .{ .line = "// timeout 0s", .kind = .worker_timeout_zero },
+        .{ .line = "// timeout 1h", .kind = .worker_timeout_unit },
+        .{ .line = "// timeout 20m", .kind = .worker_timeout_too_long },
     };
     for (cases) |case| {
         var pending: PendingTimeout = .{};
-        try std.testing.expectEqual(
-            @as(u32, 1),
-            try test_timeout_take(&report, .worker, case.line, &pending),
-        );
-        try std.testing.expectEqualStrings(case.said, report.items);
+        var diagnostics: Diagnostics = .{};
+        const content = test_timeout_take(&buffer, &diagnostics, .worker, case.line, &pending);
+        try test_timeout_expect(content, &diagnostics, case.kind);
         try std.testing.expect(pending.timeout_ms == null);
     }
 
     // Given twice: the second is refused, also after a first refused.
     var pending: PendingTimeout = .{};
-    try std.testing.expectEqual(
-        @as(u32, 0),
-        try test_timeout_take(&report, .worker, "// timeout 2m", &pending),
-    );
-    try std.testing.expectEqualStrings("", report.items);
+    var diagnostics: Diagnostics = .{};
+    var content = test_timeout_take(&buffer, &diagnostics, .worker, "// timeout 2m", &pending);
+    try test_timeout_expect(content, &diagnostics, null);
     try std.testing.expectEqual(@as(?u32, 120_000), pending.timeout_ms);
-    try std.testing.expectEqual(
-        @as(u32, 1),
-        try test_timeout_take(&report, .worker, "// timeout 5m", &pending),
-    );
-    try std.testing.expectEqualStrings("error: src/process_image.ts:8: [worker] " ++
-        ".process_image has a second timeout. A worker has one\n", report.items);
+    content = test_timeout_take(&buffer, &diagnostics, .worker, "// timeout 5m", &pending);
+    try test_timeout_expect(content, &diagnostics, .worker_timeout_repeated);
     try std.testing.expectEqual(@as(?u32, 120_000), pending.timeout_ms);
 
     pending = .{};
-    _ = try test_timeout_take(&report, .worker, "// timeout soon", &pending);
-    try std.testing.expectEqual(
-        @as(u32, 1),
-        try test_timeout_take(&report, .worker, "// timeout 2m", &pending),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, report.items, "a second timeout") != null);
-
-    // On a request handler: refused, saying its one limit.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render }) |phase| {
-        pending = .{};
-        try std.testing.expectEqual(
-            @as(u32, 1),
-            try test_timeout_take(&report, phase, "// timeout 2m", &pending),
-        );
-        try std.testing.expect(std.mem.endsWith(u8, report.items, ".process_image cannot " ++
-            "have a timeout: only a [worker] can. Request handlers have one limit, " ++
-            "5 seconds; work that takes longer belongs in a worker\n"));
-        try std.testing.expect(!pending.seen);
-    }
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        report.items,
-        "error: src/process_image.ts:8: [render] .process_image",
-    ));
+    diagnostics = .{};
+    content = test_timeout_take(&buffer, &diagnostics, .worker, "// timeout soon", &pending);
+    try test_timeout_expect(content, &diagnostics, .worker_timeout_not_a_duration);
+    diagnostics = .{};
+    content = test_timeout_take(&buffer, &diagnostics, .worker, "// timeout 2m", &pending);
+    try test_timeout_expect(content, &diagnostics, .worker_timeout_repeated);
 }
 
 test "scan: a worker's timeout is read, once, and only after [worker]" {
@@ -3614,23 +4135,56 @@ test "scan: a worker's timeout is read, once, and only after [worker]" {
         const other = result.annotations.items[1];
         try std.testing.expectEqual(@as(u32, 30_000), scanner.worker_timeout_ms(other));
     }
-    const refused = [_][]const u8{
-        "// [worker] .a\n// timeout 2h\n// failed .b\nexport async function a() {}\n",
-        "// [worker] .a\n// timeout 0s\n// failed .b\nexport async function a() {}\n",
-        "// [worker] .a\n// timeout 11m\n// failed .b\nexport async function a() {}\n",
-        "// [worker] .a\n// timeout 30\n// failed .b\nexport async function a() {}\n",
-        "// [worker] .a\n// timeout 1m\n// timeout 2m\n// failed .b\n" ++
-            "export async function a() {}\n",
+    // Each refused once: a timeout that is not one at its text, a
+    // second at its comment, a missing one at the worker's annotation.
+    // Under another annotation it is a comment, which none but its own
+    // may have under it.
+    const refused = [_]struct { content: []const u8, error_at: TestScanError }{
+        .{
+            .content = "// [worker] .a\n// timeout 2h\n// failed .b\n" ++
+                "export async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_unit, .line = 2, .column = 12 },
+        },
+        .{
+            .content = "// [worker] .a\n// timeout 0s\n// failed .b\n" ++
+                "export async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_zero, .line = 2, .column = 12 },
+        },
+        .{
+            .content = "// [worker] .a\n// timeout 11m\n// failed .b\n" ++
+                "export async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_too_long, .line = 2, .column = 12 },
+        },
+        .{
+            .content = "// [worker] .a\n// timeout 30\n// failed .b\n" ++
+                "export async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_not_a_duration, .line = 2, .column = 12 },
+        },
+        .{
+            .content = "// [worker] .a\n// timeout 1m\n// timeout 2m\n// failed .b\n" ++
+                "export async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_repeated, .line = 3, .column = 1 },
+        },
         // None: there is no default.
-        "// [worker] .a\n// failed .b\nexport async function a() {}\n",
-        "// [handle] .a\n// timeout 1m\nexport function handle() {}\n",
-        "// [route] .a\n// match GET /a\n// timeout 1m\nexport function route() {}\n",
+        .{
+            .content = "// [worker] .a\n// failed .b\nexport async function a() {}\n",
+            .error_at = .{ .kind = .worker_timeout_missing, .line = 1, .column = 4 },
+        },
+        .{
+            .content = "// [handle] .a\n// timeout 1m\nexport function handle() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [route] .a\n// match GET /a\n// timeout 1m\n" ++
+                "export function route() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 3, .column = 1 },
+        },
     };
-    for (refused) |content| {
-        var result = try test_scan_ts(content);
+    for (refused) |case| {
+        var result = try test_scan_ts(case.content);
         defer free_test_scan(&result.annotations);
 
-        try std.testing.expectEqual(@as(u32, 1), result.errors);
+        try result.expect_one(case.error_at);
     }
 }
 
@@ -3672,10 +4226,10 @@ test "emit_worker_timeouts_section: every worker's timeout, its directive's" {
     // And each worker's manifest entry says the same, with its failure
     // operation and the operations its body names, in its order.
     const targets = [_]WorkerTarget{
-        .{ .worker = "process_image", .operation = "image_failed", .failure = true },
-        .{ .worker = "process_image", .operation = "image_ready", .failure = false },
-        .{ .worker = "charge_payment", .operation = "payment_failed", .failure = true },
-        .{ .worker = "process_image", .operation = "image_tagged", .failure = false },
+        test_target("process_image", "image_failed", true),
+        test_target("process_image", "image_ready", false),
+        test_target("charge_payment", "payment_failed", true),
+        test_target("process_image", "image_tagged", false),
     };
     stream.reset();
     try emit_manifest_worker(stream.writer(), timed, &targets);
@@ -3747,62 +4301,52 @@ test "every directive: what is not an interval, and why" {
     }
 }
 
+/// An every directive's take, under `[phase] .purge`. Returns the
+/// file's content, `src/purge.ts`.
 fn test_every_take(
-    report: *std.ArrayList(u8),
+    buffer: []u8,
+    diagnostics: *Diagnostics,
     phase: Phase,
     line: []const u8,
     pending: *PendingEvery,
-) !u32 {
-    report.clearRetainingCapacity();
-    return every_directive_take(
-        report.writer(),
-        "src/purge.ts",
-        5,
-        phase,
-        "purge",
-        parse_every_directive(line, "//").?,
-        pending,
-    );
+) []const u8 {
+    const context = test_directive_context(buffer, phase, "purge", line);
+    const directive = parse_every_directive(context.line, "//").?;
+    every_directive_take(diagnostics, context, directive, pending);
+    return context.content;
 }
 
-test "every directive: the build's errors say what is wrong and what is accepted" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+fn test_every_expect(content: []const u8, diagnostics: *const Diagnostics, kind: ?Kind) !void {
+    const files = [_]FileRecord{.{ .path = "src/purge.ts", .content = content }};
+    const refused = kind orelse return expect_errors(&files, diagnostics, &.{});
+    // An interval that is not one is refused at its text; a directive
+    // that cannot be there, at the whole comment.
+    const at_text = switch (refused) {
+        .cron_every_repeated => false,
+        else => true,
+    };
+    try expect_errors(&files, diagnostics, &.{.{
+        .kind = refused,
+        .path = "src/purge.ts",
+        .line = 2,
+        .column = if (at_text) "// every ".len + 1 else 1,
+        .operation = "purge",
+    }});
+}
 
-    const examples = "`// every 30s`, `// every 5m`, `// every 1h`\n";
-    const cases = [_]struct { line: []const u8, said: []const u8 }{
-        .{
-            .line = "// every 2 m",
-            .said = "error: src/purge.ts:5: [cron] .purge every `2 m` is not a duration. " ++
-                "Write a whole number and its unit with no space between them, from 1s to " ++
-                "24h: " ++ examples,
-        },
-        .{
-            .line = "// every 2d",
-            .said = "error: src/purge.ts:5: [cron] .purge every `2d` has a unit that is not " ++
-                "s (seconds), m (minutes) or h (hours). An interval is from 1s to 24h: " ++
-                examples,
-        },
-        .{
-            .line = "// every 0s",
-            .said = "error: src/purge.ts:5: [cron] .purge every `0s` is zero. An interval " ++
-                "is from 1s to 24h\n",
-        },
-        .{
-            .line = "// every 48h",
-            .said = "error: src/purge.ts:5: [cron] .purge every `48h` is over the most a cron " ++
-                "may have, 24 hours. The schedule is not kept across a restart: work due at " ++
-                "a time of day belongs in a table with a time column, read by a cron that " ++
-                "runs more often\n",
-        },
+test "every directive: the build refuses each, at what is wrong" {
+    var buffer: [256]u8 = undefined;
+    const cases = [_]struct { line: []const u8, kind: Kind }{
+        .{ .line = "// every 2 m", .kind = .cron_every_not_a_duration },
+        .{ .line = "// every 2d", .kind = .cron_every_unit },
+        .{ .line = "// every 0s", .kind = .cron_every_zero },
+        .{ .line = "// every 48h", .kind = .cron_every_too_long },
     };
     for (cases) |case| {
         var pending: PendingEvery = .{};
-        try std.testing.expectEqual(
-            @as(u32, 1),
-            try test_every_take(&report, .cron, case.line, &pending),
-        );
-        try std.testing.expectEqualStrings(case.said, report.items);
+        var diagnostics: Diagnostics = .{};
+        const content = test_every_take(&buffer, &diagnostics, .cron, case.line, &pending);
+        try test_every_expect(content, &diagnostics, case.kind);
         // Seen, so that the cron is not also said to have none.
         try std.testing.expect(pending.seen);
         try std.testing.expect(pending.every_ms == null);
@@ -3810,39 +4354,17 @@ test "every directive: the build's errors say what is wrong and what is accepted
 
     // Given twice: the second is refused, and the first is kept.
     var pending: PendingEvery = .{};
-    const first = try test_every_take(&report, .cron, "// every 1m", &pending);
-    try std.testing.expectEqual(@as(u32, 0), first);
-    try std.testing.expectEqualStrings("", report.items);
+    var diagnostics: Diagnostics = .{};
+    var content = test_every_take(&buffer, &diagnostics, .cron, "// every 1m", &pending);
+    try test_every_expect(content, &diagnostics, null);
     try std.testing.expectEqual(@as(?u32, 60_000), pending.every_ms);
-    const second = try test_every_take(&report, .cron, "// every 5m", &pending);
-    try std.testing.expectEqual(@as(u32, 1), second);
-    try std.testing.expectEqualStrings(
-        "error: src/purge.ts:5: [cron] .purge has a second `every`. A cron has one\n",
-        report.items,
-    );
+    content = test_every_take(&buffer, &diagnostics, .cron, "// every 5m", &pending);
+    try test_every_expect(content, &diagnostics, .cron_every_repeated);
     try std.testing.expectEqual(@as(?u32, 60_000), pending.every_ms);
-
-    // After any other annotation: refused, saying what a cron is.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render, .worker }) |phase| {
-        pending = .{};
-        const errors = try test_every_take(&report, phase, "// every 1m", &pending);
-        try std.testing.expectEqual(@as(u32, 1), errors);
-        try std.testing.expect(std.mem.endsWith(u8, report.items, ".purge cannot have an " ++
-            "`every`: only a [cron] can. A cron is `// [cron] .name` and `// every 1m`, above " ++
-            "the operation's [prefetch] and [handle]\n"));
-        try std.testing.expect(!pending.seen);
-    }
-    const last = "error: src/purge.ts:5: [worker] .purge";
-    try std.testing.expect(std.mem.startsWith(u8, report.items, last));
 }
 
-const TestScan = struct { annotations: std.ArrayList(Annotation), errors: u32 };
-
 fn test_scan_ts(content: []const u8) !TestScan {
-    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
-    const allocator = std.testing.allocator;
-    const errors = try scan_file_content(allocator, content, "//", "t.ts", &annotations);
-    return .{ .annotations = annotations, .errors = errors };
+    return test_scan_path(content, "t.ts");
 }
 
 test "scan: a cron's interval is read, and a [cron] annotates no function" {
@@ -3870,23 +4392,43 @@ test "scan: a cron's interval is read, and a [cron] annotates no function" {
         try std.testing.expectEqual(@as(?u32, null), result.annotations.items[1].every_ms);
         try std.testing.expectEqual(@as(?u32, null), result.annotations.items[2].every_ms);
     }
-    const refused = [_][]const u8{
-        // No `every`.
-        "// [cron] .a\n// [prefetch] .a\nexport function prefetch() {}\n",
-        // A refused `every`, and a second one.
-        "// [cron] .a\n// every 2d\n// [prefetch] .a\nexport function prefetch() {}\n",
-        "// [cron] .a\n// every 1m\n// every 2m\n// [prefetch] .a\nexport function prefetch() {}\n",
+    const refused = [_]struct { content: []const u8, error_at: TestScanError }{
+        // No `every`: at the cron's annotation.
+        .{
+            .content = "// [cron] .a\n// [prefetch] .a\nexport function prefetch() {}\n",
+            .error_at = .{ .kind = .cron_every_missing, .line = 1, .column = 4 },
+        },
+        // A refused `every`, at its text, and a second one, at its comment.
+        .{
+            .content = "// [cron] .a\n// every 2d\n// [prefetch] .a\n" ++
+                "export function prefetch() {}\n",
+            .error_at = .{ .kind = .cron_every_unit, .line = 2, .column = 10 },
+        },
+        .{
+            .content = "// [cron] .a\n// every 1m\n// every 2m\n// [prefetch] .a\n" ++
+                "export function prefetch() {}\n",
+            .error_at = .{ .kind = .cron_every_repeated, .line = 3, .column = 1 },
+        },
         // An `every` on another phase: a comment, which it cannot have.
-        "// [handle] .a\n// every 1m\nexport function handle() {}\n",
-        "// [worker] .a\n// every 1m\nexport async function a() {}\n",
+        .{
+            .content = "// [handle] .a\n// every 1m\nexport function handle() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [worker] .a\n// every 1m\nexport async function a() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
         // A [cron] followed by a comment.
-        "// [cron] .a\n// every 1m\n// what follows\n\n",
+        .{
+            .content = "// [cron] .a\n// every 1m\n// what follows\n\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 3, .column = 1 },
+        },
     };
-    for (refused) |content| {
-        var result = try test_scan_ts(content);
+    for (refused) |case| {
+        var result = try test_scan_ts(case.content);
         defer free_test_scan(&result.annotations);
 
-        try std.testing.expectEqual(@as(u32, 1), result.errors);
+        try result.expect_one(case.error_at);
     }
     // A [cron] followed by code (the file's own) or by the end of the
     // file: it annotates no function.
@@ -3910,6 +4452,8 @@ fn test_cron(operation: []const u8, file: []const u8) Annotation {
         .operation = operation,
         .file = file,
         .line = 1,
+        .file_index = 0,
+        .span = test_span,
         .binding = .none,
         .every_ms = 60_000,
     };
@@ -3921,83 +4465,172 @@ fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) 
         .operation = operation,
         .file = file,
         .line = line,
+        .file_index = 0,
+        .span = test_span,
         .binding = test_bound,
     };
 }
 
+/// The annotation `[phase] .operation` on `line` of `files[file]`, its
+/// text where the walk reads it: what a diagnostic about it is at.
+fn test_annotation_on(
+    files: []const FileRecord,
+    file: u16,
+    phase: Phase,
+    operation: []const u8,
+    line: u32,
+) Annotation {
+    const content = files[file].content;
+    var start: usize = 0;
+    for (1..line) |_| start = std.mem.indexOfScalarPos(u8, content, start, '\n').? + 1;
+    const end = std.mem.indexOfScalarPos(u8, content, start, '\n') orelse content.len;
+    const found = parse_annotation(content[start..end], "//").?;
+    assert(found.phase == phase);
+    assert(std.mem.eql(u8, found.operation, operation));
+    const open = std.mem.indexOfScalarPos(u8, content, start, '[').?;
+    var annotation = if (phase == .cron)
+        test_cron(operation, files[file].path)
+    else
+        test_phase(phase, operation, files[file].path, line);
+    annotation.line = line;
+    annotation.file_index = file;
+    annotation.span = .{ .start = @intCast(open), .end = @intCast(end) };
+    return annotation;
+}
+
+/// The diagnostic's second place is in `path`, at `line` and `column`.
+fn test_expect_related(
+    files: []const FileRecord,
+    diagnostic: build_diagnostic.Diagnostic,
+    path: []const u8,
+    line: u32,
+    column: u32,
+) !void {
+    const related = diagnostic.related.?;
+    try std.testing.expectEqualStrings(path, files[related.file].path);
+    const at = build_diagnostic.location(files[related.file].content, related.span.start);
+    try std.testing.expectEqual(line, at.line);
+    try std.testing.expectEqual(column, at.column);
+}
+
 test "cron_check: a cron and its phases in its file, in TypeScript, at most crons_max" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
     // What a cron is.
-    try std.testing.expectEqual(@as(u32, 0), try cron_check(report.writer(), &.{
-        test_cron("purge", "src/purge.ts"),
-        test_phase(.prefetch, "purge", "src/purge.ts", 4),
-        test_phase(.execute, "purge", "src/purge.ts", 9),
-    }));
-    try std.testing.expectEqualStrings("", report.items);
-
-    const cases = [_]struct { annotations: []const Annotation, said: []const u8 }{
-        .{
-            .annotations = &.{
-                test_cron("purge", "src/purge.ts"),
-                test_phase(.prefetch, "purge", "src/purge.ts", 4),
-                test_phase(.execute, "purge", "src/other.ts", 9),
-            },
-            .said = "error: src/other.ts:9: [handle] .purge is not in the file of its [cron], " ++
-                "src/purge.ts: a cron and its phases are written in one file\n",
-        },
-        .{
-            .annotations = &.{
-                test_cron("purge", "handlers/purge.zig"),
-                test_phase(.prefetch, "purge", "handlers/purge.zig", 4),
-                test_phase(.execute, "purge", "handlers/purge.zig", 9),
-            },
-            .said = "error: handlers/purge.zig:1: [cron] .purge is in a Zig handler: crons " ++
-                "are written in TypeScript for now\n",
-        },
-    };
-    for (cases) |case| {
-        report.clearRetainingCapacity();
-        try std.testing.expectEqual(@as(u32, 1), try cron_check(report.writer(), case.annotations));
-        try std.testing.expectEqualStrings(case.said, report.items);
+    {
+        const files = [_]FileRecord{.{
+            .path = "src/purge.ts",
+            .content = "// [cron] .purge\n// [prefetch] .purge\n// [handle] .purge\n",
+        }};
+        var diagnostics: Diagnostics = .{};
+        cron_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .cron, "purge", 1),
+            test_annotation_on(&files, 0, .prefetch, "purge", 2),
+            test_annotation_on(&files, 0, .execute, "purge", 3),
+        });
+        try expect_errors(&files, &diagnostics, &.{});
+    }
+    // A phase in another file: refused there, pointing at the cron.
+    {
+        const files = [_]FileRecord{
+            .{ .path = "src/purge.ts", .content = "// [cron] .purge\n// [prefetch] .purge\n" },
+            .{ .path = "src/other.ts", .content = "\n// [handle] .purge\n" },
+        };
+        var diagnostics: Diagnostics = .{};
+        cron_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .cron, "purge", 1),
+            test_annotation_on(&files, 0, .prefetch, "purge", 2),
+            test_annotation_on(&files, 1, .execute, "purge", 2),
+        });
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = .cron_phase_in_other_file,
+            .path = "src/other.ts",
+            .line = 2,
+            .column = 4,
+            .operation = "purge",
+        }});
+        try test_expect_related(&files, diagnostics.errors_slice()[0], "src/purge.ts", 1, 4);
+    }
+    // A cron in Zig.
+    {
+        const files = [_]FileRecord{.{
+            .path = "handlers/purge.zig",
+            .content = "// [cron] .purge\n// [prefetch] .purge\n// [handle] .purge\n",
+        }};
+        var diagnostics: Diagnostics = .{};
+        cron_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .cron, "purge", 1),
+            test_annotation_on(&files, 0, .prefetch, "purge", 2),
+            test_annotation_on(&files, 0, .execute, "purge", 3),
+        });
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = .cron_in_zig,
+            .path = "handlers/purge.zig",
+            .line = 1,
+            .column = 4,
+            .operation = "purge",
+        }});
     }
 
-    // At most crons_max: one more is refused, once, for the project.
+    // At most crons_max: one more is refused, once, at the first past
+    // them.
     const names = [_][]const u8{
         "c0", "c1",  "c2",  "c3",  "c4",  "c5",  "c6",  "c7",  "c8",
         "c9", "c10", "c11", "c12", "c13", "c14", "c15", "c16",
     };
     comptime assert(names.len == protocol.crons_max + 1);
+    var content = std.ArrayList(u8).init(std.testing.allocator);
+    defer content.deinit();
+
+    for (names) |name| {
+        try content.writer().print("// [cron] .{s}\n// [prefetch] .{s}\n// [handle] .{s}\n", .{
+            name, name, name,
+        });
+    }
+    const files = [_]FileRecord{.{ .path = "src/c.ts", .content = content.items }};
     var annotations: [names.len * 3]Annotation = undefined;
     for (names, 0..) |name, index| {
-        annotations[index * 3 + 0] = test_cron(name, "src/c.ts");
-        annotations[index * 3 + 1] = test_phase(.prefetch, name, "src/c.ts", 2);
-        annotations[index * 3 + 2] = test_phase(.execute, name, "src/c.ts", 3);
+        const line: u32 = @intCast(index * 3 + 1);
+        annotations[index * 3 + 0] = test_annotation_on(&files, 0, .cron, name, line);
+        annotations[index * 3 + 1] = test_annotation_on(&files, 0, .prefetch, name, line + 1);
+        annotations[index * 3 + 2] = test_annotation_on(&files, 0, .execute, name, line + 2);
     }
-    report.clearRetainingCapacity();
-    const most = annotations[0 .. protocol.crons_max * 3];
-    try std.testing.expectEqual(@as(u32, 0), try cron_check(report.writer(), most));
-    try std.testing.expectEqual(@as(u32, 1), try cron_check(report.writer(), &annotations));
-    const said = "error: 17 crons: a project may have at most 16 crons. The server runs one " ++
-        "at a time, and the last of 16 due together waits for the other 15; one cron can " ++
-        "serve several kinds of work (each its own query for what is due)\n";
-    try std.testing.expectEqualStrings(said, report.items);
+    var diagnostics: Diagnostics = .{};
+    cron_check(&diagnostics, annotations[0 .. protocol.crons_max * 3]);
+    try expect_errors(&files, &diagnostics, &.{});
+    cron_check(&diagnostics, &annotations);
+    try expect_errors(&files, &diagnostics, &.{.{
+        .kind = .crons_too_many,
+        .path = "src/c.ts",
+        .line = protocol.crons_max * 3 + 1,
+        .column = 4,
+        .operation = "c16",
+    }});
 }
 
 fn test_query(sql: []const u8, params: anytype) PrefetchQuery {
     return .{ .sql = sql, .mode = .query_all, .params = params, .key = "rows" };
 }
 
-fn test_cron_prefetch(report: *std.ArrayList(u8), annotations: []const Annotation) !u32 {
-    report.clearRetainingCapacity();
-    return cron_prefetch_check(report.writer(), annotations);
+/// `cron_prefetch_check` of `.purge`'s cron and prefetch, in
+/// `test_cron_prefetch_files`, refuses exactly `refused` at the prefetch.
+fn test_cron_prefetch(annotations: []const Annotation, refused: bool) !void {
+    var diagnostics: Diagnostics = .{};
+    cron_prefetch_check(&diagnostics, annotations);
+    const expected: []const Expected = &.{.{
+        .kind = .cron_prefetch_needs_request,
+        .path = "src/purge.ts",
+        .line = 2,
+        .column = 4,
+        .operation = "purge",
+    }};
+    try expect_errors(&test_cron_prefetch_files, &diagnostics, if (refused) expected else &.{});
 }
 
-test "cron_prefetch_check: a cron's queries take msg.now as it is, or a number" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+const test_cron_prefetch_files = [_]FileRecord{.{
+    .path = "src/purge.ts",
+    .content = "// [cron] .purge\n// [prefetch] .purge\n",
+}};
 
+test "cron_prefetch_check: a cron's queries take ctx.now as it is, or a number" {
     // The scanner's parameter type, which it does not name publicly.
     const ParamSpec = @typeInfo(@FieldType(PrefetchQuery, "params")).pointer.child;
     const now_param = [_]ParamSpec{.{ .source = .now, .field = "", .int_val = 0 }};
@@ -4013,38 +4646,29 @@ test "cron_prefetch_check: a cron's queries take msg.now as it is, or a number" 
         test_query("SELECT 1 AS one", &.{}),
     };
 
-    var prefetch = test_phase(.prefetch, "purge", "src/purge.ts", 4);
+    const files = &test_cron_prefetch_files;
+    var prefetch = test_annotation_on(files, 0, .prefetch, "purge", 2);
     prefetch.prefetch_queries = &runnable;
-    const cron = test_cron("purge", "src/purge.ts");
-    try std.testing.expectEqual(@as(u32, 0), try test_cron_prefetch(&report, &.{ cron, prefetch }));
-    try std.testing.expectEqualStrings("", report.items);
+    const cron = test_annotation_on(files, 0, .cron, "purge", 1);
+    try test_cron_prefetch(&.{ cron, prefetch }, false);
 
-    const said = "error: src/purge.ts:4: [prefetch] .purge is a cron's: the server runs it " ++
-        "with no request, so each query's parameters must be exactly `msg.now` or a number. " ++
-        "Do any arithmetic in SQL: `WHERE created_at < ? - 86400000`, given `msg.now`\n";
     for ([_][]const ParamSpec{ &id_param, &field_param, &visitor_param, &user_param }) |params| {
         const refused = [_]PrefetchQuery{
             runnable[0],
             test_query("SELECT x FROM t WHERE x = ?1", params),
         };
         prefetch.prefetch_queries = &refused;
-        report.clearRetainingCapacity();
-        const errors = try test_cron_prefetch(&report, &.{ cron, prefetch });
-        try std.testing.expectEqual(@as(u32, 1), errors);
-        try std.testing.expectEqualStrings(said, report.items);
+        try test_cron_prefetch(&.{ cron, prefetch }, true);
     }
-    // Queries the build could not read (arithmetic on `msg.now`, a
+    // Queries the build could not read (arithmetic on `ctx.now`, a
     // computed SQL string): the sidecar would run the prefetch, and a
     // cron's is the server's.
     prefetch.prefetch_queries = &.{};
     prefetch.two_trips = .sql_built;
-    report.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(u32, 1), try test_cron_prefetch(&report, &.{ cron, prefetch }));
-    try std.testing.expectEqualStrings(said, report.items);
+    try test_cron_prefetch(&.{ cron, prefetch }, true);
 
     // The same prefetch of an operation that is not a cron: not checked.
-    report.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(u32, 0), try test_cron_prefetch(&report, &.{prefetch}));
+    try test_cron_prefetch(&.{prefetch}, false);
 }
 
 test "emit_cron_intervals_section: every cron's interval, null for the rest" {
@@ -4126,12 +4750,6 @@ fn test_live_content(buffer: *[2][256]u8, content: []const u8, path: []const u8)
     return text;
 }
 
-fn test_scan_path(content: []const u8, path: []const u8) !TestScan {
-    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
-    const errors = try scan_file_content(std.testing.allocator, content, "//", path, &annotations);
-    return .{ .annotations = annotations, .errors = errors };
-}
-
 test "scan: a route's `// live` is read, once, alone, in both languages" {
     const live_route =
         \\// [route] .order_status
@@ -4173,48 +4791,119 @@ test "scan: a route's `// live` is read, once, alone, in both languages" {
         // A sentence that begins with "live" after another phase is a
         // comment, which no annotation but a [route] has under it.
         var result = try test_scan_ts("// [render] .a\n// live data is read\n" ++
-            "// [render] .b\nexport function render() {}\n");
+            "export function render() {}\n");
         defer free_test_scan(&result.annotations);
 
-        try std.testing.expectEqual(@as(u32, 1), result.errors);
+        try result.expect_one(.{ .kind = .comment_under_annotation, .line = 2, .column = 1 });
+        // The [render] binds its function all the same.
         try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
+        try std.testing.expect(result.annotations.items[0].binding == .function);
     }
-    const refused = [_][]const u8{
-        // Twice; with text after it.
-        "// [route] .a\n// match GET /a\n// live\n// live\nexport function route() {}\n",
-        "// [route] .a\n// match GET /a\n// live 5s\nexport function route() {}\n",
-        "// [route] .a\n// match GET /a\n// live updates\nexport function route() {}\n",
-        // On another phase.
-        "// [handle] .a\n// live\nexport function handle() {}\n",
-        "// [render] .a\n// live\nexport function render() {}\n",
-        "// [prefetch] .a\n// live\nexport function prefetch() {}\n",
-        "// [worker] .a\n// live\nexport async function a() {}\n",
-        "// [cron] .a\n// every 1m\n// live\n// [prefetch] .a\nexport function prefetch() {}\n",
+    const refused = [_]struct { content: []const u8, error_at: TestScanError }{
+        // Twice, at the second; with text after it, at the text.
+        .{
+            .content = "// [route] .a\n// match GET /a\n// live\n// live\n" ++
+                "export function route() {}\n",
+            .error_at = .{ .kind = .live_repeated, .line = 4, .column = 1 },
+        },
+        .{
+            .content = "// [route] .a\n// match GET /a\n// live 5s\nexport function route() {}\n",
+            .error_at = .{ .kind = .live_takes_nothing, .line = 3, .column = 9 },
+        },
+        .{
+            .content = "// [route] .a\n// match GET /a\n// live updates\n" ++
+                "export function route() {}\n",
+            .error_at = .{ .kind = .live_takes_nothing, .line = 3, .column = 9 },
+        },
+        // On another phase: a comment, which it cannot have.
+        .{
+            .content = "// [handle] .a\n// live\nexport function handle() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [render] .a\n// live\nexport function render() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [prefetch] .a\n// live\nexport function prefetch() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [worker] .a\n// live\nexport async function a() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        },
+        .{
+            .content = "// [cron] .a\n// every 1m\n// live\n// [prefetch] .a\n" ++
+                "export function prefetch() {}\n",
+            .error_at = .{ .kind = .comment_under_annotation, .line = 3, .column = 1 },
+        },
     };
-    for (refused) |content| {
+    for (refused) |case| {
         for (test_live_paths) |path| {
-            var result = try test_scan_path(test_live_content(&buffer, content, path), path);
+            const content = test_live_content(&buffer, case.content, path);
+            var result = try test_scan_path(content, path);
             defer free_test_scan(&result.annotations);
 
-            try std.testing.expectEqual(@as(u32, 1), result.errors);
+            try result.expect_one(case.error_at);
         }
     }
 }
 
+/// The file of `test_live_route`'s annotation, what `live_check`
+/// refuses: `[route] .a` on its third line.
+const test_live_route_files = [_]FileRecord{
+    .{ .path = "src/a.ts", .content = "\n\n// [route] .a\n" },
+};
+
 fn test_live_route(operation: []const u8, comptime method: ?[]const u8) Annotation {
-    var route = test_phase(.translate, operation, "src/a.ts", 3);
+    var route = test_annotation_on(&test_live_route_files, 0, .translate, "a", 3);
+    route.operation = operation;
     route.live = true;
     if (method) |name| {
         const parsed = parse_match_directive("// match " ++ name ++ " /a", "//").?;
-        route.route_match = .{ .method = parsed.method, .pattern = parsed.pattern, .line = 4 };
+        route.route_match = .{
+            .method = parsed.method,
+            .pattern = parsed.pattern,
+            .span = test_span,
+        };
     }
     return route;
 }
 
-test "live_check: a read's GET route with a page, not a worker or a cron" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+test "route_body_returned_check: a route's `body` key is refused, at the key" {
+    const content =
+        \\// [route] .a
+        \\// match POST /a
+        \\export function route(req: RouteRequest): RouteResult | null {
+        \\  if (!req.body) return { body: {} };
+        \\  const nested = () => ({ body: 1 }); // not a return
+        \\  return { id: req.params.id, data: { body: req.body }, ...rest };
+        \\}
+        \\
+        \\// [route] .b
+        \\// match POST /b
+        \\export function route_b(req: RouteRequest): RouteResult | null {
+        \\  return { data: {}, params: {} };
+        \\}
+    ;
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
 
+    try std.testing.expectEqual(@as(u32, 0), result.errors);
+
+    route_body_returned_check(&result.diagnostics, result.annotations.items, &result.files);
+    // Only the returned object's own key: not a field of its `data`,
+    // not an arrow's object, and not the other route's.
+    try expect_errors(&result.files, &result.diagnostics, &.{.{
+        .kind = .route_returns_body,
+        .path = "src/t.ts",
+        .line = 4,
+        .column = 27,
+        .operation = "a",
+    }});
+}
+
+test "live_check: a read's GET route with a page, not a worker or a cron" {
     // A read: its [handle] has no body, or one that cannot write.
     const read_file =
         \\// [handle] .a
@@ -4252,82 +4941,77 @@ test "live_check: a read's GET route with a page, not a worker or a cron" {
     const get = test_live_route("a", "GET");
 
     for ([_]Annotation{ handle, handle_bodyless }) |the_handle| {
-        report.clearRetainingCapacity();
         const annotations = [_]Annotation{ get, the_handle, render };
-        const errors = try live_check(report.writer(), &annotations, &read);
-        try std.testing.expectEqual(@as(u32, 0), errors);
-        try std.testing.expectEqualStrings("", report.items);
+        var diagnostics: Diagnostics = .{};
+        live_check(&diagnostics, &annotations, &read);
+        try expect_errors(&test_live_route_files, &diagnostics, &.{});
     }
     // A route that is not live is not checked.
     var post_not_live = test_live_route("a", "POST");
     post_not_live.live = false;
-    const errors = try live_check(report.writer(), &.{post_not_live}, &.{});
-    try std.testing.expectEqual(@as(u32, 0), errors);
+    var diagnostics: Diagnostics = .{};
+    live_check(&diagnostics, &.{post_not_live}, &.{});
+    try expect_errors(&test_live_route_files, &diagnostics, &.{});
 
-    const prefix = "error: src/a.ts:3: [route] .a is live and ";
+    // Each refused at the route's annotation.
     const cases = [_]struct {
         annotations: []const Annotation,
         files: []const FileRecord,
-        said: []const u8,
+        kind: Kind,
     }{
         .{
             .annotations = &.{ test_live_route("a", "POST"), handle, render },
             .files = &read,
-            .said = "does not match a GET: a stream is opened by a GET, and sent again as one",
+            .kind = .live_route_not_get,
         },
         .{
             .annotations = &.{ test_live_route("a", null), handle, render },
             .files = &read,
-            .said = "has no `// match`: the server must know from its route table that the " ++
-                "request is a GET",
+            .kind = .live_route_without_match,
         },
         .{
             .annotations = &.{ get, handle },
             .files = &read,
-            .said = "has no [render]: what is sent again is the page",
+            .kind = .live_route_without_render,
         },
         .{
             .annotations = &.{ get, handle_write, render },
             .files = &write,
-            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
-                "sent again runs it again",
+            .kind = .live_route_writes,
         },
         .{
             .annotations = &.{ get, handle_dispatch, render },
             .files = &dispatch,
-            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
-                "sent again runs it again",
+            .kind = .live_route_writes,
         },
         .{
             // No [handle] in the scan: taken to write, as the registry
             // takes it.
             .annotations = &.{ get, render },
             .files = &read,
-            .said = "is not a read: its [handle] may write or dispatch a worker, and a page " ++
-                "sent again runs it again",
+            .kind = .live_route_writes,
         },
         .{
             .annotations = &.{ get, test_phase(.worker, "a", "src/a.ts", 9), handle, render },
             .files = &read,
-            .said = "is a worker: it has no page a browser holds open",
+            .kind = .live_route_is_worker,
         },
         .{
             .annotations = &.{ get, test_cron("a", "src/a.ts"), handle },
             .files = &read,
-            .said = "is a cron: it has no request and no page",
+            .kind = .live_route_is_cron,
         },
     };
     for (cases) |case| {
-        report.clearRetainingCapacity();
-        try std.testing.expectEqual(@as(u32, 1), try live_check(
-            report.writer(),
-            case.annotations,
-            case.files,
-        ));
-        try std.testing.expectStringStartsWith(report.items, prefix);
-        try std.testing.expectStringEndsWith(report.items, "\n");
-        const said = report.items[prefix.len .. report.items.len - 1];
-        try std.testing.expectEqualStrings(case.said, said);
+        diagnostics = .{};
+        live_check(&diagnostics, case.annotations, case.files);
+        try expect_errors(&test_live_route_files, &diagnostics, &.{.{
+            .kind = case.kind,
+            .path = "src/a.ts",
+            .line = 3,
+            .column = 4,
+            .operation = "a",
+        }});
     }
 }
 
@@ -4487,32 +5171,65 @@ test "function_declared: a Zig function is `pub fn name(`" {
 }
 
 test "duplicate_check: a phase of an operation twice, in one file or in two" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
     // One operation's phases in two files, each once.
-    try std.testing.expectEqual(@as(u32, 0), try duplicate_check(report.writer(), &.{
-        test_phase(.translate, "save_note", "src/a.ts", 1),
-        test_phase(.execute, "save_note", "src/b.ts", 4),
-        test_phase(.execute, "list_notes", "src/a.ts", 9),
-    }));
-    try std.testing.expectEqualStrings("", report.items);
-
-    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
-        test_phase(.execute, "save_note", "src/a.ts", 3),
-        test_phase(.render, "save_note", "src/a.ts", 9),
-        test_phase(.execute, "save_note", "src/a.ts", 14),
-    }));
-    try std.testing.expectEqualStrings("error: duplicate handler for [handle] .save_note\n" ++
-        "  --> src/a.ts:3\n  --> src/a.ts:14\n", report.items);
-
-    report.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(u32, 1), try duplicate_check(report.writer(), &.{
-        test_phase(.render, "save_note", "src/a.ts", 9),
-        test_phase(.render, "save_note", "src/b.ts", 2),
-    }));
-    try std.testing.expectEqualStrings("error: duplicate handler for [render] .save_note\n" ++
-        "  --> src/a.ts:9\n  --> src/b.ts:2\n", report.items);
+    {
+        const files = [_]FileRecord{
+            .{
+                .path = "src/a.ts",
+                .content = "// [route] .save_note\n" ++ "\n" ** 7 ++ "// [handle] .list_notes\n",
+            },
+            .{ .path = "src/b.ts", .content = "\n\n\n// [handle] .save_note\n" },
+        };
+        var diagnostics: Diagnostics = .{};
+        duplicate_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .translate, "save_note", 1),
+            test_annotation_on(&files, 1, .execute, "save_note", 4),
+            test_annotation_on(&files, 0, .execute, "list_notes", 9),
+        });
+        try expect_errors(&files, &diagnostics, &.{});
+    }
+    // Twice in one file: the second refused, pointing at the first.
+    {
+        const files = [_]FileRecord{.{
+            .path = "src/a.ts",
+            .content = "\n\n// [handle] .save_note\n" ++ "\n" ** 5 ++ "// [render] .save_note\n" ++
+                "\n" ** 4 ++ "// [handle] .save_note\n",
+        }};
+        var diagnostics: Diagnostics = .{};
+        duplicate_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .execute, "save_note", 3),
+            test_annotation_on(&files, 0, .render, "save_note", 9),
+            test_annotation_on(&files, 0, .execute, "save_note", 14),
+        });
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = .phase_repeated,
+            .path = "src/a.ts",
+            .line = 14,
+            .column = 4,
+            .operation = "save_note",
+        }});
+        try test_expect_related(&files, diagnostics.errors_slice()[0], "src/a.ts", 3, 4);
+    }
+    // Once in each of two files.
+    {
+        const files = [_]FileRecord{
+            .{ .path = "src/a.ts", .content = "\n" ** 8 ++ "// [render] .save_note\n" },
+            .{ .path = "src/b.ts", .content = "\n// [render] .save_note\n" },
+        };
+        var diagnostics: Diagnostics = .{};
+        duplicate_check(&diagnostics, &.{
+            test_annotation_on(&files, 0, .render, "save_note", 9),
+            test_annotation_on(&files, 1, .render, "save_note", 2),
+        });
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = .phase_repeated,
+            .path = "src/b.ts",
+            .line = 2,
+            .column = 4,
+            .operation = "save_note",
+        }});
+        try test_expect_related(&files, diagnostics.errors_slice()[0], "src/a.ts", 9, 4);
+    }
 }
 
 test "emit_manifest_function: the bound name after has_body, nothing for a skipped handle" {

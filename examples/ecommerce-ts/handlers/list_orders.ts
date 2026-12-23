@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // [route] .list_orders
@@ -11,9 +11,9 @@ export function route(_req: RouteRequest): RouteResult | null {
 // signed in on it (get_order.ts).
 
 // [prefetch] .list_orders
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    orders: db.queryAll("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3", msg.visitor, msg.user, 50),
+    orders: db.queryAll("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3", ctx.visitor, ctx.user, 50),
   };
 }
 

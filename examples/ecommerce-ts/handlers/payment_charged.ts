@@ -4,11 +4,11 @@
 // renders nothing: a page that shows the order shows it because these
 // writes committed (get_order.ts is live).
 
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [prefetch] .payment_charged
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // The order as it is now, after whatever happened while the worker
@@ -22,6 +22,6 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!order) return "not_found";
   if (order.payment_status !== "charging" && order.payment_status !== "unknown") return "ignored";
   db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
-    ctx.id, ctx.body.charge_id);
+    ctx.id, ctx.data.charge_id);
   return "ok";
 }

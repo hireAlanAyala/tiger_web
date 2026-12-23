@@ -169,6 +169,71 @@ test "sessions: a request with no cookie is a new visitor, named by its CALL and
     try std.testing.expect(call_last(&h).visitor != cookie.visitor);
 }
 
+test "sessions: a cross-site write is refused before it is anyone's; from the site it signs in" {
+    // The attack `SameSite=Lax` leaves: a form on another site posts to
+    // a sign-in, sent without the cookie. Refused, it reaches no
+    // handler, mints no visitor and sets no cookie (the browser keeps
+    // its own), and leaves no record (no slot). The page names the cause
+    // and the headers, escaped, with `--failures-on-page`.
+    for ([_]bool{ false, true }) |is_datastar_request| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(16, true);
+        h.failures_on_page("tiger_web.db");
+        h.connect_sidecar();
+        h.connect_http();
+        h.io.cookie = .none;
+        h.sidecar.write_sql = row_new;
+        h.sidecar.session = .{ .sign_in = user_signed_in };
+        const datastar = "Datastar-Request: true\r\nConnection: close\r\n";
+        const site_other = "Host: shop.example\r\nOrigin: https://<evil>.example\r\n";
+        const site_own = "Host: shop.example\r\nOrigin: https://shop.example\r\n";
+        const calls_before = h.sidecar.call_times_count;
+        var body_buffer: [128]u8 = undefined;
+        h.io.inject_post_with_headers(
+            TestHarness.http_slot,
+            "/products",
+            h.post_body(&body_buffer),
+            if (is_datastar_request) datastar ++ site_other else site_other,
+        );
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        if (is_datastar_request) {
+            try resp.expect_failure_datastar(.failed);
+        } else {
+            try resp.expect_failure(.failed);
+        }
+        try std.testing.expectEqual(@as(?auth.CookieIdentity, null), try resp.cookie());
+        try std.testing.expectEqual(calls_before, h.sidecar.call_times_count);
+        try std.testing.expect(!row_new_committed(&h));
+        try std.testing.expectEqual(@as(u64, 0), h.failures.?.written);
+        for ([_][]const u8{
+            "<code>origin_other_host</code>",
+            "Sec-Fetch-Site  (not sent)&#10;",
+            "Origin          https://&lt;evil&gt;.example&#10;",
+            "Host            shop.example</pre>",
+        }) |part| {
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, part) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "<evil>") == null);
+
+        // The same form on the shop's own page.
+        h.prepare_next_request();
+        h.io.inject_post_with_headers(
+            TestHarness.http_slot,
+            "/products",
+            h.post_body(&body_buffer),
+            if (is_datastar_request) datastar ++ site_own else site_own,
+        );
+        const resp_site = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp_site.expect_ok();
+        try std.testing.expect(row_new_committed(&h));
+        const cookie = (try resp_site.cookie()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(user_signed_in, cookie.user);
+    }
+}
+
 test "sessions: a forged cookie, or one of the old format, is a new visitor" {
     var h: TestHarness = undefined;
     try h.init();

@@ -577,7 +577,7 @@ fn route_answer_decode(
         try reader.int(u128, .little),
     }) });
     const body = try reader.take(try reader.int(u16, .big));
-    try fields.append(.{ .label = "body", .value = try bytes_text(arena, body) });
+    try fields.append(.{ .label = "data", .value = try bytes_text(arena, body) });
     try declarations_decode(arena, fields, reader);
 }
 

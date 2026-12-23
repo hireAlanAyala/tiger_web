@@ -304,6 +304,14 @@ Explored and left:
 `body` (the owner's word, in the uniform shape they proposed; `req.body`
 stays the request's own). The id is not repeated inside it.
 
+### A route's returned `params`: ruled 2026-12-22
+
+A route may today return `{ params }`, spread into a two-trip
+prefetch only; no handler of the example does. Deleted, by the
+owner's "Do what tiger beetle wants for these": a route passes on
+`{ id?, data }` and nothing else (`audit-build-1.md`, "Ruled by the
+owner").
+
 ### Carried, with the review's recommendation, not ruled on
 
 - **`// query q`**: the parameter is required for the route to match,
@@ -807,7 +815,15 @@ them: "Yes document these." Recorded as the verdict:
   ("that name is taken") prefetched and returned as a status, with the
   UNIQUE index the backstop behind it.
 
-Not ruled on: **writes recorded before a refusing status.** A status
+**Ruled, 2026-12-22** (the owner, of the three open points put to
+the chat and a TigerBeetle-minded review: "Do what tiger beetle wants
+for these"): a write's row expectation is **required** on every
+`UPDATE`, `DELETE` and upsert, spelled `.expectRows(n)`, which
+reverses "optional" above; and the build refuses a status that is not
+`ok` after a write unless that return is marked. The exact rules:
+`audit-build-1.md`, "Ruled by the owner".
+
+As it stood before that ruling: **writes recorded before a refusing status.** A status
 is not a rollback: `db.execute(...)` followed by `return "invalid"`
 still commits the write (the session's understanding of the code, not
 re-checked). Either the guide says so plainly, or a status can discard
@@ -898,7 +914,9 @@ then ruled ("Yes document the new verdicts"):
 
 Not ruled on:
 
-- **Writes under a status that is not `ok`.** The chat: they commit,
+- **Writes under a status that is not `ok`.** Ruled 2026-12-22, the
+  review's way: the build refuses it unless the return is marked
+  (piece 4, above). As it stood: the chat: they commit,
   and that is intended (a failed login counts its attempt and returns
   `invalid_password`). The TigerBeetle review: a refusal commits
   nothing, writes and dispatches alike, as TigerBeetle returns every
@@ -1038,7 +1056,17 @@ run.
 
 ### Owed
 
-- Nothing enforces escaping today.
+- Nothing enforces escaping today. **Not to be built now.** The owner,
+  2026-12-22, asked which road the TypeScript adapter takes (a build
+  check, the build inserting the escape, a tagged template): "I think
+  we should skip the templates as the entire client render will be
+  rewritten." The rule stands (what a render interpolates is escaped
+  unless marked trusted); how TypeScript meets it is decided with the
+  render's rewrite. Both reviews asked that day chose the tagged
+  template, and both noted that HTML escaping does not make a value
+  safe inside a URL or a Datastar expression
+  (`examples/ecommerce-ts/handlers/get_order.ts`): for whoever takes
+  it up.
 - The closing `throw` after the `switch` is written by hand; removing
   it is for the source rewriting, later.
 - The guide says a render "runs after the commit"; for the TypeScript

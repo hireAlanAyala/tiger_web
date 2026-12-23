@@ -1,15 +1,15 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .remove_collection_member
 // match DELETE /collections/:id/members/:sub_id
 export function route(req: RouteRequest): RouteResult | null {
-  return { id: req.params.id, body: { product_id: req.params.sub_id } };
+  return { id: req.params.id, data: { product_id: req.params.sub_id } };
 }
 
 // [prefetch] .remove_collection_member
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", msg.id),
+    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", ctx.id),
   };
 }
 
@@ -18,7 +18,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!ctx.prefetched.collection) return "not_found";
   db.execute(
     "UPDATE collection_members SET removed = 1 WHERE collection_id = ?1 AND product_id = ?2 AND removed = 0",
-    ctx.id, ctx.body.product_id,
+    ctx.id, ctx.data.product_id,
   );
   return "ok";
 }

@@ -1,7 +1,7 @@
 // A handler's `route`, `prefetch`, `handle` and `render` are synchronous.
 //
 // The sidecar calls each and takes what it returns at that moment: the
-// route's id and body, the prefetch's queries, the handle's status and
+// route's id and data, the prefetch's queries, the handle's status and
 // writes, the page. A promise is none of these, and what an `async`
 // function does after its first `await` runs when the request has been
 // answered: its writes are lost, a worker it dispatches then throws.

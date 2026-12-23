@@ -280,7 +280,10 @@ pub const SimSidecar = struct {
     route_search: bool,
 
     /// When set, a route_prefetch RESULT (not a search's) returns
-    /// these bytes as the body `route` built, in place of the request's.
+    /// these bytes as the data `route` built. Unset, the simulated
+    /// `route` returns the request's body as its data, as a route that
+    /// writes `data: JSON.parse(req.body)` does: its choice, not the
+    /// framework's (a route that returns no data gives `{}`).
     route_body: ?[]const u8,
 
     /// When set, a route_prefetch RESULT names this operation in place
@@ -2080,6 +2083,11 @@ pub const TestHarness = struct {
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
+        // After the server's tick and again after the IO: work the
+        // tick sent can end in the IO of the same tick (its process's
+        // close read there), and an observer that looked only at the
+        // end would never see it.
+        if (h.tick_observer) |observe| observe(h);
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
         if (h.tick_observer) |observe| observe(h);
@@ -2090,6 +2098,7 @@ pub const TestHarness = struct {
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
+        if (h.tick_observer) |observe| observe(h);
         h.sidecar.tick();
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);

@@ -29,7 +29,7 @@ import {
 } from "./protocol_generated.ts";
 import type { Workers } from "./types.ts";
 
-/** One `worker.<name>(id, body)` call, in wire form. */
+/** One `worker.<name>(id, data)` call, in wire form. */
 export interface Dispatch {
   name: Uint8Array;
   /** 16 bytes, little-endian: the encoding of a CALL's id. */
@@ -94,7 +94,7 @@ export function idBytes(id: string): Uint8Array {
 }
 
 /**
- * The JSON of a body a call carries: what `worker.<name>(id, body)`
+ * The JSON of the data a call carries: what `worker.<name>(id, data)`
  * dispatches, and what `operation.<name>(id, data)` names. The server
  * gives it to a function as its `ctx.data`, so it is a JSON object,
  * and none is `{}`. `noun` names it as the call's caller wrote it,
@@ -130,7 +130,7 @@ function shown(value: unknown): string {
   }
 }
 
-function dispatch(name: string, id: unknown, body: unknown): void {
+function dispatch(name: string, id: unknown, data: unknown): void {
   const scope = scopes.getStore();
   if (scope === undefined) {
     throw new Error(
@@ -157,25 +157,25 @@ function dispatch(name: string, id: unknown, body: unknown): void {
   if (nameBytes.length === 0 || nameBytes.length > worker_name_max) {
     throw new Error(`worker.${name}: a worker name is 1 to ${worker_name_max} bytes`);
   }
-  const checked = bodyJson(body, "the body", "the data the worker is given");
+  const checked = bodyJson(data, "the data", "the worker's ctx.data");
   if ("refused" in checked) throw new Error(`worker.${name}: ${checked.refused}`);
   const bodyBytes = encoder.encode(checked.json);
   if (idSize + bodyBytes.length > worker_args_max) {
     throw new Error(
-      `worker.${name}: the body is ${bodyBytes.length} bytes of JSON; ` +
+      `worker.${name}: the data is ${bodyBytes.length} bytes of JSON; ` +
       `the most is ${worker_args_max - idSize}`);
   }
   scope.dispatches.push({ name: nameBytes, id: idBytes(id), body: bodyBytes });
 }
 
 /**
- * `worker.<name>(id, body)`: ask for the worker `<name>` to run after
+ * `worker.<name>(id, data)`: ask for the worker `<name>` to run after
  * this handle's writes are committed. Returns nothing.
  */
 export const worker: Workers = new Proxy(Object.freeze({}) as Workers, {
   get(_target, name) {
     if (typeof name !== "string") return undefined;
-    return (id: string, body?: Record<string, unknown>) => dispatch(name, id, body);
+    return (id: string, data?: Record<string, unknown>) => dispatch(name, id, data);
   },
   set() {
     throw new Error("worker: nothing can be assigned to it");

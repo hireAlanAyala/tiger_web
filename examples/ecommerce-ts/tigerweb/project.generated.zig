@@ -9,7 +9,7 @@
 const std = @import("std");
 
 /// `body_max` in `.tigerweb`: the most bytes of a request's body,
-/// and of the body `route` returns.
+/// and of the data `route` returns, as JSON.
 pub const request_body_max = 8192;
 pub const body_max = 8192;
 
@@ -745,4 +745,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x95f5179e52d5424e7cfc7e14dd9643e7;
+pub const build_digest: u128 = 0x2a96b87ac37d4f06552dd0cecee14778;

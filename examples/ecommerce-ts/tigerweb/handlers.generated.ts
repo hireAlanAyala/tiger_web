@@ -135,7 +135,7 @@ function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
 
 export interface OperationPhases {
   route?: (req: any) => any | null;
-  prefetch?: (msg: any, db: any) => any;
+  prefetch?: (ctx: any, db: any) => any;
   /** A status, or a status and a session. null: the request's handle
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;
@@ -251,4 +251,4 @@ export const crons = table<number>({"purge_login_codes":60000});
 /** The build this table was generated in: the scanner's digest of the
  *  project file the server is compiled with and of the manifest. The
  *  sidecar states it in READY; a server of another build refuses it. */
-export const buildDigest = 0x95f5179e52d5424e7cfc7e14dd9643e7n;
+export const buildDigest = 0x2a96b87ac37d4f06552dd0cecee14778n;

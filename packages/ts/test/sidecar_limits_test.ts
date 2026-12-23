@@ -160,23 +160,23 @@ const handlers: Record<string, any> = {
     render: () => "rows",
   },
   route_body: {
-    route: (req: any) => ({ id, body: { s: "x".repeat(Number(req.params.n)) } }),
+    route: (req: any) => ({ id, data: { s: "x".repeat(Number(req.params.n)) } }),
     handle: () => "ok",
     render: () => "ok",
   },
   prefetch_sql_over: {
-    route: () => ({ id, body: {} }),
-    prefetch: (_msg: any, db: any) => ({ a: db.query("x".repeat(sql_max + 1)) }),
+    route: () => ({ id, data: {} }),
+    prefetch: (_ctx: any, db: any) => ({ a: db.query("x".repeat(sql_max + 1)) }),
   },
   prefetch_params_over: {
-    route: () => ({ id, body: {} }),
-    prefetch: (_msg: any, db: any) => ({ a: db.query("SELECT 1", ...new Array(256).fill(1)) }),
+    route: () => ({ id, data: {} }),
+    prefetch: (_ctx: any, db: any) => ({ a: db.query("SELECT 1", ...new Array(256).fill(1)) }),
   },
   // Two queries whose text parameters are n bytes in all.
   prefetch_declarations: {
-    route: (req: any) => ({ id, body: { n: Number(req.params.n) } }),
-    prefetch: (msg: any, db: any) => {
-      const n = msg.body.n as number;
+    route: (req: any) => ({ id, data: { n: Number(req.params.n) } }),
+    prefetch: (ctx: any, db: any) => {
+      const n = ctx.data.n as number;
       const first = Math.floor(n / 2);
       return {
         a: db.query(declarationSql, "w".repeat(first)),
@@ -186,14 +186,14 @@ const handlers: Record<string, any> = {
   },
   // Parameters past the end of the buffer the answer is built in.
   prefetch_declarations_far_over: {
-    route: () => ({ id, body: {} }),
-    prefetch: (_msg: any, db: any) => ({
+    route: () => ({ id, data: {} }),
+    prefetch: (_ctx: any, db: any) => ({
       a: db.query(declarationSql, ...new Array(5).fill("w".repeat(60_000))),
     }),
   },
   prefetch_queries_over: {
-    route: () => ({ id, body: {} }),
-    prefetch: (_msg: any, db: any) => {
+    route: () => ({ id, data: {} }),
+    prefetch: (_ctx: any, db: any) => {
       const declared: Record<string, unknown> = {};
       for (let i = 0; i <= queries_max; i++) declared[`q${i}`] = db.query("SELECT 1");
       return declared;
@@ -221,15 +221,15 @@ const handlers: Record<string, any> = {
     render: () => "page",
   },
   ambient_render: { handle: () => "ok", render: () => String(new Date()) },
-  ambient_route: { route: () => ({ id: crypto.randomUUID(), body: {} }), handle: () => "ok" },
+  ambient_route: { route: () => ({ id: crypto.randomUUID(), data: {} }), handle: () => "ok" },
   ambient_prefetch: {
-    route: () => ({ id, body: {} }),
+    route: () => ({ id, data: {} }),
     prefetch: () => { performance.now(); return {}; },
     handle: () => "ok",
     render: () => "page",
   },
   route_promise: {
-    route: () => Promise.resolve({ id, body: {} }),
+    route: () => Promise.resolve({ id, data: {} }),
     handle: () => "ok",
     render: () => "page",
   },
@@ -240,13 +240,13 @@ const handlers: Record<string, any> = {
       timeSeen.route = req.now;
       whoSeen.route = [req.visitor, req.user];
       randomSeen.route = req.random.id("order");
-      return { id, body: {} };
+      return { id, data: {} };
     },
-    prefetch: (msg: any, db: any) => {
-      timeSeen.prefetch = msg.now;
-      whoSeen.prefetch = [msg.visitor, msg.user];
-      randomSeen.prefetch = msg.random.id("order");
-      return { clock: db.query(timeQuery, msg.now) };
+    prefetch: (ctx: any, db: any) => {
+      timeSeen.prefetch = ctx.now;
+      whoSeen.prefetch = [ctx.visitor, ctx.user];
+      randomSeen.prefetch = ctx.random.id("order");
+      return { clock: db.query(timeQuery, ctx.now) };
     },
     handle: (ctx: any) => {
       timeSeen.handle = ctx.now;
@@ -284,7 +284,7 @@ const handlers: Record<string, any> = {
   },
   // A cron: a prefetch and a handle, run by the server with no request.
   cron_sweep: {
-    prefetch: (msg: any, db: any) => ({ due: db.query(timeQuery, msg.now) }),
+    prefetch: (ctx: any, db: any) => ({ due: db.query(timeQuery, ctx.now) }),
     handle: (ctx: any) => {
       randomSeen.cron = ctx.random.id("order");
       cronSaw = { ...ctx, prefetched: { ...ctx.prefetched } };
@@ -293,7 +293,7 @@ const handlers: Record<string, any> = {
   },
   // A route whose id is the path's, whatever the client wrote there.
   route_id: {
-    route: (req: any) => ({ id: req.params.id, body: {} }),
+    route: (req: any) => ({ id: req.params.id, data: {} }),
     handle: () => "ok",
     render: () => "routed",
   },
@@ -716,7 +716,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 // server's `body_max`), on two trips and on one alike, never cut.
 {
   const max = registry.bodyMax!;
-  const refused = `[route] .route_body: route returned a body of ${max + 1} bytes of JSON; ` +
+  const refused = `[route] .route_body: route returned data of ${max + 1} bytes of JSON; ` +
     `the most is ${max} (raise it with body_max in .tigerweb, at most 65535)`;
   // {"s":"<n>"} is the n characters and 8 more.
   const fits = await call("route_prefetch", routePrefetchArgs(`/body/${max - 8}`));
@@ -782,7 +782,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   clear();
   const routed = await callRaw("route_prefetch", timed(BigInt(t1), routePrefetchArgs("/time")));
   check("two trips: route is given the CALL's time", timeSeen.route === t1, `${timeSeen.route}`);
-  check("two trips: prefetch is given it as msg.now", timeSeen.prefetch === t1,
+  check("two trips: prefetch is given it as ctx.now", timeSeen.prefetch === t1,
     `${timeSeen.prefetch}`);
   const declared = Buffer.from(routed.data);
   check("two trips: the prefetch's query has it as its parameter, an integer",
@@ -952,7 +952,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const prefetched = failure(await call("route_prefetch", routePrefetchArgs("/ambient-prefetch")));
   check("a prefetch that reads the clock fails the request",
     prefetched.startsWith(
-      `[prefetch] .ambient_prefetch: uses \`performance.now()\`, ${clock} \`msg.now\``),
+      `[prefetch] .ambient_prefetch: uses \`performance.now()\`, ${clock} \`ctx.now\``),
     prefetched);
   const after = await handle("db_writes_at_limit");
   check("the next request runs as before", writeCount(after) === writes_max,
@@ -1006,7 +1006,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("handle_render: answered", handled.flag === ResultFlag.success, failure(handled));
   const both = JSON.stringify([requestVisitorHex, requestUserHex]);
   for (const phase of ["route", "prefetch", "handle", "render"]) {
-    check(`${phase} is given req/msg/ctx.visitor and .user`,
+    check(`${phase} is given req/ctx.visitor and .user`,
       JSON.stringify(whoSeen[phase]) === both, JSON.stringify(whoSeen[phase]));
   }
   // Nobody signed in: the user is null.
@@ -1129,7 +1129,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 }
 
 // --- A cron: a handle_render with no route. Its handle is given the
-// time, an id of zeros, an empty body and the rows the server read; no
+// time, an id of zeros, empty data and the rows the server read; no
 // page is rendered.
 {
   cronSaw = null;
@@ -1141,7 +1141,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("its handle is given the operation", cronSaw?.operation === "cron_sweep",
     JSON.stringify(cronSaw));
   check("an id of zeros", cronSaw?.id === "0".repeat(32), cronSaw?.id);
-  check("an empty body", JSON.stringify(cronSaw?.body) === "{}", JSON.stringify(cronSaw?.body));
+  check("empty data", JSON.stringify(cronSaw?.data) === "{}", JSON.stringify(cronSaw?.data));
   check("the CALL's time as ctx.now", cronSaw?.now === callNowMs, `${cronSaw?.now}`);
   check("no visitor and no user", cronSaw?.visitor === null && cronSaw?.user === null,
     `${cronSaw?.visitor} ${cronSaw?.user}`);

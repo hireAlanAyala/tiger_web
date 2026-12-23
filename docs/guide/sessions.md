@@ -18,19 +18,19 @@ Every function of a request is given both:
 
 ```ts
 export function route(req: RouteRequest) { /* req.visitor, req.user */ }
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) { /* msg.visitor, msg.user */ }
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) { /* ctx.visitor, ctx.user */ }
 export function handle(ctx: HandleContext, db: WriteDb) { /* ctx.visitor, ctx.user */ }
 export function render(ctx: RenderContext) { /* ctx.visitor, ctx.user */ }
 ```
 
-A prefetch may pass `msg.visitor` or `msg.user` to a query as they are.
+A prefetch may pass `ctx.visitor` or `ctx.user` to a query as they are.
 A null user is SQL `NULL`, so a query for the user's row finds none:
 
 ```ts
 // [prefetch] .page_load_login
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+    account: db.query("SELECT email FROM users WHERE user_id = ?1", ctx.user),
   };
 }
 ```
@@ -51,7 +51,7 @@ export function handle(ctx: HandleContext, db: WriteDb) {
   const user = ctx.prefetched.user;
   if (user) return { status: "ok", session: { signIn: user.user_id } };
   // The first sign-in makes the account, with this browser's id.
-  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.body.email);
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.data.email);
   return { status: "ok", session: { signIn: ctx.visitor } };
 }
 
@@ -111,7 +111,18 @@ The example's `handlers/logout_everywhere.ts` does the second.
 - A sign-out changes this browser's cookie. A copy of the cookie taken
   before it is still signed in until its 30 days end or its user is
   revoked, live pages included.
-- The cookie has no `Secure` attribute. Serve the site over TLS and
-  have your proxy add it if it should never travel in clear.
+- The cookie is `__Host-tiger_id`, `Secure`, `HttpOnly` and
+  `SameSite=Lax`. A browser keeps a `Secure` cookie only over HTTPS or
+  on `http://localhost`: a site served over plain HTTP to any other
+  host (a phone on the local network, say) gets no cookie back, so
+  every request is a new visitor and nobody can stay signed in.
+- A write from another site is refused before any handler runs
+  ("This could not be done"). A request that is not a GET passes when
+  the browser says it comes from the site itself (`Sec-Fetch-Site:
+  same-origin`, or `none` for one typed in the address bar); without
+  that header, when its `Origin` is the address it was sent to; and
+  when it carries neither, as a script or `curl` sends it. A form or a
+  `fetch` from another site cannot sign a browser in or change
+  anything. A link from another site is a GET and works.
 - Changing the server's key (`SECRET_KEY`) signs everyone out and
   makes every browser a new visitor.

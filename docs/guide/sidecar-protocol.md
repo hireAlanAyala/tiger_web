@@ -319,7 +319,7 @@ The server reads its clock once a tick and an operation takes that
 reading when it starts. Every CALL of that operation carries the same
 value: the two of a two-trip request agree, however long they are
 apart. The adapter gives it to each function of the operation as
-`now` (`req.now`, `msg.now`, `ctx.now`); a handler uses it instead of
+`now` (`req.now`, `ctx.now`); a handler uses it instead of
 the system clock. The operation submitted for a worker's end is an
 operation of its own, with its own time. Worker CALLs carry none.
 
@@ -335,7 +335,7 @@ this value, written as an integer: the server writes it into the params
 of a 1-RT `handle_render`, and the adapter works it out from the time
 it was sent.
 
-`visitor` and `user` come from the request's signed cookie, `tiger_id`,
+`visitor` and `user` come from the request's signed cookie, `__Host-tiger_id`,
 checked by the server once per request. A request without one, or
 with one that does not verify, is a new visitor: the server makes an
 id for it, the user is 0, and the response sets the cookie. The
@@ -353,7 +353,7 @@ Prefetch parameters `{ "source": "visitor" }` and
 operation's reference under the server's secret key, taken when the
 operation starts. Every CALL of the operation carries the same seed; a
 submitted operation and a cron's run have their own. The adapter gives every
-function of the operation `random` (`req.random`, `msg.random`,
+function of the operation `random` (`req.random`,
 `ctx.random`), which draws values from the seed by name: `id(name)`,
 `int(name, n)`, `bytes(name, n)`. The derivation is fixed, and an
 adapter must implement it exactly and pass
@@ -385,8 +385,8 @@ The route section says whether the handler's `route` still has to run.
   prefetch queries itself; it has not run `route`. `body` is the
   request body as received. The adapter runs the operation's `route`
   on `method`, `path` and `body`. If it accepts, `handle` and `render`
-  see the id and body that `route` returned (the request body when it
-  returned none), exactly as they would after `route_prefetch`.
+  see the id and data that `route` returned (`ctx.data`: `{}` when it
+  returned none, never the request body), exactly as they would after `route_prefetch`.
 
   The rows that follow were fetched before `route` ran, with
   parameters the server took from the request itself: the path's
@@ -397,7 +397,7 @@ The route section says whether the handler's `route` still has to run.
   per query: [param_count: u8][params: type tag + value, as in a row]
   ```
 
-  Only `route` decides the id and body, so the adapter must work out
+  Only `route` decides the id and data, so the adapter must work out
   the parameters the operation's queries call for from `route`'s
   result (the manifest lists them per operation, under `queries`) and
   compare them with `params`, byte for byte. If they differ, the rows
@@ -492,7 +492,7 @@ A worker's run has ended, and the server submits an ordinary
 operation for it: the operation the worker named, or the worker's
 failure operation. This is the first of two trips, as `route_prefetch`
 is for a request, with no route: run the operation's `prefetch` on the
-id and body given.
+id and data given (the body, as the handlers' `ctx.data`).
 
 ```
 [context: 72 bytes]           — this operation's context (above): its own time and seed, visitor and user 0
@@ -668,7 +668,7 @@ detect QUERY_RESULT arrivals.
 [args: remaining bytes]       — as dispatched: [id: 16 bytes LE][body: JSON]
 ```
 
-The worker function is given the id and the parsed body (`ctx.id`,
+The worker function is given the id and the parsed data (`ctx.id`,
 `ctx.data`) and the run's `AbortSignal` (`ctx.signal`). No time: a
 worker runs outside any operation, and its CALL is not one.
 
@@ -697,7 +697,7 @@ frames and their meaning for testing an implementation.
 
 ### Dispatch serialization (in handle_render RESULT)
 
-When a handler calls `worker.xxx(id, body)`, the dispatch is
+When a handler calls `worker.xxx(id, data)`, the dispatch is
 serialized in the handle_render RESULT's dispatch section:
 
 ```
