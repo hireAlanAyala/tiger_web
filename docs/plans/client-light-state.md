@@ -282,6 +282,59 @@ in production the engine stops that element and shows that it did.
 - Unsaved input: the chat, an id and a marker; the review, the id
   alone.
 
+## What a throwaway experiment found, 2026-12-22
+
+Three pages (a menu and tabs, the note form, drag and drop) built
+against this design outside the repository, by an agent; its node
+tests were run again here (37 pass) and its diff of the copy read.
+
+Sizes: the subset's parser 582 lines; the rest of the build 337; the
+core 233; the browser side 107, with 153 more that read a page and
+its declarations at run time; the copied swap 558. What a browser
+loads, minified and gzipped: 6.7 KB, the swap 1.9 KB of it.
+
+The copy: its 536 lines are unchanged. Twenty lines are added above
+them, giving its seven imports the values they have in Datastar
+1.0.5. Nothing of Datastar's own had to be cut; those features do
+nothing unless their attributes appear.
+
+What headless Chromium showed across a swap, with the copy as it is:
+
+- A control with an id the person typed in: kept, with focus and the
+  caret, when the server's value is the same; the server's taken, the
+  caret at the end, when it changed.
+- A checkbox: kept, unless the server's changed.
+- An element moved, keeping its id: the same node, focus and caret.
+- A control with no id, when something is put before it: its text is
+  gone, and focus is left on the wrong control or lost.
+
+What the design could not say, or says twice:
+
+- **Drag and drop, save on drop, cannot be written.** A handler
+  cannot cancel an event's default (so a drop never fires), cannot
+  send, and has no list value.
+- **A bound control: the table against "the copy's behaviour
+  stands".** The copy takes the server's value; the table keeps the
+  person's and marks the conflict. Doing the table's on top of the
+  copy loses the caret.
+- **The copy removes what the engine set** (a style, a class,
+  `disabled`, the conflict mark), being attributes the server did not
+  send; the engine sets every display again after each swap. Whether
+  that is seen as a flash was not looked at.
+- **The table has no row** for the same declaration that the person
+  wrote, and does not say when "written" or a conflict mark ends.
+- **A nested declaration hides an outer signal of the same name** in
+  silence; only a local is forbidden to.
+- **Ids made per row at run time**: the build cannot name them, so
+  the nearest-declaration rule is in the build and in the engine.
+- **"A new page" is not defined**: what the server sends, and how the
+  page's module of handlers reaches the browser when it changes.
+- **What survives a swap on an unbound control cannot be tested in
+  node**: that is the copy's, and needs a browser.
+
+Not done: the server's check of its forms; a strict content security
+policy and Trusted Types; a real drag; input methods; `<select>`.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
