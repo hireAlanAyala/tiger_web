@@ -125,6 +125,81 @@ Its strongest argument against the split: the example gets a repeat
 wrong in 11 of its 16 browser writes, each fixable in a few lines by
 the developer, none of them refused by anything.
 
+### "Send once, then read", and what broke it
+
+The session proposed removing the repeat instead of making it safe:
+the engine sends a write once, one write in flight per page, and when
+no answer arrives it reads the page again. Put to the chat and a
+TigerBeetle-minded review to break. Both: it does not hold as stated.
+
+- **A browser sends a POST twice by itself.** Chromium resends a
+  request when a reused connection is reset before response headers,
+  whatever the method (`HttpNetworkTransaction::ShouldResendRequest`;
+  RFC 9110 section 9.2.2 calls it the riskier approach). This server
+  is killed, never shut down: it commits, dies before answering, and
+  the browser resends to the next one. Applied twice, one success
+  reported, nothing shown. Firefox's present code, Safari, cloud load
+  balancers and HTTP/3 were not checked; nginx (since 1.9.13), TLS
+  early data in Chromium and HTTP/2's refused streams were cleared.
+- **The read can run before the write.** The server never learns that
+  a browser gave up; a mutation waits behind those ahead of it, each
+  up to 5 s, up to 128 queued: about eleven minutes, and a request
+  delayed in transit later still. A read takes no turn and is answered
+  at once.
+- **A page of the current state does not say whose write applied**:
+  two inventory counts, a sign-in whose code is used and whose cookie
+  was lost.
+- **A 502 or 504 is a proxy's, not the server's**: unknown, never a
+  failure.
+- **Kept input**: only what the person typed; a hidden value of the
+  server's (a version) is never refreshed from the read.
+
+### The server makes the write's reference, when it renders the form
+
+The owner, 2026-12-22, of a client-made attempt id: "an invariant is
+that the browser mostly owns nothing and the server owns everything.
+We kind of went against this."
+
+So the identity of a write is the server's. The server already makes
+a reference for every operation, when the request arrives; made when
+the form is rendered instead, the form carries it, the browser holds
+only what the server put in the page, and it works as a hidden field
+with no script. The review's judgement: better than a client-made id.
+As it would stand:
+
+- Signed, with the time it was issued, bound to the visitor and the
+  operation; derived from the rendering operation's reference and the
+  form's place in the page, so a replayed render gives the same bytes.
+  Separate from the reference the operation takes when it runs.
+- Recorded with the commit, in a table of the framework's written in
+  the write's own transaction (as `tiger_web_revoked` is): the audit
+  of "did this commit".
+- **One commit per reference.** A second write under a reference that
+  committed is answered "already done" by the framework and the
+  developer's read follows; no reply is stored. It is the only thing
+  that catches the browser's own resend. Two tabs or a page reached
+  by the back button share a reference: the second submit is refused
+  in the open, with a new form.
+- Asked about a reference: committed; running (the slots and the
+  queue are looked at); or neither, and then the server closes it, so
+  a write that arrives late is refused. Past a window from its issue
+  a reference is refused and its row pruned, so "too old to know"
+  never covers a write that could still run.
+- A start deadline for a mutation, after which it is answered
+  "nothing applied" and never runs.
+- A hazard found: a handler's random values come from the reference
+  alone, so the same reference with another body draws the same
+  values (a login code for one address, then for another). One commit
+  per reference closes it.
+- It does not order a tab's writes: one write in flight does that.
+- Cost: a row per mutation. To be measured before it is proposed for
+  building; the owner refused a 20 to 27% cost on writes before.
+
+Not ruled. The owner's to decide: one commit per reference (the
+review holds it is a fact of the framework's, "this attempt already
+committed", and not what a repeat means; the owner kept a stored
+reply out); the window; the deadline; the row per write.
+
 ## Ordering one client's requests (an older draft)
 
 `draft_per-client-ordered-execution.md` (2026-04-27, from the
