@@ -135,6 +135,65 @@ comparison, so both are kept or both replaced.
 - What the copy removes of what the engine set, the redraw sets
   again in the same step.
 
+## What the second experiment found, 2026-12-22
+
+A throwaway build of this design outside the repository
+(`sig`, handlers, `{{ }}`, the four refusals, the rule in headless
+Chromium with the copied swap, four pages, one of them drag and drop
+in the developer's own JavaScript). Its tests were run again here: 16
+of the build and 83 checks in the browser pass, the copy unchanged.
+
+Sizes: the build 801 lines over a parser from npm; the engine 193;
+the copy 558. A browser loads 3.9 KB minified and gzipped (engine,
+swap and one page's code).
+
+It works as designed: closures, nested functions, a timer's callback
+and code after an `await` read the live signal; `{quantity}` in an
+object is rewritten and `{quantity: 7}` and `obj.quantity` are not;
+text from the server holding `{{` stays text; a value holding
+`</script>` goes through the encoder; unrestricted JavaScript (the
+drag page, `fetch`) runs beside signals.
+
+What the design did not say, and has to:
+
+1. **A declaring element made once per row cannot be built.** Code is
+   compiled once and is the same for every request, so an id made
+   from a record, or a server value inside a handler, cannot be in
+   it. Lists need an answer.
+2. **The page's scripts are moved into one module** (a strict content
+   security policy forbids inline ones), which changes four things:
+   strict mode; nothing lands on `window`; the code runs after the
+   page is read, not where it sits; a name at the top of two scripts
+   collides. And a native handler's lookup through its element and
+   form is lost: `onclick="reset()"` in a form no longer finds the
+   form's `reset`.
+3. **Two `${ }`.** With the server's holes written `${ }`, a
+   developer's own template literal in a page's script must be
+   written `\${`.
+4. **Refusal 4 holds only by a rule not written above**: for
+   `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
+   carries the signal's server value in the control, and the engine
+   writes the property, never the attribute. (Writing the attribute
+   made the caret jump.)
+5. **Refusal 2 is not needed**: the build writes the signal's first
+   value as data itself, so it can encode `${row.x}` in a `sig`
+   without being asked.
+6. **Rule 6**: Chromium raises `blur` inside the swap when a focused
+   element is removed. Compiled handlers are dropped during the step;
+   a listener the developer added with `addEventListener` runs in the
+   middle of it and cannot be stopped.
+7. **"A navigation" is the browser's**: the only way to end the old
+   page's timers, listeners and streams.
+8. A `sig` whose first value is neither a literal nor the server's
+   (`Date.now()`) is refused. True-or-false attributes follow HTML's
+   own list; others get text (`aria-expanded="true"`).
+9. Refusal 4 is got round by `event.target.value` and by a helper.
+
+Not done: the first paint as the advisers later advised (here a
+`{{ }}` is empty and Save is live until the engine runs); select and
+radio; Firefox and Safari; the cost of redrawing a large page (every
+write rescans the document); a rendered page's check in development.
+
 ## The owner on the open points, 2026-12-22
 
 1. Sending: "I think we landed on a global object called Operation
