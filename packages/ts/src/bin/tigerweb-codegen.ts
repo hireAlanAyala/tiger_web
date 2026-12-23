@@ -4,7 +4,7 @@
 // Usage: tigerweb-codegen <manifest.json> <output.ts> [operations.json] [operations.ts]
 // Called by the .tigerweb build hook.
 
-import { runCodegen } from "../codegen.ts";
+import { codegenFailureSay, runCodegen } from "../codegen.ts";
 
 const manifestPath = process.argv[2];
 const outputPath = process.argv[3];
@@ -16,4 +16,13 @@ if (!manifestPath || !outputPath) {
   process.exit(1);
 }
 
-runCodegen({ manifestPath, outputPath, opsRegistryPath, opsOutputPath });
+// What fails is said once, without a stack: the developer's setup (a
+// path in `build =` in `.tigerweb`) plainly, with what to do, and
+// anything else as the framework's fault, with its cause
+// (`codegenFailureSay`).
+try {
+  runCodegen({ manifestPath, outputPath, opsRegistryPath, opsOutputPath });
+} catch (error) {
+  console.error(codegenFailureSay(error));
+  process.exit(1);
+}

@@ -9,7 +9,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const annotation_binding = @import("annotation_binding.zig");
+const build_diagnostic = @import("build_diagnostic.zig");
 
+const Diagnostics = build_diagnostic.List;
+const Expected = build_diagnostic.Expected;
+const File = build_diagnostic.File;
+const Span = build_diagnostic.Span;
 const Phase = scanner.Phase;
 const Annotation = scanner.Annotation;
 const LanguageAdapter = scanner.LanguageAdapter;
@@ -285,7 +290,8 @@ test "declaration_parse: what it refuses, one case at least for each refusal" {
 const TestWalk = struct {
     annotations: std.ArrayList(Annotation),
     errors: u32,
-    report: std.ArrayList(u8),
+    diagnostics: Diagnostics,
+    files: [1]File,
 
     fn deinit(walk: *TestWalk) void {
         for (walk.annotations.items) |ann| {
@@ -295,23 +301,30 @@ const TestWalk = struct {
             if (ann.route_match) |route_match| route_match.deinit(std.testing.allocator);
         }
         walk.annotations.deinit();
-        walk.report.deinit();
+    }
+
+    /// The walk said nothing: no error, no warning.
+    fn expect_none(walk: *const TestWalk) !void {
+        try std.testing.expectEqual(@as(u32, 0), walk.errors);
+        try build_diagnostic.expect_errors(&walk.files, &walk.diagnostics, &.{});
+        try build_diagnostic.expect_warnings(&walk.files, &walk.diagnostics, &.{});
     }
 };
 
-/// One file through the walk, as `scan` reads it: what it refuses goes
-/// to the result's `report`.
+/// One file through the walk, as `scan` reads it, as the scan's file 0:
+/// what it refuses goes to the result's `diagnostics`.
 fn test_walk(content: []const u8, path: []const u8) !TestWalk {
     var result: TestWalk = .{
         .annotations = std.ArrayList(Annotation).init(std.testing.allocator),
         .errors = 0,
-        .report = std.ArrayList(u8).init(std.testing.allocator),
+        .diagnostics = .{},
+        .files = .{.{ .path = path, .content = content }},
     };
     errdefer result.deinit();
-    const writer = result.report.writer();
     result.errors = try scanner.file_scan(
         std.testing.allocator,
-        writer.any(),
+        &result.diagnostics,
+        0,
         content,
         path,
         &result.annotations,
@@ -319,20 +332,45 @@ fn test_walk(content: []const u8, path: []const u8) !TestWalk {
     return result;
 }
 
-/// What the walk says of one file, which it refuses once, and how many
-/// annotations it registered all the same.
+/// What the walk says of one file, which it refuses once (`expected`,
+/// with the name it gives, "" for none), and how many annotations it
+/// registered all the same.
 fn test_walk_refused(
     content: []const u8,
     path: []const u8,
-    expected: []const u8,
+    expected: build_diagnostic.Expected,
+    name: []const u8,
     registered: usize,
 ) !void {
     var result = try test_walk(content, path);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings(expected, result.report.items);
+    try build_diagnostic.expect_errors(&result.files, &result.diagnostics, &.{expected});
+    try build_diagnostic.expect_warnings(&result.files, &result.diagnostics, &.{});
     try std.testing.expectEqual(@as(u32, 1), result.errors);
+    try std.testing.expectEqualStrings(name, result.diagnostics.errors_slice()[0].name.slice());
+    // A refused annotation is registered all the same, so that its
+    // operation is not also said to lack the phase.
     try std.testing.expectEqual(registered, result.annotations.items.len);
+    const refused_declaration = switch (expected.kind) {
+        .annotation_without_function,
+        .declaration_not_a_function,
+        .function_not_exported,
+        .function_type_parameters,
+        .function_without_body,
+        .constant_not_a_function,
+        .arrow_without_semicolon,
+        .arrow_returns_function,
+        .return_type_in_braces,
+        => true,
+        else => false,
+    };
+    // A comment refused under the annotation: what its directives say
+    // is not known (`Annotation.directive_refused`).
+    const refused_comment = !refused_declaration and expected.kind != .annotation_inside_function;
+    const first = result.annotations.items[0];
+    try std.testing.expectEqual(refused_declaration, first.binding == .refused);
+    try std.testing.expectEqual(refused_comment, first.directive_refused);
 }
 
 const TestBound = struct { phase: Phase, line: u32, function_line: u32, name: []const u8 };
@@ -348,7 +386,7 @@ fn test_bound_expect(annotations: []const Annotation, expected: []const TestBoun
         }
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => return error.TestUnexpectedResult,
+            .none, .skipped, .refused => return error.TestUnexpectedResult,
         };
         try std.testing.expectEqual(bound.function_line, function.line);
         try std.testing.expectEqualStrings(bound.name, function.name);
@@ -389,8 +427,7 @@ test "walk: the function under the annotation, past its directives and blank lin
     , "t.ts");
     defer ts.deinit();
 
-    try std.testing.expectEqualStrings("", ts.report.items);
-    try std.testing.expectEqual(@as(u32, 0), ts.errors);
+    try ts.expect_none();
     try test_bound_expect(ts.annotations.items, &.{
         .{ .phase = .translate, .line = 1, .function_line = 5, .name = "accept" },
         .{ .phase = .prefetch, .line = 9, .function_line = 11, .name = "reads" },
@@ -428,8 +465,7 @@ test "walk: the function under the annotation, past its directives and blank lin
     , "test.zig");
     defer zig.deinit();
 
-    try std.testing.expectEqualStrings("", zig.report.items);
-    try std.testing.expectEqual(@as(u32, 0), zig.errors);
+    try zig.expect_none();
     try test_bound_expect(zig.annotations.items, &.{
         .{ .phase = .translate, .line = 3, .function_line = 5, .name = "route" },
         .{ .phase = .prefetch, .line = 9, .function_line = 11, .name = "prefetch" },
@@ -462,8 +498,7 @@ test "walk: two operations in one TypeScript file, each phase its own function" 
     , "t.ts");
     defer result.deinit();
 
-    try std.testing.expectEqual(@as(u32, 0), result.errors);
-    try std.testing.expectEqualStrings("", result.report.items);
+    try result.expect_none();
     const expected = [_]struct { operation: []const u8, name: []const u8 }{
         .{ .operation = "pair_first", .name = "first_accept" },
         .{ .operation = "pair_first", .name = "first_reads" },
@@ -481,130 +516,177 @@ test "walk: two operations in one TypeScript file, each phase its own function" 
     }
 }
 
-test "walk: each refusal of a declaration says what to write instead" {
-    const above = "error: t.ts:1: [handle] .save is above ";
-    const cases = [_]struct { content: []const u8, said: []const u8 }{
+test "walk: each refusal of a declaration, at the name it declares, under its annotation" {
+    // At the function's name; at the line's code when it declares none.
+    const cases = [_]struct {
+        content: []const u8,
+        kind: build_diagnostic.Kind,
+        column: u32,
+        name: []const u8,
+    }{
         .{
             .content = "// [handle] .save\nexport default function (ctx) {\n}\n",
-            .said = above ++ "code that is not a function the build can name. Write the " ++
-                "function on the first line under the annotation and its directives, as " ++
-                "`export function name(`, `export async function name(` or " ++
-                "`export const name =`\n",
+            .kind = .declaration_not_a_function,
+            .column = 1,
+            .name = "",
         },
         .{
             .content = "// [handle] .save\nfunction save() {\n}\n",
-            .said = above ++ "`save`, which is not exported: the build imports the " ++
-                "function by its name. Write `export` before it\n",
+            .kind = .function_not_exported,
+            .column = 10,
+            .name = "save",
         },
         .{
             .content = "// [handle] .save\nexport function save<T>(ctx: T) {\n}\n",
-            .said = above ++ "`save`, which takes type parameters: a phase function is " ++
-                "called by the framework with one type. Remove the type parameters\n",
+            .kind = .function_type_parameters,
+            .column = 17,
+            .name = "save",
         },
         .{
             .content = "// [handle] .save\nexport function save(a: string): string;\n" ++
                 "export function save(a) {\n  return a;\n}\n",
-            .said = above ++ "a declaration of `save` that has no body (an overload " ++
-                "signature). Write the annotation above the function that has the body\n",
+            .kind = .function_without_body,
+            .column = 17,
+            .name = "save",
         },
         .{
             .content = "// [handle] .save\nexport const save = wrap(() => {});\n",
-            .said = above ++ "`save`, whose value is not a function written there. The " ++
-                "build checks the function's body: write it as a function declaration or " ++
-                "as an arrow function\n",
+            .kind = .constant_not_a_function,
+            .column = 14,
+            .name = "save",
         },
         .{
             .content = "// [handle] .save\nexport const save = (ctx) => ok(ctx)\n\n" ++
                 "export function other() {}\n",
-            .said = above ++ "`save`, an arrow function with no `;` at its end: the build " ++
-                "cannot tell where it stops. End it with `;`\n",
+            .kind = .arrow_without_semicolon,
+            .column = 14,
+            .name = "save",
         },
         .{
             .content = "// [handle] .save\nexport const save = (a) => (b) => a;\n",
-            .said = above ++ "`save`, an arrow function that returns an arrow function or " ++
-                "whose return type is a function type. Write it as a function declaration\n",
+            .kind = .arrow_returns_function,
+            .column = 14,
+            .name = "save",
         },
     };
-    for (cases) |case| try test_walk_refused(case.content, "t.ts", case.said, 0);
+    for (cases) |case| {
+        try test_walk_refused(case.content, "t.ts", .{
+            .kind = case.kind,
+            .path = "t.ts",
+            .line = 2,
+            .column = case.column,
+            .operation = "save",
+        }, case.name, 1);
+    }
 
-    const zig_above = "error: test.zig:1: [route] .get_note is above ";
     try test_walk_refused(
         "// [route] .get_note\n// match GET /notes/:id\npub const route = other.route;\n",
         "test.zig",
-        zig_above ++ "`route`, whose value is not a function written there. The build " ++
-            "checks the function's body: write it as a function declaration or as an " ++
-            "arrow function\n",
-        0,
+        .{
+            .kind = .constant_not_a_function,
+            .path = "test.zig",
+            .line = 3,
+            .column = 11,
+            .operation = "get_note",
+        },
+        "route",
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\npub fn route(ctx: Context) error{Bad}!void {\n}\n",
         "test.zig",
-        zig_above ++ "`route`, whose return type is written in braces. Name the type in " ++
-            "a constant and return that\n",
-        0,
+        .{
+            .kind = .return_type_in_braces,
+            .path = "test.zig",
+            .line = 2,
+            .column = 8,
+            .operation = "get_note",
+        },
+        "route",
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\nfn route(ctx: Context) void {}\n",
         "test.zig",
-        zig_above ++ "`route`, which is not exported: the build imports the function by " ++
-            "its name. Write `pub` before it\n",
-        0,
+        .{
+            .kind = .function_not_exported,
+            .path = "test.zig",
+            .line = 2,
+            .column = 4,
+            .operation = "get_note",
+        },
+        "route",
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\nexport function route() {}\n",
         "test.zig",
-        zig_above ++ "code that is not a function the build can name. Write the function " ++
-            "on the first line under the annotation and its directives, as `pub fn name(`\n",
-        0,
+        .{
+            .kind = .declaration_not_a_function,
+            .path = "test.zig",
+            .line = 2,
+            .column = 1,
+            .operation = "get_note",
+        },
+        "",
+        1,
     );
 }
 
 // --- What may stand between an annotation and its function ---
 
 test "walk: a comment between an annotation and its function is refused, at its line" {
-    const between = "a comment between ";
-    const above = ": write the comment above the annotation\n";
-    const route_directives = "Under an annotation come only its directives (`// match`, " ++
-        "`// query`, `// live`) and then its function";
-    const cases = [_]struct { content: []const u8, path: []const u8, said: []const u8 }{
+    // At the comment, under the annotation it stands under.
+    const cases = [_]struct {
+        content: []const u8,
+        path: []const u8,
+        line: u32,
+        operation: []const u8,
+    }{
         .{
             .content = "// [handle] .save\n// saves the note\nexport function handle() {\n" ++
                 "  return \"ok\";\n}\n",
             .path = "t.ts",
-            .said = "error: t.ts:2: " ++ between ++ "[handle] .save (line 1) and its " ++
-                "function. Under [handle] comes only its function" ++ above,
+            .line = 2,
+            .operation = "save",
         },
         .{
             .content = "// [route] .get\n// match GET /a\n/// Reads it.\npub fn route() void {}\n",
             .path = "test.zig",
-            .said = "error: test.zig:3: " ++ between ++ "[route] .get (line 1) and its " ++
-                "function. " ++ route_directives ++ above,
+            .line = 3,
+            .operation = "get",
         },
         // A mistyped directive.
         .{
             .content = "// [worker] .send\n// tiemout 2m\nexport async function send() {}\n",
             .path = "t.ts",
-            .said = "error: t.ts:2: " ++ between ++ "[worker] .send (line 1) and its " ++
-                "function. Under an annotation come only its directives (`// timeout`, " ++
-                "`// failed`) and then its function" ++ above,
+            .line = 2,
+            .operation = "send",
         },
         // Another phase's directive.
         .{
             .content = "// [route] .get\n// match GET /a\n// every 5m\n" ++
                 "export function route() {}\n",
             .path = "t.ts",
-            .said = "error: t.ts:3: " ++ between ++ "[route] .get (line 1) and its " ++
-                "function. " ++ route_directives ++ above,
+            .line = 3,
+            .operation = "get",
         },
         .{
             .content = "// [cron] .purge\n// every 1m\n// what follows\n",
             .path = "t.ts",
-            .said = "error: t.ts:3: " ++ between ++ "[cron] .purge (line 1) and its " ++
-                "function. Under an annotation come only its directives (`// every`) and " ++
-                "then its function" ++ above,
+            .line = 3,
+            .operation = "purge",
         },
     };
-    for (cases) |case| try test_walk_refused(case.content, case.path, case.said, 0);
+    for (cases) |case| {
+        try test_walk_refused(case.content, case.path, .{
+            .kind = .comment_under_annotation,
+            .path = case.path,
+            .line = case.line,
+            .column = 1,
+            .operation = case.operation,
+        }, "", 1);
+    }
 
     // A comment under a handle with nothing to write: the render after
     // it is bound all the same.
@@ -612,9 +694,15 @@ test "walk: a comment between an annotation and its function is refused, at its 
         "// [handle] .list\n// nothing to write\n\n// [render] .list\n" ++
             "export function render() {}\n",
         "t.ts",
-        "error: t.ts:2: " ++ between ++ "[handle] .list (line 1) and its function. Under " ++
-            "[handle] comes only its function" ++ above,
-        1,
+        .{
+            .kind = .comment_under_annotation,
+            .path = "t.ts",
+            .line = 2,
+            .column = 1,
+            .operation = "list",
+        },
+        "",
+        2,
     );
 }
 
@@ -643,8 +731,7 @@ test "walk: a comment above the annotation, and directives under it, bind the fu
     , "t.ts");
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("", result.report.items);
-    try std.testing.expectEqual(@as(u32, 0), result.errors);
+    try result.expect_none();
     try test_bound_expect(result.annotations.items[0..2], &.{
         .{ .phase = .execute, .line = 2, .function_line = 3, .name = "handle" },
         .{ .phase = .prefetch, .line = 8, .function_line = 10, .name = "prefetch" },
@@ -662,38 +749,46 @@ test "walk: a directive not written as the build reads it is refused, at its lin
     try test_walk_refused(
         "// [prefetch] .a\n// @param bad\nexport function prefetch() {}\n",
         "t.ts",
-        "error: t.ts:2: `// @param` under [prefetch] .a is not written as the build reads it\n",
+        .{ .kind = .param_malformed, .path = "t.ts", .line = 2, .column = 1, .operation = "a" },
+        "",
         1,
     );
     // A query names the match's query: after it.
     try test_walk_refused(
         "// [route] .a\n// query q\n// match GET /a\nexport function route() {}\n",
         "t.ts",
-        "error: t.ts:2: `// query` under [route] .a is not written as the build reads it\n",
+        .{ .kind = .query_before_match, .path = "t.ts", .line = 2, .column = 1, .operation = "a" },
+        "",
         1,
     );
 }
 
 test "walk: an annotation with no function is refused, but a [handle] or a [cron]" {
+    // At the annotation's `[phase] .a`.
+    const said: Expected = .{
+        .kind = .annotation_without_function,
+        .path = "t.ts",
+        .line = 1,
+        .column = 4,
+        .operation = "a",
+    };
     var buffer: [256]u8 = undefined;
     for ([_][]const u8{ "route", "prefetch", "render", "worker" }) |phase| {
-        const said = try std.fmt.allocPrint(
-            std.testing.allocator,
-            "error: t.ts:1: [{s}] .a has no function under it. Only a request's [handle] " ++
-                "may be written without one\n",
-            .{phase},
-        );
-        defer std.testing.allocator.free(said);
-
+        // A worker with the directives it must have: the one error is
+        // its function's.
+        const directives = if (std.mem.eql(u8, phase, "worker"))
+            "// timeout 1s\n// failed .f\n"
+        else
+            "";
         // Followed by the next annotation, and by the end of the file.
         const next = try std.fmt.bufPrint(
             &buffer,
-            "// [{s}] .a\n// [handle] .a\nexport function handle() {{}}\n",
-            .{phase},
+            "// [{s}] .a\n{s}// [handle] .a\nexport function handle() {{}}\n",
+            .{ phase, directives },
         );
-        try test_walk_refused(next, "t.ts", said, 1);
-        const end = try std.fmt.bufPrint(&buffer, "// [{s}] .a\n", .{phase});
-        try test_walk_refused(end, "t.ts", said, 0);
+        try test_walk_refused(next, "t.ts", said, "", 2);
+        const end = try std.fmt.bufPrint(&buffer, "// [{s}] .a\n{s}", .{ phase, directives });
+        try test_walk_refused(end, "t.ts", said, "", 1);
     }
 
     for ([_][]const u8{
@@ -704,7 +799,7 @@ test "walk: an annotation with no function is refused, but a [handle] or a [cron
         var result = try test_walk(content, "t.ts");
         defer result.deinit();
 
-        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try result.expect_none();
         try std.testing.expectEqual(Phase.execute, result.annotations.items[0].phase);
         try std.testing.expect(result.annotations.items[0].binding == .skipped);
     }
@@ -719,7 +814,7 @@ test "walk: an annotation with no function is refused, but a [handle] or a [cron
         var result = try test_walk(content, "t.ts");
         defer result.deinit();
 
-        try std.testing.expectEqual(@as(u32, 0), result.errors);
+        try result.expect_none();
         try std.testing.expectEqual(Phase.cron, result.annotations.items[0].phase);
         try std.testing.expect(result.annotations.items[0].binding == .none);
     }
@@ -733,14 +828,28 @@ test "walk: an annotation inside a bound function is refused" {
         \\  return "ok";
         \\}
     ;
+    // At the inner annotation, naming the function it is inside.
     try test_walk_refused(
         content,
         "t.ts",
-        "error: t.ts:3: [render] .save is inside the function `handle` that [handle] .save " ++
-            "(line 1) binds. An annotation is written above a function at the top level " ++
-            "of its file\n",
+        .{
+            .kind = .annotation_inside_function,
+            .path = "t.ts",
+            .line = 3,
+            .column = 6,
+            .operation = "save",
+        },
+        "handle",
         1,
     );
+
+    // And at the annotation that binds that function.
+    var result = try test_walk(content, "t.ts");
+    defer result.deinit();
+
+    const related = result.diagnostics.errors_slice()[0].related.?;
+    try std.testing.expectEqual(@as(u16, 0), related.file);
+    try std.testing.expectEqualStrings("[handle] .save", related.span.text(content));
 }
 
 // --- The phases an operation needs ---
@@ -803,7 +912,34 @@ const test_function: Function = .{
     .body_kind = .block,
 };
 
-fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) Annotation {
+/// `phases_check` and `operation_kind` read no worker target's site.
+const no_site: Span = .{ .start = 0, .end = 0 };
+
+/// The annotation on line `line` of `files[file_index]`, which is
+/// `// [phase] .operation`: its span is that text.
+fn test_phase(
+    files: []const File,
+    file_index: u16,
+    phase: Phase,
+    operation: []const u8,
+    line: u32,
+) Annotation {
+    assert(line > 0);
+    const content = files[file_index].content;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_number: u32 = 0;
+    const text = while (lines.next()) |text| {
+        line_number += 1;
+        if (line_number == line) break text;
+    } else unreachable;
+    const annotation = text[std.mem.indexOfScalar(u8, text, '[').?..];
+    var buffer: [128]u8 = undefined;
+    const written = std.fmt.bufPrint(&buffer, "[{s}] .{s}", .{
+        scanner.user_phase_name(phase),
+        operation,
+    }) catch unreachable;
+    assert(std.mem.eql(u8, annotation, written));
+
     const binding: Binding = switch (phase) {
         .cron => .none,
         else => .{ .function = test_function },
@@ -811,170 +947,276 @@ fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) 
     return .{
         .phase = phase,
         .operation = operation,
-        .file = file,
+        .file = files[file_index].path,
         .line = line,
+        .file_index = file_index,
+        .span = Span.of(content, annotation),
         .binding = binding,
     };
 }
 
-fn test_skipped(operation: []const u8, file: []const u8, line: u32) Annotation {
-    var handle = test_phase(.execute, operation, file, line);
+fn test_skipped(files: []const File, file_index: u16, operation: []const u8, line: u32) Annotation {
+    var handle = test_phase(files, file_index, .execute, operation, line);
     handle.binding = .skipped;
     return handle;
 }
+
+/// A diagnostic `phases_check` adds, and the name it gives ("" none).
+const TestSaid = struct { expected: Expected, name: []const u8 };
+
+/// Where one operation's annotations are: a diagnostic about one is at
+/// its `[phase] .operation`, which follows `// `.
+const TestPlace = struct {
+    path: []const u8,
+    operation: []const u8,
+
+    fn at(place: TestPlace, kind: build_diagnostic.Kind, line: u32, name: []const u8) TestSaid {
+        return .{
+            .expected = .{
+                .kind = kind,
+                .path = place.path,
+                .line = line,
+                .column = 4,
+                .operation = place.operation,
+            },
+            .name = name,
+        };
+    }
+};
 
 const TestPhases = struct {
     annotations: []const Annotation,
     /// The operations the workers name (`worker_targets`).
     targets: []const WorkerTarget = &.{},
-    said: []const u8,
+    said: []const TestSaid,
 };
 
-fn test_phases_expect(cases: []const TestPhases) !void {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
+fn test_phases_expect(files: []const File, cases: []const TestPhases) !void {
     for (cases) |case| {
-        report.clearRetainingCapacity();
-        const errors = try phases_check(report.writer(), case.annotations, case.targets);
-        try std.testing.expectEqualStrings(case.said, report.items);
-        // One line for each error.
-        try std.testing.expectEqual(std.mem.count(u8, case.said, "\n"), errors);
+        var diagnostics: Diagnostics = .{};
+        phases_check(&diagnostics, case.annotations, case.targets);
+
+        var expected_buffer: [8]Expected = undefined;
+        for (case.said, 0..) |said, index| expected_buffer[index] = said.expected;
+        const expected = expected_buffer[0..case.said.len];
+        try build_diagnostic.expect_errors(files, &diagnostics, expected);
+        try build_diagnostic.expect_warnings(files, &diagnostics, &.{});
+        for (case.said, diagnostics.errors_slice()) |said, found| {
+            try std.testing.expectEqualStrings(said.name, found.name.slice());
+        }
     }
 }
 
 test "phases_check: a request, its handle skipped or not" {
-    const route = test_phase(.translate, "list", "src/list.ts", 1);
-    const prefetch = test_phase(.prefetch, "list", "src/list.ts", 5);
-    const handle = test_phase(.execute, "list", "src/list.ts", 9);
-    const skipped = test_skipped("list", "src/list.ts", 9);
-    const render = test_phase(.render, "list", "src/list.ts", 14);
-    try test_phases_expect(&.{
-        .{ .annotations = &.{ route, prefetch, handle, render }, .said = "" },
-        .{ .annotations = &.{ route, prefetch, skipped, render }, .said = "" },
+    const files = [_]File{.{
+        .path = "src/list.ts",
+        .content =
+        \\// [route] .list
+        \\
+        \\
+        \\
+        \\// [prefetch] .list
+        \\
+        \\
+        \\
+        \\// [handle] .list
+        \\
+        \\
+        \\
+        \\
+        \\// [render] .list
+        \\
+        ,
+    }};
+    const route = test_phase(&files, 0, .translate, "list", 1);
+    const prefetch = test_phase(&files, 0, .prefetch, "list", 5);
+    const handle = test_phase(&files, 0, .execute, "list", 9);
+    const skipped = test_skipped(&files, 0, "list", 9);
+    const render = test_phase(&files, 0, .render, "list", 14);
+    // A phase missing is said at the operation's first annotation.
+    const list: TestPlace = .{ .path = "src/list.ts", .operation = "list" };
+    try test_phases_expect(&files, &.{
+        .{ .annotations = &.{ route, prefetch, handle, render }, .said = &.{} },
+        .{ .annotations = &.{ route, prefetch, skipped, render }, .said = &.{} },
         .{
             .annotations = &.{ route, skipped, render },
-            .said = "error: missing handler for [prefetch] .list\n",
+            .said = &.{list.at(.request_phase_missing, 1, "prefetch")},
         },
         .{
             .annotations = &.{ route, prefetch, render },
-            .said = "error: missing handler for [handle] .list\n",
+            .said = &.{list.at(.request_phase_missing, 1, "handle")},
         },
     });
 }
 
 test "phases_check: a worker is its [worker], and has no other phase" {
-    const worker = test_phase(.worker, "send_email", "src/email.ts", 2);
-    const cannot = ".send_email is a worker: it cannot have a ";
-    const one = ". A worker is one function: the operation it names has the [handle]\n";
-    try test_phases_expect(&.{
-        .{ .annotations = &.{worker}, .said = "" },
+    const files = [_]File{
         .{
-            .annotations = &.{ worker, test_phase(.execute, "send_email", "src/email.ts", 9) },
-            .said = "error: src/email.ts:9: " ++ cannot ++ "[handle]" ++ one,
+            .path = "src/email.ts",
+            .content =
+            \\// [route] .send_email
+            \\// [worker] .send_email
+            \\
+            \\
+            \\// [prefetch] .send_email
+            \\
+            \\
+            \\
+            \\// [handle] .send_email
+            \\
+            \\
+            \\
+            \\
+            \\// [render] .send_email
+            \\
+            ,
+        },
+        .{ .path = "handlers/send.zig", .content = "// [worker] .send\n" },
+    };
+    const worker = test_phase(&files, 0, .worker, "send_email", 2);
+    const email: TestPlace = .{ .path = "src/email.ts", .operation = "send_email" };
+    try test_phases_expect(&files, &.{
+        .{ .annotations = &.{worker}, .said = &.{} },
+        .{
+            .annotations = &.{ worker, test_phase(&files, 0, .execute, "send_email", 9) },
+            .said = &.{email.at(.worker_has_phase, 9, "handle")},
         },
         .{
-            .annotations = &.{ worker, test_skipped("send_email", "src/email.ts", 9) },
-            .said = "error: src/email.ts:9: " ++ cannot ++ "[handle]" ++ one,
+            .annotations = &.{ worker, test_skipped(&files, 0, "send_email", 9) },
+            .said = &.{email.at(.worker_has_phase, 9, "handle")},
         },
         .{
-            .annotations = &.{ worker, test_phase(.render, "send_email", "src/email.ts", 14) },
-            .said = "error: src/email.ts:14: " ++ cannot ++ "[render]" ++ one,
+            .annotations = &.{ worker, test_phase(&files, 0, .render, "send_email", 14) },
+            .said = &.{email.at(.worker_has_phase, 14, "render")},
         },
         .{
-            .annotations = &.{ worker, test_phase(.translate, "send_email", "src/email.ts", 1) },
-            .said = "error: src/email.ts:1: " ++ cannot ++ "[route]" ++ one,
+            .annotations = &.{ worker, test_phase(&files, 0, .translate, "send_email", 1) },
+            .said = &.{email.at(.worker_has_phase, 1, "route")},
         },
         .{
-            .annotations = &.{ worker, test_phase(.prefetch, "send_email", "src/email.ts", 5) },
-            .said = "error: src/email.ts:5: " ++ cannot ++ "[prefetch]" ++ one,
+            .annotations = &.{ worker, test_phase(&files, 0, .prefetch, "send_email", 5) },
+            .said = &.{email.at(.worker_has_phase, 5, "prefetch")},
         },
         // Named by another worker, it is a worker all the same: what a
         // worker may name is `worker_targets_check`'s.
         .{
             .annotations = &.{worker},
-            .targets = &.{.{ .worker = "other", .operation = "send_email", .failure = false }},
-            .said = "",
+            .targets = &.{.{
+                .worker = "other",
+                .operation = "send_email",
+                .failure = false,
+                .site = no_site,
+            }},
+            .said = &.{},
         },
         // A worker in a Zig file.
         .{
-            .annotations = &.{test_phase(.worker, "send", "handlers/send.zig", 1)},
-            .said = "error: handlers/send.zig:1: [worker] .send is in a Zig file: workers " ++
-                "are written in TypeScript for now\n",
+            .annotations = &.{test_phase(&files, 1, .worker, "send", 1)},
+            .said = &.{(TestPlace{ .path = "handlers/send.zig", .operation = "send" })
+                .at(.worker_in_zig, 1, "")},
         },
     });
 }
 
 test "phases_check: an operation a worker submits has a prefetch and a handle" {
-    const prefetch = test_phase(.prefetch, "email_sent", "src/sent.ts", 4);
-    const handle = test_phase(.execute, "email_sent", "src/sent.ts", 9);
-    const render = test_phase(.render, "email_sent", "src/sent.ts", 14);
+    const files = [_]File{.{
+        .path = "src/sent.ts",
+        .content =
+        \\// [route] .email_sent
+        \\
+        \\
+        \\// [prefetch] .email_sent
+        \\
+        \\
+        \\
+        \\
+        \\// [handle] .email_sent
+        \\
+        \\
+        \\
+        \\
+        \\// [render] .email_sent
+        \\
+        ,
+    }};
+    const prefetch = test_phase(&files, 0, .prefetch, "email_sent", 4);
+    const handle = test_phase(&files, 0, .execute, "email_sent", 9);
+    const render = test_phase(&files, 0, .render, "email_sent", 14);
     const called: []const WorkerTarget = &.{
-        .{ .worker = "send_email", .operation = "email_sent", .failure = false },
+        .{ .worker = "send_email", .operation = "email_sent", .failure = false, .site = no_site },
     };
     const failure: []const WorkerTarget = &.{
-        .{ .worker = "send_email", .operation = "email_sent", .failure = true },
+        .{ .worker = "send_email", .operation = "email_sent", .failure = true, .site = no_site },
     };
-    const submitted = ".email_sent is submitted by worker .send_email";
-    try test_phases_expect(&.{
-        .{ .annotations = &.{ prefetch, handle }, .targets = called, .said = "" },
-        .{ .annotations = &.{ prefetch, handle }, .targets = failure, .said = "" },
+    const sent: TestPlace = .{ .path = "src/sent.ts", .operation = "email_sent" };
+    try test_phases_expect(&files, &.{
+        .{ .annotations = &.{ prefetch, handle }, .targets = called, .said = &.{} },
+        .{ .annotations = &.{ prefetch, handle }, .targets = failure, .said = &.{} },
         .{
             .annotations = &.{ prefetch, handle, render },
             .targets = called,
-            .said = "error: src/sent.ts:14: " ++ submitted ++ " and has no address, so " ++
-                "nothing renders it: it has a [prefetch] and a [handle]\n",
+            .said = &.{sent.at(.submitted_has_render, 14, "")},
         },
+        // A phase missing is said at the operation's first annotation.
         .{
             .annotations = &.{handle},
             .targets = failure,
-            .said = "error: src/sent.ts:9: " ++ submitted ++ ", and has no [prefetch]: an " ++
-                "operation a worker submits has a [prefetch] and a [handle]\n",
+            .said = &.{sent.at(.submitted_phase_missing, 9, "prefetch")},
         },
         .{
             .annotations = &.{prefetch},
             .targets = called,
-            .said = "error: src/sent.ts:4: " ++ submitted ++ ", and has no [handle]: an " ++
-                "operation a worker submits has a [prefetch] and a [handle]\n",
+            .said = &.{sent.at(.submitted_phase_missing, 4, "handle")},
         },
         .{
-            .annotations = &.{ prefetch, test_skipped("email_sent", "src/sent.ts", 9) },
+            .annotations = &.{ prefetch, test_skipped(&files, 0, "email_sent", 9) },
             .targets = called,
-            .said = "error: src/sent.ts:9: [handle] .email_sent has no function under it: an " ++
-                "operation a worker submits has a [handle] with a function\n",
+            .said = &.{sent.at(.submitted_handle_without_function, 9, "")},
         },
         // With a [route] it is a request, routed and rendered for its own
         // requests: what it is missing is a request's.
         .{
-            .annotations = &.{ test_phase(.translate, "email_sent", "src/sent.ts", 1), prefetch },
+            .annotations = &.{ test_phase(&files, 0, .translate, "email_sent", 1), prefetch },
             .targets = called,
-            .said = "error: missing handler for [handle] .email_sent\n" ++
-                "error: missing handler for [render] .email_sent\n",
+            .said = &.{
+                sent.at(.request_phase_missing, 1, "handle"),
+                sent.at(.request_phase_missing, 1, "render"),
+            },
         },
         // Named by no worker, it is a request with no route.
         .{
             .annotations = &.{ prefetch, handle },
-            .said = "error: missing handler for [route] .email_sent\n" ++
-                "error: missing handler for [render] .email_sent\n",
+            .said = &.{
+                sent.at(.request_phase_missing, 4, "route"),
+                sent.at(.request_phase_missing, 4, "render"),
+            },
         },
     });
 }
 
 test "operation_kind: by its annotations, and by the workers that name it" {
     const named: []const WorkerTarget = &.{
-        .{ .worker = "send", .operation = "sent", .failure = false },
-        .{ .worker = "send", .operation = "unsent", .failure = true },
-        .{ .worker = "send", .operation = "list", .failure = false },
+        .{ .worker = "send", .operation = "sent", .failure = false, .site = no_site },
+        .{ .worker = "send", .operation = "unsent", .failure = true, .site = no_site },
+        .{ .worker = "send", .operation = "list", .failure = false, .site = no_site },
+    };
+    const files = [_]File{
+        .{ .path = "src/send.ts", .content = "// [worker] .send\n" },
+        .{ .path = "src/sent.ts", .content = "// [prefetch] .sent\n\n\n\n// [handle] .sent\n" },
+        .{ .path = "src/unsent.ts", .content = "// [prefetch] .unsent\n" },
+        .{ .path = "src/list.ts", .content = "// [route] .list\n" },
+        .{ .path = "src/purge.ts", .content = "// [cron] .purge\n\n// [worker] .purge\n" },
+        .{ .path = "src/orphan.ts", .content = "// [prefetch] .orphan\n" },
     };
     const annotations = [_]Annotation{
-        test_phase(.worker, "send", "src/send.ts", 1),
-        test_phase(.prefetch, "sent", "src/sent.ts", 1),
-        test_phase(.execute, "sent", "src/sent.ts", 5),
-        test_phase(.prefetch, "unsent", "src/unsent.ts", 1),
-        test_phase(.translate, "list", "src/list.ts", 1),
-        test_phase(.cron, "purge", "src/purge.ts", 1),
-        test_phase(.worker, "purge", "src/purge.ts", 3),
-        test_phase(.prefetch, "orphan", "src/orphan.ts", 1),
+        test_phase(&files, 0, .worker, "send", 1),
+        test_phase(&files, 1, .prefetch, "sent", 1),
+        test_phase(&files, 1, .execute, "sent", 5),
+        test_phase(&files, 2, .prefetch, "unsent", 1),
+        test_phase(&files, 3, .translate, "list", 1),
+        test_phase(&files, 4, .cron, "purge", 1),
+        test_phase(&files, 4, .worker, "purge", 3),
+        test_phase(&files, 5, .prefetch, "orphan", 1),
     };
     const Case = struct { operation: []const u8, kind: OperationKind };
     for ([_]Case{
@@ -994,39 +1236,58 @@ test "operation_kind: by its annotations, and by the workers that name it" {
 }
 
 test "phases_check: a cron has a prefetch and a handle, and nothing else" {
-    const cron = test_phase(.cron, "purge", "src/purge.ts", 1);
-    const prefetch = test_phase(.prefetch, "purge", "src/purge.ts", 4);
-    const handle = test_phase(.execute, "purge", "src/purge.ts", 9);
-    const cannot = "is a cron: it cannot have a ";
-    const has = "a cron has a [prefetch] and a [handle]\n";
-    const no_request = "A cron has no request and no page: it has a [prefetch] and a [handle]\n";
-    try test_phases_expect(&.{
-        .{ .annotations = &.{ cron, prefetch, handle }, .said = "" },
+    const files = [_]File{.{
+        .path = "src/purge.ts",
+        .content =
+        \\// [cron] .purge
+        \\
+        \\// [route] .purge
+        \\// [prefetch] .purge
+        \\
+        \\
+        \\
+        \\
+        \\// [handle] .purge
+        \\
+        \\
+        \\// [worker] .purge
+        \\
+        \\// [render] .purge
+        \\
+        ,
+    }};
+    const cron = test_phase(&files, 0, .cron, "purge", 1);
+    const prefetch = test_phase(&files, 0, .prefetch, "purge", 4);
+    const handle = test_phase(&files, 0, .execute, "purge", 9);
+    // A phase missing is said at the cron's [cron].
+    const purge: TestPlace = .{ .path = "src/purge.ts", .operation = "purge" };
+    try test_phases_expect(&files, &.{
+        .{ .annotations = &.{ cron, prefetch, handle }, .said = &.{} },
         .{
             .annotations = &.{ cron, prefetch },
-            .said = "error: src/purge.ts:1: cron .purge missing [handle] phase: " ++ has,
+            .said = &.{purge.at(.cron_phase_missing, 1, "handle")},
         },
         .{
             .annotations = &.{ cron, handle },
-            .said = "error: src/purge.ts:1: cron .purge missing [prefetch] phase: " ++ has,
+            .said = &.{purge.at(.cron_phase_missing, 1, "prefetch")},
         },
         .{
             .annotations = &.{
                 cron,
                 prefetch,
                 handle,
-                test_phase(.render, "purge", "src/purge.ts", 14),
+                test_phase(&files, 0, .render, "purge", 14),
             },
-            .said = "error: src/purge.ts:14: .purge " ++ cannot ++ "[render]. " ++ no_request,
+            .said = &.{purge.at(.cron_has_phase, 14, "render")},
         },
         .{
             .annotations = &.{
                 cron,
-                test_phase(.translate, "purge", "src/purge.ts", 3),
+                test_phase(&files, 0, .translate, "purge", 3),
                 prefetch,
                 handle,
             },
-            .said = "error: src/purge.ts:3: .purge " ++ cannot ++ "[route]. " ++ no_request,
+            .said = &.{purge.at(.cron_has_phase, 3, "route")},
         },
         // A [worker] on a cron is reported once, as the cron's.
         .{
@@ -1034,14 +1295,13 @@ test "phases_check: a cron has a prefetch and a handle, and nothing else" {
                 cron,
                 prefetch,
                 handle,
-                test_phase(.worker, "purge", "src/purge.ts", 12),
+                test_phase(&files, 0, .worker, "purge", 12),
             },
-            .said = "error: src/purge.ts:12: .purge " ++ cannot ++ "[worker]. " ++ no_request,
+            .said = &.{purge.at(.cron_has_phase, 12, "worker")},
         },
         .{
-            .annotations = &.{ cron, prefetch, test_skipped("purge", "src/purge.ts", 9) },
-            .said = "error: src/purge.ts:9: [handle] .purge has no function under it: a " ++
-                "cron's [handle] is what the cron does, so it cannot be skipped\n",
+            .annotations = &.{ cron, prefetch, test_skipped(&files, 0, "purge", 9) },
+            .said = &.{purge.at(.cron_handle_without_function, 9, "")},
         },
     });
 }

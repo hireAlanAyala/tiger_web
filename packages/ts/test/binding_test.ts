@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { runCodegen } from "../src/codegen.ts";
+import { CodegenSetupError, codegenFailureSay, runCodegen } from "../src/codegen.ts";
 import {
   generatedLoad, registryCheck, registryFrom, sidecarDispatch, submittedOf,
 } from "../src/dispatch.ts";
@@ -824,7 +824,8 @@ export function page(ctx) { return "<p>here</p>"; }
   const digestRefusals: Array<[string, unknown, (path: string) => string]> = [
     ["a manifest with no build_digest (an older scanner's)", undefined, (path) =>
       `manifest: ${path} has no build_digest: the manifest is from an older tiger-web. ` +
-        "Build again with this one"],
+        "Build again with this one, and check that `build =` names the manifest this " +
+        "build writes."],
     ["a build_digest that is not hex digits", "XYZ", notHex],
     ["a build_digest in upper case", "0000000000000000000000000000000A", notHex],
     ["a build_digest that is a number", 1, notHex],
@@ -839,8 +840,80 @@ export function page(ctx) { return "<p>here</p>"; }
     const error = await thrown(() => codegen(project));
     const written = existsSync(join(project, "tigerweb/handlers.generated.ts"));
     rmSync(project, { recursive: true });
-    check(name, error === message(manifestPath) && !written, `${error} (written: ${written})`);
+    check(name, error.startsWith(message(manifestPath)) && !written,
+      `${error} (written: ${written})`);
   }
+}
+
+// --- What fails in the codegen, and whose it is: a path in `build =` in
+// `.tigerweb` that leads to no manifest, to a file that is not one, to
+// an older build's or to where nothing can be written is the
+// developer's, said plainly with the path; anything else is the
+// framework's.
+{
+  console.log("the codegen's failures, whose they are:");
+  const file = "src/t.ts";
+  const valid = manifestFiles([
+    ...unrouted("t", file, "t"),
+    annotation("execute", "t", file, null),
+    annotation("render", "t", file, "page"),
+  ]);
+  const source = unroutedSource("t", "t") + "// [handle] .t\n// [render] .t\n" +
+    "export function page() { return \"\"; }\n";
+  async function failure(
+    files: Record<string, string>,
+    paths: { manifest?: string; output?: string },
+  ): Promise<{ error: unknown; project: string }> {
+    const project = projectMake({ ...files, [file]: source });
+    let error: unknown = null;
+    try {
+      runCodegen({
+        manifestPath: join(project, paths.manifest ?? "tigerweb/manifest.json"),
+        outputPath: join(project, paths.output ?? "tigerweb/handlers.generated.ts"),
+        opsRegistryPath: join(project, "tigerweb/operations.json"),
+        projectDir: project,
+      });
+    } catch (e) {
+      error = e;
+    }
+    return { error, project };
+  }
+  const setupCases: Array<[string, Record<string, string>, { manifest?: string; output?: string },
+    string[]]> = [
+    ["a manifest path that leads nowhere", valid, { manifest: "tigerweb/manifests.json" },
+      ["cannot read the manifest", "tigerweb/manifests.json", "it does not exist",
+        "`build =` in `.tigerweb`"]],
+    ["a manifest path that is a directory", valid, { manifest: "tigerweb" },
+      ["cannot read the manifest", "it is a directory"]],
+    ["a file that is not JSON", { ...valid, "tigerweb/manifest.json": "not json" }, {},
+      ["is not a manifest the build wrote", "`build =`"]],
+    ["JSON that is not a manifest", { ...valid, "tigerweb/manifest.json": "{\"a\": 1}" }, {},
+      ["is not a manifest the build wrote"]],
+    ["an output whose directory does not exist", valid, { output: "gone/handlers.ts" },
+      ["cannot write", "gone/handlers.ts", "its directory does not exist",
+        "`build =` in `.tigerweb`"]],
+    ["an older build's manifest",
+      { ...valid, "tigerweb/manifest.json": JSON.stringify({ annotations: [] }) }, {},
+      ["has no build_digest", "older tiger-web", "Build again"]],
+  ];
+  for (const [name, files, paths, words] of setupCases) {
+    const { error, project } = await failure(files, paths);
+    rmSync(project, { recursive: true });
+    const said = codegenFailureSay(error);
+    check(name, error instanceof CodegenSetupError && said.startsWith("error: ") &&
+      !said.includes("framework") && words.every((word) => said.includes(word)), said);
+  }
+
+  // A manifest the build wrote that the codegen refuses: the build's own
+  // files disagree, which is the framework's fault.
+  const { error, project } = await failure({
+    ...manifestFiles([annotation("paint", "t", file, "page")]),
+  }, {});
+  rmSync(project, { recursive: true });
+  const said = codegenFailureSay(error);
+  check("a manifest the codegen refuses is the framework's fault",
+    !(error instanceof CodegenSetupError) && said.includes("a fault in the framework") &&
+      said.includes("`paint` is not a phase"), said);
 }
 
 // --- Strings the manifest gives are the generated module's values, as

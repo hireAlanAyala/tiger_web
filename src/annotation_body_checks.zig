@@ -15,8 +15,8 @@
 //! blobs"). It takes from the scanner only the types of what it reads
 //! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`,
 //! `WorkerTarget`), the language adapters (`LanguageAdapter`,
-//! `find_adapter`), a phase's name (`user_phase_name`) and what a
-//! SELECT is (`sql_starts_with_select`).
+//! `find_adapter`) and what a SELECT is (`sql_starts_with_select`).
+//! What each check refuses is a diagnostic (`build_diagnostic.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -28,7 +28,9 @@ const FileRecord = scanner.FileRecord;
 const LanguageAdapter = scanner.LanguageAdapter;
 const PrefetchQuery = scanner.PrefetchQuery;
 const find_adapter = scanner.find_adapter;
-const user_phase_name = scanner.user_phase_name;
+const diagnostic = @import("build_diagnostic.zig");
+const Diagnostics = diagnostic.List;
+const Span = diagnostic.Span;
 
 /// True when `identifier` appears in `body` as a whole token of code:
 /// not in a comment, not in a string literal, and not as part of a
@@ -345,18 +347,17 @@ pub const SdkImport = enum {
     other,
 };
 
-/// Reports each appearance of the SDK's module, as a string literal in
+/// Refuses each appearance of the SDK's module, as a string literal in
 /// code, that is not the source of a static named import (`SdkImport`).
-/// Returns the number reported. A file of a native language is not
-/// read: its handlers are given the project's `worker` by name.
-pub fn sdk_imports_check(file: FileRecord, writer: anytype) !u32 {
-    const adapter = find_adapter(file.path) orelse return 0;
+/// A file of a native language is not read: its handlers are given the
+/// project's `worker` by name.
+pub fn sdk_imports_check(diagnostics: *Diagnostics, file_index: u16, file: FileRecord) void {
+    const adapter = find_adapter(file.path) orelse return;
     const specifier = adapter.sdk_specifier;
-    if (specifier.len == 0) return 0;
+    if (specifier.len == 0) return;
     assert(adapter.runtime == .sidecar);
     const content = file.content;
 
-    var errors: u32 = 0;
     var tokens = CodeTokenIterator{
         .body = content,
         .line_comment = adapter.comment_prefix,
@@ -378,32 +379,28 @@ pub fn sdk_imports_check(file: FileRecord, writer: anytype) !u32 {
         else
             sdk_import_shape(content, adapter.comment_prefix, token, seen);
         if (shape == .named) continue;
-        try writer.print("error: {s}:{d}: \"{s}\" {s}: the SDK is imported by name, as " ++
-            "import {{ worker }} from \"{s}\", so that the build reads every use of " ++
-            "`worker` and `operation`\n", .{
-            file.path,
-            line_of(content, token.start),
-            module,
-            sdk_import_message(shape),
-            specifier,
-        });
-        errors += 1;
+        diagnostics.add(diagnostic.make(sdk_import_kind(shape), file_index, token_span(token), .{
+            .annotation = null,
+        }));
     }
-    return errors;
 }
 
-pub fn sdk_import_message(shape: SdkImport) []const u8 {
+pub fn sdk_import_kind(shape: SdkImport) diagnostic.Kind {
     return switch (shape) {
         .named => unreachable,
-        .namespace => "is imported as a namespace, import * as",
-        .default => "is imported by default",
-        .require => "is required",
-        .dynamic => "is imported at run time, import(...)",
-        .reexport => "is exported again, export ... from: each file imports from the SDK " ++
-            "itself",
-        .subpath => "is a path into the SDK, which exports only its root",
-        .other => "is written other than as the source of an import",
+        .namespace => .sdk_imported_as_namespace,
+        .default => .sdk_imported_by_default,
+        .require => .sdk_required,
+        .dynamic => .sdk_imported_at_run_time,
+        .reexport => .sdk_exported_again,
+        .subpath => .sdk_path_imported,
+        .other => .sdk_named_outside_import,
     };
+}
+
+fn token_span(token: CodeTokenIterator.Token) Span {
+    assert(token.start < token.end);
+    return .{ .start = @intCast(token.start), .end = @intCast(token.end) };
 }
 
 /// What a string literal holds between its quotes; an unclosed one runs
@@ -542,9 +539,6 @@ const PrimitiveUse = enum {
     in_template,
 };
 
-const import_other_reason = "is imported from another module: in these files the name " ++
-    "is the SDK's";
-
 /// Classifies every appearance of `worker` in a file of a handler
 /// language, and reports each one that is not the SDK import or a
 /// dispatch written in a `[handle]`. Returns the number reported.
@@ -565,11 +559,15 @@ const import_other_reason = "is imported from another module: in these files the
 /// cannot see is held at run time, as "The SDK's one door" says: the
 /// SDK refuses a dispatch while no handle runs, and the server refuses
 /// a dispatch whose target is not a worker.
-pub fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writer: anytype) !u32 {
-    const adapter = find_adapter(file.path) orelse return 0;
+pub fn worker_uses_check(
+    diagnostics: *Diagnostics,
+    file_index: u16,
+    file: FileRecord,
+    annotations: []const Annotation,
+) void {
+    const adapter = find_adapter(file.path) orelse return;
     const content = file.content;
 
-    var errors: u32 = 0;
     var tokens = CodeTokenIterator{
         .body = content,
         .line_comment = adapter.comment_prefix,
@@ -589,24 +587,18 @@ pub fn worker_uses_check(file: FileRecord, annotations: []const Annotation, writ
             if (imports and token.member) continue;
             break :use worker_use(file, annotations, adapter, token, seen);
         };
-        const reason = switch (use) {
+        const kind: diagnostic.Kind = switch (use) {
             .import, .call => continue,
-            .import_other => import_other_reason,
-            .outside_phase => "is used outside the body of a [handle]: only a [handle] can " ++
-                "dispatch, and it does so itself, as worker.<name>(id, body). A helper cannot",
-            .not_a_call, .indexed => "can only be called, as worker.<name>(id, body): it " ++
-                "cannot be renamed, passed on, stored or reached through something else",
-            .in_template => "is called inside a template literal, where the build does not " ++
-                "read it: make the call a statement of its own",
+            .import_other => .name_imported_from_other_module,
+            .outside_phase => .worker_used_outside_handle,
+            .not_a_call, .indexed => .worker_not_called,
+            .in_template => .worker_call_in_template,
         };
-        try writer.print("error: {s}:{d}: `worker` {s}\n", .{
-            file.path,
-            line_of(content, token.start),
-            reason,
-        });
-        errors += 1;
+        diagnostics.add(diagnostic.make(kind, file_index, token_span(token), .{
+            .annotation = annotation_around(file, annotations, token.start),
+            .name = if (use == .import_other) primitive_worker else "",
+        }));
     }
-    return errors;
 }
 
 fn worker_use(
@@ -684,15 +676,15 @@ fn import_names_use(
 /// (`scope.operations.has`), and the server one the build did not read
 /// (`App.worker_names`, in `named_take`).
 pub fn operation_uses_check(
+    diagnostics: *Diagnostics,
+    file_index: u16,
     file: FileRecord,
     annotations: []const Annotation,
-    writer: anytype,
-) !u32 {
-    const adapter = find_adapter(file.path) orelse return 0;
-    if (adapter.runtime != .sidecar) return 0;
+) void {
+    const adapter = find_adapter(file.path) orelse return;
+    if (adapter.runtime != .sidecar) return;
     const content = file.content;
 
-    var errors: u32 = 0;
     var tokens = CodeTokenIterator{
         .body = content,
         .line_comment = adapter.comment_prefix,
@@ -711,26 +703,19 @@ pub fn operation_uses_check(
             if (token.member) continue;
             break :use operation_use(file, annotations, adapter, token, seen);
         };
-        const reason = switch (use) {
+        const kind: diagnostic.Kind = switch (use) {
             .import, .call => continue,
-            .import_other => import_other_reason,
-            .outside_phase => "is used outside the body of a [worker]: only a worker names " ++
-                "the operation that records its run, and it does so itself, as " ++
-                "operation.<name>(id, data). A helper cannot",
-            .not_a_call => "can only be called, as operation.<name>(id, data): it cannot be " ++
-                "renamed, passed on, stored or reached through something else",
-            .indexed => "is indexed, and the name is written out: operation.<name>(id, data)",
-            .in_template => "is called inside a template literal, where the build does not " ++
-                "read it: make the call a statement of its own",
+            .import_other => .name_imported_from_other_module,
+            .outside_phase => .operation_used_outside_worker,
+            .not_a_call => .operation_not_called,
+            .indexed => .operation_indexed,
+            .in_template => .operation_call_in_template,
         };
-        try writer.print("error: {s}:{d}: `operation` {s}\n", .{
-            file.path,
-            line_of(content, token.start),
-            reason,
-        });
-        errors += 1;
+        diagnostics.add(diagnostic.make(kind, file_index, token_span(token), .{
+            .annotation = annotation_around(file, annotations, token.start),
+            .name = if (use == .import_other) primitive_operation else "",
+        }));
     }
-    return errors;
 }
 
 fn operation_use(
@@ -780,7 +765,7 @@ fn in_phase_body(file: FileRecord, annotations: []const Annotation, phase: Phase
         if (ann.phase != phase) continue;
         const body = switch (ann.binding) {
             .function => |function| function.body,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         assert(body.end <= file.content.len);
@@ -805,9 +790,21 @@ fn template_calls(literal: []const u8, word: []const u8) bool {
 }
 
 /// The line `offset` is on, counted from 1.
-fn line_of(content: []const u8, offset: usize) u32 {
-    assert(offset <= content.len);
-    return @intCast(1 + std.mem.count(u8, content[0..offset], "\n"));
+/// The annotation whose function in `file` holds `at`: what a
+/// diagnostic there is under. Null at the top of the file, or in a
+/// helper.
+fn annotation_around(file: FileRecord, annotations: []const Annotation, at: usize) ?Span {
+    assert(at < file.content.len);
+    for (annotations) |ann| {
+        const declaration = switch (ann.binding) {
+            .function => |function| function.declaration,
+            .none, .skipped, .refused => continue,
+        };
+        if (!std.mem.eql(u8, ann.file, file.path)) continue;
+        assert(declaration.end <= file.content.len);
+        if (at >= declaration.start and at < declaration.end) return ann.span;
+    }
+    return null;
 }
 
 /// A header that ends `=> (`: the function is an arrow whose body is
@@ -944,17 +941,32 @@ pub fn declaration_async(header: []const u8, line_comment: []const u8) bool {
     return body_uses_identifier(declaration, "Promise", line_comment);
 }
 
-pub fn synchronous_message(phase: Phase) []const u8 {
+/// The error of a route, handle or render that is async.
+pub fn synchronous_kind(phase: Phase) diagnostic.Kind {
     return switch (phase) {
-        .translate => "must not be async and returns no promise. It reads the request " ++
-            "and returns the id and body at once: remove `async`",
-        .execute => "must not be async and returns no promise. Its writes and status " ++
-            "are taken when it returns, and what it does after an `await` is lost: " ++
-            "remove `async`. Work that waits belongs in a worker",
-        .render => "must not be async and returns no promise. The page is what it " ++
-            "returns, when it returns: remove `async`",
+        .translate => .route_async,
+        .execute => .handle_async,
+        .render => .render_async,
         .prefetch, .worker, .cron => unreachable,
     };
+}
+
+/// Where a header says it is async: its `async`, or the `Promise` of
+/// its return type (`declaration_async`).
+pub fn declaration_async_span(content: []const u8, header: Span, line_comment: []const u8) Span {
+    const text = header.text(content);
+    const declaration = text[0 .. std.mem.indexOf(u8, text, "=>") orelse text.len];
+    for ([_][]const u8{ "async", "Promise" }) |word| {
+        var tokens = CodeTokenIterator{ .body = declaration, .line_comment = line_comment };
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, declaration[token.start..token.end], word)) continue;
+            return .{
+                .start = header.start + @as(u32, @intCast(token.start)),
+                .end = header.start + @as(u32, @intCast(token.end)),
+            };
+        }
+    }
+    unreachable; // `declaration_async` found one.
 }
 
 // =====================================================================
@@ -1183,18 +1195,18 @@ fn code_call_follows(body: []const u8, end: usize) bool {
 /// exempt; a prefetch's `await`, `.then(` and promise are refused by its
 /// contract (`prefetch_declared`), not again here.
 pub fn nondeterminism_check(
+    diagnostics: *Diagnostics,
+    file_index: u16,
     file: FileRecord,
     annotations: []const Annotation,
-    writer: anytype,
-) !u32 {
-    const adapter = find_adapter(file.path) orelse return 0;
-    if (adapter.runtime != .sidecar) return 0;
+) void {
+    const adapter = find_adapter(file.path) orelse return;
+    if (adapter.runtime != .sidecar) return;
 
-    var errors: u32 = 0;
     for (annotations) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         switch (ann.phase) {
@@ -1213,40 +1225,47 @@ pub fn nondeterminism_check(
                 else => false,
             };
             if (ann.phase == .prefetch and prefetch_refuses) continue;
-            try writer.print("error: {s}:{d}: [{s}] .{s} uses {s}, which {s}\n", .{
-                file.path,
-                line_of(file.content, body_offset + use.pos),
-                user_phase_name(ann.phase),
-                ann.operation,
-                use.form.text(),
-                nondeterministic_message(ann.phase, use.form),
-            });
-            errors += 1;
+            const kind: diagnostic.Kind = switch (use.form.kind()) {
+                .time => .clock_read,
+                .random => .randomness_unseeded,
+                .outside => .outside_reached,
+                .wait => .handler_waits,
+                .unread => .templates_too_deep,
+            };
+            const start = body_offset + use.pos;
+            const end = body_offset + nondeterministic_end(body, use.pos);
+            diagnostics.add(diagnostic.make(kind, file_index, .{
+                .start = @intCast(start),
+                .end = @intCast(end),
+            }, .{
+                .annotation = ann.span,
+                .name = if (kind == .templates_too_deep) "" else use.form.text(),
+            }));
         }
     }
-    return errors;
 }
 
-/// Why the form is refused and what to use instead, in the words of the
-/// phase's own parameter: the end of "uses <form>, which ...".
-pub fn nondeterministic_message(phase: Phase, form: Nondeterministic) []const u8 {
-    assert(phase != .worker);
-    assert(phase != .cron);
-    return switch (form.kind()) {
-        .time => switch (phase) {
-            .translate => "reads the machine's clock: use `req.now`, the operation's time",
-            .prefetch => "reads the machine's clock: use `msg.now`, the operation's time",
-            else => "reads the machine's clock: use `ctx.now`, the operation's time",
-        },
-        .random => switch (phase) {
-            .translate => "is not the operation's randomness: use `req.random`",
-            .prefetch => "is not the operation's randomness: use `msg.random`",
-            else => "is not the operation's randomness: use `ctx.random`",
-        },
-        .outside => "reaches outside the server: do it in a [worker]",
-        .wait => "waits: work that waits belongs in a [worker]",
-        .unread => "the build does not read: nest them less",
-    };
+/// Past a form found at `pos` in `body`: its words and the dots between
+/// them (`Date.now`, `new Date`, `.then`), as far as its `(` when it is
+/// a call. At least one byte.
+fn nondeterministic_end(body: []const u8, pos: usize) usize {
+    assert(pos < body.len);
+    var end = pos;
+    while (end < body.len) {
+        const char = body[end];
+        if (is_identifier_char(char) or char == '.') {
+            end += 1;
+        } else if (char == ' ' and std.mem.eql(u8, body[pos..end], "new")) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if (end < body.len and body[end] == '(') {
+        end = skip_balanced(body, end, '(', ')') orelse end + 1;
+    }
+    assert(end <= body.len);
+    return @max(end, pos + 1);
 }
 
 // =====================================================================
@@ -1295,25 +1314,17 @@ pub const PrefetchContractError = error{
     TooManyQueries,
 };
 
-pub fn prefetch_contract_message(err: PrefetchContractError) []const u8 {
+pub fn prefetch_contract_kind(err: PrefetchContractError) diagnostic.Kind {
+    comptime assert(prefetch_declared_max == protocol.queries_max);
     return switch (err) {
-        error.Async => "must not be async and returns no promise. It declares what to " ++
-            "read (`return { order: db.query(...) }`) and the server reads it: remove `async`",
-        error.Waits => "must not wait (`await`, `async`, a promise, `.then`). db.query " ++
-            "returns no rows here: it declares a query, and the rows are in " ++
-            "ctx.prefetched when `handle` runs. Work that waits belongs in a worker",
-        error.ReturnsNoLiteral => "must return its queries in an object literal: " ++
-            "`return { order: db.query(...) }`",
-        error.ReturnsMore => "must have one `return`",
-        error.ValueNotAQuery => "returns something that is not one of its queries. Each " ++
-            "value is `db.query(...)`, `db.queryAll(...)` or a name that was assigned one",
-        error.QueryNotReturned => "makes a query it does not return. Every query is " ++
-            "returned under a name",
-        error.OrderDiffers => "must return its queries in the order it makes them, each once",
-        error.TooManyQueries => std.fmt.comptimePrint(
-            "declares more queries than one prefetch may ({d})",
-            .{prefetch_declared_max},
-        ),
+        error.Async => .prefetch_async,
+        error.Waits => .prefetch_waits,
+        error.ReturnsNoLiteral => .prefetch_returns_no_object,
+        error.ReturnsMore => .prefetch_returns_twice,
+        error.ValueNotAQuery => .prefetch_value_not_query,
+        error.QueryNotReturned => .prefetch_query_not_returned,
+        error.OrderDiffers => .prefetch_order_differs,
+        error.TooManyQueries => .prefetch_too_many_queries,
     };
 }
 
@@ -1511,13 +1522,10 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
 // reads every operation a worker can name.
 // =====================================================================
 
-/// How a worker's read departs from what a read may be.
+/// How a worker's read's SQL departs from what a read may be.
 pub const WorkerReadError = error{
-    DbNotNamed,
-    DbNotACall,
     SqlNotLiteral,
     SqlNotSelect,
-    Unread,
 };
 
 /// A worker's reads. It reads through its second parameter, named `db`,
@@ -1530,22 +1538,37 @@ pub const WorkerReadError = error{
 /// is one string literal in single or double quotes, closed, and
 /// followed by `,` or `)`: not a template, a name, a call or a
 /// concatenation; and its SQL a SELECT. The `${...}` parts of a
-/// template are code, and read. One error per departure, at the
-/// worker's annotation. Returns the errors found, each reported to
-/// `writer`.
+/// template are code, and read. One error per departure, at it, under
+/// the worker's annotation, each added to `diagnostics`.
 pub fn worker_reads_check(
-    writer: anytype,
+    diagnostics: *Diagnostics,
     worker: Annotation,
-    header: []const u8,
-    body: []const u8,
+    content: []const u8,
     line_comment: []const u8,
-) !u32 {
+) void {
     assert(worker.phase == .worker);
     assert(line_comment.len > 0);
-    var errors: u32 = 0;
+    // A [worker] binds its function, or was refused (`file_scan`).
+    const function = worker.binding.function;
+    const header = function.header.text(content);
+    const body = function.body.text(content);
+    const body_start: u32 = function.body.start;
+    const at = struct {
+        fn span(start: u32, from: usize, to: usize) Span {
+            assert(from < to);
+            return .{
+                .start = start + @as(u32, @intCast(from)),
+                .end = start + @as(u32, @intCast(to)),
+            };
+        }
+    };
     if (!worker_db_named(header, line_comment)) {
-        try worker_read_report(writer, worker, error.DbNotNamed);
-        errors += 1;
+        const line = header[0 .. std.mem.indexOfScalar(u8, header, '\n') orelse header.len];
+        worker_read_report(diagnostics, worker, .worker_db_not_named, at.span(
+            function.header.start,
+            0,
+            std.mem.trimRight(u8, line, " \t\r{").len,
+        ));
     }
     var tokens = CodeTokenIterator{
         .body = body,
@@ -1556,44 +1579,58 @@ pub fn worker_reads_check(
         if (!std.mem.eql(u8, body[token.start..token.end], "db")) continue;
         if (token.member) continue;
         const site = prefetch_call_site(body, token.start) orelse {
-            try worker_read_report(writer, worker, error.DbNotACall);
-            errors += 1;
+            const span = at.span(body_start, token.start, token.end);
+            worker_read_report(diagnostics, worker, .worker_db_not_called, span);
             continue;
         };
         const open = std.mem.indexOfScalarPos(u8, body, site.pos, '(').?;
         worker_read_sql(body, open, line_comment) catch |err| {
-            try worker_read_report(writer, worker, err);
-            errors += 1;
+            const argument = worker_read_argument(body, open, line_comment);
+            const kind: diagnostic.Kind = switch (err) {
+                error.SqlNotLiteral => .worker_sql_not_literal,
+                error.SqlNotSelect => .worker_sql_not_select,
+            };
+            const span = at.span(body_start, argument.start, argument.end);
+            worker_read_report(diagnostics, worker, kind, span);
         };
     }
-    if (tokens.template_overflow != null) {
-        try worker_read_report(writer, worker, error.Unread);
-        errors += 1;
+    if (tokens.template_overflow) |overflow| {
+        const span = at.span(body_start, overflow, overflow + 1);
+        worker_read_report(diagnostics, worker, .templates_too_deep, span);
     }
-    return errors;
 }
 
-fn worker_read_report(writer: anytype, worker: Annotation, err: WorkerReadError) !void {
-    try writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
-        worker.file, worker.line, worker.operation, worker_read_message(err),
-    });
+fn worker_read_report(
+    diagnostics: *Diagnostics,
+    worker: Annotation,
+    kind: diagnostic.Kind,
+    span: Span,
+) void {
+    diagnostics.add(diagnostic.make(kind, worker.file_index, span, .{
+        .annotation = worker.span,
+    }));
 }
 
-pub fn worker_read_message(err: WorkerReadError) []const u8 {
-    return switch (err) {
-        error.DbNotNamed => "takes a second parameter that is not named `db`: a worker " ++
-            "reads through db, (ctx, db), so that the build reads every query it makes",
-        error.DbNotACall => "uses `db` other than as db.query(sql, ...) or " ++
-            "db.queryAll(sql, ...): db cannot be renamed, passed on, stored or reached " ++
-            "through something else, so that the build reads every query it makes",
-        error.SqlNotLiteral => "reads with SQL that is not written out: the first " ++
-            "argument of db.query and db.queryAll is one string literal, not a template, a " ++
-            "name or a concatenation. A value goes in as a parameter: " ++
-            "db.query(\"SELECT ... WHERE id = ?1\", ctx.id)",
-        error.SqlNotSelect => "reads with SQL that is not a SELECT: a worker reads, and " ++
-            "what it does is recorded by the operation it names",
-        error.Unread => "nests template literals deeper than the build reads: nest them less",
-    };
+/// Where the first argument of the call whose `(` is at `open` is: a
+/// string or template literal whole, or the name or call it begins
+/// with. At least one byte.
+fn worker_read_argument(
+    body: []const u8,
+    open: usize,
+    line_comment: []const u8,
+) struct { start: usize, end: usize } {
+    assert(body[open] == '(');
+    const start = skip_space_and_comments(body, open + 1, line_comment);
+    if (start == body.len) return .{ .start = open, .end = open + 1 };
+    const char = body[start];
+    var end = start;
+    if (char == '"' or char == '\'' or char == '`') {
+        end = skip_string_literal(body, start);
+    } else {
+        while (end < body.len and (is_identifier_char(body[end]) or body[end] == '.')) end += 1;
+    }
+    assert(end <= body.len);
+    return .{ .start = start, .end = @max(end, start + 1) };
 }
 
 /// Whether a worker's second parameter, if it takes one, is named `db`.
@@ -1668,11 +1705,19 @@ pub fn worker_targets(
         if (ann.phase != .worker) continue;
         if (ann.failed) |failed| {
             assert(failed.len > 0);
-            try targets.append(.{ .worker = ann.operation, .operation = failed, .failure = true });
+            try targets.append(.{
+                .worker = ann.operation,
+                .operation = failed,
+                .failure = true,
+                .site = ann.failed_span.?,
+            });
         }
-        // A [worker] binds its function, or was refused (`file_scan`).
+        // A [worker] binds its function, or was refused (`file_scan`):
+        // a refused one has no body to read, and names only its failure
+        // operation.
         const function = switch (ann.binding) {
             .function => |function| function,
+            .refused => continue,
             .none, .skipped => unreachable,
         };
         const content = for (files) |file| {
@@ -1692,7 +1737,12 @@ pub fn worker_targets(
                 if (std.mem.eql(u8, target.operation, name)) break true;
             } else false;
             if (named) continue;
-            try targets.append(.{ .worker = ann.operation, .operation = name, .failure = false });
+            try targets.append(.{
+                .worker = ann.operation,
+                .operation = name,
+                .failure = false,
+                .site = Span.of(content, name),
+            });
         }
     }
     return targets.items;

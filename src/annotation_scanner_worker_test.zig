@@ -14,25 +14,26 @@ const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const annotation_binding = @import("annotation_binding.zig");
 const body_checks = @import("annotation_body_checks.zig");
+const build_diagnostic = @import("build_diagnostic.zig");
 
+const Diagnostics = build_diagnostic.List;
+const Expected = build_diagnostic.Expected;
+const File = build_diagnostic.File;
+const Kind = build_diagnostic.Kind;
+const Span = build_diagnostic.Span;
 const Phase = scanner.Phase;
 const Annotation = scanner.Annotation;
-const FileRecord = scanner.FileRecord;
 const OperationEntry = scanner.OperationEntry;
 const WorkerTarget = scanner.WorkerTarget;
 const FailedError = scanner.FailedError;
 const PendingFailed = scanner.PendingFailed;
 const parse_failed_directive = scanner.parse_failed_directive;
 const failed_directive_take = scanner.failed_directive_take;
-const failed_message = scanner.failed_message;
 const Function = annotation_binding.Function;
 const worker_targets_check = annotation_binding.worker_targets_check;
 const operation_uses_check = body_checks.operation_uses_check;
 const sdk_imports_check = body_checks.sdk_imports_check;
-const sdk_import_message = body_checks.sdk_import_message;
-const SdkImport = body_checks.SdkImport;
 const worker_reads_check = body_checks.worker_reads_check;
-const worker_read_message = body_checks.worker_read_message;
 const worker_targets = body_checks.worker_targets;
 
 // --- The `// failed .operation` directive ---
@@ -75,109 +76,116 @@ test "failed directive: one operation's name, with its dot" {
     }
 }
 
+/// `line` on line 2 of src/charge.ts, under `// [phase] .charge` on line
+/// 1, written into `buffer`, given to `failed_directive_take` as the
+/// scan's file 0. Returns that file.
 fn test_failed_take(
-    report: *std.ArrayList(u8),
+    diagnostics: *Diagnostics,
+    buffer: []u8,
     phase: Phase,
     line: []const u8,
     pending: *PendingFailed,
-) !u32 {
-    report.clearRetainingCapacity();
-    return failed_directive_take(
-        report.writer(),
-        "src/charge.ts",
-        8,
-        phase,
-        "charge",
-        parse_failed_directive(line, "//").?,
-        pending,
-    );
+) File {
+    diagnostics.* = .{};
+    const content = std.fmt.bufPrint(buffer, "// [{s}] .charge\n{s}\n", .{
+        scanner.user_phase_name(phase),
+        line,
+    }) catch unreachable;
+    const annotation_end = std.mem.indexOfScalar(u8, content, '\n').?;
+    const directive = content[annotation_end + 1 ..][0..line.len];
+    failed_directive_take(diagnostics, .{
+        .file = 0,
+        .content = content,
+        .line = directive,
+        .phase = phase,
+        .annotation = Span.of(content, content["// ".len..annotation_end]),
+    }, parse_failed_directive(directive, "//").?, pending);
+    return .{ .path = "src/charge.ts", .content = content };
 }
 
-test "failed directive: once, after a [worker], and the build says what to write" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+test "failed directive: once, and the build says what to write" {
+    var diagnostics: Diagnostics = .{};
+    var first_buffer: [128]u8 = undefined;
+    var buffer: [128]u8 = undefined;
 
     var pending: PendingFailed = .{};
-    try std.testing.expectEqual(@as(u32, 0), try test_failed_take(
-        &report,
+    const first = test_failed_take(
+        &diagnostics,
+        &first_buffer,
         .worker,
         "// failed .charge_failed",
         &pending,
-    ));
+    );
+    try build_diagnostic.expect_errors(&.{first}, &diagnostics, &.{});
     try std.testing.expect(pending.seen);
     try std.testing.expectEqualStrings("charge_failed", pending.operation.?);
-    try std.testing.expectEqualStrings("", report.items);
 
-    // A second, refused even when it names the same operation.
-    try std.testing.expectEqual(@as(u32, 1), try test_failed_take(
-        &report,
+    // A second, refused even when it names the same operation: at the
+    // directive.
+    const second = test_failed_take(
+        &diagnostics,
+        &buffer,
         .worker,
         "// failed .charge_failed",
         &pending,
-    ));
-    try std.testing.expectEqualStrings("error: src/charge.ts:8: [worker] .charge has a second " ++
-        "`failed`. A worker has one\n", report.items);
+    );
+    try build_diagnostic.expect_errors(&.{second}, &diagnostics, &.{.{
+        .kind = .worker_failed_repeated,
+        .path = "src/charge.ts",
+        .line = 2,
+        .column = 1,
+        .operation = "charge",
+    }});
     try std.testing.expectEqualStrings("charge_failed", pending.operation.?);
 
-    // Each refusal: seen, so it is not also missing; no operation.
-    for ([_]struct { line: []const u8, text: []const u8, err: FailedError }{
-        .{ .line = "// failed charge_failed", .text = "charge_failed", .err = error.NoName },
-        .{ .line = "// failed .a .b", .text = ".a .b", .err = error.NotOneName },
+    // Each refusal: seen, so it is not also missing; no operation. At
+    // what follows the word `failed`.
+    for ([_]struct { line: []const u8, kind: Kind }{
+        .{ .line = "// failed charge_failed", .kind = .worker_failed_names_nothing },
+        .{ .line = "// failed .a .b", .kind = .worker_failed_not_one_name },
     }) |case| {
         pending = .{};
-        try std.testing.expectEqual(@as(u32, 1), try test_failed_take(
-            &report,
-            .worker,
-            case.line,
-            &pending,
-        ));
+        const file = test_failed_take(&diagnostics, &buffer, .worker, case.line, &pending);
+        try build_diagnostic.expect_errors(&.{file}, &diagnostics, &.{.{
+            .kind = case.kind,
+            .path = "src/charge.ts",
+            .line = 2,
+            .column = 11,
+            .operation = "charge",
+        }});
         try std.testing.expect(pending.seen);
         try std.testing.expect(pending.operation == null);
-        var expected_buffer: [256]u8 = undefined;
-        const expected = try std.fmt.bufPrint(
-            &expected_buffer,
-            "error: src/charge.ts:8: [worker] .charge failed `{s}` {s}\n",
-            .{ case.text, failed_message(case.err) },
-        );
-        try std.testing.expectEqualStrings(expected, report.items);
-    }
-
-    // After another annotation.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render, .cron }) |phase| {
-        pending = .{};
-        try std.testing.expectEqual(@as(u32, 1), try test_failed_take(
-            &report,
-            phase,
-            "// failed .charge_failed",
-            &pending,
-        ));
-        try std.testing.expect(!pending.seen);
-        try std.testing.expect(std.mem.endsWith(u8, report.items, " .charge cannot have a " ++
-            "`failed`: only a [worker] can. What a request's or a cron's [handle] does when " ++
-            "it fails is its own status\n"));
     }
 }
 
-/// One TypeScript file through the walk, into `arena`: its annotations,
-/// what the walk reported, and how many errors.
+/// One file through the walk, as the scan's file 0, into `arena`: its
+/// annotations, what the walk said, and how many errors.
 const TestWalk = struct {
     annotations: []const Annotation,
-    report: []const u8,
+    diagnostics: *Diagnostics,
+    files: []const File,
     errors: u32,
+
+    fn expect_errors(walk: TestWalk, expected: []const Expected) !void {
+        try build_diagnostic.expect_errors(walk.files, walk.diagnostics, expected);
+        try build_diagnostic.expect_warnings(walk.files, walk.diagnostics, &.{});
+        try std.testing.expectEqual(@as(u32, @intCast(expected.len)), walk.errors);
+    }
 };
 
 fn test_walk(arena: std.mem.Allocator, content: []const u8, path: []const u8) !TestWalk {
-    var report = std.ArrayList(u8).init(arena);
-    const writer = report.writer();
+    const diagnostics = try arena.create(Diagnostics);
+    diagnostics.* = .{};
+    const files = try arena.alloc(File, 1);
+    files[0] = .{ .path = path, .content = content };
     var annotations = std.ArrayList(Annotation).init(arena);
-    const errors = try scanner.file_scan(
-        arena,
-        writer.any(),
-        content,
-        path,
-        &annotations,
-    );
-    return .{ .annotations = annotations.items, .report = report.items, .errors = errors };
+    const errors = try scanner.file_scan(arena, diagnostics, 0, content, path, &annotations);
+    return .{
+        .annotations = annotations.items,
+        .diagnostics = diagnostics,
+        .files = files,
+        .errors = errors,
+    };
 }
 
 test "walk: a worker says how long it may run and what runs when it fails, with no default" {
@@ -192,48 +200,68 @@ test "walk: a worker says how long it may run and what runs when it fails, with 
         \\// timeout 2m
         \\export async function send(ctx) {}
     , "t.ts");
-    try std.testing.expectEqualStrings("", both.report);
-    try std.testing.expectEqual(@as(u32, 0), both.errors);
+    try both.expect_errors(&.{});
     try std.testing.expectEqual(@as(usize, 1), both.annotations.len);
     try std.testing.expectEqualStrings("send_failed", both.annotations[0].failed.?);
     try std.testing.expectEqual(@as(?u32, 120_000), both.annotations[0].timeout_ms);
 
     // Missing either, or both: each said once, at the annotation; the
     // worker is registered all the same.
-    const timeout_missing = "error: t.ts:1: [worker] .send has no timeout: say how long it " ++
-        "may run, `// timeout 30s`\n";
-    const failed_missing = "error: t.ts:1: [worker] .send does not say what runs when it " ++
-        "fails: `// failed .operation`\n";
-    const cases = [_]struct { content: []const u8, said: []const u8 }{
+    const timeout_missing: Expected = .{
+        .kind = .worker_timeout_missing,
+        .path = "t.ts",
+        .line = 1,
+        .column = 4,
+        .operation = "send",
+    };
+    const failed_missing: Expected = .{
+        .kind = .worker_failed_missing,
+        .path = "t.ts",
+        .line = 1,
+        .column = 4,
+        .operation = "send",
+    };
+    const cases = [_]struct { content: []const u8, said: []const Expected }{
         .{
             .content = "// [worker] .send\n// failed .send_failed\nexport async function s() {}\n",
-            .said = timeout_missing,
+            .said = &.{timeout_missing},
         },
         .{
             .content = "// [worker] .send\n// timeout 30s\nexport async function s() {}\n",
-            .said = failed_missing,
+            .said = &.{failed_missing},
         },
         .{
             .content = "// [worker] .send\nexport async function s() {}\n",
-            .said = timeout_missing ++ failed_missing,
+            .said = &.{ timeout_missing, failed_missing },
         },
-        // A `failed` refused is said where it is, and is not missing.
+        // A `failed` refused is said where it is, and is not missing: at
+        // the name it does not write with its dot.
         .{
             .content = "// [worker] .send\n// timeout 30s\n// failed send_failed\n" ++
                 "export async function s() {}\n",
-            .said = "error: t.ts:3: [worker] .send failed `send_failed` " ++
-                comptime failed_message(error.NoName) ++ "\n",
+            .said = &.{.{
+                .kind = .worker_failed_names_nothing,
+                .path = "t.ts",
+                .line = 3,
+                .column = 11,
+                .operation = "send",
+            }},
         },
         .{
             .content = "// [worker] .send\n// timeout 30s\n// failed .a\n// failed .b\n" ++
                 "export async function s() {}\n",
-            .said = "error: t.ts:4: [worker] .send has a second `failed`. A worker has one\n",
+            .said = &.{.{
+                .kind = .worker_failed_repeated,
+                .path = "t.ts",
+                .line = 4,
+                .column = 1,
+                .operation = "send",
+            }},
         },
     };
     for (cases) |case| {
         const walked = try test_walk(arena, case.content, "t.ts");
-        try std.testing.expectEqualStrings(case.said, walked.report);
-        try std.testing.expectEqual(std.mem.count(u8, case.said, "\n"), walked.errors);
+        try walked.expect_errors(case.said);
         try std.testing.expectEqual(@as(usize, 1), walked.annotations.len);
     }
 
@@ -243,31 +271,32 @@ test "walk: a worker says how long it may run and what runs when it fails, with 
         "// [handle] .a\n// failed .b\nexport function handle() {}\n",
         "t.ts",
     );
-    try std.testing.expectEqualStrings("error: t.ts:2: a comment between [handle] .a (line 1) " ++
-        "and its function. Under [handle] comes only its function: write the comment above " ++
-        "the annotation\n", handle.report);
-    try std.testing.expectEqual(@as(u32, 1), handle.errors);
+    try handle.expect_errors(&.{.{
+        .kind = .comment_under_annotation,
+        .path = "t.ts",
+        .line = 2,
+        .column = 1,
+        .operation = "a",
+    }});
 }
 
 // --- Where `operation` may be used ---
 
-/// What `operation_uses_check` reports for one file, with the
-/// annotations the walk reads in it.
-fn test_operation_uses(arena: std.mem.Allocator, content: []const u8, path: []const u8) ![]u8 {
+/// What `operation_uses_check` says of one file, the scan's file 0, with
+/// the annotations the walk reads in it: `expected`, and no warning.
+fn test_operation_uses(
+    arena: std.mem.Allocator,
+    content: []const u8,
+    path: []const u8,
+    expected: []const Expected,
+) !void {
     const walked = try test_walk(arena, content, path);
-    try std.testing.expectEqual(@as(u32, 0), walked.errors);
-    var report = std.ArrayList(u8).init(arena);
-    const file: FileRecord = .{ .path = path, .content = content };
-    const errors = try operation_uses_check(file, walked.annotations, report.writer());
-    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
-    return report.items;
+    try walked.expect_errors(&.{});
+    var diagnostics: Diagnostics = .{};
+    operation_uses_check(&diagnostics, 0, walked.files[0], walked.annotations);
+    try build_diagnostic.expect_errors(walked.files, &diagnostics, expected);
+    try build_diagnostic.expect_warnings(walked.files, &diagnostics, &.{});
 }
-
-const outside_worker = "`operation` is used outside the body of a [worker]: only a " ++
-    "worker names the operation that records its run, and it does so itself, as " ++
-    "operation.<name>(id, data). A helper cannot\n";
-const not_a_call = "`operation` can only be called, as operation.<name>(id, data): it " ++
-    "cannot be renamed, passed on, stored or reached through something else\n";
 
 test "operation uses: called in a worker's body, imported, a field of something else" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -275,7 +304,7 @@ test "operation uses: called in a worker's body, imported, a field of something 
 
     const arena = arena_state.allocator();
 
-    try std.testing.expectEqualStrings("", try test_operation_uses(arena,
+    try test_operation_uses(arena,
         \\import { operation, type WorkerContext } from "tigerweb-node";
         \\
         \\// [worker] .charge
@@ -292,14 +321,10 @@ test "operation uses: called in a worker's body, imported, a field of something 
         \\export function handle(ctx, db) {
         \\  return ctx.operation === "create" ? "ok" : "invalid";
         \\}
-    , "src/charge.ts"));
+    , "src/charge.ts", &.{});
 
     // A Zig file is not read: workers are written in TypeScript.
-    try std.testing.expectEqualStrings("", try test_operation_uses(
-        arena,
-        "const operation = 1;\n",
-        "src/charge.zig",
-    ));
+    try test_operation_uses(arena, "const operation = 1;\n", "src/charge.zig", &.{});
 }
 
 test "operation uses: outside a worker's body, renamed, passed on, indexed, in a template" {
@@ -308,50 +333,73 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
 
     const arena = arena_state.allocator();
 
-    try std.testing.expectEqualStrings(
-        "error: src/a.ts:6: " ++ outside_worker ++
-            "error: src/a.ts:11: " ++ outside_worker ++
-            // A parameter of that name, and the name read: the name is
-            // taken in these files.
-            "error: src/a.ts:14: " ++ outside_worker ++
-            "error: src/a.ts:14: " ++ outside_worker,
-        try test_operation_uses(arena,
-            \\import { operation } from "tigerweb-node";
-            \\
-            \\// [handle] .create
-            \\export function handle(ctx, db) {
-            \\  db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id);
-            \\  operation.charged(ctx.id, {});
-            \\  return "ok";
-            \\}
-            \\
-            \\function submit(id) {
-            \\  operation.charged(id, {});
-            \\}
-            \\
-            \\const operation_later = (operation) => operation;
-        , "src/a.ts"),
-    );
+    // Each at the word `operation`, under the annotation whose function
+    // holds it, if any.
+    try test_operation_uses(arena,
+        \\import { operation } from "tigerweb-node";
+        \\
+        \\// [handle] .create
+        \\export function handle(ctx, db) {
+        \\  db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id);
+        \\  operation.charged(ctx.id, {});
+        \\  return "ok";
+        \\}
+        \\
+        \\function submit(id) {
+        \\  operation.charged(id, {});
+        \\}
+        \\
+        \\const operation_later = (operation) => operation;
+    , "src/a.ts", &.{
+        .{
+            .kind = .operation_used_outside_worker,
+            .path = "src/a.ts",
+            .line = 6,
+            .column = 3,
+            .operation = "create",
+        },
+        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 11, .column = 3 },
+        // A parameter of that name, and the name read: the name is taken
+        // in these files.
+        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 26 },
+        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 40 },
+    });
 
-    try std.testing.expectEqualStrings(
-        "error: src/b.ts:1: " ++ not_a_call ++
-            "error: src/b.ts:6: `operation` is indexed, and the name is written out: " ++
-            "operation.<name>(id, data)\n" ++
-            "error: src/b.ts:7: " ++ not_a_call ++
-            "error: src/b.ts:8: `operation` is called inside a template literal, where the " ++
-            "build does not read it: make the call a statement of its own\n",
-        try test_operation_uses(arena,
-            \\import { operation as submit } from "tigerweb-node";
-            \\// [worker] .charge
-            \\// timeout 30s
-            \\// failed .charge_failed
-            \\export async function charge(ctx) {
-            \\  operation["charged"](ctx.id, {});
-            \\  const named = operation;
-            \\  await log(`sent ${operation.charged(ctx.id, {})}`);
-            \\}
-        , "src/b.ts"),
-    );
+    // The template at its backtick.
+    try test_operation_uses(arena,
+        \\import { operation as submit } from "tigerweb-node";
+        \\// [worker] .charge
+        \\// timeout 30s
+        \\// failed .charge_failed
+        \\export async function charge(ctx) {
+        \\  operation["charged"](ctx.id, {});
+        \\  const named = operation;
+        \\  await log(`sent ${operation.charged(ctx.id, {})}`);
+        \\}
+    , "src/b.ts", &.{
+        .{ .kind = .operation_not_called, .path = "src/b.ts", .line = 1, .column = 10 },
+        .{
+            .kind = .operation_indexed,
+            .path = "src/b.ts",
+            .line = 6,
+            .column = 3,
+            .operation = "charge",
+        },
+        .{
+            .kind = .operation_not_called,
+            .path = "src/b.ts",
+            .line = 7,
+            .column = 17,
+            .operation = "charge",
+        },
+        .{
+            .kind = .operation_call_in_template,
+            .path = "src/b.ts",
+            .line = 8,
+            .column = 13,
+            .operation = "charge",
+        },
+    });
 }
 
 test "operation uses: another module's name, renamed or not, is refused" {
@@ -360,53 +408,31 @@ test "operation uses: another module's name, renamed or not, is refused" {
 
     const arena = arena_state.allocator();
 
-    const imported = "`operation` is imported from another module: in these files the " ++
-        "name is the SDK's\n";
-    try std.testing.expectEqualStrings(
-        "error: src/c.ts:1: " ++ imported ++ "error: src/c.ts:2: " ++ imported,
-        try test_operation_uses(arena,
-            \\import { operation } from "./operations.ts";
-            \\import { submit as operation } from "./operations.ts";
-        , "src/c.ts"),
-    );
+    try test_operation_uses(arena,
+        \\import { operation } from "./operations.ts";
+        \\import { submit as operation } from "./operations.ts";
+    , "src/c.ts", &.{
+        .{ .kind = .name_imported_from_other_module, .path = "src/c.ts", .line = 1, .column = 10 },
+        .{ .kind = .name_imported_from_other_module, .path = "src/c.ts", .line = 2, .column = 20 },
+    });
 }
 
 // --- The SDK's one door ---
 
-/// What `sdk_imports_check` reports for one TypeScript file.
-fn test_sdk_imports(arena: std.mem.Allocator, content: []const u8) ![]u8 {
-    var report = std.ArrayList(u8).init(arena);
-    const file: FileRecord = .{ .path = "src/a.ts", .content = content };
-    const errors = try sdk_imports_check(file, report.writer());
-    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
-    return report.items;
-}
-
-/// The line `sdk_imports_check` reports for `module` at `line`.
-fn test_sdk_refused(
-    arena: std.mem.Allocator,
-    line: u32,
-    module: []const u8,
-    shape: SdkImport,
-) ![]u8 {
-    return std.fmt.allocPrint(arena, "error: src/a.ts:{d}: \"{s}\" {s}: the SDK is " ++
-        "imported by name, as import {{ worker }} from \"tigerweb-node\", so that the " ++
-        "build reads every use of `worker` and `operation`\n", .{
-        line,
-        module,
-        sdk_import_message(shape),
-    });
+/// What `sdk_imports_check` says of one file, src/a.ts, the scan's file
+/// 0: `expected`, and no warning.
+fn test_sdk_imports(content: []const u8, expected: []const Expected) !void {
+    const files = [_]File{.{ .path = "src/a.ts", .content = content }};
+    var diagnostics: Diagnostics = .{};
+    sdk_imports_check(&diagnostics, 0, files[0]);
+    try build_diagnostic.expect_errors(&files, &diagnostics, expected);
+    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 test "sdk imports: a static named import is the one door" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const arena = arena_state.allocator();
-
     // The first import after a comment that ends in a full stop: the
     // examples' handlers open that way.
-    try std.testing.expectEqualStrings("", try test_sdk_imports(arena,
+    try test_sdk_imports(
         \\// The order is placed: it is charged.
         \\
         \\import type { HandleContext, WriteDb } from "tigerweb-node";
@@ -421,80 +447,97 @@ test "sdk imports: a static named import is the one door" {
         \\export function handle(ctx: HandleContext, db: WriteDb) {
         \\  return ctx.body.from === note ? "ok" : "invalid";
         \\}
-    ));
+    , &.{});
     // A native file imports no SDK: it is given the project's `worker`.
-    const file: FileRecord = .{ .path = "src/a.zig", .content = "const s = \"tigerweb-node\";" };
-    var report = std.ArrayList(u8).init(arena);
-    try std.testing.expectEqual(@as(u32, 0), try sdk_imports_check(file, report.writer()));
+    const files = [_]File{.{ .path = "src/a.zig", .content = "const s = \"tigerweb-node\";" }};
+    var diagnostics: Diagnostics = .{};
+    sdk_imports_check(&diagnostics, 0, files[0]);
+    try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
 }
 
-test "sdk imports: every other door is refused, each with its own message" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const arena = arena_state.allocator();
-
-    const sdk = "tigerweb-node";
-    const cases = [_]struct { content: []const u8, module: []const u8, shape: SdkImport }{
+test "sdk imports: every other door is refused, each with its own kind" {
+    // Each at the module's string literal, its opening quote.
+    const cases = [_]struct { content: []const u8, kind: Kind, line: u32, column: u32 }{
         .{
             .content = "import * as tw from \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .namespace,
+            .kind = .sdk_imported_as_namespace,
+            .line = 1,
+            .column = 21,
         },
         .{
             .content = "import type * as tw from \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .namespace,
+            .kind = .sdk_imported_as_namespace,
+            .line = 1,
+            .column = 26,
         },
-        .{ .content = "import tw from \"tigerweb-node\";", .module = sdk, .shape = .default },
+        .{
+            .content = "import tw from \"tigerweb-node\";",
+            .kind = .sdk_imported_by_default,
+            .line = 1,
+            .column = 16,
+        },
         .{
             .content = "import tw, { worker } from \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .default,
+            .kind = .sdk_imported_by_default,
+            .line = 1,
+            .column = 28,
         },
         .{
             .content = "const tw = require(\"tigerweb-node\");",
-            .module = sdk,
-            .shape = .require,
+            .kind = .sdk_required,
+            .line = 1,
+            .column = 20,
         },
         .{
             .content = "import tw = require( /* the SDK */ 'tigerweb-node');",
-            .module = sdk,
-            .shape = .require,
+            .kind = .sdk_required,
+            .line = 1,
+            .column = 36,
         },
         .{
             .content = "const tw = await import(\"tigerweb-node\");",
-            .module = sdk,
-            .shape = .dynamic,
+            .kind = .sdk_imported_at_run_time,
+            .line = 1,
+            .column = 25,
         },
         .{
             .content = "export { worker } from \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .reexport,
+            .kind = .sdk_exported_again,
+            .line = 1,
+            .column = 24,
         },
         .{
             .content = "import { esc } from \"./esc.ts\";\nexport * from \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .reexport,
+            .kind = .sdk_exported_again,
+            .line = 2,
+            .column = 15,
         },
         .{
             .content = "import { worker } from \"tigerweb-node/src/worker.ts\";",
-            .module = "tigerweb-node/src/worker.ts",
-            .shape = .subpath,
+            .kind = .sdk_path_imported,
+            .line = 1,
+            .column = 24,
         },
         .{
             .content = "const name = \"tigerweb-node\";",
-            .module = sdk,
-            .shape = .other,
+            .kind = .sdk_named_outside_import,
+            .line = 1,
+            .column = 14,
         },
-        .{ .content = "import \"tigerweb-node\";", .module = sdk, .shape = .other },
+        .{
+            .content = "import \"tigerweb-node\";",
+            .kind = .sdk_named_outside_import,
+            .line = 1,
+            .column = 8,
+        },
     };
     for (cases) |case| {
-        const line: u32 = @intCast(1 + std.mem.count(u8, case.content, "\n"));
-        try std.testing.expectEqualStrings(
-            try test_sdk_refused(arena, line, case.module, case.shape),
-            try test_sdk_imports(arena, case.content),
-        );
+        try test_sdk_imports(case.content, &.{.{
+            .kind = case.kind,
+            .path = "src/a.ts",
+            .line = case.line,
+            .column = case.column,
+        }});
     }
 }
 
@@ -516,11 +559,13 @@ test "sdk imports: an operation reached through a namespace is refused at its im
     ;
     // A member is not the SDK's binding, so the word's check passes it
     // by; the namespace import it was reached through is the error.
-    try std.testing.expectEqualStrings("", try test_operation_uses(arena, content, "src/a.ts"));
-    try std.testing.expectEqualStrings(
-        try test_sdk_refused(arena, 1, "tigerweb-node", .namespace),
-        try test_sdk_imports(arena, content),
-    );
+    try test_operation_uses(arena, content, "src/a.ts", &.{});
+    try test_sdk_imports(content, &.{.{
+        .kind = .sdk_imported_as_namespace,
+        .path = "src/a.ts",
+        .line = 1,
+        .column = 21,
+    }});
 }
 
 // --- What a worker reads ---
@@ -534,33 +579,106 @@ const test_function: Function = .{
     .body_kind = .block,
 };
 
-fn test_phase(phase: Phase, operation: []const u8, file: []const u8, line: u32) Annotation {
+/// A worker target's site, where the checks under test read none.
+const no_site: Span = .{ .start = 0, .end = 0 };
+
+/// The annotation on line `line` of `files[file_index]`, which is
+/// `// [phase] .operation`: its span is that text.
+fn test_phase(
+    files: []const File,
+    file_index: u16,
+    phase: Phase,
+    operation: []const u8,
+    line: u32,
+) Annotation {
+    assert(line > 0);
+    const content = files[file_index].content;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_number: u32 = 0;
+    const text = while (lines.next()) |text| {
+        line_number += 1;
+        if (line_number == line) break text;
+    } else unreachable;
+    const annotation = text[std.mem.indexOfScalar(u8, text, '[').?..];
+    var buffer: [128]u8 = undefined;
+    const written = std.fmt.bufPrint(&buffer, "[{s}] .{s}", .{
+        scanner.user_phase_name(phase),
+        operation,
+    }) catch unreachable;
+    assert(std.mem.eql(u8, annotation, written));
     return .{
         .phase = phase,
         .operation = operation,
-        .file = file,
+        .file = files[file_index].path,
         .line = line,
+        .file_index = file_index,
+        .span = Span.of(content, annotation),
         .binding = if (phase == .cron) .none else .{ .function = test_function },
     };
 }
 
-fn test_reads(body: []const u8, report: *std.ArrayList(u8)) !u32 {
-    return test_reads_of("export async function charge(ctx, db)", body, report);
+/// Where a worker's read is said to be wrong: at the first `at` of its
+/// body, or, when null, at its header.
+const TestRead = struct { kind: Kind, at: ?[]const u8 };
+
+fn test_reads(body: []const u8, said: []const TestRead) !void {
+    try test_reads_of("export async function charge(ctx, db)", body, said);
 }
 
-fn test_reads_of(header: []const u8, body: []const u8, report: *std.ArrayList(u8)) !u32 {
-    report.clearRetainingCapacity();
-    const worker = test_phase(.worker, "charge", "src/charge.ts", 3);
-    const errors = try worker_reads_check(report.writer(), worker, header, body, "//");
-    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
-    return errors;
+/// `header` and `body` as the function of `// [worker] .charge` on line
+/// 1 of src/charge.ts, through `worker_reads_check`: what it says is
+/// `said`, in order, and no more.
+fn test_reads_of(header: []const u8, body: []const u8, said: []const TestRead) !void {
+    assert(body[0] == '{');
+    const annotation = "// [worker] .charge\n";
+    const content = try std.mem.concat(
+        std.testing.allocator,
+        u8,
+        &.{ annotation, header, " ", body, "\n" },
+    );
+    defer std.testing.allocator.free(content);
+
+    const header_start: u32 = annotation.len;
+    const body_start: u32 = header_start + @as(u32, @intCast(header.len)) + 1;
+    const body_end: u32 = body_start + @as(u32, @intCast(body.len));
+    const files = [_]File{.{ .path = "src/charge.ts", .content = content }};
+    var worker = test_phase(&files, 0, .worker, "charge", 1);
+    // As `declaration_parse` binds a block: the header with the space
+    // before its `{`, the body after it.
+    worker.binding = .{ .function = .{
+        .name = "charge",
+        .line = 2,
+        .declaration = .{ .start = header_start, .end = body_end },
+        .header = .{ .start = header_start, .end = body_start },
+        .body = .{ .start = body_start + 1, .end = body_end },
+        .body_kind = .block,
+    } };
+
+    var diagnostics: Diagnostics = .{};
+    worker_reads_check(&diagnostics, worker, content, "//");
+
+    var expected_buffer: [4]Expected = undefined;
+    for (said, 0..) |read, index| {
+        const offset: u32 = if (read.at) |at|
+            body_start + @as(u32, @intCast(std.mem.indexOf(u8, body, at).?))
+        else
+            header_start;
+        const location = build_diagnostic.location(content, offset);
+        expected_buffer[index] = .{
+            .kind = read.kind,
+            .path = "src/charge.ts",
+            .line = location.line,
+            .column = location.column,
+            .operation = "charge",
+        };
+    }
+    const expected = expected_buffer[0..said.len];
+    try build_diagnostic.expect_errors(&files, &diagnostics, expected);
+    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 test "worker reads: each a SELECT written out as one string literal" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    try std.testing.expectEqual(@as(u32, 0), try test_reads(
+    try test_reads(
         \\{
         \\  const order = await db.query("SELECT id, total FROM orders WHERE id = ?1", ctx.id);
         \\  const items = await db.queryAll('SELECT id FROM items WHERE order_id = ?1', ctx.id);
@@ -569,53 +687,49 @@ test "worker reads: each a SELECT written out as one string literal" {
         \\  const other = mydb.query(sql);
         \\  return { order, items, note, other };
         \\}
-    , &report));
-    try std.testing.expectEqualStrings("", report.items);
+    , &.{});
 
-    const not_literal = "error: src/charge.ts:3: [worker] .charge " ++
-        comptime worker_read_message(error.SqlNotLiteral) ++ "\n";
-    for ([_][]const u8{
-        "{ await db.query(sql, ctx.id); }",
-        "{ await db.query(\"SELECT \" + table); }",
-        "{ await db.queryAll(sql_for(ctx.data.kind)); }",
-        "{ await db.query(`SELECT id FROM t WHERE id = ${ctx.id}`); }",
-        "{ await db.query(); }",
-        "{ await db.query(\"SELECT 1\n); }",
-        "{ await db.query('SELECT 1\" , 1); }",
-    }) |body| {
-        try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
-        try std.testing.expectEqualStrings(not_literal, report.items);
+    // At the first argument: what it is, or the `)` where there is none.
+    for ([_]struct { body: []const u8, at: []const u8 }{
+        .{ .body = "{ await db.query(sql, ctx.id); }", .at = "sql" },
+        .{ .body = "{ await db.query(\"SELECT \" + table); }", .at = "\"SELECT" },
+        .{ .body = "{ await db.queryAll(sql_for(ctx.data.kind)); }", .at = "sql_for" },
+        .{ .body = "{ await db.query(`SELECT id FROM t WHERE id = ${ctx.id}`); }", .at = "`" },
+        .{ .body = "{ await db.query(); }", .at = ")" },
+        .{ .body = "{ await db.query(\"SELECT 1\n); }", .at = "\"" },
+        .{ .body = "{ await db.query('SELECT 1\" , 1); }", .at = "'" },
+    }) |case| {
+        try test_reads(case.body, &.{.{ .kind = .worker_sql_not_literal, .at = case.at }});
     }
 
-    const not_select = "error: src/charge.ts:3: [worker] .charge " ++
-        comptime worker_read_message(error.SqlNotSelect) ++ "\n";
-    for ([_][]const u8{
-        "{ await db.query(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id); }",
-        "{ await db.queryAll('DELETE FROM orders'); }",
-        "{ await db.query(\"\"); }",
-    }) |body| {
-        try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
-        try std.testing.expectEqualStrings(not_select, report.items);
+    for ([_]struct { body: []const u8, at: []const u8 }{
+        .{
+            .body = "{ await db.query(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id); }",
+            .at = "\"UPDATE",
+        },
+        .{ .body = "{ await db.queryAll('DELETE FROM orders'); }", .at = "'DELETE" },
+        .{ .body = "{ await db.query(\"\"); }", .at = "\"\"" },
+    }) |case| {
+        try test_reads(case.body, &.{.{ .kind = .worker_sql_not_select, .at = case.at }});
     }
 
     // One error for each read.
-    try std.testing.expectEqual(@as(u32, 2), try test_reads(
+    try test_reads(
         "{ await db.query(a); await db.query(\"SELECT 1\"); await db.query(\"INSERT 1\"); }",
-        &report,
-    ));
+        &.{
+            .{ .kind = .worker_sql_not_literal, .at = "a)" },
+            .{ .kind = .worker_sql_not_select, .at = "\"INSERT" },
+        },
+    );
 
     // A read in a template's `${...}` is code, and read.
-    try std.testing.expectEqual(@as(u32, 1), try test_reads(
+    try test_reads(
         "{ log(`deleted ${await db.query(\"DELETE FROM orders\")}`); }",
-        &report,
-    ));
-    try std.testing.expectEqualStrings(not_select, report.items);
+        &.{.{ .kind = .worker_sql_not_select, .at = "\"DELETE" }},
+    );
 }
 
 test "worker reads: through a second parameter named db" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
     const body = "{ await db.query(\"SELECT 1\"); }";
     for ([_][]const u8{
         // A worker that reads nothing may take its context alone.
@@ -626,11 +740,10 @@ test "worker reads: through a second parameter named db" {
         "export const charge = async (ctx: (a: number, b: number) => void, db) =>",
         "export async function charge(ctx, /* reads */ db?: ReadDb): Promise<void>",
     }) |header| {
-        try std.testing.expectEqual(@as(u32, 0), try test_reads_of(header, body, &report));
+        try test_reads_of(header, body, &.{});
     }
 
-    const not_named = "error: src/charge.ts:3: [worker] .charge " ++
-        comptime worker_read_message(error.DbNotNamed) ++ "\n";
+    // At the header.
     for ([_][]const u8{
         "export async function charge(ctx, reader)",
         "export async function charge(ctx, { query })",
@@ -638,23 +751,15 @@ test "worker reads: through a second parameter named db" {
         "export async function charge(ctx: WorkerContext<{ a: number }>, database: ReadDb)",
         "export const charge = async (ctx, dbx) =>",
     }) |header| {
-        try std.testing.expectEqual(@as(u32, 1), try test_reads_of(header, "{}", &report));
-        try std.testing.expectEqualStrings(not_named, report.items);
+        try test_reads_of(header, "{}", &.{.{ .kind = .worker_db_not_named, .at = null }});
     }
 }
 
 test "worker reads: db is only called, so every read is one the build sees" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
     // A member is a field of something else.
-    try std.testing.expectEqual(@as(u32, 0), try test_reads(
-        "{ const a = ctx.data.db; const b = ctx\n  .db; const c = ctx?.db; }",
-        &report,
-    ));
+    try test_reads("{ const a = ctx.data.db; const b = ctx\n  .db; const c = ctx?.db; }", &.{});
 
-    const db_not_a_call = "error: src/charge.ts:3: [worker] .charge " ++
-        comptime worker_read_message(error.DbNotACall) ++ "\n";
+    // At the `db` that is not called.
     for ([_][]const u8{
         "{ const read = db.query; await read(sql); }",
         "{ await helper(db); }",
@@ -666,8 +771,7 @@ test "worker reads: db is only called, so every read is one the build sees" {
         "{ const more = { ...db }; }",
         "{ log(`${db.query}`); }",
     }) |body| {
-        try std.testing.expectEqual(@as(u32, 1), try test_reads(body, &report));
-        try std.testing.expectEqualStrings(db_not_a_call, report.items);
+        try test_reads(body, &.{.{ .kind = .worker_db_not_called, .at = "db" }});
     }
 }
 
@@ -699,158 +803,315 @@ test "worker_targets: each worker's failure, then its body's names, once each, i
         \\}
     ;
     const walked = try test_walk(arena, content, "src/w.ts");
-    try std.testing.expectEqual(@as(u32, 0), walked.errors);
-    const files = [_]FileRecord{.{ .path = "src/w.ts", .content = content }};
-    const targets = try worker_targets(arena, walked.annotations, &files);
+    try walked.expect_errors(&.{});
+    const targets = try worker_targets(arena, walked.annotations, walked.files);
 
-    const expected = [_]WorkerTarget{
-        .{ .worker = "charge", .operation = "charge_failed", .failure = true },
-        .{ .worker = "charge", .operation = "charged", .failure = false },
+    // Each site: a `// failed` directive's name with its dot, a call's
+    // name after `operation.`.
+    const expected = [_]struct {
+        worker: []const u8,
+        operation: []const u8,
+        failure: bool,
+        line: u32,
+        column: u32,
+    }{
+        .{
+            .worker = "charge",
+            .operation = "charge_failed",
+            .failure = true,
+            .line = 3,
+            .column = 11,
+        },
+        .{ .worker = "charge", .operation = "charged", .failure = false, .line = 5, .column = 13 },
         // Named in the body as well: refused (`worker_targets_check`).
-        .{ .worker = "charge", .operation = "charge_failed", .failure = false },
-        .{ .worker = "charge", .operation = "audited", .failure = false },
-        .{ .worker = "refund", .operation = "charge_failed", .failure = true },
-        .{ .worker = "refund", .operation = "charged", .failure = false },
+        .{
+            .worker = "charge",
+            .operation = "charge_failed",
+            .failure = false,
+            .line = 8,
+            .column = 13,
+        },
+        .{ .worker = "charge", .operation = "audited", .failure = false, .line = 9, .column = 13 },
+        .{
+            .worker = "refund",
+            .operation = "charge_failed",
+            .failure = true,
+            .line = 14,
+            .column = 11,
+        },
+        .{ .worker = "refund", .operation = "charged", .failure = false, .line = 16, .column = 13 },
     };
     try std.testing.expectEqual(expected.len, targets.len);
     for (expected, targets) |want, got| {
         try std.testing.expectEqualStrings(want.worker, got.worker);
         try std.testing.expectEqualStrings(want.operation, got.operation);
         try std.testing.expectEqual(want.failure, got.failure);
+        const site = build_diagnostic.location(content, got.site.start);
+        try std.testing.expectEqual(want.line, site.line);
+        try std.testing.expectEqual(want.column, site.column);
+        const name = got.site.text(content);
+        if (want.failure) {
+            try std.testing.expectEqualStrings(".", name[0..1]);
+            try std.testing.expectEqualStrings(want.operation, name[1..]);
+        } else {
+            try std.testing.expectEqualStrings(want.operation, name);
+        }
     }
 }
 
-fn test_targets_check(
-    annotations: []const Annotation,
-    targets: []const WorkerTarget,
-    report: *std.ArrayList(u8),
-) !u32 {
-    report.clearRetainingCapacity();
-    const errors = try worker_targets_check(report.writer(), annotations, targets);
-    try std.testing.expectEqual(std.mem.count(u8, report.items, "\n"), errors);
-    return errors;
+/// Where `// failed .<operation>` names it: its name with its dot.
+fn test_failed_site(content: []const u8, operation: []const u8) Span {
+    var buffer: [64]u8 = undefined;
+    const written = std.fmt.bufPrint(&buffer, "// failed .{s}\n", .{operation}) catch unreachable;
+    const at = std.mem.indexOf(u8, content, written).? + "// failed ".len;
+    return Span.of(content, content[at..][0 .. operation.len + 1]);
+}
+
+/// Where `operation.<operation>(` names it: its name.
+fn test_call_site(content: []const u8, operation: []const u8) Span {
+    var buffer: [64]u8 = undefined;
+    const written = std.fmt.bufPrint(&buffer, "operation.{s}(", .{operation}) catch unreachable;
+    const at = std.mem.indexOf(u8, content, written).? + "operation.".len;
+    return Span.of(content, content[at..][0..operation.len]);
 }
 
 test "worker_targets_check: what a worker may name, and why each other is refused" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
+    // The places .charge names each operation a case gives it: a
+    // `// failed` line for a failure, a call in its body for the rest.
+    // More than one `// failed`: the places of the cases' targets, not a
+    // worker the walk would take.
+    const charge_content =
+        \\// [worker] .charge
+        \\// failed .nothing
+        \\// failed .charge
+        \\// failed .purge
+        \\// failed .page
+        \\// failed .charge_failed
+        \\export async function charge(ctx) {
+        \\  operation.charged(ctx.id, {});
+        \\  operation.create(ctx.id, {});
+        \\  operation.nothing(ctx.id, {});
+        \\  operation.refund(ctx.id, {});
+        \\  operation.list(ctx.id, {});
+        \\  operation.native(ctx.id, {});
+        \\  operation.charge_failed(ctx.id, {});
+        \\}
+        \\
+    ;
+    const refund_content =
+        \\// [worker] .refund
+        \\// timeout 30s
+        \\// failed .charge_failed
+        \\export async function refund(ctx) {
+        \\  operation.charged(ctx.id, {});
+        \\}
+        \\
+    ;
+    const request = "// [route] .{0s}\n\n\n// [prefetch] .{0s}\n\n\n\n// [handle] .{0s}\n" ++
+        "\n\n\n// [render] .{0s}\n";
+    const submitted = "// [prefetch] .{0s}\n\n\n\n// [handle] .{0s}\n";
+    const files = [_]File{
+        .{ .path = "src/charge.ts", .content = charge_content },
+        .{ .path = "src/refund.ts", .content = refund_content },
+        .{
+            .path = "src/failed.ts",
+            .content = std.fmt.comptimePrint(submitted, .{"charge_failed"}),
+        },
+        .{ .path = "src/charged.ts", .content = std.fmt.comptimePrint(submitted, .{"charged"}) },
+        .{ .path = "src/create.ts", .content = std.fmt.comptimePrint(request, .{"create"}) },
+        .{ .path = "src/list.ts", .content = std.fmt.comptimePrint(request, .{"list"}) },
+        .{ .path = "src/page.ts", .content = std.fmt.comptimePrint(request, .{"page"}) },
+        .{
+            .path = "src/purge.ts",
+            .content = "// [cron] .purge\n\n// [prefetch] .purge\n\n\n\n// [handle] .purge\n",
+        },
+        .{ .path = "h/native.zig", .content = std.fmt.comptimePrint(submitted, .{"native"}) },
+    };
 
-    var live_route = test_phase(.translate, "list", "src/list.ts", 1);
+    var live_route = test_phase(&files, 5, .translate, "list", 1);
     live_route.live = true;
+    var page_handle = test_phase(&files, 6, .execute, "page", 8);
+    page_handle.binding = .skipped;
+    var charge = test_phase(&files, 0, .worker, "charge", 1);
+    charge.failed = "charge_failed";
+    charge.failed_span = test_failed_site(charge_content, "charge_failed");
+    var refund = test_phase(&files, 1, .worker, "refund", 1);
+    refund.failed = "charge_failed";
+    refund.failed_span = test_failed_site(refund_content, "charge_failed");
     const annotations = [_]Annotation{
-        test_phase(.worker, "charge", "src/charge.ts", 1),
-        test_phase(.worker, "refund", "src/refund.ts", 1),
+        charge,
+        refund,
         // Submitted: no [route].
-        test_phase(.prefetch, "charge_failed", "src/failed.ts", 1),
-        test_phase(.execute, "charge_failed", "src/failed.ts", 5),
-        test_phase(.prefetch, "charged", "src/charged.ts", 1),
-        test_phase(.execute, "charged", "src/charged.ts", 5),
+        test_phase(&files, 2, .prefetch, "charge_failed", 1),
+        test_phase(&files, 2, .execute, "charge_failed", 5),
+        test_phase(&files, 3, .prefetch, "charged", 1),
+        test_phase(&files, 3, .execute, "charged", 5),
         // A request, which a worker may name too.
-        test_phase(.translate, "create", "src/create.ts", 1),
-        test_phase(.prefetch, "create", "src/create.ts", 4),
-        test_phase(.execute, "create", "src/create.ts", 8),
-        test_phase(.render, "create", "src/create.ts", 12),
+        test_phase(&files, 4, .translate, "create", 1),
+        test_phase(&files, 4, .prefetch, "create", 4),
+        test_phase(&files, 4, .execute, "create", 8),
+        test_phase(&files, 4, .render, "create", 12),
         // A live request, a request with nothing to write, a cron, Zig.
         live_route,
-        test_phase(.prefetch, "list", "src/list.ts", 4),
-        test_phase(.execute, "list", "src/list.ts", 8),
-        test_phase(.render, "list", "src/list.ts", 12),
-        test_phase(.translate, "page", "src/page.ts", 1),
-        test_phase(.prefetch, "page", "src/page.ts", 4),
-        .{
-            .phase = .execute,
-            .operation = "page",
-            .file = "src/page.ts",
-            .line = 8,
-            .binding = .skipped,
-        },
-        test_phase(.render, "page", "src/page.ts", 12),
-        test_phase(.cron, "purge", "src/purge.ts", 1),
-        test_phase(.prefetch, "purge", "src/purge.ts", 3),
-        test_phase(.execute, "purge", "src/purge.ts", 7),
-        test_phase(.prefetch, "native", "h/native.zig", 1),
-        test_phase(.execute, "native", "h/native.zig", 5),
+        test_phase(&files, 5, .prefetch, "list", 4),
+        test_phase(&files, 5, .execute, "list", 8),
+        test_phase(&files, 5, .render, "list", 12),
+        test_phase(&files, 6, .translate, "page", 1),
+        test_phase(&files, 6, .prefetch, "page", 4),
+        page_handle,
+        test_phase(&files, 6, .render, "page", 12),
+        test_phase(&files, 7, .cron, "purge", 1),
+        test_phase(&files, 7, .prefetch, "purge", 3),
+        test_phase(&files, 7, .execute, "purge", 7),
+        test_phase(&files, 8, .prefetch, "native", 1),
+        test_phase(&files, 8, .execute, "native", 5),
     };
     assert(annotations[16].binding == .skipped);
 
     // Two workers with one failure operation; a submitted and a request
     // operation named.
-    try std.testing.expectEqual(@as(u32, 0), try test_targets_check(&annotations, &.{
-        .{ .worker = "charge", .operation = "charge_failed", .failure = true },
-        .{ .worker = "charge", .operation = "charged", .failure = false },
-        .{ .worker = "charge", .operation = "create", .failure = false },
-        .{ .worker = "refund", .operation = "charge_failed", .failure = true },
-        .{ .worker = "refund", .operation = "charged", .failure = false },
-    }, &report));
+    var diagnostics: Diagnostics = .{};
+    worker_targets_check(&diagnostics, &annotations, &.{
+        .{
+            .worker = "charge",
+            .operation = "charge_failed",
+            .failure = true,
+            .site = test_failed_site(charge_content, "charge_failed"),
+        },
+        .{
+            .worker = "charge",
+            .operation = "charged",
+            .failure = false,
+            .site = test_call_site(charge_content, "charged"),
+        },
+        .{
+            .worker = "charge",
+            .operation = "create",
+            .failure = false,
+            .site = test_call_site(charge_content, "create"),
+        },
+        .{
+            .worker = "refund",
+            .operation = "charge_failed",
+            .failure = true,
+            .site = test_failed_site(refund_content, "charge_failed"),
+        },
+        .{
+            .worker = "refund",
+            .operation = "charged",
+            .failure = false,
+            .site = test_call_site(refund_content, "charged"),
+        },
+    });
+    try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
 
-    const failed = "error: src/charge.ts:1: [worker] .charge says `// failed .";
-    const calls = "error: src/charge.ts:1: [worker] .charge calls operation.";
-    const prefetch_and_handle = "a worker names an operation that has a [prefetch] and a " ++
-        "[handle]\n";
-    const cases = [_]struct { target: WorkerTarget, said: []const u8 }{
+    // Each at where .charge names it, under .charge's annotation, with
+    // the operation's name.
+    const cases = [_]struct { operation: []const u8, failure: bool, kind: Kind, line: u32 }{
         .{
-            .target = .{ .worker = "charge", .operation = "nothing", .failure = true },
-            .said = failed ++ "nothing`, and no operation .nothing exists\n",
+            .operation = "nothing",
+            .failure = true,
+            .kind = .worker_names_missing_operation,
+            .line = 2,
         },
         .{
-            .target = .{ .worker = "charge", .operation = "nothing", .failure = false },
-            .said = calls ++ "nothing, and no operation .nothing exists\n",
+            .operation = "nothing",
+            .failure = false,
+            .kind = .worker_names_missing_operation,
+            .line = 10,
+        },
+        .{ .operation = "refund", .failure = false, .kind = .worker_names_worker, .line = 11 },
+        .{ .operation = "charge", .failure = true, .kind = .worker_names_worker, .line = 3 },
+        .{ .operation = "purge", .failure = true, .kind = .worker_names_cron, .line = 4 },
+        .{ .operation = "list", .failure = false, .kind = .worker_names_live_route, .line = 12 },
+        .{
+            .operation = "page",
+            .failure = true,
+            .kind = .worker_names_handle_without_function,
+            .line = 5,
         },
         .{
-            .target = .{ .worker = "charge", .operation = "refund", .failure = false },
-            .said = calls ++ "refund, and .refund is a worker: " ++ prefetch_and_handle,
-        },
-        .{
-            .target = .{ .worker = "charge", .operation = "charge", .failure = true },
-            .said = failed ++ "charge`, and .charge is a worker: " ++ prefetch_and_handle,
-        },
-        .{
-            .target = .{ .worker = "charge", .operation = "purge", .failure = true },
-            .said = failed ++ "purge`, and .purge is a cron: " ++ prefetch_and_handle,
-        },
-        .{
-            .target = .{ .worker = "charge", .operation = "list", .failure = false },
-            .said = calls ++ "list, and [route] .list is live: an operation a worker names " ++
-                "writes, and a page sent again would run it again\n",
-        },
-        .{
-            .target = .{ .worker = "charge", .operation = "page", .failure = true },
-            .said = failed ++ "page`, and [handle] .page has no function under it: an " ++
-                "operation a worker names has a [handle] with a function\n",
-        },
-        .{
-            .target = .{ .worker = "charge", .operation = "native", .failure = false },
-            .said = calls ++ "native, and .native is written in Zig: an operation a worker " ++
-                "names is written in TypeScript, as workers are, for now\n",
+            .operation = "native",
+            .failure = false,
+            .kind = .worker_names_zig_operation,
+            .line = 13,
         },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(@as(u32, 1), try test_targets_check(
-            &annotations,
-            &.{case.target},
-            &report,
-        ));
-        try std.testing.expectEqualStrings(case.said, report.items);
+        const site = if (case.failure)
+            test_failed_site(charge_content, case.operation)
+        else
+            test_call_site(charge_content, case.operation);
+        diagnostics = .{};
+        worker_targets_check(&diagnostics, &annotations, &.{.{
+            .worker = "charge",
+            .operation = case.operation,
+            .failure = case.failure,
+            .site = site,
+        }});
+        try build_diagnostic.expect_errors(&files, &diagnostics, &.{.{
+            .kind = case.kind,
+            .path = "src/charge.ts",
+            .line = case.line,
+            .column = if (case.failure) 11 else 13,
+            .operation = "charge",
+        }});
+        try std.testing.expectEqualStrings(
+            case.operation,
+            diagnostics.errors_slice()[0].name.slice(),
+        );
     }
 
     // A worker's body that names a failure operation, its own or
     // another worker's: to fail, a worker throws.
-    try std.testing.expectEqual(@as(u32, 1), try test_targets_check(&annotations, &.{
-        .{ .worker = "refund", .operation = "charge_failed", .failure = true },
-        .{ .worker = "charge", .operation = "charge_failed", .failure = false },
-    }, &report));
-    try std.testing.expectEqualStrings(calls ++ "charge_failed, and .charge_failed is what " ++
-        "runs when [worker] .refund fails. To fail, throw: the framework submits " ++
-        ".charge_failed\n", report.items);
+    diagnostics = .{};
+    worker_targets_check(&diagnostics, &annotations, &.{
+        .{
+            .worker = "refund",
+            .operation = "charge_failed",
+            .failure = true,
+            .site = test_failed_site(refund_content, "charge_failed"),
+        },
+        .{
+            .worker = "charge",
+            .operation = "charge_failed",
+            .failure = false,
+            .site = test_call_site(charge_content, "charge_failed"),
+        },
+    });
+    try build_diagnostic.expect_errors(&files, &diagnostics, &.{.{
+        .kind = .worker_calls_failure_operation,
+        .path = "src/charge.ts",
+        .line = 14,
+        .column = 13,
+        .operation = "charge",
+    }});
+    try std.testing.expectEqualStrings(
+        "charge_failed",
+        diagnostics.errors_slice()[0].name.slice(),
+    );
+    // Its second place is the `// failed` that names it: the refund's,
+    // the first worker that does.
+    const related = diagnostics.errors_slice()[0].related.?;
+    try std.testing.expectEqual(@as(u16, 1), related.file);
+    try std.testing.expectEqualStrings(
+        ".charge_failed",
+        related.span.text(refund_content),
+    );
+    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 // --- The project file's tables ---
 
 test "worker tables: each worker's failure operation, and what it names in value order" {
-    var charge = test_phase(.worker, "charge", "src/charge.ts", 1);
+    const files = [_]File{
+        .{ .path = "src/charge.ts", .content = "// [worker] .charge\n" },
+        .{ .path = "src/refund.ts", .content = "// [worker] .refund\n" },
+    };
+    var charge = test_phase(&files, 0, .worker, "charge", 1);
     charge.timeout_ms = 30_000;
     charge.failed = "charge_failed";
-    var refund = test_phase(.worker, "refund", "src/refund.ts", 1);
+    var refund = test_phase(&files, 1, .worker, "refund", 1);
     refund.timeout_ms = 60_000;
     refund.failed = "charge_failed";
     const annotations = [_]Annotation{ charge, refund };
@@ -863,13 +1124,14 @@ test "worker tables: each worker's failure operation, and what it names in value
         .{ .name = "refund", .value = 5, .worker = true },
         .{ .name = "audited", .value = 6, .submitted = true },
     };
-    // `audited` named before `charged`: the table is in value order.
+    // `audited` named before `charged`: the table is in value order. The
+    // tables read no site.
     const targets = [_]WorkerTarget{
-        .{ .worker = "charge", .operation = "charge_failed", .failure = true },
-        .{ .worker = "charge", .operation = "audited", .failure = false },
-        .{ .worker = "charge", .operation = "charged", .failure = false },
-        .{ .worker = "refund", .operation = "charge_failed", .failure = true },
-        .{ .worker = "refund", .operation = "charged", .failure = false },
+        .{ .worker = "charge", .operation = "charge_failed", .failure = true, .site = no_site },
+        .{ .worker = "charge", .operation = "audited", .failure = false, .site = no_site },
+        .{ .worker = "charge", .operation = "charged", .failure = false, .site = no_site },
+        .{ .worker = "refund", .operation = "charge_failed", .failure = true, .site = no_site },
+        .{ .worker = "refund", .operation = "charged", .failure = false, .site = no_site },
     };
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -926,36 +1188,42 @@ test "worker tables: each worker's failure operation, and what it names in value
 }
 
 test "worker body limit: a project with a worker holds its failure operation's body" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    const charge = test_phase(.worker, "charge", "src/charge.ts", 3);
-    const handle = test_phase(.execute, "create", "src/create.ts", 1);
+    const files = [_]File{
+        .{ .path = "src/charge.ts", .content = "\n\n// [worker] .charge\n" },
+        .{ .path = "src/create.ts", .content = "// [handle] .create\n" },
+    };
+    const charge = test_phase(&files, 0, .worker, "charge", 3);
+    const handle = test_phase(&files, 1, .execute, "create", 1);
 
     // No worker: any limit in the range, or none.
     for ([_]?u32{ null, 1_024 }) |body_max| {
-        const errors = try scanner.body_max_check(report.writer(), &.{handle}, body_max);
-        try std.testing.expectEqual(@as(u32, 0), errors);
+        var diagnostics: Diagnostics = .{};
+        scanner.body_max_check(&diagnostics, &.{handle}, body_max);
+        try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
+        try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
     }
     for ([_]?u32{ 4_208, 8_192 }) |body_max| {
-        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
-        try std.testing.expectEqual(@as(u32, 0), errors);
+        var diagnostics: Diagnostics = .{};
+        scanner.body_max_check(&diagnostics, &.{ handle, charge }, body_max);
+        try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
+        try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
     }
-    try std.testing.expectEqualStrings("", report.items);
 
-    const said = "error: .tigerweb: body_max ({d}) is less than 4208, the most a worker's " ++
-        "failure operation is given (the data it was dispatched with, its name and how it " ++
-        "ended), and src/charge.ts:3 has [worker] .charge: set `body_max = 8192` in .tigerweb";
-    var expected: [512]u8 = undefined;
-    for ([_]?u32{ null, 4_207 }) |body_max| {
-        report.clearRetainingCapacity();
-        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
-        try std.testing.expectEqual(@as(u32, 1), errors);
-        const line = if (body_max) |limit|
-            try std.fmt.bufPrint(&expected, said ++ "\n", .{limit})
-        else
-            try std.fmt.bufPrint(&expected, said ++ ", which sets none (the default is " ++
-                "4096)\n", .{4_096});
-        try std.testing.expectEqualStrings(line, report.items);
+    // At the worker's annotation, naming the limit; the default when
+    // `.tigerweb` sets none.
+    for ([_]struct { body_max: ?u32, name: []const u8 }{
+        .{ .body_max = null, .name = "4096 (the default)" },
+        .{ .body_max = 4_207, .name = "4207" },
+    }) |case| {
+        var diagnostics: Diagnostics = .{};
+        scanner.body_max_check(&diagnostics, &.{ handle, charge }, case.body_max);
+        try build_diagnostic.expect_errors(&files, &diagnostics, &.{.{
+            .kind = .body_max_too_small,
+            .path = "src/charge.ts",
+            .line = 3,
+            .column = 4,
+            .operation = "charge",
+        }});
+        try std.testing.expectEqualStrings(case.name, diagnostics.errors_slice()[0].name.slice());
     }
 }

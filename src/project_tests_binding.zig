@@ -199,10 +199,10 @@ const refused_name_source =
     \\}
     \\
 ;
-const refused_name_said = "error: src/refused_name.ts:1: [handle] .refused_name is above " ++
-    "code that is not a function the build can name. Write the function on the first line " ++
-    "under the annotation and its directives, as `export function name(`, " ++
-    "`export async function name(` or `export const name =`\n";
+const refused_name_said: Said = .{
+    .kind = "declaration_not_a_function",
+    .place = "src/refused_name.ts:2:1",
+};
 
 const refused_export_source =
     \\// [handle] .refused_export
@@ -211,9 +211,10 @@ const refused_export_source =
     \\}
     \\
 ;
-const refused_export_said = "error: src/refused_export.ts:1: [handle] .refused_export is " ++
-    "above `save`, which is not exported: the build imports the function by its name. " ++
-    "Write `export` before it\n";
+const refused_export_said: Said = .{
+    .kind = "function_not_exported",
+    .place = "src/refused_export.ts:2:10",
+};
 
 const refused_comment_source =
     \\// [handle] .refused_comment
@@ -223,9 +224,10 @@ const refused_comment_source =
     \\}
     \\
 ;
-const refused_comment_said = "error: src/refused_comment.ts:2: a comment between [handle] " ++
-    ".refused_comment (line 1) and its function. Under [handle] comes only its function: " ++
-    "write the comment above the annotation\n";
+const refused_comment_said: Said = .{
+    .kind = "comment_under_annotation",
+    .place = "src/refused_comment.ts:2:1",
+};
 
 /// A comment under a route's directives that is none of them.
 const refused_route_comment_source =
@@ -237,10 +239,10 @@ const refused_route_comment_source =
     \\}
     \\
 ;
-const refused_route_comment_said = "error: src/refused_route_comment.ts:3: a comment between " ++
-    "[route] .refused_route_comment (line 1) and its function. Under an annotation come only " ++
-    "its directives (`// match`, `// query`, `// live`) and then its function: write the " ++
-    "comment above the annotation\n";
+const refused_route_comment_said: Said = .{
+    .kind = "comment_under_annotation",
+    .place = "src/refused_route_comment.ts:3:1",
+};
 
 /// An overload signature, its function after it.
 const refused_overload_source =
@@ -251,9 +253,10 @@ const refused_overload_source =
     \\}
     \\
 ;
-const refused_overload_said = "error: src/refused_overload.ts:1: [handle] .refused_overload " ++
-    "is above a declaration of `handle` that has no body (an overload signature). Write the " ++
-    "annotation above the function that has the body\n";
+const refused_overload_said: Said = .{
+    .kind = "function_without_body",
+    .place = "src/refused_overload.ts:2:17",
+};
 
 /// A constant whose value is what a call returns.
 const refused_wrap_source =
@@ -261,9 +264,10 @@ const refused_wrap_source =
     \\export const handle = wrap((): string => "ok");
     \\
 ;
-const refused_wrap_said = "error: src/refused_wrap.ts:1: [handle] .refused_wrap is above " ++
-    "`handle`, whose value is not a function written there. The build checks the function's " ++
-    "body: write it as a function declaration or as an arrow function\n";
+const refused_wrap_said: Said = .{
+    .kind = "constant_not_a_function",
+    .place = "src/refused_wrap.ts:2:14",
+};
 
 /// An arrow with no `;`, a function after it.
 const refused_arrow_source =
@@ -275,9 +279,10 @@ const refused_arrow_source =
     \\}
     \\
 ;
-const refused_arrow_said = "error: src/refused_arrow.ts:1: [handle] .refused_arrow is above " ++
-    "`handle`, an arrow function with no `;` at its end: the build cannot tell where it " ++
-    "stops. End it with `;`\n";
+const refused_arrow_said: Said = .{
+    .kind = "arrow_without_semicolon",
+    .place = "src/refused_arrow.ts:2:14",
+};
 
 /// A worker's failure operation, its [handle] with no function.
 const refused_skip_source =
@@ -294,8 +299,10 @@ const refused_skip_source =
     \\// [handle] .refused_skip_failed
     \\
 ;
-const refused_skip_said = "error: src/refused_skip.ts:11: [handle] .refused_skip_failed has " ++
-    "no function under it: an operation a worker submits has a [handle] with a function\n";
+const refused_skip_said: Said = .{
+    .kind = "submitted_handle_without_function",
+    .place = "src/refused_skip.ts:11:4",
+};
 
 /// One phase of an operation in two files.
 const refused_twice_source =
@@ -305,7 +312,13 @@ const refused_twice_source =
     \\}
     \\
 ;
-const refused_twice_said = "error: duplicate handler for [handle] .refused_twice\n";
+/// The second the build read is said: either file, by the order the
+/// directory is walked in.
+const refused_twice_said: Said = .{
+    .kind = "phase_repeated",
+    .place = "src/refused_twice_a.ts:1:4",
+    .place_other = "src/refused_twice_b.ts:1:4",
+};
 
 const refused_files = [_]SourceFile{
     .{ .path = "src/refused_name.ts", .source = refused_name_source },
@@ -320,7 +333,12 @@ const refused_files = [_]SourceFile{
     .{ .path = "src/refused_twice_b.ts", .source = refused_twice_source },
 };
 
-const refused_said = [_][]const u8{
+/// A diagnostic the build says: its kind and where it first points
+/// (`path:line:column`), or the other place when there are two it may
+/// point at.
+const Said = struct { kind: []const u8, place: []const u8, place_other: ?[]const u8 = null };
+
+const refused_said = [_]Said{
     refused_name_said,
     refused_export_said,
     refused_comment_said,
@@ -412,8 +430,16 @@ fn build_refused_expect(shell: *Shell, project: []const u8, dir: std.fs.Dir) !vo
     try std.testing.expect(build.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
     for (refused_said) |said| {
-        if (std.mem.indexOf(u8, build.stderr, said) == null) {
-            std.debug.print("not said: {s}\nstderr: {s}\n", .{ said, build.stderr });
+        const other_said = if (said.place_other) |other|
+            project_tests.build_said(build.stderr, said.kind, other)
+        else
+            false;
+        if (!project_tests.build_said(build.stderr, said.kind, said.place) and !other_said) {
+            std.debug.print("not said: {s} at {s}\nstderr: {s}\n", .{
+                said.kind,
+                said.place,
+                build.stderr,
+            });
             return error.TestUnexpectedResult;
         }
     }

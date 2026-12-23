@@ -67,11 +67,11 @@ const declaration_async = body_checks.declaration_async;
 const handle_may_write = body_checks.handle_may_write;
 const is_identifier_char = body_checks.is_identifier_char;
 const nondeterminism_check = body_checks.nondeterminism_check;
-const prefetch_contract_message = body_checks.prefetch_contract_message;
+const prefetch_contract_kind = body_checks.prefetch_contract_kind;
 const prefetch_declared = body_checks.prefetch_declared;
 const prefetch_keys_agree = body_checks.prefetch_keys_agree;
 const skip_string_literal = body_checks.skip_string_literal;
-const synchronous_message = body_checks.synchronous_message;
+const synchronous_kind = body_checks.synchronous_kind;
 const PrimitiveCallIterator = body_checks.PrimitiveCallIterator;
 const primitive_worker = body_checks.primitive_worker;
 const operation_uses_check = body_checks.operation_uses_check;
@@ -84,7 +84,14 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
 const Binding = annotation_binding.Binding;
-const Span = annotation_binding.Span;
+
+// What the build says of a project it refuses: one diagnostic per
+// mistake, written once at the end (`build_diagnostic.zig`).
+const diagnostic = @import("build_diagnostic.zig");
+pub const Diagnostics = diagnostic.List;
+pub const Diagnostic = diagnostic.Diagnostic;
+pub const Kind = diagnostic.Kind;
+pub const Span = diagnostic.Span;
 
 /// Phases the scanner recognizes.
 pub const Phase = enum {
@@ -105,10 +112,11 @@ pub const Phase = enum {
 const RouteMatch = struct {
     method: Method,
     pattern: []const u8,
-    line: u32,
+    /// The `// match` comment, in its annotation's file.
+    span: Span,
     query_params: QueryParams = .{},
 
-    const max_query_params = 4;
+    const max_query_params = diagnostic.query_params_max;
     const QueryParams = struct {
         names: [max_query_params][]const u8 = .{&.{}} ** max_query_params,
         len: u8 = 0,
@@ -170,15 +178,21 @@ const ParamSpec = struct {
     int_val: i64, // value when source = .literal_int
 };
 
-/// A registered annotation with its source location.
 /// A scanned source file, kept for the passes that read handler bodies.
-pub const FileRecord = struct { path: []const u8, content: []const u8 };
+/// Its index in the scan's files is what a diagnostic names it by.
+pub const FileRecord = diagnostic.File;
 
+/// A registered annotation with its source location.
 pub const Annotation = struct {
     phase: Phase,
     operation: []const u8,
     file: []const u8,
     line: u32,
+    /// Its file's index in the scan's files.
+    file_index: u16,
+    /// Its text, `[handle] .place_order`: where a diagnostic about the
+    /// annotation is, and what a diagnostic under it says it is in.
+    span: Span,
     /// The function under the annotation, its name and where its header
     /// and its body are in the file, which every check of the phase's
     /// code reads; or none (a `[cron]`, a skipped `[handle]`).
@@ -204,6 +218,9 @@ pub const Annotation = struct {
     /// submits when a run of it fails. Null on every other phase; a
     /// worker without one is refused when it is read.
     failed: ?[]const u8 = null,
+    /// Where the `// failed` directive names it, in the annotation's
+    /// file. Null exactly when `failed` is.
+    failed_span: ?Span = null,
     /// A cron's `// every` directive, in milliseconds. Null on every
     /// other phase; a cron without one is refused when it is read.
     every_ms: ?u32 = null,
@@ -211,6 +228,13 @@ pub const Annotation = struct {
     /// a browser holds open is sent again when what it read changes.
     /// False on every other phase.
     live: bool = false,
+    /// A comment under the annotation was refused: a directive not
+    /// written as the build reads it, or a comment that is none (which
+    /// may be a mistyped one). What the annotation's directives would
+    /// have said is not known, so a check that would refuse it for a
+    /// directive it lacks does not: the refusal is the one error, and
+    /// the build stops on it.
+    directive_refused: bool = false,
 };
 
 /// A worker's timeout: its directive's. A worker that has none is
@@ -229,6 +253,47 @@ pub const WorkerTarget = struct {
     worker: []const u8,
     operation: []const u8,
     failure: bool,
+    /// Where the worker names it, in the worker's file: its `// failed`
+    /// directive's name, or the name of its call.
+    site: Span,
+};
+
+/// A diagnostic at an annotation's text, under it, with the kind's one
+/// name or none.
+pub fn annotation_diagnostic(kind: Kind, ann: Annotation, name: []const u8) Diagnostic {
+    assert(ann.span.start < ann.span.end);
+    return diagnostic.make(kind, ann.file_index, ann.span, .{
+        .annotation = ann.span,
+        .name = name,
+    });
+}
+
+/// Where a directive is read, for what its take refuses: the comment
+/// line (a slice of the file's content) under the annotation of
+/// `phase`, whose text is at `annotation`.
+pub const DirectiveContext = struct {
+    file: u16,
+    content: []const u8,
+    line: []const u8,
+    phase: Phase,
+    annotation: Span,
+
+    /// The directive's comment, without the space around it.
+    fn comment(context: DirectiveContext) Span {
+        return Span.of(context.content, std.mem.trim(u8, context.line, " \t\r"));
+    }
+
+    /// `text`, a slice of the line: what follows the directive's word.
+    /// Empty text is shown where it would be, at the line's end.
+    fn after_word(context: DirectiveContext, text: []const u8) Span {
+        return Span.of(context.content, text);
+    }
+
+    fn refuse(context: DirectiveContext, diagnostics: *Diagnostics, kind: Kind, span: Span) void {
+        diagnostics.add(diagnostic.make(kind, context.file, span, .{
+            .annotation = context.annotation,
+        }));
+    }
 };
 
 pub const max_annotation_param_hints = 4;
@@ -396,19 +461,19 @@ pub fn parse_query_directive(line: []const u8, prefix: []const u8) ?[]const u8 {
     return name;
 }
 
-/// Validate a route pattern's structure. Returns an error message or null if valid.
-/// Rules:
-///   - Must start with /
+/// Validate a route pattern's structure. Returns the error it is, or
+/// null if valid. Rules:
+///   - Starts with / (`parse_match_directive` reads no other)
 ///   - Segments between / must be non-empty (no //)
 ///   - Param names after : must be non-empty identifiers
 ///   - No trailing slash (except root /)
-pub fn validate_route_pattern(pattern: []const u8) ?[]const u8 {
-    if (pattern.len == 0) return "empty pattern";
-    if (pattern[0] != '/') return "must start with /";
+pub fn validate_route_pattern(pattern: []const u8) ?Kind {
+    assert(pattern.len > 0);
+    assert(pattern[0] == '/');
     if (pattern.len == 1) return null; // root "/" is valid
 
     // No trailing slash.
-    if (pattern[pattern.len - 1] == '/') return "trailing slash";
+    if (pattern[pattern.len - 1] == '/') return .route_pattern_trailing_slash;
 
     // Walk segments.
     var pos: usize = 1; // skip leading /
@@ -417,14 +482,14 @@ pub fn validate_route_pattern(pattern: []const u8) ?[]const u8 {
         const seg_end = next_slash orelse pattern.len;
         const segment = pattern[pos..seg_end];
 
-        if (segment.len == 0) return "empty segment (double slash)";
+        if (segment.len == 0) return .route_pattern_empty_segment;
 
         // If segment starts with :, validate param name.
         if (segment[0] == ':') {
-            if (segment.len == 1) return "empty param name after :";
+            if (segment.len == 1) return .route_parameter_name_empty;
             for (segment[1..]) |ch| {
                 if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
-                    return "invalid character in param name";
+                    return .route_parameter_name_invalid;
                 }
             }
         }
@@ -523,69 +588,37 @@ fn timeout_parse(text: []const u8) TimeoutError!u32 {
     return timeout_ms;
 }
 
-/// What the build says of a timeout directive it refuses, after
-/// "[worker] .name ". The range, in the directive's words.
-pub fn timeout_message(err: TimeoutError) []const u8 {
-    const range = std.fmt.comptimePrint("from {d}s to {d}m", .{
-        protocol.worker_timeout_min_ms / std.time.ms_per_s,
-        protocol.worker_timeout_max_ms / std.time.ms_per_min,
-    });
+/// The error of a timeout directive's text that is not a timeout.
+pub fn timeout_kind(err: TimeoutError) Kind {
     return switch (err) {
-        error.NotADuration => "is not a duration. Write a whole number and its unit with " ++
-            "no space between them, " ++ range ++ ": `// timeout 30s`, `// timeout 2m`",
-        error.Unit => "has a unit that is not s (seconds) or m (minutes). A timeout is " ++
-            range ++ ": `// timeout 30s`, `// timeout 2m`",
-        error.Zero => "is zero. A timeout is " ++ range,
-        error.OverMax => std.fmt.comptimePrint(
-            "is over the most a worker may have, {d} minutes. A running worker holds " ++
-                "one of the server's {d} places for workers for as long as it runs, " ++
-                "and while every place is held no other worker runs",
-            .{
-                protocol.worker_timeout_max_ms / std.time.ms_per_min,
-                protocol.in_flight_workers_max,
-            },
-        ),
+        error.NotADuration => .worker_timeout_not_a_duration,
+        error.Unit => .worker_timeout_unit,
+        error.Zero => .worker_timeout_zero,
+        error.OverMax => .worker_timeout_too_long,
     };
 }
 
-/// What the build says of a timeout directive after a request
-/// handler's annotation, after "[phase] .name ".
-pub const timeout_not_worker_message = std.fmt.comptimePrint(
-    "cannot have a timeout: only a [worker] can. Request handlers have one limit, " ++
-        "{d} seconds; work that takes longer belongs in a worker",
-    .{protocol.sidecar_response_timeout_ms / std.time.ms_per_s},
-);
-
-/// Take a timeout directive read after the annotation `ann` into
-/// `pending`, or report why it is refused. Returns the errors found.
+/// Take a timeout directive read after the annotation `context` names
+/// into `pending`, or refuse it, to `diagnostics`.
 pub fn timeout_directive_take(
-    writer: anytype,
-    path: []const u8,
-    line: u32,
-    ann_phase: Phase,
-    ann_operation: []const u8,
+    diagnostics: *Diagnostics,
+    context: DirectiveContext,
     directive: TimeoutDirective,
     pending: *PendingTimeout,
-) !u32 {
-    if (ann_phase != .worker) {
-        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
-            path, line, user_phase_name(ann_phase), ann_operation, timeout_not_worker_message,
-        });
-        return 1;
-    }
+) void {
+    // The walk hands a directive only to the take of its phase
+    // (`annotation_binding.phase_directives`): under any other
+    // annotation the comment is refused as one (`comment_under_annotation`).
+    assert(context.phase == .worker);
     if (pending.seen) {
-        try writer.print("error: {s}:{d}: [worker] .{s} has a second timeout. " ++
-            "A worker has one\n", .{ path, line, ann_operation });
-        return 1;
+        context.refuse(diagnostics, .worker_timeout_repeated, context.comment());
+        return;
     }
     pending.seen = true;
     pending.timeout_ms = directive.timeout_ms catch |err| {
-        try writer.print("error: {s}:{d}: [worker] .{s} timeout `{s}` {s}\n", .{
-            path, line, ann_operation, directive.text, timeout_message(err),
-        });
-        return 1;
+        context.refuse(diagnostics, timeout_kind(err), context.after_word(directive.text));
+        return;
     };
-    return 0;
 }
 
 /// The timeout directive read since the annotation: whether there was
@@ -594,11 +627,6 @@ pub const PendingTimeout = struct {
     seen: bool = false,
     timeout_ms: ?u32 = null,
 };
-
-/// What the build says of a `[worker]` with no `timeout`, after
-/// "[worker] .name ".
-pub const timeout_missing_message = "has no timeout: say how long it may run, " ++
-    "`// timeout 30s`";
 
 // =====================================================================
 // What runs when a worker fails: `// failed .payment_failed`
@@ -648,58 +676,33 @@ fn failed_parse(text: []const u8) FailedError![]const u8 {
     return text[1..end];
 }
 
-/// What the build says of a `failed` directive it refuses, after
-/// "[worker] .name failed `text` ".
-pub fn failed_message(err: FailedError) []const u8 {
-    return switch (err) {
-        error.NoName => "names no operation. Write the operation's name with its dot: " ++
-            "`// failed .payment_failed`",
-        error.NotOneName => "is not one operation's name. A worker has one operation that " ++
-            "runs when it fails: `// failed .payment_failed`",
-    };
-}
-
-/// What the build says of a `failed` directive after an annotation that
-/// is not a `[worker]`, after "[phase] .name ".
-pub const failed_not_worker_message = "cannot have a `failed`: only a [worker] can. What " ++
-    "a request's or a cron's [handle] does when it fails is its own status";
-
-/// What the build says of a `[worker]` with no `failed`, after
-/// "[worker] .name ".
-pub const failed_missing_message = "does not say what runs when it fails: " ++
-    "`// failed .operation`";
-
-/// Take a `failed` directive read after the annotation `ann` into
-/// `pending`, or report why it is refused. Returns the errors found.
+/// Take a `failed` directive read after the annotation `context` names
+/// into `pending`, or refuse it, to `diagnostics`.
 pub fn failed_directive_take(
-    writer: anytype,
-    path: []const u8,
-    line: u32,
-    ann_phase: Phase,
-    ann_operation: []const u8,
+    diagnostics: *Diagnostics,
+    context: DirectiveContext,
     directive: FailedDirective,
     pending: *PendingFailed,
-) !u32 {
-    if (ann_phase != .worker) {
-        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
-            path, line, user_phase_name(ann_phase), ann_operation, failed_not_worker_message,
-        });
-        return 1;
-    }
+) void {
+    // Only under a [worker] (`annotation_binding.phase_directives`).
+    assert(context.phase == .worker);
     if (pending.seen) {
-        try writer.print("error: {s}:{d}: [worker] .{s} has a second `failed`. " ++
-            "A worker has one\n", .{ path, line, ann_operation });
-        return 1;
+        context.refuse(diagnostics, .worker_failed_repeated, context.comment());
+        return;
     }
     pending.seen = true;
-    pending.operation = directive.operation catch |err| {
-        try writer.print("error: {s}:{d}: [worker] .{s} failed `{s}` {s}\n", .{
-            path, line, ann_operation, directive.text, failed_message(err),
-        });
-        return 1;
+    const operation = directive.operation catch |err| {
+        const kind: Kind = switch (err) {
+            error.NoName => .worker_failed_names_nothing,
+            error.NotOneName => .worker_failed_not_one_name,
+        };
+        context.refuse(diagnostics, kind, context.after_word(directive.text));
+        return;
     };
-    assert(pending.operation.?.len > 0);
-    return 0;
+    assert(operation.len > 0);
+    pending.operation = operation;
+    // With its dot: `.payment_failed`.
+    pending.span = Span.of(context.content, directive.text);
 }
 
 /// The `failed` directive read since a `[worker]` annotation: whether
@@ -707,6 +710,8 @@ pub fn failed_directive_take(
 pub const PendingFailed = struct {
     seen: bool = false,
     operation: ?[]const u8 = null,
+    /// Where it names the operation. Null exactly when `operation` is.
+    span: ?Span = null,
 };
 
 // =====================================================================
@@ -771,75 +776,31 @@ fn every_parse(text: []const u8) EveryError!u32 {
     return every_ms;
 }
 
-/// What the build says of an `every` directive it refuses, after
-/// "[cron] .name every `text` ". The range, in the directive's words.
-pub fn every_message(err: EveryError) []const u8 {
-    const range = std.fmt.comptimePrint("from {d}s to {d}h", .{
-        protocol.cron_interval_min_ms / std.time.ms_per_s,
-        protocol.cron_interval_max_ms / std.time.ms_per_hour,
-    });
-    const examples = "`// every 30s`, `// every 5m`, `// every 1h`";
-    return switch (err) {
-        error.NotADuration => "is not a duration. Write a whole number and its unit with " ++
-            "no space between them, " ++ range ++ ": " ++ examples,
-        error.Unit => "has a unit that is not s (seconds), m (minutes) or h (hours). An " ++
-            "interval is " ++ range ++ ": " ++ examples,
-        error.Zero => "is zero. An interval is " ++ range,
-        error.OverMax => std.fmt.comptimePrint(
-            "is over the most a cron may have, {d} hours. The schedule is not kept " ++
-                "across a restart: work due at a time of day belongs in a table with a " ++
-                "time column, read by a cron that runs more often",
-            .{protocol.cron_interval_max_ms / std.time.ms_per_hour},
-        ),
-    };
-}
-
-/// What the build says of an `every` directive after an annotation that
-/// is not a `[cron]`, after "[phase] .name ".
-pub const every_not_cron_message = "cannot have an `every`: only a [cron] can. A cron is " ++
-    "`// [cron] .name` and `// every 1m`, above the operation's [prefetch] and [handle]";
-
-/// What the build says of a `[cron]` with no `every`, after
-/// "[cron] .name ".
-pub const every_missing_message = std.fmt.comptimePrint(
-    "has no `every`. Write its interval on the line after the annotation, " ++
-        "from {d}s to {d}h: `// every 1m`",
-    .{
-        protocol.cron_interval_min_ms / std.time.ms_per_s,
-        protocol.cron_interval_max_ms / std.time.ms_per_hour,
-    },
-);
-
-/// Take an `every` directive read after the annotation `ann` into
-/// `pending`, or report why it is refused. Returns the errors found.
+/// Take an `every` directive read after the annotation `context` names
+/// into `pending`, or refuse it, to `diagnostics`.
 pub fn every_directive_take(
-    writer: anytype,
-    path: []const u8,
-    line: u32,
-    ann_phase: Phase,
-    ann_operation: []const u8,
+    diagnostics: *Diagnostics,
+    context: DirectiveContext,
     directive: EveryDirective,
     pending: *PendingEvery,
-) !u32 {
-    if (ann_phase != .cron) {
-        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
-            path, line, user_phase_name(ann_phase), ann_operation, every_not_cron_message,
-        });
-        return 1;
-    }
+) void {
+    // Only under a [cron] (`annotation_binding.phase_directives`).
+    assert(context.phase == .cron);
     if (pending.seen) {
-        try writer.print("error: {s}:{d}: [cron] .{s} has a second `every`. " ++
-            "A cron has one\n", .{ path, line, ann_operation });
-        return 1;
+        context.refuse(diagnostics, .cron_every_repeated, context.comment());
+        return;
     }
     pending.seen = true;
     pending.every_ms = directive.every_ms catch |err| {
-        try writer.print("error: {s}:{d}: [cron] .{s} every `{s}` {s}\n", .{
-            path, line, ann_operation, directive.text, every_message(err),
-        });
-        return 1;
+        const kind: Kind = switch (err) {
+            error.NotADuration => .cron_every_not_a_duration,
+            error.Unit => .cron_every_unit,
+            error.Zero => .cron_every_zero,
+            error.OverMax => .cron_every_too_long,
+        };
+        context.refuse(diagnostics, kind, context.after_word(directive.text));
+        return;
     };
-    return 0;
 }
 
 /// The `every` directive read since a `[cron]` annotation: whether
@@ -851,35 +812,30 @@ pub const PendingEvery = struct {
 
 /// A `[cron]` annotation is complete: the next annotation, code, or the
 /// end of the file follows it (`file_scan`).
-/// Registers it, with its interval, and reports when it has none (only
-/// when no directive was read: one refused was reported already). It is
-/// registered either way, so that the operation is known to be a cron
-/// and its other phases are checked as a cron's, not as a request's;
-/// the build stops on the error before anything is written. Returns the
-/// errors found.
+/// Registers it, with its interval, and refuses it when it has none
+/// (only when no directive was read: one refused was refused already).
+/// It is registered either way, so that the operation is known to be a
+/// cron and its other phases are checked as a cron's, not as a
+/// request's; the build stops on the error before anything is written.
 pub fn cron_take(
     allocator: std.mem.Allocator,
-    writer: anytype,
-    path: []const u8,
-    line: u32,
-    operation: []const u8,
+    diagnostics: *Diagnostics,
+    cron: Annotation,
     pending: PendingEvery,
     annotations: *std.ArrayList(Annotation),
-) !u32 {
+) !void {
+    assert(cron.phase == .cron);
+    assert(cron.binding == .none);
     if (pending.every_ms != null) assert(pending.seen);
-    try annotations.append(.{
-        .phase = .cron,
-        .operation = try allocator.dupe(u8, operation),
-        .file = try allocator.dupe(u8, path),
-        .line = line,
-        .binding = .none,
-        .every_ms = pending.every_ms,
-    });
-    if (pending.seen) return 0;
-    try writer.print("error: {s}:{d}: [cron] .{s} {s}\n", .{
-        path, line, operation, every_missing_message,
-    });
-    return 1;
+    var registered = cron;
+    registered.operation = try allocator.dupe(u8, cron.operation);
+    registered.file = try allocator.dupe(u8, cron.file);
+    registered.every_ms = pending.every_ms;
+    try annotations.append(registered);
+    if (pending.seen) return;
+    // A refused comment may be the `// every`, mistyped.
+    if (cron.directive_refused) return;
+    diagnostics.add(annotation_diagnostic(.cron_every_missing, cron, ""));
 }
 
 // =====================================================================
@@ -915,41 +871,26 @@ pub fn parse_live_directive(line: []const u8, prefix: []const u8) ?LiveDirective
     return .{ .text = text };
 }
 
-/// What the build says of a `live` directive after an annotation that
-/// is not a `[route]`, after "[phase] .name ".
-pub const live_not_route_message = "cannot be live: `// live` is written in a [route]'s " ++
-    "block, under its `// match GET /path`";
-
-/// Take a `live` directive read after the annotation `ann` into
-/// `pending`, or report why it is refused. Returns the errors found.
+/// Take a `live` directive read after the annotation `context` names
+/// into `pending`, or refuse it, to `diagnostics`.
 pub fn live_directive_take(
-    writer: anytype,
-    path: []const u8,
-    line: u32,
-    ann_phase: Phase,
-    ann_operation: []const u8,
+    diagnostics: *Diagnostics,
+    context: DirectiveContext,
     directive: LiveDirective,
     pending: *PendingLive,
-) !u32 {
-    if (ann_phase != .translate) {
-        try writer.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
-            path, line, user_phase_name(ann_phase), ann_operation, live_not_route_message,
-        });
-        return 1;
-    }
+) void {
+    // Only under a [route] (`annotation_binding.phase_directives`).
+    assert(context.phase == .translate);
     if (pending.seen) {
-        try writer.print("error: {s}:{d}: [route] .{s} has a second `// live`. " ++
-            "A route has one\n", .{ path, line, ann_operation });
-        return 1;
+        context.refuse(diagnostics, .live_repeated, context.comment());
+        return;
     }
     pending.seen = true;
     if (directive.text.len > 0) {
-        try writer.print("error: {s}:{d}: [route] .{s} `// live {s}`: `// live` " ++
-            "takes nothing after it\n", .{ path, line, ann_operation, directive.text });
-        return 1;
+        context.refuse(diagnostics, .live_takes_nothing, context.after_word(directive.text));
+        return;
     }
     pending.live = true;
-    return 0;
 }
 
 /// The `live` directive read since a `[route]` annotation: whether
@@ -964,44 +905,41 @@ pub const PendingLive = struct {
 /// [handle] cannot write or dispatch), and it is not a worker or a
 /// cron. A two-trip operation (the sidecar runs its prefetch) may be
 /// live as well as a one-trip one: a stream is sent again by running
-/// its request through the ordinary pipeline, either way. Returns the
-/// errors found, each reported to `writer`.
+/// its request through the ordinary pipeline, either way. Each refused
+/// is added to `diagnostics`, at the route's annotation.
 pub fn live_check(
-    writer: anytype,
+    diagnostics: *Diagnostics,
     annotations: []const Annotation,
     files: []const FileRecord,
-) !u32 {
-    var errors: u32 = 0;
+) void {
     for (annotations) |route| {
         if (!route.live) continue;
         assert(route.phase == .translate);
-        const refusal: ?[]const u8 = refusal: {
-            if (cron_declared(annotations, route.operation)) break :refusal "is a cron: it has " ++
-                "no request and no page";
-            if (worker_declared(annotations, route.operation)) break :refusal "is a worker: it " ++
-                "has no page a browser holds open";
-            const match = route.route_match orelse break :refusal "has no `// match`: the " ++
-                "server must know from its route table that the request is a GET";
-            if (match.method != .get) break :refusal "does not match a GET: a stream is " ++
-                "opened by a GET, and sent again as one";
+        const refusal: ?Kind = refusal: {
+            if (cron_declared(annotations, route.operation)) break :refusal .live_route_is_cron;
+            if (worker_declared(annotations, route.operation)) {
+                break :refusal .live_route_is_worker;
+            }
+            const match = route.route_match orelse {
+                // A refused directive may be its `// match`, mistyped.
+                if (route.directive_refused) break :refusal null;
+                break :refusal .live_route_without_match;
+            };
+            if (match.method != .get) break :refusal .live_route_not_get;
             const render = for (annotations) |ann| {
                 if (ann.phase == .render and std.mem.eql(u8, ann.operation, route.operation)) {
                     break ann;
                 }
             } else null;
-            if (render == null) break :refusal "has no [render]: what is sent again is the page";
-            if (operation_may_write(annotations, files, route.operation)) break :refusal "is " ++
-                "not a read: its [handle] may write or dispatch a worker, and a page sent " ++
-                "again runs it again";
+            if (render == null) break :refusal .live_route_without_render;
+            if (operation_may_write(annotations, files, route.operation)) {
+                break :refusal .live_route_writes;
+            }
             break :refusal null;
         };
-        const said = refusal orelse continue;
-        try writer.print("error: {s}:{d}: [route] .{s} is live and {s}\n", .{
-            route.file, route.line, route.operation, said,
-        });
-        errors += 1;
+        const kind = refusal orelse continue;
+        diagnostics.add(annotation_diagnostic(kind, route, ""));
     }
-    return errors;
 }
 
 pub fn user_phase_name(phase: Phase) []const u8 {
@@ -1290,14 +1228,17 @@ fn is_terminator(ch: u8, terminators: []const u8) bool {
     return false;
 }
 
-/// Scan a single file's content for annotations, reporting to stderr.
-/// Returns the number of errors found. `file_scan` says what is read.
+/// Scan a single file's content for annotations: `file_scan`, for the
+/// file whose index in the scan's files is `file`. Returns the number of
+/// errors found, each added to `diagnostics`.
 ///
 /// All string fields on Annotation (operation, file, route_match.pattern)
 /// are duped via the allocator. In main() this is an arena — no individual
 /// frees needed. In tests, std.testing.allocator catches leaks.
 pub fn scan_file_content(
     allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    file: u16,
     content: []const u8,
     prefix: []const u8,
     path: []const u8,
@@ -1305,8 +1246,7 @@ pub fn scan_file_content(
 ) !u32 {
     const adapter = find_adapter(path) orelse unreachable;
     assert(std.mem.eql(u8, prefix, adapter.comment_prefix));
-    const stderr = std.io.getStdErr().writer();
-    return file_scan(allocator, stderr.any(), content, path, annotations);
+    return file_scan(allocator, diagnostics, file, content, path, annotations);
 }
 
 /// One pass over a file, line by line: each annotation, the directives
@@ -1317,20 +1257,23 @@ pub fn scan_file_content(
 /// next one, or by the end of the file, binds none: a `[cron]`, always;
 /// a `[handle]`, skipped (which operations may skip one is
 /// `phases_check`'s); any other is refused. Code that no annotation is
-/// over is the file's own, and so is a comment. Returns the errors
-/// found, each reported to `writer`.
+/// over is the file's own, and so is a comment. Returns the number of
+/// errors found, each added to `diagnostics`.
 pub fn file_scan(
     allocator: std.mem.Allocator,
-    writer: std.io.AnyWriter,
+    diagnostics: *Diagnostics,
+    file: u16,
     content: []const u8,
     path: []const u8,
     annotations: *std.ArrayList(Annotation),
 ) !u32 {
     assert(content.len <= std.math.maxInt(u32));
     const adapter = find_adapter(path) orelse unreachable;
+    const errors_before = diagnostics.errors_total;
     var walk: Walk = .{
         .allocator = allocator,
-        .writer = writer,
+        .diagnostics = diagnostics,
+        .file = file,
         .content = content,
         .path = path,
         .adapter = adapter,
@@ -1346,16 +1289,17 @@ pub fn file_scan(
         const code = std.mem.trimLeft(u8, line, &std.ascii.whitespace);
         if (code.len == 0) continue;
         if (parse_annotation(line, adapter.comment_prefix)) |found| {
-            try walk.annotation_take(found.phase, found.operation, line_number, offset);
+            try walk.annotation_take(found.phase, line, found.operation, line_number, offset);
         } else if (is_comment(line, adapter.comment_prefix)) {
-            try walk.comment_take(line, line_number, offset);
+            try walk.comment_take(line, offset);
         } else {
             try walk.code_take(line_number, offset + (line.len - code.len));
         }
     }
     try walk.unbound_take();
     assert(walk.pending == null);
-    return walk.errors;
+    assert(diagnostics.errors_total >= errors_before);
+    return diagnostics.errors_total - errors_before;
 }
 
 /// An annotation the walk has read, and the directives read under it,
@@ -1365,6 +1309,8 @@ const Pending = struct {
     /// A slice of the content, duped when registered.
     operation: []const u8,
     line: u32,
+    /// The annotation's text, `[phase] .operation`.
+    span: Span,
     match: ?RouteMatch = null,
     params: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints,
     param_count: u8 = 0,
@@ -1372,12 +1318,25 @@ const Pending = struct {
     failed: PendingFailed = .{},
     every: PendingEvery = .{},
     live: PendingLive = .{},
+    /// `Annotation.directive_refused`.
+    directive_refused: bool = false,
 };
+
+/// The text of the annotation on `line` (a slice of `content`): from its
+/// `[` to the end of the operation's name (a slice of the line).
+fn annotation_span(content: []const u8, line: []const u8, operation: []const u8) Span {
+    const open = std.mem.indexOfScalar(u8, line, '[').?;
+    const operation_span = Span.of(content, operation);
+    const start = Span.of(content, line[open..]).start;
+    assert(start < operation_span.start);
+    return .{ .start = start, .end = operation_span.end };
+}
 
 /// `file_scan`'s state.
 const Walk = struct {
     allocator: std.mem.Allocator,
-    writer: std.io.AnyWriter,
+    diagnostics: *Diagnostics,
+    file: u16,
     content: []const u8,
     path: []const u8,
     adapter: LanguageAdapter,
@@ -1388,84 +1347,101 @@ const Walk = struct {
     /// function.
     bound_end: u32 = 0,
     bound_index: ?usize = null,
-    errors: u32 = 0,
+
+    /// A diagnostic in this file, under the pending annotation if any.
+    fn refuse(walk: *Walk, kind: Kind, span: Span, name: []const u8) void {
+        const under: ?Span = if (walk.pending) |pending| pending.span else null;
+        walk.diagnostics.add(diagnostic.make(kind, walk.file, span, .{
+            .annotation = under,
+            .name = name,
+        }));
+    }
+
+    /// The comment `line`, without the space around it.
+    fn comment_span(walk: *const Walk, line: []const u8) Span {
+        return Span.of(walk.content, std.mem.trim(u8, line, " \t\r"));
+    }
 
     fn annotation_take(
         walk: *Walk,
         phase: Phase,
+        line: []const u8,
         operation: []const u8,
         line_number: u32,
         offset: usize,
     ) !void {
+        const span = annotation_span(walk.content, line, operation);
         if (offset < walk.bound_end) {
             assert(walk.pending == null);
             const bound = walk.annotations.items[walk.bound_index.?];
-            try annotation_binding.nested_refused(
-                walk.writer,
-                walk.path,
-                line_number,
-                phase,
-                operation,
-                bound,
-            );
-            walk.errors += 1;
+            assert(line_number > bound.line);
+            walk.diagnostics.add(diagnostic.make(.annotation_inside_function, walk.file, span, .{
+                .annotation = span,
+                .name = bound.binding.function.name,
+                .related = .{ .file = walk.file, .span = bound.span },
+            }));
             return;
         }
         try walk.unbound_take();
         assert(walk.pending == null);
-        walk.pending = .{ .phase = phase, .operation = operation, .line = line_number };
+        walk.pending = .{
+            .phase = phase,
+            .operation = operation,
+            .line = line_number,
+            .span = span,
+        };
     }
 
     /// A comment under an annotation is one of its directives, or it is
-    /// refused (and the annotation with it). Anywhere else it is the
-    /// file's own, but for a `// match`, which is a route's.
-    fn comment_take(walk: *Walk, line: []const u8, line_number: u32, offset: usize) !void {
+    /// refused (the annotation is not). Anywhere else it is the file's
+    /// own, but for a `// match`, which is a route's.
+    fn comment_take(walk: *Walk, line: []const u8, offset: usize) !void {
         const prefix = walk.adapter.comment_prefix;
         const pending = if (walk.pending) |*pending| pending else {
             if (offset < walk.bound_end) return;
             if (parse_match_directive(line, prefix) == null) return;
-            try walk.writer.print("error: {s}:{d}: match directive without preceding " ++
-                "[route] annotation\n", .{ walk.path, line_number });
-            walk.errors += 1;
+            walk.refuse(.match_without_route, walk.comment_span(line), "");
             return;
         };
         const word = annotation_binding.directive_first_word(line, prefix);
         for (annotation_binding.phase_directives(pending.phase)) |directive| {
             if (!std.mem.eql(u8, word, annotation_binding.directive_word(directive))) continue;
-            walk.errors += try walk.directive_take(pending, directive, line, line_number);
+            const errors_before = walk.diagnostics.errors_total;
+            try walk.directive_take(pending, directive, line);
+            if (walk.diagnostics.errors_total > errors_before) pending.directive_refused = true;
             return;
         }
-        try annotation_binding.comment_refused(
-            walk.writer,
-            walk.path,
-            line_number,
-            pending.phase,
-            pending.operation,
-            pending.line,
-        );
-        walk.errors += 1;
-        walk.pending_drop();
+        // The annotation stays: what follows it is read as if the comment
+        // were not there, so that the one mistake is the one error.
+        walk.refuse(.comment_under_annotation, walk.comment_span(line), "");
+        pending.directive_refused = true;
     }
 
     /// A directive of the pending annotation's phase, read strictly:
-    /// one not written as the build reads it is refused. Returns the
-    /// errors found.
+    /// one not written as the build reads it is refused.
     fn directive_take(
         walk: *Walk,
         pending: *Pending,
         directive: annotation_binding.Directive,
         line: []const u8,
-        line_number: u32,
-    ) !u32 {
+    ) !void {
         const prefix = walk.adapter.comment_prefix;
-        const writer = walk.writer;
-        const path = walk.path;
+        const context: DirectiveContext = .{
+            .file = walk.file,
+            .content = walk.content,
+            .line = line,
+            .phase = pending.phase,
+            .annotation = pending.span,
+        };
+        const diagnostics = walk.diagnostics;
         switch (directive) {
-            .match => return walk.match_take(pending, line, line_number),
-            .query => return walk.query_take(pending, line, line_number),
+            .match => try walk.match_take(pending, line),
+            .query => try walk.query_take(pending, line),
             .param => {
-                const param = parse_param_directive(line, prefix) orelse
-                    return walk.directive_malformed(pending.*, directive, line_number);
+                const param = parse_param_directive(line, prefix) orelse {
+                    walk.refuse(.param_malformed, walk.comment_span(line), "");
+                    return;
+                };
                 if (pending.param_count < pending.params.len) {
                     pending.params[pending.param_count] = .{
                         .source = .json_array,
@@ -1474,43 +1450,30 @@ const Walk = struct {
                     };
                     pending.param_count += 1;
                 }
-                return 0;
             },
             // Each of these parsers reads any comment whose first word is
             // its directive's: what follows the word is checked by its take.
-            .live => return live_directive_take(
-                writer,
-                path,
-                line_number,
-                pending.phase,
-                pending.operation,
+            .live => live_directive_take(
+                diagnostics,
+                context,
                 parse_live_directive(line, prefix).?,
                 &pending.live,
             ),
-            .timeout => return timeout_directive_take(
-                writer,
-                path,
-                line_number,
-                pending.phase,
-                pending.operation,
+            .timeout => timeout_directive_take(
+                diagnostics,
+                context,
                 parse_timeout_directive(line, prefix).?,
                 &pending.timeout,
             ),
-            .failed => return failed_directive_take(
-                writer,
-                path,
-                line_number,
-                pending.phase,
-                pending.operation,
+            .failed => failed_directive_take(
+                diagnostics,
+                context,
                 parse_failed_directive(line, prefix).?,
                 &pending.failed,
             ),
-            .every => return every_directive_take(
-                writer,
-                path,
-                line_number,
-                pending.phase,
-                pending.operation,
+            .every => every_directive_take(
+                diagnostics,
+                context,
                 parse_every_directive(line, prefix).?,
                 &pending.every,
             ),
@@ -1518,66 +1481,46 @@ const Walk = struct {
     }
 
     /// `// match METHOD /pattern`, once.
-    fn match_take(walk: *Walk, pending: *Pending, line: []const u8, line_number: u32) !u32 {
-        const found = parse_match_directive(line, walk.adapter.comment_prefix) orelse
-            return walk.directive_malformed(pending.*, .match, line_number);
+    fn match_take(walk: *Walk, pending: *Pending, line: []const u8) !void {
+        const found = parse_match_directive(line, walk.adapter.comment_prefix) orelse {
+            walk.refuse(.match_malformed, walk.comment_span(line), "");
+            return;
+        };
         if (pending.match != null) {
-            try walk.writer.print("error: {s}:{d}: duplicate match directive for [route] " ++
-                ".{s}\n", .{ walk.path, line_number, pending.operation });
-            return 1;
+            walk.refuse(.match_repeated, walk.comment_span(line), "");
+            return;
         }
-        if (validate_route_pattern(found.pattern)) |err| {
-            try walk.writer.print("error: {s}:{d}: invalid route pattern '{s}': {s}\n", .{
-                walk.path, line_number, found.pattern, err,
-            });
-            return 1;
+        if (validate_route_pattern(found.pattern)) |kind| {
+            walk.refuse(kind, Span.of(walk.content, found.pattern), "");
+            return;
         }
         pending.match = .{
             .method = found.method,
             .pattern = try walk.allocator.dupe(u8, found.pattern),
-            .line = line_number,
+            .span = walk.comment_span(line),
         };
-        return 0;
     }
 
     /// `// query name`, after the `// match` whose query it names.
-    fn query_take(walk: *Walk, pending: *Pending, line: []const u8, line_number: u32) !u32 {
-        const name = parse_query_directive(line, walk.adapter.comment_prefix) orelse
-            return walk.directive_malformed(pending.*, .query, line_number);
-        const match = if (pending.match) |*match|
-            match
-        else
-            return walk.directive_malformed(pending.*, .query, line_number);
+    fn query_take(walk: *Walk, pending: *Pending, line: []const u8) !void {
+        const name = parse_query_directive(line, walk.adapter.comment_prefix) orelse {
+            walk.refuse(.query_malformed, walk.comment_span(line), "");
+            return;
+        };
+        const match = if (pending.match) |*match| match else {
+            walk.refuse(.query_before_match, walk.comment_span(line), "");
+            return;
+        };
         if (match.query_params.len >= RouteMatch.max_query_params) {
-            try walk.writer.print("error: {s}:{d}: too many query params (max {d})\n", .{
-                walk.path, line_number, RouteMatch.max_query_params,
-            });
-            return 1;
+            walk.refuse(.query_too_many, walk.comment_span(line), "");
+            return;
         }
         match.query_params.add(try walk.allocator.dupe(u8, name));
-        return 0;
     }
 
-    fn directive_malformed(
-        walk: *Walk,
-        pending: Pending,
-        directive: annotation_binding.Directive,
-        line_number: u32,
-    ) !u32 {
-        try annotation_binding.directive_refused(
-            walk.writer,
-            walk.path,
-            line_number,
-            directive,
-            pending.phase,
-            pending.operation,
-        );
-        return 1;
-    }
-
-    /// Code under an annotation is its function, or is refused (and the
-    /// annotation with it). Under a `[cron]`, which annotates none, it
-    /// is the file's own.
+    /// Code under an annotation is its function, or is refused (the
+    /// annotation is registered as refused, `Binding.refused`). Under a
+    /// `[cron]`, which annotates none, it is the file's own.
     fn code_take(walk: *Walk, line_number: u32, start: usize) !void {
         const pending = walk.pending orelse return;
         if (pending.phase == .cron) {
@@ -1595,18 +1538,14 @@ const Walk = struct {
             .refused => |refusal| {
                 const line_end = std.mem.indexOfScalarPos(u8, walk.content, start, '\n') orelse
                     walk.content.len;
-                try annotation_binding.refusal_print(
-                    walk.writer,
-                    walk.path,
-                    pending.line,
-                    pending.phase,
-                    pending.operation,
-                    refusal,
+                const place = annotation_binding.refusal_place(
+                    walk.content,
                     walk.content[start..line_end],
+                    refusal,
                     walk.adapter,
                 );
-                walk.errors += 1;
-                walk.pending_drop();
+                walk.refuse(annotation_binding.refusal_kind(refusal), place.span, place.name);
+                try walk.register(.refused);
                 return;
             },
         };
@@ -1625,28 +1564,22 @@ const Walk = struct {
         switch (pending.phase) {
             .cron => {
                 assert(pending.match == null);
-                walk.errors += try cron_take(
-                    walk.allocator,
-                    walk.writer,
-                    walk.path,
-                    pending.line,
-                    pending.operation,
-                    pending.every,
-                    walk.annotations,
-                );
+                try cron_take(walk.allocator, walk.diagnostics, .{
+                    .phase = .cron,
+                    .operation = pending.operation,
+                    .file = walk.path,
+                    .line = pending.line,
+                    .file_index = walk.file,
+                    .span = pending.span,
+                    .binding = .none,
+                    .directive_refused = pending.directive_refused,
+                }, pending.every, walk.annotations);
                 walk.pending = null;
             },
             .execute => try walk.register(.skipped),
             .translate, .prefetch, .render, .worker => {
-                try annotation_binding.missing_refused(
-                    walk.writer,
-                    walk.path,
-                    pending.line,
-                    pending.phase,
-                    pending.operation,
-                );
-                walk.errors += 1;
-                walk.pending_drop();
+                walk.refuse(.annotation_without_function, pending.span, "");
+                try walk.register(.refused);
             },
         }
         assert(walk.pending == null);
@@ -1657,57 +1590,47 @@ const Walk = struct {
         switch (binding) {
             .none => unreachable,
             .skipped => assert(pending.phase == .execute),
-            .function => assert(pending.phase != .cron),
+            .function, .refused => assert(pending.phase != .cron),
         }
-        if (pending.phase == .worker) try walk.worker_directives_check(pending);
+        if (pending.phase == .worker) walk.worker_directives_check(pending);
         const failed: ?[]const u8 = if (pending.failed.operation) |operation|
             try walk.allocator.dupe(u8, operation)
         else
             null;
+        assert((pending.failed.operation == null) == (pending.failed.span == null));
         try walk.annotations.append(.{
             .phase = pending.phase,
             .operation = try walk.allocator.dupe(u8, pending.operation),
             .file = try walk.allocator.dupe(u8, walk.path),
             .line = pending.line,
+            .file_index = walk.file,
+            .span = pending.span,
             .binding = binding,
             .route_match = pending.match,
             .param_hints = pending.params,
             .param_hint_count = pending.param_count,
             .timeout_ms = pending.timeout.timeout_ms,
             .failed = failed,
+            .failed_span = pending.failed.span,
             .live = pending.live.live,
+            .directive_refused = pending.directive_refused,
         });
         walk.pending = null;
     }
 
     /// A `[worker]` says how long a run of it may take and what runs
-    /// when one fails: neither has a default. One refused was reported
+    /// when one fails: neither has a default. One refused was refused
     /// when it was read (`directive_take`). The worker is registered
     /// either way, so that what names it is checked against it, and
     /// nothing is emitted for a scan with an error.
-    fn worker_directives_check(walk: *Walk, pending: Pending) !void {
+    fn worker_directives_check(walk: *Walk, pending: Pending) void {
         assert(pending.phase == .worker);
         if (pending.timeout.timeout_ms != null) assert(pending.timeout.seen);
         if (pending.failed.operation != null) assert(pending.failed.seen);
-        if (!pending.timeout.seen) {
-            try walk.writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
-                walk.path, pending.line, pending.operation, timeout_missing_message,
-            });
-            walk.errors += 1;
-        }
-        if (!pending.failed.seen) {
-            try walk.writer.print("error: {s}:{d}: [worker] .{s} {s}\n", .{
-                walk.path, pending.line, pending.operation, failed_missing_message,
-            });
-            walk.errors += 1;
-        }
-    }
-
-    /// The pending annotation is refused: what was duped for it is freed.
-    fn pending_drop(walk: *Walk) void {
-        const pending = walk.pending.?;
-        if (pending.match) |match| match.deinit(walk.allocator);
-        walk.pending = null;
+        // A refused comment may be the directive, mistyped.
+        if (pending.directive_refused) return;
+        if (!pending.timeout.seen) walk.refuse(.worker_timeout_missing, pending.span, "");
+        if (!pending.failed.seen) walk.refuse(.worker_failed_missing, pending.span, "");
     }
 };
 
@@ -1791,9 +1714,9 @@ fn declaration_word(line: []const u8, pos: *usize) []const u8 {
 
 /// Each phase of an operation is written once: of two, the build could
 /// not say which runs. Two functions bound in one file are two
-/// (`file_scan` reads on past the end of each it binds).
-pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
-    var errors: u32 = 0;
+/// (`file_scan` reads on past the end of each it binds). The second is
+/// refused, pointing at the first.
+pub fn duplicate_check(diagnostics: *Diagnostics, annotations: []const Annotation) void {
     for (annotations, 0..) |a, i| {
         for (annotations[i + 1 ..]) |b| {
             if (a.binding == .function and b.binding == .function and
@@ -1805,15 +1728,99 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
                     b_declaration.end <= a_declaration.start);
             }
             if (a.phase == b.phase and std.mem.eql(u8, a.operation, b.operation)) {
-                try writer.print("error: duplicate handler for [{s}] .{s}\n" ++
-                    "  --> {s}:{d}\n  --> {s}:{d}\n", .{
-                    user_phase_name(a.phase), a.operation, a.file, a.line, b.file, b.line,
-                });
-                errors += 1;
+                diagnostics.add(diagnostic.make(.phase_repeated, b.file_index, b.span, .{
+                    .annotation = b.span,
+                    .name = user_phase_name(b.phase),
+                    .related = .{ .file = a.file_index, .span = a.span },
+                }));
             }
         }
     }
-    return errors;
+}
+
+/// What the walk's annotations may not be, across files and
+/// operations, once every file is read: a phase written twice, an
+/// operation in two languages, a route two operations share (a
+/// warning), each operation's phases against its kind, what each worker
+/// names, and the crons. Returns what the workers name (`targets`).
+/// Each refused is added to `diagnostics`.
+pub fn operations_check(
+    allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) ![]const WorkerTarget {
+    // Each annotation bound the function under it, by its name, as the
+    // walk read it (`file_scan`): the adapter imports that name,
+    // whichever file the phase is in. Then what annotations may not
+    // share: a phase of an operation.
+    duplicate_check(diagnostics, annotations);
+
+    // Cross-handler runtime consistency: all phases of one operation must
+    // share a runtime. An operation's phases may be in several files
+    // (each annotation binds the function under it, `file_scan`),
+    // and nothing else keeps those files in one language, so this check
+    // is what does: the dispatcher table relies on the invariant.
+    for (annotations, 0..) |a, i| {
+        const a_adapter = find_adapter(a.file) orelse unreachable;
+        for (annotations[i + 1 ..]) |b| {
+            if (!std.mem.eql(u8, a.operation, b.operation)) continue;
+            const b_adapter = find_adapter(b.file) orelse unreachable;
+            if (a_adapter.runtime != b_adapter.runtime) {
+                const language: []const u8 = switch (b_adapter.runtime) {
+                    .native => "Zig",
+                    .sidecar => "TypeScript",
+                };
+                const kind: Kind = .operation_in_two_languages;
+                diagnostics.add(diagnostic.make(kind, b.file_index, b.span, .{
+                    .annotation = b.span,
+                    .name = language,
+                    .related = .{ .file = a.file_index, .span = a.span },
+                }));
+            }
+        }
+    }
+
+    // Check for shared route patterns — two operations claiming the same URL.
+    // This is valid when handlers disambiguate by query params or body content
+    // (e.g., GET /products: list_products vs search_products based on ?q=).
+    // Runtime assertion in translate() catches true duplicates (two handlers
+    // both claiming the same request). Warn here so developers are aware.
+    for (annotations, 0..) |a, i| {
+        const a_match = a.route_match orelse continue;
+        for (annotations[i + 1 ..]) |b| {
+            const b_match = b.route_match orelse continue;
+            const same_method = a_match.method == b_match.method;
+            const same_pattern = std.mem.eql(u8, a_match.pattern, b_match.pattern);
+            if (same_method and same_pattern) {
+                diagnostics.add(diagnostic.make(.route_shared, b.file_index, b_match.span, .{
+                    .annotation = b.span,
+                    .name = a.operation,
+                    .related = .{ .file = a.file_index, .span = a_match.span },
+                }));
+            }
+        }
+    }
+
+    // What the workers name: each one's `// failed`, and each
+    // `operation.<name>(` of its body. An operation a worker names that
+    // has no route is submitted, which is a kind of its own.
+    const targets = try worker_targets(allocator, annotations, files);
+
+    // Check exhaustiveness — four handler patterns:
+    // HTTP operations: [route] + [prefetch] + [handle] + [render]
+    // Workers: [worker]
+    // Cron operations: [cron] + [prefetch] + [handle]
+    // Submitted operations (a worker names them, no route): [prefetch] + [handle]
+    //
+    // The scanner discovers operations from annotations, so the check is
+    // per operation, of what its kind needs (`phases_check`). Where a
+    // cron's phases are written, and how many crons, is `cron_check`'s;
+    // what a worker may name, `worker_targets_check`'s.
+    annotation_binding.phases_check(diagnostics, annotations, targets);
+    annotation_binding.worker_targets_check(diagnostics, annotations, targets);
+    cron_check(diagnostics, annotations);
+    return targets;
 }
 
 /// Refuses a body limit too small for the project's workers, in
@@ -1824,31 +1831,27 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
 /// `protocol.worker_result_max`. Each is a message body, at most the
 /// project's limit (`body_max`; `http.body_max` when `.tigerweb` sets
 /// none). Pair: `src/app.zig` refuses the same when the project file is
-/// compiled, whoever wrote it. Returns the errors reported.
-pub fn body_max_check(writer: anytype, annotations: []const Annotation, body_max: ?u32) !u32 {
+/// compiled, whoever wrote it. The error is at the first worker.
+pub fn body_max_check(
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    body_max: ?u32,
+) void {
     comptime assert(protocol.worker_result_max <= protocol.worker_failure_body_max);
     comptime assert(http.body_max < protocol.worker_failure_body_max);
     if (body_max) |given| assert(given >= http.body_max_floor and given <= http.body_max_ceiling);
 
     const worker = for (annotations) |ann| {
         if (ann.phase == .worker) break ann;
-    } else return 0;
+    } else return;
     const limit = body_max orelse http.body_max;
-    if (limit >= protocol.worker_failure_body_max) return 0;
-    try writer.print("error: .tigerweb: body_max ({d}) is less than {d}, the most a worker's " ++
-        "failure operation is given (the data it was dispatched with, its name and how it " ++
-        "ended), and {s}:{d} has [worker] .{s}: set `body_max = 8192` in .tigerweb", .{
-        limit,
-        protocol.worker_failure_body_max,
-        worker.file,
-        worker.line,
-        worker.operation,
-    });
-    if (body_max == null) {
-        try writer.print(", which sets none (the default is {d})", .{http.body_max});
-    }
-    try writer.writeAll("\n");
-    return 1;
+    if (limit >= protocol.worker_failure_body_max) return;
+    var limit_buffer: [64]u8 = undefined;
+    const said = if (body_max == null)
+        std.fmt.bufPrint(&limit_buffer, "{d} (the default)", .{limit}) catch unreachable
+    else
+        std.fmt.bufPrint(&limit_buffer, "{d}", .{limit}) catch unreachable;
+    diagnostics.add(annotation_diagnostic(.body_max_too_small, worker, said));
 }
 
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
@@ -1923,6 +1926,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     var files = std.ArrayList(FileRecord).init(allocator);
     defer files.deinit();
 
+    // The errors about the developer's code, written together at the end
+    // (`diagnostics_report`). `errors` counts the plain ones: a file that
+    // cannot be read.
+    var diagnostics: Diagnostics = .{};
     var errors: u32 = 0;
 
     // Scan all files recursively.
@@ -1939,110 +1946,62 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         else
             scan_dir;
 
+        // The files in order of their paths, not in the order the file
+        // system lists them (which differs from one machine to another):
+        // what the build says, and where, is the same everywhere. A check
+        // that names "the first" of several (the first worker, an
+        // operation's first annotation) names the same one.
         var walker = try dir.walk(allocator);
         defer walker.deinit();
 
+        var entries = std.ArrayList([]const u8).init(allocator);
+        defer entries.deinit();
+
         while (try walker.next()) |entry| {
             if (entry.kind != .file) continue;
+            if (comment_prefix(entry.basename) == null) continue;
+            // The walker reuses its buffer: the path is copied.
+            try entries.append(try allocator.dupe(u8, entry.path));
+        }
+        std.mem.sort([]const u8, entries.items, {}, string_less);
 
-            const prefix = comment_prefix(entry.basename) orelse continue;
+        for (entries.items) |entry_path| {
+            const prefix = comment_prefix(std.fs.path.basename(entry_path)).?;
 
-            const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_name, entry.path });
+            const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_name, entry_path });
 
-            const content = dir.readFileAlloc(allocator, entry.path, 1024 * 1024) catch |err| {
+            const content = dir.readFileAlloc(allocator, entry_path, 1024 * 1024) catch |err| {
                 try stderr.print("error: cannot read '{s}': {}\n", .{ path, err });
                 errors += 1;
                 continue;
             };
 
+            if (files.items.len == diagnostic.files_max) {
+                try stderr.print("error: more than {d} handler files under '{s}'\n", .{
+                    diagnostic.files_max, scan_dir,
+                });
+                std.process.exit(1);
+            }
             try files.append(.{ .path = path, .content = content });
 
-            const scan_errors = try scan_file_content(
+            _ = try scan_file_content(
                 allocator,
+                &diagnostics,
+                @intCast(files.items.len - 1),
                 content,
                 prefix,
                 path,
                 &annotations,
             );
-            errors += scan_errors;
         }
     }
 
-    // Each annotation bound the function under it, by its name, as the
-    // walk read it (`file_scan`): the adapter imports that name,
-    // whichever file the phase is in. Then what annotations may not
-    // share: a phase of an operation.
-    errors += try duplicate_check(stderr, annotations.items);
-
-    // Cross-handler runtime consistency: all phases of one operation must
-    // share a runtime. An operation's phases may be in several files
-    // (each annotation binds the function under it, `file_scan`),
-    // and nothing else keeps those files in one language, so this check
-    // is what does: the dispatcher table relies on the invariant.
-    for (annotations.items, 0..) |a, i| {
-        const a_adapter = find_adapter(a.file) orelse unreachable;
-        for (annotations.items[i + 1 ..]) |b| {
-            if (!std.mem.eql(u8, a.operation, b.operation)) continue;
-            const b_adapter = find_adapter(b.file) orelse unreachable;
-            if (a_adapter.runtime != b_adapter.runtime) {
-                try stderr.print(
-                    "error: .{s} phases span runtimes ({s} + {s})\n" ++
-                        "  --> {s}:{d} ({s})\n  --> {s}:{d} ({s})\n",
-                    .{
-                        a.operation,                 @tagName(a_adapter.runtime),
-                        @tagName(b_adapter.runtime), a.file,
-                        a.line,                      @tagName(a_adapter.runtime),
-                        b.file,                      b.line,
-                        @tagName(b_adapter.runtime),
-                    },
-                );
-                errors += 1;
-            }
-        }
-    }
-
-    // Check for shared route patterns — two operations claiming the same URL.
-    // This is valid when handlers disambiguate by query params or body content
-    // (e.g., GET /products: list_products vs search_products based on ?q=).
-    // Runtime assertion in translate() catches true duplicates (two handlers
-    // both claiming the same request). Warn here so developers are aware.
-    for (annotations.items, 0..) |a, i| {
-        const a_match = a.route_match orelse continue;
-        for (annotations.items[i + 1 ..]) |b| {
-            const b_match = b.route_match orelse continue;
-            const same_method = a_match.method == b_match.method;
-            const same_pattern = std.mem.eql(u8, a_match.pattern, b_match.pattern);
-            if (same_method and same_pattern) {
-                try stderr.print("warning: shared route pattern {s} {s} — " ++
-                    "handlers must disambiguate\n" ++
-                    "  --> {s}:{d} (.{s})\n  --> {s}:{d} (.{s})\n", .{
-                    @tagName(a_match.method), a_match.pattern,
-                    a.file,                   a_match.line,
-                    a.operation,              b.file,
-                    b_match.line,             b.operation,
-                });
-            }
-        }
-    }
-
-    // What the workers name: each one's `// failed`, and each
-    // `operation.<name>(` of its body. An operation a worker names that
-    // has no route is submitted, which is a kind of its own.
-    const targets = try worker_targets(allocator, annotations.items, files.items);
-
-    // Check exhaustiveness — four handler patterns:
-    // HTTP operations: [route] + [prefetch] + [handle] + [render]
-    // Workers: [worker]
-    // Cron operations: [cron] + [prefetch] + [handle]
-    // Submitted operations (a worker names them, no route): [prefetch] + [handle]
-    //
-    // The scanner discovers operations from annotations, so the check is
-    // per operation, of what its kind needs (`phases_check`). Where a
-    // cron's phases are written, and how many crons, is `cron_check`'s;
-    // what a worker may name, `worker_targets_check`'s.
-    errors += try annotation_binding.phases_check(stderr, annotations.items, targets);
-    errors += try annotation_binding.worker_targets_check(stderr, annotations.items, targets);
-    errors += try cron_check(stderr, annotations.items);
+    const targets = try operations_check(
+        allocator,
+        &diagnostics,
+        annotations.items,
+        files.items,
+    );
 
     // --- Status exhaustiveness check ---
     //
@@ -2069,6 +2028,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             .function => |function| function,
             // Only a [cron] binds none.
             .none => unreachable,
+            // Said already; the build stops before the statuses are
+            // listed.
+            .refused => continue,
             .skipped => {
                 // Bodyless handle — read-only, only status is ok.
                 var ss = StatusSet{};
@@ -2101,8 +2063,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (r.phase == .render and std.mem.eql(u8, r.operation, ann.operation)) break r;
         } else continue;
 
-        // A render binds its function, or was refused (`file_scan`).
-        const render_function = render_ann.binding.function;
+        // A render binds its function, or was refused (`file_scan`):
+        // a refused one is said already, and has no body to read.
+        const render_function = switch (render_ann.binding) {
+            .function => |render| render,
+            .refused => continue,
+            .none, .skipped => unreachable,
+        };
 
         // Render file content must exist — same scan pass stored all file contents.
         const render_content = for (files.items) |f| {
@@ -2118,12 +2085,17 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         // Check: every handle status must be handled in render.
         for (handle_statuses.slice()) |status| {
-            if (!has_name(&render_statuses, status)) {
-                try stderr.print("error: {s}:{d}: render for .{s} missing status: {s}\n", .{
-                    render_ann.file, render_ann.line, ann.operation, status,
-                });
-                errors += 1;
-            }
+            if (has_name(&render_statuses, status)) continue;
+            diagnostics.add(diagnostic.make(
+                .render_status_missing,
+                render_ann.file_index,
+                render_ann.span,
+                .{
+                    .annotation = render_ann.span,
+                    .name = status,
+                    .related = status_returned(ann, content, status),
+                },
+            ));
         }
     }
 
@@ -2139,16 +2111,17 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // names one the build reads (`worker_targets`). Both read a bare
     // word as the SDK's because its module is imported only by name
     // (`sdk_imports_check`).
-    for (files.items) |file| {
-        errors += try sdk_imports_check(file, stderr);
-        errors += try worker_uses_check(file, annotations.items, stderr);
-        errors += try operation_uses_check(file, annotations.items, stderr);
+    for (files.items, 0..) |file, index| {
+        const file_index: u16 = @intCast(index);
+        sdk_imports_check(&diagnostics, file_index, file);
+        worker_uses_check(&diagnostics, file_index, file, annotations.items);
+        operation_uses_check(&diagnostics, file_index, file, annotations.items);
     }
     for (annotations.items) |ann| {
         if (ann.phase != .execute) continue;
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
 
         const content = for (files.items) |f| {
@@ -2163,11 +2136,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         };
         while (calls.next()) |name| {
             if (worker_declared(annotations.items, name)) continue;
-            try stderr.print(
-                "error: {s}:{d}: [handle] .{s} calls worker.{s}, and no [worker] .{s} exists\n",
-                .{ ann.file, ann.line, ann.operation, name, name },
-            );
-            errors += 1;
+            diagnostics.add(diagnostic.make(.worker_not_declared, ann.file_index, Span.of(
+                content,
+                name,
+            ), .{ .annotation = ann.span, .name = name }));
         }
     }
 
@@ -2178,20 +2150,12 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // holds to.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
-        // A [worker] binds its function, or was refused (`file_scan`).
-        const function = ann.binding.function;
-        const content = for (files.items) |f| {
-            if (std.mem.eql(u8, f.path, ann.file)) break f.content;
-        } else unreachable;
+        // A refused [worker] has no body to read.
+        if (ann.binding == .refused) continue;
+        const content = files.items[ann.file_index].content;
         // find_adapter null is unreachable, as in the SQL validation.
         const adapter = find_adapter(ann.file) orelse unreachable;
-        errors += try worker_reads_check(
-            stderr,
-            ann,
-            function.header.text(content),
-            function.body.text(content),
-            adapter.comment_prefix,
-        );
+        worker_reads_check(&diagnostics, ann, content, adapter.comment_prefix);
     }
 
     // --- Synchronous phases ---
@@ -2203,7 +2167,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         switch (ann.phase) {
             .translate, .execute, .render => {},
@@ -2220,11 +2184,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         const header = function.header.text(content);
         if (!declaration_async(header, adapter.comment_prefix)) continue;
-        try stderr.print("error: {s}:{d}: [{s}] .{s} {s}\n", .{
-            ann.file,      ann.line,                       user_phase_name(ann.phase),
-            ann.operation, synchronous_message(ann.phase),
-        });
-        errors += 1;
+        const span = body_checks.declaration_async_span(
+            content,
+            function.header,
+            adapter.comment_prefix,
+        );
+        diagnostics.add(diagnostic.make(synchronous_kind(ann.phase), ann.file_index, span, .{
+            .annotation = ann.span,
+        }));
     }
 
     // --- Deterministic phases ---
@@ -2232,8 +2199,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // A sidecar handler's route, prefetch, handle and render call
     // nothing that differs between two runs of the operation ("What a
     // sidecar handler may not call").
-    for (files.items) |file| {
-        errors += try nondeterminism_check(file, annotations.items, stderr);
+    for (files.items, 0..) |file, index| {
+        nondeterminism_check(&diagnostics, @intCast(index), file, annotations.items);
     }
 
     // --- SQL validation ---
@@ -2245,7 +2212,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
 
         const content = for (files.items) |f| {
@@ -2255,9 +2222,6 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // find_adapter null is unreachable — see explanation at line 1198.
         const adapter = find_adapter(ann.file) orelse unreachable;
         const quote = adapter.sql_quote;
-
-        // Get function body for non-literal SQL detection.
-        const body = function.body.text(content);
 
         switch (ann.phase) {
             .prefetch => {
@@ -2278,11 +2242,21 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                             declared.keys[0..declared.count],
                         );
                     } else |err| {
-                        try stderr.print("error: {s}:{d}: [prefetch] .{s} {s}\n", .{
-                            ann.file,      ann.line,
-                            ann.operation, prefetch_contract_message(err),
-                        });
-                        errors += 1;
+                        // An async prefetch points at its `async`, as an
+                        // async route, handle or render does; the rest
+                        // of the contract is the whole function's.
+                        const kind = prefetch_contract_kind(err);
+                        const span = switch (err) {
+                            error.Async => body_checks.declaration_async_span(
+                                content,
+                                function.header,
+                                adapter.comment_prefix,
+                            ),
+                            else => ann.span,
+                        };
+                        diagnostics.add(diagnostic.make(kind, ann.file_index, span, .{
+                            .annotation = ann.span,
+                        }));
                         declared_ok = false;
                     }
                 }
@@ -2291,21 +2265,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
-                    if (!sql_starts_with_select(sql)) {
-                        try stderr.print("error: {s}:{d}: [prefetch] .{s} " ++
-                            "SQL must be SELECT: \"{s}...\"\n", .{
-                            ann.file, ann.line, ann.operation, sql_preview(sql),
-                        });
-                        errors += 1;
-                    }
-                    errors += try sql_reserved_error(stderr, &ann, "prefetch", sql);
+                    sql_check(&diagnostics, ann, content, sql);
                 }
-                if (!found_sql and body_references_sql(body, .prefetch)) {
-                    try stderr.print("warning: {s}:{d}: [prefetch] .{s} has SQL reference " ++
-                        "but no string literal — cannot validate\n", .{
-                        ann.file, ann.line, ann.operation,
-                    });
-                }
+                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
@@ -2368,62 +2330,35 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
-                    if (!sql_starts_with_write(sql)) {
-                        try stderr.print("error: {s}:{d}: [handle] .{s} " ++
-                            "SQL must be INSERT/UPDATE/DELETE: \"{s}...\"\n", .{
-                            ann.file, ann.line, ann.operation, sql_preview(sql),
-                        });
-                        errors += 1;
-                    }
-                    errors += try sql_reserved_error(stderr, &ann, "handle", sql);
+                    sql_check(&diagnostics, ann, content, sql);
                 }
-                if (!found_sql and body_references_sql(body, .execute)) {
-                    try stderr.print("warning: {s}:{d}: [handle] .{s} has execute() call " ++
-                        "but no SQL string literal — cannot validate\n", .{
-                        ann.file, ann.line, ann.operation,
-                    });
-                }
+                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
             },
             .render => {
                 var sql_iter = SqlStringIterator.init(content, function.body, quote);
                 var found_sql = false;
                 while (sql_iter.next()) |sql| {
                     found_sql = true;
-                    if (!sql_starts_with_select(sql)) {
-                        try stderr.print("error: {s}:{d}: [render] .{s} " ++
-                            "SQL must be SELECT: \"{s}...\"\n", .{
-                            ann.file, ann.line, ann.operation, sql_preview(sql),
-                        });
-                        errors += 1;
-                    }
-                    errors += try sql_reserved_error(stderr, &ann, "render", sql);
+                    sql_check(&diagnostics, ann, content, sql);
                 }
-                if (!found_sql and body_references_sql(body, .render)) {
-                    try stderr.print("warning: {s}:{d}: [render] .{s} has SQL reference " ++
-                        "but no string literal — cannot validate\n", .{
-                        ann.file, ann.line, ann.operation,
-                    });
-                }
+                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
             },
             .translate, .worker, .cron => {}, // Route/worker/cron have no SQL.
         }
     }
     // What the server can run of a cron's prefetch: known only once
     // the queries are extracted, above.
-    errors += try cron_prefetch_check(stderr, annotations.items);
-    errors += try live_check(stderr, annotations.items, files.items);
+    cron_prefetch_check(&diagnostics, annotations.items);
+    live_check(&diagnostics, annotations.items, files.items);
     // The body limit the project file is written with, against its
     // workers. A scan that writes no project file is given no limit.
     if (project_zig_path != null) {
-        errors += try body_max_check(stderr, annotations.items, opts.body_max);
+        body_max_check(&diagnostics, annotations.items, opts.body_max);
     }
 
-    // Summary.
+    // Summary: every diagnostic, once, sorted.
     const stdout = std.io.getStdOut().writer();
-    if (errors > 0) {
-        try stderr.print("\n{d} error(s) found.\n", .{errors});
-        std.process.exit(1);
-    }
+    try diagnostics_report(stderr, files.items, &diagnostics, errors);
 
     try stdout.print("OK: {d} annotations in {s}/\n", .{ annotations.items.len, scan_dir });
     try two_trips_report(allocator, stdout, annotations.items);
@@ -2441,17 +2376,22 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         };
         const added = registry_assign(
             allocator,
+            &diagnostics,
             &registry,
             annotations.items,
             stdout,
             stderr,
         ) catch |err| switch (err) {
-            error.RegistryInvalid, error.RegistryFull => std.process.exit(1),
+            error.RegistryInvalid => {
+                try diagnostics_report(stderr, files.items, &diagnostics, 0);
+                unreachable;
+            },
+            error.RegistryFull => std.process.exit(1),
             else => return err,
         };
         if (opts.registry_check and added > 0) {
             try stderr.print("error: {s} would change ({d} new). Run the build without " ++
-                "--check and commit the registry.\n", .{ path, added });
+                "--check and commit {s}.\n", .{ path, added, path });
             std.process.exit(1);
         }
         registry_derive_mutations(registry.items, annotations.items, files.items, targets);
@@ -2464,13 +2404,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             try stderr.print("error: --project-zig needs --registry\n", .{});
             std.process.exit(1);
         }
-        var statuses = statuses_collect(allocator, op_statuses.items, stderr) catch |err| {
-            switch (err) {
-                error.StatusInvalid => std.process.exit(1),
-                else => return err,
-            }
-        };
+        var statuses = try statuses_collect(
+            allocator,
+            &diagnostics,
+            annotations.items,
+            files.items,
+            op_statuses.items,
+        );
         defer statuses.deinit();
+
+        try diagnostics_report(stderr, files.items, &diagnostics, 0);
 
         try generated_write(
             allocator,
@@ -2485,6 +2428,67 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         );
         try stdout.print("Project: {s}\n", .{out_path});
         try stdout.print("Manifest: {s}\n", .{manifest_path.?});
+    }
+}
+
+/// Writes the build's diagnostics, once, and stops the build when there
+/// is an error among them or among the `plain` ones already printed (a
+/// file that could not be read). Warnings alone do not stop it.
+fn diagnostics_report(
+    writer: anytype,
+    files: []const FileRecord,
+    diagnostics: *Diagnostics,
+    plain: u32,
+) !void {
+    const errors = diagnostics.errors_total;
+    const said = errors + diagnostics.warnings_total + plain;
+    if (said > 0) try diagnostic.write(writer, files, diagnostics, plain);
+    // Each written once: a second report says only what is new.
+    diagnostics.* = .{};
+    if (errors == 0 and plain == 0) return;
+    std.process.exit(1);
+}
+
+/// Where `handle`'s body returns `status`: the first place the status's
+/// name was read in it (`extract_statuses_from_body` keeps slices of the
+/// body). Null for an `ok` the build added, which no body returns.
+fn status_returned(
+    handle: Annotation,
+    content: []const u8,
+    status: []const u8,
+) ?diagnostic.Related {
+    assert(handle.phase == .execute);
+    const body = handle.binding.function.body;
+    const content_start = @intFromPtr(content.ptr);
+    const status_start = @intFromPtr(status.ptr);
+    if (status_start < content_start + body.start) return null;
+    if (status_start + status.len > content_start + body.end) return null;
+    return .{ .file = handle.file_index, .span = Span.of(content, status) };
+}
+
+/// One SQL literal of a phase (`SqlStringIterator`, a slice of
+/// `content`), against what the phase may run: a prefetch and a render
+/// read, a handle writes, and none names the framework's own tables.
+fn sql_check(
+    diagnostics: *Diagnostics,
+    ann: Annotation,
+    content: []const u8,
+    sql: []const u8,
+) void {
+    const span = Span.of(content, sql);
+    const refused: ?Kind = switch (ann.phase) {
+        .prefetch => if (sql_starts_with_select(sql)) null else .prefetch_sql_not_select,
+        .render => if (sql_starts_with_select(sql)) null else .render_sql_not_select,
+        .execute => if (sql_starts_with_write(sql)) null else .handle_sql_not_write,
+        .translate, .worker, .cron => unreachable,
+    };
+    if (refused) |kind| {
+        diagnostics.add(diagnostic.make(kind, ann.file_index, span, .{ .annotation = ann.span }));
+    }
+    if (sql_names_reserved(sql)) {
+        diagnostics.add(diagnostic.make(.sql_names_reserved_table, ann.file_index, span, .{
+            .annotation = ann.span,
+        }));
     }
 }
 
@@ -2638,21 +2642,42 @@ pub fn sql_starts_with_write(sql: []const u8) bool {
 /// Check if a function body references SQL execution without a string literal.
 /// Used to warn when SQL is constructed dynamically (scanner can't validate).
 pub fn body_references_sql(body: []const u8, phase: Phase) bool {
-    return switch (phase) {
-        .execute => std.mem.indexOf(u8, body, "db.execute(") != null,
-        .prefetch => std.mem.indexOf(u8, body, "sql:") != null or
-            std.mem.indexOf(u8, body, "sql =") != null or
-            std.mem.indexOf(u8, body, "query(") != null or
-            std.mem.indexOf(u8, body, "query_raw(") != null,
-        .render => std.mem.indexOf(u8, body, "sql:") != null or
-            std.mem.indexOf(u8, body, "query(") != null or
-            std.mem.indexOf(u8, body, "query_raw(") != null,
-        .translate, .worker, .cron => false,
-    };
+    return sql_reference(body, phase) != null;
 }
 
-fn sql_preview(sql: []const u8) []const u8 {
-    return sql[0..@min(sql.len, 40)];
+/// Where `body` first runs SQL in a way `body_references_sql` reads,
+/// and how long the words that say so are.
+pub fn sql_reference(body: []const u8, phase: Phase) ?struct { pos: usize, len: usize } {
+    const words: []const []const u8 = switch (phase) {
+        .execute => &.{"db.execute("},
+        .prefetch => &.{ "sql:", "sql =", "query(", "query_raw(" },
+        .render => &.{ "sql:", "query(", "query_raw(" },
+        .translate, .worker, .cron => return null,
+    };
+    var first: ?usize = null;
+    var first_len: usize = 0;
+    for (words) |word| {
+        const pos = std.mem.indexOf(u8, body, word) orelse continue;
+        if (first == null or pos < first.?) {
+            first = pos;
+            first_len = word.len;
+        }
+    }
+    const pos = first orelse return null;
+    return .{ .pos = pos, .len = first_len };
+}
+
+/// A phase that runs SQL the build cannot read: a warning at the words
+/// that run it.
+fn sql_unread_warn(diagnostics: *Diagnostics, ann: Annotation, content: []const u8) void {
+    const body = ann.binding.function.body.text(content);
+    const found = sql_reference(body, ann.phase) orelse return;
+    diagnostics.add(diagnostic.make(
+        .sql_not_written_out,
+        ann.file_index,
+        Span.of(content, body[found.pos..][0..found.len]),
+        .{ .annotation = ann.span },
+    ));
 }
 
 /// Whether the SQL names something whose name begins with
@@ -2682,20 +2707,6 @@ pub fn sql_names_reserved(sql: []const u8) bool {
 
 fn sql_identifier_char(char: u8) bool {
     return std.ascii.isAlphanumeric(char) or char == '_' or char == '$';
-}
-
-/// A build error for SQL that names a reserved table, or 0.
-fn sql_reserved_error(
-    stderr: anytype,
-    ann: *const Annotation,
-    phase: []const u8,
-    sql: []const u8,
-) !u32 {
-    if (!sql_names_reserved(sql)) return 0;
-    try stderr.print("error: {s}:{d}: [{s}] .{s} SQL names a table whose name begins with " ++
-        protocol.table_name_reserved_prefix ++ ", reserved for the framework's own: " ++
-        "\"{s}...\"\n", .{ ann.file, ann.line, phase, ann.operation, sql_preview(sql) });
-    return 1;
 }
 
 // =====================================================================
@@ -3182,7 +3193,7 @@ fn route_trace_for(
     if (adapter.runtime != .sidecar) return RouteTrace.request_shaped;
     const function = switch (ann.binding) {
         .function => |function| function,
-        .none, .skipped => return RouteTrace.unknown,
+        .none, .skipped, .refused => return RouteTrace.unknown,
     };
     const match = ann.route_match orelse return RouteTrace.unknown;
 
@@ -3691,7 +3702,7 @@ fn registry_load(
         error.FileNotFound => return registry,
         else => {
             try stderr.print(
-                "error: {s}: cannot read the operation registry: {}\n",
+                "error: {s}: cannot read the operations file: {}\n",
                 .{ path, err },
             );
             return error.RegistryInvalid;
@@ -3713,13 +3724,13 @@ pub fn registry_parse(
         .duplicate_field_behavior = .@"error",
     }) catch |err| {
         try stderr.print(
-            "error: {s}: the operation registry is not valid JSON: {}\n",
+            "error: {s}: the operations file is not valid JSON: {}\n",
             .{ path, err },
         );
         return error.RegistryInvalid;
     };
     if (parsed != .object) {
-        try stderr.print("error: {s}: the operation registry must be a JSON object\n", .{path});
+        try stderr.print("error: {s}: the operations file must be a JSON object\n", .{path});
         return error.RegistryInvalid;
     }
 
@@ -3772,13 +3783,44 @@ pub fn registry_parse(
 
 /// A name becomes a Zig enum field and a TypeScript key.
 fn operation_name_valid(name: []const u8) bool {
+    if (!snake_case_valid(name)) return false;
+    return !std.mem.eql(u8, name, operation_name_reserved);
+}
+
+/// Lowercase letters, digits and `_`, not beginning with a digit, and
+/// at most `diagnostic.operation_name_size_max` long: what an
+/// operation's and a status's name is.
+fn snake_case_valid(name: []const u8) bool {
     if (name.len == 0) return false;
-    if (name.len > std.math.maxInt(u8)) return false;
+    if (name.len > diagnostic.operation_name_size_max) return false;
     if (std.ascii.isDigit(name[0])) return false;
     for (name) |char| {
         if (!std.ascii.isLower(char) and !std.ascii.isDigit(char) and char != '_') return false;
     }
     return true;
+}
+
+/// The one name of `snake_case_valid` that cannot be an operation's:
+/// the TypeScript adapter keeps operations in objects by name
+/// (`packages/ts/src/codegen.ts`, `operationNameRefuse`), and in an
+/// object literal `__proto__` sets the prototype.
+const operation_name_reserved = "__proto__";
+
+/// Why an annotation's operation name cannot be an operation's, by
+/// the first rule it breaks, or null when it can be. An annotation's
+/// name is letters, digits and `_` (`parse_annotation`): the only ways
+/// it can fail are these.
+pub fn operation_name_kind(name: []const u8) ?Kind {
+    assert(name.len > 0);
+    for (name) |char| assert(std.ascii.isAlphanumeric(char) or char == '_');
+    if (name.len > diagnostic.operation_name_size_max) return .operation_name_too_long;
+    if (std.ascii.isDigit(name[0])) return .operation_name_starts_with_digit;
+    for (name) |char| {
+        if (std.ascii.isUpper(char)) return .operation_name_uppercase;
+    }
+    if (std.mem.eql(u8, name, operation_name_reserved)) return .operation_name_reserved;
+    assert(operation_name_valid(name));
+    return null;
 }
 
 fn operation_entry_value_less(_: void, a: OperationEntry, b: OperationEntry) bool {
@@ -3802,6 +3844,7 @@ fn registry_find(registry: []const OperationEntry, name: []const u8) ?usize {
 /// Existing entries are never changed. Returns how many were added.
 pub fn registry_assign(
     allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
     registry: *std.ArrayList(OperationEntry),
     annotations: []const Annotation,
     stdout: anytype,
@@ -3829,15 +3872,15 @@ pub fn registry_assign(
     // Sorted by value, so the last entry holds the highest one.
     var value_last: OperationValue = registry.items[registry.items.len - 1].value;
     for (names_new.items) |name| {
-        if (!operation_name_valid(name)) {
-            try stderr.print(
-                "error: '.{s}' is not an operation name: use a-z, 0-9 and _\n",
-                .{name},
-            );
+        if (operation_name_kind(name)) |kind| {
+            const first = for (annotations) |ann| {
+                if (std.mem.eql(u8, ann.operation, name)) break ann;
+            } else unreachable; // `names_new` is read from them.
+            diagnostics.add(annotation_diagnostic(kind, first, name));
             return error.RegistryInvalid;
         }
         if (value_last == registry_value_max) {
-            try stderr.print("error: the operation registry is full: values 1..{d} are " ++
+            try stderr.print("error: the operations file is full: values 1..{d} are " ++
                 "taken and a value is never reused. No room for '.{s}'.\n", .{
                 registry_value_max,
                 name,
@@ -3861,34 +3904,26 @@ pub fn cron_declared(annotations: []const Annotation, name: []const u8) bool {
     return false;
 }
 
-/// What the build says of a project with more crons than the server's
-/// table holds.
-pub const crons_max_message = std.fmt.comptimePrint(
-    "a project may have at most {d} crons. The server runs one at a time, and the last " ++
-        "of {d} due together waits for the other {d}; one cron can serve several kinds " ++
-        "of work (each its own query for what is due)",
-    .{ protocol.crons_max, protocol.crons_max, protocol.crons_max - 1 },
-);
-
 /// Every cron against where it is written: in a TypeScript file, with
-/// its phases in its file; and at most `protocol.crons_max` of them.
-/// Which phases a cron has is `phases_check`'s (`annotation_binding.zig`),
-/// what its prefetch's queries may take `cron_prefetch_check`'s.
-/// Returns the errors found, each reported to `writer`.
-pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
-    var errors: u32 = 0;
+/// its phases in its file; and at most `protocol.crons_max` of them,
+/// refused from the first past it. Which phases a cron has is
+/// `phases_check`'s (`annotation_binding.zig`), what its prefetch's
+/// queries may take `cron_prefetch_check`'s. Each error is added to
+/// `diagnostics`.
+pub fn cron_check(diagnostics: *Diagnostics, annotations: []const Annotation) void {
     var cron_count: u32 = 0;
     for (annotations) |cron| {
         if (cron.phase != .cron) continue;
         assert(cron.binding == .none);
         cron_count += 1;
+        if (cron_count == protocol.crons_max + 1) {
+            diagnostics.add(annotation_diagnostic(.crons_too_many, cron, ""));
+        }
         // Every collected annotation's file has an adapter
         // (`scan_file_content`).
         const adapter = find_adapter(cron.file) orelse unreachable;
         if (adapter.runtime != .sidecar) {
-            try writer.print("error: {s}:{d}: [cron] .{s} is in a Zig handler: crons are " ++
-                "written in TypeScript for now\n", .{ cron.file, cron.line, cron.operation });
-            errors += 1;
+            diagnostics.add(annotation_diagnostic(.cron_in_zig, cron, ""));
         }
         for (annotations) |other| {
             if (!std.mem.eql(u8, other.operation, cron.operation)) continue;
@@ -3900,36 +3935,27 @@ pub fn cron_check(writer: anytype, annotations: []const Annotation) !u32 {
                 .translate, .render, .worker => continue,
             }
             if (!std.mem.eql(u8, other.file, cron.file)) {
-                try writer.print("error: {s}:{d}: [{s}] .{s} is not in the file of its " ++
-                    "[cron], {s}: a cron and its phases are written in one file\n", .{
-                    other.file,      other.line, user_phase_name(other.phase),
-                    other.operation, cron.file,
-                });
-                errors += 1;
+                diagnostics.add(diagnostic.make(
+                    .cron_phase_in_other_file,
+                    other.file_index,
+                    other.span,
+                    .{
+                        .annotation = other.span,
+                        .related = .{ .file = cron.file_index, .span = cron.span },
+                    },
+                ));
             }
         }
     }
-    if (cron_count > protocol.crons_max) {
-        try writer.print("error: {d} crons: {s}\n", .{ cron_count, crons_max_message });
-        errors += 1;
-    }
-    return errors;
 }
-
-/// What the build says of a cron's prefetch whose queries the server
-/// cannot run with no request, after "[prefetch] .name ".
-pub const cron_prefetch_message = "is a cron's: the server runs it with no request, so each " ++
-    "query's parameters must be exactly `msg.now` or a number. Do any arithmetic in SQL: " ++
-    "`WHERE created_at < ? - 86400000`, given `msg.now`";
 
 /// A cron's prefetch is run by the server, always: the sidecar is called
 /// once, for the handle. So its queries must be ones the build extracted
 /// (`prefetch_plan`, one trip), and each parameter one the server has
 /// with no request: the operation's time, `msg.now` as it is, or a
-/// number. Run after the queries are extracted. Returns the errors
-/// found, each reported to `writer`.
-pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u32 {
-    var errors: u32 = 0;
+/// number. Run after the queries are extracted. Each error is added to
+/// `diagnostics`, at the prefetch's annotation.
+pub fn cron_prefetch_check(diagnostics: *Diagnostics, annotations: []const Annotation) void {
     for (annotations) |prefetch| {
         if (prefetch.phase != .prefetch) continue;
         if (!cron_declared(annotations, prefetch.operation)) continue;
@@ -3946,12 +3972,8 @@ pub fn cron_prefetch_check(writer: anytype, annotations: []const Annotation) !u3
             if (!params_known) break false;
         } else true;
         if (runnable) continue;
-        try writer.print("error: {s}:{d}: [prefetch] .{s} {s}\n", .{
-            prefetch.file, prefetch.line, prefetch.operation, cron_prefetch_message,
-        });
-        errors += 1;
+        diagnostics.add(annotation_diagnostic(.cron_prefetch_needs_request, prefetch, ""));
     }
-    return errors;
 }
 
 /// Mark as reads the operations whose scanned `[handle]` cannot write,
@@ -3997,6 +4019,10 @@ pub fn operation_may_write(
     const function = switch (handle.binding) {
         .function => |function| function,
         .skipped => return false,
+        // Said already, and the build stops on it before the project's
+        // tables are written: a live route over it is not said to
+        // write too (`live_check`).
+        .refused => return false,
         // Only a [cron] binds none.
         .none => unreachable,
     };
@@ -4025,42 +4051,81 @@ pub const statuses_framework = [_][]const u8{ "ok", "storage_error" };
 /// The project's status list: the framework's, then every status a
 /// scanned `[handle]` returns, by name. A status crosses the wire as
 /// its name and its number is stored nowhere, so unlike operations the
-/// numbers may change from build to build.
+/// numbers may change from build to build. A status that cannot be
+/// one, and the status that passes the limit, are added to
+/// `diagnostics`, where the `[handle]` that returns it names it.
+/// `op_statuses` are read from the bodies of `files`
+/// (`extract_statuses_from_handle`).
 pub fn statuses_collect(
     allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    files: []const FileRecord,
     op_statuses: []const OperationStatuses,
-    stderr: anytype,
 ) !std.ArrayList([]const u8) {
     var statuses = std.ArrayList([]const u8).init(allocator);
     errdefer statuses.deinit();
 
+    // Status is an enum(u8) numbered from 1.
+    const statuses_max = std.math.maxInt(u8);
     for (op_statuses) |operation| {
         for (operation.statuses.slice()) |name| {
-            if (!operation_name_valid(name)) {
-                try stderr.print("error: .{s} returns status '{s}': use a-z, 0-9 and _\n", .{
-                    operation.operation, name,
-                });
-                return error.StatusInvalid;
+            if (!snake_case_valid(name)) {
+                diagnostics.add(status_diagnostic(
+                    .status_name_invalid,
+                    annotations,
+                    files,
+                    operation.operation,
+                    name,
+                ));
+                continue;
             }
             const listed = for (statuses.items) |existing| {
                 if (std.mem.eql(u8, existing, name)) break true;
             } else for (statuses_framework) |existing| {
                 if (std.mem.eql(u8, existing, name)) break true;
             } else false;
-            if (!listed) try statuses.append(name);
+            if (listed) continue;
+            if (statuses.items.len + statuses_framework.len == statuses_max) {
+                diagnostics.add(status_diagnostic(
+                    .statuses_too_many,
+                    annotations,
+                    files,
+                    operation.operation,
+                    name,
+                ));
+            }
+            try statuses.append(name);
         }
     }
     std.mem.sort([]const u8, statuses.items, {}, string_less);
     try statuses.insertSlice(0, &statuses_framework);
-
-    // Status is an enum(u8) numbered from 1.
-    if (statuses.items.len > std.math.maxInt(u8)) {
-        try stderr.print("error: {d} statuses; the limit is {d}\n", .{
-            statuses.items.len, std.math.maxInt(u8),
-        });
-        return error.StatusInvalid;
-    }
+    if (diagnostics.errors_total == 0) assert(statuses.items.len <= statuses_max);
     return statuses;
+}
+
+/// A diagnostic about `status`, which `operation`'s `[handle]` returns:
+/// at where its body names it, under its annotation.
+fn status_diagnostic(
+    kind: Kind,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+    operation: []const u8,
+    status: []const u8,
+) Diagnostic {
+    const handle = for (annotations) |ann| {
+        if (ann.phase == .execute and std.mem.eql(u8, ann.operation, operation)) break ann;
+    } else unreachable; // A status is read from a [handle].
+    // A status the framework's are not is read from a body: a skipped
+    // [handle] returns only `ok`.
+    assert(handle.binding == .function);
+    const content = files[handle.file_index].content;
+    const place = status_returned(handle, content, status) orelse unreachable;
+    assert(place.file == handle.file_index);
+    return diagnostic.make(kind, handle.file_index, place.span, .{
+        .annotation = handle.span,
+        .name = status,
+    });
 }
 
 /// The `Status` enum of the project file.
@@ -4365,6 +4430,8 @@ pub fn emit_manifest_function(w: anytype, ann: Annotation) !void {
             assert(function.line > ann.line);
             try w.print(", \"function\": \"{s}\"", .{function.name});
         },
+        // The build stops on a refusal before it writes the manifest.
+        .refused => unreachable,
     }
 }
 
@@ -4639,8 +4706,9 @@ fn handler_phase_bound(
             assert(phase == .execute);
             return null;
         },
-        // Only a `[cron]` binds none.
-        .none => unreachable,
+        // Only a `[cron]` binds none; the build stops on a refusal
+        // before it writes a table.
+        .none, .refused => unreachable,
     };
     assert(bound.name.len > 0);
 
