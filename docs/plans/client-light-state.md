@@ -456,6 +456,47 @@ read, a handler held to be pure, the bounds, and anything built for a
 gesture. What it means for each is not yet worked out with the owner;
 until it is, sections 2, 6 and 7 are not the design.
 
+## The earlier design with `sig`, found (2026-12-08)
+
+The owner, 2026-12-22: "We already had the api design for this. Find
+who has the one where we use sig instead of const to design a
+signal." It is in another conversation of the owner's with ChatGPT,
+of 2026-12-08 (not the architecture chat, which only recalled it).
+As it stood there:
+
+```html
+<script>
+  sig quantity = 10;
+  sig price = 5;
+  sig total = quantity * price;
+</script>
+
+<button onclick="quantity++">Add</button>
+<p>Quantity: {{quantity}}</p>
+<p>Total: {{total}}</p>
+```
+
+- The owner's words: "How about instead of let and const we say
+  signal or sig", against inferring a signal from its use in the HTML
+  ("can I be a footgun?") and against a function for a derived value
+  ("a confusing mechanism"). On a derived signal that is assigned
+  being a compile error: "Yes I like the error."
+- `sig` beside `let` and `const`, which keep their ordinary meaning.
+  Primitive values only. Read and assigned by name, with no getter,
+  setter or `$`. Shown with `{{expr}}` in text and attributes. A
+  compiler, not a run-time library, makes it react.
+- A `sig` whose first value reads other signals is derived, and
+  assigning to it is a compile error. One keyword for both; `derive`
+  was considered and not taken.
+- Not settled there: the script's type and where it sits, scope, what
+  happens when the server's page arrives, what is sent, how the
+  compiler rewrites.
+
+Against today's words: "No derived possible" (this has derived
+signals), and "no new extra client syntax. Just a light signal api"
+(this is a keyword and `{{expr}}`, and needs the build to compile
+them). Which stands is the owner's.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
