@@ -1064,11 +1064,13 @@ fn build_build_errors(
     steps.build_errors.dependOn(&cmd.step);
 }
 
-/// tree-sitter's runtime and its JavaScript grammar, compiled into
-/// `compile` from the packages `build.zig.zon` pins by hash: the build
-/// reads the page's JavaScript with them (`src/tree_sitter.zig`,
-/// `src/client_js.zig`). Zig's package manager fetches each once into
-/// its global cache and checks it against the hash; a build with
+/// tree-sitter's runtime and its JavaScript and TypeScript grammars,
+/// compiled into `compile` from the packages `build.zig.zon` pins by
+/// hash: the build reads the page's JavaScript with the first
+/// (`src/tree_sitter.zig`, `src/client_js.zig`) and a handler file's
+/// literals with the second (`src/client_literals.zig`). Zig's
+/// package manager fetches each once into its global cache and checks
+/// it against the hash; a build with
 /// neither the packages in the cache nor a network stops there, naming
 /// the URL. Only the CLI and the scan tool (and their tests) link it: a
 /// project's server, built on a user's machine from the archive the CLI
@@ -1080,8 +1082,11 @@ fn build_build_errors(
 /// 0.14.1 does not compile, and a package's `build.zig` is compiled
 /// when it is used; the crate has none. Its one amalgamated file
 /// (`src/lib.c`) is compiled with the macros the project's own build
-/// gives it. The grammar is its release archive: the generated parser
-/// and the hand-written scanner. Wasm support stays off.
+/// gives it. The JavaScript grammar is its release archive: the
+/// generated parser and the hand-written scanner. The TypeScript
+/// grammar is its crate (its release archive is one Zig 0.14.1 does not
+/// unpack): of its two parsers the one for `.ts` files is compiled,
+/// since no `.tsx` file is a handler file. Wasm support stays off.
 fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
     const runtime = b.dependency("tree_sitter", .{});
     const javascript = b.dependency("tree_sitter_javascript", .{});
@@ -1102,6 +1107,12 @@ fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
         .flags = &.{"-std=c11"},
     });
     compile.addIncludePath(javascript.path("src"));
+    const typescript = b.dependency("tree_sitter_typescript", .{});
+    compile.addCSourceFiles(.{
+        .root = typescript.path("typescript/src"),
+        .files = &.{ "parser.c", "scanner.c" },
+        .flags = &.{"-std=c11"},
+    });
     compile.linkLibC();
 }
 
@@ -1133,12 +1144,11 @@ fn build_unit_tests(
         "src/build_diagnostic.zig",
         "src/build_diagnostic_examples.zig",
         "src/client_html.zig",
-        "src/client_literals.zig",
-        "src/client_markup.zig",
         "src/framework/supervisor.zig",
     });
 
-    // The build's reading of the page's JavaScript: tree-sitter, in C.
+    // The build's reading of the page's JavaScript and of a handler
+    // file's literals: tree-sitter, in C.
     // The scan runs the client's checks (`annotation_client.zig`), so
     // every file that reaches the scanner links it.
     add_module_tests(b, steps.unit_test, options, .tree_sitter, &.{
@@ -1153,6 +1163,8 @@ fn build_unit_tests(
         "src/annotation_binding_test.zig",
         "src/annotation_client.zig",
         "src/tree_sitter.zig",
+        "src/client_literals.zig",
+        "src/client_markup.zig",
         "src/client_js.zig",
         "src/client_build.zig",
         "src/client_build_test.zig",

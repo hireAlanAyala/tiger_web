@@ -3344,20 +3344,36 @@ error[client_literals_too_deep]: templates nest too deep
   = help: build the inner part in a function of its own
 ```
 
-## `client_literals_unreadable`
+## `client_file_not_parsed`
 
-the build cannot read this file's strings.
+the build cannot read this file.
 
 ```
-error[client_literals_unreadable]: the build cannot read this file's strings
+error[client_file_not_parsed]: the build cannot read this file
+ --> src/notes.ts:2:1
+  |
+1 | const a = `<p>hello</p>`;
+2 | const b = "unclosed;
+  | ^^^^^^^ not read as TypeScript from here
+  |
+  = why: the build finds a file's strings and templates in its syntax tree, never by guessing where one ends, and this file has no whole tree: a syntax error here, or syntax newer than the build's parser (tree-sitter-typescript)
+  = help: fix what the TypeScript compiler reports here; if it reports nothing, write this statement in older syntax
+```
+
+## `client_literals_unreadable`
+
+the build cannot read this literal.
+
+```
+error[client_literals_unreadable]: the build cannot read this literal
  --> src/notes.ts:2:11
   |
 1 | const a = `<p>{{1}}</p>`;
-2 | const b = "unclosed;
-  |           ^^^^^^^^^ reading stopped here
+2 | const b = "\u{110000}";
+  |           ^^^^^^^^^^^ this string or template
   |
-  = why: the build reads every string and template of a file that writes the client, and this literal does not end, or has an escape the language refuses
-  = help: fix the literal; the TypeScript compiler says what is wrong with it
+  = why: it has an escape the language refuses (`\u{110000}`, `\x4`), so its value is not known to the build
+  = help: fix the escape; the TypeScript compiler says what is wrong with it
 ```
 
 ## `client_operation_computed`

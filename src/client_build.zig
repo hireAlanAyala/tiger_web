@@ -21,7 +21,9 @@
 //!
 //! A project none of whose literals writes the client's syntax is built
 //! as it was before the client existed: nothing refused, nothing
-//! rewritten, no client file (`Output.active`). So a page of the
+//! rewritten, no client file (`Output.active`), but for a file the
+//! build could not read (`client_literals.zig`: one whose syntax tree
+//! is not whole), which may hold anything. So a page of the
 //! Datastar path, with an inline `<script>` the policy would refuse, is
 //! left alone until its project writes a piece.
 
@@ -34,8 +36,6 @@ const html = @import("client_html.zig");
 const js = @import("client_js.zig");
 const literals_reader = @import("client_literals.zig");
 const markup = @import("client_markup.zig");
-const sql = @import("annotation_sql.zig");
-const body_checks = @import("annotation_body_checks.zig");
 
 const Span = diagnostic.Span;
 const Kind = diagnostic.Kind;
@@ -141,7 +141,11 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     var active = false;
     for (input.sources, files) |file_index, *file| {
         const content = input.files[file_index].content;
-        const read = try literals_reader.read(arena, content, "//");
+        const read = try literals_reader.read(
+            arena,
+            content,
+            literals_reader.Language.of_path(input.files[file_index].path),
+        );
         file.* = .{
             .project = &project,
             .file = file_index,
@@ -156,6 +160,9 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
             if (call.name == .js) active = true;
         }
     }
+    // A file the build did not read may hold anything: refused whether
+    // or not the rest of the project writes the client.
+    for (files) |*file| file.failure_report();
     const copies = try arena.alloc([]const u8, files.len);
     if (!active) {
         for (files, copies) |*file, *copy| copy.* = file.content;
@@ -270,12 +277,11 @@ const Project = struct {
             for (file.calls) |call| {
                 if (call.name != .signals) continue;
                 if (call.open < render.body.start or call.open >= render.body.end) continue;
-                const keys = object_keys(project.arena, file.content, call.open + 1) catch |err|
-                    switch (err) {
-                        error.NotObject => continue,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                for (keys.items) |key| {
+                const keys = switch (call.object) {
+                    .keys => |keys| keys,
+                    .none, .other => continue,
+                };
+                for (keys) |key| {
                     if (!project.assigned.contains(key.name)) continue;
                     project.refuse(.client_signal_sent_by_read, file.file, key.span, .{
                         .name = key.name,
@@ -405,15 +411,19 @@ const FileBuild = struct {
         return file.project.refuse(kind, file.file, span, .{ .name = name });
     }
 
+    fn failure_report(file: *FileBuild) void {
+        const failure = file.failure orelse return;
+        const kind: Kind = switch (failure.reason) {
+            .nesting => .client_literals_too_deep,
+            .syntax => .client_file_not_parsed,
+            .unreadable => .client_literals_unreadable,
+        };
+        const end = @min(failure.offset + 1, @as(u32, @intCast(file.content.len)));
+        const start = @min(failure.offset, end);
+        file.refuse(kind, .{ .start = start, .end = end }, "") catch {};
+    }
+
     fn pass_one_report(file: *FileBuild) !void {
-        if (file.failure) |failure| {
-            const kind: Kind = switch (failure.reason) {
-                .nesting => .client_literals_too_deep,
-                .unreadable => .client_literals_unreadable,
-            };
-            const end = @min(failure.offset + 1, @as(u32, @intCast(file.content.len)));
-            file.refuse(kind, .{ .start = failure.offset, .end = end }, "") catch {};
-        }
         for (file.pass.refusals.items) |refusal| {
             file.refuse(refusal.kind, refusal.span, refusal.name) catch {};
         }
@@ -523,7 +533,7 @@ const FileBuild = struct {
         for (file.literals) |*literal| {
             if (literal.holes.len > 0 or literal.parent != null) continue;
             if (!std.mem.startsWith(u8, literal.text, "../")) continue;
-            if (!import_specifier(file.content, literal.span.start)) continue;
+            if (!literal.specifier) continue;
             var depth = depth_file;
             var segments = std.mem.splitScalar(u8, literal.text, '/');
             const leaves = while (segments.next()) |segment| {
@@ -737,7 +747,7 @@ const FileBuild = struct {
         if (value.kind == .identifier) {
             for (literal.holes) |hole| {
                 if (!std.mem.eql(u8, hole.name, text)) continue;
-                if (!encoder_call(file.content, hole.expression)) {
+                if (hole.value != .one) {
                     return file.refuse(.client_sig_encoder_required, hole_span(hole), sig.name);
                 }
                 return .server;
@@ -1591,13 +1601,7 @@ const FileBuild = struct {
             return file.refuse(.client_js_code_not_literal, hole_span(literal.holes[0]), "");
         }
         try file.backslash_check(literal, 0, literal.text.len);
-        const keys = file.values_keys(literal.span.end) catch |err| switch (err) {
-            error.NotObject => return file.refuse(.client_js_values_not_object, .{
-                .start = literal.span.end,
-                .end = literal.span.end + 1,
-            }, ""),
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        const keys = try file.values_keys(literal, call);
         var wrapped: std.ArrayListUnmanaged(u8) = .{};
         // The function the table holds (`table_write_of`), so that what
         // the build reads declares what the browser's does.
@@ -1652,27 +1656,22 @@ const FileBuild = struct {
         };
     }
 
-    /// The names of `js(code, values)`'s values, from past its code: none,
-    /// or an object written in place with bare names for keys.
-    fn values_keys(file: *FileBuild, from: u32) ![]const []const u8 {
-        const content = file.content;
-        var at = sql.space_skip(content, from, content.len, "//");
-        if (at < content.len and content[at] == ')') return &.{};
-        if (at == content.len or content[at] != ',') return error.NotObject;
-        at = sql.space_skip(content, at + 1, content.len, "//");
-        if (at < content.len and content[at] == ')') return &.{};
-        const keys = try object_keys(file.project.arena, content, @intCast(at));
-        at = sql.space_skip(content, keys.end, content.len, "//");
-        if (at < content.len and content[at] == ',') at = sql.space_skip(
-            content,
-            at + 1,
-            content.len,
-            "//",
-        );
-        if (at == content.len or content[at] != ')') return error.NotObject;
-        const names = try file.project.arena.alloc([]const u8, keys.items.len);
-        for (keys.items, names) |key, *name| {
-            if (!key.bare) return error.NotObject;
+    /// The names of `js(code, values)`'s values: none, or an object
+    /// written in place with bare names for keys.
+    fn values_keys(
+        file: *FileBuild,
+        literal: *const Literal,
+        call: literals_reader.Call,
+    ) Errors![]const []const u8 {
+        const refused: Span = .{ .start = literal.span.end, .end = literal.span.end + 1 };
+        const keys = switch (call.object) {
+            .none => return &.{},
+            .keys => |keys| keys,
+            .other => return file.refuse(.client_js_values_not_object, refused, ""),
+        };
+        const names = try file.project.arena.alloc([]const u8, keys.len);
+        for (keys, names) |key, *name| {
+            if (!key.bare) return file.refuse(.client_js_values_not_object, refused, "");
             name.* = key.name;
         }
         return names;
@@ -1793,40 +1792,6 @@ fn operator_of(tree: *const js.Tree, index: u32) []const u8 {
     return std.mem.trim(u8, tree.source[tree.node(left).end..tree.node(right).start], " \t\r\n");
 }
 
-/// Whether the literal that begins at `at` is what a module is loaded
-/// by when the file runs: after `from` (not of an `import type` or an
-/// `export type`), after `import` alone, or the argument of `import(`
-/// or `require(`.
-fn import_specifier(content: []const u8, at: u32) bool {
-    const head = std.mem.trimRight(u8, content[0..at], " \t\r\n");
-    if (word_ends(head, "import")) return true;
-    if (std.mem.endsWith(u8, head, "(")) {
-        const callee = std.mem.trimRight(u8, head[0 .. head.len - 1], " \t\r\n");
-        return word_ends(callee, "import") or word_ends(callee, "require");
-    }
-    if (!word_ends(head, "from")) return false;
-    // The statement's `import` or `export`: the last before the `from`.
-    const import_at = std.mem.lastIndexOf(u8, head, "import");
-    const export_at = std.mem.lastIndexOf(u8, head, "export");
-    const keyword_at = @max(import_at orelse 0, export_at orelse 0);
-    if (import_at == null and export_at == null) return true;
-    const after = std.mem.trimLeft(u8, head[keyword_at + "import".len ..], " \t\r\n");
-    if (!std.mem.startsWith(u8, after, "type")) return true;
-    if (identifier_char(after["type".len])) return true;
-    // `import type from "x"` and `import type, { a } from "x"` import a
-    // value of the name `type`.
-    const next = std.mem.trimLeft(u8, after["type".len..], " \t\r\n");
-    return std.mem.eql(u8, next, "from") or std.mem.startsWith(u8, next, ",");
-}
-
-/// `text` ends with `word`, as a word of its own.
-fn word_ends(text: []const u8, word: []const u8) bool {
-    if (!std.mem.endsWith(u8, text, word)) return false;
-    if (text.len == word.len) return true;
-    const before = text[text.len - word.len - 1];
-    return !identifier_char(before) and before != '.';
-}
-
 /// The program is `(function ... { ... })` and nothing else, spanning
 /// `length` bytes.
 fn wrapped_function(tree: *const js.Tree, length: usize) bool {
@@ -1935,40 +1900,6 @@ fn identifier_is(text: []const u8) bool {
 
 fn html_space(char: u8) bool {
     return char == ' ' or char == '\n' or char == '\t' or char == '\r' or char == 0x0C;
-}
-
-/// `value(<one argument>)`: the encoder for a script, in a `sig`'s hole.
-fn encoder_call(content: []const u8, expression: Span) bool {
-    const text = std.mem.trim(u8, expression.text(content), " \t\r\n");
-    if (!std.mem.startsWith(u8, text, "value")) return false;
-    var at: usize = "value".len;
-    while (at < text.len and std.ascii.isWhitespace(text[at])) at += 1;
-    if (at == text.len or text[at] != '(') return false;
-    const open = at;
-    var depth: u32 = 0;
-    var arguments: u32 = 0;
-    while (at < text.len) {
-        const char = text[at];
-        switch (char) {
-            '"', '\'', '`' => {
-                at = body_checks.skip_string_literal(text, at);
-                arguments = @max(arguments, 1);
-                continue;
-            },
-            '(', '[', '{' => depth += 1,
-            ')', ']', '}' => {
-                depth -= 1;
-                if (depth == 0) return at == text.len - 1 and arguments == 1;
-            },
-            ',' => if (depth == 1) return false,
-            else => if (depth == 1 and !std.ascii.isWhitespace(char)) {
-                if (at > open and std.mem.startsWith(u8, text[at..], "...")) return false;
-                arguments = 1;
-            },
-        }
-        at += 1;
-    }
-    return false;
 }
 
 /// A `sig`'s first value as JSON: its text, as the engine's
@@ -2121,94 +2052,6 @@ fn rewrite_safe(text: []const u8) bool {
         if (!plain) return false;
     }
     return true;
-}
-
-// =====================================================================
-// An object written in place: its keys
-// =====================================================================
-
-const Key = struct { name: []const u8, span: Span, bare: bool };
-const Keys = struct { items: []const Key, end: u32 };
-
-/// The keys of the object literal that begins at `from` (past space):
-/// a name or a string, each `name`, `name: value` or a shorthand; a
-/// spread, a computed key or a method is no object the build reads.
-fn object_keys(
-    arena: std.mem.Allocator,
-    content: []const u8,
-    from: u32,
-) error{ NotObject, OutOfMemory }!Keys {
-    var at = sql.space_skip(content, from, content.len, "//");
-    if (at == content.len or content[at] != '{') return error.NotObject;
-    at += 1;
-    var keys: std.ArrayListUnmanaged(Key) = .{};
-    while (true) {
-        at = sql.space_skip(content, at, content.len, "//");
-        if (at == content.len) return error.NotObject;
-        if (content[at] == '}') return .{ .items = keys.items, .end = @intCast(at + 1) };
-        var key: Key = undefined;
-        if (identifier_start(content[at])) {
-            const start = at;
-            while (at < content.len and identifier_char(content[at])) at += 1;
-            key = .{
-                .name = content[start..at],
-                .span = .{ .start = @intCast(start), .end = @intCast(at) },
-                .bare = true,
-            };
-        } else if (content[at] == '"' or content[at] == '\'') {
-            var buffer: [sql.text_max]u8 = undefined;
-            const read = sql.literal_read(
-                content,
-                at,
-                content.len,
-                &buffer,
-            ) catch return error.NotObject;
-            key = .{ .name = try arena.dupe(u8, read.text), .span = read.span, .bare = false };
-            at = read.span.end;
-        } else return error.NotObject;
-        try keys.append(arena, key);
-        at = sql.space_skip(content, at, content.len, "//");
-        if (at == content.len) return error.NotObject;
-        switch (content[at]) {
-            ',' => at += 1,
-            '}' => {},
-            ':' => at = try value_skip(content, at + 1),
-            else => return error.NotObject,
-        }
-    }
-}
-
-/// Past a property's value: to its `,` (past it) or the object's `}`.
-fn value_skip(content: []const u8, from: usize) error{NotObject}!usize {
-    var at = from;
-    var depth: u32 = 0;
-    while (at < content.len) {
-        switch (content[at]) {
-            '"', '\'', '`' => {
-                at = body_checks.skip_string_literal(content, at);
-                continue;
-            },
-            '/' => if (at + 1 < content.len and
-                (content[at + 1] == '/' or content[at + 1] == '*'))
-            {
-                at = sql.space_skip(content, at, content.len, "//");
-                continue;
-            },
-            '(', '[', '{' => depth += 1,
-            ')', ']' => {
-                if (depth == 0) return error.NotObject;
-                depth -= 1;
-            },
-            '}' => {
-                if (depth == 0) return at;
-                depth -= 1;
-            },
-            ',' => if (depth == 0) return at + 1,
-            else => {},
-        }
-        at += 1;
-    }
-    return error.NotObject;
 }
 
 // =====================================================================

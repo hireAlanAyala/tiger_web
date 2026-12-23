@@ -582,12 +582,21 @@ pub const texts_scripts = .{
         "the build reads templates inside one another's `${}` to a bounded depth",
         "build the inner part in a function of its own",
     ),
+    .client_file_not_parsed = error_text(
+        "the build cannot read this file",
+        "not read as TypeScript from here",
+        "the build finds a file's strings and templates in its syntax tree, never by " ++
+            "guessing where one ends, and this file has no whole tree: a syntax error " ++
+            "here, or syntax newer than the build's parser (tree-sitter-typescript)",
+        "fix what the TypeScript compiler reports here; if it reports nothing, write " ++
+            "this statement in older syntax",
+    ),
     .client_literals_unreadable = error_text(
-        "the build cannot read this file's strings",
-        "reading stopped here",
-        "the build reads every string and template of a file that writes the client, " ++
-            "and this literal does not end, or has an escape the language refuses",
-        "fix the literal; the TypeScript compiler says what is wrong with it",
+        "the build cannot read this literal",
+        "this string or template",
+        "it has an escape the language refuses (`\\u{110000}`, `\\x4`), so its value " ++
+            "is not known to the build",
+        "fix the escape; the TypeScript compiler says what is wrong with it",
     ),
 };
 

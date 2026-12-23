@@ -649,6 +649,39 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   that does not declare `shown` passes the rule and reads a global.
   Two files with the same text are refused
   (`client_same_text_two_ways`); one file alone is not.
+- **The scanner still reads TypeScript by hand, in two places.** The
+  client's build reads a handler file from tree-sitter's tree
+  (`client_literals.zig`): what is a string, a template, a hole, a
+  regular expression or a comment is the grammar's word. The scanner's
+  checks of a handler's body do not. `annotation_body_checks.zig`
+  (`CodeTokenIterator`, `skip_string_literal`, `function_body`) and,
+  over it, `annotation_sql.zig` (`CallIterator`, `call_open`,
+  `argument_read`, `literal_read`, `space_skip`) walk the bytes of a
+  body, for Zig and TypeScript alike, telling code from strings and
+  comments themselves (`annotation_handle_checks.zig` has a third such
+  reader, with its own guess at where a regular expression begins).
+  The first two know no regular expression: one that holds
+  a quote, a backtick or `//` (`/"/.test(v)`) is read as the start of
+  a string or a comment, and the code after it on that line, or to the
+  next such character, is not seen. Their headers say so and say each
+  check errs towards refusing; that is argued per check, not built in.
+  What they decide: which calls run SQL and with what literal
+  (`calls_check`, the read and write sets), a worker's outcomes and
+  uses, `async`, the nondeterminism globals, what a sidecar's
+  `prefetch` declares. The two readers agree on a literal's value
+  (both decode with `part_decode`) and can disagree on where one is:
+  `client_literals.zig` marks a literal as SQL (`Literal.sql`) from the
+  tree's `db.query(...)` call, the scanner checks the SQL it found by
+  bytes. Wanted: for a sidecar file the scanner takes the function
+  bodies, the calls and their argument literals from the same tree
+  (the tree is already parsed once a build, per file), and the byte
+  reader stays for Zig handlers only, where `std.zig.Ast` is the
+  primitive. Not small: every body check and its tests name byte
+  offsets of tokens.
+- **tree-sitter-typescript reads `f<T>`x`` as two comparisons**, not as
+  a tag function given a type: such a template is read as an untagged
+  one (checked as markup and rewritten, where a tagged one is left
+  alone). No project file writes it today.
 - **A call of any function named `js(` makes a project the client's.**
   Harmless where the SDK's `js` is meant; a project with its own
   `js` helper and no client syntax gets the copy and the engine.

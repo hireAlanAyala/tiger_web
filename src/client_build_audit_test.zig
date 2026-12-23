@@ -76,6 +76,40 @@ test "audit 2: raw text where a browser reads none, inside select" {
     );
 }
 
+test "audit 3: a regular expression after `if (...)`" {
+    // The build's own reader of the file took the `/` after `)` for a
+    // division and read the rest of the file out of phase: the hole
+    // inside the tag was not refused and the project was judged not to
+    // write the client at all. The file is read from the grammar's
+    // tree now (`client_literals.zig`), where a regular expression is
+    // a node.
+    try refused(
+        project("if (v) /\"/.test(v); const t = `<p ${esc(v)}>x</p><b onclick=\"n++\">`; " ++
+            "const u = \"\";"),
+        .client_hole_in_tag,
+        "${esc(v)}>x",
+    );
+}
+
+test "a file that does not parse is refused, in a project that writes no client too" {
+    // Read in part, such a file is what the third input was: a page
+    // the build never saw.
+    const source = "export function render(v: string) {\n" ++
+        "  if (v) return `<p onclick=\"go()\" ${v}>`;\n" ++
+        "  return `<p>` +;\n" ++
+        "}\n";
+    const result = try client_build.test_build(
+        &.{.{ .path = "handlers/page.ts", .content = source }},
+        &.{},
+    );
+    defer build_done(result);
+
+    const errors = result.list.errors_slice();
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqual(Kind.client_file_not_parsed, errors[0].kind);
+    try testing.expect(!result.output.active);
+}
+
 test "a literal in a hole ends in the tag and the attribute it began in" {
     // It begins and ends in a "..." value, of another tag: the build
     // read what follows the hole as the first tag's.

@@ -766,6 +766,7 @@ pub const Kind = enum(u8) {
     client_binding_syntax,
     client_code_too_deep,
     client_literals_too_deep,
+    client_file_not_parsed,
     client_literals_unreadable,
     // What client code calls and names; `js(code, values)`.
     client_operation_computed,

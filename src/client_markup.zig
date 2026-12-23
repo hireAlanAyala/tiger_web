@@ -351,7 +351,7 @@ fn text_lt_check(pass: *Pass, literal: *const Literal, tokens: *const html.Token
         }
     }
     if (!at_end and hole_at == null) return;
-    if (lone(pass.content, literal.span)) return;
+    if (literal.lone) return;
     if (hole_at) |hole_index| {
         const name = try std.fmt.allocPrint(
             pass.arena,
@@ -369,47 +369,6 @@ fn text_lt_check(pass: *Pass, literal: *const Literal, tokens: *const html.Token
             name,
         );
     }
-}
-
-/// The string methods whose first argument is only read: one there is
-/// data the method searches or splits by, never part of a page.
-const methods_reading = [_][]const u8{
-    "split", "startsWith", "endsWith", "includes", "indexOf",    "lastIndexOf",
-    "match", "matchAll",   "search",   "replace",  "replaceAll",
-};
-
-/// Whether the code around a literal (`span`) shows it never reaches a
-/// page: an operand of `===`, `!==`, `==` or `!=`, a `case` label, or
-/// the first argument of a string method that only reads it
-/// (`s.split("<")`). Anything else may be glued into a page: with `+`,
-/// in an array that is joined, by a function it is given to or returned
-/// from, through a name it is kept in; the build reads it as such.
-fn lone(content: []const u8, span: Span) bool {
-    assert(span.end <= content.len);
-    var before = span.start;
-    while (before > 0 and std.ascii.isWhitespace(content[before - 1])) before -= 1;
-    var after: usize = span.end;
-    while (after < content.len and std.ascii.isWhitespace(content[after])) after += 1;
-    const head = content[0..before];
-    const tail = content[after..];
-    const equality_after = std.mem.startsWith(u8, tail, "==") or std.mem.startsWith(u8, tail, "!=");
-    const equality_before = std.mem.endsWith(u8, head, "==") or std.mem.endsWith(u8, head, "!=");
-    if (equality_after or equality_before) return true;
-    if (std.mem.endsWith(u8, head, "case") and std.mem.startsWith(u8, tail, ":")) {
-        return before == 4 or !word_char(head[before - 5]);
-    }
-    if (!std.mem.endsWith(u8, head, "(")) return false;
-    if (!(std.mem.startsWith(u8, tail, ")") or std.mem.startsWith(u8, tail, ","))) return false;
-    var name_end = before - 1;
-    while (name_end > 0 and std.ascii.isWhitespace(content[name_end - 1])) name_end -= 1;
-    var name_start = name_end;
-    while (name_start > 0 and word_char(content[name_start - 1])) name_start -= 1;
-    if (name_start == 0 or content[name_start - 1] != '.') return false;
-    const name = content[name_start..name_end];
-    for (methods_reading) |method| {
-        if (std.mem.eql(u8, name, method)) return true;
-    }
-    return false;
 }
 
 fn holes_of(arena: std.mem.Allocator, literal: *const Literal) ![]html.Hole {
@@ -569,7 +528,7 @@ fn name_ends_after(pass: *const Pass, literal: *const Literal) bool {
 /// The hole-position rule: a hole is a place a visitor's text may go.
 fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!void {
     const literal = &pass.literals[index];
-    for (literal.holes, tokens.holes, 0..) |hole, place, hole_index| {
+    for (literal.holes, tokens.holes) |hole, place| {
         const state = place.state;
         switch (state) {
             .data, .plaintext => continue,
@@ -595,7 +554,7 @@ fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!v
                     return pass.refuse(.client_srcdoc, hole_span(hole), "a server value");
                 }
                 // JSON's own quote ends the attribute.
-                if (value_call(pass.content, hole.expression)) {
+                if (hole.value != .none) {
                     return pass.refuse(.client_value_outside_sig, hole_span(hole), "");
                 }
                 continue;
@@ -605,9 +564,7 @@ fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!v
             },
             else => {},
         }
-        if (state.between_attributes() and choice_of_literals(pass, index, @intCast(hole_index))) {
-            continue;
-        }
+        if (state.between_attributes() and hole.choice) continue;
         const in_tag = state.between_attributes() or switch (state) {
             .tag_open, .end_tag_open, .tag_name, .attribute_name => true,
             else => false,
@@ -615,70 +572,6 @@ fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!v
         if (in_tag) return pass.refuse(.client_hole_in_tag, hole_span(hole), state.describe());
         return pass.refuse(.client_hole_in_comment, hole_span(hole), state.describe());
     }
-}
-
-/// `value(`: a call of the encoder for a script, as a hole's expression.
-fn value_call(content: []const u8, expression: Span) bool {
-    const text = std.mem.trim(u8, expression.text(content), " \t\r\n");
-    if (!std.mem.startsWith(u8, text, "value")) return false;
-    const rest = std.mem.trimLeft(u8, text["value".len..], " \t\r\n");
-    return rest.len > 0 and rest[0] == '(';
-}
-
-/// A hole between a tag's attributes is a choice of literals when its
-/// expression, with the literals in it blanked, only chooses: after its
-/// `?` nothing but `:` and brackets (cond ? `a` : ``), or after its
-/// last `&&` nothing (cond && ` hidden`).
-fn choice_of_literals(pass: *const Pass, index: u32, hole_index: u32) bool {
-    const hole = pass.literals[index].holes[hole_index];
-    var inner = false;
-    for (pass.literals) |literal| {
-        const parent = literal.parent orelse continue;
-        if (parent.literal == index and parent.hole == hole_index) inner = true;
-    }
-    if (!inner) return false;
-    const expression = hole.expression;
-    // The expression's bytes outside any literal in it.
-    var question: ?u32 = null;
-    var and_last: ?u32 = null;
-    var at = expression.start;
-    while (at < expression.end) {
-        if (literal_at(pass.literals, at, expression)) |literal_end| {
-            at = literal_end;
-            continue;
-        }
-        const char = pass.content[at];
-        if (char == '?' and question == null) question = at;
-        if (char == '&' and at + 1 < expression.end and pass.content[at + 1] == '&') and_last = at;
-        at += 1;
-    }
-    if (question) |q| return only_chars(pass, q + 1, expression, " \t\r\n:()");
-    if (and_last) |a| return only_chars(pass, a + 2, expression, " \t\r\n()");
-    return false;
-}
-
-/// The end of the literal of `literals` that begins at `at`, inside
-/// `within`; null when none does.
-fn literal_at(literals: []const Literal, at: u32, within: Span) ?u32 {
-    for (literals) |literal| {
-        if (literal.span.start == at and literal.span.end <= within.end) return literal.span.end;
-    }
-    return null;
-}
-
-/// Whether the expression from `from` holds, outside its literals,
-/// only `allowed` bytes.
-fn only_chars(pass: *const Pass, from: u32, expression: Span, allowed: []const u8) bool {
-    var at = from;
-    while (at < expression.end) {
-        if (literal_at(pass.literals, at, expression)) |literal_end| {
-            at = literal_end;
-            continue;
-        }
-        if (std.mem.indexOfScalar(u8, allowed, pass.content[at]) == null) return false;
-        at += 1;
-    }
-    return true;
 }
 
 fn comments_check(
@@ -1522,7 +1415,7 @@ fn content_tag(tokens: *const html.Tokens, at: u32) ?u32 {
 const testing = std.testing;
 
 fn test_pass(arena: std.mem.Allocator, content: []const u8) !Pass {
-    const read = try literals_reader.read(arena, content, "//");
+    const read = try literals_reader.read(arena, content, .typescript);
     assert(read.failure == null);
     return pass_run(arena, content, read.items);
 }

@@ -1,9 +1,10 @@
-//! tree-sitter, as the build reads the page's JavaScript with it: the
-//! runtime and the JavaScript grammar, compiled into the CLI and the
-//! scan tool from the packages `build.zig.zon` pins by hash
-//! (`tree_sitter_link` in `build.zig`). Only what `client_js.zig` uses
-//! is declared here: a parser for the one language, a tree, and a
-//! cursor to walk it. The declarations are `lib/include/tree_sitter/
+//! tree-sitter, as the build reads the page's JavaScript and a handler
+//! file's TypeScript with it: the runtime and the two grammars,
+//! compiled into the CLI and the scan tool from the packages
+//! `build.zig.zon` pins by hash (`tree_sitter_link` in `build.zig`).
+//! Only what `client_js.zig` and `client_literals.zig` use is declared
+//! here: a parser for a language, a tree, a cursor to walk it, and a
+//! node's parent and children. The declarations are `lib/include/tree_sitter/
 //! api.h` of the pinned runtime, written out by hand rather than read
 //! with `@cImport`, so that this file says exactly what the build
 //! depends on.
@@ -51,6 +52,39 @@ pub const Node = extern struct {
 
     pub fn has_error(node: Node) bool {
         return ts_node_has_error(node);
+    }
+
+    /// Null for the root. tree-sitter finds it from the root: linear
+    /// in the node's depth.
+    pub fn parent(node: Node) ?Node {
+        const found = ts_node_parent(node);
+        return if (found.id == null) null else found;
+    }
+
+    /// The child in the field `name`, or null.
+    pub fn child_by_field(node: Node, name: []const u8) ?Node {
+        const found = ts_node_child_by_field_name(node, name.ptr, @intCast(name.len));
+        return if (found.id == null) null else found;
+    }
+
+    pub fn child_count(node: Node) u32 {
+        return ts_node_child_count(node);
+    }
+
+    /// Linear in `index`: for the few children of a node the caller
+    /// knows the kind of, never to walk a tree (`Cursor`).
+    pub fn child(node: Node, index: u32) Node {
+        assert(index < node.child_count());
+        return ts_node_child(node, index);
+    }
+
+    pub fn named_count(node: Node) u32 {
+        return ts_node_named_child_count(node);
+    }
+
+    pub fn named_child(node: Node, index: u32) Node {
+        assert(index < node.named_count());
+        return ts_node_named_child(node, index);
     }
 };
 
@@ -112,16 +146,22 @@ pub fn javascript() *const Language {
     return tree_sitter_javascript();
 }
 
-/// `text` parsed as JavaScript. A text that does not parse still gives
+/// The TypeScript grammar's language (the one for `.ts` files), of the
+/// pinned tree-sitter-typescript.
+pub fn typescript() *const Language {
+    return tree_sitter_typescript();
+}
+
+/// `text` parsed as `language`. A text that does not parse still gives
 /// a tree: its errors are `ERROR` and missing nodes (`Node.has_error`).
 /// Null only when tree-sitter could not allocate.
-pub fn parse(text: []const u8) ?Tree {
+pub fn parse(language: *const Language, text: []const u8) ?Tree {
     assert(text.len <= std.math.maxInt(u32));
     const parser = ts_parser_new() orelse return null;
     defer ts_parser_delete(parser);
 
-    const set = ts_parser_set_language(parser, javascript());
-    // The pinned grammar's ABI is one the pinned runtime reads: a
+    const set = ts_parser_set_language(parser, language);
+    // A pinned grammar's ABI is one the pinned runtime reads: a
     // mismatch is the build's own bug, never the developer's.
     assert(set);
     const tree = ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len)) orelse
@@ -130,6 +170,13 @@ pub fn parse(text: []const u8) ?Tree {
 }
 
 extern fn tree_sitter_javascript() *const Language;
+extern fn tree_sitter_typescript() *const Language;
+extern fn ts_node_parent(node: Node) Node;
+extern fn ts_node_child_by_field_name(node: Node, name: [*]const u8, name_length: u32) Node;
+extern fn ts_node_child_count(node: Node) u32;
+extern fn ts_node_child(node: Node, index: u32) Node;
+extern fn ts_node_named_child_count(node: Node) u32;
+extern fn ts_node_named_child(node: Node, index: u32) Node;
 extern fn ts_parser_new() ?*Parser;
 extern fn ts_parser_delete(parser: *Parser) void;
 extern fn ts_parser_set_language(parser: *Parser, language: *const Language) bool;
@@ -158,7 +205,7 @@ extern fn ts_tree_cursor_goto_parent(cursor: *Cursor) bool;
 
 test "tree_sitter: a program parses, with its kinds and places" {
     const text = "let a = b + 1;";
-    const tree = parse(text).?;
+    const tree = parse(javascript(), text).?;
     defer tree.deinit();
 
     const root = tree.root();
@@ -180,8 +227,31 @@ test "tree_sitter: a program parses, with its kinds and places" {
 }
 
 test "tree_sitter: a text that does not parse has an error in its tree" {
-    const tree = parse("let = ;").?;
+    const tree = parse(javascript(), "let = ;").?;
     defer tree.deinit();
 
     try std.testing.expect(tree.root().has_error());
+}
+
+test "tree_sitter: TypeScript parses, a node's parent and children" {
+    const text = "const a: string = f<T>(`b`) as string;";
+    const tree = parse(typescript(), text).?;
+    defer tree.deinit();
+
+    const root = tree.root();
+    try std.testing.expect(!root.has_error());
+    try std.testing.expect(root.parent() == null);
+    const declaration = root.named_child(0);
+    try std.testing.expectEqualStrings("lexical_declaration", declaration.kind());
+    try std.testing.expectEqualStrings("program", declaration.parent().?.kind());
+    const declarator = declaration.named_child(0);
+    const name = declarator.child_by_field("name").?;
+    try std.testing.expectEqualStrings("a", text[name.start()..name.end()]);
+    try std.testing.expect(declarator.child_by_field("body") == null);
+    try std.testing.expect(declarator.child_count() > declarator.named_count());
+    // As JavaScript the same text does not parse.
+    const other = parse(javascript(), text).?;
+    defer other.deinit();
+
+    try std.testing.expect(other.root().has_error());
 }

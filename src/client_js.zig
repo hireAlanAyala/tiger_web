@@ -178,7 +178,8 @@ pub const Parsed = union(enum) {
 
 /// `source` parsed as JavaScript, as a `Tree` in `arena`.
 pub fn parse(arena: std.mem.Allocator, source: []const u8) !Parsed {
-    const tree = tree_sitter.parse(source) orelse return error.OutOfMemory;
+    const tree = tree_sitter.parse(tree_sitter.javascript(), source) orelse
+        return error.OutOfMemory;
     defer tree.deinit();
 
     const root = tree.root();

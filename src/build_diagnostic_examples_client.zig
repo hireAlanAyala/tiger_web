@@ -444,10 +444,15 @@ pub fn example_script(kind: Kind) ?Example {
             .at = "`",
             .after = "`${" ** 16,
         },
+        .client_file_not_parsed => .{
+            .path = ts,
+            .source = "const a = `<p>hello</p>`;\nconst b = \"unclosed;\n",
+            .at = "const b",
+        },
         .client_literals_unreadable => .{
             .path = ts,
-            .source = "const a = `<p>{{1}}</p>`;\nconst b = \"unclosed;\n",
-            .at = "\"unclosed",
+            .source = "const a = `<p>{{1}}</p>`;\nconst b = \"\\u{110000}\";\n",
+            .at = "\"\\u{110000}",
         },
         else => null,
     };

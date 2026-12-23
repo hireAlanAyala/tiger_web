@@ -303,7 +303,7 @@ fn places_check(
     holes: []const Hole,
     stats: *Stats,
 ) !void {
-    const read = try literals_reader.read(arena, file.content, "//");
+    const read = try literals_reader.read(arena, file.content, .typescript);
     assert(read.failure == null);
     const pass = try markup.pass_run(arena, file.content, read.items);
     for (holes, file.hole_offsets) |hole, offset| {
