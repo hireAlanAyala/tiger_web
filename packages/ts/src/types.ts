@@ -63,7 +63,8 @@ export interface Random {
  *  made them.
  *
  *  `ctx.dispatch` is null for every operation no such call started: a
- *  navigation, a form, a request of any other client, a cron's run, an
+ *  navigation, a form, a request of any other client, the page's own
+ *  stream (order 0, not a call), a cron's run, an
  *  operation a worker submitted, and a live page rendered again. It is
  *  the same in every phase of one operation, and in its recorded CALL. */
 export interface DispatchOrder {

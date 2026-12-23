@@ -77,7 +77,7 @@ answer whole:
 - the items fit where they are going (section 4).
 
 The operation context of a CALL grows by the order of dispatch
-(section 6): 72 bytes become 92.
+(section 6), in protocol 20: 72 bytes become 92.
 
 ## 2. The build's rewrite
 
@@ -426,10 +426,10 @@ step 6 removes it.
    (`/mnt/ssd/replaceable/kissly-light-state-experiment-5`, outside
    the repository) and the sixth (`...-experiment-6`), whose findings
    this document now holds.
-1. **Protocol 19**: the list in the handle answer, the order of
-   dispatch in the context; `html`, `js`, `signals` in the SDK; the
-   server's checks and the JSON validator. Until step 5 a list with a
-   `js` or `signals` item is refused on the Datastar path.
+1. **Protocols 19 and 20**: the list in the handle answer (19), the
+   order of dispatch in the context (20); `html`, `js`, `signals` in
+   the SDK; the server's checks and the JSON validator. Until step 4 a
+   list with a `js` or `signals` item is refused on the Datastar path.
 2. **The build**: tree-sitter in the tool; the pieces read from each
    literal and compiled; the rewrite and the copy that runs; the
    refusals of `client-light-state.md`; the engine's file generated,

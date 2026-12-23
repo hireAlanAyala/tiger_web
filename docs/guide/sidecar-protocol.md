@@ -369,7 +369,9 @@ refused as a failure. Worker CALLs carry none.
 page as 32 lowercase hex digits, never zero; the order in decimal, 1 to
 4,294,967,295, no leading zero) carries them in every CALL; a header
 written any other way, or sent twice, makes the request invalid HTTP.
-Both are 0 for a request without the header, a submitted operation, a
+The order `0` (that one digit) is accepted and is no call: the engine's
+own stream of a page and its reopenings send it, and the CALLs carry 0
+for both. Both are 0 for a request without the header, a submitted operation, a
 cron's run and a live page rendered again. The adapter gives every
 function of the operation `dispatch` (`req.dispatch`, `ctx.dispatch`):
 `{ page, order }`, the page as 32 lowercase hex digits, or null for 0.
