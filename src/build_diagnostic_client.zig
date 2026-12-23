@@ -88,9 +88,9 @@ pub const texts_place = .{
             "server value's among them, which the markup encoder leaves as they are, are " ++
             "its name and attributes",
         "if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or " ++
-            "search with it where you write it (`c === \"<\"`, `s.split(\"<\")`) or " ++
-            "write the character as `\"\\x3c\"`; a server value never goes right after " ++
-            "a `<`: put it in text or a quoted attribute",
+            "search with it where you write it (`c === \"<\"`, `s.split(\"<\")`), " ++
+            "however the character is written (`\"\\x3c\"` is the same `<`); a server " ++
+            "value never goes right after a `<`: put it in text or a quoted attribute",
     ),
     .client_nested_literal_changes_context = error_text(
         "a literal in a `${}` leaves the outer literal in another state",

@@ -481,7 +481,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = steps.test_adapter,
         .native_addon = native_addon_step,
     });
-    build_client_tests(b, .{ .test_client = steps.test_client });
+    build_client_tests(b, .{ .install = steps.install, .test_client = steps.test_client });
 
     // --- CI orchestration (must run after scripts_exe is built) ---
     build_ci(b, .{ .ci = steps.ci }, .{
@@ -1478,7 +1478,15 @@ fn build_adapter_tests(
 /// engine in a real headless Chromium against the stand-in server. No
 /// browser is a failure, never a skip (docs/plans/client-travel.md, step
 /// 3). Plain node: neither test imports a package.
-fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Step }) void {
+///
+/// Then the pages the client's build accepts, read by parse5
+/// (packages/client/test/pages_test.js): the `client_page` fuzzer of
+/// the installed `tiger-fuzz` writes them, from a seed the test prints.
+/// parse5 is that test's alone, from the root's node_modules (`npm ci`).
+fn build_client_tests(
+    b: *std.Build,
+    steps: struct { install: *std.Build.Step, test_client: *std.Build.Step },
+) void {
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
@@ -1487,6 +1495,19 @@ fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Ste
     browser.has_side_effects = true;
     browser.step.dependOn(&model.step);
     steps.test_client.dependOn(&browser.step);
+    // The fuzz binaries are the reference project's (`build_fuzz`).
+    if (!project_is_reference(b)) return;
+
+    const pages = b.addSystemCommand(&.{
+        "node",
+        "packages/client/test/pages_test.js",
+        b.getInstallPath(.bin, "tiger-fuzz"),
+    });
+    pages.setName("client pages");
+    pages.has_side_effects = true;
+    pages.step.dependOn(steps.install);
+    pages.step.dependOn(&browser.step);
+    steps.test_client.dependOn(&pages.step);
 }
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
@@ -1665,7 +1686,8 @@ fn build_ci(
         // A new user's path end to end: scaffold, compile the project's
         // own server, run it with the real sidecar.
         build_ci_step(b, step_ci, &.{"test-project"});
-        // The browser engine, in the Chrome GitHub's Ubuntu runner has.
+        // The browser engine, in the Chrome GitHub's Ubuntu runner has,
+        // and the pages the client's build accepts, read by parse5.
         build_ci_step(b, step_ci, &.{"test-client"});
     }
 }

@@ -6,5 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "node test/model_test.js && node test/browser_test.js"
+  },
+  "devDependencies": {
+    "parse5": "8.1.1"
   }
 }

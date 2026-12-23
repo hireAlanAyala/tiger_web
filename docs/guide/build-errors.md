@@ -2280,7 +2280,7 @@ error[client_text_lt_starts_tag]: a `<` in a string the build cannot tell is not
   |                 ^^^ ends right after `<`
   |
   = why: the build reads every string as a piece of a page unless the code shows it is not (compared with `===`, a `case`, searched or split by): glued before more text (with `+`, by a function, in an array that is joined), a `<` here is the start of a tag to the browser, and the letters, spaces and `=` after it, a server value's among them, which the markup encoder leaves as they are, are its name and attributes
-  = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`) or write the character as `"\x3c"`; a server value never goes right after a `<`: put it in text or a quoted attribute
+  = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`), however the character is written (`"\x3c"` is the same `<`); a server value never goes right after a `<`: put it in text or a quoted attribute
 ```
 
 ## `client_nested_literal_changes_context`

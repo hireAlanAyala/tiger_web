@@ -9,7 +9,8 @@
 // nothing else. The markers, each naming a compiled function by its id:
 //   data-k-h-<event>="<id>"          a handler (`on<event>`)
 //   <!--k:<id>-->text<!--/k-->       a `{{ }}` in text
-//   data-k-a-<id>                    an attribute with `{{ }}` in its value
+//   data-k-a-<id>=1                  an attribute with `{{ }}` in its value
+//                                    (the 1 is not read: it ends the name)
 //   <script type="kissly">           a signals script, its `sig`s first
 // The build's table (`project.generated.js`, made in the single file
 // beside this one by bundle.js) gives:

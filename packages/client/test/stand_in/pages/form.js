@@ -25,10 +25,10 @@ export function render() {
     }
   </script>
   <form id="note-form" data-k-h-submit="10">
-    <textarea id="body" data-k-h-input="11" data-k-a-10>first</textarea>
+    <textarea id="body" data-k-h-input="11" data-k-a-10=1 >first</textarea>
     <span id="left"><!--k:10-->15<!--/k--></span>
-    <button id="save" data-k-a-11>Save</button>
-    <a id="view" data-k-a-12 href="/n/n1/view">View</a>
+    <button id="save" data-k-a-11=1 >Save</button>
+    <a id="view" data-k-a-12=1 href="/n/n1/view">View</a>
   </form>
   <p id="note-message" role="status"><!--k:11--><!--/k--></p>
 </div>

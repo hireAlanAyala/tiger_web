@@ -24,7 +24,9 @@
 #   build test-project    CI's clients job
 #   build test-client     the end of CI's clients job: the browser
 #                         engine's model and its tests in a headless
-#                         Chromium (fails where no browser is found)
+#                         Chromium (fails where no browser is found),
+#                         then the pages the client's build accepts,
+#                         read by parse5 (the root's node_modules)
 # What CI runs and the gates do not: the clients job's example script
 # (src/scripts/ci.zig: npm ci, the example's build and the
 # freshness of its tigerweb/, the native addon for every platform, a

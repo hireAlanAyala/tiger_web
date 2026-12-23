@@ -631,11 +631,30 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   only an import that leaves the project's directory
   (`client_import_leaves_project`). Wanted: the build reads every
   file the handlers import, or refuses markup it finds it cannot read.
-- **The fuzzer has no browser in its loop**, and does not check where
-  the markers land. `client_markup_fuzz.zig` holds the generator's
-  word against the tokenizer's and the build's; all three could share
-  a misreading of HTML. Wanted: a slower run that loads built pages
-  in Chromium and reads back where each hole and marker is.
+- **The pages test's parser is parse5, not a browser, and CFO does
+  not run it.** `client_page_fuzz.zig` writes pages as bytes and
+  `packages/client/test/pages_test.js` has parse5 read every page the
+  build accepted (`zig build test-client`, one random seed a run: no
+  visitor's attribute on an element, no marker the build did not
+  write, none it wrote read as text). parse5 implements the standard's
+  tree builder; a browser that differs from the standard is not seen.
+  CFO runs the fuzzer without the test (it has no node), so only the
+  gates' and CI's seeds are read by parse5. Wanted: the test in CFO's
+  loop, and a slower run in Chromium.
+- **A tag the browser drops takes its handler or binding with it,
+  silently.** A start tag the tree builder ignores where it stands (a
+  `<caption>`, `<tr>` or `<td>` outside a table, a `<head>`, `<body>`
+  or `<frameset>` in the body) is not in the page, and neither is the
+  `on<event>` or bound attribute written on it: nothing runs and
+  nothing is reported. The pages test counts
+  these (about one accepted page in a hundred of its pages) and does
+  not fail on them: nothing of a visitor's takes the marker's place.
+  The build cannot know: it reads one literal, and whether a `<tr>` is
+  in a table is said by another. Wanted, to be decided: in development
+  the engine told how many markers the page was sent with (a count the
+  render would have to carry), or the build refusing a handler on a
+  table part whose table is not in the same literal (which refuses rows
+  written in a function of their own, the common way to write them).
 - **The markers are not authenticated.** Markup that reaches a page
   with `data-k-` attributes or `<!--k:N-->` comments kept (a
   sanitiser that keeps `data-` attributes, text written without the

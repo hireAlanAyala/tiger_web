@@ -104,6 +104,7 @@ const Fuzzer = enum {
     call_text,
     json_validate,
     client_markup,
+    client_page,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -174,6 +175,11 @@ const Fuzzer = enum {
         // test of where the build reads a server value against where
         // the browser does.
         .client_markup = 2,
+        // Pages as bytes through the client's build. Here it checks
+        // only that the build returns and reads every file; what a
+        // browser makes of the pages is `zig build test-client`'s
+        // (parse5), a seed a run.
+        .client_page = 1,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

@@ -604,6 +604,7 @@ const coverage_events_max = .{
     .call_text = 10_000,
     .json_validate = 100_000, // Bytes against std.json: no server, no file.
     .client_markup = 2_000, // A page through the client's build: about 1 ms each.
+    .client_page = 2_000, // The same build, on pages written as bytes.
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
     .mutation_turn = 10_000, // 2.6 s without kcov.

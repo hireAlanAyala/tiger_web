@@ -329,19 +329,18 @@ fn signals_script(literal: *const Literal, tokens: *const html.Tokens, tag: *con
 /// A literal that holds no tag, read from text: one that ends right
 /// after `<`, `</` or `<!` makes what is glued after it a tag, and a
 /// server value right after one is a tag of its own. Refused unless the
-/// source around the literal shows it never reaches a page (`lone`);
-/// its end is not refused when that `<` is written as an escape
-/// (`"\x3c"`), which says the developer means the character as data.
+/// source around the literal shows it never reaches a page (`lone`).
+/// However the `<` is written: as an escape (`"\x3c"`) it is the same
+/// character to the browser, and the next literal's server value the
+/// same attribute (found by `client_page_fuzz.zig`'s pages in parse5).
 fn text_lt_check(pass: *Pass, literal: *const Literal, tokens: *const html.Tokens) !void {
     assert(literal.parent == null or pass.pieces.tokens[literal.parent.?.literal] == null);
     const text = literal.text;
-    var at_end = tokens.end.state != .data;
+    // Text that holds no tag ends in data or right after `<`, `</` or
+    // `<!`.
+    const at_end = tokens.end.state != .data;
     if (at_end) {
-        // Text that holds no tag ends in data or right after `<`, `</`
-        // or `<!`.
         assert(tokens.end.state.coarse() == .tag or tokens.end.state.coarse() == .comment);
-        const lt = std.mem.lastIndexOfScalar(u8, text, '<').?;
-        if (pass.content[literal.offsets[lt]] != '<') at_end = false;
     }
     var hole_at: ?usize = null;
     for (tokens.holes, 0..) |place, hole_index| {

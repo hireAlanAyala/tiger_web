@@ -1306,13 +1306,12 @@ test "client_build cases: [edge] SQL with `<` in a project that writes the clien
     try testing.expect(result.output.active);
 }
 
-test "client_build cases: [edge] a `<` compared, searched or written as an escape: built" {
+test "client_build cases: [edge] a `<` compared or searched: built" {
     const source = signals_n ++ "export function render(ctx) {\n" ++
         "  if (ctx.c === \"<\" || \"</\" !== ctx.d) return `<p>{{n}}</p>`;\n" ++
         "  const parts = ctx.s.split(\"<\");\n" ++
         "  if (ctx.s.startsWith(`</`, 1)) return `<p>{{n}}</p>`;\n" ++
         "  switch (ctx.e) { case \"<\": break; }\n" ++
-        "  const lt = \"\\x3c\";\n" ++
         "  return `<p>{{n}}</p>`;\n" ++
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
@@ -1325,6 +1324,9 @@ test "client_build cases: [edge] a `<` the build cannot tell is not part of a pa
     const cases = [_]struct { code: []const u8, at: []const u8 }{
         // Kept in a name: where it goes is not in sight.
         .{ .code = "const lt = \"<\";\n", .at = "<\";" },
+        // Written as an escape: the same character to the browser.
+        .{ .code = "const lt = \"\\x3c\";\n", .at = "\\x3c\";" },
+        .{ .code = "const lt = `a \\u{3c}/`;\n", .at = "/`;" },
         // Glued.
         .{ .code = "const t = \"a <\" + ctx.v;\n", .at = "<\" +" },
         .{ .code = "const t = [\"</\", ctx.v].join(\"\");\n", .at = "/\"," },
@@ -1675,8 +1677,8 @@ test "client_build cases: a bound value glued to the next attribute (title=\"{{x
 
     const copy = copy_of(result, "c_glued");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try expect_pattern(copy, "<button id=\"g\" title=\"G\" data-k-a-# data-k-h-click=\"#\">g");
-    try expect_pattern(copy, "<button id=\"g2\" data-k-a-# data-k-h-click=\"#\">h");
+    try expect_pattern(copy, "<button id=\"g\" title=\"G\" data-k-a-#=1 data-k-h-click=\"#\">g");
+    try expect_pattern(copy, "<button id=\"g2\" data-k-a-#=1 data-k-h-click=\"#\">h");
     try testing.expect(std.mem.indexOf(u8, copy, "onclick") == null);
     const attrs = table_section(result.output.table, "attrs");
     try expect_pattern(attrs, "{\"n\":\"title\",\"b\":false,\"p\":[#]}");
@@ -1691,7 +1693,7 @@ test "client_build cases: 7 single-quoted handler and binding; uppercase ONCLICK
     try expect_engine_at(result, copy, "<head>", "</head>");
     try expect_pattern(copy, "<button id=\"sq\" data-k-h-click='#'>s</button>");
     try expect_pattern(copy, "<button id=\"up\" data-k-h-click=\"#\">u</button>");
-    try expect_pattern(copy, "<p id=\"sqb\" title='single' data-k-a-#>t</p>");
+    try expect_pattern(copy, "<p id=\"sqb\" title='single' data-k-a-#=1 >t</p>");
     try testing.expect(std.ascii.indexOfIgnoreCase(copy, "onclick") == null);
 }
 
@@ -1701,8 +1703,8 @@ test "client_build cases: 9 SVG: a handler, bound attributes (viewBox keeps its 
 
     const copy = copy_of(result, "c_svg");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try expect_pattern(copy, "<svg id=\"s\" viewBox=\"0 0 100 100\" data-k-a-# width=\"100\"");
-    try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-# cx=");
+    try expect_pattern(copy, "<svg id=\"s\" viewBox=\"0 0 100 100\" data-k-a-#=1  width=\"100\"");
+    try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-#=1  cx=");
     try expect_pattern(copy, "<text id=\"t\" x=\"1\" y=\"20\"><!--k:#-->L<!--/k--></text>");
     const attrs = table_section(result.output.table, "attrs");
     try expect_pattern(attrs, "{\"n\":\"viewBox\",\"b\":false,\"p\":[#]}");
@@ -1721,17 +1723,18 @@ test "client_build cases: 3/10 controls and attributes: literal and server first
     try expect_engine_at(result, copy, "<head>", "</head>");
     try testing.expect(std.mem.indexOf(u8, copy, "sig hv = ${value(ctx.hv)};") != null);
     try expect_pattern(copy, "<input id=\"v\" data-k-h-input=\"#\" value=\"server text\" " ++
-        "data-k-a-#>");
-    try expect_pattern(copy, "<button id=\"d\" data-k-a-# disabled>d</button>");
-    try expect_pattern(copy, "<button id=\"d2\" data-k-a-#>d2</button>");
-    try expect_pattern(copy, "<textarea id=\"ta2\" data-k-h-input=\"#\" data-k-a-#>B</textarea>");
-    try expect_pattern(copy, "<p id=\"mix\" class=\"btn  x\" data-k-a-#>m</p>");
+        "data-k-a-#=1 >");
+    try expect_pattern(copy, "<button id=\"d\" disabled data-k-a-#=1 >d</button>");
+    try expect_pattern(copy, "<button id=\"d2\" data-k-a-#=1 >d2</button>");
+    try expect_pattern(copy, "<textarea id=\"ta2\" data-k-h-input=\"#\" data-k-a-#=1 >B" ++
+        "</textarea>");
+    try expect_pattern(copy, "<p id=\"mix\" class=\"btn  x\" data-k-a-#=1 >m</p>");
     try expect_pattern(copy, "<p id=\"tx\"><!--k:#-->server text<!--/k--></p>");
     try expect_pattern(copy, "<p id=\"hv\"><!--k:#--><!--/k--></p>");
     try expect_pattern(copy, "<p id=\"ex\"><!--k:#--><!--/k--></p>");
-    try expect_pattern(copy, "<input id=\"hvi\" data-k-h-input=\"#\" value=\"\" data-k-a-#>");
+    try expect_pattern(copy, "<input id=\"hvi\" data-k-h-input=\"#\" value=\"\" data-k-a-#=1 >");
     try expect_pattern(copy, "<input type=\"checkbox\" id=\"cb\" data-k-h-change=\"#\" " ++
-        "data-k-a-#>");
+        "data-k-a-#=1 >");
     try testing.expect(std.mem.indexOf(u8, copy, "{{") == null);
     const attrs = table_section(result.output.table, "attrs");
     try expect_pattern(attrs, "{\"n\":\"class\",\"b\":false,\"p\":[\"btn \",#,\" x\"]}");

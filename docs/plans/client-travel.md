@@ -117,7 +117,9 @@ handlers that run are the rewritten copy:
   codegen succeeded: a build that stops leaves the copy and the
   client file that ran, which agree.
 - The markers: `{{x}}` in text becomes `<!--k:N-->first value<!--/k-->`,
-  on an attribute `data-k-a-N`, a handler `data-k-h-<event>="N"`. A
+  on an attribute `data-k-a-N=1` (the value is read by nobody: it ends
+  the name, so that nothing after it in the tag is taken for its
+  value), a handler `data-k-h-<event>="N"`. A
   visitor's text through `esc` can write neither a comment nor an
   attribute.
 

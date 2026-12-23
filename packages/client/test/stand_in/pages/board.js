@@ -24,7 +24,7 @@ export function render(ctx) {
 <h1 id="title" class="v${board.version}">Board ${board.version}</h1>
 <details id="more"><summary>More</summary><p id="more-text">Hidden text ${board.version}</p></details>
 <details id="more2" data-preserve-attr="open"><summary>More, kept</summary><p>Kept ${board.version}</p></details>
-<input id="draft" data-k-h-input="0" value="" data-k-a-0>
+<input id="draft" data-k-h-input="0" value="" data-k-a-0=1 >
 <input id="plain" value="">
 <textarea id="memo"></textarea>
 <div id="scroller" style="height:80px;overflow:auto">${lines}</div>

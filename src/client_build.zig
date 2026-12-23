@@ -1485,7 +1485,14 @@ const FileBuild = struct {
             };
             project.attribute_next += 1;
         }
-        const marker = try std.fmt.allocPrint(arena, "data-k-a-{d}", .{entry.value_ptr.id});
+        // With a value, which nothing reads, and (`bound_edits`) a
+        // space on each side: a bare name takes what follows it in the
+        // tag for its value when that begins with `=`
+        // (`title="{{n}}"=x`, where a browser reads an attribute named
+        // `=x`), with or without a space between. Found by
+        // `client_page_fuzz.zig`'s pages in parse5. No quotes: the
+        // rewrite is in a literal of any quoting (`rewrite_safe`).
+        const marker = try std.fmt.allocPrint(arena, "data-k-a-{d}=1", .{entry.value_ptr.id});
         try file.bound_edits(literal, tokens, first, group, marker, shown.items);
     }
 
@@ -1504,7 +1511,7 @@ const FileBuild = struct {
             try file.insert(
                 literal,
                 tag.gt,
-                try std.mem.concat(arena, u8, &.{ " ", marker }),
+                try std.mem.concat(arena, u8, &.{ " ", marker, " " }),
                 false,
             );
             const lines = try file.replace(
@@ -1517,18 +1524,19 @@ const FileBuild = struct {
             return;
         }
         const attribute = tokens.attributes[first.target];
-        // A value glued to the next attribute (title="x"onclick=...) is
-        // valid HTML; the marker written after it must not glue on.
+        // The marker ends in a space whatever follows: a value glued to
+        // the next attribute (title="x"onclick=...) is valid HTML, and
+        // the marker's value must not run on into it. A true-or-false
+        // attribute that is kept stands before the marker, so that its
+        // bare name is followed by a name and never by a `=`.
         const after = attribute.value_end + 1;
-        const next = if (after < literal.text.len) literal.text[after] else ' ';
-        const glued: []const u8 = if (next == '>' or next == '/' or html_space(next)) "" else " ";
         if (html.boolean_attribute(attribute.name) and group.len == 1) {
             const text = literal.text[first.start + 2 .. first.end - 2];
             const truthy = if (file.fallback(text)) |known| known.truthy else false;
             const kept = if (truthy)
-                try std.mem.concat(arena, u8, &.{ marker, " ", attribute.raw_name, glued })
+                try std.mem.concat(arena, u8, &.{ attribute.raw_name, " ", marker, " " })
             else
-                try std.mem.concat(arena, u8, &.{ marker, glued });
+                try std.mem.concat(arena, u8, &.{ marker, " " });
             const lines = try file.replace(literal, attribute.name_start, after, kept);
             try file.lines_keep(literal, after, lines, .tag);
             return;
@@ -1543,7 +1551,7 @@ const FileBuild = struct {
         try file.insert(
             literal,
             after,
-            try std.mem.concat(arena, u8, &.{ " ", marker, glued }),
+            try std.mem.concat(arena, u8, &.{ " ", marker, " " }),
             false,
         );
     }
@@ -1870,10 +1878,6 @@ fn identifier_is(text: []const u8) bool {
     if (text.len == 0 or !identifier_start(text[0])) return false;
     for (text) |char| if (!identifier_char(char) or char >= 0x80) return false;
     return true;
-}
-
-fn html_space(char: u8) bool {
-    return char == ' ' or char == '\n' or char == '\t' or char == '\r' or char == 0x0C;
 }
 
 /// A `sig`'s first value as JSON: its text, as the engine's

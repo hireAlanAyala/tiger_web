@@ -129,3 +129,37 @@ test "a literal in a hole ends in the tag and the attribute it began in" {
         "a\" title=\"b",
     );
 }
+
+test "pages in parse5: a `<` written as an escape, and a tag's name in the next literal" {
+    // `client_page_fuzz.zig`'s first find. The build let a string end
+    // right after `<` when the character was written `\x3c`, as the
+    // developer's word that it is data; glued before the next literal
+    // it opens a tag all the same, and that literal's server value,
+    // which the build read as text, is the tag's attributes.
+    try refused(
+        project("const a = '\\x3c'; const t = `noembed ${esc(v)}`; const u = a + t + `>`;"),
+        .client_text_lt_starts_tag,
+        "\\x3c'",
+    );
+    try refused(
+        project("const a = `\\x3c`; const t = `script>${esc(v)}`; const u = a + t;"),
+        .client_text_lt_starts_tag,
+        "\\x3c`",
+    );
+}
+
+test "pages in parse5: a bound attribute's marker before a `=`" {
+    // `client_page_fuzz.zig`, seed 351 of a sweep. The marker was a
+    // bare name, written after the value's quote: the `=` that follows
+    // in the tag (the start of an attribute's name there, to a
+    // browser) made what comes after it the marker's value.
+    const result = try client_build.test_build(&.{.{
+        .path = "handlers/page.ts",
+        .content = project("const t = `<a title=\"{{n + 1}}\"=x>y</a>`;"),
+    }}, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    const copy = result.output.copies[0];
+    try testing.expect(std.mem.indexOf(u8, copy, "\" data-k-a-0=1 =x>y</a>") != null);
+}

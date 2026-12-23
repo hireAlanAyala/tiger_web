@@ -126,8 +126,9 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
-./zig/zig build test-client  # the browser engine: its arrival model, then a headless Chromium
+./zig/zig build test-client  # the browser engine: its arrival model, a headless Chromium, then built pages in parse5
 node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
+node packages/client/test/pages_test.js zig-out/bin/tiger-fuzz 12345  # the pages test from a seed (after zig build)
 ./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
@@ -416,6 +417,7 @@ the stand-in's.
 | `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
 | `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |
 | `packages/client/test/browser_test.js` | The engine in headless Chromium over the DevTools protocol (`chromium.js`, no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where no browser is found |
+| `packages/client/test/pages_test.js` | The pages the client's build accepts, read by parse5 (a pinned devDependency, this test's alone): `src/client_page_fuzz.zig` (fuzzer `client_page`) writes pages as bytes, cut into literals among regular expressions, and writes out each the build accepted; the test fills every server value with one that would be an attribute in a tag and fails when an element carries it, when it is a script's text, when the tree holds a marker the build did not write, or when a marker the build wrote is text (`<tiger-fuzz> [seed]`) |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
