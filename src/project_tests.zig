@@ -752,9 +752,7 @@ test "scaffolded project: its own operations are executed and recorded" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "src/stamp_late.ts:5: [worker] .stamp_late timeout `11m` is over the " ++
-            "most a worker may have, 10 minutes.";
-        if (std.mem.indexOf(u8, build.stderr, said) == null) {
+        if (!build_said(build.stderr, "worker_timeout_too_long", "src/stamp_late.ts:5:12")) {
             std.debug.print("stderr: {s}\n", .{build.stderr});
             return error.TestUnexpectedResult;
         }
@@ -1856,12 +1854,14 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
 
     // A cron the build refuses stops it, saying why.
     const tick_path = "src/tick_items.ts";
-    try build_refused(shell, project, tick_path, tick_items_unit_refused_source, tick_path ++
-        ":5: [cron] .tick_items every `2d` has a unit that is not s (seconds), m (minutes) " ++
-        "or h (hours).");
-    try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, tick_path ++
-        ":7: [prefetch] .tick_items is a cron's: the server runs it with no request, so each " ++
-        "query's parameters must be exactly `msg.now` or a number. Do any arithmetic in SQL");
+    try build_refused(shell, project, tick_path, tick_items_unit_refused_source, .{
+        .kind = "cron_every_unit",
+        .place = tick_path ++ ":5:10",
+    });
+    try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, .{
+        .kind = "cron_prefetch_needs_request",
+        .place = tick_path ++ ":7:4",
+    });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});
         defer dir.close();
@@ -1917,7 +1917,7 @@ fn build_refused(
     project: []const u8,
     path: []const u8,
     refused: []const u8,
-    said: []const u8,
+    said: struct { kind: []const u8, place: []const u8 },
 ) !void {
     var dir = try std.fs.openDirAbsolute(project, .{});
     defer dir.close();
@@ -1933,10 +1933,34 @@ fn build_refused(
     const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
     try std.testing.expect(build.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-    if (std.mem.indexOf(u8, build.stderr, said) == null) {
+    if (!build_said(build.stderr, said.kind, said.place)) {
         std.debug.print("stderr: {s}\n", .{build.stderr});
         return error.TestUnexpectedResult;
     }
+}
+
+/// The build's output has an error or warning of `kind` whose first
+/// place (`--> path:line:column`) begins with `place`: the diagnostic
+/// as the build writes it, by its kind and where it points.
+pub fn build_said(stderr: []const u8, kind: []const u8, place: []const u8) bool {
+    assert(kind.len > 0);
+    assert(place.len > 0);
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    var header = false;
+    while (lines.next()) |line| {
+        if (header) {
+            const arrow = std.mem.indexOf(u8, line, "--> ") orelse return false;
+            if (std.mem.startsWith(u8, line[arrow + "--> ".len ..], place)) return true;
+        }
+        header = false;
+        for ([_][]const u8{ "error[", "warning[" }) |severity| {
+            if (!std.mem.startsWith(u8, line, severity)) continue;
+            const rest = line[severity.len..];
+            header = std.mem.startsWith(u8, rest, kind) and
+                std.mem.startsWith(u8, rest[kind.len..], "]: ");
+        }
+    }
+    return false;
 }
 
 /// The times of the cron's runs in the list page, in its order: each
@@ -2102,13 +2126,13 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "body_max (4096) is less than 4208, the most a worker's failure " ++
-            "operation is given";
-        for ([_][]const u8{ said, "set `body_max = 8192` in .tigerweb" }) |expected| {
-            if (std.mem.indexOf(u8, build.stderr, expected) == null) {
-                std.debug.print("stderr: {s}\n", .{build.stderr});
-                return error.TestUnexpectedResult;
-            }
+        const said = "a worker, and a body limit of 4096 (the default)";
+        const ok = build_said(build.stderr, "body_max_too_small", "src/stamp_item.ts:7:4") and
+            std.mem.indexOf(u8, build.stderr, said) != null and
+            std.mem.indexOf(u8, build.stderr, "set `body_max = 4208` or more") != null;
+        if (!ok) {
+            std.debug.print("stderr: {s}\n", .{build.stderr});
+            return error.TestUnexpectedResult;
         }
     }
 

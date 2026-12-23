@@ -317,6 +317,10 @@ pub fn build(b: *std.Build) void {
         .cli = b.step("cli", "Run the tiger-web CLI (new, build, dev)"),
         .scripts = b.step("scripts", "Run automation scripts"),
         .scan = b.step("scan", "Scan handlers for annotation and status exhaustiveness"),
+        .build_errors = b.step(
+            "build-errors",
+            "Write docs/guide/build-errors.md and the build errors' golden file",
+        ),
         .unit_test = b.step("unit-test", "Run unit tests"),
         .unit_test_build = b.step(
             "unit-test-build",
@@ -414,6 +418,11 @@ pub fn build(b: *std.Build) void {
         .build_options = main_options,
     });
     build_scanner(b, .{ .install = steps.install, .scan = steps.scan }, .{
+        .target = target,
+        .optimize = optimize,
+        .stdx_module = stdx_module,
+    });
+    build_build_errors(b, .{ .build_errors = steps.build_errors }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -1019,6 +1028,31 @@ fn build_scanner(
     steps.scan.dependOn(&cmd.step);
 }
 
+/// The page of the build's errors and their golden file, written from
+/// the diagnostics' table and examples (`main` of `src/build_diagnostic_examples.zig`).
+/// `ci -- scan` checks both are fresh.
+fn build_build_errors(
+    b: *std.Build,
+    steps: struct { build_errors: *std.Build.Step },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+    },
+) void {
+    const exe = b.addExecutable(.{
+        .name = "build-errors",
+        .root_source_file = b.path("src/build_diagnostic_examples.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    exe.root_module.addImport("stdx", options.stdx_module);
+    const cmd = b.addRunArtifact(exe);
+    cmd.setCwd(b.path("."));
+    cmd.has_side_effects = true;
+    steps.build_errors.dependOn(&cmd.step);
+}
+
 /// Aggregate per-module unit tests, wired into the `unit-test` step.
 /// Three categories: pure (no system deps), libc-only (sockets etc.,
 /// Linux-only), libc+sqlite (storage/state-machine).
@@ -1050,6 +1084,8 @@ fn build_unit_tests(
         "src/annotation_body_checks.zig",
         "src/annotation_binding.zig",
         "src/annotation_binding_test.zig",
+        "src/build_diagnostic.zig",
+        "src/build_diagnostic_examples.zig",
         "src/framework/supervisor.zig",
     });
 
@@ -1452,6 +1488,23 @@ fn build_ci(
         // by side.
         freshness.step.dependOn(&scan.step);
         step_ci.dependOn(&freshness.step);
+
+        // The guide's page of the build's errors and their golden
+        // file, written from the diagnostics' table: what is committed
+        // must be what the table writes.
+        const build_errors = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "build-errors" });
+        build_errors.setName("build-errors");
+        build_errors.has_side_effects = true;
+        const build_errors_freshness = b.addSystemCommand(&.{
+            "git",
+            "diff",
+            "--exit-code",
+            "docs/guide/build-errors.md",
+            "src/testdata/build_diagnostics.txt",
+        });
+        build_errors_freshness.setName("freshness check: build errors");
+        build_errors_freshness.step.dependOn(&build_errors.step);
+        step_ci.dependOn(&build_errors_freshness.step);
     }
 
     if (default or mode == .@"test") {

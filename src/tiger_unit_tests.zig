@@ -51,6 +51,8 @@ comptime {
     _ = @import("annotation_body_checks.zig");
     _ = @import("annotation_binding.zig");
     _ = @import("annotation_binding_test.zig");
+    _ = @import("build_diagnostic.zig");
+    _ = @import("build_diagnostic_examples.zig");
     _ = @import("framework/supervisor.zig");
 
     // SQLite-backed modules.
