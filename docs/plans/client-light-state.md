@@ -207,8 +207,17 @@ from npm in tree-sitter's place.
 ## Open
 
 1. **Where the markup is.** The build compiles what it can read as a
-   literal; how pages are written after the render rewrite decides
-   it. The owner: "Not sure".
+   literal. The owner, first "Not sure", then, shown the choice
+   between string-built renders, template files and a mix: "I'm
+   leaning strings. With ai writing most code syntax ide missing
+   features on strings are not a big deal and all languages gave
+   them" (have them). So: pages stay strings in the handler's own
+   language. What that asks of the build (how a signal's script, its
+   handlers and its `{{ }}` are tied together when a page is glued
+   from pieces; how compiled code reaches a string the developer's
+   function returns; JavaScript quoted inside another language's
+   string) is not designed. Both experiments read whole pages from
+   files.
 2. **Two `${ }`**: the server's holes and a developer's own template
    literal in a page's script read the same.
 3. The copy's tests are ours, in a browser: `<details>`, select and
