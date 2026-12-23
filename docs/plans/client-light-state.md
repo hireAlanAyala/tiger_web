@@ -406,6 +406,30 @@ reported, the page not refused.
 - A signal whose type changed between pages takes the new value in
   silence.
 
+## The client is not held to the server's guarantees (the owner)
+
+The owner, 2026-12-22, after the review above and a doubt about how
+far drag and drop was getting from native code: "I think that it's ok
+if the client runtime can't have the same guarantees that the server
+provides. Also we don't have to provide every correctness guarantee.
+Only where possible and idomatic to our current philosophy and tools".
+
+What follows from it here (the session's reading, to be corrected):
+
+- What survives a swap is the copy's to decide, and is tested in a
+  browser. "One implementation, in the browser and in the test" is
+  wanted for signals, handlers and what a form sends, not for the
+  swap.
+- The build checks what it can read (names, types, a missing id, a
+  form's fields against its handler); what it cannot read is not
+  given a mechanism of its own.
+- Drag and drop stays close to native code: handlers in JavaScript,
+  not a gesture the framework owns. The review's `data-reorder` is
+  not taken. What the subset would need (a handler that cancels a
+  default and submits a form) is still the owner's to rule.
+- The server's guarantees are untouched: nothing here lets the
+  browser hold authority.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
