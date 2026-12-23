@@ -1,14 +1,26 @@
 name: site
 
-# kissly.dev is the folder site/out, served as it is: no build step.
-# A push to main that changes it uploads it to the Cloudflare Pages
-# project kissly-docs, whose custom domain is kissly.dev. The upload
-# is a new deployment of the same project, so the domain never moves
-# and a failed run leaves the last deployment serving.
+# kissly.dev is the folder site/out, which is not in the repository:
+# this workflow builds it from its sources (python3 site/build.py: the
+# home page in site/landing, the chapters in site/docs, the reference
+# pages in docs/guide that are written from the code) and uploads it to
+# the Cloudflare Pages project kissly-docs, whose custom domain is
+# kissly.dev. The upload is a new deployment of the same project, so
+# the domain never moves and a failed run, in the build or the upload,
+# leaves the last deployment serving.
 #
-# Needs the repository secret CLOUDFLARE_API_TOKEN (a Cloudflare API
-# token with Account > Cloudflare Pages > Edit) and the repository
-# variable CLOUDFLARE_ACCOUNT_ID.
+# A pull request that changes a source builds the site and uploads
+# nothing: the build is what it checks. Only a run on main deploys (a
+# push, or the workflow started by hand there).
+#
+# The build needs no secret and costs nothing: a free Linux runner, and
+# two Python packages held to exact versions and hashes
+# (site/requirements.txt). That the reference pages are what the code
+# writes is CI's check, not this workflow's (`ci -- scan`).
+#
+# The deploy needs the repository secret CLOUDFLARE_API_TOKEN (a
+# Cloudflare API token with Account > Cloudflare Pages > Edit) and the
+# repository variable CLOUDFLARE_ACCOUNT_ID.
 
 permissions: {}
 
@@ -16,27 +28,48 @@ on:
   push:
     branches: [main]
     paths:
-      - 'site/out/**'
+      - 'site/**'
+      - 'docs/guide/reference-*.md'
+      - '.github/workflows/site.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'docs/guide/reference-*.md'
+      - '.github/workflows/site.yml'
   workflow_dispatch:
 
+# Deploys take turns and none is cancelled; a pull request's builds
+# wait only for each other.
 concurrency:
-  group: site-deploy
+  group: ${{ github.event_name == 'pull_request' && format('site-build-{0}', github.ref) || 'site-deploy' }}
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  site:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: The build's packages, at the versions and hashes pinned
+        run: python3 -m pip install --require-hashes -r site/requirements.txt
+      - name: Build site/out from its sources
+        run: python3 site/build.py
+      - name: The folder to serve exists, and the build wrote nothing else
+        run: |
+          test -f site/out/index.html
+          test -f site/out/docs/index.html
+          test -z "$(git status --porcelain)"
       - uses: actions/setup-node@v5
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           node-version: 22
-      - name: The folder to serve exists
-        run: test -f site/out/index.html
       - name: Deploy site/out to Cloudflare Pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
