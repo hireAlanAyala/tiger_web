@@ -2171,7 +2171,7 @@ pub const TestHarness = struct {
     /// (`restart_as_new_process`), connected by the next
     /// `connect_workers`. The server asks a worker's kill after its run
     /// did not end cleanly, to replace it
-    /// (`Server.worker_process_replace`), after it did not stop within
+    /// (`Server.Processes.worker_process_replace`), after it did not stop within
     /// the grace, or at a close of its connection it did not ask for,
     /// which leaves the process running until then (the bus refused
     /// what it wrote: `worker_socket_break`): the test does not end it
