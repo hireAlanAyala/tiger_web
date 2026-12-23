@@ -353,6 +353,51 @@ bugs above.
 The write-ups, with the code of every feature, are not in the
 repository.
 
+## What the third experiment found (2026-12-22, pages as strings, run)
+
+The shop's pages as strings in real TypeScript render functions, a
+build that only reads them, the engine matching each piece by its
+text, under a strict policy. In `kissly-light-state-experiment-3`,
+outside the repository. Rerun by the session: build 83 of 84 checks,
+browser 100 of 112, the rest marked as findings. 6.5 KB gzipped for
+this app; the engine's first pass on 1,020 elements, 290 bindings and
+144 handlers 1.6 ms; the same page arriving again about 11 ms.
+
+It works: every page, rules 0 to 6, the mirrored control, a name
+declared twice refused at load, a handler assembled at run time never
+run, no raw `{{` in any frame, positions exact inside a literal with
+holes. Two things do not hold as designed:
+
+1. **Point 6 is wrong: `esc` cannot keep a visitor's `{{ }}` from
+   being read as ours.** The browser decodes an escaped brace before
+   the engine sees the page, so a product named `{{quantity}}` showed
+   the quantity. No code of the visitor's runs (only text the build
+   compiled has a function), but their text is replaced by a signal's
+   value. A page that is only read cannot say which braces were the
+   developer's.
+2. **Point 1's policy is noisy: Chromium reports every `on<event>`
+   attribute when it is parsed,** not when it would run, and again
+   when the morph sets it: 144 console errors a load on the large
+   page. Nothing of the visitor's runs, which is the point of the
+   policy; the reports cannot be stopped by the engine. Allowing the
+   compiled handlers by hash (`'unsafe-hashes'`) silences them, and
+   then a handler runs natively, and wrongly, when the engine did not
+   load (`body = this.value` assigns `document.body`).
+
+Both come from the build only reading. A build that rewrites the
+literal (the handler to a `data-` attribute naming its function, the
+`{{ }}` to a marker) has neither, and needs a rewrite per language of
+the server. That choice is the owner's.
+
+Smaller: every literal of every handler file is read, so a `{{` in an
+e-mail's text is taken for ours; a backslash in client code is eaten
+by the TypeScript string; a first value is JSON only; with no engine
+loaded the page shows raw `{{ }}` (against "The first paint"); the
+policy also refuses the inline `<style>` and `<script>` the example's
+pages have today; the commit number, address and session have to be
+written onto the page by the framework. Not run: Firefox, Safari, SSE,
+select, radio, `<details>`.
+
 ## Left to the developer, and said in the guide
 
 - The page after a write, and any message about it.
