@@ -146,16 +146,31 @@ handler returns, and tells it nothing), rows its `prefetch` did not
 read, and anything after the save. A rule about the row a write leaves
 behind is a `CHECK`.
 
-What it says instead: how many rows each write changes. An `UPDATE`, a
-`DELETE` and an `INSERT ... ON CONFLICT` can change none, or more than
-one, so each ends with `.expectRows(1)` (any whole number), or
-`.expectRows("any")` for one that may rightly change any number; the
-build refuses one that does not (`write_rows_unstated`). The server
-compares SQLite's count of the rows the statement changed, in the
-transaction (rows a trigger changes are not counted; an upsert that
-updates counts its row): a difference fails the operation, nothing of it
-saved, and the failure's record names the write, the count it said and
-the count it found.
+What it says instead: how many rows each write changes. Only an
+`INSERT` of one row with no conflict clause makes exactly one row or
+fails (`VALUES (...)` or `DEFAULT VALUES`; `OR ABORT`, `OR FAIL` and
+`OR ROLLBACK` fail too). Every other write can change none, or more
+than one: an `UPDATE`, a `DELETE`, an upsert (`ON CONFLICT`, 1 when it
+updates, 0 for `DO NOTHING`), `INSERT OR IGNORE` (0 when ignored),
+`INSERT ... SELECT`, an `INSERT` of several rows, and a write that
+begins with `WITH`. Each of those ends with `.expectRows(1)` (any whole
+number), or `.expectRows("any")` for one that may rightly change any
+number; the build refuses one that does not (`write_rows_unstated`,
+naming its form). The server compares SQLite's count of the rows the
+statement changed, in the transaction: a difference fails the
+operation, nothing of it saved, and the failure's record names the
+write, the count it said and the count it found.
+
+SQLite does not count the rows a trigger changes, the rows a foreign
+key's action (`ON DELETE CASCADE`) changes, or the rows `REPLACE`
+deletes. `REPLACE`, `INSERT OR REPLACE` and `UPDATE OR REPLACE` are
+refused for that (`write_replace`): write an upsert, which changes the
+one row it names, and say its row,
+`INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET n = excluded.n`
+with `.expectRows(1)`. A conflict clause in the schema
+(`UNIQUE ON CONFLICT IGNORE` or `REPLACE`) changes what a plain
+`INSERT` does the same way, and the build does not read the schema:
+leave it out, and write the clause in the statement.
 
 The SQL of a write, as of a query, is written out at the call: one
 string in any quotes, or one template with no `${...}`, its values in

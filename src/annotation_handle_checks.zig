@@ -920,19 +920,19 @@ pub fn refusal_after_write_check(
 // Every write that can miss says its rows
 //
 // A write whose SQL can change no row, or more than one, says how many
-// it expects: an `UPDATE`, a `DELETE` and an `INSERT ... ON CONFLICT`
-// end with `.expectRows(n)`, `n` a whole number written out, or
-// `.expectRows("any")`. A plain `INSERT` makes its row or fails on a
-// constraint, and needs none (`annotation_sql.rows_form`). The server
-// compares SQLite's count of the rows the statement changed
+// it expects: it ends with `.expectRows(n)`, `n` a whole number written
+// out, or `.expectRows("any")`. Only an INSERT of one row with no
+// conflict clause makes exactly one row or fails, and needs none; which
+// forms need one, from SQLite's own counts, is `annotation_sql.rows_form`.
+// The server compares SQLite's count of the rows the statement changed
 // (`storage.zig`, `execute_raw`). The SQL is read as the SDK sends it,
 // in any quote (`annotation_sql.literal_read`). A write whose SQL is not
-// written out at the call is refused for that (`sql_not_literal`), not
-// here.
+// written out at the call is refused for that (`sql_not_literal`), and
+// a REPLACE for what it deletes (`write_replace`), not here.
 // =====================================================================
 
 /// Each `db.execute` or `ctx.write` whose SQL can miss and that does not
-/// say its rows, refused at the call; and
+/// say its rows, refused at the call, naming the statement's form; and
 /// each `.expectRows` whose count is not written out, refused at the
 /// count.
 pub fn write_rows_check(
@@ -956,6 +956,7 @@ pub fn write_rows_check(
         assert(form.len > 0);
         diagnostics.add(diagnostic.make(.write_rows_unstated, handle.file_index, at, .{
             .annotation = handle.span,
+            .name = form,
         }));
     }
 }

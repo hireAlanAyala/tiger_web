@@ -459,7 +459,8 @@ fn comment_skip(content: []const u8, pos: usize, end: usize, line_comment: []con
 /// Each call of a sidecar's prefetch or handle that runs SQL, checked:
 /// its SQL is written out (`sql_not_literal`), no longer than the
 /// server runs (`sql_too_long`), what the phase may run (a prefetch
-/// reads, a handle writes), and names no table of the framework's.
+/// reads, a handle writes), never REPLACE (`write_replace`), and names
+/// no table of the framework's.
 pub fn calls_check(
     diagnostics: *Diagnostics,
     ann: Annotation,
@@ -501,7 +502,11 @@ pub fn statement_check(
         .prefetch => if (statement.verb == .select) null else .prefetch_sql_not_select,
         .render => if (statement.verb == .select) null else .render_sql_not_select,
         .execute => switch (statement.verb) {
-            .insert, .replace, .update, .delete => null,
+            .insert, .update, .delete => if (statement.conflict == .replace)
+                .write_replace
+            else
+                null,
+            .replace => .write_replace,
             .select, .values, .other => .handle_sql_not_write,
         },
         .translate, .worker, .cron => unreachable,
@@ -807,16 +812,47 @@ fn quoted_end(sql: []const u8, start: usize, closing: u8) usize {
 // The rows a write says
 // =====================================================================
 
-/// Whether a write can change no row, or more than one, and so says
-/// how many it expects (`.expectRows`): an UPDATE, a DELETE, or an
-/// INSERT with `ON CONFLICT` (an upsert, which may update a row or,
-/// with `DO NOTHING`, change none), past any `WITH`.
+/// The form of a write that can change no row, or more than one, and
+/// so says how many it expects (`.expectRows`), as the error names it;
+/// null for a write that makes exactly one row or fails. SQLite's count
+/// (`sqlite3_changes64`, measured in `storage.zig`, "the rows SQLite
+/// counts, for each form of write") is what the server compares:
+///
+/// - an INSERT of one row, `VALUES (...)` or `DEFAULT VALUES`, with no
+///   conflict clause, or `OR ROLLBACK`, `OR ABORT`, `OR FAIL`: makes
+///   its row, 1, or fails on a constraint, and its operation fails with
+///   nothing applied. None needed.
+/// - `INSERT OR IGNORE`: 0 when a constraint ignores it.
+/// - `INSERT ... ON CONFLICT`: 1 when it updates, 0 for DO NOTHING.
+/// - `INSERT ... SELECT`: the rows selected, 0 or many.
+/// - `INSERT ... VALUES (...), (...)`: one for each row.
+/// - an UPDATE or a DELETE: the rows its WHERE finds.
+/// - a write that begins with `WITH`: whatever its statement does; the
+///   build does not follow the tables of the clause into it.
+/// - an INSERT the words above do not follow: asked for, as the safe
+///   side.
+///
+/// Rows a trigger changes, rows a foreign key's action changes and the
+/// rows REPLACE deletes are never counted; REPLACE is refused for that
+/// (`write_replace`), not here.
 pub fn rows_form(statement: Statement) ?[]const u8 {
+    if (statement.with) return "a write that begins with WITH";
     return switch (statement.verb) {
         .update => "an UPDATE",
         .delete => "a DELETE",
-        .insert, .replace => if (statement.upsert) "an INSERT ... ON CONFLICT" else null,
-        .select, .values, .other => null,
+        .insert => if (statement.upsert)
+            "an INSERT ... ON CONFLICT"
+        else if (statement.conflict == .ignore)
+            "an INSERT OR IGNORE"
+        else switch (statement.rows) {
+            .one, .default_values => null,
+            .several => "an INSERT of several rows",
+            .select => "an INSERT ... SELECT",
+            .unknown => "an INSERT the build does not read to its rows",
+        },
+        // Refused whole (`write_replace`), or not a write
+        // (`handle_sql_not_write`).
+        .replace, .select, .values, .other => null,
     };
 }
 
@@ -952,5 +988,36 @@ test "statement: the verb, past WITH, and an INSERT's rows" {
             std.debug.print("{s}\n", .{case.sql});
             return err;
         };
+    }
+}
+
+test "rows: only an INSERT of one row with no conflict clause says none" {
+    const none = [_][]const u8{
+        "INSERT INTO t VALUES (1)",
+        "insert into t (a) values ((select max(a) from t))",
+        "INSERT INTO t DEFAULT VALUES",
+        "INSERT OR ROLLBACK INTO t VALUES (1)",
+        "INSERT OR ABORT INTO t VALUES (1)",
+        "INSERT OR FAIL INTO t VALUES (1)",
+    };
+    for (none) |sql| try std.testing.expect(rows_form(statement_read(sql)) == null);
+    const said = [_]struct { sql: []const u8, form: []const u8 }{
+        .{ .sql = "UPDATE t SET a = 1", .form = "an UPDATE" },
+        .{ .sql = "DELETE FROM t", .form = "a DELETE" },
+        .{
+            .sql = "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            .form = "an INSERT ... ON CONFLICT",
+        },
+        .{ .sql = "INSERT OR IGNORE INTO t VALUES (1)", .form = "an INSERT OR IGNORE" },
+        .{ .sql = "INSERT INTO t SELECT 1", .form = "an INSERT ... SELECT" },
+        .{ .sql = "INSERT INTO t VALUES (1), (2)", .form = "an INSERT of several rows" },
+        .{
+            .sql = "WITH a AS (SELECT 1) INSERT INTO t VALUES (1)",
+            .form = "a write that begins with WITH",
+        },
+        .{ .sql = "INSERT INTO t", .form = "an INSERT the build does not read to its rows" },
+    };
+    for (said) |case| {
+        try std.testing.expectEqualStrings(case.form, rows_form(statement_read(case.sql)).?);
     }
 }

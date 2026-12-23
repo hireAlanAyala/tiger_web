@@ -1265,11 +1265,11 @@ error[write_rows_unstated]: a write that can miss does not say how many rows it 
   |
 2 | export function handle(ctx, db) {
 3 |   db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
-  |   ^^^^^^^^^^ how many rows?
+  |   ^^^^^^^^^^ an UPDATE: how many rows?
   |
   = in: [handle] .pay_order
-  = why: an UPDATE, a DELETE and an upsert can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed, and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
-  = help: say it after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
+  = why: only an INSERT of one row with no conflict clause makes exactly one row or fails; any other write can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed (not those a trigger or a foreign key's action changed), and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
+  = help: an UPDATE says its rows after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
 ```
 
 ## `status_name_invalid`
@@ -2168,4 +2168,21 @@ error[sql_too_long]: SQL is longer than the server runs
   = in: [prefetch] .get_order
   = why: the server runs a statement of at most 4096 bytes, and refuses a longer one when it is run
   = help: write a shorter statement: a list of values is one parameter, `WHERE id IN (SELECT value FROM json_each(?1))`
+```
+
+## `write_replace`
+
+a write replaces rows (REPLACE).
+
+```
+error[write_replace]: a write replaces rows (REPLACE)
+ --> src/orders.ts:3:15
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("REPLACE INTO stock (id, n) VALUES (?1, ?2)", ctx.id, 5);
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ deletes the rows it collides with
+  |
+  = in: [handle] .place_order
+  = why: REPLACE, INSERT OR REPLACE and UPDATE OR REPLACE delete every row the new one collides with, and SQLite counts none of the rows they delete, so neither `.expectRows` nor the server can see them
+  = help: write an upsert, which changes the one row it names, and say its row: `db.execute("INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET n = excluded.n", ctx.id, n).expectRows(1);`
 ```

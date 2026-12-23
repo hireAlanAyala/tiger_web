@@ -409,15 +409,16 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
         \\  ctx.write(["UPDATE stock SET n = n - 1 WHERE id = ?1", ctx.id]).expectRows(0);
         \\  db.execute("insert into t (id) values (?1) on conflict (id) do nothing", ctx.id)
         \\    .expectRows(4294967295);
-        \\  db.execute('INSERT INTO t (id) VALUES (?1) ON CONFLICT DO NOTHING', ctx.id)
-        \\    .expectRows("any");
+        \\  db.execute('INSERT OR IGNORE INTO t (id) VALUES (?1)', ctx.id).expectRows("any");
+        \\  db.execute("INSERT INTO t (id) VALUES (1), (2)").expectRows(2);
+        \\  db.execute("WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a").expectRows(1);
         \\  return "ok";
         \\
     ), &.{});
-    // Not a write that can miss: a plain INSERT, `ON CONFLICT` inside a
-    // string or a comment of the SQL, in any quote, an `INSERT OR
-    // IGNORE` (the plan names upserts by `ON CONFLICT`), a dispatch; SQL
-    // not written out is refused for that, not here.
+    // Not a write that can miss: an INSERT of one row, `ON CONFLICT`
+    // inside a string or a comment of the SQL, in any quote; one that
+    // fails rather than miss (`OR FAIL`, `OR ABORT`, `OR ROLLBACK`); a
+    // dispatch; SQL not written out is refused for that, not here.
     try test_rows_refused(test_wrap(
         \\  db.execute("INSERT INTO t (id, note) VALUES (?1, 'on conflict')", ctx.id);
         \\  db.execute('INSERT INTO t (id) VALUES (?1) -- on conflict', ctx.id);
@@ -426,7 +427,6 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
         \\  db.execute("INSERT OR FAIL INTO t (id) VALUES (?1)", ctx.id);
         \\  ctx.write(['INSERT OR ABORT INTO t (id) VALUES (\'a\')']);
         \\  db.execute("INSERT OR ROLLBACK INTO t (id) VALUES ((SELECT max(id) FROM t))");
-        \\  db.execute("INSERT OR IGNORE INTO t (id) VALUES (?1)", ctx.id);
         \\  worker.update_all(ctx.id, {});
         \\  db.execute(sql, ctx.id);
         \\  db.execute(`UPDATE ${table} SET a = 1`, ctx.id);
@@ -448,6 +448,9 @@ test "rows: unsaid, refused at the call; a count not written out, at the count" 
         \\  db.execute('UPDATE a SET b = \'6\'');
         \\  db.execute(`
         \\    DELETE FROM a`);
+        \\  db.execute("INSERT OR IGNORE INTO t (id) VALUES (?1)", ctx.id);
+        \\  db.execute("INSERT INTO t (id) VALUES (1), (?1)", ctx.id);
+        \\  db.execute("INSERT INTO t (id) SELECT id FROM u");
         \\  db.execute("WITH gone AS (SELECT 1) DELETE FROM t WHERE id IN gone");
         \\  db.execute("\x55PDATE a SET b = 7");
         \\  return "ok";
@@ -465,6 +468,9 @@ test "rows: unsaid, refused at the call; a count not written out, at the count" 
         .{ .kind = .write_rows_unstated, .line = 12, .column = 3 },
         .{ .kind = .write_rows_unstated, .line = 14, .column = 3 },
         .{ .kind = .write_rows_unstated, .line = 15, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 16, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 17, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 18, .column = 3 },
     });
 }
 
@@ -603,8 +609,11 @@ test "sql: read in any quote, escapes decoded, against what its phase may run" {
         \\export function handle(ctx: HandleContext, db: WriteDb): string {
         \\  db.execute('SELECT 1');
         \\  db.execute(`REPLACE INTO t VALUES (1)`);
+        \\  db.execute("INSERT OR REPLACE INTO t VALUES (1)");
+        \\  ctx.write(['UPDATE OR REPLACE t SET a = 1']).expectRows(1);
         \\  db.execute("WITH x AS (SELECT 1) DELETE FROM t").expectRows("any");
         \\  db.execute("PRAGMA journal_mode = OFF");
+        \\  db.execute('\x52EPLACE INTO t VALUES (1)');
         \\  return "ok";
         \\}
         \\
@@ -613,7 +622,11 @@ test "sql: read in any quote, escapes decoded, against what its phase may run" {
         .{ .kind = .prefetch_sql_not_select, .line = 7, .column = 18 },
         .{ .kind = .sql_names_reserved_table, .line = 8, .column = 18 },
         .{ .kind = .handle_sql_not_write, .line = 14, .column = 15 },
-        .{ .kind = .handle_sql_not_write, .line = 17, .column = 15 },
+        .{ .kind = .write_replace, .line = 15, .column = 15 },
+        .{ .kind = .write_replace, .line = 16, .column = 15 },
+        .{ .kind = .write_replace, .line = 17, .column = 15 },
+        .{ .kind = .handle_sql_not_write, .line = 19, .column = 15 },
+        .{ .kind = .write_replace, .line = 20, .column = 15 },
     });
 }
 

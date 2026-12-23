@@ -4289,3 +4289,81 @@ test "commits: data_version sees another connection's commit after a query of on
         try std.testing.expectEqual(counter + 1, s.commits.written_at[0]);
     }
 }
+
+// What SQLite counts as a write's rows (`sqlite3_changes64`), the
+// number `.expectRows` is compared with (`WriteView.execute_raw`), for
+// each form of write the build reads (`write_rows_check`, in
+// `annotation_handle_checks.zig`, says why each form needs a count or
+// not, from these). Rows a trigger changes, rows a foreign key's
+// action changes and the rows REPLACE deletes are not counted.
+test "execute_raw: the rows SQLite counts, for each form of write" {
+    var s = try test_storage(
+        \\PRAGMA foreign_keys = ON;
+        \\CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER);
+        \\CREATE TABLE audit (id INTEGER);
+        \\CREATE TABLE child (id INTEGER, item INTEGER
+        \\    REFERENCES items (id) ON DELETE CASCADE);
+        \\CREATE TRIGGER audited AFTER INSERT ON items BEGIN
+        \\    INSERT INTO audit VALUES (new.id);
+        \\    INSERT INTO audit VALUES (new.id);
+        \\END;
+        \\INSERT INTO items VALUES (1, 'a', 0), (2, 'b', 0);
+        \\INSERT INTO child VALUES (1, 1), (2, 1);
+    );
+    defer s.deinit();
+
+    const cases = [_]struct { sql: []const u8, changed: i64 }{
+        // A plain INSERT of one row: 1, the trigger's two rows not counted.
+        .{ .sql = "INSERT INTO items VALUES (3, 'c', 0);", .changed = 1 },
+        // One that a constraint ignores: 0.
+        .{ .sql = "INSERT OR IGNORE INTO items VALUES (3, 'x', 0);", .changed = 0 },
+        // REPLACE of a row that collides with two (id 1, name 'b'): both
+        // deleted, one inserted, and SQLite counts 1. The cascade's two
+        // child rows are not counted either.
+        .{ .sql = "REPLACE INTO items VALUES (1, 'b', 0);", .changed = 1 },
+        .{ .sql = "INSERT OR REPLACE INTO items VALUES (1, 'z', 0);", .changed = 1 },
+        // An upsert that updates: 1; that does nothing: 0.
+        .{
+            .sql = "INSERT INTO items VALUES (1, 'y', 0) ON CONFLICT (id) DO UPDATE SET n = 5;",
+            .changed = 1,
+        },
+        .{ .sql = "INSERT INTO items VALUES (1, 'y', 0) ON CONFLICT DO NOTHING;", .changed = 0 },
+        // INSERT ... SELECT of no row: 0; of two: 2.
+        .{ .sql = "INSERT INTO audit SELECT id FROM items WHERE id > 100;", .changed = 0 },
+        .{ .sql = "INSERT INTO audit SELECT id FROM items WHERE id <= 3;", .changed = 2 },
+        // Several rows in one VALUES: each counted.
+        .{ .sql = "INSERT INTO audit VALUES (7), (8), (9);", .changed = 3 },
+        // DEFAULT VALUES: one row.
+        .{ .sql = "INSERT INTO audit DEFAULT VALUES;", .changed = 1 },
+        // A write that begins with WITH: its statement's rows.
+        .{
+            .sql = "WITH gone AS (SELECT 7 AS id) DELETE FROM audit " ++
+                "WHERE id IN (SELECT id FROM gone);",
+            .changed = 1,
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expect(s.execute_raw(case.sql, &.{}, 0));
+        try std.testing.expectEqual(case.changed, c.sqlite3_changes64(s.db));
+    }
+    // The REPLACE deleted the row named 'b' as well as replacing id 1,
+    // and the cascade took id 1's children: none of it was counted.
+    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM child"));
+    try std.testing.expectEqual(@as(i64, 2), test_count(&s, "SELECT count(*) FROM items"));
+
+    // A conflict clause in the schema changes what a plain INSERT does:
+    // ignored, 0 rows; replaced, 1 row counted and the row it replaced
+    // deleted without a word.
+    try std.testing.expect(s.execute_raw(
+        "CREATE TABLE tags (name TEXT UNIQUE ON CONFLICT IGNORE, " ++
+            "code TEXT UNIQUE ON CONFLICT REPLACE);",
+        &.{},
+        0,
+    ));
+    try std.testing.expect(s.execute_raw("INSERT INTO tags VALUES ('a', '1');", &.{}, 0));
+    try std.testing.expect(s.execute_raw("INSERT INTO tags VALUES ('a', '2');", &.{}, 0));
+    try std.testing.expectEqual(@as(i64, 0), c.sqlite3_changes64(s.db));
+    try std.testing.expect(s.execute_raw("INSERT INTO tags VALUES ('b', '1');", &.{}, 0));
+    try std.testing.expectEqual(@as(i64, 1), c.sqlite3_changes64(s.db));
+    try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM tags"));
+}
