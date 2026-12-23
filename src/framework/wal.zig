@@ -83,10 +83,15 @@
 //! *dispatch lifecycle observability*. Neither role makes the WAL
 //! a queue — the queue is reconstructed, not stored.
 //!
-//! **No fsync per entry.** The kernel flushes on its own schedule, and
-//! SQLite syncs at its checkpoints: after a machine failure either
-//! file may have lost its end. A process that dies loses nothing of
-//! either. See docs/internal/decision-wal-dispatch-crash.md.
+//! **A sync for a worker's entries only.** An entry that dispatches or
+//! resolves a dispatch in its transaction is synced before its COMMIT
+//! (`commit_prepared`), and the runs' ends (3, 5) once a tick
+//! (`ends_sync`); every other entry reaches the disk with the next sync
+//! or the kernel's writeback, as SQLite's commits do with its
+//! checkpoints. After a machine failure the file keeps its bytes up to
+//! a point at or past its last sync (`size_synced`). A process that
+//! dies loses nothing. See docs/internal/decision-wal-dispatch-crash.md,
+//! "Decision: exactly once through a machine failure".
 //!
 //! **Why not input replay?** TigerBeetle stores inputs because replay
 //! IS the replication protocol. We don't replicate. SQLite handles
@@ -109,6 +114,7 @@
 //! root entry. A start on two files that do not share it is refused.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const cs = @import("checksum.zig");
@@ -119,6 +125,41 @@ const revocations = @import("revocations.zig");
 
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.wal));
+
+/// Make what was written to `fd` durable: TigerBeetle's `fs_sync`
+/// (`io/darwin.zig`). Darwin's `fsync` does not flush past the
+/// drive's cache, and `F_FULLFSYNC` does. Where the file system does
+/// not take `F_FULLFSYNC` (some external and network ones) it falls
+/// back to `fsync`, as TigerBeetle and SQLite (`full_fsync`) both do:
+/// such a drive keeps what its cache keeps, which is a limit of the
+/// guarantee, not a failure of the sync
+/// (`decision-wal-dispatch-crash.md`, "Machine failure"). Linux's
+/// `fsync` reaches the drive, its cache flushed where the drive says
+/// it has one.
+pub fn fs_sync(fd: std.posix.fd_t) !void {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        _ = std.posix.fcntl(fd, std.posix.F.FULLFSYNC, 1) catch return fsync(fd);
+        return;
+    }
+    try fsync(fd);
+}
+
+/// `std.posix.fsync`, but a file that takes no sync is an error, not
+/// unreachable: a special file or some FUSE file system answers
+/// EINVAL, and what was written to it is not durable, as after a
+/// sync that failed. The log is then off (`Wal.sync`), or the start
+/// refuses it (`init`); neither is a reason to crash.
+fn fsync(fd: std.posix.fd_t) !void {
+    switch (std.posix.errno(std.posix.system.fsync(fd))) {
+        .SUCCESS => {},
+        .BADF => unreachable,
+        .INVAL, .ROFS => return error.SyncUnsupported,
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .DQUOT => return error.DiskQuota,
+        else => |err| return stdx.unexpected_errno("fsync", err),
+    }
+}
 
 /// The most bytes of an entry's body: what one handle wrote and
 /// dispatched, a sidecar's or a native handler's, and nothing else.
@@ -423,17 +464,34 @@ pub const Recovery = struct {
     /// The first entry moved, when the tail began with a worker entry
     /// whose transaction did not commit; 0 when it was unreadable.
     aside_op: u64 = 0,
+    /// Entries of the tail written back after the cut, and their
+    /// bytes: what runs came to, for dispatches the kept log made and
+    /// leaves unresolved (`tail_kept`). Their copies are in the set
+    /// aside file too.
+    tail_kept: u32 = 0,
+    tail_kept_bytes: u64 = 0,
 };
 
 /// Setting a tail aside, in the order it must happen: the copy is on
 /// disk under its final name before a byte of the log is given up.
 /// The order is data so that tests can stop after any step, as a
 /// crash would, and start again.
+///
+/// `log_rewrite` writes the tail's entries that are kept
+/// (`Recovery.tail_kept`) at the cut, over the tail's first bytes, and
+/// `log_truncate` cuts the log after them. Stopped between the two,
+/// the log holds the kept entries and then what is left of the old
+/// tail, which chains to nothing: the next start keeps the entries,
+/// and sets the rest aside. A machine failure before `log_sync` can
+/// leave the kept entries torn: the next start sets them aside too,
+/// and the dispatches they were about end `no_answer`, as before this
+/// step existed (never a second record).
 pub const SetAsideStep = enum {
     archive_write,
     archive_sync,
     archive_rename,
     directory_sync,
+    log_rewrite,
     log_truncate,
     log_sync,
 };
@@ -443,16 +501,19 @@ pub const set_aside_steps = [_]SetAsideStep{
     .archive_sync,
     .archive_rename,
     .directory_sync,
+    .log_rewrite,
     .log_truncate,
     .log_sync,
 };
 
 comptime {
-    // The log is cut only after the copy's bytes, its name and the
-    // directory entry of that name are synced.
+    // The log is written over, and cut, only after the copy's bytes,
+    // its name and the directory entry of that name are synced.
+    const rewrite = std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .log_rewrite).?;
     const cut = std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .log_truncate).?;
+    assert(rewrite < cut);
     for ([_]SetAsideStep{ .archive_write, .archive_sync, .archive_rename, .directory_sync }) |s| {
-        assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, s).? < cut);
+        assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, s).? < rewrite);
     }
     assert(std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_write).? <
         std.mem.indexOfScalar(SetAsideStep, &set_aside_steps, .archive_sync).?);
@@ -597,26 +658,58 @@ pub fn WalType(comptime Operation: type) type {
         /// entry, written or not: see `disabled`.
         op: u64,
         parent: u128,
-        /// A write to the file failed, and from then on nothing is
-        /// written to it by this process: the server runs on without
-        /// its log (owner, 2026-12-05; TigerBeetle stops here, and a
-        /// cluster carries on without the replica, which one server
-        /// cannot). Every entry still takes its place: `op` goes on
-        /// counting, because a dispatch is known by the place of its
-        /// entry, and two entries with one place would be two
-        /// dispatches with one identity. While it is set the server
+        /// A write to the file failed, or a sync of it did, and from
+        /// then on nothing is written to it by this process: the server
+        /// runs on without its log (owner, 2026-12-05; TigerBeetle
+        /// stops here, and a cluster carries on without the replica,
+        /// which one server cannot). Every entry still takes its place:
+        /// `op` goes on counting, because a dispatch is known by the
+        /// place of its entry, and two entries with one place would be
+        /// two dispatches with one identity. While it is set the server
         /// refuses a handle that dispatches (`dispatches_have_log` in
         /// `server.zig`): the only entry past `op_unwritten_first` that
-        /// dispatches is the one at it, whose write failed.
+        /// dispatches is the last of them, whose write or sync failed
+        /// (every other entry that dispatches was synced before its
+        /// COMMIT, `commit_prepared`).
         ///
-        /// The file ends before `op_unwritten_first`. What that costs
-        /// is in `decision-wal-dispatch-crash.md`.
+        /// What the file holds from `op_unwritten_first` on is not
+        /// known to outlast a machine failure: nothing when a write
+        /// failed, and what a failed sync left in doubt (after a
+        /// failed `fsync` the kernel may have dropped the pages it
+        /// could not write; a second `fsync` can report success for
+        /// them, so none is tried). What that costs is in
+        /// `decision-wal-dispatch-crash.md`.
         disabled: bool,
-        /// The place of the first entry that was not written; 0 while
-        /// the log is being written.
+        /// The place of the first entry the file is not known to hold
+        /// durably: not written, or written after the last sync that
+        /// succeeded, when a sync failed. 0 while the log is being
+        /// written.
         op_unwritten_first: u64,
-        /// How many entries took a place and were not written.
+        /// How many entries took a place from `op_unwritten_first` on.
         entries_unwritten: u64,
+
+        /// The file's length, as this process has written it: what the
+        /// start kept, and every entry written since.
+        size: u64,
+        /// The bytes of the file known to be on disk: through the last
+        /// sync that succeeded (`sync`). A machine failure can take
+        /// what lies past it, and nothing before it.
+        size_synced: u64,
+        /// The place after the last entry the file holds durably: `op`
+        /// as it was at the last sync that succeeded.
+        op_synced: u64,
+        /// An entry of no transaction (3 or 5: how a run ended) was
+        /// written since the last sync: `ends_sync` syncs it at the end
+        /// of the server's tick. A run's end is the one record of what
+        /// its worker did outside (what it named, the charge's id), so
+        /// a machine failure must not take one the server learned in a
+        /// tick that has ended.
+        sync_wanted: bool,
+        /// Syncs this process made of the file after its start: one for
+        /// each entry of a worker's (`commit_prepared`), and one for the
+        /// runs' ends of each call into the server that took some
+        /// (`ends_sync`). None for any other entry.
+        syncs: u64,
 
         /// What this start found in the file (`Recovery`).
         recovery: Recovery,
@@ -627,6 +720,9 @@ pub fn WalType(comptime Operation: type) type {
         /// its COMMIT has not returned. 0 when there is none. No other
         /// entry is appended until it has (`transaction_committed`).
         op_uncommitted: u64,
+        /// That entry dispatches or completes a worker: it was synced
+        /// before its COMMIT (`commit_prepared`).
+        op_uncommitted_worker: bool,
 
         /// An assembled entry: its place, and the checksum the marker
         /// is given (0 while the log takes no writes).
@@ -700,6 +796,9 @@ pub fn WalType(comptime Operation: type) type {
             op: u64,
             parent: u128,
             recovery: Recovery,
+            /// The file's length once the start is done with it, all
+            /// of it synced.
+            size: u64,
         };
 
         /// Nothing was changed by a start that ends in one of these.
@@ -852,6 +951,18 @@ pub fn WalType(comptime Operation: type) type {
                 @panic("wal: failed to open file");
             };
 
+            // Synced before it is read, as TigerBeetle syncs its data
+            // file at open (`io/linux.zig`, `open_data_file`): a process
+            // that died left its last writes in the kernel's cache, and
+            // a start must not decide on bytes that a machine failure
+            // can still take.
+            fs_sync(fd) catch |err| {
+                log.err("{s}: the log could not be synced before it is read ({})", .{
+                    path,
+                    err,
+                });
+                @panic("wal: failed to sync the log at open");
+            };
             const stat = std.posix.fstat(fd) catch |err| {
                 log.err("fstat failed: {}", .{err});
                 @panic("wal: failed to stat file");
@@ -873,9 +984,15 @@ pub fn WalType(comptime Operation: type) type {
                 .disabled = false,
                 .op_unwritten_first = 0,
                 .entries_unwritten = 0,
+                .size = result.size,
+                .size_synced = result.size,
+                .op_synced = result.op,
+                .sync_wanted = false,
+                .syncs = 0,
                 .recovery = result.recovery,
                 .prepared = null,
                 .op_uncommitted = 0,
+                .op_uncommitted_worker = false,
             };
             wal.invariants();
             return wal;
@@ -922,7 +1039,7 @@ pub fn WalType(comptime Operation: type) type {
                 log.err("root write failed: {}", .{err});
                 @panic("wal: failed to write root entry");
             };
-            std.posix.fsync(fd) catch |err| {
+            fs_sync(fd) catch |err| {
                 log.err("root sync failed: {}", .{err});
                 @panic("wal: failed to sync root entry");
             };
@@ -944,6 +1061,7 @@ pub fn WalType(comptime Operation: type) type {
                 .op = identity.marker_op + 1,
                 .parent = root.header.checksum,
                 .recovery = recovery,
+                .size = @sizeOf(RootEntry),
             };
         }
 
@@ -1026,7 +1144,14 @@ pub fn WalType(comptime Operation: type) type {
                 return error.LineageMismatch;
             }
 
-            const scan = scan_entries(read_fd, file_size, pending, .{
+            // The kept entries' dispatches decide which of the tail's
+            // entries are kept (`tail_kept`): read into an index even
+            // when the caller wants none.
+            const index = pending orelse index: {
+                recovery_index = .{};
+                break :index &recovery_index;
+            };
+            const scan = scan_entries(read_fd, file_size, index, .{
                 .op = identity.marker_op,
                 .checksum = identity.marker_checksum,
             });
@@ -1041,13 +1166,15 @@ pub fn WalType(comptime Operation: type) type {
                     "changed", .{ path, identity.marker_op });
                 return error.HistoryMismatch;
             }
-            return recover_finish(path, file_size, identity, &scan);
+            return recover_finish(path, read_fd, file_size, index, identity, &scan);
         }
 
         /// Steps 4 to 6 of `recover`.
         fn recover_finish(
             path: [:0]const u8,
+            read_fd: std.posix.fd_t,
             file_size: u64,
+            index: *PendingIndex,
             identity: Identity,
             scan: *const Scan,
         ) InitError!RecoveryResult {
@@ -1060,18 +1187,183 @@ pub fn WalType(comptime Operation: type) type {
                 .gap_ops = scan.gap_ops,
                 .resolves_unmatched = scan.resolves_unmatched,
             };
+            const op_last_kept = @max(scan.op_last, identity.marker_op);
+            var kept: TailKept = .{
+                .bytes = 0,
+                .entries = 0,
+                .op_last = op_last_kept,
+                .checksum_last = scan.checksum_last,
+            };
             if (scan.end < file_size) {
-                try set_aside(path, scan.end, file_size, set_aside_steps.len);
+                // Only behind a worker entry that did not commit can
+                // the tail hold whole entries of this chain.
+                if (scan.uncommitted_op != 0) {
+                    kept = tail_kept(read_fd, file_size, index, scan, op_last_kept);
+                }
+                try set_aside(
+                    path,
+                    scan.end,
+                    file_size,
+                    tail_kept_buffer[0..kept.bytes],
+                    set_aside_steps.len,
+                );
                 recovery.aside_bytes = file_size - scan.end;
                 recovery.aside_op = scan.uncommitted_op;
+                recovery.tail_kept = kept.entries;
+                recovery.tail_kept_bytes = kept.bytes;
+                recovery.entries += kept.entries;
             }
             if (identity.marker_op > 0 and !scan.marker_found) {
                 recovery.marker_missing = true;
                 marker_missing_report(identity.marker_op, scan.op_last);
             }
-            const op_last = @max(scan.op_last, identity.marker_op);
-            log.info("recovered: entries={d} next_op={d}", .{ scan.entries, op_last + 1 });
-            return .{ .op = op_last + 1, .parent = scan.checksum_last, .recovery = recovery };
+            log.info("recovered: entries={d} next_op={d}", .{ recovery.entries, kept.op_last + 1 });
+            return .{
+                .op = kept.op_last + 1,
+                .parent = kept.checksum_last,
+                .recovery = recovery,
+                .size = scan.end + kept.bytes,
+            };
+        }
+
+        /// What of a tail is written back after the cut: its entries
+        /// of no transaction (kinds 2, 3 and 5: a run named none, how
+        /// a run ended) about dispatches the kept log made and leaves
+        /// unresolved, each one renumbered and chained after the kept
+        /// entries (`tail_kept_buffer`).
+        const TailKept = struct {
+            bytes: usize,
+            entries: u32,
+            op_last: u64,
+            checksum_last: u128,
+        };
+
+        /// The most entries a tail gives back: one for each dispatch
+        /// the index can hold, its last word (its resolution, else its
+        /// last end), of at most a `run_ended` entry's size.
+        const tail_kept_entry_max: usize = @sizeOf(EntryHeader) + RunEnded.size_max;
+        const tail_kept_max = @as(usize, constants.pending_dispatches_max) * tail_kept_entry_max;
+
+        /// The entries `tail_kept` gives back, as they are written at
+        /// the cut (`set_aside`): 32 × 4,214 = 134,848 bytes, static.
+        var tail_kept_buffer: [tail_kept_max]u8 = undefined;
+
+        /// The index `recover` reads the kept entries into when its
+        /// caller asks for none.
+        var recovery_index: PendingIndex = .{};
+
+        /// The tail begins with a worker entry whose transaction is
+        /// not in the database (`scan.uncommitted_op`): the database
+        /// lost it, or the process died at its COMMIT. Every
+        /// transaction's entry after it was lost with it (the database
+        /// keeps a prefix of its commits). An entry of no transaction
+        /// is not: a run named none (3), how a run ended (5), a
+        /// dispatch that came to nothing (2, written by version 4) say
+        /// what happened outside the database, and a machine failure
+        /// that took the transaction left them true. Those about a
+        /// dispatch the kept entries made and leave unresolved are
+        /// applied to `index` and kept: the last of each dispatch (its
+        /// resolution, which ends it; else its last end, which a later
+        /// end of a run supersedes, `end_recovered`), in the order they
+        /// were written, renumbered from `op_last + 1`, chained after
+        /// the kept entries, into `tail_kept_buffer`. Without this, a
+        /// run that named its operation, after a machine failure that
+        /// took a later transaction, ended `no_answer` and its failure
+        /// operation ran: a false record of a failure. The rest of the
+        /// tail, the dispatches its transactions made among it, goes
+        /// aside as before. Reads only.
+        fn tail_kept(
+            read_fd: std.posix.fd_t,
+            file_size: u64,
+            index: *PendingIndex,
+            scan: *const Scan,
+            op_last: u64,
+        ) TailKept {
+            assert(scan.uncommitted_op != 0);
+            assert(scan.end < file_size);
+            const Chosen = struct { id: pd.DispatchId, offset: u64, len: u32 };
+            var chosen: [constants.pending_dispatches_max]Chosen = undefined;
+            var chosen_count: usize = 0;
+
+            var offset = scan.end;
+            var parent = scan.checksum_last;
+            var op_previous = scan.op_last;
+            // Bounded by the file: every entry moves `offset` on.
+            while (offset < file_size) {
+                const hdr = entry_read(read_fd, offset, file_size) orelse break;
+                if (hdr.parent != parent) break;
+                if (hdr.op <= op_previous) break;
+                const flags = @intFromEnum(hdr.entry_flags);
+                if (!entry_kind_known(hdr.version, flags)) break;
+                if (offset == scan.end) assert(hdr.op == scan.uncommitted_op);
+                parent = hdr.checksum;
+                op_previous = hdr.op;
+                const entry_offset = offset;
+                offset += hdr.entry_len;
+
+                const of_no_transaction = flags == @intFromEnum(EntryFlags.dead_dispatch) or
+                    flags == @intFromEnum(EntryFlags.run_named_none) or
+                    flags == @intFromEnum(EntryFlags.run_ended);
+                if (!of_no_transaction) continue;
+                if (hdr.entry_len > tail_kept_entry_max) continue;
+                const completes = recover_completes(hdr) orelse continue;
+                // A dispatch of the tail's own transactions, which never
+                // were, or one resolved already.
+                if (index.find(completes) == null) continue;
+                if (!recover_dispatches(index, hdr, recovery_buffer[0..hdr.entry_len])) continue;
+
+                const at = for (chosen[0..chosen_count], 0..) |*kept, at| {
+                    if (kept.id.eql(completes)) break at;
+                } else at: {
+                    assert(chosen_count < chosen.len);
+                    chosen_count += 1;
+                    break :at chosen_count - 1;
+                };
+                chosen[at] = .{ .id = completes, .offset = entry_offset, .len = hdr.entry_len };
+            }
+
+            std.mem.sort(Chosen, chosen[0..chosen_count], {}, struct {
+                fn less(_: void, a: Chosen, b: Chosen) bool {
+                    return a.offset < b.offset;
+                }
+            }.less);
+            var kept: TailKept = .{
+                .bytes = 0,
+                .entries = 0,
+                .op_last = op_last,
+                .checksum_last = scan.checksum_last,
+            };
+            for (chosen[0..chosen_count]) |entry| {
+                const bytes = tail_kept_buffer[kept.bytes..][0..entry.len];
+                const read = std.posix.pread(read_fd, bytes, entry.offset) catch unreachable;
+                // Read whole a moment ago, and the file is not written
+                // between.
+                assert(read == entry.len);
+                // Entries are not aligned in the buffer: the header is
+                // copied out, changed, and copied back.
+                var hdr = std.mem.bytesToValue(EntryHeader, bytes[0..@sizeOf(EntryHeader)]);
+                hdr.op = kept.op_last + 1;
+                hdr.parent = kept.checksum_last;
+                const header_bytes = bytes[0..@sizeOf(EntryHeader)];
+                stdx.copy_disjoint(.exact, u8, header_bytes, std.mem.asBytes(&hdr));
+                const checksum_offset = @offsetOf(EntryHeader, "checksum") + @sizeOf(u128);
+                hdr.checksum = cs.checksum(bytes[checksum_offset..]);
+                assert(hdr.checksum != 0);
+                stdx.copy_disjoint(
+                    .exact,
+                    u8,
+                    bytes[@offsetOf(EntryHeader, "checksum")..][0..@sizeOf(u128)],
+                    std.mem.asBytes(&hdr.checksum),
+                );
+                assert(hdr.valid_checksum(bytes));
+                assert(!hdr.worker_related());
+                kept.op_last = hdr.op;
+                kept.checksum_last = hdr.checksum;
+                kept.bytes += entry.len;
+                kept.entries += 1;
+            }
+            assert(kept.bytes <= file_size - scan.end);
+            return kept;
         }
 
         fn marker_missing_report(marker_op: u64, op_last: u64) void {
@@ -1327,10 +1619,12 @@ pub fn WalType(comptime Operation: type) type {
             path: [:0]const u8,
             offset: u64,
             file_size: u64,
+            kept: []const u8,
             steps_count: usize,
         ) error{SetAsideFailed}!void {
             assert(offset >= @sizeOf(RootEntry));
             assert(offset < file_size);
+            assert(kept.len <= file_size - offset);
             assert(steps_count <= set_aside_steps.len);
             const read_fd = std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0) catch {
                 return error.SetAsideFailed;
@@ -1352,7 +1646,8 @@ pub fn WalType(comptime Operation: type) type {
                     .archive_sync => file_sync(temp),
                     .archive_rename => std.posix.rename(temp, final),
                     .directory_sync => directory_sync(path),
-                    .log_truncate => log_truncate(path, offset),
+                    .log_rewrite => log_rewrite(path, offset, kept),
+                    .log_truncate => log_truncate(path, offset + kept.len),
                     .log_sync => file_sync(path),
                 };
                 result catch |err| {
@@ -1369,11 +1664,28 @@ pub fn WalType(comptime Operation: type) type {
             if (steps_count == set_aside_steps.len) {
                 log.mark.warn("set aside {d} bytes of the log, from byte {d}, to {s}: a " ++
                     "worker entry whose transaction is not in the database and what " ++
-                    "followed it, or an unreadable end. Kept for reading; no start reads it", .{
+                    "followed it, or an unreadable end. Kept for reading; no start reads it. " ++
+                    "Of it, {d} bytes are kept in the log too: how runs of dispatches the " ++
+                    "log holds ended", .{
                     file_size - offset,
                     offset,
                     final,
+                    kept.len,
                 });
+            }
+        }
+
+        /// Write the kept entries at the cut, over the tail.
+        fn log_rewrite(path: [:0]const u8, offset: u64, kept: []const u8) !void {
+            if (kept.len == 0) return;
+            const fd = try std.posix.open(path, .{ .ACCMODE = .WRONLY }, 0);
+            defer std.posix.close(fd);
+
+            var written: usize = 0;
+            while (written < kept.len) {
+                const n = try std.posix.pwrite(fd, kept[written..], offset + written);
+                if (n == 0) return error.WroteNothing;
+                written += n;
             }
         }
 
@@ -1411,7 +1723,7 @@ pub fn WalType(comptime Operation: type) type {
             const fd = try std.posix.open(path, .{ .ACCMODE = .RDONLY }, 0);
             defer std.posix.close(fd);
 
-            try std.posix.fsync(fd);
+            try fs_sync(fd);
         }
 
         /// Sync the directory `path` is in: what makes a new name, or
@@ -1421,7 +1733,7 @@ pub fn WalType(comptime Operation: type) type {
             const fd = try std.posix.open(directory, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
             defer std.posix.close(fd);
 
-            try std.posix.fsync(fd);
+            try fs_sync(fd);
         }
 
         /// Update the pending index from one entry: a normal entry adds
@@ -1708,7 +2020,16 @@ pub fn WalType(comptime Operation: type) type {
         ///    moves the marker to its own place, in the transaction
         ///    (`Storage.log_marker_advance`). Any other entry does not
         ///    touch the database.
-        /// 2. The entry is written to the file.
+        /// 2. The entry is written to the file. One that dispatches or
+        ///    completes a worker is synced, with everything before it:
+        ///    after a machine failure the database may hold its
+        ///    transaction only if the log holds its entry. Without the
+        ///    sync, a dispatch the database committed could be lost
+        ///    from the log and never run nor end, and an operation that
+        ///    resolved a dispatch could be lost from it and its
+        ///    dispatch end again: a second record of one failure. Any
+        ///    other entry is not synced: its writes are in the
+        ///    database, which is their record.
         /// 3. The caller commits, and says so (`transaction_committed`).
         ///
         /// `marker_refused`: the marker could not be written. Nothing
@@ -1743,8 +2064,67 @@ pub fn WalType(comptime Operation: type) type {
                 assert(wal.op_unwritten_first == prepared.op);
                 return .log_off;
             }
+            if (prepared.worker and !wal.sync()) {
+                // Its sync failed: whether it is on the disk is not known,
+                // and it is rolled back as if its write had failed. A
+                // copy the kernel still holds is past the marker at the
+                // next start, and set aside.
+                assert(wal.disabled);
+                assert(wal.op_unwritten_first <= prepared.op);
+                assert(wal.op == prepared.op + 1);
+                return .log_off;
+            }
+            if (prepared.worker) assert(wal.op_synced == wal.op);
             wal.op_uncommitted = prepared.op;
+            wal.op_uncommitted_worker = prepared.worker;
             return .written;
+        }
+
+        /// Sync the file: every byte written so far is on the disk
+        /// when it returns true. False when the sync failed: the log
+        /// is off from then on (`disabled`), the entries since the last
+        /// sync that succeeded in doubt (`op_unwritten_first`).
+        ///
+        /// It blocks the event loop, as every write to the log does
+        /// (`write_all`): the server makes it only for a worker's
+        /// entries (`commit_prepared`, `ends_sync`), never for an
+        /// ordinary request's.
+        fn sync(wal: *Wal) bool {
+            assert(!wal.disabled);
+            assert(wal.prepared == null);
+            assert(wal.size_synced <= wal.size);
+            assert(wal.op_synced <= wal.op);
+            fs_sync(wal.fd) catch |err| {
+                log.mark.warn("sync failed ({}) at op {d}: the server keeps running without " ++
+                    "its log, as after a write that failed, and the entries from op {d} on are " ++
+                    "not known to be on the disk", .{ err, wal.op, wal.op_synced });
+                assert(wal.op > wal.op_synced);
+                wal.disabled = true;
+                wal.sync_wanted = false;
+                wal.op_unwritten_first = wal.op_synced;
+                wal.entries_unwritten = wal.op - wal.op_synced;
+                return false;
+            };
+            wal.size_synced = wal.size;
+            wal.op_synced = wal.op;
+            wal.sync_wanted = false;
+            wal.syncs += 1;
+            return true;
+        }
+
+        /// Sync the runs' ends written since the last sync (entries 3
+        /// and 5, `sync_wanted`), all of them at once: the server calls
+        /// it at the end of each tick (`Workers.ends_sync`), so that an
+        /// end is on the disk within a tick of the server learning it.
+        /// A worker's transaction in between synced them already
+        /// (`commit_prepared`), and none is made.
+        pub fn ends_sync(wal: *Wal) void {
+            assert(wal.prepared == null);
+            assert(wal.op_uncommitted == 0);
+            if (!wal.sync_wanted) return;
+            assert(!wal.disabled);
+            _ = wal.sync();
+            assert(!wal.sync_wanted);
         }
 
         pub const CommitPrepared = enum { written, marker_refused, log_off };
@@ -1756,7 +2136,15 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.prepared == null);
             stdx.maybe(wal.op_uncommitted == 0);
             if (wal.op_uncommitted != 0) assert(wal.op_uncommitted == wal.op - 1);
+            // Pair with `commit_prepared`: a worker's entry was on the
+            // disk before its COMMIT, and nothing was written since.
+            if (wal.op_uncommitted_worker) {
+                assert(wal.op_uncommitted != 0);
+                assert(wal.op_synced == wal.op);
+                assert(wal.size_synced == wal.size);
+            }
             wal.op_uncommitted = 0;
+            wal.op_uncommitted_worker = false;
         }
 
         /// A transaction is rolled back only before its entry is
@@ -1765,6 +2153,7 @@ pub fn WalType(comptime Operation: type) type {
         pub fn transaction_rolled_back(wal: *const Wal) void {
             assert(wal.prepared == null);
             assert(wal.op_uncommitted == 0);
+            assert(!wal.op_uncommitted_worker);
         }
 
         /// Append the entry that ends a dispatch outside a transaction:
@@ -1800,6 +2189,8 @@ pub fn WalType(comptime Operation: type) type {
             wal.entry_prepare(&hdr, "", "", null, buf);
             assert(!wal.prepared.?.worker);
             wal.entry_write(buf);
+            // Synced before the server goes back to its loop (`ends_sync`).
+            if (!wal.disabled) wal.sync_wanted = true;
         }
 
         /// Append the entry that says how the run of a dispatch ended
@@ -1838,6 +2229,8 @@ pub fn WalType(comptime Operation: type) type {
             wal.entry_prepare(&hdr, body[0..body_len], "", null, buf);
             assert(!wal.prepared.?.worker);
             wal.entry_write(buf);
+            // Synced before the server goes back to its loop (`ends_sync`).
+            if (!wal.disabled) wal.sync_wanted = true;
         }
 
         /// Shared entry assembly: header + body sections → checksum.
@@ -1961,6 +2354,7 @@ pub fn WalType(comptime Operation: type) type {
                     wal.op,
                 });
                 wal.disabled = true;
+                wal.sync_wanted = false;
                 wal.op_unwritten_first = wal.op;
                 wal.entry_unwritten();
                 return;
@@ -1968,6 +2362,7 @@ pub fn WalType(comptime Operation: type) type {
 
             wal.parent = prepared.checksum;
             wal.op += 1;
+            wal.size += prepared.entry_len;
         }
 
         /// An entry that is not written takes its place all the same.
@@ -1985,6 +2380,15 @@ pub fn WalType(comptime Operation: type) type {
             assert(wal.parent != 0);
             if (wal.prepared) |prepared| assert(prepared.op == wal.op);
             if (wal.op_uncommitted != 0) assert(wal.op_uncommitted == wal.op - 1);
+            if (wal.op_uncommitted_worker) assert(wal.op_uncommitted != 0);
+            assert(wal.size >= @sizeOf(RootEntry));
+            assert(wal.size_synced <= wal.size);
+            assert(wal.op_synced <= wal.op);
+            if (wal.op_synced == wal.op) assert(wal.size_synced == wal.size);
+            if (wal.sync_wanted) {
+                assert(!wal.disabled);
+                assert(wal.op_synced < wal.op);
+            }
             if (wal.disabled) {
                 assert(wal.op_unwritten_first > 0);
                 assert(wal.entries_unwritten > 0);

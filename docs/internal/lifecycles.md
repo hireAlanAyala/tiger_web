@@ -150,10 +150,15 @@ the server does runs it again; what is sent again is the operation
 that records its end, a database change through prefetch and handle,
 until it commits; and exactly one of the operations submitted for a
 dispatch commits, exactly once, across deaths of the request process
-and of the server, and while the log takes no writes (worker work then
-waits for the restart). A machine that loses power can lose the log's
-end while the database keeps its write: then the failure can be
-recorded twice (`decision-wal-dispatch-crash.md`).
+and of the server, while the log takes no writes (worker work then
+waits for the restart), and across a machine's failure (power, kernel,
+VM host): a worker's entry is synced before its transaction's COMMIT,
+SQLite's journal before a run's CALL, and the runs' ends at the end of
+each tick; a start keeps the ends that came after a transaction the
+database lost (`decision-wal-dispatch-crash.md`, "Decision: exactly
+once through a machine failure"). A run that was out, or whose end the
+server had for less than a tick, when the machine failed ends
+`"no_answer"`, once, whatever it did outside.
 
 A dispatch the log holds unresolved at start ends as the log says: as
 its entry 5 has it, or `"no_answer"` when its run had none (it was cut

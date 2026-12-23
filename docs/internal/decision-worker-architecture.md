@@ -193,8 +193,12 @@ is the handle's check of the row's state
 (`payment_status = 'charging'`): it holds when the failure operation
 runs after a named one whose record a machine failure lost.
 
-**Crash can lose dispatches.** No fsync. The application recovers
-orphans via schema-level checks. See `decision-wal-dispatch-crash.md`.
+**A machine failure loses no dispatch that ran** (since 2026-12-23).
+A worker's entries are synced before their COMMITs, SQLite's journal
+before a run's CALL, and the runs' ends each tick; a dispatching request
+whose run had not started can still be lost with its transaction. See
+`decision-wal-dispatch-crash.md`, "Decision: exactly once through a
+machine failure".
 
 **`entry_flags` as parallel discriminator.** The WAL header uses
 `entry_flags` alongside `operation`: `normal`; three kinds that

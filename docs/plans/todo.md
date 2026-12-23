@@ -831,11 +831,13 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   its window may be reading the cache. Trim only before any build
   starts, or under a lock.
 - [ ] **A stated durability contract before anyone is told to run
-  this in production**: neither file is synced, so a machine failure
-  can lose acknowledged writes, and a worker's effect can outlive the
-  transaction that ordered it. Decide what is promised and say it in
-  the guide. The restore of a log beside a newer database is modelled
-  and its fix designed, not built.
+  this in production**: worker work is now synced, and exactly once
+  through a machine failure (2026-12-23,
+  `decision-wal-dispatch-crash.md`). A plain mutation is not: SQLite
+  runs `synchronous=NORMAL`, so a machine failure can lose its
+  acknowledged write. Decide what is promised for it and say it in the
+  guide. The restore of a log beside a newer database is modelled and
+  its fix designed, not built.
 - [ ] **A way to stop a server for a deploy** (the chat): the server
   is killed today. With live connections a deploy cuts every stream.
   Decide what a stop does (no new work, finish what is in flight).

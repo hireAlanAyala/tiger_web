@@ -39,6 +39,11 @@
 //! - the next submitted operation dispatches a worker of its own;
 //! - the server restarts from its log (at a rate drawn per seed), or
 //!   dies at its next COMMIT, or right after a run's end is recorded;
+//! - the machine fails, between two ticks or at a COMMIT (`machine_fail`):
+//!   each file keeps what a machine failure may leave of it, and the
+//!   model is rebuilt from what the next start recovered, checked against
+//!   what it knew (no work lost, no run whose dispatch is gone, every end
+//!   the server had synced kept);
 //! - the log stops taking writes (a failed write), and the server is
 //!   restarted some steps later;
 //! - the request process's mood changes: its submitted operations
@@ -80,8 +85,8 @@
 //! - I5: exactly once in the database: each dispatch resolved by its
 //!   failure operation has exactly one row of its failure, and one
 //!   entry 4; one resolved otherwise has none; and there are no other
-//!   rows. Process deaths, restarts, deaths at COMMIT and the log off
-//!   included; a machine's failure is not (`decision-wal-dispatch-crash.md`).
+//!   rows. Process deaths, restarts, deaths at COMMIT, the log off and
+//!   machine failures included (`decision-wal-dispatch-crash.md`).
 //! - I6: the `named` a failure operation is given is what the run named,
 //!   its operation, its id and its data, byte for byte.
 //! - I7, I8: a worker process has at most one entry that is not free,
@@ -139,6 +144,13 @@ const failure_rows_sql = "SELECT count(*) AS n FROM worker_failures_seen " ++
     "WHERE json_extract(body, '$.data.post') = ?1 AND json_extract(body, '$.data.i') = ?2;";
 const Count = struct { n: i64 };
 
+/// A row every mutation's handle writes in the seeds that ask for it
+/// (`Env.rows_written`): a request that dispatches nothing is then an
+/// entry of its own in the log, which is not synced (only a worker's
+/// are), and a machine failure can take it.
+const rows_table = "CREATE TABLE fuzz_rows (n INTEGER);";
+const row_plain = "INSERT INTO fuzz_rows (n) VALUES (1);";
+
 /// The row the `write_fails` mood writes, inserted at the start: every
 /// write of it fails.
 const row_taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('t', 'x', 1);";
@@ -175,14 +187,17 @@ const Action = enum {
     /// The request process is replaced by one with other code.
     deploy,
     submitted_dispatches,
-    /// The next COMMIT is where the server dies.
-    dies_at_commit,
     /// From the next write on, the log takes none (a full disk).
     log_breaks,
     idle,
 };
 
 const DispatchCount = enum { none, one, two };
+
+/// What ends the server's process at random (`Env.crash_ratio`): it dies
+/// at its next COMMIT; the machine fails now, between two ticks; the
+/// machine fails at the next COMMIT, in the middle of a tick.
+const Crash = enum { process_at_commit, machine, machine_at_commit };
 
 const QueryCount = enum { zero, few, many, at_most, past_most };
 
@@ -201,6 +216,7 @@ const Weights = struct {
     run_end: PRNG.EnumWeightsType(RunEnd),
     stop_answer: PRNG.EnumWeightsType(StopAnswer),
     mood: PRNG.EnumWeightsType(Mood),
+    crash: PRNG.EnumWeightsType(Crash),
 
     /// Drawn per seed, then bounded so that every seed reaches commits,
     /// stops and kills: a floor under what the coverage needs, a cap on
@@ -222,6 +238,7 @@ const Weights = struct {
             .run_end = fuzz.random_enum_weights(prng, RunEnd),
             .stop_answer = fuzz.random_enum_weights(prng, StopAnswer),
             .mood = fuzz.random_enum_weights(prng, Mood),
+            .crash = fuzz.random_enum_weights(prng, Crash),
         };
         weights.action.request = @max(weights.action.request, 50);
         weights.action.workers_connect = @max(weights.action.workers_connect, 10);
@@ -230,7 +247,6 @@ const Weights = struct {
         weights.action.worker_socket_breaks = 1;
         weights.action.request_process_dies = @max(@min(weights.action.request_process_dies, 5), 1);
         weights.action.deploy = @max(@min(weights.action.deploy, 2), 1);
-        weights.action.dies_at_commit = @min(weights.action.dies_at_commit, 2);
         // Each costs a restart some steps later: rare.
         weights.action.log_breaks = @min(weights.action.log_breaks, 1);
         weights.action.submitted_dispatches = @min(weights.action.submitted_dispatches, 20);
@@ -249,6 +265,10 @@ const Weights = struct {
         weights.mood.handle_throws = @max(weights.mood.handle_throws, 50);
         weights.mood.silent = @min(weights.mood.silent, 5);
         weights.mood.cut_short = @min(weights.mood.cut_short, 10);
+        // Every kind in every seed: the coverage asks for machine failures.
+        weights.crash.process_at_commit = @max(weights.crash.process_at_commit, 1);
+        weights.crash.machine = @max(weights.crash.machine, 1);
+        weights.crash.machine_at_commit = @max(weights.crash.machine_at_commit, 1);
         return weights;
     }
 };
@@ -283,12 +303,39 @@ const Dispatch = struct {
     end: ?pd.PendingDispatch.End = null,
     /// The end the log holds for it (entry 5), which a restart keeps.
     end_logged: ?pd.PendingDispatch.End = null,
+    /// Every end the log took for it (entries 5), each with where its
+    /// entry ends in the file: a machine failure keeps every one the
+    /// server synced (`Env.log_safe`).
+    ends: [ends_max]LoggedEnd = undefined,
+    ends_count: u8 = 0,
     /// Submissions seen, by any server.
     submitted_named: u32 = 0,
     submitted_failure: u32 = 0,
     /// A pipeline slot serves it now (I4): which, by its reference, and
     /// what the dispatch was when it was taken.
     submission: ?Submission = null,
+};
+
+/// Its first end, its named operation failing for good, and the end a
+/// start gives one whose end a machine failure took.
+const ends_max = 3;
+
+const LoggedEnd = struct {
+    end: pd.PendingDispatch.End,
+    /// Where its entry ends in the log; 0 once it is known to be on the
+    /// disk (read back after a machine failure).
+    offset: u64,
+};
+
+/// A dispatch the log resolved, as it was when its terminal entry was
+/// read: a machine failure can take the entry (with the transaction of
+/// a submitted operation the database lost), and the dispatch is then
+/// unresolved again.
+const Resolved = struct {
+    dispatch: Dispatch,
+    flags: wal.EntryFlags,
+    /// Where its terminal entry ends in the log; 0 once on the disk.
+    offset: u64,
 };
 
 const Submission = struct {
@@ -362,6 +409,20 @@ const Stats = struct {
     released_unseen: u64 = 0,
     deaths_at_commit: u64 = 0,
     log_offs: u64 = 0,
+    /// Machine failures, at a COMMIT among them; what they took.
+    machine_failures: u64 = 0,
+    machine_failures_at_commit: u64 = 0,
+    /// The database went back to its copy at a sync or a COMMIT since.
+    database_rolled_back: u64 = 0,
+    /// The log lost bytes past its last sync.
+    log_cut: u64 = 0,
+    /// Starts that kept entries of a tail they set aside (`Wal.tail_kept`).
+    tails_kept: u64 = 0,
+    /// Dispatches a machine failure took before their run, and ends of
+    /// runs and resolutions it took in the tick it struck.
+    dispatches_lost: u64 = 0,
+    resolutions_lost: u64 = 0,
+    ends_lost: u64 = 0,
 };
 
 const Env = struct {
@@ -373,6 +434,15 @@ const Env = struct {
     /// How often a process acts when it may: at once, or now and then.
     pace: PRNG.Ratio,
     restart_ratio: PRNG.Ratio,
+    /// How often the server's process or its machine ends at random.
+    crash_ratio: PRNG.Ratio,
+    /// The death armed at the next COMMIT is the machine's.
+    machine_at_death: bool,
+    /// A step at which the machine fails whatever the ratio drew, so
+    /// that every seed long enough for the coverage has one.
+    machine_fail_step: u64,
+    /// Every mutation's handle writes a row (`row_plain`).
+    rows_written: bool,
     mood: Mood,
     /// The end: nothing more is asked, and every process answers.
     draining: bool,
@@ -406,6 +476,11 @@ const Env = struct {
     log_off_restart_step: ?u64,
     /// The log took no writes as the last tick ended.
     log_was_off: bool,
+    /// A place in the pending index came free since the last look: a
+    /// dispatch was resolved or held (`PendingIndex.room_freed`).
+    room_freed: bool,
+    /// The dispatches held at the last look.
+    held_seen: u8,
     /// The bodies of the dispatches the next request makes, and of the
     /// one the next submitted operation makes: each its own.
     args_first: [128]u8,
@@ -415,6 +490,82 @@ const Env = struct {
     dir_len: usize,
     wal_path_buf: [96]u8,
     stats: Stats,
+    allocator: std.mem.Allocator,
+    /// Every dispatch the log resolved (`Resolved`).
+    resolved: std.ArrayListUnmanaged(Resolved),
+    /// What a machine failure would leave of the database (`Durability`).
+    durability: Durability,
+    /// Where the log ended when the server last went back to its event
+    /// loop with every run's end synced (`Wal.ends_sync`): a machine
+    /// failure keeps every end and resolution before it.
+    log_safe: u64,
+};
+
+/// What a machine failure may leave of the database, which is in memory
+/// here (`Storage.TestObserver`): SQLite keeps a prefix of its commits,
+/// at least those up to its last sync (`Storage.journal_sync`). Kept:
+/// a copy at that sync, and one at a COMMIT since, drawn uniformly
+/// among them (a reservoir of one); the database as it is stands for
+/// the last.
+const Durability = struct {
+    allocator: std.mem.Allocator,
+    prng: PRNG,
+    storage: *App.Storage,
+    synced: []u8,
+    sampled: ?[]u8,
+    commits_since: u64,
+    syncs: u64,
+
+    fn init(
+        durability: *Durability,
+        allocator: std.mem.Allocator,
+        seed: u64,
+        storage: *App.Storage,
+    ) void {
+        durability.* = .{
+            .allocator = allocator,
+            .prng = PRNG.from_seed(seed),
+            .storage = storage,
+            .synced = storage.test_image_take(allocator),
+            .sampled = null,
+            .commits_since = 0,
+            .syncs = 0,
+        };
+        storage.test_observer = .{
+            .context = durability,
+            .committed = on_committed,
+            .synced = on_synced,
+        };
+    }
+
+    fn deinit(durability: *Durability) void {
+        durability.storage.test_observer = null;
+        durability.allocator.free(durability.synced);
+        if (durability.sampled) |sampled| durability.allocator.free(sampled);
+    }
+
+    fn on_committed(context: *anyopaque) void {
+        const durability: *Durability = @ptrCast(@alignCast(context));
+        durability.commits_since += 1;
+        if (!durability.prng.chance(PRNG.ratio(1, durability.commits_since))) return;
+        if (durability.sampled) |sampled| durability.allocator.free(sampled);
+        durability.sampled = durability.storage.test_image_take(durability.allocator);
+    }
+
+    fn on_synced(context: *anyopaque) void {
+        const durability: *Durability = @ptrCast(@alignCast(context));
+        durability.synced_now();
+        durability.syncs += 1;
+    }
+
+    /// The database as it is is on the disk.
+    fn synced_now(durability: *Durability) void {
+        durability.allocator.free(durability.synced);
+        durability.synced = durability.storage.test_image_take(durability.allocator);
+        if (durability.sampled) |sampled| durability.allocator.free(sampled);
+        durability.sampled = null;
+        durability.commits_since = 0;
+    }
 };
 
 const EntryLast = struct {
@@ -455,6 +606,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.committed_failure > 0);
         assert(env.stats.held > 0);
         assert(env.stats.deploys > 0);
+        // A machine failure, and what it is for: the server started on
+        // what it left, and the checks after it ran.
+        assert(env.stats.machine_failures > 0);
     }
 }
 
@@ -468,6 +622,19 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
         2 => PRNG.ratio(1, 1_000),
         else => unreachable,
     };
+    // A run is stopped only after some 200 steps of its process (`Weights`),
+    // and a crash ends every run: at the most, one in about 600 steps lets
+    // enough of them live. Every seed has one machine failure besides
+    // (`machine_fail_step`).
+    env.crash_ratio = switch (env.prng.int_inclusive(u8, 2)) {
+        0 => PRNG.ratio(1, 3_000),
+        1 => PRNG.ratio(1, 1_500),
+        2 => PRNG.ratio(1, 600),
+        else => unreachable,
+    };
+    env.machine_at_death = false;
+    env.machine_fail_step = env.prng.range_inclusive(u64, 1, coverage_steps_min / 2);
+    env.rows_written = env.prng.boolean();
     env.mood = .commits;
     env.draining = false;
     env.dispatches_count = 0;
@@ -481,7 +648,12 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.restart_due = false;
     env.log_off_restart_step = null;
     env.log_was_off = false;
+    env.room_freed = false;
+    env.held_seen = 0;
     env.stats = .{};
+    env.allocator = allocator;
+    env.resolved = .{};
+    env.log_safe = 0;
 
     // A directory of its own: seeds run side by side.
     const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_worker_lifecycle_fuzz.{d}.{x}", .{
@@ -500,7 +672,9 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     });
     assert(env.h.storage.execute(row_taken, .{}));
     env.h.storage.script_execute(failures_table);
+    env.h.storage.script_execute(rows_table);
     env.h.sidecar.submitted_failure_rows = true;
+    env.durability.init(allocator, env.prng.int(u64), &env.h.storage);
     env.log_fd = try std.posix.open(wal_path, .{ .ACCMODE = .RDONLY }, 0);
     for (&env.processes, &env.h.workers) |*process, *worker| process.* = worker.process;
     env.h.tick_observer = &observe;
@@ -510,6 +684,8 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
 }
 
 fn env_deinit(env: *Env) void {
+    env.durability.deinit();
+    env.resolved.deinit(env.allocator);
     env.h.tick_observer = null;
     env.h.deinit();
     std.posix.close(env.log_fd);
@@ -560,6 +736,20 @@ fn stats_print(env: *const Env) void {
         stats.deaths_at_commit,
         stats.log_offs,
     });
+    log.info("worker lifecycle fuzz: machine_failures={d} at_commit={d} " ++
+        "database_rolled_back={d} " ++
+        "log_cut={d} tails_kept={d} dispatches_lost={d} resolutions_lost={d} ends_lost={d} " ++
+        "database_syncs={d}", .{
+        stats.machine_failures,
+        stats.machine_failures_at_commit,
+        stats.database_rolled_back,
+        stats.log_cut,
+        stats.tails_kept,
+        stats.dispatches_lost,
+        stats.resolutions_lost,
+        stats.ends_lost,
+        env.durability.syncs,
+    });
 }
 
 // =====================================================================
@@ -570,7 +760,7 @@ fn step(env: *Env) void {
     const h = &env.h;
     env.stats.steps += 1;
     if (h.storage.test_died) {
-        restart_after_death(env);
+        died(env);
         return;
     }
     if (env.restart_due) {
@@ -593,6 +783,23 @@ fn step(env: *Env) void {
     if (env.prng.chance(env.restart_ratio)) {
         restart(env);
         return;
+    }
+    if (env.stats.steps == env.machine_fail_step) {
+        machine_fail(env);
+        return;
+    }
+    if (env.prng.chance(env.crash_ratio)) {
+        switch (env.prng.enum_weighted(Crash, env.weights.crash)) {
+            .process_at_commit, .machine_at_commit => |crash| {
+                if (!h.storage.test_die_at_commit) env.stats.deaths_at_commit += 1;
+                h.storage.test_die_at_commit = true;
+                env.machine_at_death = crash == .machine_at_commit;
+            },
+            .machine => {
+                machine_fail(env);
+                return;
+            },
+        }
     }
     switch (env.prng.enum_weighted(Action, env.weights.action)) {
         .request => if (!env.request.active) request_send(env),
@@ -617,10 +824,6 @@ fn step(env: *Env) void {
             h.sidecar.submitted_dispatch_args = dispatch_args(&env.args_submitted, env.posts, 0);
             h.sidecar.submitted_dispatch_name = harness.worker_name;
         },
-        .dies_at_commit => {
-            if (!h.storage.test_die_at_commit) env.stats.deaths_at_commit += 1;
-            h.storage.test_die_at_commit = true;
-        },
         .log_breaks => if (env.log_off_restart_step == null) {
             h.wal_break() catch unreachable;
             env.log_off_restart_step = env.stats.steps + env.prng.range_inclusive(u64, 20, 400);
@@ -640,7 +843,10 @@ fn mood_apply(env: *Env) void {
     const sidecar = &env.h.sidecar;
     sidecar.submitted_fails = env.mood == .handle_throws;
     sidecar.submitted_prefetch_fails = env.mood == .prefetch_throws;
-    sidecar.write_sql = if (env.mood == .write_fails) row_taken else null;
+    sidecar.write_sql = if (env.mood == .write_fails)
+        row_taken
+    else if (env.rows_written) row_plain else null;
+    sidecar.writes_mutations_only = env.mood != .write_fails and env.rows_written;
     sidecar.submitted_silent = env.mood == .silent;
     sidecar.handle_result_cut_short = env.mood == .cut_short;
 }
@@ -722,6 +928,241 @@ fn restart_after_death(env: *Env) void {
     h.connect_http();
 }
 
+/// The server died at a COMMIT: its process alone, or the machine with
+/// it (`Crash`).
+fn died(env: *Env) void {
+    assert(env.h.storage.test_died);
+    if (env.machine_at_death) {
+        env.machine_at_death = false;
+        env.stats.machine_failures_at_commit += 1;
+        machine_fail(env);
+    } else {
+        restart_after_death(env);
+    }
+}
+
+/// The machine fails: now, between two ticks, or at the COMMIT where the
+/// server died, in the middle of its tick. Each file keeps what a machine
+/// failure may leave of it (`TestHarness.machine_fail`): the log, its
+/// bytes up to a point at or past its last sync (`Wal.size_synced`); the
+/// database, its commits up to one at or past its last sync
+/// (`Durability`). Then a server starts on them, and the model is what
+/// it recovered, checked against what the model knew:
+///
+/// - LOST: no transaction the database kept dispatched a worker, or
+///   resolved a dispatch, that the log lost (`Recovery.marker_missing`).
+/// - ORPHAN: no dispatch the start no longer holds had its worker run:
+///   none acted outside for a transaction the database lost.
+/// - DUP: a dispatch resolved by its failure operation in the database
+///   is resolved in the log too, and is not submitted again (the I5
+///   checks after it, at every resolution and at the end).
+/// - Ends kept: a run's end, and a resolution of no transaction (entry
+///   3), that the server wrote before it last went back to its event
+///   loop (`Env.log_safe`) is what the start holds: kept by the sync
+///   that came before (`Wal.ends_sync`), and not set aside behind a
+///   transaction the database lost (`Wal.tail_kept`).
+fn machine_fail(env: *Env) void {
+    const h = &env.h;
+    log_observe(env);
+    const size: u64 = @intCast((std.posix.fstat(env.log_fd) catch unreachable).size);
+    assert(size == env.log_offset);
+    const synced = h.wal.?.size_synced;
+    assert(synced <= size);
+    const log_keep = if (env.prng.boolean()) size else env.prng.range_inclusive(u64, synced, size);
+    if (log_keep < size) env.stats.log_cut += 1;
+    const durability = &env.durability;
+    const image: ?[]const u8 = switch (env.prng.int_inclusive(u8, 2)) {
+        0 => durability.synced,
+        1 => durability.sampled,
+        2 => null,
+        else => unreachable,
+    };
+    if (image != null) env.stats.database_rolled_back += 1;
+    h.machine_fail(log_keep, image) catch |err| std.debug.panic("machine_fail: {}", .{err});
+    // What is left is all on the disk now.
+    durability.synced_now();
+    env.stats.machine_failures += 1;
+    env.stats.restarts += 1;
+    machine_recovered_check(env);
+}
+
+fn dispatch_key(id: pd.DispatchId) u128 {
+    return (@as(u128, id.op) << 8) | id.index;
+}
+
+/// What the log holds after a start's recovery, before the start's own
+/// entries (`TestHarness.wal_size_opened`): the dispatches its entries
+/// made, which of them have an end (entry 5) and which are resolved, and
+/// the terminal entries of each kind.
+const Walk = struct {
+    made: std.AutoHashMapUnmanaged(u128, void) = .{},
+    ended: std.AutoHashMapUnmanaged(u128, void) = .{},
+    resolved: std.AutoHashMapUnmanaged(u128, void) = .{},
+    completions: u64 = 0,
+    completions_failure: u64 = 0,
+    named_none: u64 = 0,
+
+    fn deinit(walk: *Walk, allocator: std.mem.Allocator) void {
+        walk.made.deinit(allocator);
+        walk.ended.deinit(allocator);
+        walk.resolved.deinit(allocator);
+    }
+
+    fn read(walk: *Walk, allocator: std.mem.Allocator, fd: std.posix.fd_t, size: u64) void {
+        var offset: u64 = @sizeOf(App.Wal.RootEntry);
+        while (offset < size) {
+            var bytes: [@sizeOf(EntryHeader)]u8 = undefined;
+            const read_len = std.posix.pread(fd, &bytes, offset) catch unreachable;
+            assert(read_len == bytes.len);
+            const header = std.mem.bytesToValue(EntryHeader, &bytes);
+            assert(header.entry_len >= @sizeOf(EntryHeader));
+            offset += header.entry_len;
+            for (0..header.dispatch_count) |index| {
+                const id: pd.DispatchId = .{ .op = header.op, .index = @intCast(index) };
+                walk.made.put(allocator, dispatch_key(id), {}) catch @panic("OOM");
+            }
+            switch (header.entry_flags) {
+                .normal => {},
+                .run_ended => walk.ended.put(allocator, dispatch_key(header.completes()), {}) catch
+                    @panic("OOM"),
+                .completion, .completion_failure, .run_named_none, .dead_dispatch => {
+                    walk.resolved.put(allocator, dispatch_key(header.completes()), {}) catch
+                        @panic("OOM");
+                    switch (header.entry_flags) {
+                        .completion => walk.completions += 1,
+                        .completion_failure => walk.completions_failure += 1,
+                        .run_named_none => walk.named_none += 1,
+                        else => unreachable,
+                    }
+                },
+            }
+        }
+        assert(offset == size);
+    }
+};
+
+/// After a machine failure: the checks `machine_fail` names, then the
+/// model made what the start holds, as `generation_begin` expects it.
+fn machine_recovered_check(env: *Env) void {
+    const h = &env.h;
+    const recovery = h.wal.?.recovery;
+    // LOST.
+    assert(!recovery.marker_missing);
+    if (recovery.tail_kept > 0) env.stats.tails_kept += 1;
+
+    var walk: Walk = .{};
+    defer walk.deinit(env.allocator);
+
+    walk.read(env.allocator, env.log_fd, h.wal_size_opened);
+
+    var kept: [dispatches_max]Dispatch = undefined;
+    var kept_count: u8 = 0;
+    for (env.dispatches[0..env.dispatches_count]) |*dispatch| {
+        if (!dispatch_kept_check(env, &walk, dispatch, null)) continue;
+        kept[kept_count] = dispatch.*;
+        kept_count += 1;
+    }
+    var resolved_kept: usize = 0;
+    for (env.resolved.items) |*resolved| {
+        if (!dispatch_kept_check(env, &walk, &resolved.dispatch, resolved)) continue;
+        if (walk.resolved.contains(dispatch_key(resolved.dispatch.id))) {
+            // Its resolution is on the disk now.
+            resolved.offset = 0;
+            env.resolved.items[resolved_kept] = resolved.*;
+            resolved_kept += 1;
+        } else {
+            // Unresolved again: the start holds it.
+            kept[kept_count] = resolved.dispatch;
+            kept_count += 1;
+        }
+    }
+    env.resolved.shrinkRetainingCapacity(resolved_kept);
+
+    // The model is the start's pending index.
+    const index = &h.server.pending_index;
+    assert(index.len == kept_count);
+    for (kept[0..kept_count]) |*dispatch| {
+        const pending = index.find(dispatch.id).?;
+        const ended = walk.ended.contains(dispatch_key(dispatch.id));
+        dispatch.end_logged = if (ended) pending.end else null;
+        dispatch.ends_count = 0;
+        if (ended) {
+            dispatch.ends[0] = .{ .end = pending.end, .offset = 0 };
+            dispatch.ends_count = 1;
+        }
+    }
+    env.dispatches_count = kept_count;
+    stdx.copy_disjoint(.exact, Dispatch, env.dispatches[0..kept_count], kept[0..kept_count]);
+    env.stats.committed_named = walk.completions;
+    env.stats.committed_failure = walk.completions_failure;
+    env.stats.named_none = walk.named_none;
+    env.log_offset = h.wal_size_opened;
+    env.log_safe = h.wal_size_opened;
+    env.entry_last = null;
+    generation_begin(env);
+    h.connect_sidecar();
+    h.connect_http();
+}
+
+/// One dispatch the model knew before the machine failed, `resolved`
+/// when the log had resolved it: true when the start keeps it, and what
+/// it keeps of it is what the server had made durable.
+fn dispatch_kept_check(
+    env: *Env,
+    walk: *const Walk,
+    dispatch: *const Dispatch,
+    resolved: ?*const Resolved,
+) bool {
+    const key = dispatch_key(dispatch.id);
+    if (!walk.made.contains(key)) {
+        // ORPHAN: its transaction is gone, and its worker never ran.
+        assert(dispatch.runs == 0);
+        // One a start ended unrun may have had its failure operation
+        // commit after it: that went with it, as the database keeps a
+        // prefix of its commits.
+        if (resolved) |terminal| assert(terminal.flags == .completion_failure);
+        env.stats.dispatches_lost += 1;
+        return false;
+    }
+    const pending = env.h.server.pending_index.find(dispatch.id);
+    if (resolved) |terminal| {
+        if (walk.resolved.contains(key)) {
+            assert(pending == null);
+            return true;
+        }
+        // Lost: the entry of a transaction the database lost (it is
+        // submitted again), or one of no transaction the server wrote in
+        // the tick the machine failed in, never synced.
+        const of_transaction = terminal.flags == .completion or
+            terminal.flags == .completion_failure;
+        assert(of_transaction or terminal.offset > env.log_safe);
+        env.stats.resolutions_lost += 1;
+    } else {
+        assert(!walk.resolved.contains(key));
+    }
+    // The start ended it with the last end the server synced, or one it
+    // wrote after it; with none synced, maybe `no_answer`.
+    const end = pending.?.end;
+    var safe: ?pd.PendingDispatch.End = null;
+    var matched = false;
+    for (dispatch.ends[0..dispatch.ends_count]) |logged| {
+        if (logged.offset <= env.log_safe) {
+            safe = logged.end;
+            matched = false;
+        }
+        if (end_eql(logged.end, end)) matched = true;
+    }
+    if (safe) |safe_end| {
+        assert(matched or end_eql(safe_end, end));
+    } else if (!matched) {
+        assert(end == .failed and end.failed.ended == .no_answer);
+    }
+    if (dispatch.ends_count > 0) {
+        if (!end_eql(dispatch.ends[dispatch.ends_count - 1].end, end)) env.stats.ends_lost += 1;
+    }
+    return true;
+}
+
 /// Take back what the model learned from an entry set aside: its
 /// dispatches never were, and the dispatch it resolved is not resolved.
 fn entry_undo(env: *Env, last: EntryLast) void {
@@ -738,6 +1179,9 @@ fn entry_undo(env: *Env, last: EntryLast) void {
         .completion, .completion_failure => {
             const dispatch = last.resolved.?;
             assert(model_find(env, dispatch.id) == null);
+            // The last resolution the model took.
+            const taken = env.resolved.pop().?;
+            assert(taken.dispatch.id.eql(dispatch.id));
             assert(env.dispatches_count < dispatches_max);
             env.dispatches[env.dispatches_count] = dispatch;
             env.dispatches_count += 1;
@@ -795,6 +1239,8 @@ fn generation_begin(env: *Env) void {
     env.request = .{};
     env.log_off_restart_step = null;
     env.log_was_off = false;
+    env.room_freed = false;
+    env.held_seen = 0;
     env.restart_due = false;
 }
 
@@ -1107,7 +1553,7 @@ fn drain(env: *Env) void {
     env.pace = PRNG.ratio(1, 1);
     h.sidecar.submitted_dispatch_name = null;
     h.storage.test_die_at_commit = false;
-    if (h.storage.test_died) restart_after_death(env);
+    if (h.storage.test_died) died(env);
     env.restart_due = false;
     // The log working again: a restart.
     if (env.log_off_restart_step != null) restart(env);
@@ -1136,9 +1582,19 @@ fn drain(env: *Env) void {
         h.tick_all();
         request_poll(env);
         const settled = !env.request.active and env.dispatches_count == 0 and
-            h.worker_lifecycle_settled();
+            runs_none(env) and h.worker_lifecycle_settled();
         if (settled) break;
     } else @panic("worker lifecycle fuzz: the dispatches did not settle");
+}
+
+/// No worker process is in a run the model knows of: one killed is
+/// not over until its supervisor has started its place
+/// (`kills_observe`).
+fn runs_none(env: *const Env) bool {
+    for (env.runs) |run| {
+        if (run != null) return false;
+    }
+    return true;
 }
 
 /// Everything is resolved, and a server started on the log finds
@@ -1170,12 +1626,22 @@ fn observe(h: *TestHarness) void {
     }
     kills_observe(env);
     log_observe(env);
+    // At the end of a tick every run's end the server wrote is on the
+    // disk (`Workers.ends_sync`), unless the log went off (its ends
+    // before that were never synced, and a restart ends them
+    // `no_answer`). A machine failure keeps every end before the point
+    // where nothing waited for a sync (`log_safe`).
+    const log_file = &h.wal.?;
+    if (h.observing_tick_end and !log_file.disabled) assert(!log_file.sync_wanted);
+    if (!log_file.disabled and !log_file.sync_wanted) env.log_safe = env.log_offset;
     runs_observe(env);
     worker_calls_forget(h);
     runs_check(env);
     model_check(env);
     slots_observe(env);
     env.log_was_off = h.wal.?.disabled;
+    env.room_freed = false;
+    env.held_seen = h.server.pending_index.held_count();
 }
 
 /// The kills the server asked since the last tick, and the processes
@@ -1312,6 +1778,12 @@ fn run_ended_seen(env: *Env, header: *const EntryHeader, body: []const u8) void 
         assert(std.mem.eql(u8, ended.data, named_data(&buf, dispatch.id)));
     }
     dispatch.end_logged = ended.end;
+    assert(dispatch.ends_count < ends_max);
+    dispatch.ends[dispatch.ends_count] = .{
+        .end = ended.end,
+        .offset = env.entry_last.?.offset + header.entry_len,
+    };
+    dispatch.ends_count += 1;
     env.stats.runs_ended += 1;
     // A restart right after it, now and then.
     if (!env.draining and !env.h.storage.test_died and env.prng.chance(PRNG.ratio(1, 16))) {
@@ -1378,6 +1850,12 @@ fn dispatch_resolved(env: *Env, header: *const EntryHeader) void {
         assert(rows == @intFromBool(header.entry_flags == .completion_failure));
     }
     env.entry_last.?.resolved = dispatch.*;
+    env.room_freed = true;
+    env.resolved.append(env.allocator, .{
+        .dispatch = dispatch.*,
+        .flags = header.entry_flags,
+        .offset = env.entry_last.?.offset + header.entry_len,
+    }) catch @panic("worker lifecycle fuzz: out of memory");
     env.dispatches[index] = env.dispatches[env.dispatches_count - 1];
     env.dispatches_count -= 1;
 }
@@ -1682,6 +2160,10 @@ fn submission_ended(env: *Env, dispatch: *Dispatch) void {
     } else if (pending.in_slot) {
         // It waited for room, and a place came free in the same tick:
         // it was taken again.
+        env.stats.waits_room += 1;
+    } else if (env.room_freed or h.server.pending_index.held_count() > env.held_seen) {
+        // It waited for room, and a place came free in the same tick:
+        // it is owed, and taken again when a slot is.
         env.stats.waits_room += 1;
     } else {
         assert(h.wal.?.disabled);

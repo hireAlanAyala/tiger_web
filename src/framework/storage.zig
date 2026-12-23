@@ -31,6 +31,17 @@ const revocations = @import("revocations.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
+/// What only a test does to this file's storage (a death at COMMIT,
+/// `test_die_at_commit`): on in test builds, and in an executable
+/// whose root file asks for it (`pub const storage_test_hooks = true;`,
+/// `fuzz_tests.zig`), as `marks.enabled` is: its fuzzers drive a server
+/// through it. Off in every server a user runs.
+pub const test_hooks = builtin.is_test or
+    (if (@hasDecl(@import("root"), "storage_test_hooks"))
+        @import("root").storage_test_hooks
+    else
+        false);
+
 const c = @cImport({
     @cInclude("sqlite3.h");
     // Zig shim: wraps SQLITE_TRANSIENT calls in C inline functions.
@@ -859,6 +870,25 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// before it. `rollback` then has nothing left to roll back.
         raw_rolled_back: bool = false,
 
+        /// The COMMITs this connection made, counting from its open.
+        commit_count: u64 = 0,
+        /// The one of them that last moved the marker
+        /// (`log_marker_advance`): the newest transaction that
+        /// dispatched a worker or ended a dispatch.
+        commit_worker_last: u64 = 0,
+        /// Every COMMIT through this one is on the disk: the journal
+        /// was synced after it (`journal_sync`).
+        commit_synced: u64 = 0,
+        /// The transaction that is open moved the marker.
+        marker_moved: bool = false,
+        /// Syncs of the journal made (`journal_sync`): one for the runs
+        /// of a poll whose dispatches were not on the disk yet.
+        journal_syncs: u64 = 0,
+        /// Test only: told of each COMMIT and of each sync of the
+        /// journal (`test_hooks`), by a test that keeps what a machine
+        /// failure would leave of the database.
+        test_observer: ?TestObserver = null,
+
         /// Test only: the next `commit` is where the process dies. The
         /// transaction is rolled back, as SQLite does for one that was
         /// open when its process ended, and `test_died` is set: the
@@ -872,6 +902,13 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// every later COMMIT rolls back too, so that what the code
         /// after the death does reaches neither file.
         test_log_fd: ?std.posix.fd_t = null,
+
+        /// What `test_observer` is told.
+        pub const TestObserver = struct {
+            context: *anyopaque,
+            committed: *const fn (context: *anyopaque) void,
+            synced: *const fn (context: *anyopaque) void,
+        };
 
         pub fn init(path: [*:0]const u8) !Storage {
             var db: ?*c.sqlite3 = null;
@@ -895,6 +932,13 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             // Measured impact: 30,574 → 37,099 req/s (+21%) at 128 connections.
             // The fsync per tick (~10-50μs on NVMe) was the hidden floor.
             exec(real_db, "PRAGMA synchronous=NORMAL;");
+
+            // On macOS SQLite's own syncs (at its checkpoints) and the
+            // journal's sync before a worker runs (`journal_sync`) use
+            // F_FULLFSYNC, which reaches past the drive's cache; plain
+            // `fsync` there does not. Elsewhere they change nothing.
+            exec(real_db, "PRAGMA fullfsync=ON;");
+            exec(real_db, "PRAGMA checkpoint_fullfsync=ON;");
 
             // Busy timeout: 1 second.
             _ = c.sqlite3_busy_timeout(real_db, 1000);
@@ -1084,27 +1128,154 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         pub fn commit(self: *Storage) void {
             assert(self.in_transaction());
             const written = self.tables_written_take();
-            if (builtin.is_test and (self.test_die_at_commit or self.test_died)) {
+            if (test_hooks and (self.test_die_at_commit or self.test_died)) {
                 self.test_die_at_commit = false;
                 if (!self.test_died) {
                     self.test_died = true;
                     if (self.test_log_fd) |fd| test_log_end(fd);
                 }
                 exec(self.db, "ROLLBACK;");
+                self.marker_moved = false;
                 return;
             }
             exec(self.db, "COMMIT;");
             assert(!self.in_transaction());
+            self.commit_count += 1;
+            if (self.marker_moved) {
+                self.marker_moved = false;
+                self.commit_worker_last = self.commit_count;
+            }
             if (written != 0) self.commits.commit(written);
+            if (test_hooks) {
+                if (self.test_observer) |observer| observer.committed(observer.context);
+            }
+        }
+
+        /// Every transaction that dispatched a worker or ended a
+        /// dispatch is on the disk (`journal_sync` came after it). A
+        /// worker's run is sent only then (`Workers.dispatch_pending_workers`):
+        /// with `synchronous=NORMAL` a COMMIT reaches the journal's file
+        /// and not the disk, so a machine failure could take the
+        /// transaction that dispatched a run whose worker had already
+        /// acted outside, its effect with no row to say so.
+        pub fn worker_commits_durable(self: *const Storage) bool {
+            assert(self.commit_synced <= self.commit_count);
+            assert(self.commit_worker_last <= self.commit_count);
+            return self.commit_synced >= self.commit_worker_last;
+        }
+
+        /// Make every COMMIT so far durable, when a worker's is not yet:
+        /// one sync covers all of them, so the runs sent in one poll
+        /// share it, and a run whose dispatch is durable already costs
+        /// none.
+        pub fn worker_commits_sync(self: *Storage) void {
+            if (self.worker_commits_durable()) return;
+            self.journal_sync();
+            assert(self.worker_commits_durable());
+        }
+
+        /// Sync SQLite's journal (the write-ahead file of WAL mode),
+        /// which holds every COMMIT since its last checkpoint; SQLite
+        /// synced the database file and the journal at that checkpoint
+        /// (`synchronous=NORMAL`), so every COMMIT made is then on the
+        /// disk. `SQLITE_FCNTL_JOURNAL_POINTER` gives the journal's
+        /// file as SQLite holds it, and its own sync is called on it,
+        /// `SQLITE_SYNC_FULL`: F_FULLFSYNC on macOS (`full_fsync` in
+        /// `sqlite3.c`). `PRAGMA synchronous` cannot do this: it cannot
+        /// be changed inside a transaction, and whether a transaction
+        /// dispatches is known only after its handle ran in it.
+        ///
+        /// A database with no journal file open (in memory, or a
+        /// rollback journal, which `synchronous=NORMAL` syncs at every
+        /// COMMIT) has nothing to sync. A sync that fails stops the
+        /// process, as a COMMIT that fails does: what the database
+        /// holds would not be known to outlast a machine failure, and a
+        /// worker is not run on that.
+        pub fn journal_sync(self: *Storage) void {
+            assert(!self.in_transaction());
+            var file: ?*c.sqlite3_file = null;
+            const rc = c.sqlite3_file_control(
+                self.db,
+                "main",
+                c.SQLITE_FCNTL_JOURNAL_POINTER,
+                @ptrCast(&file),
+            );
+            if (rc != c.SQLITE_OK) @panic("storage: the journal's file cannot be named");
+            if (file) |journal| {
+                if (journal.pMethods) |methods| {
+                    const sync_rc = methods.*.xSync.?(journal, c.SQLITE_SYNC_FULL);
+                    if (sync_rc != c.SQLITE_OK) {
+                        std.debug.panic("storage: the journal could not be synced ({d}): " ++
+                            "what the database holds is not known to be on the disk", .{sync_rc});
+                    }
+                }
+            }
+            self.commit_synced = self.commit_count;
+            self.journal_syncs += 1;
+            if (test_hooks) {
+                if (self.test_observer) |observer| observer.synced(observer.context);
+            }
         }
 
         fn test_log_end(fd: std.posix.fd_t) void {
-            comptime assert(builtin.is_test);
+            comptime assert(test_hooks);
             const full = std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0) catch
                 @panic("test_log_end: /dev/full");
             defer std.posix.close(full);
 
             std.posix.dup2(full, fd) catch @panic("test_log_end: dup2");
+        }
+
+        /// Test only: the database as it is now, copied into
+        /// `allocator`'s memory (`sqlite3_serialize`), outside any
+        /// transaction: what a machine failure could leave of an
+        /// in-memory database is one of these (`TestObserver`).
+        pub fn test_image_take(self: *Storage, allocator: std.mem.Allocator) []u8 {
+            comptime assert(test_hooks);
+            assert(!self.in_transaction());
+            var size: c.sqlite3_int64 = 0;
+            const bytes = c.sqlite3_serialize(self.db, "main", &size, 0) orelse
+                @panic("test_image_take: sqlite3_serialize");
+            defer c.sqlite3_free(bytes);
+
+            const image = allocator.alloc(u8, @intCast(size)) catch @panic("test_image_take: OOM");
+            stdx.copy_disjoint(.exact, u8, image, bytes[0..@intCast(size)]);
+            return image;
+        }
+
+        /// Test only: the database becomes `image` (`sqlite3_deserialize`),
+        /// between two processes of the server: as a machine failure
+        /// leaves it. Every statement is prepared again at its next use.
+        pub fn test_image_restore(self: *Storage, image: []const u8) void {
+            comptime assert(test_hooks);
+            assert(!self.in_transaction());
+            assert(image.len > 0);
+            self.statements_finalize();
+            const copy: [*]u8 = @ptrCast(c.sqlite3_malloc64(image.len) orelse
+                @panic("test_image_restore: OOM"));
+            stdx.copy_disjoint(.exact, u8, copy[0..image.len], image);
+            // SQLite attaches the image in a statement of its own, which
+            // the authorizer refuses to anyone but the framework.
+            framework_statement_begin();
+            defer framework_statement_end();
+
+            const rc = c.sqlite3_deserialize(
+                self.db,
+                "main",
+                copy,
+                @intCast(image.len),
+                @intCast(image.len),
+                c.SQLITE_DESERIALIZE_FREEONCLOSE | c.SQLITE_DESERIALIZE_RESIZEABLE,
+            );
+            if (rc != c.SQLITE_OK) {
+                std.debug.panic("test_image_restore: sqlite3_deserialize: {s}", .{
+                    c.sqlite3_errmsg(self.db),
+                });
+            }
+            self.commit_count = 0;
+            self.commit_worker_last = 0;
+            self.commit_synced = 0;
+            self.marker_moved = false;
         }
 
         /// A transaction is open on this connection.
@@ -1249,6 +1420,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 @panic("storage: the log marker row is missing or was changed from outside");
             }
             self.log_marker_op = op;
+            self.marker_moved = true;
             return true;
         }
 
@@ -1450,6 +1622,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 exec(self.db, "ROLLBACK;");
             }
             _ = self.tables_written_take();
+            self.marker_moved = false;
         }
 
         /// Finalize every statement of both caches, and forget their

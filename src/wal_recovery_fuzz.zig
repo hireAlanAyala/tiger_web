@@ -92,6 +92,10 @@ const Tx = struct {
     log_end: u64,
     /// With `run_ended`: the end it records (`EndKind`).
     end: EndKind = .none,
+    /// A start kept it from a tail it set aside, written again after
+    /// the cut (`Wal.tail_kept`), under a new op: an end kept so is the
+    /// last of its dispatch's in that tail, and may follow none.
+    rewritten: bool = false,
 
     /// The four terminal kinds, by `wal.EntryFlags`: 1 and 4 are written
     /// in the transaction of the operation submitted for the dispatch;
@@ -156,6 +160,7 @@ const Event = enum {
     death,
     log_breaks,
     machine_fails,
+    machine_fails_after_ends,
     snapshot,
     log_foreign,
     log_deleted,
@@ -175,6 +180,10 @@ const Stats = struct {
     /// Entries 5 written, and dispatches started with the end one gave.
     runs_ended: u64 = 0,
     ends_recovered: u64 = 0,
+    /// Starts that kept entries of a tail they set aside, and the
+    /// entries.
+    tails_kept: u64 = 0,
+    entries_kept: u64 = 0,
 };
 
 const Env = struct {
@@ -258,7 +267,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     log.info("wal recovery fuzz done: transactions={d} starts={d} set_aside={d} " ++
         "missing_reported={d} refused={d} recoveries_interrupted={d} log_off_refused={d} " ++
-        "runs_ended={d} ends_recovered={d}", .{
+        "runs_ended={d} ends_recovered={d} tails_kept={d} entries_kept={d}", .{
         env.stats.transactions,
         env.stats.starts,
         env.stats.asides,
@@ -268,6 +277,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.log_off_refused,
         env.stats.runs_ended,
         env.stats.ends_recovered,
+        env.stats.tails_kept,
+        env.stats.entries_kept,
     });
     // Generator-coverage gate: a run of this length that never set an
     // entry aside, reported a hole or refused a log tested nothing.
@@ -279,6 +290,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.runs_ended > 0);
         assert(env.stats.ends_recovered > 0);
         assert(env.stats.recoveries_interrupted > 0);
+        // A machine failure took a worker's transaction from the
+        // database and left entries of no transaction after it.
+        assert(env.stats.tails_kept > 0);
     }
 }
 
@@ -320,6 +334,7 @@ fn event(env: *Env) !void {
         .death = 8,
         .log_breaks = 2,
         .machine_fails = 4,
+        .machine_fails_after_ends = 2,
         .snapshot = 4,
         .log_foreign = 1,
         .log_deleted = 1,
@@ -347,6 +362,7 @@ fn event(env: *Env) !void {
             env.log_broken = true;
         },
         .machine_fails => try machine_fails(env),
+        .machine_fails_after_ends => try machine_fails_after_ends(env),
         .snapshot => try snapshot(env),
         .log_foreign => try log_foreign(env),
         .kind_unknown => try log_kind_unknown(env),
@@ -581,9 +597,19 @@ fn snapshot(env: *Env) !void {
 /// (a prefix of its commits), or as it is; the log keeps a prefix of
 /// its bytes, which may end inside an entry.
 fn machine_fails(env: *Env) !void {
+    const restored: ?u8 = if (env.snapshots > 0 and env.prng.boolean())
+        env.prng.range_inclusive(u8, 0, env.snapshots - 1)
+    else
+        null;
+    try machine_fails_with(env, restored, env.prng.boolean());
+}
+
+/// The machine fails, and the database is its copy `restored` (or as it
+/// is), and the log is cut at a random byte when `log_cut`.
+fn machine_fails_with(env: *Env, restored: ?u8, log_cut: bool) !void {
     stop(env);
-    if (env.snapshots > 0 and env.prng.boolean()) {
-        const n = env.prng.range_inclusive(u8, 0, env.snapshots - 1);
+    if (restored) |n| {
+        assert(n < env.snapshots);
         var buf: [200]u8 = undefined;
         const from = env.path(&buf, "snapshot-{d}.db", n);
         inline for (.{ "", "-wal", "-shm" }) |suffix| {
@@ -596,7 +622,7 @@ fn machine_fails(env: *Env) !void {
         env.snapshots = n + 1;
     }
     const size = env.log_size();
-    if (size > 0 and env.prng.boolean()) {
+    if (size > 0 and log_cut) {
         const keep = env.prng.range_inclusive(u64, 0, size);
         const file = try std.fs.cwd().openFile(env.wal_path, .{ .mode = .read_write });
         defer file.close();
@@ -604,6 +630,23 @@ fn machine_fails(env: *Env) !void {
         try file.setEndPos(keep);
     }
     try start(env);
+}
+
+/// The case a start keeps entries of a tail for (`Wal.tail_kept`), made
+/// on purpose, as it needs several events in order: the database is
+/// synced (a copy is taken), a worker's transaction commits after it,
+/// then runs of dispatches from before it end or name none (entries of
+/// no transaction), and the machine fails: the database loses the
+/// transaction, and the log, which synced its entry before COMMIT,
+/// keeps everything.
+fn machine_fails_after_ends(env: *Env) !void {
+    if (env.pending_len == 0) return;
+    try snapshot(env);
+    try transact(env, if (env.prng.boolean()) .dispatch else .completion, .none);
+    for (0..env.prng.range_inclusive(u8, 1, 3)) |_| {
+        if (env.prng.boolean()) try run_ended(env) else try dispatch_end(env, .run_named_none);
+    }
+    try machine_fails_with(env, env.snapshots - 1, false);
 }
 
 /// Another database's log is where this one's should be: refused,
@@ -658,11 +701,18 @@ fn log_kind_unknown(env: *Env) !void {
     var keep_buf: [200]u8 = undefined;
     const keep = env.path(&keep_buf, "kept-{d}.wal", 1);
     try std.fs.cwd().copyFile(env.wal_path, std.fs.cwd(), keep, .{});
+    // Past the last kind of this version: `run_ended`, which version 5
+    // added, is not one (until then this drew it now and then, and the
+    // start took the entry as the kind it is).
     const flags = env.prng.range_inclusive(
         u8,
-        @intFromEnum(wal_mod.EntryFlags.completion_failure) + 1,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
         std.math.maxInt(u8),
     );
+    comptime assert(!wal_mod.entry_kind_known(
+        wal_mod.format_version,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
+    ));
     // Its checksum is made to match. The marker is not this log's
     // database's, and is not used.
     var marker = wt.Marker{};
@@ -702,17 +752,33 @@ fn start(env: *Env) !void {
 
     env.recovered = .{};
     env.log_broken = false;
+    const size_before = env.log_size();
     env.wal = Wal.open(env.wal_path, &env.recovered, &env.storage, lineage) catch |err| {
         std.debug.panic("files of one history were refused: {}", .{err});
     };
     env.stats.starts += 1;
     if (env.wal.recovery.aside_bytes > 0) env.stats.asides += 1;
-
-    // What the log holds now is what is left of its bytes.
-    const size = env.log_size();
-    for (env.txs.items) |*tx| {
-        if (tx.log_end > size) tx.log_end = 0;
+    if (env.wal.recovery.tail_kept > 0) {
+        env.stats.tails_kept += 1;
+        env.stats.entries_kept += env.wal.recovery.tail_kept;
     }
+
+    // What the log holds now is what is left of its bytes: what came
+    // before the cut, and the entries kept from the tail after it.
+    const aside_bytes = env.wal.recovery.aside_bytes;
+    // A log begun now (none was there, or its root was cut short) holds
+    // its root: nothing of it was cut.
+    const cut = if (aside_bytes > 0) size_before - aside_bytes else env.log_size();
+    assert(env.log_size() == cut + env.wal.recovery.tail_kept_bytes);
+    assert(env.wal.size == env.log_size());
+    var expected_kept: [pending_max]usize = undefined;
+    const expected_kept_count = if (env.wal.recovery.aside_op != 0)
+        tail_kept_expected(env, cut, size_before, &expected_kept)
+    else
+        0;
+    assert(expected_kept_count == env.wal.recovery.tail_kept);
+    tail_kept_apply(env, cut, env.log_size());
+    for (expected_kept[0..expected_kept_count]) |at| assert(env.txs.items[at].rewritten);
     env.pending_len = env.recovered.len;
     for (env.recovered.entries[0..env.recovered.len], 0..) |*held, at| {
         env.pending[at] = held.id.op;
@@ -747,13 +813,144 @@ fn recovery_interrupt(env: *Env) void {
         .marker_checksum = identity.marker_checksum,
     }) catch unreachable;
     const aside_bytes = wal.recovery.aside_bytes;
+    // What it wrote back after the cut, the last thing in the copy.
+    const kept = &tail_kept_buffer;
+    const kept_len: usize = @intCast(wal.recovery.tail_kept_bytes);
+    if (kept_len > 0) {
+        const file = std.fs.cwd().openFile(trial, .{}) catch unreachable;
+        defer file.close();
+
+        const at = size - aside_bytes;
+        assert((file.preadAll(kept[0..kept_len], at) catch unreachable) == kept_len);
+    }
     wal.deinit();
     if (aside_bytes == 0) return;
     if (size - aside_bytes < @sizeOf(Wal.RootEntry)) return;
 
     const steps = env.prng.range_inclusive(usize, 0, wal_mod.set_aside_steps.len);
-    Wal.set_aside(env.wal_path, size - aside_bytes, size, steps) catch unreachable;
+    const cut = size - aside_bytes;
+    Wal.set_aside(env.wal_path, cut, size, kept[0..kept_len], steps) catch unreachable;
     env.stats.recoveries_interrupted += 1;
+    const rewrite = std.mem.indexOfScalar(
+        wal_mod.SetAsideStep,
+        &wal_mod.set_aside_steps,
+        .log_rewrite,
+    ).?;
+    // The kept entries are written over the tail: what follows them no
+    // longer chains, and the next start sets it aside.
+    if (steps > rewrite) tail_kept_apply(env, cut, cut + kept_len);
+}
+
+/// What a start that set aside a tail beginning with a worker entry
+/// whose transaction is not in the database must keep of it
+/// (`Wal.tail_kept`): of the tail's entries of no transaction about a
+/// dispatch the entries before the cut leave unresolved, the last of
+/// each (a resolution is final). Their places in `env.txs`, into `at`.
+/// Without them a run that ended so, before a machine failure that took
+/// a later transaction, ends `no_answer` at the start.
+fn tail_kept_expected(env: *Env, cut: u64, size: u64, at: *[pending_max]usize) usize {
+    var unresolved: [pending_max]u64 = undefined;
+    var unresolved_len: usize = 0;
+    for (env.txs.items) |*tx| {
+        if (tx.log_end == 0 or tx.log_end > cut) continue;
+        if (Tx.terminal(tx.kind)) {
+            const index = std.mem.indexOfScalar(u64, unresolved[0..unresolved_len], tx.completes).?;
+            unresolved_len -= 1;
+            unresolved[index] = unresolved[unresolved_len];
+        }
+        if (tx.dispatches) {
+            unresolved[unresolved_len] = tx.op;
+            unresolved_len += 1;
+        }
+    }
+    var last: [pending_max]?usize = [_]?usize{null} ** pending_max;
+    var final: [pending_max]bool = [_]bool{false} ** pending_max;
+    for (env.txs.items, 0..) |*tx, tx_at| {
+        if (tx.log_end <= cut or tx.log_end > size) continue;
+        if (Tx.in_transaction(tx.kind)) continue;
+        const index = std.mem.indexOfScalar(u64, unresolved[0..unresolved_len], tx.completes) orelse
+            continue;
+        if (final[index]) continue;
+        last[index] = tx_at;
+        final[index] = tx.kind != .run_ended;
+    }
+    var count: usize = 0;
+    for (last[0..unresolved_len]) |tx_at| {
+        at[count] = tx_at orelse continue;
+        count += 1;
+    }
+    return count;
+}
+
+/// What a recovery of a copy wrote back after the cut (`recovery_interrupt`).
+var tail_kept_buffer: [
+    @as(usize, pending_max) * (@sizeOf(wal_mod.EntryHeader) + wal_mod.RunEnded.size_max)
+]u8 = undefined;
+
+/// After entries of a tail were written back at `cut` (`Wal.tail_kept`),
+/// up to `end`: the transactions of the tail are gone from the log, and
+/// so are its entries of no transaction but the ones kept, each the
+/// last in the tail of its dispatch's, of its kind and end. Those are
+/// found in the log again, under their new places.
+fn tail_kept_apply(env: *Env, cut: u64, end: u64) void {
+    const file = std.fs.cwd().openFile(env.wal_path, .{}) catch unreachable;
+    defer file.close();
+
+    var tail_first: usize = env.txs.items.len;
+    for (env.txs.items, 0..) |*tx, at| {
+        if (tx.log_end <= cut) continue;
+        tail_first = @min(tail_first, at);
+    }
+    var kept: [pending_max]struct { at: usize, op: u64, log_end: u64 } = undefined;
+    var kept_count: usize = 0;
+    var offset = cut;
+    while (offset < end) {
+        var bytes: [@sizeOf(wal_mod.EntryHeader)]u8 = undefined;
+        assert((file.preadAll(&bytes, offset) catch unreachable) == bytes.len);
+        const header = std.mem.bytesToValue(wal_mod.EntryHeader, &bytes);
+        offset += header.entry_len;
+        const kind: Tx.Kind = switch (header.entry_flags) {
+            .dead_dispatch => .dead_dispatch,
+            .run_named_none => .run_named_none,
+            .run_ended => .run_ended,
+            else => unreachable,
+        };
+        var end_kind: EndKind = .none;
+        if (kind == .run_ended) {
+            var body: [wal_mod.RunEnded.size_max]u8 = undefined;
+            const body_len = header.entry_len - @sizeOf(wal_mod.EntryHeader);
+            assert((file.preadAll(body[0..body_len], offset - body_len) catch unreachable) ==
+                body_len);
+            const ended = wal_mod.RunEnded.read(body[0..body_len]).?;
+            end_kind = switch (ended.end) {
+                .none => unreachable,
+                .named => .named,
+                .failed => |failed| if (failed.named == null) .threw else .operation_failed,
+            };
+        }
+        // The last of the tail's with its kind, dispatch and end.
+        var at = env.txs.items.len;
+        while (at > tail_first) {
+            at -= 1;
+            const tx = &env.txs.items[at];
+            if (tx.log_end <= cut) continue;
+            const same = tx.kind == kind and tx.completes == header.completes_op and
+                tx.end == end_kind;
+            if (same) break;
+        } else unreachable;
+        kept[kept_count] = .{ .at = at, .op = header.op, .log_end = offset };
+        kept_count += 1;
+    }
+    assert(offset == end);
+    for (env.txs.items) |*tx| {
+        if (tx.log_end > cut) tx.log_end = 0;
+    }
+    for (kept[0..kept_count]) |entry| {
+        const tx = &env.txs.items[entry.at];
+        tx.op = entry.op;
+        tx.log_end = entry.log_end;
+        tx.rewritten = true;
+    }
 }
 
 /// What the server holds after a start, against what the database
@@ -783,7 +980,10 @@ fn verify(env: *Env) void {
             const at = std.mem.indexOfScalar(u64, expected[0..expected_len], tx.completes).?;
             switch (tx.end) {
                 .named, .threw => assert(expected_ends[at] == .none),
-                .operation_failed => assert(expected_ends[at] == .named),
+                // A named end before it may have been in the same tail,
+                // and not kept.
+                .operation_failed => assert(expected_ends[at] == .named or
+                    (tx.rewritten and expected_ends[at] == .none)),
                 .none => unreachable,
             }
             expected_ends[at] = tx.end;

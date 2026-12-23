@@ -20,6 +20,13 @@ const fuzz = @import("fuzz_lib.zig");
 
 const log = std.log.scoped(.fuzz);
 
+/// The storage's test behaviour is this binary's too: its fuzzers have
+/// the server die at a COMMIT (`Storage.test_die_at_commit`), and the
+/// storage of an executable does that only when asked
+/// (`storage.test_hooks`). Until it asked, the worker lifecycle fuzzer
+/// armed deaths that never came.
+pub const storage_test_hooks = true;
+
 /// Per-scope filtering — silence framework infrastructure, keep fuzzer
 /// output. Declarative `log_scope_levels` matches TB's pattern in
 /// `tigerbeetle/src/fuzz_tests.zig:24-32` (no custom `logFn`).

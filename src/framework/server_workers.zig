@@ -298,6 +298,19 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 "{d} wait for a place in the pending index", .{ held, waits_room });
         }
 
+        /// Sync the runs' ends the log took since its last sync
+        /// (`Wal.ends_sync`), once a tick, at its end, and once the start
+        /// has ended what the log left unfinished: every end the server
+        /// learned in a tick, and in the polls and callbacks before it,
+        /// is on the disk when that tick returns. One sync for all of
+        /// them; none when a worker's transaction synced them, or there
+        /// were none. Not at each poll: under load a poll takes about one
+        /// run's answer, and a sync each would cost as much as the run.
+        pub fn ends_sync(server: *Server) void {
+            const wal = server.wal orelse return;
+            wal.ends_sync();
+        }
+
         /// At start, once the log is recovered: every dispatch it left
         /// unresolved ended with the server that ran it, and is never
         /// run again (a worker runs at most once per dispatch, I2). One
@@ -468,6 +481,14 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 const slot = server.worker_dispatch.acquire_slot() orelse return; // backpressure
                 const worker: App.Operation = @enumFromInt(dispatch.operation);
                 assert(worker.is_worker());
+                // The transaction that dispatched it is on the disk
+                // before its worker can act: one sync of SQLite's
+                // journal for every run sent here, and none when no
+                // worker's transaction committed since the last
+                // (`Storage.worker_commits_sync`).
+                const storage = server.state_machine.storage;
+                storage.worker_commits_sync();
+                assert(storage.worker_commits_durable());
                 server.worker_dispatch.dispatch(
                     slot,
                     dispatch.name_slice(),

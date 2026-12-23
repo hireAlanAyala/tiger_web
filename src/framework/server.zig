@@ -2524,6 +2524,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // What the log left unresolved, now that nothing else can
             // run before it is ended.
             Workers.recovered_end(server);
+            Workers.ends_sync(server);
         }
 
         /// Test-only: wire sidecar with anonymous mmap (no /dev/shm).
@@ -2542,6 +2543,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             );
             server.sidecar_bus_wired = true;
             Workers.recovered_end(server);
+            Workers.ends_sync(server);
         }
 
         pub fn deinit(server: *Server, allocator: std.mem.Allocator) void {
@@ -2618,6 +2620,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (send_overdue > 0) server.tracer.count(.streams_ended_send_overdue, send_overdue);
             Failures.tick(server);
             server.log_metrics();
+            Workers.ends_sync(server);
         }
 
         /// Take the sidecar's answers and move worker dispatches along.

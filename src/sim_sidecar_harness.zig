@@ -1607,6 +1607,9 @@ pub const TestHarness = struct {
     /// Where the log is: the tests' one path, or a fuzzer's own, as
     /// seeds of a fuzzer run side by side (`init_with`).
     wal_path: [:0]const u8,
+    /// The log's length when the last server opened it: what its
+    /// recovery kept, before the start's own entries.
+    wal_size_opened: u64,
     /// The seed every server of the harness starts from: the test
     /// runner's, or a fuzzer's.
     seed: u64,
@@ -1614,6 +1617,9 @@ pub const TestHarness = struct {
     /// a fuzzer's model checks the server between any two ticks,
     /// those the harness's helpers run included. None in the tests.
     tick_observer: ?*const fn (h: *TestHarness) void,
+    /// The observer is called right after the server's tick returned,
+    /// not after the IO that follows it.
+    observing_tick_end: bool,
     /// Called around each carrying out of the kills the server asked
     /// for (`kills_take`): before it, with `before` set, and after it. A
     /// fuzzer checks what the supervisor signalled against what was
@@ -1692,6 +1698,7 @@ pub const TestHarness = struct {
         h.wal_path = options.wal_path;
         h.seed = options.seed;
         h.tick_observer = null;
+        h.observing_tick_end = false;
         h.kills_observer = null;
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
@@ -1703,6 +1710,7 @@ pub const TestHarness = struct {
         h.supervisor_ticks = 0;
         h.post_count = 0;
         h.wal = null;
+        h.wal_size_opened = 0;
         h.killed_count = 0;
         h.failures = null;
         h.failures_memory = null;
@@ -1732,6 +1740,7 @@ pub const TestHarness = struct {
         if (wal) {
             const lineage = seed_prng.int(u128) | 1;
             h.wal = try App.Wal.open(h.wal_path, &pending_index, &h.storage, lineage);
+            h.wal_size_opened = h.wal.?.size;
         }
         h.storage.test_log_fd = if (h.wal) |*log_file| log_file.fd else null;
 
@@ -2378,10 +2387,10 @@ pub const TestHarness = struct {
         // tick sent can end in the IO of the same tick (its process's
         // close read there), and an observer that looked only at the
         // end would never see it.
-        if (h.tick_observer) |observe| observe(h);
+        h.tick_observe(true);
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
-        if (h.tick_observer) |observe| observe(h);
+        h.tick_observe(false);
     }
 
     /// One tick of everything.
@@ -2390,12 +2399,21 @@ pub const TestHarness = struct {
         h.worker_calls_take();
         h.kills_take();
         h.supervision_tick();
-        if (h.tick_observer) |observe| observe(h);
+        h.tick_observe(true);
         h.sidecar.tick();
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
-        if (h.tick_observer) |observe| observe(h);
+        h.tick_observe(false);
+    }
+
+    /// The tick observer, told whether the server's tick has just
+    /// returned (`observing_tick_end`).
+    fn tick_observe(h: *TestHarness, tick_end: bool) void {
+        const observer = h.tick_observer orelse return;
+        h.observing_tick_end = tick_end;
+        observer(h);
+        h.observing_tick_end = false;
     }
 
     /// Record the worker CALLs the server sent since the last look:
@@ -2775,6 +2793,29 @@ pub const TestHarness = struct {
         h.server_stop();
         try std.testing.expectEqual(size_at_death, (try std.fs.cwd().statFile(h.wal_path)).size);
         h.storage.test_died = false;
+        try h.server_start(true);
+    }
+
+    /// The machine fails, and another server starts on what is left
+    /// of the two files. The server process ends first (or ended at a
+    /// COMMIT, `test_died`): nothing more of it reaches either file.
+    /// Then each file keeps what a machine failure may leave of it:
+    /// the log its first `log_keep` bytes, which the caller draws at
+    /// least as long as what was synced (`Wal.size_synced`), a cut
+    /// that may fall inside an entry; and the database, which is in
+    /// memory, becomes `image` when one is given: a copy taken at its
+    /// last sync or at a COMMIT since (`Storage.test_image_take`).
+    pub fn machine_fail(h: *TestHarness, log_keep: u64, image: ?[]const u8) !void {
+        assert(h.wal != null);
+        assert(log_keep >= h.wal.?.size_synced);
+        h.server_stop();
+        h.storage.test_died = false;
+        const file = try std.fs.cwd().openFile(h.wal_path, .{ .mode = .read_write });
+        defer file.close();
+
+        assert(log_keep <= try file.getEndPos());
+        try file.setEndPos(log_keep);
+        if (image) |bytes| h.storage.test_image_restore(bytes);
         try h.server_start(true);
     }
 
