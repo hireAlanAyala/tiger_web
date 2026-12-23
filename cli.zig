@@ -53,62 +53,13 @@ const project_file_path = "tigerweb/project.generated.zig";
 /// has a worker (`manifest_has_worker`).
 const manifest_path = "tigerweb/manifest.json";
 
-const CLIArgs = union(enum) {
-    new: NewArgs,
-    build: BuildArgs,
-    dev: DevArgs,
-
-    pub const help =
-        \\Usage:
-        \\  tiger-web new --ts <name>                      Scaffold a TypeScript project
-        \\  tiger-web build [--check] [--cpu=native] <path>
-        \\                                                 Scan, generate, compile the server
-        \\  tiger-web dev [--port=N] [--timeout=N] <path>  Build + server + sidecar + watch + reload
-        \\
-        \\  In a project that has been built, the commands of its server
-        \\  (tigerweb/bin/tiger-web), which this program passes on to it:
-        \\  tiger-web start | trace | schema | failures | replay | benchmark
-        \\                                                 [their own arguments]
-        \\  `failures` and `replay` only read: with no build, they go to the server
-        \\  `dev` runs. `replay` runs the handlers with the TypeScript SDK's command
-        \\  unless given --handlers=<command>.
-        \\
-    ;
-};
-
-const NewArgs = struct {
-    ts: bool = false,
-    // go: bool = false,  // future
-    // py: bool = false,  // future
-    /// Positional: project name
-    @"--": void,
-    name: []const u8,
-};
-
-const BuildArgs = struct {
-    /// Fail if the build would add to the operation registry
-    /// (tigerweb/operations.json). For CI: the registry assigns the numbers
-    /// stored in the write-ahead log, so a change to it must arrive as a
-    /// committed, reviewed diff.
-    check: bool = false,
-    /// The CPU the server is compiled for. `baseline`: every machine of
-    /// this architecture runs it. `native`: this machine's CPU, for a
-    /// server built where it runs.
-    cpu: toolchain.Cpu = .baseline,
-    /// Positional: handler source path
-    @"--": void,
-    path: []const u8,
-};
-
-const DevArgs = struct {
-    /// Server port (0 = random).
-    port: u16 = 0,
-    /// Exit after this many seconds (for CI/testing). 0 = run forever.
-    timeout: u32 = 0,
-    /// Positional: handler source path
-    @"--": void,
-    path: []const u8,
-};
+/// The commands and their flags (`src/cli_arguments.zig`, which the
+/// reference page of the command line is written from).
+const arguments = @import("src/cli_arguments.zig");
+const CLIArgs = arguments.CLIArgs;
+const NewArgs = arguments.NewArgs;
+const BuildArgs = arguments.BuildArgs;
+const DevArgs = arguments.DevArgs;
 
 const stderr = std.io.getStdErr().writer();
 
@@ -152,21 +103,8 @@ pub fn main() !void {
 // tiger-web start | trace | schema | failures | replay | benchmark
 // =============================================================
 
-/// The commands of a project's server (`src/main.zig`, `CLIArgs`).
-const server_commands = [_][]const u8{
-    "start",
-    "trace",
-    "schema",
-    "failures",
-    "replay",
-    "benchmark",
-};
-
-/// The commands that only read a file the server left, and so are the
-/// same from either of the project's servers: a project that has only
-/// been run with `dev` has only the Debug one. The others run, write or
-/// measure as the server that ships, and take only that one.
-const server_commands_reading = [_][]const u8{ "failures", "replay" };
+const server_commands = arguments.server_commands;
+const server_commands_reading = arguments.server_commands_reading;
 
 /// How `replay` runs a TypeScript project's handlers, from the
 /// project's directory (`packages/ts/src/bin/tigerweb-replay.ts`): by

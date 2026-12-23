@@ -126,7 +126,9 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
-./zig/zig build test-client  # the browser engine: its arrival model, a headless Chromium, then built pages in parse5
+./zig/zig build test-client  # the browser engine: its arrival model, then headless Chromium, then headless Firefox, then built pages in parse5
+node packages/client/test/browser_test.js --browser=webkit  # the same checks in WebKitGTK (MiniBrowser under a headless sway; not a gate)
+node packages/client/test/deployment_measure.js  # a live page through caddy, and seven tabs: measured, not a gate
 node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
 node packages/client/test/pages_test.js zig-out/bin/tiger-fuzz 12345  # the pages test from a seed (after zig build)
 ./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
@@ -139,14 +141,24 @@ node packages/client/test/pages_test.js zig-out/bin/tiger-fuzz 12345  # the page
 # scan — validate handler annotations against the database schema
 ./zig/zig build scan -- examples/ecommerce-ts/handlers/  # validate annotations
 #
+# reference — the guide's reference pages, written from the code, and the
+# check of the hand-written pages against it
+./zig/zig build reference    # docs/guide/reference-cli.md (the argument structs and their help)
+                             # and reference-limits.md (framework/limits.zig); ci -- scan
+                             # fails when either is stale
+./zig/zig build docs-check   # every flag, build error and limit (number with its unit) that
+                             # docs/guide and site/docs name exists; run by tidy
+python3 site/build.py        # the whole of site/out (kissly.dev) from its sources; needs
+                             # site/requirements.txt; not committed, site.yml builds and deploys it
+#
 # gates — every gate a commit must pass; records the tree when all pass.
 # The pre-commit hook refuses a commit whose files are not that tree
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
 # accepted for a commit of Markdown files only. Either mode first
 # refuses a changed file over tidy's 256 KiB blob limit. A failing
 # gate's output is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
-# check of both projects, tidy, scripts --help), ci -- scan (canonical
-# scan + freshness of generated/),
+# check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
+# scan + freshness of generated/, of the build errors' page and of the reference pages),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
 # test-integration, test-project, test-client. What CI runs beyond them (npm
 # ci, the example's own build, the seeded fuzz run): the top of
@@ -416,7 +428,9 @@ the stand-in's.
 | `packages/client/src/vendor/morph.js` | Datastar 1.0.5's morph, copied (licence: `LICENSE.txt` beside it) |
 | `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
 | `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |
-| `packages/client/test/browser_test.js` | The engine in headless Chromium over the DevTools protocol (`chromium.js`, no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where no browser is found |
+| `packages/client/test/browser_test.js` | The engine in a headless browser (`--browser=chromium`, the default, `firefox` or `webkit`; no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where the browser asked for is not found. Where the browsers differ in what the design names (`differs`: resends of a request with no reply, the back/forward cache with a stream open), each one's behaviour is checked |
+| `packages/client/test/chromium.js`, `firefox.js`, `webkit.js` | The launchers, one small interface (`js`, `navigate`, `back`, `type`, `preload`, `logs`, `newPage`, `close`): Chromium over the DevTools protocol, Firefox over WebDriver BiDi, WebKitGTK's MiniBrowser over its inspector's socket under a headless sway of its own. Each in a new profile, stopped and removed at `close`. A browser that does not say where it listens within 60 s (`KISSLY_BROWSER_START_MS`) is stopped and started again, 3 times in all; the failure names the binary and gives each attempt's stderr. Chrome is looked for before Chromium |
+| `packages/client/test/deployment_measure.js` | A person's measurement, not a gate: a live page through caddy (defaults, `flush_interval`, `encode gzip`, `response_buffers`, HTTP/2 with its own certificate), the time from the server's write to the engine's apply; seven tabs of one profile on one live page. Findings: `docs/plans/client-travel.md`, "Open" 5 and 6 |
 | `packages/client/test/pages_test.js` | The pages the client's build accepts, read by parse5 (a pinned devDependency, this test's alone): `src/client_page_fuzz.zig` (fuzzer `client_page`) writes pages as bytes, cut into literals among regular expressions, and writes out each the build accepted; the test fills every server value with one that would be an attribute in a tag and fails when an element carries it, when it is a script's text, when the tree holds a marker the build did not write, or when a marker the build wrote is text (`<tiger-fuzz> [seed]`) |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
@@ -428,6 +442,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/server.zig` | `ServerType(App, IO, Storage)` — tick loop, connection pool, accepts, prefetch→execute orchestration |
 | `src/framework/server_workers.zig` | `ServerWorkersType(App, Server)` — the server's workers and crons, as functions that take the server (`Server.Workers`). It checks that a handle's dispatches can be taken and recorded, adds them to the pending index, sends their CALLs to idle worker processes, ends each run (`run_end`), submits the operation it named or its failure operation (`submitted_start`, `submitted_not_committed`), stops a run past its deadline and asks for its process's kill after the grace (`stop_overdue`), and ends a worker that is dead. It also starts and ends the crons' runs. A worker's run takes its own reference when its CALL is sent, and one that did not return is logged and recorded once. Its own file because `server.zig` is near the blob limit |
 | `src/framework/server_failures.zig` | `ServerFailuresType(App, Server)` — the server's side of the failure record (`Server.Failures`): the reference a slot takes with its time, and the random seed derived from it (`slot_reference_take`), the one line every failure gets (`slot_failed`), and the record it leaves: a request, a stream's re-render, an operation a worker's run submitted and a cron's run given up on (not one refused for room, `record_wanted`), a cron whose CALL never went out (`cron_unsent`), a worker's run that did not return (`worker_run_failed`). With `--failures-calls`, a record of every CALL answered (`call_sent` numbers each CALL; `call_done` records it just before the next CALL is written over it, or at the commit; `call_abandoned` when its client goes). How long each CALL took (`call_answered`, `time_limit_pass`). The failure page, with the record under its message when `Server.failure_development` is set (`page_write`). Its own file because `server.zig` is near the blob limit |
+| `src/framework/server_processes.zig` | `ServerProcessesType(Server)` — the server's side of its sidecar processes' kills, as functions that take the server (`Server.Processes`). A worker process is paired only if the kernel named its process (`sidecar_worker_unkillable`). A connection given up on (`terminate_sidecar_connection`), a worker process that did not stop its run within the grace (`sidecar_kill_ask`), one whose run did not end cleanly (`worker_process_replace`) and one whose connection closed with no word of the server's (`sidecar_worker_closed`) have their kill recorded once a connection (`sidecar_kill_record`); the server makes no kill syscall, and its owner takes each (`Server.sidecar_kill_take`, in `server.zig`). Its own file because `server.zig` is near the blob limit |
 | `src/framework/failure_record.zig` | The failure record, `<db>.failures`: a file header and a ring of slots (a 4 KiB header, room for a CALL and its answer), its size reserved on the disk at start without call records (`space_reserve`, TigerBeetle's `fs_allocate`), sparse with them; one positioned write per record with no sync, at most 8 a tick (measured), the rest counted; a checksum per header and per frames, so a torn write spoils only its slot; the newest found by one scan at start; a file of another shape moved aside. `Cause` and `kind_of` (application, infrastructure, limit, protocol). Call records (`Options.calls`, `Outcome.answered`, no cause, `call_number`; format 2). The fingerprint of the handlers that answered the CALL (`handlers_fingerprint`, 0 unknown; format 3). How long the CALL took (`Duration`: `call_ticks`, `call_tick_ms`; format 4). Readers for tools and tests (`slot_header_read`, `slot_frames_read`, `find`, `find_all`) |
 | `src/framework/server_streams.zig` | `ServerStreamsType(Connection)` — the server's side of live updates (`Server.live`): the streams' bookkeeping bound to the connections that carry them. It opens or refuses a stream, ends its first render and its re-renders (`rerender_end`), and ends a stream when its client goes, its visitor's session changes or it has lived its time. Each tick it sends heartbeats. The glue that needs the pipeline stays in `server.zig`: a re-render is a slot of kind `.stream`, its stream's request dispatched again from the connection's receive buffer (`stream_rerender_try`, after workers and crons) |
 | `src/framework/live.zig` | `Streams` — the streams of live updates as a pure state machine, as `cron.zig`'s schedule is. It decides which places are taken, which stream is re-rendered next and when, which needs a heartbeat, which has lived its time, and the retry a refused request is told. The server gives it its tick, the storage's commit counters and a random value; `docs/internal/decision-live-updates.md` |
@@ -458,6 +473,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts (the worker timeouts' range in ms and ticks, from `protocol.zig`), the worker processes (`worker_processes_default`, 4; `worker_processes_max`; `worker_stop_grace_ticks`), and the streams' limits (`live_*`: places, the gap between renders, backoff, lifetime, heartbeat, the refusal's retry), each with its reasoning |
+| `src/framework/limits.zig` | The limits a developer can meet, as one table: each takes its value from its constant and says what it bounds and why in a sentence. The reference page of the limits is this table printed. A public number of `protocol.zig`, `constants.zig` or `http.zig` that is in neither it nor its list of the rest (`not_met`) does not compile |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
 | `src/framework/message.zig` | `MessageType(Operation, body_max, handlers)` — the request as the pipeline carries it; a body's type is the one its native handler declares (the `BodyType` of the Context its bound render takes). Also `SessionAction` (none, sign in as a user, sign out), `Identity` (visitor, user, whether the visitor is new), `PipelineResponseType` |
 | `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive: `ctx.fw` holds identity, `now` and `random`), what an entry of the `handlers` table gives (`PrefetchType` from the bound prefetch's return type, `ContextType` from the bound render's first parameter, `handle_skipped`), and `ValidateHandlerType` (comptime check of an entry's four phases, each "the function under [phase] .op", run by dispatch for every native handler) |
@@ -487,6 +503,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | File | Role |
 |---|---|
 | `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema/failures/replay), RunState event loop, admin socket, runtime log level filtering |
+| `src/server_arguments.zig` | The server's commands and flags: the structs `stdx.flags` parses, and the hand-written `--help`. Apart from `main.zig` so the reference page is written from them |
+| `src/cli_arguments.zig` | The same for the CLI (`cli.zig`): `new`, `build`, `dev`, their help, and the names of the server's commands it passes on |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), their failure operations and named operations (`worker_failures`, `worker_operations`, `is_submitted`, `has_workers`; a project with a worker needs `body_max` of at least 4,208), the crons (`crons`, `cron_intervals_ticks`, `is_cron`), the live operations (`is_live`; one with a Zig handler is refused at compile time) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
 | `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
@@ -499,7 +517,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `resolve_identity` (a request's cookie to its visitor and user, or a new visitor; a session past 30 days, stamped ahead of the clock or revoked names nobody), the revocations' cache and the revoke's write, commit and sign-in stamp (`revoke_cutoff`, `revoke_write`, `revoke_committed`, `sign_in_stamp`); `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
 | `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
-| `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig`, whose `handlers` table binds each phase to the function under its annotation |
+| `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (23 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig`, whose `handlers` table binds each phase to the function under its annotation |
 
 **Sidecar & process lifecycle**
 
@@ -602,6 +620,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
+| `src/reference.zig` | `zig build reference`: writes `docs/guide/reference-cli.md` (every command and flag, from the argument structs and the help as printed) and `docs/guide/reference-limits.md` (`framework/limits.zig`). When compiled it checks every flag is named in its program's help and the help names no flag that is not parsed. `ci -- scan` fails when a page is stale; `site/build.py` includes both in the website |
+| `src/docs_check.zig` | `zig build docs-check`, run by `tidy`: every `--flag`, `error[name]` and number with a unit in `docs/guide` and `site/docs` exists in the code (flags, `build_diagnostic.Kind`, the limits' table), or an error names the file and line. What is not the framework's (another program's flag, a measurement) is listed there with what it is, and a list entry no page meets is an error too |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 

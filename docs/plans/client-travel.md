@@ -315,11 +315,17 @@ a browser fetch, and a build that passes it is refused by name.
   its time is up.
 - When the page goes into the browser's back/forward cache its
   streams are closed; when it comes back they are opened again.
+  Chromium and WebKitGTK take a page with a stream open. Firefox does
+  not: it decides before `pagehide`, a request open counts against the
+  page, and going back loads it again (Open 6).
 - A re-render is made for one viewer and carries no order of dispatch.
 - A browser allows six connections to one origin over HTTP/1.1, and
-  each stream holds one. A page of this design has one stream, or one
-  per live part; six tabs still fill it, as they do with Datastar
-  today (Open 5).
+  each stream holds one. The server's four streams a visitor is
+  reached first: a visitor's fifth live tab is not live, and two
+  connections stay free for calls and navigations (Open 5).
+- The engine's requests say `cache: 'no-store'`. Firefox holds a
+  second request of an address until the first has ended, so without
+  it a second tab of a live page had no stream.
 
 ## 6. A call
 
@@ -355,7 +361,10 @@ an answer, and rejecting it would invite a second press of a write
 that was applied.
 
 **A request a browser sends twice.** Chromium sends a request again,
-a POST too, when its connection closes before any byte of a reply.
+a POST too, when its connection closes before any byte of a reply:
+once, and only a request that went out on a connection kept from an
+earlier one. Firefox sends it again until it has been sent ten times.
+WebKitGTK never does (Open 6).
 The server never closes a connection whose request it has read
 without answering it (the teapot), so this happens only when the
 server or a proxy dies with the request in hand. Nothing of the
@@ -517,6 +526,81 @@ step 6 removes it.
    script type.
 4. Native Zig handlers keep today's shape (one page, no list) until a
    Zig render needs more.
-5. Six connections to an origin over HTTP/1.1, to be measured with
-   several tabs; a proxy that speaks HTTP/2 lifts it.
-6. Firefox and Safari; the stream through a real proxy.
+5. Six connections to an origin over HTTP/1.1. Measured 2026-12-23
+   (`packages/client/test/deployment_measure.js`: tabs of one profile
+   on one live page, against the stand-in; Chromium 159, Firefox 162,
+   WebKitGTK 2.54):
+   - With the server's rule of four streams a visitor: tabs one to
+     four are live, from the fifth on a tab is not, over HTTP/1.1 and
+     over HTTP/2, in all three. Such a tab loads, shows the page as
+     it was rendered, and asks again at every `retry:` for as long as
+     it is open. Nothing on it says it is not live. A call from any
+     tab is answered (4 to 9 ms): four streams leave two connections.
+   - With that rule lifted, over HTTP/1.1: Chromium and WebKitGTK
+     give six tabs a stream; the seventh tab stays blank, its
+     navigation waiting for a connection, and loads when another tab
+     is closed. Firefox gives nine tabs a stream and loads the
+     documents of the rest without one. In all three a call from a
+     live tab then has no connection and rejects with `NoReply` after
+     the 30 seconds.
+   - With that rule lifted, over HTTP/2 (caddy): every tab is live
+     (14 tried in Firefox) and calls take 5 to 13 ms.
+   - So a visitor's tabs stop being live at the fifth, by the
+     server's rule and not by the browser's, and HTTP/2 does not move
+     that. The rule must stay under six over HTTP/1.1: at six a
+     visitor's every request to the origin waits, navigations too
+     (the reasoning beside `live_streams_per_visitor_max`, measured).
+   - Open, the owner's: the fifth tab is not told. And a tab nobody
+     looks at holds one of the four places for as long as it is open.
+6. Firefox and WebKit; the stream through a real proxy. Run
+   2026-12-23. The 89 browser checks pass in Chromium 159, Firefox
+   162 (`zig build test-client` runs both) and WebKitGTK 2.54 (by
+   hand: `--browser=webkit`; Safari itself was not run, and its
+   network code is not WebKitGTK's).
+   - The engine changed once: its requests say `cache: 'no-store'`.
+     Firefox holds a second request of an address until the first
+     has ended; a stream does not end, so of two tabs on one live
+     page only the first was live. It is also what makes Firefox's
+     `fetch` resolve at the headers, as the others' does, not at the
+     first byte of the body.
+   - A request whose connection closes before any byte of a reply:
+     Chromium sends it once more (one kept connection), Firefox until
+     it has been sent 10 times, WebKitGTK not again. A POST too: in
+     Firefox a write can run ten times if each attempt is taken and
+     dropped. Only the operation's own rows can tell (section 6).
+   - The back/forward cache: Chromium and WebKitGTK take a live page
+     with its stream open (the engine closes it at `pagehide`).
+     Firefox does not; going back loads the page again and its
+     stream opens as at any load. A live page between two openings
+     of its stream is cached by all three.
+   - A response that is cut: Chromium and WebKitGTK log an error in
+     the console, Firefox logs nothing; the engine sees the same in
+     each (`NoReply`, or the stream opened again). A stream ended
+     with the terminating chunk logs nothing anywhere.
+   - WebKitGTK over plain HTTP/1.1 gives a page the first 123 bytes
+     of a chunk at once and the rest when more bytes come on the
+     connection (measured with one `send` a chunk, too). An event
+     then shows at the next heartbeat, up to 15 s late. Not so over
+     HTTP/2 or compressed (3 ms). A heartbeat sent 5 ms after the
+     event lets it through; one sent in the same write does not.
+     Open, for step 4: whether the server follows each event with a
+     heartbeat a tick later.
+   - Through caddy 2.11 (`deployment_measure.js`; the time from the
+     server's write to the engine's apply): no proxy 2 to 4 ms;
+     caddy's defaults, `flush_interval 10s`, the same with
+     `X-Accel-Buffering` removed, `encode gzip`, and HTTP/2 with its
+     own certificate: 2 to 8 ms each, every event, in Chromium and
+     Firefox. Caddy flushes a `text/event-stream` at each write
+     whatever `flush_interval` says, and does not read
+     `X-Accel-Buffering` (nginx does).
+   - With `response_buffers 1MiB` caddy holds the stream whole,
+     headers too. The live page shows nothing new until the server
+     ends the stream (its ten minutes), then the newest state at
+     once. A call of a live operation rejects with `NoReply` after
+     the 30 seconds, having run on the server; the engine asks once
+     more and waits. A document's own stream has no call and no
+     clock: the page is only stale. Calls that are not live are
+     answered as ever (4 to 6 ms). Open: whether a stream with no
+     byte for two heartbeats should be said to the developer.
+   - Not run: nginx with the engine (it was measured with Datastar's
+     stream, `decision-live-updates.md`), Safari, a phone's browser.

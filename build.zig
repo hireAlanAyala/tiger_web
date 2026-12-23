@@ -321,6 +321,14 @@ pub fn build(b: *std.Build) void {
             "build-errors",
             "Write docs/guide/build-errors.md and the build errors' golden file",
         ),
+        .reference = b.step(
+            "reference",
+            "Write docs/guide/reference-cli.md and reference-limits.md from the code",
+        ),
+        .docs_check = b.step(
+            "docs-check",
+            "Check the flags, build errors and limits the guide and the website name",
+        ),
         .unit_test = b.step("unit-test", "Run unit tests"),
         .unit_test_build = b.step(
             "unit-test-build",
@@ -338,7 +346,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
         .test_client = b.step(
             "test-client",
-            "Run the browser engine's arrival model and its tests in a headless Chromium",
+            "Run the browser engine's arrival model and its tests in headless Chromium and Firefox",
         ),
         .bench = b.step("bench", "Run micro-benchmarks (real mode)"),
         .ci = b.step("ci", "Run the full CI pipeline"),
@@ -431,6 +439,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
     });
+
+    build_reference(
+        b,
+        .{ .reference = steps.reference, .docs_check = steps.docs_check, .tidy = steps.tidy },
+        .{
+            .target = target,
+            .optimize = optimize,
+            .stdx_module = stdx_module,
+            .build_options = main_options,
+        },
+    );
 
     // --- Test pipeline ---
     build_unit_tests(b, .{ .unit_test = steps.unit_test }, .{
@@ -1116,6 +1135,48 @@ fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.linkLibC();
 }
 
+/// The guide's reference pages, written from the code (`main` of
+/// `src/reference.zig`: the command line from the argument structs and
+/// their help, the limits from the table beside the constants), and
+/// the check of the hand-written pages against the same facts (`main`
+/// of `src/docs_check.zig`). `ci -- scan` checks the pages are fresh;
+/// `tidy` runs the check, so a commit of documentation alone meets it.
+fn build_reference(
+    b: *std.Build,
+    steps: struct {
+        reference: *std.Build.Step,
+        docs_check: *std.Build.Step,
+        tidy: *std.Build.Step,
+    },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+    },
+) void {
+    const programs = [_]struct { []const u8, []const u8, *std.Build.Step }{
+        .{ "reference", "src/reference.zig", steps.reference },
+        .{ "docs-check", "src/docs_check.zig", steps.docs_check },
+    };
+    for (programs) |program| {
+        const name, const root, const step = program;
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_source_file = b.path(root),
+            .target = options.target,
+            .optimize = options.optimize,
+        });
+        exe.root_module.addImport("stdx", options.stdx_module);
+        exe.root_module.addOptions("build_options", options.build_options);
+        const cmd = b.addRunArtifact(exe);
+        cmd.setCwd(b.path("."));
+        cmd.has_side_effects = true;
+        step.dependOn(&cmd.step);
+    }
+    steps.tidy.dependOn(steps.docs_check);
+}
+
 /// Aggregate per-module unit tests, wired into the `unit-test` step.
 /// Three categories: pure (no system deps), libc-only (sockets etc.,
 /// Linux-only), libc+sqlite (storage/state-machine).
@@ -1144,6 +1205,9 @@ fn build_unit_tests(
         "src/build_diagnostic.zig",
         "src/build_diagnostic_examples.zig",
         "src/client_html.zig",
+        "src/reference.zig",
+        "src/docs_check.zig",
+        "src/framework/limits.zig",
         "src/framework/supervisor.zig",
     });
 
@@ -1475,9 +1539,11 @@ fn build_adapter_tests(
 /// The browser engine (packages/client/): its arrival rules against a
 /// model, from a random seed the test prints (`node
 /// packages/client/test/model_test.js <seed>` runs it again), then the
-/// engine in a real headless Chromium against the stand-in server. No
-/// browser is a failure, never a skip (docs/plans/client-travel.md, step
-/// 3). Plain node: neither test imports a package.
+/// engine in a real headless Chromium against the stand-in server, then
+/// the same checks in a headless Firefox. One after the other: two
+/// browsers at once are slower than a check's wait. A browser that is
+/// not found is a failure, never a skip (docs/plans/client-travel.md,
+/// step 3). Plain node: the model and the browser tests import no package.
 ///
 /// Then the pages the client's build accepts, read by parse5
 /// (packages/client/test/pages_test.js): the `client_page` fuzzer of
@@ -1490,11 +1556,17 @@ fn build_client_tests(
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
-    const browser = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
-    browser.setName("client browser");
-    browser.has_side_effects = true;
-    browser.step.dependOn(&model.step);
-    steps.test_client.dependOn(&browser.step);
+    const chromium = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
+    chromium.setName("client browser: chromium");
+    chromium.has_side_effects = true;
+    chromium.step.dependOn(&model.step);
+    const firefox = b.addSystemCommand(&.{
+        "node", "packages/client/test/browser_test.js", "--browser=firefox",
+    });
+    firefox.setName("client browser: firefox");
+    firefox.has_side_effects = true;
+    firefox.step.dependOn(&chromium.step);
+    steps.test_client.dependOn(&firefox.step);
     // The fuzz binaries are the reference project's (`build_fuzz`).
     if (!project_is_reference(b)) return;
 
@@ -1506,7 +1578,7 @@ fn build_client_tests(
     pages.setName("client pages");
     pages.has_side_effects = true;
     pages.step.dependOn(steps.install);
-    pages.step.dependOn(&browser.step);
+    pages.step.dependOn(&firefox.step);
     steps.test_client.dependOn(&pages.step);
 }
 
@@ -1631,6 +1703,22 @@ fn build_ci(
         build_errors_freshness.setName("freshness check: build errors");
         build_errors_freshness.step.dependOn(&build_errors.step);
         step_ci.dependOn(&build_errors_freshness.step);
+
+        // The guide's reference pages, written from the argument
+        // structs, their help and the limits' table: the same rule.
+        const reference = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "reference" });
+        reference.setName("reference");
+        reference.has_side_effects = true;
+        const reference_freshness = b.addSystemCommand(&.{
+            "git",
+            "diff",
+            "--exit-code",
+            "docs/guide/reference-cli.md",
+            "docs/guide/reference-limits.md",
+        });
+        reference_freshness.setName("freshness check: reference pages");
+        reference_freshness.step.dependOn(&reference.step);
+        step_ci.dependOn(&reference_freshness.step);
     }
 
     if (default or mode == .@"test") {
@@ -1686,8 +1774,9 @@ fn build_ci(
         // A new user's path end to end: scaffold, compile the project's
         // own server, run it with the real sidecar.
         build_ci_step(b, step_ci, &.{"test-project"});
-        // The browser engine, in the Chrome GitHub's Ubuntu runner has,
-        // and the pages the client's build accepts, read by parse5.
+        // The browser engine, in the Chrome and the Firefox GitHub's
+        // Ubuntu runner has, and the pages the client's build accepts,
+        // read by parse5.
         build_ci_step(b, step_ci, &.{"test-client"});
     }
 }

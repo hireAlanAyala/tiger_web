@@ -20,7 +20,7 @@
 //! started. That is how the server stops a worker's run that is past its
 //! deadline and its grace: the run's process is killed, and nothing else.
 //! It is also how it replaces a worker process whose run did not end
-//! cleanly (`Server.worker_process_replace`): killed, and started fresh.
+//! cleanly (`Server.Processes.worker_process_replace`): killed, and started fresh.
 //!
 //! TB pattern (Vortex LoggedProcess): std.process.Child for spawn,
 //! waitpid(WNOHANG) for non-blocking reap, no signal handlers.
@@ -147,7 +147,7 @@ pub const Supervisor = struct {
 /// (`IO.peer_pid`). The server asks for the kill as it gives up on the
 /// connection, while it is still open from its side, or, for a worker
 /// process, as it reads the connection's close, whatever closed it
-/// (`Server.sidecar_worker_closed`); main.zig calls this in the same
+/// (`Server.Processes.sidecar_worker_closed`); main.zig calls this in the same
 /// turn of its loop, before the supervisor's tick reaps. A pid is
 /// reused only once its process has exited and been reaped. So the
 /// limit: a sidecar whose connecting process exited, and was reaped by

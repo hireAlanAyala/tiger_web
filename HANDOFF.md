@@ -80,12 +80,13 @@ older plans; where they differ from this order, this order holds.
 | A sidecar whose generated table is from another build is refused (protocol 15) | `381c2bf` | `build_digest` in `src/annotation_scanner.zig` |
 | A worker is one function that names the operation taking its result; a failed run runs its failure operation once; nothing reruns (protocol 16) | `49b399e` | `docs/guide/workers.md`, `docs/plans/worker-operations.md` |
 | The site: a home page and the docs, served at kissly.dev | `efaa680`, `9c969aa` | `site/` |
-| The site's deploy: a push to `main` that changes `site/out` publishes it | `b54b212` | `.github/workflows/site.yml` |
+| The site's deploy: a push to `main` that changes a source of the site builds and publishes it | `b54b212`, changed 2026-12-23 | `.github/workflows/site.yml` |
 | CI skips the heavy jobs for a change under `site/` only | `289537a` | `.github/workflows/ci.yml` |
 
-The site is served as files from `site/out`, with no build step in the
-deploy. `site/landing/` and `site/docs/` hold the sources; their
-output is copied or built into `site/out` and committed.
+The site is the folder `site/out`, built by `python3 site/build.py` and
+not committed (since 2026-12-23): the deploy builds it. `site/landing/`
+and `site/docs/` hold the sources, with the reference pages in
+`docs/guide/` that `./zig/zig build reference` writes from the code.
 
 ## What was built (2026-12-12, all on `main`)
 

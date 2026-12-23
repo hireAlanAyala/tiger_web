@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
+const failure_page = @import("framework/failure_page.zig");
 
 const ProjectServer = project_tests.ProjectServer;
 const cli_exe = project_tests.cli_exe;
@@ -102,9 +103,11 @@ test "scaffolded project: replay says whether the handlers are the ones that wer
     // code, which states its own fingerprint.
     try project_tests.handler_edit(shell, dir, "src/count_seen.ts", "<p>seen=", "<p>count=");
     try dev.wait_until_log_count("[shm] polling started", 2);
-    std.time.sleep(project_tests.sidecar_settle_ms * std.time.ns_per_ms);
-    const counted = try dev.request(.GET, "/seen", null);
-    try std.testing.expect(std.mem.indexOf(u8, counted.body, "<p>count=1</p>") != null);
+    // Until the new process answers. Before the server has its READY a
+    // request is answered with the failure page, no CALL sent and no
+    // record made; the old process is gone, so the first answer of a
+    // handler is the new one's first.
+    try counted_wait(&dev);
     const edited = try project_tests.record_newest(shell, project, count_seen, .request, true);
     try std.testing.expect(edited.handlers_fingerprint != 0);
     try std.testing.expect(edited.handlers_fingerprint != second.handlers_fingerprint);
@@ -148,4 +151,34 @@ test "scaffolded project: replay says whether the handlers are the ones that wer
             "2 differ with handlers changed since they were recorded",
         }, &.{ "differ with the handlers that were recorded", "unknown" });
     }
+}
+
+/// How long the edited handler's sidecar has to answer: `dev` restarts
+/// it under `npx tsx`, seconds on a slow runner. Polled, never slept.
+const counted_wait_ms = 120_000;
+const counted_poll_ms = 100;
+
+/// Until GET /seen is answered by a handler with `<p>count=1</p>`;
+/// bounded, and its failure says what was waited for and how long.
+fn counted_wait(dev: *const ProjectServer) !void {
+    const expected = "<p>count=1</p>";
+    var body_last: []const u8 = "";
+    for (0..counted_wait_ms / counted_poll_ms) |_| {
+        if (dev.request(.GET, "/seen", null)) |response| {
+            body_last = response.body;
+            if (failure_page.outcome_of(response.body) == null) {
+                if (std.mem.indexOf(u8, response.body, expected) != null) return;
+                // A handler answered, and not with the new code's first
+                // count: waiting longer cannot change that.
+                break;
+            }
+        } else |_| {}
+        std.time.sleep(counted_poll_ms * std.time.ns_per_ms);
+    }
+    std.debug.print(
+        "\nwaited up to {d} ms for GET /seen to answer \"{s}\" from the edited " ++
+            "handler's new sidecar; the last answer was:\n{s}\n",
+        .{ counted_wait_ms, expected, body_last },
+    );
+    return error.EditedHandlerNeverAnswered;
 }
