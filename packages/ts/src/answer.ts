@@ -361,11 +361,12 @@ function itemsEncode(
   return pos;
 }
 
-/// A page over what one response carries: `page_max`, a full page's
-/// budget in the server's large response buffer (130,688 bytes:
-/// `http_response.page_max`). The server refuses it at the RESULT, and
-/// does the same for a Datastar request's page over 130,672; the CALL
-/// does not say which a request is, so only the larger is checked here.
+/// A page over what one response carries: `page_max`, the larger of a
+/// Datastar page's and a full page's budgets in the server's large
+/// response buffer (130,672 bytes: `http_response.answer_page_max`).
+/// The server refuses it at the RESULT, and does the same for a full
+/// page over 130,560; the CALL does not say which a request is, so only
+/// the larger is checked here.
 function pageOverLimit(operation: string, bytes: number): Error {
   return new Error(
     `[render] .${operation}: the page is ${bytes} bytes; the most a response ` +

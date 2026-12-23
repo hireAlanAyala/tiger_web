@@ -89,6 +89,7 @@ comptime {
     _ = @import("framework/revocations.zig");
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/sse.zig");
+    _ = @import("framework/kissly.zig");
     _ = @import("framework/time.zig");
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");

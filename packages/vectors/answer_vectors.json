@@ -1,0 +1,51 @@
+{
+  "label": "tiger_web.kissly.answers.v1",
+  "build": "00112233445566778899aabbccddeeff",
+  "answers": [
+    {"name": "no items", "live": false, "sum": "20fcece62531a94eccc36ed7a28741b6",
+      "items": [],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 20fcece62531a94eccc36ed7a28741b6\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 20fcece62531a94eccc36ed7a28741b6\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 20fcece62531a94eccc36ed7a28741b6\n</script>"},
+    {"name": "one fragment", "live": false, "sum": "1f2cb6994d10753cd29fba854106e110",
+      "items": [{"kind": "html", "text": "<div id=\"a\">A</div>"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 1f2cb6994d10753cd29fba854106e110\ndata: html <div id=\"a\">A</div>\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 1f2cb6994d10753cd29fba854106e110\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><div id=\"a\">A</div><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 1f2cb6994d10753cd29fba854106e110\n</script>"},
+    {"name": "a document, live", "live": true, "sum": "82db7d2979a5818056d8eb42a0c97c6a",
+      "items": [{"kind": "html", "text": "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body><ul id=\"l\"></ul></body></html>\n"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 82db7d2979a5818056d8eb42a0c97c6a\ndata: html <!DOCTYPE html>\ndata: + <html><head><title>T</title></head>\ndata: + <body><ul id=\"l\"></ul></body></html>\ndata: +\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 82db7d2979a5818056d8eb42a0c97c6a live\n</script>",
+      "document": "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body><ul id=\"l\"></ul></body></html>\n<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 82db7d2979a5818056d8eb42a0c97c6a live\n</script>"},
+    {"name": "a document after white space, any case", "live": false, "sum": "8da5cf81f1d82c30fbfb25e81872bf52",
+      "items": [{"kind": "html", "text": " \t\r\n<HTML><body>x</body></HTML>"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 8da5cf81f1d82c30fbfb25e81872bf52\ndata: html  \t\ndata: + <HTML><body>x</body></HTML>\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 8da5cf81f1d82c30fbfb25e81872bf52\n</script>",
+      "document": " \t\r\n<HTML><body>x</body></HTML><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 8da5cf81f1d82c30fbfb25e81872bf52\n</script>"},
+    {"name": "the order: html, js, html, signals", "live": false, "sum": "0beb9535a7e544ab62b73426ced124d2",
+      "items": [{"kind": "html", "text": "<div id=\"a\"><span>A1</span></div>"}, {"kind": "js", "text": "{\"code\":\"window.__order = 1\",\"values\":{}}"}, {"kind": "html", "text": "<div id=\"c\">C1</div>"}, {"kind": "signals", "text": "{\"d\":\"after1\",\"n\":2.5,\"ok\":true}"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 0beb9535a7e544ab62b73426ced124d2\ndata: html <div id=\"a\"><span>A1</span></div>\ndata: js {\"code\":\"window.__order = 1\",\"values\":{}}\ndata: html <div id=\"c\">C1</div>\ndata: signals {\"d\":\"after1\",\"n\":2.5,\"ok\":true}\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 0beb9535a7e544ab62b73426ced124d2\njs {\"code\":\"window.__order = 1\",\"values\":{}}\nsignals {\"d\":\"after1\",\"n\":2.5,\"ok\":true}\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><div id=\"a\"><span>A1</span></div><div id=\"c\">C1</div><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 0beb9535a7e544ab62b73426ced124d2\njs {\"code\":\"window.__order = 1\",\"values\":{}}\nsignals {\"d\":\"after1\",\"n\":2.5,\"ok\":true}\n</script>"},
+    {"name": "edges: adjacent, empty, trailing break, CR LF, CR", "live": false, "sum": "eb027f174087a5e5bd098307b182a3c3",
+      "items": [{"kind": "html", "text": "<b id=\"x1\">1</b>"}, {"kind": "html", "text": "<b id=\"x2\">2</b>"}, {"kind": "html", "text": ""}, {"kind": "html", "text": "<p id=\"x3\">t</p>\n"}, {"kind": "html", "text": "<textarea id=\"x4\">a\r\nb\rc</textarea>"}, {"kind": "html", "text": "a\n\nb"}, {"kind": "html", "text": "\n"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff eb027f174087a5e5bd098307b182a3c3\ndata: html <b id=\"x1\">1</b>\ndata: html <b id=\"x2\">2</b>\ndata: html\ndata: html <p id=\"x3\">t</p>\ndata: +\ndata: html <textarea id=\"x4\">a\ndata: + b\ndata: + c</textarea>\ndata: html a\ndata: +\ndata: + b\ndata: html\ndata: +\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff eb027f174087a5e5bd098307b182a3c3\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><b id=\"x1\">1</b><b id=\"x2\">2</b><p id=\"x3\">t</p>\n<textarea id=\"x4\">a\r\nb\rc</textarea>a\n\nb\n<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff eb027f174087a5e5bd098307b182a3c3\n</script>"},
+    {"name": "values escaped and not", "live": false, "sum": "35e540fe7e8ee7a6b6bd8ac39cf14027",
+      "items": [{"kind": "js", "text": "{\"code\":\"f(s)\",\"values\":{\"s\":\"\\u003c/script\\u003e\\\"'` \\\\ ${x}    café\"}}"}, {"kind": "signals", "text": "{\"message\":\"Saved \\u003cb\\u003e\",\"count\":0}"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 35e540fe7e8ee7a6b6bd8ac39cf14027\ndata: js {\"code\":\"f(s)\",\"values\":{\"s\":\"\\u003c/script\\u003e\\\"'` \\\\ ${x}    café\"}}\ndata: signals {\"message\":\"Saved \\u003cb\\u003e\",\"count\":0}\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 35e540fe7e8ee7a6b6bd8ac39cf14027\njs {\"code\":\"f(s)\",\"values\":{\"s\":\"\\u003c/script\\u003e\\\"'` \\\\ ${x}    café\"}}\nsignals {\"message\":\"Saved \\u003cb\\u003e\",\"count\":0}\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 35e540fe7e8ee7a6b6bd8ac39cf14027\njs {\"code\":\"f(s)\",\"values\":{\"s\":\"\\u003c/script\\u003e\\\"'` \\\\ ${x}    café\"}}\nsignals {\"message\":\"Saved \\u003cb\\u003e\",\"count\":0}\n</script>"},
+    {"name": "signals alone, live", "live": true, "sum": "8841d493fc5506523cf2dedf04adc770",
+      "items": [{"kind": "signals", "text": "{\"message\":\"Saved\"}"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 8841d493fc5506523cf2dedf04adc770\ndata: signals {\"message\":\"Saved\"}\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 8841d493fc5506523cf2dedf04adc770 live\nsignals {\"message\":\"Saved\"}\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff 8841d493fc5506523cf2dedf04adc770 live\nsignals {\"message\":\"Saved\"}\n</script>"},
+    {"name": "non-ASCII markup", "live": false, "sum": "a0156b35c45a3ca2e77fee24d8dcb434",
+      "items": [{"kind": "html", "text": "<p id=\"u\">café 😀  </p>"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\ndata: html <p id=\"u\">café 😀  </p>\n\n",
+      "script": "<script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\n</script>",
+      "document": "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><p id=\"u\">café 😀  </p><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\n</script>"}
+  ]
+}

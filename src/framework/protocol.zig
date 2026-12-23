@@ -1819,11 +1819,12 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // none has it, and the SDK refuses a route body over it at the
         // `route` that returned it, as the server does at the RESULT.
         "\"body_max_default\":{d}," ++
-        // The most bytes of page a handle answer can carry: a full
-        // page's in a large response buffer (`http_response.page_max`).
-        // The CALL does not say whether the request is Datastar's, so
-        // the SDK checks the larger of the two budgets; the server
-        // refuses a Datastar page in the 16 bytes between them.
+        // The most bytes of page a handle answer can carry: the larger
+        // of a full page's and a Datastar page's budgets in a large
+        // response buffer (`http_response.answer_page_max`). The CALL
+        // does not say which the request is, so the SDK checks the
+        // larger; the server refuses a full page in the 112 bytes
+        // between them.
         "\"page_max\":{d}," ++
         // The bytes of the operation's context (time, visitor, user,
         // seed) that start the args of an operation's CALLs.
@@ -1851,7 +1852,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         queries_max,
         declarations_max,
         @import("http.zig").body_max,
-        @import("http_response.zig").page_max(.large, false),
+        @import("http_response.zig").answer_page_max,
         operation_context_size,
         worker_processes_max,
         worker_failure_body_max,

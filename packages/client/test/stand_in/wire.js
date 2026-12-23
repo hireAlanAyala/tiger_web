@@ -53,20 +53,21 @@ function jsonCheck(text, what) {
 
 const primitive = (v) => typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
 const plainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-export const documentIs = (markup) => /^\s*<(?:!doctype|html)/i.test(markup)
+// Markup that begins, after spaces, tabs and line breaks, with `<!doctype`
+// or `<html`, in any case: a whole document (the Zig server's
+// `document_wraps`, src/framework/kissly.zig).
+export const documentIs = (markup) => /^[ \t\n\r]*<(?:!doctype|html)/i.test(markup)
 
-// The server's checks, refusing the answer whole.
+// The server's checks, refusing the answer whole. It reads no markup: a
+// list with a whole document beside other markup is the SDK's to refuse
+// (renderItems in packages/ts/src/items.ts), not the server's.
 export function itemsCheck(items) {
   if (items.length > itemsMax) throw new AnswerRefusal(`${items.length} items, more than ${itemsMax}`)
-  let documents = 0
-  let htmls = 0
   for (const [i, item] of items.entries()) {
     if (!Object.hasOwn(kindByte, item.kind)) throw new AnswerRefusal(`item ${i}: no kind ${item.kind}`)
     if (typeof item.text !== 'string' || !item.text.isWellFormed()) throw new AnswerRefusal(`item ${i}: not UTF-8`)
     if (item.kind === 'html') {
-      htmls++
       if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(item.text)) throw new AnswerRefusal(`item ${i}: a control byte in markup`)
-      if (documentIs(item.text)) documents++
     } else if (item.kind === 'js') {
       const v = jsonCheck(item.text, `item ${i} (js)`)
       if (!plainObject(v) || typeof v.code !== 'string' || !plainObject(v.values) || Object.keys(v).length !== 2) {
@@ -77,7 +78,6 @@ export function itemsCheck(items) {
       if (!plainObject(v) || !Object.values(v).every(primitive)) throw new AnswerRefusal(`item ${i} (signals): not an object of names to primitives`)
     }
   }
-  if (documents > 0 && htmls > 1) throw new AnswerRefusal('a whole document is the only html item of its list')
 }
 
 // A call's answer and a live event: one event. CR LF and CR in markup are
@@ -98,4 +98,12 @@ export function eventOf(stamp, items) {
 export function answerScriptOf(stamp, live, items) {
   const lines = items.filter((item) => item.kind !== 'html').map((item) => `${item.kind} ${item.text}\n`).join('')
   return `<script type="kissly-answer">\nat ${stamp}${live ? ' live' : ''}\n${lines}</script>`
+}
+
+// A navigation's document: the html items as they are, inside a document
+// that loads the engine when they are not one, then its answer script.
+export function documentOf(build, stamp, live, items) {
+  const markup = items.filter((item) => item.kind === 'html').map((item) => item.text).join('')
+  const wrap = documentIs(markup) ? '' : `<!DOCTYPE html><html><head><meta charset="utf-8"><script src=/kissly-${build}.js></script></head><body>`
+  return wrap + markup + answerScriptOf(stamp, live, items)
 }

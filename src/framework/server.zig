@@ -3143,8 +3143,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 else
                     "",
             });
-            const sdk_page_max = comptime App.response_body_max(.large, false);
-            comptime assert(App.response_body_max(.large, true) < sdk_page_max);
+            // The SDK refuses a page over its `page_max`
+            // (`http_response.answer_page_max`): a larger one is the
+            // sidecar's fault; one within it that this request's budget
+            // does not fit is the render's failure.
+            const sdk_page_max = http_response.answer_page_max;
             return if (html_len > sdk_page_max) .violation else .failed;
         }
 

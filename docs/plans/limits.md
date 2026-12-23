@@ -46,7 +46,7 @@ otherwise, and reach the TypeScript SDK through `packages/vectors`.
 | A two-trip prefetch's declarations | 128 KiB encoded | 4,113 bytes | `declarations_max`, 128 KiB, a buffer of its own in the slot, checked whole |
 | A handle answer (status, writes, dispatches, page) | one shared 256 KiB budget, no fixed shares | 105,824-byte slot buffer, 16-bit offsets | `handle_answer_max` (sidecar_answer.zig): `frame_max` less the 10-byte prefix, 262,134 bytes, 32-bit offsets |
 | A route body (TypeScript) | `body_max` settable in a TypeScript project; the 4,000-character search works with the defaults | 4,096, not settable | `body_max = N` in `.tigerweb`, 1,024 to 65,535 (default 4,096); the binding derives `request_body_max` and `body_max` (`src/app.zig`) |
-| A page | 64 KiB per connection kept (a benchmarked decision); a larger page borrows a 128 KiB buffer from a small pool allocated at startup | past 64 KiB the server stops | 65,152 bytes (65,136 framed for Datastar) in the connection's buffer; 130,688 (130,672) in a borrowed 128 KiB buffer (`page_max` in `http_response.zig`, `response_pool.zig`). A Datastar page's lines are data lines of their own, 15 bytes more per line break: it fits by its size once encoded (`page_fits`); a page of only line breaks fits up to 4,071 (8,167) |
+| A page | 64 KiB per connection kept (a benchmarked decision); a larger page borrows a 128 KiB buffer from a small pool allocated at startup | past 64 KiB the server stops | 65,024 bytes (65,136 framed for Datastar; the full page's header reserve, 512, holds the engine's policy too) in the connection's buffer; 130,560 (130,672) in a borrowed 128 KiB buffer (`page_max` in `http_response.zig`, `response_pool.zig`). A Datastar page's lines are data lines of their own, 15 bytes more per line break: it fits by its size once encoded (`page_fits`); a page of only line breaks fits up to 4,071 (8,167) |
 | A log entry | sized for the largest legal answer plus its 80-byte header | 256 KiB: 66 bytes short at worst | `entry_max` (wal.zig): 80 + `frame_max` = 262,224 |
 
 Memory: the slots are on the heap, allocated at startup. A slot is
@@ -122,10 +122,11 @@ The developer gets the detail in the log; the page never shows it.
     time; only the build checks the names it can read;
   - writes or dispatches from a read: the SDK does not know which
     operations write;
-  - a Datastar page within a full page's budget (130,688) that does
-    not fit once encoded (over 130,672 for a page of one line, less for
-    one of many lines: 15 bytes per line break): the SDK checks only
-    the full page's, not knowing which a request is;
+  - a page within the SDK's `page_max` (130,672, a Datastar page's
+    budget of one line) that does not fit its request's: a full page
+    over 130,560, a Datastar page of many lines (15 bytes per line
+    break), an engine's answer once written: the SDK checks only the
+    larger, not knowing which a request is;
   - a two-trip route body over `body_max`: the SDK checks the same
     comparison against its build's `bodyMax`, and READY does not check
     that it is the server's `App.body_max`.
@@ -250,7 +251,7 @@ For the owner, one line each:
   one line; from 4,072 for a page of only line breaks) no longer stops
   the server (da17a4c): it is answered, "saved" only if the commit kept a write or
   dispatched a worker, "failed" otherwise. A page past its render
-  buffer (65,152 bytes for a navigation, 65,536 for Datastar) still
+  buffer (65,024 bytes for a navigation, 65,536 for Datastar) still
   stops the server, at the HTML writer's assertion (`html.zig`).
   The panic in `encode_response` (`src/app.zig`) is no longer reached:
   the server checks the page against the response first. A typed

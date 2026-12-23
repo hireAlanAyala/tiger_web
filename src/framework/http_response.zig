@@ -5,6 +5,7 @@ const auth = @import("auth.zig");
 const http = @import("http.zig");
 const sse = @import("sse.zig");
 const message = @import("message.zig");
+const kissly = @import("kissly.zig");
 const Identity = message.Identity;
 const SessionAction = message.SessionAction;
 
@@ -26,9 +27,12 @@ pub const Response = struct {
 /// "Cache-Control: no-cache\r\n" (25) +
 /// "Connection: keep-alive\r\n" (24) +
 /// "Set-Cookie: __Host-tiger_id=...;...\r\n" (`auth.set_cookie_header_max`,
-/// 235) + "\r\n" (2) = 371 at most (a Content-Length of 10 digits). Round up
-/// for safety; checked below.
-pub const header_reserve: u32 = 384;
+/// 235) + "\r\n" (2) = 371 at most (a Content-Length of 10 digits), and
+/// for a document of the browser's engine its policy
+/// (`kissly.policy_header`, 80): 451. Rounded up to 512, as
+/// `docs/plans/client-travel.md` (section 3) has it: room for one more
+/// header without moving every budget again. Checked below.
+pub const header_reserve: u32 = 512;
 
 comptime {
     // The longest headers `backfill_headers` writes fit the reserve,
@@ -40,7 +44,8 @@ comptime {
         "Cache-Control: no-cache\r\n".len +
         auth.set_cookie_header_max + "\r\n".len;
     assert(headers_max == 371);
-    assert(headers_max <= header_reserve);
+    assert(headers_max + kissly.policy_header.len == 451);
+    assert(headers_max + kissly.policy_header.len <= header_reserve);
 }
 
 /// The buffer a response is encoded into: a connection's own
@@ -61,8 +66,8 @@ pub const ResponseBuffer = enum {
 /// The most bytes of page one response can carry: what is left of the
 /// buffer it is encoded into once the response's own bytes are in it.
 ///
-/// - A full page: the header reserve before the body (384, which holds
-///   the longest headers with a cookie).
+/// - A full page: the header reserve before the body (512, which holds
+///   the longest headers with a cookie and the engine's policy).
 /// - A Datastar request: the event stream's headers with room for the
 ///   longest cookie (`sse.headers_max`, 352), then one patch event's
 ///   framing around the page (`sse.patch_event_overhead`, 48). That is
@@ -75,8 +80,8 @@ pub const ResponseBuffer = enum {
 ///
 /// | buffer                 | full page            | Datastar                  |
 /// |------------------------|----------------------|---------------------------|
-/// | connection's, 65,536   | 65,536-384 = 65,152  | 65,536-352-48 = 65,136    |
-/// | large, 131,072         | 131,072-384 = 130,688| 131,072-352-48 = 130,672  |
+/// | connection's, 65,536   | 65,536-512 = 65,024  | 65,536-352-48 = 65,136    |
+/// | large, 131,072         | 131,072-512 = 130,560| 131,072-352-48 = 130,672  |
 ///
 /// No length on the way is narrower than 32 bits: the response's offset
 /// and length (`Response`), the connection's send positions, and
@@ -112,6 +117,20 @@ pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
         buffer.size() - header_reserve;
 }
 
+/// The most bytes of page a handle answer can carry, the larger of the
+/// two budgets in a large buffer: the CALL does not say which a request
+/// is, so the SDK holds a page to this (`page_max` in the vectors) and
+/// the server refuses, as the render's failure, a page within it that
+/// its own request's budget does not fit. Since the header reserve grew
+/// to hold the engine's policy (512), a Datastar page's budget is the
+/// larger, by 112 bytes.
+pub const answer_page_max: u32 = @max(page_max(.large, false), page_max(.large, true));
+
+comptime {
+    assert(answer_page_max == 130_672);
+    assert(answer_page_max == page_max(.large, true));
+}
+
 /// Whether `page` fits the response it is for, in `buffer`, once
 /// encoded: a full page within `page_max`; a Datastar page as its
 /// patch event (`sse.patch_event_size`, one data line per line of the
@@ -142,12 +161,12 @@ comptime {
     // shape: comptime asserts guard a specific unsafe operation).
     assert(http.send_buf_max > header_reserve);
     assert(http.send_buf_max > sse.headers_max + sse.patch_event_overhead);
-    assert(page_max(.connection, false) == 65_152);
+    assert(page_max(.connection, false) == 65_024);
     assert(page_max(.connection, true) == 65_136);
-    assert(page_max(.large, false) == 130_688);
+    assert(page_max(.large, false) == 130_560);
     assert(page_max(.large, true) == 130_672);
     // A large page is one a connection's buffer cannot hold.
-    assert(page_max(.large, true) > page_max(.connection, false));
+    assert(page_max(.large, false) > page_max(.connection, true));
     // The worst case of `page_fits`: a Datastar page of only line
     // breaks, 16 bytes each in the event. The largest such page that
     // fits, and one byte more that does not.
@@ -213,8 +232,8 @@ comptime {
     const line_break_event_bytes = sse.patch_event_line_overhead + 1;
     assert(sse.patch_event_overhead + line_break_event_bytes * 4_068 <= stream_event_max);
     assert(sse.patch_event_overhead + line_break_event_bytes * 4_069 > stream_event_max);
-    // A stream's page is one a connection's buffer holds as an answer
-    // that is not a stream, too: a stream's framing is the larger.
+    // A stream's page is one a connection's buffer holds as a Datastar
+    // answer that is not a stream, too: a stream's framing is the larger.
     assert(stream_page_max < page_max(.connection, true));
     // The stream's headers keep 256 bytes for a cookie, as an SSE
     // answer's (`sse.stream_headers_max`): the longest the server
@@ -225,9 +244,50 @@ comptime {
     assert(http.send_buf_max < 1 << 20);
 }
 
+// =====================================================================
+// The browser engine's answers (`kissly.zig`), measured on the items as
+// the sidecar sent them, before any write of the answer is applied
+// (`docs/plans/client-travel.md`, section 4). The budgets are a page's:
+// a call's event and a document in a connection's own buffer or a large
+// one borrowed; a live event, and a live operation's document, in a
+// connection's own.
+// =====================================================================
+
+/// The bytes a call's answer takes in its buffer: the event stream's
+/// headers with room for the longest cookie (`sse.headers_max`), then
+/// its one event.
+pub fn engine_event_size(items: []const kissly.Item) usize {
+    return sse.headers_max + kissly.event_size(items);
+}
+
+/// The bytes a document's answer takes: the header reserve, then the
+/// document and its script.
+pub fn engine_document_size(items: []const kissly.Item, live: bool) usize {
+    return header_reserve + kissly.document_size(items, live);
+}
+
+/// The bytes a live event takes after a stream's headers and the
+/// chunk's size line: the event and the chunk's CR LF. Within
+/// `stream_event_max` for a live operation's every answer: its events,
+/// and its document at the navigation too, so that a page that loads is
+/// a page whose updates fit (section 3).
+pub fn engine_stream_event_fits(items: []const kissly.Item) bool {
+    return kissly.event_size(items) <= stream_event_max;
+}
+
+/// The most bytes of a live event: `stream_event_max`, for messages.
+pub const engine_stream_event_max = stream_event_max;
+
 /// Write HTTP headers right-aligned into the reserved space before the body.
-/// Always 200 OK — see decisions/always-200.md.
-pub fn backfill_headers(send_buf: []u8, body_len: usize, set_cookie_header: ?[]const u8) Response {
+/// Always 200 OK — see decisions/always-200.md. `policy`: a document of
+/// the browser's engine, sent with its Content-Security-Policy
+/// (`kissly.policy_header`).
+pub fn backfill_headers(
+    send_buf: []u8,
+    body_len: usize,
+    set_cookie_header: ?[]const u8,
+    policy: bool,
+) Response {
     // Build headers into a stack buffer.
     var hdr_buf: [header_reserve]u8 = undefined;
     var pos: usize = 0;
@@ -256,9 +316,15 @@ pub fn backfill_headers(send_buf: []u8, body_len: usize, set_cookie_header: ?[]c
 
     if (set_cookie_header) |cookie_hdr| {
         assert(cookie_hdr.len > 0);
-        assert(cookie_hdr.len <= header_reserve);
+        assert(cookie_hdr.len <= auth.set_cookie_header_max);
         stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..cookie_hdr.len], cookie_hdr);
         pos += cookie_hdr.len;
+    }
+
+    if (policy) {
+        const header = kissly.policy_header;
+        stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..header.len], header);
+        pos += header.len;
     }
 
     const crlf = "\r\n";

@@ -18,7 +18,7 @@
 // held one: one connection.
 import http from 'node:http'
 import fs from 'node:fs'
-import { sumOf, digest, itemsCheck, eventOf, answerScriptOf, documentIs } from './wire.js'
+import { sumOf, digest, itemsCheck, eventOf, answerScriptOf, documentOf } from './wire.js'
 import { renderItems } from '../../../ts/src/items.ts'
 import { engineElement, engineElementSet } from './pages/head.js'
 import * as board from './pages/board.js'
@@ -104,13 +104,11 @@ export function standIn(engineFile) {
   // A navigation's document: the render's markup as it is, then its answer
   // script. The server's own documents (the failure page, a fragment asked
   // for by a navigation) carry the engine's element, which it knows.
-  function documentOf(items, failed, live) {
+  function navigationOf(items, failed, live) {
     const sum = sumOf(items)
-    let markup = failed
-      ? `<!DOCTYPE html><html><head><meta charset="utf-8">${engineElement}<title>Failed</title></head><body>${items[0].text}</body></html>`
-      : items.filter((item) => item.kind === 'html').map((item) => item.text).join('')
-    if (!failed && !documentIs(markup)) markup = `<!DOCTYPE html><html><head><meta charset="utf-8">${engineElement}</head><body>${markup}`
-    return markup + answerScriptOf(`${ctl.build} ${sum}`, live && !failed, failed ? [] : items)
+    if (!failed) return documentOf(engineBuild, `${ctl.build} ${sum}`, live, items)
+    const markup = `<!DOCTYPE html><html><head><meta charset="utf-8">${engineElement}<title>Failed</title></head><body>${items[0].text}</body></html>`
+    return markup + answerScriptOf(`${ctl.build} ${sum}`, false, [])
   }
 
   // --- the gate ----------------------------------------------------------------
@@ -274,7 +272,7 @@ export function standIn(engineFile) {
       ctl.log.push({ kind: 'navigation', url: req.url })
       const result = run(found.route, { id: found.id, query: url.searchParams, body })
       commitsFlush()
-      const document = Buffer.from(documentOf(result.items, result.failed, found.route.live))
+      const document = Buffer.from(navigationOf(result.items, result.failed, found.route.live))
       const headers = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy, 'content-length': document.length }
       if (cookies(req).kv === undefined) headers['set-cookie'] = `kv=${ctl.references}${Date.now().toString(16)}; Path=/; SameSite=Lax`
       res.writeHead(200, headers)

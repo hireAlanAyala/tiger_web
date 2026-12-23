@@ -111,7 +111,7 @@ const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 20
 /// The most bytes of page a response carries, worked out here as the
 /// simulation's tests work it out, and checked against the server's
 /// own numbers in `main`: a connection's send buffer (65,536) or a large
-/// one (131,072), less the full page's header reserve (384), or less the
+/// one (131,072), less the full page's header reserve (512), or less the
 /// event stream's headers with room for a cookie (352) and one patch
 /// event's framing (48).
 fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
@@ -119,7 +119,13 @@ fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
         .connection => 65_536,
         .large => 131_072,
     };
-    return if (datastar) size - 352 - 48 else size - 384;
+    return if (datastar) size - 352 - 48 else size - 512;
+}
+
+/// The SDK's `page_max`: the larger of the two budgets in a large
+/// buffer, Datastar's (the CALL does not say which a request is).
+fn sdk_page_max() u32 {
+    return @max(page_max(.large, false), page_max(.large, true));
 }
 
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
@@ -800,6 +806,7 @@ fn comptime_check_budgets() void {
         assert(App.response_body_max(.connection, datastar) == page_max(.connection, datastar));
         assert(App.response_body_max(.large, datastar) == page_max(.large, datastar));
     }
+    assert(sdk_page_max() == @import("framework/http_response.zig").answer_page_max);
 }
 
 fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
@@ -2847,7 +2854,7 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
     if (shape.items_fault == .script_valid) return .refuse_kept;
     const page_len = list.page_len;
     if (context.datastar) |datastar| {
-        if (page_len > page_max(.large, false)) return .refuse;
+        if (page_len > sdk_page_max()) return .refuse;
         if (page_len > page_max(.large, datastar)) return .refuse_kept;
     } else if (list.count > 0) {
         // A submitted operation's or a cron's: no browser, no render,

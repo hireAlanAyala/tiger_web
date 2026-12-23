@@ -816,7 +816,7 @@ pub fn encode_response(
         }
         return .{
             .status = status,
-            .response = http_response.backfill_headers(send_buf, html.len, set_cookie),
+            .response = http_response.backfill_headers(send_buf, html.len, set_cookie, false),
         };
     }
 }

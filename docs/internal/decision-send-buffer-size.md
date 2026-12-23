@@ -171,8 +171,8 @@ See `docs/guide/pagination.md` for the user-facing pattern.
 
 The 64 KiB buffer per connection stands. Since 2026-12-09 a sidecar's
 page larger than it borrows a 128 KiB buffer from a pool allocated at
-startup (`src/framework/response_pool.zig`), up to 130,688 bytes of
-page. A buffer has one holder at a time: the pipeline slot from the
+startup (`src/framework/response_pool.zig`), up to 130,672 bytes of
+page (130,560 for a full page, since its header reserve grew to 512). A buffer has one holder at a time: the pipeline slot from the
 moment its answer is accepted, then the connection from the render
 until its send ends, then nobody. When every buffer is held, a large
 page is refused whole, nothing applied. A Zig handler's page does not
