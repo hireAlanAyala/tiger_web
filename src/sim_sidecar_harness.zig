@@ -835,9 +835,8 @@ pub const SimSidecar = struct {
                     if (writes) self.write_sql else null,
                     if (writes) self.write_sql_second else null,
                 );
-                const html = self.page;
-                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
-                data_pos += html.len;
+                // A request's render ran: its page is one html item.
+                data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
                 if (self.handle_result_cut_short) data_pos = 1;
             }
         } else {
@@ -997,9 +996,8 @@ pub const SimSidecar = struct {
             if (scripted) self.cron_write_sql else null,
             null,
         );
-        const html = if (scripted) self.cron_page else "";
-        stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
-        data_pos += html.len;
+        const page = if (scripted) self.cron_page else "";
+        data_pos += items_unrendered_write(data_buf[data_pos..], page);
         if (answer == .violation) data_pos = 1;
         result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
     }
@@ -1067,9 +1065,7 @@ pub const SimSidecar = struct {
                     self.write_sql,
                     self.write_sql_second,
                 );
-                const html = self.submitted_page;
-                stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
-                data_pos += html.len;
+                data_pos += items_unrendered_write(data_buf[data_pos..], self.submitted_page);
                 if (self.handle_result_cut_short) data_pos = 1;
                 if (self.submitted_fails) flag = .failure;
             },
@@ -1332,6 +1328,15 @@ pub const SimSidecar = struct {
         assert(protocol.SessionByte.names_user(byte));
         std.mem.writeInt(u128, buf[1..][0..protocol.session_user_size], user, .little);
         return 1 + protocol.session_user_size;
+    }
+
+    /// The items of an operation no render runs for (a cron's run, a
+    /// submitted operation): none, as the SDK sends, or, for a test of
+    /// the refusal, `page` as one html item.
+    fn items_unrendered_write(buf: []u8, page: []const u8) usize {
+        if (page.len > 0) return protocol.items_write_page(buf, page);
+        buf[0] = 0;
+        return 1;
     }
 
     /// Build handle RESULT data:
@@ -2894,16 +2899,30 @@ pub const Answer = struct {
         return 2 + insert_sql.len + 1 + (1 + 2 + email_len) + (1 + 2 + code_len);
     }
 
+    /// The render's list (protocol 19): one html item, a page of
+    /// `page_len` bytes. `items_size` bytes more than the page.
     pub fn page(answer: *Answer, page_len: usize) void {
+        answer.items_html_header(page_len);
         fill(answer.buf[answer.len..][0..page_len], 'p');
         answer.len += page_len;
     }
 
-    /// A page of exactly `content`: one with line breaks, for a
-    /// Datastar request's event.
+    /// A page of exactly `content`, as the list's one html item: one
+    /// with line breaks, for a Datastar request's event.
     pub fn page_bytes(answer: *Answer, content: []const u8) void {
+        answer.items_html_header(content.len);
         stdx.copy_disjoint(.exact, u8, answer.buf[answer.len..][0..content.len], content);
         answer.len += content.len;
+    }
+
+    /// The bytes a list of one html item takes beside its page: the
+    /// count and the item's header.
+    pub const items_size = 1 + protocol.item_header_size;
+
+    fn items_html_header(answer: *Answer, page_len: usize) void {
+        answer.int(u8, 1);
+        answer.int(u8, @intFromEnum(protocol.ItemKind.html));
+        answer.int(u32, @intCast(page_len));
     }
 };
 

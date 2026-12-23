@@ -629,11 +629,19 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             slot: *const PipelineSlot,
             outcome: CancelOutcome,
         ) failure_record.Cause {
-            if (slot.sidecar.handle_refused_unkept) assert(outcome == .failed);
+            const unkept = slot.sidecar.handle_refused_unkept;
+            const undeliverable = slot.sidecar.handle_items_undeliverable;
+            if (unkept) assert(outcome == .failed);
+            if (undeliverable) assert(outcome == .failed);
+            // One of the two at most: the second check runs only after
+            // the first passed (`parse_handle_answer`).
+            if (unkept) assert(!undeliverable);
             return switch (outcome) {
                 .violation => .answer_violation,
-                .failed => if (slot.sidecar.handle_refused_unkept)
+                .failed => if (unkept)
                     .refusal_unkept
+                else if (undeliverable)
+                    .items_undeliverable
                 else
                     .answer_over_limit,
                 .no_room => .no_room,

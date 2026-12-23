@@ -19,7 +19,6 @@ const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const FailureWriter = @import("failure_record.zig").Writer;
 const FailureCause = @import("failure_record.zig").Cause;
 const TableSet = @import("storage.zig").TableSet;
-const checksum = @import("checksum.zig").checksum;
 const log = marks.wrap_log(std.log.scoped(.server));
 const Trace = @import("../trace.zig");
 
@@ -2204,7 +2203,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .slot = server.slot_index(slot),
                 .op = @intFromEnum(slot.msg.?.operation),
             } });
-            return .{ .page = .{ .reads = slot.reads, .checksum = checksum(html) } };
+            return .{ .page = .{
+                .reads = slot.reads,
+                .checksum = slot.sidecar.handle_items_checksum,
+            } };
         }
 
         /// A stream's first render ended with a page, accepted: it is
@@ -3511,14 +3513,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
-            assert(slot.sidecar.html_offset + html_len == slot.sidecar.handle_len);
+            assert(slot.sidecar.html_offset + html_len <= slot.sidecar.handle_len);
             const conn = slot.connection orelse {
                 assert(slot.kind == .submitted or slot.kind == .cron);
                 assert(slot.stream == null);
-                if (html_len == 0) return null;
-                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered a " ++
-                    "page of {d} bytes, and has no browser (a submitted operation or a cron)", .{
-                    slot.reference, @tagName(slot.sidecar.operation), html_len,
+                if (slot.sidecar.handle_item_count == 0) return null;
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered " ++
+                    "{d} items, and has no browser (a submitted operation or a cron)", .{
+                    slot.reference,
+                    @tagName(slot.sidecar.operation),
+                    slot.sidecar.handle_item_count,
                 });
                 return .violation;
             };

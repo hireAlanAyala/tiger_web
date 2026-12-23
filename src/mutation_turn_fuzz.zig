@@ -1989,7 +1989,7 @@ fn cron_answer(env: *Env, call: Call, seen: HandleRender) void {
     assert(seen.body.len == 0);
     var encoder: Encoder = .{ .buffer = env.answer };
     answer_head_encode(&encoder, "ok", 0);
-    answer_tail_encode(&encoder, "");
+    answer_tail_encode(&encoder, null);
     result_write(env, call, .success, encoder.written());
 }
 
@@ -2081,10 +2081,16 @@ fn answer_head_encode(encoder: *Encoder, status: []const u8, write_count: u8) vo
     }
 }
 
-/// `[dispatch_count][page]`: no dispatches.
-fn answer_tail_encode(encoder: *Encoder, page: []const u8) void {
+/// `[dispatch_count][items]`: no dispatches, and the render's list
+/// (protocol 19): the page as one html item, or no item for an
+/// operation no render runs for (null).
+fn answer_tail_encode(encoder: *Encoder, page: ?[]const u8) void {
     encoder.int(u8, 0);
-    encoder.bytes(page);
+    const html = page orelse return encoder.int(u8, 0);
+    encoder.int(u8, 1);
+    encoder.int(u8, @intFromEnum(protocol.ItemKind.html));
+    encoder.int(u32, @intCast(html.len));
+    encoder.bytes(html);
 }
 
 fn taken_write_encode(encoder: *Encoder) void {

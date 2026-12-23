@@ -443,13 +443,34 @@ The route section says whether the handler's `route` still has to run.
 [writes: ...]                 — write_count × { u16 sql_len, sql, u8 param_count, params }
 [dispatch_count: u8]
 [dispatches: ...]             — dispatch_count × { u8 name_len, name, u16 args_len, args }
-[html: remaining bytes]       — rendered HTML
+[item_count: u8]              — 0 to items_max (16)
+[items: ...]                  — item_count × { u8 kind (1 html, 2 js, 3 signals), u32 BE len, len bytes }
 ```
 
-`html` is the page `render` returned. A `render` that returns
-anything but a string (an object, undefined, null, a number) fails its
-request, as a promise does: answer `failure`. Never make a page of it
-(`[object Object]`, an empty page).
+Nothing follows the last item. The items are what `render` returned:
+a string is one html item; a list is its items in order. A `render`
+that returns anything else (an object, undefined, null, a number)
+fails its request, as a promise does: answer `failure`. Never make a
+page of it (`[object Object]`, an empty page). A `render` that is not
+run (a cron's run, a submitted operation, visitor 0) answers no items.
+
+Each item is valid UTF-8. An html item is markup with no control byte
+but TAB, LF and CR. A js or signals item is one line of JSON with no
+control byte and no `<` (written `\u003c`), nested at most
+`json_depth_max` (16) deep, the item's own object counted: a js item is
+`{"code":"...","values":{...}}`, each member once, its names written
+without escapes; a signals item is an object of names to `true`,
+`false`, a number or a string. An html item that is a whole document
+(it begins, after whitespace, with `<!doctype` or `<html`, in any case)
+is the only html item of its list. The server checks all of this
+before any write is applied and refuses the answer whole, as a broken
+protocol, when an item is not what it says.
+
+The page the server sends is the html items joined in order, held to
+`page_max`. Until the browser's engine lands, the server cannot deliver
+js or signals items: an answer with one fails, nothing applied (the
+failure page, "nothing was changed", cause `items_undeliverable`), and
+the sidecar is kept.
 
 `dispatch_count` is required, 0 when there are none. The server reads
 the answer whole and refuses it whole, nothing applied, when it is cut
@@ -770,7 +791,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 16 | Sent in READY; the server refuses any other |
+| `protocol_version` | 19 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
@@ -793,6 +814,8 @@ A column has no type of its own: read each value by its own tag.
 | `columns_max` | 32 | Max columns of a row set |
 | `column_name_max` | 128 | Max column name length |
 | `body_max_default` | 4096 | A route body's limit unless the project sets `body_max` (1,024 to 65,535) in `.tigerweb` |
+| `items_max` | 16 | Max items of a render's list in one handle answer |
+| `json_depth_max` | 16 | Max nesting of a js or signals item, its own object counted |
 | `page_max` | 130688 | Max page of a full-page response (130,672 framed for Datastar); over 65,152 it borrows a large buffer, refused when none is free |
 
 These limits come from `packages/vectors` (the TypeScript SDK reads

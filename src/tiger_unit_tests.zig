@@ -95,6 +95,7 @@ comptime {
     _ = @import("framework/live.zig");
     _ = @import("framework/server_streams.zig");
     _ = @import("framework/failure_record.zig");
+    _ = @import("framework/json_validate.zig");
     _ = @import("framework/server_failures.zig");
     _ = @import("failures_command.zig");
     _ = @import("call_text.zig");

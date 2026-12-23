@@ -85,8 +85,12 @@ const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 
 
 // An answer's bytes besides its page, with status "ok" and no writes or
 // dispatches: the status (2 + 2), the session action, keep, write
-// count and dispatch count (1 each).
-const answerNoWrites = 4 + 4;
+// count, dispatch count and item count (1 each).
+const answerNoWrites = 4 + 5;
+
+// The bytes of a page's one html item beside the page: its kind and
+// its length (protocol 19).
+const pageItemHeader = 1 + 4;
 
 // A helper a handler calls, which reads the machine's clock: the build
 // reads the handler's body, not this; the sidecar refuses it at the call.
@@ -686,7 +690,8 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 {
   const fits = await handle("page_fits");
   check("a page of what a response carries (page_max) is sent whole",
-    fits.flag === ResultFlag.success && fits.data.length === answerNoWrites + page_max,
+    fits.flag === ResultFlag.success &&
+      fits.data.length === answerNoWrites + pageItemHeader + page_max,
     `flag ${fits.flag}, ${fits.data.length} bytes`);
   const over = failure(await handle("page_over"));
   check("a page one byte over fails the request, with its size and the limit",
@@ -698,7 +703,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
       `the most a response carries is ${page_max}`), withWrite);
   const afterWrites = failure(await handle("page_after_writes"));
   check("a page under the limit that the writes leave no room for fails the request",
-    afterWrites.includes(`[render] .page_after_writes: the page is 100000 bytes, and the ` +
+    afterWrites.includes(`[render] .page_after_writes: its items are 100005 bytes, and the ` +
       `answer has room for `), afterWrites);
 }
 

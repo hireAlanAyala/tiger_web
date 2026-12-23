@@ -75,6 +75,13 @@ for (const [name, value] of Object.entries(primitives.process_roles)) {
 }
 out += `} as const;\n\n`;
 
+// The kind of an item of a render's list (protocol 19).
+out += `export const ItemKind = {\n`;
+for (const [name, value] of Object.entries(primitives.item_kinds)) {
+  out += `  ${name}: ${value},\n`;
+}
+out += `} as const;\n\n`;
+
 out += `export const SlotState = {\n  free: 0,\n  call_written: 1,\n  result_written: 2,\n} as const;\n\n`;
 
 // --- Constants ---

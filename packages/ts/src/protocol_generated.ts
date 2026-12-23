@@ -46,6 +46,12 @@ export const ProcessRole = {
   worker: 2,
 } as const;
 
+export const ItemKind = {
+  html: 1,
+  js: 2,
+  signals: 3,
+} as const;
+
 export const SlotState = {
   free: 0,
   call_written: 1,
@@ -59,7 +65,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 18;
+export const protocol_version = 19;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
@@ -74,6 +80,8 @@ export const page_max = 130688;
 export const operation_context_size = 72;
 export const worker_processes_max = 16;
 export const worker_failure_body_max = 4208;
+export const items_max = 16;
+export const json_depth_max = 16;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {

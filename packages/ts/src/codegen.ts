@@ -452,7 +452,8 @@ export interface OperationPhases {
   /** A status, or a status and a session. null: the request's handle
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;
-  render?: (ctx: any, db?: any) => string;
+  /** The page, a string, or a list of html, js and signals. */
+  render?: (ctx: any, db?: any) => unknown;
 }
 
 export const phases = table<OperationPhases>({\n`;

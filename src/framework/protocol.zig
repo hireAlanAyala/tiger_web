@@ -568,7 +568,11 @@ pub const CallTag = enum(u8) {
 /// write's `RowsKind` and count (`rows_expectation_size`), which the
 /// server compares with SQLite's count of the rows the statement
 /// changed (`.expectRows`).
-pub const protocol_version: u16 = 18;
+/// Version 19 is a render's list: after the dispatches, the items a
+/// render returned (`ItemKind`: html, js, signals), each with its kind
+/// and length, at most `items_max`, nothing after the last; no longer
+/// "every remaining byte is the page" (`sidecar_answer.zig`, `items_read`).
+pub const protocol_version: u16 = 19;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -1732,6 +1736,18 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     }
     w.writeAll("},\n") catch unreachable;
 
+    // The kind of an item of a render's list (protocol 19).
+    w.writeAll("  \"item_kinds\": {") catch unreachable;
+    {
+        var first = true;
+        inline for (@typeInfo(ItemKind).@"enum".fields) |f| {
+            if (!first) w.writeAll(",") catch unreachable;
+            first = false;
+            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
+        }
+    }
+    w.writeAll("},\n") catch unreachable;
+
     // Constants.
     w.writeAll("  \"constants\": {") catch unreachable;
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
@@ -1756,7 +1772,10 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"operation_context_size\":{d}," ++
         // The most worker processes, and the most bytes of the body a
         // failure operation is given (`{worker, ended, data}`).
-        "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}", .{
+        "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}," ++
+        // The most items of a render's list, and how deep the JSON of a
+        // js or signals item may nest.
+        "\"items_max\":{d},\"json_depth_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1778,6 +1797,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         operation_context_size,
         worker_processes_max,
         worker_failure_body_max,
+        items_max,
+        @import("json_validate.zig").depth_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -2405,6 +2426,48 @@ pub const SessionByte = enum(u8) {
 
 pub const session_user_size = 16;
 
+/// What one item of a render's list is (protocol 19), its first byte
+/// on the wire. The values start at 1 so that a zeroed byte is none.
+/// - `html`: markup, as the render wrote it; valid UTF-8 with no control
+///   byte but TAB, LF and CR.
+/// - `js`: one line of JSON, `{"code":"...","values":{...}}`: the code
+///   the developer wrote and the values beside it.
+/// - `signals`: one line of JSON, an object of names to a boolean, a
+///   number or a string.
+/// A `js` or `signals` item holds no control byte at all and no `<`:
+/// a line break would end its line in an event, a `<` the inert script
+/// it is folded into in a document. Every SDK writes `<` as `\u003c`.
+/// Their JSON is checked by `json_validate.zig`, nested at most
+/// `json_validate.depth_max` deep.
+pub const ItemKind = enum(u8) {
+    html = 1,
+    js = 2,
+    signals = 3,
+};
+
+/// The most items of a render's list (`ItemKind`), the count byte
+/// after a handle answer's dispatches.
+///
+/// What it bounds: the server's loops over a list (`items_read` in
+/// `sidecar_answer.zig`) and, later, the browser engine's.
+/// Why 16: a render sends a picture, an instruction or two and a few
+/// values; the 33 features written against the design never needed
+/// more than three (`docs/plans/client-travel.md`, section 1).
+/// What an excess gets: the SDK refuses the list where it is encoded,
+/// naming the render (`answer.ts`, `itemsEncode`), failing the request;
+/// the server refuses an answer with more whole, as a violation,
+/// nothing of it applied.
+/// Who checks: the SDK at the render, the server when it reads the RESULT.
+pub const items_max = 16;
+
+/// The bytes before an item's own: its kind and its length (u32 BE).
+pub const item_header_size = 1 + 4;
+
+comptime {
+    assert(items_max <= std.math.maxInt(u8));
+    assert(item_header_size == 5);
+}
+
 /// What a write of a handle answer says of the rows it changes
 /// (`.expectRows`), checked against SQLite's count of the rows the
 /// statement changed, in the transaction (`storage.zig`,
@@ -2426,15 +2489,33 @@ pub const rows_expectation_size = 1 + 4;
 //   [user: 16 LE, when the session byte names one (`names_user`)]
 //   [keep: u8, 0 or 1][write_count: u8]
 //   [rows: write_count x (kind: u8 `RowsKind`, rows: u32 BE)][writes...]
+//   [dispatch_count: u8][dispatches...]
+//   [item_count: u8, 0 .. items_max] then per item
+//   [kind: u8 `ItemKind`][len: u32 BE][bytes]; nothing after the last.
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
 // status_len(2) + session(1) + keep(1) + write_count(1) +
-// dispatch_count(1) minimum (empty status, no session change).
-pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1;
+// dispatch_count(1) + item_count(1) minimum (empty status, no session
+// change, no items).
+pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1 + 1;
 
 comptime {
-    assert(handle_result_min_size == 6);
+    assert(handle_result_min_size == 7);
+}
+
+/// Write a render's list of one html item, `page`, at the start of
+/// `buf`: `[item_count: 1][kind: html][len: u32 BE][page]`; for tests
+/// and simulations that answer as a sidecar whose render returned a
+/// string. Returns the bytes written.
+pub fn items_write_page(buf: []u8, page: []const u8) usize {
+    assert(page.len <= std.math.maxInt(u32));
+    assert(buf.len >= 1 + item_header_size + page.len);
+    buf[0] = 1;
+    buf[1] = @intFromEnum(ItemKind.html);
+    std.mem.writeInt(u32, buf[2..6], @intCast(page.len), .big);
+    stdx.copy_disjoint(.exact, u8, buf[6..][0..page.len], page);
+    return 1 + item_header_size + page.len;
 }
 
 // =====================================================================
