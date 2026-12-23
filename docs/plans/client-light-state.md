@@ -335,6 +335,77 @@ What the design could not say, or says twice:
 Not done: the server's check of its forms; a strict content security
 policy and Trusted Types; a real drag; input methods; `<select>`.
 
+## The TigerBeetle-minded review of the experiment, 2026-12-22
+
+Asked without a preferred answer; its claims about the experiment's
+code were checked here.
+
+**What the experiment does not show: testing without a browser.** On
+an arriving page the core is handed the controls' values the copy
+already chose; its tests of section 4 give it results of the swap
+written by hand; the browser run asserts nothing, it prints a table.
+A control's value has two owners, the copy and the core, and "one
+implementation, in the browser and in the test" is false while that
+is so. Either the simulator runs the copy against a DOM in node, or
+the core decides and the swap only applies, which changes the copy.
+To be ruled, not left unsaid.
+
+**Faults of the design, not of the experiment:**
+
+- The nearest declaration is resolved twice, by the build and by the
+  engine, and compiled code carries only a name. Where the two
+  disagree a handler writes another signal in silence. The build
+  should give each declaration a site, written on the element and in
+  the handler; a nested declaration that hides an outer one refused.
+- The engine writes into attributes the server owns, and the copy
+  removes them at every swap. No flash today only because the swap
+  and the setting again are one synchronous step; that must be
+  written down and asserted.
+
+**Drag and drop, save on drop:** the framework owns the gesture.
+
+- Rejected: a handler that cancels a default and submits. Handlers
+  stop being signals in, signals out; a forgotten cancel fails in
+  silence; there is still no list value; it grows into a language of
+  effects nobody designed.
+- Rejected for reordering: an island. It would hold the list's order
+  as client data, which the invariant forbids; the simulator cannot
+  see inside it. (Needed later for a chart, and nearly free: the copy
+  already skips a marked element.)
+- Chosen: `data-reorder="move-form"` on a list whose children have
+  ids. On drop the engine submits that form with the moved item's id
+  and its new next neighbour's id (a neighbour, not an index, which
+  shifts under live updates). The core is given the event "item X
+  dropped before Y", so the simulator drives it. Keyboard moves make
+  the same event. A swap is held back while a drag is in progress.
+
+**A bound control whose server value changed:** the copy's outcome
+and nothing more. The signal takes the control's value after the
+swap; nothing is put back (that is what lost the caret). The control
+is marked as replaced while the person typed, so the loss is seen.
+Row 3 of the table then reads "the server's, in version 1". The cost
+is real with live pages: someone else saves while a person types, and
+the text is gone.
+
+**A control without an id:** refused by the build where the markup is
+literal; ids made per row and duplicates checked where the server
+parses its pages (development, tests, the simulator); in production
+reported, the page not refused.
+
+**Risks nobody had named:**
+
+- Writes in flight are not bounded: a double click sends two; answers
+  are swapped in as they arrive, so an older page can replace a newer
+  one; a live update and a write's answer have no order between them.
+  Pages need a sequence number and the engine must refuse an older
+  one.
+- A hidden field bound to a signal is written by the client; the
+  design says a hidden field is always the server's. Refuse it.
+- Handler modules pile up and are never dropped, so an old page's
+  handlers stay valid.
+- A signal whose type changed between pages takes the new value in
+  silence.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
