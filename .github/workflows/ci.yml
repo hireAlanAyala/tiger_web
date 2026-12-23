@@ -135,19 +135,15 @@ jobs:
     # `.github/workflows/ci.yml:133`); `ubuntu-latest` drifts runner
     # versions from under our budgets silently.
     runs-on: ubuntu-22.04
-    # Pages deploy needs `pages: write` + `id-token: write`. Concurrency
-    # group "pages" prevents two main-branch deploys racing each other
-    # (only one Pages site per repo; concurrent deploys would conflict).
+    # The Pages deploy is its own job below (`pages`), which runs only on
+    # main: the github-pages environment refuses PR branches, so a
+    # deploy step in this job made it fail on every PR. Pushes to main
+    # still take turns here, since each one uploads to devhubdb.
     permissions:
       contents: read
-      pages: write
-      id-token: write
     concurrency:
-      group: pages
+      group: ${{ github.ref == 'refs/heads/main' && 'devhub-main' || format('devhub-{0}', github.run_id) }}
       cancel-in-progress: false
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     # Fetch full history so `git show -s --format=%ct <sha>` resolves.
     steps:
       - uses: actions/checkout@v5
@@ -220,8 +216,26 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site/
+
+  # Publishes the devhub dashboard and coverage that `devhub` staged.
+  # Main only: the github-pages environment allows only main. Needs
+  # `pages: write` + `id-token: write`. Concurrency group "pages" keeps
+  # two main deploys from racing (one Pages site per repo).
+  pages:
+    needs: devhub
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.devhub.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
-        if: github.ref == 'refs/heads/main'
         id: deployment
         uses: actions/deploy-pages@v5
 
