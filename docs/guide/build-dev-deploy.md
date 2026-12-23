@@ -243,6 +243,26 @@ Two rules today:
   writes refused. `X-Forwarded-Host` is never
   read.
 
+### A proxy in front
+
+A live page is one response that stays open, and each update is
+written to it when it happens. What the proxy has to do, measured with
+Caddy 2.11 in Chromium, Firefox and WebKitGTK:
+
+- **Pass the response on as it is written.** Caddy does, with its
+  defaults, with compression (`encode gzip`) and over HTTP/2: an update
+  was on the page 2 to 8 ms after the server wrote it. Caddy's
+  `response_buffers` holds the whole response: the page then shows
+  nothing new until the response ends, after ten minutes. nginx
+  needs `proxy_http_version 1.1;` (see "Behind a proxy" in
+  `live-partial-updates.md`).
+- **Speak HTTP/2 to browsers**, which Caddy does over HTTPS without
+  being told. Over plain HTTP/1.1 a WebKitGTK browser (GNOME Web)
+  shows an update up to 15 seconds late.
+- **Nothing is needed for many tabs.** A visitor has four live pages
+  at a time, whatever the protocol: a fifth tab loads, shows the page
+  as it was, and asks again until another is closed.
+
 ### In a container
 
 The scaffolded `Dockerfile` packages a built project:

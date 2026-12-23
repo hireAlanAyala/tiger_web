@@ -126,7 +126,9 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
-./zig/zig build test-client  # the browser engine: its arrival model, then a headless Chromium
+./zig/zig build test-client  # the browser engine: its arrival model, then headless Chromium, then headless Firefox
+node packages/client/test/browser_test.js --browser=webkit  # the same checks in WebKitGTK (MiniBrowser under a headless sway; not a gate)
+node packages/client/test/deployment_measure.js  # a live page through caddy, and seven tabs: measured, not a gate
 node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
 ./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
@@ -415,7 +417,9 @@ the stand-in's.
 | `packages/client/src/vendor/morph.js` | Datastar 1.0.5's morph, copied (licence: `LICENSE.txt` beside it) |
 | `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
 | `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |
-| `packages/client/test/browser_test.js` | The engine in headless Chromium over the DevTools protocol (`chromium.js`, no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where no browser is found |
+| `packages/client/test/browser_test.js` | The engine in a headless browser (`--browser=chromium`, the default, `firefox` or `webkit`; no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where the browser asked for is not found. Where the browsers differ in what the design names (`differs`: resends of a request with no reply, the back/forward cache with a stream open), each one's behaviour is checked |
+| `packages/client/test/chromium.js`, `firefox.js`, `webkit.js` | The launchers, one small interface (`js`, `navigate`, `back`, `type`, `preload`, `logs`, `newPage`, `close`): Chromium over the DevTools protocol, Firefox over WebDriver BiDi, WebKitGTK's MiniBrowser over its inspector's socket under a headless sway of its own. Each in a new profile, stopped and removed at `close`. A browser that does not say where it listens within 60 s (`KISSLY_BROWSER_START_MS`) is stopped and started again, 3 times in all; the failure names the binary and gives each attempt's stderr. Chrome is looked for before Chromium |
+| `packages/client/test/deployment_measure.js` | A person's measurement, not a gate: a live page through caddy (defaults, `flush_interval`, `encode gzip`, `response_buffers`, HTTP/2 with its own certificate), the time from the server's write to the engine's apply; seven tabs of one profile on one live page. Findings: `docs/plans/client-travel.md`, "Open" 5 and 6 |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
