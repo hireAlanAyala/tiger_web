@@ -1151,6 +1151,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 &Server.operation_context(slot),
                 &no_path_params,
                 "",
+                "",
                 &rows_buf,
                 &params_buf,
                 slot.reference,

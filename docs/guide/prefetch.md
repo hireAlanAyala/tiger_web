@@ -185,10 +185,11 @@ When the build can read a query's SQL and tell where its parameters
 come from (the id, a field of the data, a number), the server runs it
 before your code is called at all: one exchange per request. When it
 cannot (a parameter built in the function), your `prefetch` is run to
-learn them: two exchanges. The build reads SQL in double quotes: a
-query in single quotes or in a template is run, but takes two
-exchanges and is not checked against the schema. The build counts the
-operations of one trip and lists each of two, with why:
+learn them: two exchanges. The build reads the SQL in any quotes, as
+JavaScript reads it: double or single quotes, or a template over
+several lines, its escapes decoded; the server runs the text your code
+would have sent. The build counts the operations of one trip and lists
+each of two, with why:
 
 ```
 One round trip: 12 operation(s).
@@ -196,7 +197,7 @@ Two round trips: 1 operation(s), whose queries the server cannot run ahead of th
   .find_item  a parameter that is not ctx.id, ctx.data.<field>, ctx.now, ctx.visitor, ctx.user or a number, as it is (src/find_item.ts:14)
 ```
 
-The reasons are: a `for` loop; SQL not in double quotes; more than four
+The reasons are: a `for` loop; SQL that is not a SELECT; more than four
 queries; a parameter that is not `ctx.id`, `ctx.data.<field>`,
 `ctx.now`, `ctx.visitor`, `ctx.user` or a number, as it is; a returned
 object the build cannot read; a parameter `route` makes in a way the
@@ -206,6 +207,18 @@ build does not follow. Comments are not read: a comment anywhere in a
 Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `ctx.id` or `ctx.data.<field>` as it stands,
 and let `route` put the finished value in the data.
+
+`route` keeps the operation to one trip when each value of the data a
+query reads is one the build follows: a path parameter
+(`req.params.id`), a field of the JSON body, or a `// query` parameter
+passed on as it is (`req.params.q`), or with a string for when it is
+missing: `req.params.q ?? "none"` (missing), `req.params.q || "none"`
+(missing or empty). The server reads the query as `route` is given it,
+`+` a space and `%20` decoded alike, the first `q` of several, so the
+rows are the ones two trips would give. A query with characters that
+are not ASCII (a browser sends them escaped), or a value too long to
+send along, takes two trips. Anything else made in `route` (a call, a
+join, a number) takes two.
 
 The one place a comment is refused is between an annotation and its
 function. Under an annotation come only its own directives (a route's

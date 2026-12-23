@@ -23,6 +23,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const body_checks = @import("annotation_body_checks.zig");
+const sql = @import("annotation_sql.zig");
 const annotation_binding = @import("annotation_binding.zig");
 const diagnostic = @import("build_diagnostic.zig");
 
@@ -919,18 +920,21 @@ pub fn refusal_after_write_check(
 // Every write that can miss says its rows
 //
 // A write whose SQL can change no row, or more than one, says how many
-// it expects: an `UPDATE`, a `DELETE` and an `INSERT ... ON CONFLICT`
-// end with `.expectRows(n)`, `n` a whole number written out, or
-// `.expectRows("any")`. A plain `INSERT` makes its row or fails on a
-// constraint, and needs none. The server compares SQLite's count of the
-// rows the statement changed (`storage.zig`, `execute_raw`). A write
-// whose SQL is not written out at the call is refused for that
-// (`sql_not_literal`), not here.
+// it expects: it ends with `.expectRows(n)`, `n` a whole number written
+// out, or `.expectRows("any")`. Only an INSERT of one row with no
+// conflict clause makes exactly one row or fails, and needs none; which
+// forms need one, from SQLite's own counts, is `annotation_sql.rows_form`.
+// The server compares SQLite's count of the rows the statement changed
+// (`storage.zig`, `execute_raw`). The SQL is read as the SDK sends it,
+// in any quote (`annotation_sql.literal_read`). A write whose SQL is not
+// written out at the call is refused for that (`sql_not_literal`), and
+// a REPLACE for what it deletes (`write_replace`), not here.
 // =====================================================================
 
 /// Each `db.execute` or `ctx.write` whose SQL can miss and that does not
-/// say its rows, refused at the call; and each `.expectRows` whose
-/// count is not written out, refused at the count.
+/// say its rows, refused at the call, naming the statement's form; and
+/// each `.expectRows` whose count is not written out, refused at the
+/// count.
 pub fn write_rows_check(
     diagnostics: *Diagnostics,
     handle: Annotation,
@@ -941,75 +945,65 @@ pub fn write_rows_check(
     assert(handle.phase == .execute);
     const body = handle.binding.function.body;
     for (code.writes.items) |write| {
-        const call = write_call_read(content, write.call, body.end, line_comment) orelse continue;
-        if (!sql_can_miss(call.sql.text(content))) continue;
+        var buffer: [sql.text_max]u8 = undefined;
+        const call = write_call_read(content, write.call, body.end, line_comment, &buffer) orelse
+            continue;
+        const form = sql.rows_form(sql.statement_read(call.sql)) orelse continue;
         const at: Span = if (call.rows) |rows|
             rows_refused(content, rows) orelse continue
         else
             write.call;
+        assert(form.len > 0);
         diagnostics.add(diagnostic.make(.write_rows_unstated, handle.file_index, at, .{
             .annotation = handle.span,
+            .name = form,
         }));
     }
 }
 
-/// A write call as the check reads it: its SQL, when a string written
-/// out is its first argument (inside `[` for `ctx.write`), and the
-/// count of `.expectRows(...)` after its closing parenthesis.
-const WriteCall = struct { sql: Span, rows: ?Span };
+/// A write call as the check reads it: its SQL, when one literal is its
+/// first argument (inside `[` for `ctx.write`), and the count of
+/// `.expectRows(...)` after its closing parenthesis.
+const WriteCall = struct { sql: []const u8, rows: ?Span };
 
 fn write_call_read(
     content: []const u8,
     call: Span,
     end: usize,
     line_comment: []const u8,
+    buffer: *[sql.text_max]u8,
 ) ?WriteCall {
     assert(call.end <= end);
     const text = call.text(content);
     // A dispatch (`worker.<name>`) writes no SQL.
     const ctx_write = std.mem.eql(u8, text, "ctx.write");
     if (!ctx_write and !std.mem.eql(u8, text, "db.execute")) return null;
-    var pos = space_skip(content, call.end, end, line_comment);
+    var pos = sql.space_skip(content, call.end, end, line_comment);
     if (pos == end or content[pos] != '(') return null;
     const open = pos;
-    pos = space_skip(content, pos + 1, end, line_comment);
+    pos = sql.space_skip(content, pos + 1, end, line_comment);
     if (ctx_write) {
         if (pos == end or content[pos] != '[') return null;
-        pos = space_skip(content, pos + 1, end, line_comment);
+        pos = sql.space_skip(content, pos + 1, end, line_comment);
     }
-    if (pos == end) return null;
-    const quote = content[pos];
-    if (quote != '"' and quote != '\'' and quote != '`') return null;
-    const string_end = skip_string_literal(content[0..end], pos);
-    if (string_end <= pos + 1 or content[string_end - 1] != quote) return null;
-    const sql: Span = .{ .start = @intCast(pos + 1), .end = @intCast(string_end - 1) };
-    // A template with a substitution is not written out.
-    if (quote == '`' and std.mem.indexOf(u8, sql.text(content), "${") != null) return null;
+    // SQL that is not one literal is refused as that (`sql_not_literal`).
+    const literal = sql.literal_read(content, pos, end, buffer) catch return null;
     const close = skip_balanced(content[0..end], open, '(', ')') orelse return null;
-    const after = space_skip(content, close, end, line_comment);
+    const after = sql.space_skip(content, close, end, line_comment);
     const method = ".expectRows";
-    if (!std.mem.startsWith(u8, content[after..end], method)) return .{ .sql = sql, .rows = null };
-    const rows_open = space_skip(content, after + method.len, end, line_comment);
-    if (rows_open == end or content[rows_open] != '(') return .{ .sql = sql, .rows = null };
+    if (!std.mem.startsWith(u8, content[after..end], method)) {
+        return .{ .sql = literal.text, .rows = null };
+    }
+    const rows_open = sql.space_skip(content, after + method.len, end, line_comment);
+    if (rows_open == end or content[rows_open] != '(') {
+        return .{ .sql = literal.text, .rows = null };
+    }
     const rows_close = skip_balanced(content[0..end], rows_open, '(', ')') orelse
-        return .{ .sql = sql, .rows = null };
-    return .{ .sql = sql, .rows = expression_trim(content, .{
+        return .{ .sql = literal.text, .rows = null };
+    return .{ .sql = literal.text, .rows = expression_trim(content, .{
         .start = @intCast(rows_open + 1),
         .end = @intCast(rows_close - 1),
     }) };
-}
-
-/// Past white space and comments from `pos`.
-fn space_skip(content: []const u8, from: usize, end: usize, line_comment: []const u8) usize {
-    var pos = from;
-    while (pos < end) {
-        if (std.ascii.isWhitespace(content[pos])) {
-            pos += 1;
-        } else if (code_skip(content, pos, end, line_comment)) |skipped| {
-            pos = skipped;
-        } else break;
-    }
-    return pos;
 }
 
 /// The count `.expectRows` was given, when it is not a whole number
@@ -1022,182 +1016,4 @@ fn rows_refused(content: []const u8, rows: Span) ?Span {
     for (text) |char| if (!std.ascii.isDigit(char)) return rows;
     _ = std.fmt.parseInt(u32, text, 10) catch return rows;
     return null;
-}
-
-/// Whether a write's SQL can change no row or more than one: an
-/// `UPDATE`, a `DELETE`, or an `INSERT` with `ON CONFLICT` (an upsert,
-/// which may update a row or, with `DO NOTHING`, change none).
-pub fn sql_can_miss(sql: []const u8) bool {
-    const keyword = scanner.sql_first_keyword(sql) orelse return false;
-    if (std.ascii.eqlIgnoreCase(keyword, "UPDATE")) return true;
-    if (std.ascii.eqlIgnoreCase(keyword, "DELETE")) return true;
-    if (!std.ascii.eqlIgnoreCase(keyword, "INSERT")) return false;
-    return sql_words_find(sql, "ON", "CONFLICT");
-}
-
-/// Whether `first` then `second` are two words of `sql`, one after the
-/// other with only white space between, outside a '...' string.
-fn sql_words_find(sql: []const u8, first: []const u8, second: []const u8) bool {
-    var in_string = false;
-    var index: usize = 0;
-    while (index < sql.len) : (index += 1) {
-        if (sql[index] == '\'') in_string = !in_string;
-        if (in_string) continue;
-        if (index > 0 and is_identifier_char(sql[index - 1])) continue;
-        if (!word_at(sql, index, first)) continue;
-        var next = index + first.len;
-        if (next == sql.len or !std.ascii.isWhitespace(sql[next])) continue;
-        while (next < sql.len and std.ascii.isWhitespace(sql[next])) next += 1;
-        if (word_at(sql, next, second)) return true;
-    }
-    return false;
-}
-
-/// `word`, in any case, at `index` of `sql`, and no identifier going on
-/// past it.
-fn word_at(sql: []const u8, index: usize, word: []const u8) bool {
-    if (sql.len - index < word.len) return false;
-    if (!std.ascii.eqlIgnoreCase(sql[index..][0..word.len], word)) return false;
-    const after = index + word.len;
-    return after == sql.len or !is_identifier_char(sql[after]);
-}
-
-// =====================================================================
-// SQL written out where it is run
-//
-// The first argument of a sidecar's `db.query`, `db.queryAll` and
-// `db.execute`, and the first element of `ctx.write([...])`, is one
-// string literal, or one template literal with no `${}`: the build
-// checks the SQL against the schema by reading it there, and the server
-// runs a prefetch's queries itself only when the build has read them. A
-// constant, strings joined with `+`, a tagged template and a call are
-// refused (`sql_not_literal`). A Zig handler's SQL is its project's
-// constants, which its compiler checks: not read here.
-// =====================================================================
-
-/// Each call of a sidecar's prefetch or handle that runs SQL not
-/// written out, refused at its first argument. Every call is read:
-/// those in a nested function or in a template's `${}` run SQL as well.
-pub fn sql_literal_check(
-    diagnostics: *Diagnostics,
-    ann: Annotation,
-    content: []const u8,
-    line_comment: []const u8,
-) void {
-    assert(ann.phase == .prefetch or ann.phase == .execute);
-    assert(line_comment.len > 0);
-    const body = ann.binding.function.body;
-    var tokens = body_checks.CodeTokenIterator{
-        .body = content[0..body.end],
-        .pos = body.start,
-        .line_comment = line_comment,
-        .template_parts = true,
-    };
-    while (tokens.next()) |token| {
-        if (token.member) continue;
-        const open = sql_call_open(content, token.start, token.end, body.end) orelse continue;
-        const argument = sql_argument(content, open, body.end, line_comment);
-        if (sql_written_out(content, argument, line_comment)) continue;
-        diagnostics.add(diagnostic.make(.sql_not_literal, ann.file_index, argument.shown, .{
-            .annotation = ann.span,
-        }));
-    }
-}
-
-/// For the word at `start`, `db` or `ctx`: where the SQL of the call it
-/// begins starts, past `db.query(`, `db.queryAll(`, `db.execute(` or
-/// `ctx.write(` (and its `[`, when there is one). Null for any other
-/// word or member.
-fn sql_call_open(content: []const u8, start: usize, word_end: usize, end: usize) ?usize {
-    assert(start < word_end);
-    assert(word_end <= end);
-    const word = content[start..word_end];
-    const db = std.mem.eql(u8, word, "db");
-    if (!db and !std.mem.eql(u8, word, "ctx")) return null;
-    if (word_end == end or content[word_end] != '.') return null;
-    var name_end = word_end + 1;
-    while (name_end < end and is_identifier_char(content[name_end])) name_end += 1;
-    const name = content[word_end + 1 .. name_end];
-    const runs_sql = if (db)
-        std.mem.eql(u8, name, "query") or std.mem.eql(u8, name, "queryAll") or
-            std.mem.eql(u8, name, "execute")
-    else
-        std.mem.eql(u8, name, "write");
-    if (!runs_sql) return null;
-    var after = name_end;
-    while (after < end and (content[after] == ' ' or content[after] == '\t')) after += 1;
-    if (after == end or content[after] != '(') return null;
-    after += 1;
-    if (db) return after;
-    // `ctx.write([sql, ...params])`; `ctx.write(declaration)` is read
-    // as its argument whole, which is not written out.
-    var bracket = after;
-    while (bracket < end and std.ascii.isWhitespace(content[bracket])) bracket += 1;
-    if (bracket < end and content[bracket] == '[') return bracket + 1;
-    return after;
-}
-
-/// A call's first argument, from `from` (past the call's opening
-/// bracket) to the `,`, `)` or `]` that ends it outside brackets,
-/// strings and comments (`stop`): where its code starts, and the part of
-/// it shown under the caret, its first line, or the opening bracket
-/// when it is empty.
-const Argument = struct { start: usize, stop: usize, shown: Span };
-
-fn sql_argument(content: []const u8, from: usize, end: usize, line_comment: []const u8) Argument {
-    assert(from > 0);
-    assert(from <= end);
-    const start = space_skip(content, from, end, line_comment);
-    var depth: u32 = 0;
-    var pos = start;
-    var code_end = start;
-    while (pos < end) {
-        if (code_skip(content, pos, end, line_comment)) |skipped| {
-            pos = skipped;
-            continue;
-        }
-        const char = content[pos];
-        if (char == '"' or char == '\'' or char == '`') {
-            pos = @min(skip_string_literal(content, pos), end);
-            code_end = pos;
-            continue;
-        }
-        if (depth == 0 and (char == ',' or char == ')' or char == ']')) break;
-        if (char == '(' or char == '[' or char == '{') depth += 1;
-        if (depth > 0 and (char == ')' or char == ']' or char == '}')) depth -= 1;
-        pos += 1;
-        if (!std.ascii.isWhitespace(char)) code_end = pos;
-    }
-    assert(start <= code_end);
-    assert(code_end <= pos);
-    if (start == code_end) {
-        return .{ .start = start, .stop = pos, .shown = .{
-            .start = @intCast(from - 1),
-            .end = @intCast(from),
-        } };
-    }
-    const line_end = std.mem.indexOfScalarPos(u8, content[0..code_end], start, '\n') orelse
-        code_end;
-    const first_line = std.mem.trimRight(u8, content[start..line_end], " \t\r");
-    assert(first_line.len > 0);
-    return .{ .start = start, .stop = pos, .shown = .{
-        .start = @intCast(start),
-        .end = @intCast(start + first_line.len),
-    } };
-}
-
-/// Whether an argument is one string literal, closed, or one template
-/// literal with no `${}`, with only white space and comments after it.
-fn sql_written_out(content: []const u8, argument: Argument, line_comment: []const u8) bool {
-    assert(argument.start <= argument.stop);
-    if (argument.stop - argument.start < 2) return false;
-    const quote = content[argument.start];
-    if (quote != '"' and quote != '\'' and quote != '`') return false;
-    const literal_end = skip_string_literal(content[0..argument.stop], argument.start);
-    // An unclosed string runs to the end of its line.
-    if (literal_end - argument.start < 2 or content[literal_end - 1] != quote) return false;
-    const after = space_skip(content, literal_end, argument.stop, line_comment);
-    if (after != argument.stop) return false;
-    const text = content[argument.start + 1 .. literal_end - 1];
-    return quote != '`' or std.mem.indexOf(u8, text, "${") == null;
 }

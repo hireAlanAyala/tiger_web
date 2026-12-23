@@ -2620,10 +2620,9 @@ fn test_plan(
     allocator: std.mem.Allocator,
     body: []const u8,
     literal_body: bool,
-    found_sql: bool,
 ) @typeInfo(@TypeOf(prefetch_plan)).@"fn".return_type.? {
     const hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
-    return prefetch_plan(allocator, body, literal_body, '"', "//", found_sql, hints, 0);
+    return prefetch_plan(allocator, body, literal_body, "//", hints, 0);
 }
 
 test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
@@ -2638,12 +2637,12 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\}
     ;
     const plan_templated =
-        try test_plan(arena.allocator(), templated, false, false);
+        try test_plan(arena.allocator(), templated, false);
     try std.testing.expect(plan_templated == .two_trips);
 
     // Asks for nothing: one trip, no queries.
     const nothing = "{ return {}; }";
-    const plan_nothing = try test_plan(arena.allocator(), nothing, false, false);
+    const plan_nothing = try test_plan(arena.allocator(), nothing, false);
     try std.testing.expectEqual(@as(usize, 0), plan_nothing.one_trip.len);
 
     // A literal with parameters the scanner knows: one trip.
@@ -2653,7 +2652,7 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\  return { product };
         \\}
     ;
-    const plan_literal = try test_plan(arena.allocator(), literal, false, true);
+    const plan_literal = try test_plan(arena.allocator(), literal, false);
     try std.testing.expectEqual(@as(usize, 1), plan_literal.one_trip.len);
     try std.testing.expect(plan_literal.one_trip[0].params[0].source == .id);
 
@@ -2664,12 +2663,12 @@ test "prefetch_plan: a query with no SQL literal is two trips, not no queries" {
         \\  return { rows };
         \\}
     ;
-    try std.testing.expect(try test_plan(arena.allocator(), computed, false, true) ==
+    try std.testing.expect(try test_plan(arena.allocator(), computed, false) ==
         .two_trips);
 
     // An arrow that is the object it returns: the same, one trip.
     const arrow = " product: db.query(\"SELECT id FROM products WHERE id = ?1\", ctx.id) }";
-    const plan_arrow = try test_plan(arena.allocator(), arrow, true, true);
+    const plan_arrow = try test_plan(arena.allocator(), arrow, true);
     try std.testing.expectEqual(@as(usize, 1), plan_arrow.one_trip.len);
     try std.testing.expectEqualStrings("product", plan_arrow.one_trip[0].key);
     try std.testing.expect(plan_arrow.one_trip[0].params[0].source == .id);
@@ -2685,7 +2684,7 @@ test "prefetch_plan: ctx.now as it is runs in one trip; arithmetic on it takes t
         \\  return { due: db.queryAll("SELECT id FROM jobs WHERE send_at <= ?1", ctx.now) };
         \\}
     ;
-    const plan = try test_plan(arena.allocator(), as_is, false, true);
+    const plan = try test_plan(arena.allocator(), as_is, false);
     try std.testing.expectEqual(@as(usize, 1), plan.one_trip.len);
     try std.testing.expectEqual(@as(usize, 1), plan.one_trip[0].params.len);
     try std.testing.expect(plan.one_trip[0].params[0].source == .now);
@@ -2708,7 +2707,7 @@ test "prefetch_plan: ctx.now as it is runs in one trip; arithmetic on it takes t
         \\  };
         \\}
     ;
-    try std.testing.expect(try test_plan(arena.allocator(), computed, false, true) ==
+    try std.testing.expect(try test_plan(arena.allocator(), computed, false) ==
         .two_trips);
 }
 
@@ -2725,7 +2724,7 @@ test "prefetch_plan: ctx.visitor and ctx.user as they are run in one trip" {
         \\  };
         \\}
     ;
-    const plan = try test_plan(arena.allocator(), as_is, false, true);
+    const plan = try test_plan(arena.allocator(), as_is, false);
     try std.testing.expectEqual(@as(usize, 2), plan.one_trip.len);
     try std.testing.expect(plan.one_trip[0].params[0].source == .visitor);
     try std.testing.expect(plan.one_trip[1].params[0].source == .user);
@@ -2746,7 +2745,7 @@ test "prefetch_plan: ctx.visitor and ctx.user as they are run in one trip" {
         \\  return { account: db.query("SELECT 1 FROM users WHERE user_id = ?1", ctx.user + "") };
         \\}
     ;
-    try std.testing.expect(try test_plan(arena.allocator(), computed, false, true) ==
+    try std.testing.expect(try test_plan(arena.allocator(), computed, false) ==
         .two_trips);
 }
 
@@ -2756,25 +2755,25 @@ test "prefetch_plan: two trips says why" {
 
     const hints: [max_annotation_param_hints]?ParamHint = .{null} ** max_annotation_param_hints;
     const TwoTrips = scanner.TwoTrips;
-    const Case = struct { body: []const u8, found_sql: bool, reason: TwoTrips };
+    const Case = struct { body: []const u8, reason: TwoTrips };
     const cases = [_]Case{
-        .{ .found_sql = true, .reason = .loop, .body = 
+        .{ .reason = .loop, .body = 
         \\{
         \\  const rows = {};
         \\  for (const id of ctx.data.ids) rows[id] = db.query("SELECT id FROM t WHERE id = ?1", id);
         \\  return rows;
         \\}
         },
-        .{ .found_sql = false, .reason = .sql_built, .body = 
+        .{ .reason = .sql_built, .body = 
         \\{ return { rows: db.queryAll(`SELECT id FROM t WHERE id IN (${ctx.data.ids})`) }; }
         },
-        .{ .found_sql = true, .reason = .sql_built, .body = 
+        .{ .reason = .sql_built, .body = 
         \\{
         \\  const sql = "SELECT id FROM t WHERE kind = ?1";
         \\  return { rows: db.queryAll(names[ctx.data.kind], "users") };
         \\}
         },
-        .{ .found_sql = true, .reason = .queries_many, .body = 
+        .{ .reason = .queries_many, .body = 
         \\{
         \\  return {
         \\    a: db.query("SELECT 1"), b: db.query("SELECT 2"), c: db.query("SELECT 3"),
@@ -2782,10 +2781,10 @@ test "prefetch_plan: two trips says why" {
         \\  };
         \\}
         },
-        .{ .found_sql = true, .reason = .parameter, .body = 
+        .{ .reason = .parameter, .body = 
         \\{ return { rows: db.queryAll("SELECT id FROM t WHERE name = ?1", pattern) }; }
         },
-        .{ .found_sql = true, .reason = .returned_object, .body = 
+        .{ .reason = .returned_object, .body = 
         \\{
         \\  const rows = db.queryAll("SELECT id FROM t WHERE id = ?1", ctx.id);
         \\  return rows;
@@ -2797,9 +2796,7 @@ test "prefetch_plan: two trips says why" {
             arena.allocator(),
             case.body,
             false,
-            '"',
             "//",
-            case.found_sql,
             hints,
             0,
         );
@@ -2837,7 +2834,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
         \\  }; // done, for now
         \\}
     ;
-    const plan = try test_plan(arena.allocator(), commented, false, true);
+    const plan = try test_plan(arena.allocator(), commented, false);
     try std.testing.expect(plan == .one_trip);
     try std.testing.expectEqual(@as(usize, 2), plan.one_trip.len);
     try std.testing.expectEqualStrings("order", plan.one_trip[0].key);
@@ -2862,7 +2859,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
         \\  };
         \\}
     ;
-    const plan_plain = try test_plan(arena.allocator(), plain, false, true);
+    const plan_plain = try test_plan(arena.allocator(), plain, false);
     try std.testing.expectEqual(plan.one_trip.len, plan_plain.one_trip.len);
     for (plan.one_trip, plan_plain.one_trip) |a, b| {
         try std.testing.expectEqualStrings(a.sql, b.sql);
@@ -2875,7 +2872,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
     const in_string =
         \\{ return { page: db.query("SELECT id FROM pages WHERE url = 'http://x' AND id = ?1", ctx.id) }; }
     ;
-    const plan_string = try test_plan(arena.allocator(), in_string, false, true);
+    const plan_string = try test_plan(arena.allocator(), in_string, false);
     try std.testing.expectEqualStrings(
         "SELECT id FROM pages WHERE url = 'http://x' AND id = ?1",
         plan_string.one_trip[0].sql,
@@ -2887,7 +2884,7 @@ test "prefetch_plan: a comment does not change how a request runs" {
         \\  return {};
         \\}
     ;
-    const plan_looped = try test_plan(arena.allocator(), looped, false, true);
+    const plan_looped = try test_plan(arena.allocator(), looped, false);
     try std.testing.expectEqual(scanner.TwoTrips.loop, plan_looped.two_trips);
 }
 
@@ -3213,7 +3210,11 @@ test "build digest: a bound function renamed changes the manifest and not the pr
 // --- Following `route` ---
 
 fn test_route_trace(arena: std.mem.Allocator, body: []const u8, pattern: []const u8) RouteTrace {
-    return route_trace_ts(arena, body, "req", pattern_path_params(arena, pattern));
+    return route_trace_ts(arena, body, "req", pattern_path_params(arena, pattern), &.{});
+}
+
+fn test_route_trace_query(arena: std.mem.Allocator, body: []const u8) RouteTrace {
+    return route_trace_ts(arena, body, "req", &.{"id"}, &.{ "q", "id", "toString" });
 }
 
 test "route trace: the shapes the example app's routes take" {
@@ -3298,7 +3299,8 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
     // A spread could carry an id.
     try expect(test_route_trace(arena, "  return { ...base };", "/products").id == .unknown);
 
-    // A query parameter is not a path parameter.
+    // A name the route does not declare is neither a path nor a query
+    // parameter.
     const query = test_route_trace(arena,
         \\  const q = req.params.q || "";
         \\  return { id: "0".repeat(32), data: { query: q } };
@@ -3335,6 +3337,70 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
         \\  return { id };
     , "/products");
     try expect(rebound.id == .unknown);
+}
+
+test "route trace: a declared query parameter, as it is or with ?? or || and a string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const expect = std.testing.expect;
+    const expectEqualStrings = std.testing.expectEqualStrings;
+
+    const trace = test_route_trace_query(arena,
+        \\  const given = req.params.q ?? 'none';
+        \\  return { data: {
+        \\    plain: req.params.q,
+        \\    given,
+        \\    filled: String(req.params.q || "a \x62"),
+        \\    other: req.params.q || "",
+        \\  } };
+    );
+    const plain = trace.field("plain").query_param;
+    try expectEqualStrings("q", plain.name);
+    try expect(plain.absent == .null_value);
+    const given = trace.field("given").query_param;
+    try expect(given.absent == .fallback);
+    try expectEqualStrings("none", given.fallback);
+    // The fallback decoded as JavaScript reads it.
+    const filled = trace.field("filled").query_param;
+    try expect(filled.absent == .fallback_or_empty);
+    try expectEqualStrings("a b", filled.fallback);
+    try expectEqualStrings("", trace.field("other").query_param.fallback);
+
+    // Not followed: a fallback that is not one string, a template with
+    // a substitution, a name of a path parameter too, a name every
+    // object has, String() with no fallback, a fallback stacked on a
+    // const.
+    const not_followed = test_route_trace_query(arena,
+        \\  const q = req.params.q || "";
+        \\  return { data: {
+        \\    number: req.params.q || 0,
+        \\    joined: req.params.q ?? "a" + "b",
+        \\    template: req.params.q ?? `${x}`,
+        \\    id: req.params.id,
+        \\    member: req.params.toString,
+        \\    stringified: String(req.params.q),
+        \\    stacked: q ?? "x",
+        \\  } };
+    );
+    for ([_][]const u8{
+        "number", "joined", "template", "id", "member", "stringified", "stacked",
+    }) |name| {
+        errdefer std.debug.print("field {s}\n", .{name});
+        try expect(not_followed.field(name) == .unknown);
+    }
+
+    // A query parameter is no id: the server does not read one from it.
+    const queries = [_]PrefetchQuery{.{
+        .sql = "SELECT 1",
+        .mode = .query,
+        .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+        .key = "a",
+    }};
+    const as_id = test_route_trace_query(arena, "  return { id: req.params.q };");
+    try expect(as_id.id == .query_param);
+    try expect(server_queries(arena, &queries, &as_id) == null);
 }
 
 test "server_queries: predicted from the trace, or not at all" {

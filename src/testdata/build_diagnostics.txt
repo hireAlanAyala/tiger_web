@@ -800,11 +800,11 @@ error[write_rows_unstated]: a write that can miss does not say how many rows it 
   |
 2 | export function handle(ctx, db) {
 3 |   db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
-  |   ^^^^^^^^^^ how many rows?
+  |   ^^^^^^^^^^ an UPDATE: how many rows?
   |
   = in: [handle] .pay_order
-  = why: an UPDATE, a DELETE and an upsert can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed, and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
-  = help: say it after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
+  = why: only an INSERT of one row with no conflict clause makes exactly one row or fails; any other write can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed (not those a trigger or a foreign key's action changed), and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
+  = help: an UPDATE says its rows after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
 
 error[status_name_invalid]: a [handle] returns a status whose name is not snake_case
  --> src/orders.ts:3:11
@@ -1366,5 +1366,27 @@ error[sql_not_literal]: SQL is not written out where it is run
   |              ^^^^^^^^^^^^^^^ not written out here
   |
   = in: [handle] .place_order
-  = why: the build checks a phase's SQL against the schema, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
-  = help: write the SQL at the call, as one string, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
+  = why: the build checks a phase's SQL, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
+  = help: write the SQL at the call, as one string in any quotes, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
+
+error[sql_too_long]: SQL is longer than the server runs
+ --> src/orders.ts:3:28
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query(`SELECT * FROM orders WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 ...`) };
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ over 4096 bytes
+  |
+  = in: [prefetch] .get_order
+  = why: the server runs a statement of at most 4096 bytes, and refuses a longer one when it is run
+  = help: write a shorter statement: a list of values is one parameter, `WHERE id IN (SELECT value FROM json_each(?1))`
+
+error[write_replace]: a write replaces rows (REPLACE)
+ --> src/orders.ts:3:15
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("REPLACE INTO stock (id, n) VALUES (?1, ?2)", ctx.id, 5);
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ deletes the rows it collides with
+  |
+  = in: [handle] .place_order
+  = why: REPLACE, INSERT OR REPLACE and UPDATE OR REPLACE delete every row the new one collides with, and SQLite counts none of the rows they delete, so neither `.expectRows` nor the server can see them
+  = help: write an upsert, which changes the one row it names, and say its row: `db.execute("INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET n = excluded.n", ctx.id, n).expectRows(1);`

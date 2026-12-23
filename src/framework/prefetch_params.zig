@@ -1,5 +1,6 @@
 //! The parameters of a native prefetch's queries, built from the
-//! request: its id, its path parameters and fields of its JSON body,
+//! request: its id, its path parameters, its query's parameters
+//! (`query_string.zig`) and fields of its JSON body,
 //! as the scanner says `route` takes each, written in the protocol's
 //! wire format. With the small JSON readers that find body fields: a
 //! bounded scan, no parser, no allocations. Running the queries is the
@@ -7,21 +8,25 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
+const query_string = @import("query_string.zig");
 
 /// Assemble binary wire-format params for a prefetch query, from
 /// where the scanner says `route` takes each (see "Following
 /// `route`" in annotation_scanner.zig). Returns the param count
 /// and total byte length in param_buf, or null if they do not
-/// fit: a path or body value can be as long as the request.
+/// fit (a path or body value can be as long as the request) or a query
+/// parameter is not read here (`query_string.Read.unreadable`).
 ///
 /// `context` is the operation's context, the one its CALL carries:
 /// `ctx.now`, `ctx.visitor` and `ctx.user` are taken from it exactly.
+/// `query` is the request target after its first `?`, or empty.
 pub fn assemble_query_params(
     comptime Message: type,
     params: []const @import("project.zig").ParamSpec,
     msg: *const Message,
     context: *const @import("protocol.zig").OperationContext,
     path_params: *const @import("parse.zig").RouteParams,
+    query: []const u8,
     body: []const u8,
     param_buf: *[4096]u8,
 ) ?struct { len: usize, count: u8 } {
@@ -66,6 +71,33 @@ pub fn assemble_query_params(
                         (if (text.len == 0) id_zero else text)
                     else
                         id_zero,
+                    // A query parameter's only (the scanner's `Absent`).
+                    .fallback, .fallback_or_empty => unreachable,
+                };
+                pos = if (value) |text|
+                    param_write_text(param_buf, pos, text) orelse return null
+                else
+                    param_write_null(param_buf, pos) orelse return null;
+            },
+            .query_param => {
+                // As long as a parameter can be: a value that does not
+                // fit here does not fit `param_buf` either.
+                var value_buffer: [4096]u8 = undefined;
+                const value: ?[]const u8 = switch (query_string.param_read(
+                    query,
+                    p.field,
+                    &value_buffer,
+                )) {
+                    .unreadable => return null,
+                    .absent => switch (p.absent) {
+                        .null_value => null,
+                        .fallback, .fallback_or_empty => p.fallback,
+                        .empty, .zeros => unreachable,
+                    },
+                    .value => |text| if (text.len == 0 and p.absent == .fallback_or_empty)
+                        p.fallback
+                    else
+                        text,
                 };
                 pos = if (value) |text|
                     param_write_text(param_buf, pos, text) orelse return null
@@ -299,6 +331,7 @@ test "assemble_query_params: ctx.now is the operation's time, an integer as the 
         },
         &.{},
         "",
+        "",
         &param_buf,
     ).?;
     try std.testing.expectEqual(@as(u8, 2), result.count);
@@ -331,7 +364,7 @@ test "assemble_query_params: ctx.visitor and ctx.user are the context's ids; no 
         .user = 0x0102030405060708090a0b0c0d0e0f10,
         .seed = @splat(0x5e),
         .dispatch = @import("http.zig").Dispatch.none,
-    }, &.{}, "", &param_buf).?;
+    }, &.{}, "", "", &param_buf).?;
     try std.testing.expectEqual(@as(u8, 2), signed_in.count);
     try std.testing.expectEqual(@as(usize, 2 * (3 + 32)), signed_in.len);
     try std.testing.expectEqual(text, param_buf[0]);
@@ -345,8 +378,85 @@ test "assemble_query_params: ctx.visitor and ctx.user are the context's ids; no 
         .user = 0,
         .seed = @splat(0x5e),
         .dispatch = @import("http.zig").Dispatch.none,
-    }, &.{}, "", &param_buf).?;
+    }, &.{}, "", "", &param_buf).?;
     try std.testing.expectEqual(@as(u8, 2), signed_out.count);
     try std.testing.expectEqual(@as(usize, 3 + 32 + 1), signed_out.len);
     try std.testing.expectEqual(null_tag, param_buf[35]);
+}
+
+fn test_query_assemble(
+    params: []const @import("project.zig").ParamSpec,
+    query: []const u8,
+    param_buf: *[4096]u8,
+) ?struct { len: usize, count: u8 } {
+    const Message = struct {
+        operation: enum { root, list },
+        id: u128,
+    };
+    const msg: Message = .{ .operation = .list, .id = 0 };
+    const context: @import("protocol.zig").OperationContext = .{
+        .now_ms = 1,
+        .visitor = 1,
+        .user = 0,
+        .seed = @splat(0x5e),
+        .dispatch = @import("http.zig").Dispatch.none,
+    };
+    const result = assemble_query_params(
+        Message,
+        params,
+        &msg,
+        &context,
+        &.{},
+        query,
+        "",
+        param_buf,
+    ) orelse return null;
+    return .{ .len = result.len, .count = result.count };
+}
+
+test "assemble_query_params: a query parameter as route passes it on, ?? and ||" {
+    const params = [_]@import("project.zig").ParamSpec{
+        .{ .source = .query_param, .field = "q", .int_val = 0 },
+        .{
+            .source = .query_param,
+            .field = "q",
+            .int_val = 0,
+            .absent = .fallback,
+            .fallback = "none",
+        },
+        .{
+            .source = .query_param,
+            .field = "q",
+            .int_val = 0,
+            .absent = .fallback_or_empty,
+            .fallback = "empty",
+        },
+    };
+    const text = @intFromEnum(@import("protocol.zig").TypeTag.text);
+    const null_tag = @intFromEnum(@import("protocol.zig").TypeTag.null);
+    var param_buf: [4096]u8 = undefined;
+
+    // Absent: NULL, the `??` text, the `||` text.
+    const absent = test_query_assemble(&params, "x=1", &param_buf).?;
+    try std.testing.expectEqual(@as(u8, 3), absent.count);
+    try std.testing.expectEqual(null_tag, param_buf[0]);
+    try std.testing.expectEqual(text, param_buf[1]);
+    try std.testing.expectEqualStrings("none", param_buf[4..8]);
+    try std.testing.expectEqualStrings("empty", param_buf[11..16]);
+
+    // Empty: "" twice, then the `||` text.
+    const empty = test_query_assemble(&params, "q=", &param_buf).?;
+    try std.testing.expectEqual(@as(usize, 3 + 3 + 3 + 5), empty.len);
+    try std.testing.expectEqual(text, param_buf[0]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, param_buf[1..3], .big));
+    try std.testing.expectEqualStrings("empty", param_buf[9..14]);
+
+    // Given: its decoded value three times.
+    const given = test_query_assemble(&params, "q=a+b", &param_buf).?;
+    try std.testing.expectEqual(@as(usize, 3 * (3 + 3)), given.len);
+    try std.testing.expectEqualStrings("a b", param_buf[3..6]);
+    try std.testing.expectEqualStrings("a b", param_buf[15..18]);
+
+    // A query that is not ASCII is not read here: two trips.
+    try std.testing.expect(test_query_assemble(&params, "q=\xc3\xa9", &param_buf) == null);
 }

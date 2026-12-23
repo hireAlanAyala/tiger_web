@@ -51,6 +51,7 @@ comptime {
     _ = @import("annotation_body_checks.zig");
     _ = @import("annotation_handle_checks.zig");
     _ = @import("annotation_handle_checks_test.zig");
+    _ = @import("annotation_sql.zig");
     _ = @import("annotation_binding.zig");
     _ = @import("annotation_binding_test.zig");
     _ = @import("build_diagnostic.zig");
@@ -81,6 +82,7 @@ comptime {
     _ = @import("framework/parse.zig");
     _ = @import("framework/pending_dispatch.zig");
     _ = @import("framework/prefetch_params.zig");
+    _ = @import("framework/query_string.zig");
     _ = @import("framework/queue.zig");
     _ = @import("framework/read_only_storage.zig");
     _ = @import("framework/response_pool.zig");
@@ -235,6 +237,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_constraints.zig",
     "src/project_tests_binding.zig",
     "src/project_tests_build_digest.zig",
+    "src/project_tests_query_param.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

@@ -687,6 +687,8 @@ pub const Kind = enum(u8) {
     handle_sql_not_write,
     sql_names_reserved_table,
     sql_not_literal,
+    sql_too_long,
+    write_replace,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -1334,14 +1336,16 @@ const texts_status = .{
     ),
     .write_rows_unstated = error_text(
         "a write that can miss does not say how many rows it changes",
-        "how many rows?",
-        "an UPDATE, a DELETE and an upsert can change no row, or more than one; " ++
-            "the server compares the rows the write says with the rows SQLite changed, " ++
-            "and fails the operation, nothing saved, when they differ; " ++
-            "the count is a whole number written out, or \"any\"",
-        "say it after the call: `db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", " ++
-            "ctx.id).expectRows(1);`, or `.expectRows(\"any\")` for a write that may " ++
-            "rightly change any number",
+        "{name}: how many rows?",
+        "only an INSERT of one row with no conflict clause makes exactly one row or " ++
+            "fails; any other write can change no row, or more than one; the server " ++
+            "compares the rows the write says with the rows SQLite changed (not those " ++
+            "a trigger or a foreign key's action changed), and fails the operation, " ++
+            "nothing saved, when they differ; the count is a whole number written out, " ++
+            "or \"any\"",
+        "{name} says its rows after the call: `db.execute(\"UPDATE orders SET paid = 1 " ++
+            "WHERE id = ?1\", ctx.id).expectRows(1);`, or `.expectRows(\"any\")` for a " ++
+            "write that may rightly change any number",
     ),
     .status_name_invalid = error_text(
         "a [handle] returns a status whose name is not snake_case",
@@ -1687,6 +1691,8 @@ const texts_phase_code = .{
     ),
 };
 
+const sql_max_text = std.fmt.comptimePrint("{d}", .{protocol.sql_max});
+
 const sql_preview_why = "the build holds each phase to its side of the database: a " ++
     "prefetch reads, a handle writes";
 
@@ -1721,12 +1727,30 @@ const texts_sql = .{
     .sql_not_literal = error_text(
         "SQL is not written out where it is run",
         "not written out here",
-        "the build checks a phase's SQL against the schema, and the server runs a " ++
-            "prefetch's queries itself, only by reading the SQL at the call; a constant, " ++
-            "strings joined with `+` or a template with `${}` hide it from both",
-        "write the SQL at the call, as one string, in backticks when it spans lines; " ++
-            "a value is a parameter: " ++
+        "the build checks a phase's SQL, and the server runs a prefetch's queries " ++
+            "itself, only by reading the SQL at the call; a constant, strings joined " ++
+            "with `+` or a template with `${}` hide it from both",
+        "write the SQL at the call, as one string in any quotes, in backticks when it " ++
+            "spans lines; a value is a parameter: " ++
             "`db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id)`",
+    ),
+    .sql_too_long = error_text(
+        "SQL is longer than the server runs",
+        "over " ++ sql_max_text ++ " bytes",
+        "the server runs a statement of at most " ++ sql_max_text ++ " bytes, and " ++
+            "refuses a longer one when it is run",
+        "write a shorter statement: a list of values is one parameter, " ++
+            "`WHERE id IN (SELECT value FROM json_each(?1))`",
+    ),
+    .write_replace = error_text(
+        "a write replaces rows (REPLACE)",
+        "deletes the rows it collides with",
+        "REPLACE, INSERT OR REPLACE and UPDATE OR REPLACE delete every row the new one " ++
+            "collides with, and SQLite counts none of the rows they delete, so neither " ++
+            "`.expectRows` nor the server can see them",
+        "write an upsert, which changes the one row it names, and say its row: " ++
+            "`db.execute(\"INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) " ++
+            "DO UPDATE SET n = excluded.n\", ctx.id, n).expectRows(1);`",
     ),
 };
 

@@ -84,6 +84,7 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
 const handle_checks = @import("annotation_handle_checks.zig");
+const sql_calls = @import("annotation_sql.zig");
 const Binding = annotation_binding.Binding;
 
 // What the build says of a project it refuses: one diagnostic per
@@ -1038,7 +1039,10 @@ pub const LanguageAdapter = struct {
     comment_prefix: []const u8,
     handle_patterns: []const StatusPattern,
     render_patterns: []const StatusPattern,
-    sql_quote: u8 = '"', // quote character for SQL string literals
+    /// The quote of the SQL literals a native handler's body holds
+    /// (`SqlStringIterator`). A sidecar's SQL is read at the calls that
+    /// run it, in every quote of its language (`annotation_sql.zig`).
+    sql_quote: u8 = '"',
     /// Runtime where handlers in this language execute. Recorded in the
     /// manifest per operation; used by the server's
     /// per-operation fork to route each request to the right runtime.
@@ -2295,22 +2299,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     }
                 }
 
-                var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
+                // A Zig prefetch prefetches for itself, in process: its
+                // SQL is its project's constants (`sql.zig`), which its
+                // compiler checks are there, and the strings of its body
+                // that begin as SQL are held to a read.
+                if (adapter.runtime == .native) {
+                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
+                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                    continue;
                 }
-                // A Zig prefetch's SQL is its project's constants
-                // (`sql.zig`), which its compiler checks are there.
-                if (adapter.runtime == .sidecar) {
-                    handle_checks.sql_literal_check(
-                        &diagnostics,
-                        ann,
-                        content,
-                        adapter.comment_prefix,
-                    );
-                }
+                sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
@@ -2321,9 +2319,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     allocator,
                     reading.body,
                     reading.literal,
-                    quote,
                     adapter.comment_prefix,
-                    found_sql,
                     ann.param_hints,
                     ann.param_hint_count,
                 );
@@ -2369,15 +2365,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 }
             },
             .execute => {
-                var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
                 if (adapter.runtime == .sidecar) {
-                    handle_checks.sql_literal_check(
-                        &diagnostics,
-                        ann,
-                        content,
-                        adapter.comment_prefix,
-                    );
+                    sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
+                } else {
+                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
+                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
                 }
             },
             .render => {
@@ -2727,14 +2719,30 @@ fn sql_identifier_char(char: u8) bool {
 // A shape not read at all makes the operation take two round trips.
 
 /// What the server does when a body field is not in the request (or is
-/// not a JSON string), mirroring what `route` does with it.
+/// not a JSON string), or a query parameter is not in the request's
+/// query, mirroring what `route` does with it.
 const Absent = enum {
-    /// `parsed.field`: the handler sees undefined, the query gets NULL.
+    /// `parsed.field`, `req.params.name`: the handler sees undefined,
+    /// the query gets NULL.
     null_value,
     /// `String(parsed.field || "")`.
     empty,
     /// `String(parsed.field || "0".repeat(32))`: the zero id.
     zeros,
+    /// `req.params.name ?? "text"`: the text when it is absent.
+    fallback,
+    /// `req.params.name || "text"`: the text when it is absent or
+    /// empty.
+    fallback_or_empty,
+};
+
+/// A `// query` parameter of the route as `route` passes it on: its
+/// value, or `fallback` when it is absent (or empty, for `||`).
+pub const QueryValue = struct {
+    name: []const u8,
+    absent: Absent,
+    /// The fallback's text, decoded as JavaScript reads it.
+    fallback: []const u8,
 };
 
 /// Where one value in `route`'s result comes from in the request.
@@ -2745,6 +2753,8 @@ const RouteValue = union(enum) {
     path_param: []const u8,
     /// A field of the JSON request body.
     body_field: struct { field: []const u8, absent: Absent },
+    /// `req.params.name`, where `name` is a `// query` of the route.
+    query_param: QueryValue,
     /// `"0".repeat(32)`, or no value at all where an id is expected.
     zero_id,
 };
@@ -2792,6 +2802,9 @@ pub const ServerParam = union(enum) {
     path_id,
     path_param: []const u8,
     body_field: struct { field: []const u8, absent: Absent },
+    /// Read from the request's query as the sidecar reads it
+    /// (`framework/query_string.zig`).
+    query_param: QueryValue,
     zero_id,
     literal_int: i64,
     body_json_array: struct { field: []const u8, subfield: []const u8 },
@@ -2834,6 +2847,12 @@ fn server_param(spec: ParamSpec, trace: *const RouteTrace) ?ServerParam {
             .path_id
         else
             .{ .path_param = name },
+        // A field of the data only: an id is 32 hex digits the SDK
+        // reads, which the server does not predict from a query.
+        .query_param => |query| if (spec.source == .body_field)
+            .{ .query_param = query }
+        else
+            null,
     };
 }
 
@@ -2857,25 +2876,30 @@ pub fn server_queries(
 
 /// Read a TypeScript `route` function. `body` is the text between its
 /// braces, `request_name` its parameter, `path_params` the names in
-/// its pattern.
+/// its pattern, `query_params` its `// query` names.
 ///
 /// Followed: one `return { id, data: { ... } }` (any other return must
 /// be `null`), whose values are `req.params.name`, `"0".repeat(32)`,
 /// `parsed.field`, `String(parsed.field || "")`,
-/// `String(parsed.field || "0".repeat(32))`, or a `const` bound to one
-/// of those, where `parsed` is a `const` bound to
+/// `String(parsed.field || "0".repeat(32))`, a query parameter as
+/// `req.params.name`, `req.params.name || "text"` or
+/// `req.params.name ?? "text"` (any one string literal), or a `const`
+/// bound to one of those, where `parsed` is a `const` bound to
 /// `JSON.parse(req.body || "{}")`.
 pub fn route_trace_ts(
     allocator: std.mem.Allocator,
     body: []const u8,
     request_name: []const u8,
     path_params: []const []const u8,
+    query_params: []const []const u8,
 ) RouteTrace {
     assert(request_name.len > 0);
     const follow: RouteFollow = .{
+        .allocator = allocator,
         .body = body,
         .request_name = request_name,
         .path_params = path_params,
+        .query_params = query_params,
     };
     const object = follow.returned_object() orelse return RouteTrace.unknown;
 
@@ -2896,9 +2920,11 @@ pub fn route_trace_ts(
 }
 
 const RouteFollow = struct {
+    allocator: std.mem.Allocator,
     body: []const u8,
     request_name: []const u8,
     path_params: []const []const u8,
+    query_params: []const []const u8,
 
     const depth_max = 4;
 
@@ -2958,40 +2984,72 @@ const RouteFollow = struct {
             stringified = true;
         }
 
-        // `|| ""` or `|| "0".repeat(32)` after the source.
-        var absent: ?Absent = null;
-        if (js_index_top_level(text, "||")) |index| {
-            const fallback = text[index + 2 ..];
-            if (js_squeezed_equal(fallback, "\"\"")) {
-                absent = .empty;
-            } else if (js_squeezed_equal(fallback, "\"0\".repeat(32)")) {
-                absent = .zeros;
-            } else return .unknown;
-            text = std.mem.trim(u8, text[0..index], " \t\r\n");
+        // `|| fallback` or `?? fallback` after the source.
+        var fallback: ?Fallback = null;
+        if (Fallback.split(text)) |split| {
+            fallback = split.fallback;
+            text = split.source;
         }
         // String(undefined) is the text "undefined": not followed.
-        if (stringified and absent == null) return .unknown;
+        if (stringified and fallback == null) return .unknown;
 
         if (js_member(text)) |member| {
             if (follow.is_request_member(member.object, "params")) {
-                for (follow.path_params) |name| {
-                    if (std.mem.eql(u8, name, member.property)) return .{ .path_param = name };
-                }
-                return .unknown; // A query parameter.
+                return follow.param_value(member.property, fallback);
             }
             if (!follow.is_parsed_body(member.object)) return .unknown;
             return .{ .body_field = .{
                 .field = member.property,
-                .absent = absent orelse .null_value,
+                .absent = if (fallback) |given| given.body_absent() orelse
+                    return .unknown else .null_value,
             } };
         }
 
         // A const bound to one of the above. A fallback applied to the
         // name would stack on the binding's own: not followed.
-        if (absent != null or stringified) return .unknown;
+        if (fallback != null or stringified) return .unknown;
         if (!js_is_identifier(text)) return .unknown;
         const initializer = follow.const_initializer(text) orelse return .unknown;
         return follow.value(initializer, depth + 1);
+    }
+
+    /// `req.params.name`, with the fallback after it if any. A path
+    /// parameter is always there and never empty; a query parameter
+    /// is the sidecar's, from the request's query. A name of both, or
+    /// one every object has (`req.params` is a plain object, so
+    /// `req.params.toString` is a function when no query names it), is
+    /// not followed.
+    fn param_value(follow: *const RouteFollow, name: []const u8, fallback: ?Fallback) RouteValue {
+        const path_param = for (follow.path_params) |path_name| {
+            if (std.mem.eql(u8, path_name, name)) break path_name;
+        } else null;
+        const query_param = for (follow.query_params) |query_name| {
+            if (std.mem.eql(u8, query_name, name)) break query_name;
+        } else null;
+        if (path_param != null and query_param != null) return .unknown;
+        if (path_param) |path_name| {
+            if (fallback) |given| _ = given.body_absent() orelse return .unknown;
+            return .{ .path_param = path_name };
+        }
+        const query_name = query_param orelse return .unknown;
+        if (js_object_member(query_name)) return .unknown;
+        const given = fallback orelse return .{ .query_param = .{
+            .name = query_name,
+            .absent = .null_value,
+            .fallback = "",
+        } };
+        var buffer: [sql_calls.text_max]u8 = undefined;
+        const literal = sql_calls.literal_read(given.text, 0, given.text.len, &buffer) catch
+            return .unknown;
+        if (literal.span.end != given.text.len) return .unknown;
+        return .{ .query_param = .{
+            .name = query_name,
+            .absent = switch (given.operator) {
+                .or_else => .fallback_or_empty,
+                .nullish => .fallback,
+            },
+            .fallback = follow.allocator.dupe(u8, literal.text) catch return .unknown,
+        } };
     }
 
     /// True if `text` is `req.<property>`, for the function's own name
@@ -3042,6 +3100,59 @@ const RouteFollow = struct {
         return found;
     }
 };
+
+/// What `route` writes after a value for when it is absent:
+/// `source || text` (absent or empty) or `source ?? text` (absent).
+const Fallback = struct {
+    operator: Operator,
+    /// The fallback's expression, trimmed.
+    text: []const u8,
+
+    const Operator = enum { or_else, nullish };
+
+    /// `expression` split at its one top-level `||` or `??`. Null when
+    /// it has neither; a second one is in the fallback's text, which
+    /// is then no value the follower reads.
+    fn split(expression: []const u8) ?struct { source: []const u8, fallback: Fallback } {
+        const or_else = js_index_top_level(expression, "||");
+        const nullish = js_index_top_level(expression, "??");
+        if (or_else == null and nullish == null) return null;
+        const first_nullish = nullish != null and (or_else == null or nullish.? < or_else.?);
+        const index = if (first_nullish) nullish.? else or_else.?;
+        const operator: Operator = if (first_nullish) .nullish else .or_else;
+        return .{
+            .source = std.mem.trim(u8, expression[0..index], " \t\r\n"),
+            .fallback = .{
+                .operator = operator,
+                .text = std.mem.trim(u8, expression[index + 2 ..], " \t\r\n"),
+            },
+        };
+    }
+
+    /// What a body field (or a path parameter, always there) takes
+    /// from it: `|| ""` or `|| "0".repeat(32)`, nothing else.
+    fn body_absent(fallback: Fallback) ?Absent {
+        if (fallback.operator != .or_else) return null;
+        if (js_squeezed_equal(fallback.text, "\"\"")) return .empty;
+        if (js_squeezed_equal(fallback.text, "\"0\".repeat(32)")) return .zeros;
+        return null;
+    }
+};
+
+/// True if every JavaScript object has `name` (`Object.prototype`'s
+/// members): `req.params.name` is then never undefined.
+fn js_object_member(name: []const u8) bool {
+    const members = [_][]const u8{
+        "constructor",          "hasOwnProperty",   "isPrototypeOf",
+        "propertyIsEnumerable", "toLocaleString",   "toString",
+        "valueOf",              "__proto__",        "__defineGetter__",
+        "__defineSetter__",     "__lookupGetter__", "__lookupSetter__",
+    };
+    for (members) |member| {
+        if (std.mem.eql(u8, member, name)) return true;
+    }
+    return false;
+}
 
 /// True if `text`, with its whitespace removed, is `expected`.
 fn js_squeezed_equal(text: []const u8, expected: []const u8) bool {
@@ -3262,6 +3373,7 @@ fn route_trace_for(
         body,
         request_name,
         pattern_path_params(allocator, match.pattern),
+        match.query_params.names[0..match.query_params.len],
     );
 }
 
@@ -3289,11 +3401,9 @@ const PrefetchPlan = union(enum) {
 pub const TwoTrips = enum {
     /// A `for` loop: how many queries it makes is known when it runs.
     loop,
-    /// A query whose SQL is not one SELECT in double quotes, its first
-    /// argument: in a sidecar, a template or a string in single quotes,
-    /// which `sql_literal_check` lets through and this does not read
-    /// (SQL built up in a variable is refused there); in a Zig handler,
-    /// its project's constant.
+    /// A query whose SQL is not one SELECT written out as its first
+    /// argument, which `annotation_sql.calls_check` refuses as well
+    /// (`sql_not_literal`, `prefetch_sql_not_select`).
     sql_built,
     /// More queries than the server runs ahead of a handler.
     queries_many,
@@ -3313,8 +3423,8 @@ pub const TwoTrips = enum {
     pub fn reason(two_trips: TwoTrips) []const u8 {
         return switch (two_trips) {
             .loop => "a loop (`for`): how many queries it makes is known only when it runs",
-            .sql_built => "a query's SQL is not one SELECT in double quotes, the SQL the " ++
-                "build reads",
+            .sql_built => "a query's SQL is not one SELECT written out, the SQL the build " ++
+                "reads",
             .queries_many => std.fmt.comptimePrint(
                 "more than {d} queries, the most the server runs ahead of a handler",
                 .{max_prefetch_queries},
@@ -3328,13 +3438,11 @@ pub const TwoTrips = enum {
     }
 };
 
-/// Decide between them from a prefetch function's body. `found_sql` is
-/// whether the body has an SQL string literal.
+/// Decide between them from a sidecar's prefetch function's body.
 ///
-/// A body that calls the database with no SQL literal (the SQL is a
-/// template, or built up in a variable) is two trips. It used to be
-/// taken for a prefetch with no queries: the server ran none and the
-/// handler was given no rows.
+/// A body that calls the database with SQL the build does not read is
+/// two trips. It used to be taken for a prefetch with no queries: the
+/// server ran none and the handler was given no rows.
 ///
 /// Comments are not code: the body is read with each comment replaced
 /// by a space (`comments_blank`), so that a comment cannot change how a
@@ -3345,26 +3453,20 @@ pub fn prefetch_plan(
     body_source: []const u8,
     /// The body is an arrow's object literal (`prefetch_reading`).
     literal_body: bool,
-    quote: u8,
     line_comment: []const u8,
-    found_sql: bool,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !PrefetchPlan {
     const body = try comments_blank(allocator, body_source, line_comment);
     assert(body.len == body_source.len);
-    if (found_sql) {
-        return extract_prefetch_queries(
-            allocator,
-            body,
-            literal_body,
-            quote,
-            param_hints,
-            hint_count,
-        );
-    }
-    if (find_db_query_call(body, 0) != null) return .{ .two_trips = .sql_built };
-    return .{ .one_trip = &.{} };
+    return extract_prefetch_queries(
+        allocator,
+        body,
+        literal_body,
+        line_comment,
+        param_hints,
+        hint_count,
+    );
 }
 
 /// A copy of `body` with every comment (`line_comment` to the end of
@@ -3406,15 +3508,16 @@ fn comments_blank(
 }
 
 /// Extract prefetch queries from a function body, comments blanked.
-/// Scans for `db.query(` and `db.queryAll(` calls, extracts the SQL
-/// string and parameter expressions. Two trips, with the reason, if
-/// extraction fails (dynamic SQL, unrecognized param pattern,
-/// loop-based queries).
+/// Scans for `db.query(` and `db.queryAll(` calls, reads the SQL of
+/// each as the SDK sends it (`annotation_sql.literal_read`: any quote,
+/// escapes decoded) and its parameter expressions. Two trips, with the
+/// reason, if extraction fails (SQL not written out, a statement that
+/// is not a SELECT, an unrecognized parameter, loop-based queries).
 fn extract_prefetch_queries(
     allocator: std.mem.Allocator,
     body: []const u8,
     literal_body: bool,
-    quote: u8,
+    line_comment: []const u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !PrefetchPlan {
@@ -3438,23 +3541,15 @@ fn extract_prefetch_queries(
 
         if (query_count >= max_prefetch_queries) return .{ .two_trips = .queries_many };
 
-        // Extract SQL string — the first quoted argument.
-        const sql_start = std.mem.indexOfScalarPos(u8, body, pos, quote) orelse
+        // The SQL: the call's first argument, one literal.
+        var buffer: [sql_calls.text_max]u8 = undefined;
+        const sql_start = sql_calls.space_skip(body, pos, body.len, line_comment);
+        const literal = sql_calls.literal_read(body, sql_start, body.len, &buffer) catch
             return .{ .two_trips = .sql_built };
-        var sql_end = sql_start + 1;
-        while (sql_end < body.len) : (sql_end += 1) {
-            if (body[sql_end] == '\\') {
-                sql_end += 1;
-                continue;
-            }
-            if (body[sql_end] == quote) break;
+        if (sql_calls.statement_read(literal.text).verb != .select) {
+            return .{ .two_trips = .sql_built };
         }
-        if (sql_end >= body.len) return .{ .two_trips = .sql_built };
-
-        const sql = body[sql_start + 1 .. sql_end];
-        if (!sql_starts_with_select(sql)) return .{ .two_trips = .sql_built };
-
-        pos = sql_end + 1;
+        pos = literal.span.end;
 
         // Extract params — everything between the SQL closing quote and the
         // closing ) of the db.query() call. Skip the comma after the SQL string.
@@ -3462,14 +3557,13 @@ fn extract_prefetch_queries(
             allocator,
             body,
             pos,
-            quote,
             param_hints,
             hint_count,
         ) orelse return .{ .two_trips = .parameter };
         pos = params.end_pos;
 
         queries[query_count] = .{
-            .sql = sql,
+            .sql = try allocator.dupe(u8, literal.text),
             .mode = query_call.mode,
             .params = params.specs,
             .key = "", // filled in by extract_return_keys
@@ -3521,7 +3615,6 @@ fn extract_param_specs(
     allocator: std.mem.Allocator,
     body: []const u8,
     start: usize,
-    quote: u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !?ExtractedParams {
@@ -3533,13 +3626,10 @@ fn extract_param_specs(
     var depth: u32 = 1;
     const call_end = blk: {
         var p = pos;
-        while (p < body.len) : (p += 1) {
-            if (body[p] == quote) {
-                // Skip string literals.
-                p += 1;
-                while (p < body.len and body[p] != quote) : (p += 1) {
-                    if (body[p] == '\\') p += 1;
-                }
+        while (p < body.len) {
+            if (body[p] == '"' or body[p] == '\'' or body[p] == '`') {
+                // A string literal is text, whatever brackets it holds.
+                p = skip_string_literal(body, p);
                 continue;
             }
             if (body[p] == '(') depth += 1;
@@ -3547,6 +3637,7 @@ fn extract_param_specs(
                 depth -= 1;
                 if (depth == 0) break :blk p;
             }
+            p += 1;
         }
         return null;
     };
@@ -4535,6 +4626,11 @@ fn emit_server_param(w: anytype, param: ServerParam) !void {
             ".{{ .source = .body_field, .field = \"{s}\", .int_val = 0, .absent = .{s} }}",
             .{ body_field.field, @tagName(body_field.absent) },
         ),
+        .query_param => |query| try w.print(
+            ".{{ .source = .query_param, .field = \"{s}\", .int_val = 0, " ++
+                ".absent = .{s}, .fallback = \"{}\" }}",
+            .{ query.name, @tagName(query.absent), std.zig.fmtEscapes(query.fallback) },
+        ),
         .literal_int => |value| try w.print(
             ".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}",
             .{value},
@@ -5395,7 +5491,9 @@ fn emit_prefetch_section(
             assert(ann.prefetch_server_queries.len == ann.prefetch_queries.len);
             for (ann.prefetch_queries, ann.prefetch_server_queries) |q, server_params| {
                 try w.print("            .{{\n", .{});
-                try w.print("                .sql = \"{s}\",\n", .{q.sql});
+                // The SQL as the SDK sends it, written as Zig writes
+                // a string: a template's line breaks, a quote.
+                try w.print("                .sql = \"{}\",\n", .{std.zig.fmtEscapes(q.sql)});
                 try w.print("                .mode = .{s},\n", .{@tagName(q.mode)});
 
                 // Params, as the server takes them from the request. As

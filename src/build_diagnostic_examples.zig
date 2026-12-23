@@ -615,6 +615,7 @@ fn example_names_a(kind: Kind) ?Example {
                 "  db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id);\n",
             .at = "db.execute",
             .in = "[handle] .pay_order",
+            .name = "an UPDATE",
         },
         .status_name_invalid => .{
             .path = ts,
@@ -949,6 +950,21 @@ fn example_code_b(kind: Kind) ?Example {
             .path = ts,
             .source = handle ++ "  db.execute(statements.paid, ctx.id);\n",
             .at = "statements.paid",
+            .in = "[handle] .place_order",
+        },
+        .sql_too_long => .{
+            .path = ts,
+            .source = prefetch ++ "  return { order: db.query(`SELECT * FROM orders WHERE " ++
+                "id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 ...`) };\n",
+            .at = "`SELECT * FROM orders WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, " ++
+                "?11, ?12, ?13, ?14 ...`",
+            .in = "[prefetch] .get_order",
+        },
+        .write_replace => .{
+            .path = ts,
+            .source = handle ++
+                "  db.execute(\"REPLACE INTO stock (id, n) VALUES (?1, ?2)\", ctx.id, 5);\n",
+            .at = "REPLACE INTO stock (id, n) VALUES (?1, ?2)",
             .in = "[handle] .place_order",
         },
         else => null,

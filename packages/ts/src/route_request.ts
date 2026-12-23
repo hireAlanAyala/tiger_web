@@ -55,6 +55,26 @@ export interface RequestContext {
 export const methodNames = ["get", "put", "post", "delete"] as const;
 
 /**
+ * The route's `// query` parameters in `path`, the request target as
+ * text, as `route` is given them in `req.params`: `URLSearchParams` of
+ * what follows the first `?`, the first value of each name; a name not
+ * in the query is not in the result. The server reads the same values
+ * for a one-trip prefetch (src/framework/query_string.zig), tested
+ * against what this function gives (test/query_param_vectors_test.ts).
+ */
+export function queryValues(path: string, names: readonly string[]): Record<string, string> {
+  const values: Record<string, string> = Object.create(null);
+  const queryIndex = path.indexOf("?");
+  if (names.length === 0 || queryIndex < 0) return values;
+  const query = new URLSearchParams(path.slice(queryIndex + 1));
+  for (const name of names) {
+    const value = query.get(name);
+    if (value !== null) values[name] = value;
+  }
+  return values;
+}
+
+/**
  * Run one route on a request. Null when the entry's method or pattern
  * does not match, or when the handler's `route` declines. Throws when
  * `route` returns a promise: a promise is not an answer, and would be
@@ -76,16 +96,8 @@ export function runRoute(
   if (entry.method !== method) return null;
   const params = matchRoute(path, entry.pattern);
   if (!params) return null;
-  if (entry.query_params.length > 0) {
-    const queryIndex = path.indexOf("?");
-    if (queryIndex >= 0) {
-      const query = new URLSearchParams(path.slice(queryIndex + 1));
-      for (const name of entry.query_params) {
-        const value = query.get(name);
-        if (value !== null) params[name] = value;
-      }
-    }
-  }
+  const values = queryValues(path, entry.query_params);
+  for (const name in values) params[name] = values[name];
   // A `route` that throws fails the request as any phase does, its
   // message naming the operation (`[phase] .operation: why`, as
   // sidecar.ts's phaseError): on two round trips it is the only place

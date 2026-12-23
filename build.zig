@@ -1084,6 +1084,7 @@ fn build_unit_tests(
         "src/annotation_body_checks.zig",
         "src/annotation_handle_checks.zig",
         "src/annotation_handle_checks_test.zig",
+        "src/annotation_sql.zig",
         "src/annotation_binding.zig",
         "src/annotation_binding_test.zig",
         "src/build_diagnostic.zig",
@@ -1347,6 +1348,7 @@ fn build_adapter_tests(
 ) void {
     for ([_][]const u8{
         "packages/ts/test/routing_test.ts",
+        "packages/ts/test/query_param_vectors_test.ts",
         "packages/ts/test/protocol_test.ts",
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/random_test.ts",

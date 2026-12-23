@@ -141,7 +141,9 @@ const find_item_source =
 ;
 
 /// Two queries the server reads from the source and runs itself (one
-/// round trip), each held in a name before it is returned.
+/// round trip), each held in a name before it is returned. Their SQL is
+/// written in single quotes, with an escaped quote, and in a template
+/// over lines: the build reads each as the SDK sends it.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
@@ -154,8 +156,11 @@ const count_items_source =
     \\
     \\// [prefetch] .count_items
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
-    \\  const first = db.query("SELECT name FROM items ORDER BY name LIMIT ?1", 1);
-    \\  const names = db.queryAll("SELECT name FROM items ORDER BY name LIMIT ?1", 50);
+    \\  const first = db.query('SELECT name FROM items WHERE name <> \'\' \
+    \\ORDER BY name LIMIT ?1', 1);
+    \\  const names = db.queryAll(`SELECT name
+    \\    FROM items -- every one
+    \\    ORDER BY name LIMIT ?1`, 50);
     \\  return { first, names };
     \\}
     \\
@@ -763,7 +768,8 @@ const item_name = "project-test-item";
 
 // The handlers' fingerprint in records and replay, a CALL as text, the
 // failure page in development, a write the schema refuses, the function
-// an annotation binds, and a table of another build refused: each in a
+// an annotation binds, a table of another build refused, and a query
+// parameter read for one trip: each in a
 // file of its own, as this one is near the size past which a file is
 // split. Each shares this file's helpers, so each is in this binary,
 // not one of its own.
@@ -774,6 +780,7 @@ comptime {
     _ = @import("project_tests_constraints.zig");
     _ = @import("project_tests_binding.zig");
     _ = @import("project_tests_build_digest.zig");
+    _ = @import("project_tests_query_param.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -1782,14 +1789,27 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
         try created.expect_ok();
     }
 
-    // One trip: the server reads both queries from the source and runs
-    // them before the sidecar is called.
+    // One trip: the server reads both queries from the source, in
+    // single quotes and in a template, and runs them before the sidecar
+    // is called, as the SDK would have sent them.
     const generated = try std.fs.cwd().readFileAlloc(
         shell.arena.allocator(),
         try shell.fmt("{s}/tigerweb/project.generated.zig", .{project}),
         1024 * 1024,
     );
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_items") == null);
+    // Decoded: the escaped quotes and the line continuation, and the
+    // template's line breaks, written as Zig writes them.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        generated,
+        "\"SELECT name FROM items WHERE name <> '' ORDER BY name LIMIT ?1\"",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        generated,
+        "\"SELECT name\\n    FROM items -- every one\\n    ORDER BY name LIMIT ?1\"",
+    ) != null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_named") != null);
     const all = try dev.request(.GET, "/count", null);
     try all.expect_ok();
@@ -4353,6 +4373,47 @@ pub const ProjectServer = struct {
             .response = .{ .status = http_request.response.status, .body = body },
             .set_cookie = set_cookie,
         };
+    }
+
+    /// A GET of `path` sent as its bytes are: the body of a 200, read to
+    /// its Content-Length (the server keeps the connection open).
+    /// `request` gives the path to `std.Uri`, which would encode it.
+    pub fn request_raw(dev: *const ProjectServer, path: []const u8) ![]const u8 {
+        assert(dev.port != 0);
+        assert(path[0] == '/');
+        const socket = try std.net.tcpConnectToAddress(
+            std.net.Address.initIp4(.{ 127, 0, 0, 1 }, dev.port),
+        );
+        defer socket.close();
+
+        try socket.writeAll(
+            try dev.shell.fmt("GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{path}),
+        );
+        const buffer = try dev.shell.arena.allocator().alloc(u8, 1024 * 1024);
+        var received: usize = 0;
+        const headers_end = while (true) {
+            if (std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n")) |end| break end + 4;
+            const count = try socket.read(buffer[received..]);
+            if (count == 0) return error.ConnectionClosed;
+            received += count;
+        };
+        const headers = buffer[0..headers_end];
+        if (!std.mem.startsWith(u8, headers, "HTTP/1.1 200 ")) {
+            std.debug.print("GET {s}: {s}\n", .{ path, buffer[0..received] });
+            return error.TestUnexpectedResult;
+        }
+        const length_name = "\r\nContent-Length: ";
+        const length_start = (std.mem.indexOf(u8, headers, length_name) orelse
+            return error.TestUnexpectedResult) + length_name.len;
+        const length_end = std.mem.indexOfScalarPos(u8, headers, length_start, '\r').?;
+        const length = try std.fmt.parseInt(usize, headers[length_start..length_end], 10);
+        if (headers_end + length > buffer.len) return error.TestUnexpectedResult;
+        while (received < headers_end + length) {
+            const count = try socket.read(buffer[received .. headers_end + length]);
+            if (count == 0) return error.ConnectionClosed;
+            received += count;
+        }
+        return buffer[headers_end..][0..length];
     }
 
     pub fn request(

@@ -23,7 +23,8 @@ export function prefetch() { return {}; }
 
 // [handle] .create_item
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  db.execute("INSERT OR IGNORE INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name);
+  db.execute("INSERT OR IGNORE INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name)
+    .expectRows("any");
   return "ok";
 }
 

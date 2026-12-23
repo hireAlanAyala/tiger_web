@@ -628,10 +628,12 @@ test "2-RT: declarations whose keys are not one whole key per query are refused"
 }
 
 test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
-    // `GET /products?q=` with 4,000 characters: list_products takes two
-    // trips (the build does not follow a query's parameter from
-    // `route`), so the server sends a route_prefetch CALL, answered
-    // with the search's body and declarations. Its declarations are
+    // `GET /products?q=` with 4,000 characters: list_products reads its
+    // `// query` parameter on one trip, but a parameter of 4,000 bytes
+    // is more than a CALL carries of the server's own
+    // (`handle_render_params_max`), so the server sends a
+    // route_prefetch CALL, answered with the search's body and
+    // declarations. Its declarations are
     // 4,184 bytes (the query of 165 bytes, its parameter of 4,000, the
     // key "products"), under `protocol.declarations_max`. The body
     // {"query":q} is 4,012 bytes, under the default body limit (4,096),
@@ -639,7 +641,8 @@ test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
     comptime assert(4_184 <= protocol.declarations_max);
     comptime assert(4_012 <= http.body_max);
     comptime assert(4_012 <= App.body_max);
-    assert(App.prefetch_specs[@intFromEnum(App.Operation.list_products)] == null);
+    comptime assert(4_000 > sidecar_dispatch.handle_render_params_max);
+    assert(App.prefetch_specs[@intFromEnum(App.Operation.list_products)] != null);
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
