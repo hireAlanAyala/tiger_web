@@ -822,7 +822,7 @@ error[cron_prefetch_needs_request]: a cron's [prefetch] reads something only a r
   |
   = in: [prefetch] .purge_carts
   = why: the server runs a cron's prefetch with no request, so each query's parameters are the operation's time or a number
-  = help: pass `msg.now` or a number, and do any arithmetic in SQL: `WHERE created_at < ?1 - 86400000`, given `msg.now`
+  = help: pass `ctx.now` or a number, and do any arithmetic in SQL: `WHERE created_at < ?1 - 86400000`, given `ctx.now`
 ```
 
 ## `submitted_has_render`
@@ -1055,7 +1055,7 @@ error[body_max_too_small]: the project's body limit is smaller than a worker's f
   |    ^^^^^^^^^^^^^^^^^^^^^^^^ a worker, and a body limit of 4096 (the default)
   |
   = in: [worker] .charge_payment
-  = why: a worker's failure operation is given the data the worker was dispatched with, its name and how it ended, as its body
+  = why: a worker's failure operation is given the data the worker was dispatched with, its name and how it ended, as its `data`
   = help: set `body_max = 4208` or more in `.tigerweb`
 ```
 
@@ -1675,7 +1675,7 @@ error[route_async]: a [route] is async
   |        ^^^^^ async
   |
   = in: [route] .get_order
-  = why: a route reads the request and returns the id and body at once
+  = why: a route reads the request and returns the id and data at once
   = help: remove `async`; work that waits belongs in a [worker]
 ```
 
@@ -1727,7 +1727,7 @@ error[clock_read]: a handler reads the machine's clock
   |
   = in: [render] .get_order
   = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-  = help: use the operation's time: `req.now` in a [route], `msg.now` in a [prefetch], `ctx.now` in a [handle] or [render]
+  = help: use the operation's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
 ```
 
 ## `randomness_unseeded`
@@ -1744,7 +1744,7 @@ error[randomness_unseeded]: a handler draws randomness that is not the operation
   |
   = in: [handle] .place_order
   = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-  = help: use the operation's randomness: `req.random` in a [route], `msg.random` in a [prefetch], `ctx.random` in a [handle] or [render]
+  = help: use the operation's randomness: `req.random` in a [route], `ctx.random` in a [prefetch], [handle] or [render]
 ```
 
 ## `outside_reached`
@@ -1798,6 +1798,23 @@ error[templates_too_deep]: template literals are nested deeper than the build re
   = help: nest them less: build the inner part in a variable first
 ```
 
+## `prefetch_parameters`
+
+a [prefetch]'s parameters are not named `ctx` and `db`.
+
+```
+error[prefetch_parameters]: a [prefetch]'s parameters are not named `ctx` and `db`
+ --> src/orders.ts:2:26
+  |
+1 | // [prefetch] .get_order
+2 | export function prefetch(msg, db) {
+  |                          ^^^ the build reads `ctx`, then `db`
+  |
+  = in: [prefetch] .get_order
+  = why: the build reads a prefetch's queries by these names (`db.query`, `ctx.id`), and under other names reads none of them
+  = help: name them `ctx` and `db`: `export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {`
+```
+
 ## `prefetch_async`
 
 a [prefetch] is async.
@@ -1807,7 +1824,7 @@ error[prefetch_async]: a [prefetch] is async
  --> src/orders.ts:2:8
   |
 1 | // [prefetch] .get_order
-2 | export async function prefetch(msg, db) {
+2 | export async function prefetch(ctx, db) {
   |        ^^^^^ async
   |
   = in: [prefetch] .get_order
@@ -1935,7 +1952,7 @@ a [prefetch]'s SQL is not a SELECT.
 error[prefetch_sql_not_select]: a [prefetch]'s SQL is not a SELECT
  --> src/orders.ts:3:29
   |
-2 | export function prefetch(msg, db) {
+2 | export function prefetch(ctx, db) {
 3 |   return { order: db.query("DELETE FROM carts") };
   |                             ^^^^^^^^^^^^^^^^^ not a SELECT
   |
@@ -1986,7 +2003,7 @@ SQL names a table whose name begins with `tiger_web_`.
 error[sql_names_reserved_table]: SQL names a table whose name begins with `tiger_web_`
  --> src/orders.ts:3:27
   |
-2 | export function prefetch(msg, db) {
+2 | export function prefetch(ctx, db) {
 3 |   return { log: db.query("SELECT * FROM tiger_web_log") };
   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^ a name of the framework's own
   |
@@ -2009,5 +2026,5 @@ warning[sql_not_written_out]: a phase runs SQL that is not written out
   |
   = in: [handle] .place_order
   = why: the build checks a phase's SQL by reading its string literals, and finds none here, so this SQL is run unchecked
-  = help: write the SQL as a string literal where it is run: `db.query("SELECT ... WHERE id = ?1", msg.id)`, `db.execute("UPDATE ... WHERE id = ?1", ctx.id)`
+  = help: write the SQL as a string literal where it is run: `db.query("SELECT ... WHERE id = ?1", ctx.id)`, `db.execute("UPDATE ... WHERE id = ?1", ctx.id)`
 ```

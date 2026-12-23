@@ -319,7 +319,7 @@ The server reads its clock once a tick and an operation takes that
 reading when it starts. Every CALL of that operation carries the same
 value: the two of a two-trip request agree, however long they are
 apart. The adapter gives it to each function of the operation as
-`now` (`req.now`, `msg.now`, `ctx.now`); a handler uses it instead of
+`now` (`req.now`, `ctx.now`); a handler uses it instead of
 the system clock. The operation submitted for a worker's end is an
 operation of its own, with its own time. Worker CALLs carry none.
 
@@ -353,7 +353,7 @@ Prefetch parameters `{ "source": "visitor" }` and
 operation's reference under the server's secret key, taken when the
 operation starts. Every CALL of the operation carries the same seed; a
 submitted operation and a cron's run have their own. The adapter gives every
-function of the operation `random` (`req.random`, `msg.random`,
+function of the operation `random` (`req.random`,
 `ctx.random`), which draws values from the seed by name: `id(name)`,
 `int(name, n)`, `bytes(name, n)`. The derivation is fixed, and an
 adapter must implement it exactly and pass
@@ -385,8 +385,8 @@ The route section says whether the handler's `route` still has to run.
   prefetch queries itself; it has not run `route`. `body` is the
   request body as received. The adapter runs the operation's `route`
   on `method`, `path` and `body`. If it accepts, `handle` and `render`
-  see the id and body that `route` returned (the request body when it
-  returned none), exactly as they would after `route_prefetch`.
+  see the id and data that `route` returned (`ctx.data`: the request
+  body when it returned none), exactly as they would after `route_prefetch`.
 
   The rows that follow were fetched before `route` ran, with
   parameters the server took from the request itself: the path's
@@ -397,7 +397,7 @@ The route section says whether the handler's `route` still has to run.
   per query: [param_count: u8][params: type tag + value, as in a row]
   ```
 
-  Only `route` decides the id and body, so the adapter must work out
+  Only `route` decides the id and data, so the adapter must work out
   the parameters the operation's queries call for from `route`'s
   result (the manifest lists them per operation, under `queries`) and
   compare them with `params`, byte for byte. If they differ, the rows
@@ -492,7 +492,7 @@ A worker's run has ended, and the server submits an ordinary
 operation for it: the operation the worker named, or the worker's
 failure operation. This is the first of two trips, as `route_prefetch`
 is for a request, with no route: run the operation's `prefetch` on the
-id and body given.
+id and data given (the body, as the handlers' `ctx.data`).
 
 ```
 [context: 72 bytes]           — this operation's context (above): its own time and seed, visitor and user 0

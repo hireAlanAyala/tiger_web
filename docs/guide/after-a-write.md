@@ -23,14 +23,14 @@ its writes, so nothing else changes those rows in between. What
 
 ```ts
 // [prefetch] .transfer_inventory
-export function prefetch(msg, db) {
-  return { source: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.id) };
+export function prefetch(ctx, db) {
+  return { source: db.query("SELECT id, inventory FROM products WHERE id = ?1", ctx.id) };
 }
 
 // [handle] .transfer_inventory
 export function handle(ctx, db) {
-  if (ctx.prefetched.source.inventory < ctx.body.quantity) return "insufficient_inventory";
-  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, ctx.body.quantity);
+  if (ctx.prefetched.source.inventory < ctx.data.quantity) return "insufficient_inventory";
+  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, ctx.data.quantity);
   return "ok";
 }
 
@@ -38,7 +38,7 @@ export function handle(ctx, db) {
 export function render(ctx) {
   switch (ctx.status) {
     case "ok": {
-      const left = ctx.prefetched.source.inventory - ctx.body.quantity;
+      const left = ctx.prefetched.source.inventory - ctx.data.quantity;
       return `<div id="notice">Transferred. ${left} left.</div>`;
     }
     case "insufficient_inventory":
@@ -63,8 +63,8 @@ order without any code in the operations that write:
 export function route(req) { return { id: req.params.id }; }
 
 // [prefetch] .get_order
-export function prefetch(msg, db) {
-  return { order: db.query("SELECT id, status, total_cents FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx, db) {
+  return { order: db.query("SELECT id, status, total_cents FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // [render] .get_order      the whole order page, from the row as it is now
@@ -120,7 +120,7 @@ writes itself:
 
 ```ts
 // [prefetch] .create_order
-export function prefetch(msg, db) {
+export function prefetch(ctx, db) {
   return { counter: db.query("SELECT value FROM counters WHERE name = 'order_number'") };
 }
 
@@ -151,14 +151,14 @@ decide in `handle`; the UNIQUE index stays as the backstop
 
 ```ts
 // [prefetch] .create_collection
-export function prefetch(msg, db) {
-  return { existing: db.query("SELECT id FROM collections WHERE name = ?1", msg.body.name) };
+export function prefetch(ctx, db) {
+  return { existing: db.query("SELECT id FROM collections WHERE name = ?1", ctx.data.name) };
 }
 
 // [handle] .create_collection
 export function handle(ctx, db) {
   if (ctx.prefetched.existing) return "name_taken";
-  db.execute("INSERT INTO collections (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
+  db.execute("INSERT INTO collections (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name);
   return "ok";
 }
 ```
@@ -167,7 +167,7 @@ export function handle(ctx, db) {
 
 | You want | Do |
 |---|---|
-| to say what the write did | compute it in `render` from the rows read and the request's body |
+| to say what the write did | compute it in `render` from the rows read and the operation's data (`ctx.data`) |
 | to show the record after the write | a read operation, live or asked for after the answer |
 | to show a number or id made at the write | make it in the handler, not in the database |
 | to know whether a row was there | prefetch it and return a status |

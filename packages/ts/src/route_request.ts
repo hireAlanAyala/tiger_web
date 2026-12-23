@@ -24,7 +24,7 @@ export interface RouteEntry {
 /** What a handler's `route` returned. */
 export interface RouteOutcome {
   id?: string;
-  body?: unknown;
+  data?: unknown;
   params?: Record<string, unknown>;
 }
 
@@ -56,7 +56,7 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
  * Run one route on a request. Null when the entry's method or pattern
  * does not match, or when the handler's `route` declines. Throws when
  * `route` returns a promise: a promise is not an answer, and would be
- * read as one that accepts with no id and no body (synchronous.ts).
+ * read as one that accepts with no id and no data (synchronous.ts).
  *
  * `path` is the request target, query string included. `context` is
  * the operation's (answer.ts, operationContextRead): its time, who is
@@ -150,17 +150,17 @@ export function routedId(outcome: RouteOutcome): string {
 }
 
 /**
- * The body a handler sees, as JSON text: the one `route` returned, or
- * the request's own when it returned none. Text, because on 2-RT the
- * body crosses to the server and back; `routedBody` parses it.
+ * The data a handler sees, as JSON text: the `data` `route` returned,
+ * or the request's own body when it returned none. Text, because on
+ * 2-RT the data crosses to the server and back; `routedBody` parses it.
  */
 export function routedBodyJson(outcome: RouteOutcome, requestBody: string): string {
-  if (outcome.body) return JSON.stringify(outcome.body);
+  if (outcome.data) return JSON.stringify(outcome.data);
   return requestBody.length > 0 ? JSON.stringify(JSON.parse(requestBody)) : "{}";
 }
 
 /**
- * The body a handler sees. Goes through JSON text even when `route`
+ * The data a handler sees (`ctx.data`). Goes through JSON text even when `route`
  * built the object in this process, so values JSON cannot carry
  * (undefined, NaN, Date) look the same on 1-RT as after the 2-RT
  * crossing.
@@ -173,7 +173,7 @@ export function routedBody(outcome: RouteOutcome, requestBody: string): unknown 
 //
 // To stay at one round trip the server runs an operation's prefetch
 // queries before `route` has run, on parameters it took from the
-// request itself. Only `route` decides the id and body, so the sidecar
+// request itself. Only `route` decides the id and data, so the sidecar
 // works out the parameters the queries call for from `route`'s result
 // and compares. If they differ, the server's rows are for the wrong
 // parameters and must not reach `handle`.
@@ -215,7 +215,7 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
  *  returned, and the operation's time and who is asking. */
 export interface RoutedMessage {
   id: string;
-  body: unknown;
+  data: unknown;
   now: number;
   visitor: string | null;
   user: string | null;
@@ -224,10 +224,10 @@ export interface RoutedMessage {
 /** The value a handler's own `prefetch` would pass for this parameter. */
 function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
   const id = msg.id;
-  const body: any = msg.body;
+  const data: any = msg.data;
   switch (spec.source) {
     case "id": return id;
-    // The number itself, as `msg.now`: the server wrote the same time
+    // The number itself, as `ctx.now`: the server wrote the same time
     // as an integer, so the bytes agree.
     case "now": return msg.now;
     // The ids as the CALL gave them (32 lowercase hex), text as the
@@ -235,10 +235,10 @@ function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
     // NULL.
     case "visitor": return msg.visitor;
     case "user": return msg.user;
-    case "body_field": return body?.[spec.field];
+    case "body_field": return data?.[spec.field];
     case "literal_int": return spec.value;
     case "body_json_array": {
-      const items = body?.[spec.field];
+      const items = data?.[spec.field];
       if (!Array.isArray(items)) return undefined;
       return JSON.stringify(items.map((item: any) => item?.[spec.subfield]));
     }
@@ -247,7 +247,7 @@ function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
 
 /**
  * The parameters an operation's queries call for, given the id and
- * body `route` produced and the operation's time, in the layout the
+ * data `route` produced and the operation's time, in the layout the
  * server sends its own:
  *
  *   [query_count:1] then per query [param_count:1][params...]

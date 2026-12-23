@@ -1,6 +1,6 @@
 // The charge_payment worker failed: `// failed .payment_failed`. The
 // server runs this instead of the operation the worker would have
-// named, with the id that was dispatched and, as its body, how the run
+// named, with the id that was dispatched and, as its data, how the run
 // ended (`WorkerFailure`): it threw, it did not answer in time (or its
 // process ended, or the server restarted), or the operation it named
 // did not commit.
@@ -15,16 +15,16 @@
 // provider about it by its key, from a cron that looks for orders left
 // `unknown`.
 
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [prefetch] .payment_failed
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", msg.id) };
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  return { order: db.query("SELECT payment_status FROM orders WHERE id = ?1", ctx.id) };
 }
 
 // Only an order still `charging` is marked: one a person has acted on
 // since, or that another attempt has paid, is left as it is. How the
-// run ended (`ctx.body.ended`) does not change what is known: the
+// run ended (`ctx.data.ended`) does not change what is known: the
 // charge may or may not have gone through.
 
 // [handle] .payment_failed

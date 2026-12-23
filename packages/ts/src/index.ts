@@ -10,7 +10,7 @@ export type {
   Random,
   RouteRequest,
   RouteResult,
-  PrefetchMessage,
+  PrefetchContext,
   PrefetchQuery,
   PrefetchDb,
   HandleContext,

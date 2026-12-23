@@ -1,5 +1,5 @@
 // The randomness a handler is given: `ctx.random` (`req.random` in
-// route, `msg.random` in prefetch). Values are drawn by name from the
+// route). Values are drawn by name from the
 // operation's seed, which every CALL of the operation carries
 // (answer.ts, operationContextRead). The derivation is the framework's,
 // specified in src/framework/handler_random.zig and

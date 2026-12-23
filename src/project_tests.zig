@@ -65,7 +65,7 @@ const archive_item_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, data: { id } };
     \\}
     \\
     \\// [prefetch] .archive_item
@@ -73,7 +73,7 @@ const archive_item_source =
     \\
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.body.id);
+    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id);
     \\  return "archived";
     \\}
     \\
@@ -99,7 +99,7 @@ const archive_item_source =
 /// synchronous loop, which sees nothing until it is killed.
 const find_item_source =
     \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .find_item
     \\// match GET /find
@@ -107,12 +107,12 @@ const find_item_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const q = req.params.q || "";
     \\  if (q.length === 0) return null;
-    \\  return { id: "0".repeat(32), body: { query: q } };
+    \\  return { id: "0".repeat(32), data: { query: q } };
     \\}
     \\
     \\// [prefetch] .find_item
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const like = `%${String(msg.body.query || "")}%`;
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const like = `%${String(ctx.data.query || "")}%`;
     \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
     \\  return {
     \\    found: db.queryAll(sql, like),
@@ -122,7 +122,7 @@ const find_item_source =
     \\
     \\// [handle] .find_item
     \\export function handle(ctx: HandleContext): string {
-    \\  if (ctx.body.query === "hang") for (;;) {}
+    \\  if (ctx.data.query === "hang") for (;;) {}
     \\  return "ok";
     \\}
     \\
@@ -142,7 +142,7 @@ const find_item_source =
 /// pattern and takes those.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_items
     \\// match GET /count
@@ -153,7 +153,7 @@ const count_items_source =
     \\}
     \\
     \\// [prefetch] .count_items
-    \\export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const first = db.query("SELECT name FROM items ORDER BY name LIMIT ?1", 1);
     \\  const names = db.queryAll("SELECT name FROM items ORDER BY name LIMIT ?1", 50);
     \\  return { first, names };
@@ -179,7 +179,7 @@ const count_items_source =
 /// rows.
 const count_named_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_named
     \\// match GET /count
@@ -187,12 +187,12 @@ const count_named_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const by = req.params.by || "";
     \\  if (by.length === 0) return null;
-    \\  return { id: "0".repeat(32), body: { by } };
+    \\  return { id: "0".repeat(32), data: { by } };
     \\}
     \\
     \\// [prefetch] .count_named
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const like = `%${String(msg.body.by)}%`;
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const like = `%${String(ctx.data.by)}%`;
     \\  const one = "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name";
     \\  return {
     \\    lowest: db.query(one + " LIMIT 1", like),
@@ -217,14 +217,14 @@ const count_named_source =
     \\
 ;
 
-/// The operation's time, in every phase. `msg.now` as it is is a
+/// The operation's time, in every phase. `ctx.now` as it is is a
 /// parameter the server writes itself (one round trip): `clock` hands
 /// it back, and `due` compares it with the items whose name is a time
 /// in milliseconds. The handle writes what it was given into an item
 /// named `clock-<prefetch>-<handle>`.
 const clock_item_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, RenderContext } from "tigerweb-node";
     \\
     \\// [route] .clock_item
     \\// match POST /clock
@@ -232,15 +232,15 @@ const clock_item_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id } };
+    \\  return { id, data: { id } };
     \\}
     \\
     \\// [prefetch] .clock_item
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  const clock = db.query("SELECT ?1 AS now", msg.now);
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  const clock = db.query("SELECT ?1 AS now", ctx.now);
     \\  const due = db.queryAll(
     \\    "SELECT name FROM items WHERE CAST(name AS INTEGER) BETWEEN 1 AND ?1 ORDER BY name",
-    \\    msg.now,
+    \\    ctx.now,
     \\  );
     \\  return { clock, due };
     \\}
@@ -262,23 +262,23 @@ const clock_item_source =
     \\
 ;
 
-/// Arithmetic on `msg.now` in a prefetch: the scanner does not read it,
+/// Arithmetic on `ctx.now` in a prefetch: the scanner does not read it,
 /// so the sidecar declares the query with the value it computed (two
 /// round trips). Its `route` runs in the sidecar and passes `req.now`
 /// on in the body.
 const clock_back_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .clock_back
     \\// match GET /clock-back
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: { at: req.now } };
+    \\  return { id: "0".repeat(32), data: { at: req.now } };
     \\}
     \\
     \\// [prefetch] .clock_back
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { back: db.query("SELECT ?1 AS before", msg.now - 86_400_000) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { back: db.query("SELECT ?1 AS before", ctx.now - 86_400_000) };
     \\}
     \\
     \\// [handle] .clock_back
@@ -289,7 +289,7 @@ const clock_back_source =
     \\// [render] .clock_back
     \\export function render(ctx: RenderContext): string {
     \\  const back = ctx.prefetched.back as { before: number };
-    \\  return `<p>route=${ctx.body.at} before=${back.before} render=${ctx.now}</p>`;
+    \\  return `<p>route=${ctx.data.at} before=${back.before} render=${ctx.now}</p>`;
     \\}
     \\
 ;
@@ -315,7 +315,7 @@ const stamp_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
+    \\  return { id, data: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_stamp
@@ -323,9 +323,9 @@ const stamp_request_source =
     \\
     \\// [handle] .request_stamp
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
-    \\  worker.stamp_item(ctx.body.id, { suffix: "-stamped", mode: ctx.body.mode });
-    \\  if (ctx.body.mode === "throw") throw new Error("handle failed after its dispatch");
-    \\  if (ctx.body.mode === "clock") stamped();
+    \\  worker.stamp_item(ctx.data.id, { suffix: "-stamped", mode: ctx.data.mode });
+    \\  if (ctx.data.mode === "throw") throw new Error("handle failed after its dispatch");
+    \\  if (ctx.data.mode === "clock") stamped();
     \\  return "ok";
     \\}
     \\
@@ -396,13 +396,13 @@ const stamp_item_source =
     \\
     \\// [handle] .item_stamped
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  if (ctx.body.types) {
+    \\  if (ctx.data.types) {
     \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
     \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\    db.execute(sql, 2.5, true, ctx.body.name, ctx.id);
+    \\    db.execute(sql, 2.5, true, ctx.data.name, ctx.id);
     \\    return "ok";
     \\  }
-    \\  const seen = `done:${JSON.stringify(ctx.body)}`;
+    \\  const seen = `done:${JSON.stringify(ctx.data)}`;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id);
     \\  return "ok";
     \\}
@@ -412,7 +412,7 @@ const stamp_item_source =
     \\
     \\// [handle] .stamp_failed
     \\export function handle_failed(ctx: HandleContext, db: WriteDb): string {
-    \\  const failure = ctx.body as WorkerFailure<{ mode?: string }>;
+    \\  const failure = ctx.data as WorkerFailure<{ mode?: string }>;
     \\  const name = `failed:${failure.ended}:${failure.data.mode || "stamp"}`;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
     \\  return "ok";
@@ -432,7 +432,7 @@ const late_request_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, mode: String(parsed.mode || "") } };
+    \\  return { id, data: { id, mode: String(parsed.mode || "") } };
     \\}
     \\
     \\// [prefetch] .request_late
@@ -440,10 +440,10 @@ const late_request_source =
     \\
     \\// [handle] .request_late
     \\export function handle(ctx: HandleContext, _db: WriteDb): string {
-    \\  if (ctx.body.mode === "stuck") {
-    \\    worker.stamp_stuck(ctx.body.id, {});
+    \\  if (ctx.data.mode === "stuck") {
+    \\    worker.stamp_stuck(ctx.data.id, {});
     \\  } else {
-    \\    worker.stamp_late(ctx.body.id, {});
+    \\    worker.stamp_late(ctx.data.id, {});
     \\  }
     \\  return "ok";
     \\}
@@ -493,7 +493,7 @@ const stamp_late_source =
     \\
     \\// [handle] .late_failed
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  const failure = ctx.body as WorkerFailure;
+    \\  const failure = ctx.data as WorkerFailure;
     \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${failure.ended}`, ctx.id);
     \\  return "ok";
     \\}
@@ -525,7 +525,7 @@ const big_page_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, size: Number(parsed.size) } };
+    \\  return { id, data: { id, size: Number(parsed.size) } };
     \\}
     \\
     \\// [prefetch] .big_page
@@ -533,14 +533,14 @@ const big_page_source =
     \\
     \\// [handle] .big_page
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id,
-    \\    "big-page-" + ctx.body.size);
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.data.id,
+    \\    "big-page-" + ctx.data.size);
     \\  return "ok";
     \\}
     \\
     \\// [render] .big_page
     \\export function render(ctx: RenderContext): string {
-    \\  return "<p>" + "x".repeat(ctx.body.size) + "</p>";
+    \\  return "<p>" + "x".repeat(ctx.data.size) + "</p>";
     \\}
     \\
 ;
@@ -557,7 +557,7 @@ const store_long_source =
     \\  const parsed = JSON.parse(req.body || "{}");
     \\  const id = String(parsed.id || "");
     \\  if (!id) return null;
-    \\  return { id, body: { id, size: Number(parsed.size || 0) } };
+    \\  return { id, data: { id, size: Number(parsed.size || 0) } };
     \\}
     \\
     \\// [prefetch] .store_long
@@ -565,8 +565,8 @@ const store_long_source =
     \\
     \\// [handle] .store_long
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  const name = "t".repeat(ctx.body.size);
-    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.body.id, name);
+    \\  const name = "t".repeat(ctx.data.size);
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.data.id, name);
     \\  return "ok";
     \\}
     \\
@@ -586,7 +586,7 @@ const echo_body_source =
     \\// match POST /echo
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const parsed = JSON.parse(req.body || "{}");
-    \\  return { body: { text: String(parsed.text || "") } };
+    \\  return { data: { text: String(parsed.text || "") } };
     \\}
     \\
     \\// [prefetch] .echo_body
@@ -599,7 +599,7 @@ const echo_body_source =
     \\
     \\// [render] .echo_body
     \\export function render(ctx: RenderContext): string {
-    \\  return `<p>echoed=${ctx.body.text.length}</p>`;
+    \\  return `<p>echoed=${ctx.data.text.length}</p>`;
     \\}
     \\
 ;
@@ -609,7 +609,7 @@ const echo_body_source =
 /// renders its length, not the name: a page is at most 64 KiB.
 const read_long_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .read_long
     \\// match GET /long/:id
@@ -618,8 +618,8 @@ const read_long_source =
     \\}
     \\
     \\// [prefetch] .read_long
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { item: db.query("SELECT name FROM items WHERE id = ?1", msg.id) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { item: db.query("SELECT name FROM items WHERE id = ?1", ctx.id) };
     \\}
     \\
     \\// [handle] .read_long
@@ -644,7 +644,7 @@ const ping_source =
     \\// [route] .ping
     \\// match GET /ping
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "", body: {} };
+    \\  return { id: "", data: {} };
     \\}
     \\
     \\// [prefetch] .ping
@@ -663,21 +663,21 @@ const ping_source =
 ;
 
 /// A cron, every second. Each run reads its time back through its
-/// prefetch (`msg.now`, the one parameter a cron's query may take as it
+/// prefetch (`ctx.now`, the one parameter a cron's query may take as it
 /// is), writes an item named by that time and the handle's, and
 /// dispatches the fixture's worker for the item: the operation it names
 /// writes the item again, with the worker's result. The item's id is the time
 /// in hex, so that the list (ordered by id) is in the order of the runs.
 const tick_items_source =
-    \\import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
     \\
     \\// [cron] .tick_items
     \\// every 1s
     \\
     \\// [prefetch] .tick_items
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-    \\  return { clock: db.query("SELECT ?1 AS now", msg.now) };
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { clock: db.query("SELECT ?1 AS now", ctx.now) };
     \\}
     \\
     \\// [handle] .tick_items
@@ -702,9 +702,21 @@ const tick_items_unit_refused_source = tick_items_unit_refused: {
 /// The cron with arithmetic on its time in a query's parameter: the
 /// server, which runs a cron's prefetch, has no value to give it.
 const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
-    const accepted = "msg.now) };";
+    const accepted = "ctx.now) };";
     const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
-    break :tick_items_arithmetic_refused tick_items_source[0..at] ++ "msg.now - 1000) };" ++
+    break :tick_items_arithmetic_refused tick_items_source[0..at] ++ "ctx.now - 1000) };" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's prefetch under the names it had before `ctx` (`msg`, and
+/// its type `PrefetchMessage`): refused, its help naming the new ones.
+const tick_items_old_names_refused_source = tick_items_old_names_refused: {
+    const accepted = "prefetch(ctx: PrefetchContext, db: PrefetchDb) {\n" ++
+        "  return { clock: db.query(\"SELECT ?1 AS now\", ctx.now) };";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_old_names_refused tick_items_source[0..at] ++
+        "prefetch(msg: PrefetchMessage, db: PrefetchDb) {\n" ++
+        "  return { clock: db.query(\"SELECT ?1 AS now\", msg.now) };" ++
         tick_items_source[at + accepted.len ..];
 };
 
@@ -1119,7 +1131,7 @@ pub const count_seen_source =
     \\// [route] .count_seen
     \\// match GET /seen
     \\export function route(_req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: {} };
+    \\  return { id: "0".repeat(32), data: {} };
     \\}
     \\
     \\// [prefetch] .count_seen
@@ -1147,7 +1159,7 @@ pub const count_seen_source =
 /// never set.
 const wait_primed_source =
     \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
-    \\import type { PrefetchMessage, PrefetchDb } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\let primed = false;
     \\
@@ -1155,13 +1167,13 @@ const wait_primed_source =
     \\// match GET /primed
     \\// query q
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), body: { query: req.params.q || "" } };
+    \\  return { id: "0".repeat(32), data: { query: req.params.q || "" } };
     \\}
     \\
     \\// [prefetch] .wait_primed
-    \\export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  primed = true;
-    \\  const like = `%${String(msg.body.query || "")}%`;
+    \\  const like = `%${String(ctx.data.query || "")}%`;
     \\  return { total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like) };
     \\}
     \\
@@ -1800,7 +1812,7 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_item") == null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .clock_back") != null);
 
-    // One trip. The server wrote `msg.now` into both queries; the
+    // One trip. The server wrote `ctx.now` into both queries; the
     // handle and the render were given the same time.
     const id = "c10c" ++ "0" ** 28;
     const before_ms = std.time.milliTimestamp();
@@ -1861,6 +1873,10 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try build_refused(shell, project, tick_path, tick_items_arithmetic_refused_source, .{
         .kind = "cron_prefetch_needs_request",
         .place = tick_path ++ ":7:4",
+    });
+    try build_refused(shell, project, tick_path, tick_items_old_names_refused_source, .{
+        .kind = "prefetch_parameters",
+        .place = tick_path ++ ":8:26",
     });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});
@@ -2559,7 +2575,7 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings(visitor, cookie_user(user_cookie));
 
     // A later request is the user's: its prefetch reads the account by
-    // `msg.user`, and its render sees `ctx.user`.
+    // `ctx.user`, and its render sees it too.
     const signed_in = try dev.request_with_cookie(.GET, "/login", null, user_cookie);
     try signed_in.response.expect_ok();
     const expected = try shell.fmt(

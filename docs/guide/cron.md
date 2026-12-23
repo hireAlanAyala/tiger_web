@@ -13,17 +13,17 @@ left unpaid, expired codes to delete.
 
 ```ts
 // purge_login_codes.ts
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [cron] .purge_login_codes
 // every 1m
 
 // [prefetch] .purge_login_codes
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     expired: db.queryAll(
       "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
-      msg.now,
+      ctx.now,
     ),
   };
 }
@@ -56,20 +56,20 @@ The build stops and says what is wrong for each of these.
 
 The server runs a cron's prefetch itself; the sidecar is called once,
 for the handle. So each query's parameters must be values the server
-has without a request: `msg.now` exactly as it is, or a number.
+has without a request: `ctx.now` exactly as it is, or a number.
 
 Arithmetic on the time goes in the SQL, not in the parameter:
 
 ```ts
-// Refused for a cron: the server cannot compute msg.now - 86400000.
-db.queryAll("SELECT id FROM orders WHERE created_at < ?1", msg.now - 86_400_000)
+// Refused for a cron: the server cannot compute ctx.now - 86400000.
+db.queryAll("SELECT id FROM orders WHERE created_at < ?1", ctx.now - 86_400_000)
 
 // Accepted: the same, with the subtraction done by SQLite.
-db.queryAll("SELECT id FROM orders WHERE created_at < ?1 - 86400000", msg.now)
+db.queryAll("SELECT id FROM orders WHERE created_at < ?1 - 86400000", ctx.now)
 ```
 
-`msg` has the operation, an id of zeros, an empty body and `now`. The
-handle's `ctx` is the same, with `prefetched`. `now` is the run's time
+The prefetch's `ctx` has the operation, an id of zeros, empty `data`
+and `now`. The handle's `ctx` is the same, with `prefetched`. `now` is the run's time
 in milliseconds, the same in both.
 
 ## What it promises, and what it does not
@@ -102,11 +102,11 @@ Take few rows and run often instead of many rows seldom:
 // every 15s
 
 // [prefetch] .send_due_emails
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     due: db.queryAll(
       "SELECT id FROM emails WHERE status = 'due' AND send_at <= ?1 ORDER BY send_at LIMIT 4",
-      msg.now,
+      ctx.now,
     ),
   };
 }

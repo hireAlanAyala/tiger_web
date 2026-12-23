@@ -1,4 +1,4 @@
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // A login code lives ten minutes (request_login_code.ts). One that has
 // expired is refused at sign-in all the same (verify_login_code.ts);
@@ -12,18 +12,18 @@ import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerw
 // taken in order of their email, so which 16 a run takes is decided by
 // the rows and not by how SQLite happened to read them.
 //
-// `expires_at` is in milliseconds since the epoch, as `msg.now` is:
+// `expires_at` is in milliseconds since the epoch, as `ctx.now` is:
 // request_login_code.ts writes `ctx.now` plus ten minutes.
 
 // [cron] .purge_login_codes
 // every 1m
 
 // [prefetch] .purge_login_codes
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     expired: db.queryAll(
       "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
-      msg.now,
+      ctx.now,
     ),
   };
 }

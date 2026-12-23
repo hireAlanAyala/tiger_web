@@ -51,7 +51,7 @@ export { phaseNames, type PhaseName };
  *  request's `handle` is null when the project skipped it. */
 export interface OperationEntry {
   route?: (req: any) => any;
-  prefetch?: (msg: any, db: any) => any;
+  prefetch?: (ctx: any, db: any) => any;
   handle?: ((ctx: any, db: any) => unknown) | null;
   render?: (ctx: any, db?: any) => unknown;
 }
@@ -426,7 +426,7 @@ if (!Number.isInteger(bodyMax) || bodyMax < 1 || bodyMax > route_body_max) {
 // The build refuses an `async` one; a sidecar handed handlers by any
 // other road refuses it here, before it serves a request.
 const asyncRefusals: Record<(typeof synchronousPhases)[number], string> = {
-  route: "It reads the request and returns the id and body at once.",
+  route: "It reads the request and returns the id and data at once.",
   prefetch: "It declares what to read and returns it by name " +
     "(`return { order: db.query(...) }`); the server reads it.",
   handle: "Its writes and status are taken when it returns: what it does after an " +
@@ -477,7 +477,7 @@ const _emptyParams: Record<string, string> = {};
 // each CALL's seed before any phase runs (random.ts).
 const _random = new HandlerRandom();
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, body: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
@@ -485,7 +485,7 @@ const _handleCtx: any = {
 const _writeDb = { execute: dbExecute };
 
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", body: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
@@ -632,13 +632,13 @@ function routePrefetch(
 }
 
 // Answer with a route result: the operation whose `route` accepted, the
-// id and body it returned, and the queries its `prefetch` declares for
+// id and data it returned, and the queries its `prefetch` declares for
 // them. The server runs the queries and sends the rows in a second CALL.
 function prefetchResult(
   requestId: bigint, context: RequestContext, matchedOp: string, routeResult: RouteOutcome,
   body: string, acceptedFlag: number,
 ): Uint8Array {
-  // What `prefetch` declares for this id and body. A prefetch that
+  // What `prefetch` declares for this id and data. A prefetch that
   // breaks its contract throws, and the request fails with the reason
   // in this process's log.
   // A request, whose route accepted: it has a prefetch (`registryCheck`).
@@ -646,10 +646,10 @@ function prefetchResult(
   assert(typeof prefetch === "function", `${matchedOp} has a prefetch`);
   const idHex = routedId(routeResult);
   const bodyJsonText = routedBodyJson(routeResult, body);
-  const msg = {
+  const prefetchCtx = {
     operation: matchedOp,
     id: idHex,
-    body: JSON.parse(bodyJsonText),
+    data: JSON.parse(bodyJsonText),
     ...(routeResult.params || {}),
     // The operation's, whatever `route` returned: the server runs the
     // queries declared here with them, and gives `handle` the same.
@@ -660,7 +660,7 @@ function prefetchResult(
   };
   let captured: PrefetchCapture;
   try {
-    captured = capturePrefetch(prefetch, msg, prefetchKeyMap[matchedOp] || []);
+    captured = capturePrefetch(prefetch, prefetchCtx, prefetchKeyMap[matchedOp] || []);
   } catch (e: any) {
     throw phaseError("prefetch", matchedOp, e);
   }
@@ -689,7 +689,7 @@ function warnPrefetchRefused(opName: string): void {
   if (_prefetchRefused.has(opName)) return;
   _prefetchRefused.add(opName);
   console.warn(
-    `[sidecar] ${opName}: route() returned an id or body the server could not ` +
+    `[sidecar] ${opName}: route() returned an id or data the server could not ` +
     `predict from the request, so its prefetch queries are run a second time ` +
     `(two round trips for this operation).`,
   );
@@ -771,7 +771,7 @@ function dispatchHandleRender(
   // Route section. Present when the server matched the pattern itself
   // and the handler's `route` has not run: run it here, on the request
   // it would have been given on 2-RT. Absent (route_len 0) when `route`
-  // already ran: id and body are final.
+  // already ran: id and data are final.
   const routeLen = dv.getUint16(pos, false); pos += 2;
   // A request has a visitor. A cron's run and an operation a worker
   // submitted have no browser, and no request: no route section.
@@ -784,7 +784,7 @@ function dispatchHandleRender(
   pos += routeLen;
 
   // What the server gave its own prefetch queries, having run them
-  // before `route` could say what the id and body are. Empty when
+  // before `route` could say what the id and data are. Empty when
   // there is no route section.
   const paramsLen = dv.getUint16(pos, false); pos += 2;
   const serverParams = args.subarray(pos, pos + paramsLen);
@@ -824,10 +824,11 @@ function dispatchHandleRender(
     // The rows that follow are for the server's parameters. If `route`
     // calls for others (it took the id from the body, renamed a field)
     // they are the wrong rows: have the server run the queries again,
-    // as declared for this id and body. Two round trips, right answer.
+    // as declared for this id and data. Two round trips, right answer.
     const queries = prefetchParams[opName];
     if (!queries ||
-      !prefetchParamsMatch(queries, { id, body, ...context }, serverParams, _paramsScratch)) {
+      !prefetchParamsMatch(
+        queries, { id, data: body, ...context }, serverParams, _paramsScratch)) {
       warnPrefetchRefused(opName);
       return prefetchResult(requestId, context, opName, outcome, bodyStr, FLAG_REROUTED);
     }
@@ -846,7 +847,7 @@ function dispatchHandleRender(
   const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
 
   const ctx = _handleCtx;
-  ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.body = body;
+  ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.data = body;
   ctx.visitor = context.visitor; ctx.user = context.user;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run and a submitted operation have no visitor: no page.
@@ -914,13 +915,13 @@ function dispatchSubmittedPrefetch(
   // A submitted operation, or a request a worker names: both have one.
   const prefetch = phases[opName].prefetch;
   assert(typeof prefetch === "function", `${opName} has a prefetch`);
-  const msg = {
-    operation: opName, id, body,
+  const prefetchCtx = {
+    operation: opName, id, data: body,
     now: context.now, visitor: null, user: null, random: context.random,
   };
   let captured: PrefetchCapture;
   try {
-    captured = capturePrefetch(prefetch, msg, prefetchKeyMap[opName] || []);
+    captured = capturePrefetch(prefetch, prefetchCtx, prefetchKeyMap[opName] || []);
   } catch (e: any) {
     throw phaseError("prefetch", opName, e);
   }
@@ -948,7 +949,7 @@ function handleRender(
 ): Uint8Array {
   const id: string = ctx.id;
   // A request's, for its render.
-  const body = render ? ctx.body : undefined;
+  const body = render ? ctx.data : undefined;
   const prefetched = ctx.prefetched;
   const t1 = _budgetProfileEnabled ? performance.now() : 0;
 
@@ -999,7 +1000,7 @@ function handleRender(
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
     rc.visitor = ctx.visitor; rc.user = ctx.user;
-    rc.body = body; rc.prefetched = prefetched;
+    rc.data = body; rc.prefetched = prefetched;
     let page: unknown;
     try {
       page = phaseRun("render", renderFn, rc);

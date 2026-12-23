@@ -10,7 +10,8 @@
 //! (`worker_targets`); whether a `[handle]` may write
 //! (`handle_may_write`); what a sidecar handler may not be or call
 //! (`declaration_async`, `nondeterminism_check`); and what a sidecar's
-//! `prefetch` may be (`prefetch_declared`). Its own file because the
+//! `prefetch` may be (`prefetch_declared`) and what it names its
+//! parameters (`prefetch_parameter_misnamed`). Its own file because the
 //! scanner was near the 256 KiB a file may have (tidy, "tidy no large
 //! blobs"). It takes from the scanner only the types of what it reads
 //! (`Phase`, `Annotation`, `FileRecord`, `PrefetchQuery`,
@@ -1276,7 +1277,7 @@ fn nondeterministic_end(body: []const u8, pos: usize) usize {
 // in `ctx.prefetched` when `handle` runs. So a prefetch is a plain
 // function that returns its queries by name:
 //
-//     return { order: db.query("SELECT ...", msg.id) };
+//     return { order: db.query("SELECT ...", ctx.id) };
 //
 // It is not `async` and waits for nothing: an `await` on a query reads
 // as "run this, then go on with its rows", which is not what happens
@@ -1376,6 +1377,85 @@ pub fn prefetch_declared(
     if (declared.count < sites_count) return error.QueryNotReturned;
     assert(declared.count == sites_count);
     return declared;
+}
+
+/// The names a sidecar's `prefetch` gives its parameters, in order: the
+/// operation's context and the database it declares queries with. The
+/// build reads a prefetch's queries and their parameters by these names
+/// (`db.query(`, `ctx.id`), so a prefetch that names them otherwise
+/// would declare queries the build does not see. Fewer are allowed: a
+/// prefetch that declares nothing needs neither.
+pub const prefetch_parameter_names = [_][]const u8{ "ctx", "db" };
+
+/// The first parameter of a `prefetch`'s `header` that is not named as
+/// `prefetch_parameter_names` says, as offsets into `header`: one of
+/// another name, one that is not a name (`{ id }`, `...rest`), or one
+/// past the second. Null when every parameter is named so.
+pub fn prefetch_parameter_misnamed(header: []const u8) ?struct { start: usize, end: usize } {
+    const declaration = header[0 .. std.mem.indexOf(u8, header, "=>") orelse header.len];
+    // `ctx => ...`: an arrow's one parameter, without brackets.
+    const open = std.mem.indexOfScalar(u8, declaration, '(') orelse {
+        const equals = std.mem.lastIndexOfScalar(u8, declaration, '=') orelse return null;
+        var text = std.mem.trim(u8, declaration[equals + 1 ..], " \t\r\n");
+        if (std.mem.startsWith(u8, text, "async ")) {
+            text = std.mem.trimLeft(u8, text["async ".len..], " \t\r\n");
+        }
+        if (text.len == 0 or std.mem.eql(u8, text, prefetch_parameter_names[0])) return null;
+        const start = @intFromPtr(text.ptr) - @intFromPtr(header.ptr);
+        assert(start > equals);
+        assert(start + text.len <= declaration.len);
+        return .{ .start = start, .end = start + text.len };
+    };
+    var pos = open + 1;
+    for (0..prefetch_parameter_names.len + 1) |index| {
+        while (pos < header.len and std.ascii.isWhitespace(header[pos])) pos += 1;
+        if (pos == header.len or header[pos] == ')') return null;
+        const end = parameter_end(header, pos);
+        assert(end >= pos);
+        // Not a parameter at all (`(, db)`): what stands there is shown.
+        if (end == pos) return .{ .start = pos, .end = pos + 1 };
+        var name_end = pos;
+        while (name_end < end and is_identifier_char(header[name_end])) name_end += 1;
+        const named = index < prefetch_parameter_names.len and
+            std.mem.eql(u8, header[pos..name_end], prefetch_parameter_names[index]);
+        if (!named) {
+            const text = std.mem.trimRight(u8, header[pos..end], " \t\r\n");
+            assert(text.len > 0);
+            return .{ .start = pos, .end = pos + text.len };
+        }
+        pos = if (end < header.len and header[end] == ',') end + 1 else end;
+    }
+    unreachable; // The parameter past the last name returned above.
+}
+
+/// The end of the parameter that starts at `start`: its `,` or the `)`
+/// that closes the list, outside any bracket of its type or default.
+fn parameter_end(header: []const u8, start: usize) usize {
+    assert(start < header.len);
+    var depth: u32 = 0;
+    var pos = start;
+    while (pos < header.len) {
+        const char = header[pos];
+        if (char == '"' or char == '\'' or char == '`') {
+            pos = skip_string_literal(header, pos);
+            continue;
+        }
+        if (std.mem.startsWith(u8, header[pos..], "=>")) {
+            pos += 2;
+            continue;
+        }
+        switch (char) {
+            '(', '[', '{', '<' => depth += 1,
+            ')', ']', '}', '>' => {
+                if (depth == 0) return pos;
+                depth -= 1;
+            },
+            ',' => if (depth == 0) return pos,
+            else => {},
+        }
+        pos += 1;
+    }
+    return header.len;
 }
 
 /// The queries read for the server carry the names read for the

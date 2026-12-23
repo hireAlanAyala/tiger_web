@@ -136,16 +136,16 @@ test "declaration_parse: a TypeScript function, its header and its body" {
 test "declaration_parse: an arrow that is the object it returns, as the guide writes it" {
     // docs/guide/prefetch.md: the body is the parenthesised literal.
     const content =
-        \\export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ({
-        \\  order: db.query("SELECT 1", msg.id),
+        \\export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => ({
+        \\  order: db.query("SELECT 1", ctx.id),
         \\});
         \\
     ;
     try test_parsed_expect(ts_adapter, &.{.{
         .content = content,
         .name = "prefetch",
-        .header = "export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ",
-        .body = "({\n  order: db.query(\"SELECT 1\", msg.id),\n})",
+        .header = "export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => ",
+        .body = "({\n  order: db.query(\"SELECT 1\", ctx.id),\n})",
     }});
 
     // Its checks read the literal's inside, after a header that ends
@@ -156,7 +156,7 @@ test "declaration_parse: an arrow that is the object it returns, as the guide wr
     try std.testing.expect(reading.literal);
     try std.testing.expect(std.mem.endsWith(u8, reading.header, "=> ("));
     try std.testing.expectEqualStrings(
-        "\n  order: db.query(\"SELECT 1\", msg.id),\n}",
+        "\n  order: db.query(\"SELECT 1\", ctx.id),\n}",
         reading.body,
     );
 }
@@ -400,12 +400,12 @@ test "walk: the function under the annotation, past its directives and blank lin
         \\// query q
         \\
         \\export function accept(req: RouteRequest): RouteResult | null {
-        \\  return { id: "", body: {} };
+        \\  return { id: "", data: {} };
         \\}
         \\
         \\// [prefetch] .save_note
         \\
-        \\export const reads = (msg: PrefetchMessage, db: PrefetchDb) => ({});
+        \\export const reads = (ctx: PrefetchContext, db: PrefetchDb) => ({});
         \\
         \\// [handle] .save_note
         \\export function save(ctx: HandleContext, db: WriteDb): string {

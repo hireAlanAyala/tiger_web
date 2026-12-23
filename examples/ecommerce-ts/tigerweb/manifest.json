@@ -1,5 +1,5 @@
 {
-  "build_digest": "95f5179e52d5424e7cfc7e14dd9643e7",
+  "build_digest": "2a96b87ac37d4f06552dd0cecee14778",
   "body_max": 8192,
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/members" }, "live": false },

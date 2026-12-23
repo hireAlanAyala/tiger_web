@@ -12,7 +12,7 @@ from the example shop (`examples/ecommerce-ts`) for each.
 | What a handler expects of the rows it was given | An `assert` in the handler | The handler throws; nothing is saved |
 | A value that depends on the current one | A relative write: `SET inventory = inventory - ?2` | |
 | Time: what may follow what | The handler that decides the change, or rows that keep the history | |
-| Who may see what | Your `prefetch` and `render`, with `msg.visitor` and `msg.user` | |
+| Who may see what | Your `prefetch` and `render`, with `ctx.visitor` and `ctx.user` | |
 
 In every case, a handler still answers what a user can cause with a
 status of its own ("Insufficient inventory"). The schema and the
@@ -122,7 +122,7 @@ import { assert, worker } from "tigerweb-node";
 
 // [handle] .create_order
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  const items = ctx.body.items as Array<{ product_id: string; quantity: number }>;
+  const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
   const products = ctx.prefetched.products as Array<any>;
   // `route` made one line per product, and an id is a product's key:
   // at most one row each.
@@ -206,15 +206,15 @@ CREATE TABLE order_items (
 ## Who may see what
 
 That is your application's check, in `prefetch` and `render`. The
-framework tells you who is asking: `msg.visitor` (this browser) and
-`msg.user` (who is signed in on it, or `null`). The shop shows an order
+framework tells you who is asking: `ctx.visitor` (this browser) and
+`ctx.user` (who is signed in on it, or `null`). The shop shows an order
 only to whoever placed it, by asking only for theirs:
 
 ```ts
 // [prefetch] .get_order
 order: db.query(
   "SELECT ... FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
-  msg.id, msg.visitor, msg.user,
+  ctx.id, ctx.visitor, ctx.user,
 ),
 ```
 

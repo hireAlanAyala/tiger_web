@@ -445,7 +445,7 @@ test "sdk imports: a static named import is the one door" {
         \\// import * as tw from "tigerweb-node", said in a comment.
         \\const note = "tigerweb-node-extra";
         \\export function handle(ctx: HandleContext, db: WriteDb) {
-        \\  return ctx.body.from === note ? "ok" : "invalid";
+        \\  return ctx.data.from === note ? "ok" : "invalid";
         \\}
     , &.{});
     // A native file imports no SDK: it is given the project's `worker`.

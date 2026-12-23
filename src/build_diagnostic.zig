@@ -699,6 +699,7 @@ pub const Kind = enum(u8) {
     outside_reached,
     handler_waits,
     templates_too_deep,
+    prefetch_parameters,
     prefetch_async,
     prefetch_waits,
     prefetch_returns_no_object,
@@ -1169,8 +1170,8 @@ const texts_phases = .{
         "the server cannot run this with no request",
         "the server runs a cron's prefetch with no request, so each query's parameters " ++
             "are the operation's time or a number",
-        "pass `msg.now` or a number, and do any arithmetic in SQL: " ++
-            "`WHERE created_at < ?1 - 86400000`, given `msg.now`",
+        "pass `ctx.now` or a number, and do any arithmetic in SQL: " ++
+            "`WHERE created_at < ?1 - 86400000`, given `ctx.now`",
     ),
     .submitted_has_render = error_text(
         "an operation a worker submits has a [render]",
@@ -1268,7 +1269,7 @@ const texts_worker = .{
         "the project's body limit is smaller than a worker's failure operation is given",
         "a worker, and a body limit of {name}",
         "a worker's failure operation is given the data the worker was dispatched with, " ++
-            "its name and how it ended, as its body",
+            "its name and how it ended, as its `data`",
         std.fmt.comptimePrint("set `body_max = {d}` or more in `.tigerweb`", .{
             protocol.worker_failure_body_max,
         }),
@@ -1534,16 +1535,15 @@ const texts_worker_reads = .{
     ),
 };
 
-const forms_note = "`req.now` in a [route], `msg.now` in a [prefetch], `ctx.now` in a " ++
-    "[handle] or [render]";
-const random_note = "`req.random` in a [route], `msg.random` in a [prefetch], " ++
-    "`ctx.random` in a [handle] or [render]";
+const forms_note = "`req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]";
+const random_note = "`req.random` in a [route], `ctx.random` in a [prefetch], [handle] or " ++
+    "[render]";
 
 const texts_phase_code = .{
     .route_async = error_text(
         "a [route] is async",
         "async",
-        "a route reads the request and returns the id and body at once",
+        "a route reads the request and returns the id and data at once",
         "remove `async`; work that waits belongs in a [worker]",
     ),
     .handle_async = error_text(
@@ -1592,6 +1592,14 @@ const texts_phase_code = .{
         "nested too deep",
         "the build reads the code inside template literals, to a fixed depth",
         "nest them less: build the inner part in a variable first",
+    ),
+    .prefetch_parameters = error_text(
+        "a [prefetch]'s parameters are not named `ctx` and `db`",
+        "the build reads `ctx`, then `db`",
+        "the build reads a prefetch's queries by these names (`db.query`, `ctx.id`), " ++
+            "and under other names reads none of them",
+        "name them `ctx` and `db`: " ++
+            "`export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {`",
     ),
     .prefetch_async = error_text(
         "a [prefetch] is async",
@@ -1688,7 +1696,7 @@ const texts_sql = .{
         .why = "the build checks a phase's SQL by reading its string literals, and finds none " ++
             "here, so this SQL is run unchecked",
         .help = "write the SQL as a string literal where it is run: " ++
-            "`db.query(\"SELECT ... WHERE id = ?1\", msg.id)`, " ++
+            "`db.query(\"SELECT ... WHERE id = ?1\", ctx.id)`, " ++
             "`db.execute(\"UPDATE ... WHERE id = ?1\", ctx.id)`",
     },
 };

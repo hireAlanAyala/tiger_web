@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .delete_collection
 // match DELETE /collections/:id
@@ -7,9 +7,9 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .delete_collection
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", msg.id),
+    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", ctx.id),
   };
 }
 

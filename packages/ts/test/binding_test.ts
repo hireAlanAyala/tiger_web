@@ -263,19 +263,19 @@ const report = (reason: string) => { reports.push(reason); };
     "src/save_item.ts": `
 // [route] .save_item
 // match POST /items
-export function accept(req) { return { body: JSON.parse(req.body) }; }
+export function accept(req) { return { data: JSON.parse(req.body) }; }
 
 // [prefetch] .save_item
-export function reads(msg, db) { return {}; }
+export function reads(ctx, db) { return {}; }
 
 // [handle] .save_item
 export function save(ctx, db) {
-  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
+  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name);
   return "ok";
 }
 
 // [render] .save_item
-export function page(ctx) { return "<p>saved " + ctx.body.name + "</p>"; }
+export function page(ctx) { return "<p>saved " + ctx.data.name + "</p>"; }
 `,
   });
   const generated = await generate(project, "cwd");
@@ -313,7 +313,7 @@ function unroutedSource(operation: string, prefix: string): string {
 export function ${prefix}Accept(req) { return null; }
 
 // [prefetch] .${operation}
-export function ${prefix}Reads(msg, db) { return {}; }
+export function ${prefix}Reads(ctx, db) { return {}; }
 `;
 }
 
@@ -376,11 +376,11 @@ export function rightPage(ctx) { return "<p>right</p>"; }
     "src/split_a.ts": `
 // [route] .split_note
 // match POST /notes
-export function accept(req) { return { body: { name: "fig" } }; }
+export function accept(req) { return { data: { name: "fig" } }; }
 
 // [prefetch] .split_note
-export function reads(msg, db) {
-  return { note: db.query("SELECT id FROM notes WHERE name = ?1", msg.body.name) };
+export function reads(ctx, db) {
+  return { note: db.query("SELECT id FROM notes WHERE name = ?1", ctx.data.name) };
 }
 `,
     "src/split_b.ts": `
@@ -391,7 +391,7 @@ export function save(ctx, db) {
 }
 
 // [render] .split_note
-export function page(ctx) { return "<p>split " + ctx.body.name + " " + ctx.prefetched.note.id + "</p>"; }
+export function page(ctx) { return "<p>split " + ctx.data.name + " " + ctx.prefetched.note.id + "</p>"; }
 `,
   });
   const answer = sidecarDispatch(registryFrom(await generate(project)), report);
@@ -534,8 +534,8 @@ import { operation } from "tigerweb-node";
 export async function deliver(ctx, db) { operation.note_sent(ctx.id, { at: 1 }); }
 
 // [prefetch] .note_sent
-export function sentReads(msg, db) {
-  return { note: db.query("SELECT id FROM notes WHERE id = ?1 AND at = ?2", msg.id, msg.body.at) };
+export function sentReads(ctx, db) {
+  return { note: db.query("SELECT id FROM notes WHERE id = ?1 AND at = ?2", ctx.id, ctx.data.at) };
 }
 
 // [handle] .note_sent
@@ -545,11 +545,11 @@ export function sentSave(ctx, db) {
 }
 
 // [prefetch] .note_failed
-export function failedReads(msg, db) { return {}; }
+export function failedReads(ctx, db) { return {}; }
 
 // [handle] .note_failed
 export function failedSave(ctx, db) {
-  db.execute("UPDATE notes SET failed = ?2 WHERE id = ?1", ctx.id, ctx.body.ended);
+  db.execute("UPDATE notes SET failed = ?2 WHERE id = ?1", ctx.id, ctx.data.ended);
   return "ok";
 }
 `,
@@ -585,7 +585,7 @@ export function failedSave(ctx, db) {
   check("the submitted handle writes, and renders nothing",
     handled.flag === ResultFlag.success && handled.writeCount === 1 && handled.text.endsWith("\0"),
     `${handled.flag} ${handled.writeCount} ${handled.text}`);
-  check("the failure operation's handle is given the failure body",
+  check("the failure operation's handle is given the failure data",
     failure.flag === ResultFlag.success && failure.writeCount === 1 &&
     failure.text.includes("threw"), `${failure.flag} ${failure.text}`);
 }
@@ -614,7 +614,7 @@ export function page(ctx) { return "<p>refund</p>"; }
 // [worker] .check_refund
 export async function check(ctx, db) {}
 // [prefetch] .refund_failed
-export function failedReads(msg, db) { return {}; }
+export function failedReads(ctx, db) { return {}; }
 // [handle] .refund_failed
 export function failedSave(ctx, db) { return "ok"; }
 `,
@@ -648,7 +648,7 @@ export function failedSave(ctx, db) { return "ok"; }
 // every 1m
 
 // [prefetch] .sweep
-export function gather(msg, db) { return {}; }
+export function gather(ctx, db) { return {}; }
 
 // [handle] .sweep
 export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires < ?1", ctx.now); return "ok"; }
@@ -932,7 +932,7 @@ export function page(ctx) { return "<p>here</p>"; }
     ]),
     [file]: `
 export function accept(req) { return null; }
-export function reads(msg, db) { return {}; }
+export function reads(ctx, db) { return {}; }
 export function save(ctx, db) { return "ok"; }
 export function page(ctx) { return ""; }
 `,

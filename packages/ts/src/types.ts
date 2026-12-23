@@ -5,8 +5,8 @@
 // Prefetch is declarative SQL. Handle queues writes via db.execute().
 //
 // Every phase is given `now`, the operation's time: `req.now` in route,
-// `msg.now` in prefetch, `ctx.now` in handle and render, and in the
-// phases of an operation a worker submits. Use it, not `Date.now()`: see `Now`.
+// `ctx.now` in prefetch, handle and render, and in the phases of an
+// operation a worker submits. Use it, not `Date.now()`: see `Now`.
 // They are given `random` beside it, the operation's randomness: use it,
 // not `Math.random()` or `crypto`: see `Random`.
 
@@ -24,10 +24,10 @@
  *  operation may have an earlier one. Do not use it to order writes or
  *  as a unique key.
  *
- *  A prefetch may pass it as a query parameter, `msg.now` as it is
- *  (`db.query("... WHERE send_at <= ?1", msg.now)`), and the server
+ *  A prefetch may pass it as a query parameter, `ctx.now` as it is
+ *  (`db.query("... WHERE send_at <= ?1", ctx.now)`), and the server
  *  runs that query itself, in one round trip. Arithmetic on it there
- *  (`msg.now - 86_400_000`) is correct too; the operation then takes two
+ *  (`ctx.now - 86_400_000`) is correct too; the operation then takes two
  *  round trips. A `[worker]` function is not given it, and may read the
  *  real clock. */
 export type Now = number;
@@ -85,8 +85,8 @@ export interface Random {
 // are null there. They may revoke a user; signing in or out from them
 // fails the operation.
 //
-// A prefetch may pass `msg.visitor` or `msg.user` to a query as it is,
-// as it may `msg.now`, and the server runs the query in the same round
+// A prefetch may pass `ctx.visitor` or `ctx.user` to a query as it is,
+// as it may `ctx.now`, and the server runs the query in the same round
 // trip; a user of null is SQL NULL.
 
 // --- Handler API types ---
@@ -112,14 +112,14 @@ export interface RouteRequest {
  *  id is optional — reads without an entity ID omit it (defaults to zero). */
 export interface RouteResult {
   id?: string;
-  body?: Record<string, unknown>;
+  data?: Record<string, unknown>;
 }
 
-/** Prefetch message — identifies the request for prefetch SQL declarations. */
-export interface PrefetchMessage {
+/** Prefetch context — identifies the request for prefetch SQL declarations. */
+export interface PrefetchContext {
   operation: string;
   id: string;
-  body: Record<string, unknown>;
+  data: Record<string, unknown>;
   /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
   /** The browser's id (see "Who is asking" above). */
@@ -140,8 +140,8 @@ export interface PrefetchQuery {
 /** What a prefetch is given to declare its queries with. Nothing is read
  *  here: the server runs the queries after `prefetch` returns.
  *
- *      export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
- *        return { order: db.query("SELECT ... WHERE id = ?1", msg.id) };
+ *      export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+ *        return { order: db.query("SELECT ... WHERE id = ?1", ctx.id) };
  *      }
  *
  *  A prefetch is not `async`, and returns its queries in the order it
@@ -153,7 +153,7 @@ export interface PrefetchDb {
   queryAll(sql: string, ...params: unknown[]): PrefetchQuery;
 }
 
-/** Handle context — prefetched data + request body for the handle phase. */
+/** Handle context — prefetched rows + the operation's data for the handle phase. */
 export interface HandleContext<P = any> {
   operation: string;
   id: string;
@@ -167,7 +167,7 @@ export interface HandleContext<P = any> {
   /** The operation's randomness (`Random`): a cron's run has its own. */
   random: Random;
   prefetched: P;
-  body: Record<string, any>;
+  data: Record<string, any>;
 }
 
 // --- Workers ---
@@ -245,8 +245,8 @@ export interface WorkerContext<D = Record<string, any>> {
  *  nothing happened outside: the work may have been done. */
 export type WorkerEnded = "threw" | "no_answer" | "operation_failed";
 
-/** The body a worker's failure operation (`// failed .name`) is given,
- *  as `ctx.body` and `msg.body`. */
+/** The data a worker's failure operation (`// failed .name`) is given,
+ *  as `ctx.data`. */
 export interface WorkerFailure<D = Record<string, any>> {
   /** The worker's name. Several workers may share one failure operation. */
   worker: string;
@@ -295,7 +295,7 @@ export interface RenderContext<P = any> {
   random: Random;
   status: string;
   prefetched: P;
-  body: Record<string, any>;
+  data: Record<string, any>;
 }
 
 // --- Utilities ---

@@ -4,7 +4,7 @@ A request passes through four functions you write, in this order:
 
 | | |
 |---|---|
-| `route` | Says which operation the request is, and its id and body |
+| `route` | Says which operation the request is, and its id and data |
 | `prefetch` | Says what the operation needs from the database |
 | `handle` | Decides, from those rows: writes, asks for workers, returns a status |
 | `render` | Makes the response |
@@ -29,8 +29,8 @@ they were given, and says what to use instead:
 
 | Refused | Use instead |
 |---|---|
-| `Date.now()`, `new Date()` (no argument), `Date()`, `performance.now()` | `ctx.now`, the operation's time (`req.now` in route, `msg.now` in prefetch); `new Date(ctx.now)` is allowed |
-| `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues()` | `ctx.random` (`req.random`, `msg.random`) |
+| `Date.now()`, `new Date()` (no argument), `Date()`, `performance.now()` | `ctx.now`, the operation's time (`req.now` in route); `new Date(ctx.now)` is allowed |
+| `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues()` | `ctx.random` (`req.random` in route) |
 | `fetch(...)` | a [worker](workers.md) |
 | `await`, `.then(...)`, `new Promise`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask` | a [worker](workers.md) |
 
@@ -44,7 +44,7 @@ error[clock_read]: a handler reads the machine's clock
    |
    = in: [render] .get_order
    = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-   = help: use the operation's time: `req.now` in a [route], `msg.now` in a [prefetch], `ctx.now` in a [handle] or [render]
+   = help: use the operation's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
 ```
 
 Every error the build can give, with an example, is in
@@ -91,10 +91,10 @@ anything else fails the request.
 
 ```ts
 // [prefetch] .transfer_inventory
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    source: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.id),
-    target: db.query("SELECT id, inventory FROM products WHERE id = ?1", msg.body.target_id),
+    source: db.query("SELECT id, inventory FROM products WHERE id = ?1", ctx.id),
+    target: db.query("SELECT id, inventory FROM products WHERE id = ?1", ctx.data.target_id),
   };
 }
 
@@ -120,7 +120,7 @@ declares one for an array of rows. Neither returns rows.
   may be held in a name first:
 
   ```ts
-  const order = db.query("SELECT ... WHERE id = ?1", msg.id);
+  const order = db.query("SELECT ... WHERE id = ?1", ctx.id);
   return { order };
   ```
 
@@ -130,8 +130,8 @@ declares one for an array of rows. Neither returns rows.
   `return`:
 
   ```ts
-  export const prefetch = (msg: PrefetchMessage, db: PrefetchDb) => ({
-    order: db.query("SELECT ... WHERE id = ?1", msg.id),
+  export const prefetch = (ctx: PrefetchContext, db: PrefetchDb) => ({
+    order: db.query("SELECT ... WHERE id = ?1", ctx.id),
   });
   ```
 
@@ -157,7 +157,7 @@ error[prefetch_async]: a [prefetch] is async
  --> src/get_order.ts:8:8
   |
 7 | // [prefetch] .get_order
-8 | export async function prefetch(msg, db) {
+8 | export async function prefetch(ctx, db) {
   |        ^^^^^ async
   |
   = in: [prefetch] .get_order
@@ -176,7 +176,7 @@ The log line:
 ## One round trip or two
 
 When the build can read a query's SQL and tell where its parameters
-come from (the id, a field of the body, a number), the server runs it
+come from (the id, a field of the data, a number), the server runs it
 before your code is called at all: one exchange per request. When it
 cannot (SQL or a parameter built in the function), your `prefetch` is
 run to learn them: two exchanges. The build counts the operations of
@@ -189,15 +189,15 @@ Two round trips: 1 operation(s), whose queries the server cannot run ahead of th
 ```
 
 The reasons are: a `for` loop; SQL built at run time; more than four
-queries; a parameter that is not `msg.id`, `msg.body.<field>`,
-`msg.now`, `msg.visitor`, `msg.user` or a number, as it is; a returned
+queries; a parameter that is not `ctx.id`, `ctx.data.<field>`,
+`ctx.now`, `ctx.visitor`, `ctx.user` or a number, as it is; a returned
 object the build cannot read; a parameter `route` makes in a way the
 build does not follow. Comments are not read: a comment anywhere in a
 `prefetch` does not change how its operation runs.
 
 Both give the same rows under the same names. One trip is faster, so
-prefer a parameter that is `msg.id` or `msg.body.<field>` as it stands,
-and let `route` put the finished value in the body.
+prefer a parameter that is `ctx.id` or `ctx.data.<field>` as it stands,
+and let `route` put the finished value in the data.
 
 The one place a comment is refused is between an annotation and its
 function. Under an annotation come only its own directives (a route's
@@ -209,14 +209,13 @@ above the annotation:
 ```ts
 // Reads the order and its lines.
 // [prefetch] .get_order
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 ```
 
 ## The time: `now`
 
 Each of the four functions is given the time of the operation: `req.now`
-in `route`, `msg.now` in `prefetch`, `ctx.now` in `handle` and
-`render`. It is a number of milliseconds since 1970 (Unix time), what
+in `route`, `ctx.now` in `prefetch`, `handle` and `render`. It is a number of milliseconds since 1970 (Unix time), what
 `Date.now()` returns, so `new Date(ctx.now)` works.
 
 The server takes it once, when the operation starts, and gives the same
@@ -243,14 +242,14 @@ same `now`, and when the machine's clock is set back a later operation
 can have an earlier one. Do not use it as a unique key or to order
 writes.
 
-A `prefetch` may pass `msg.now` to a query as it is, and the query still
+A `prefetch` may pass `ctx.now` to a query as it is, and the query still
 runs in one round trip:
 
 ```ts
-return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", msg.now) };
+return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", ctx.now) };
 ```
 
-Arithmetic on it (`msg.now - 86_400_000`) gives the right value too,
+Arithmetic on it (`ctx.now - 86_400_000`) gives the right value too,
 but the build does not read it, so the operation takes two round trips.
 The operation a worker names, and its failure operation, are given
 their own `ctx.now`, the time they run; the worker function itself is
@@ -259,8 +258,8 @@ not given one ([workers](workers.md)).
 ## Randomness: `random`
 
 Beside `now`, each of the four functions is given the operation's
-randomness: `req.random` in `route`, `msg.random` in `prefetch`,
-`ctx.random` in `handle` and `render`, and in the `handle` of a worker's
+randomness: `req.random` in `route`, `ctx.random` in `prefetch`,
+`handle` and `render`, and in the `handle` of a worker's
 completion and of a cron. Every value is drawn by a name you choose:
 
 ```ts

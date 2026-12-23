@@ -1,12 +1,12 @@
 // A product's thumbnail is made: named by the process_image worker,
 // operation.image_processed(product_id, { thumbnail_url, full_url }).
 
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 
 // [prefetch] .image_processed
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    product: db.query("SELECT image_status, image_url FROM products WHERE id = ?1", msg.id),
+    product: db.query("SELECT image_status, image_url FROM products WHERE id = ?1", ctx.id),
   };
 }
 
@@ -19,8 +19,8 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const product = ctx.prefetched.product;
   if (!product) return "not_found";
   if (product.image_status !== "processing") return "ignored";
-  if (product.image_url !== ctx.body.full_url) return "ignored";
+  if (product.image_url !== ctx.data.full_url) return "ignored";
   db.execute("UPDATE products SET thumbnail_url = ?2, image_status = 'ready' WHERE id = ?1",
-    ctx.id, ctx.body.thumbnail_url);
+    ctx.id, ctx.data.thumbnail_url);
   return "ok";
 }

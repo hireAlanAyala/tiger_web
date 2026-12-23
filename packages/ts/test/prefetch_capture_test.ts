@@ -27,9 +27,9 @@ function shape(capture: PrefetchCapture): string {
 }
 
 /** The reason a prefetch is refused, or "" when it is not. */
-function refusal(prefetch: (msg: any, db: any) => unknown, expected: PrefetchKeyInfo[]): string {
+function refusal(prefetch: (ctx: any, db: any) => unknown, expected: PrefetchKeyInfo[]): string {
   try {
-    capturePrefetch(prefetch, msg, expected);
+    capturePrefetch(prefetch, ctx, expected);
   } catch (e) {
     if (e instanceof PrefetchCaptureError) return e.message;
     throw e;
@@ -37,45 +37,45 @@ function refusal(prefetch: (msg: any, db: any) => unknown, expected: PrefetchKey
   return "";
 }
 
-const msg = { id: "a".repeat(32), body: { target_id: "b".repeat(32), ids: ["x", "y", "z"] } };
+const ctx = { id: "a".repeat(32), data: { target_id: "b".repeat(32), ids: ["x", "y", "z"] } };
 const one: PrefetchKeyInfo[] = [{ key: "a", mode: "query" }];
 const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target", mode: "query" }];
 
 // --- Every query, under its name, with its parameters.
 {
-  const got = shape(capturePrefetch((m: any, db: any) => ({
-    source: db.query("SELECT s", m.id),
-    target: db.query("SELECT t", m.body.target_id),
-    all: db.queryAll("SELECT a", ...m.body.ids),
-  }), msg, [...two, { key: "all", mode: "queryAll" }]));
-  const want = `source=query(SELECT s|${msg.id}) target=query(SELECT t|${msg.body.target_id}) ` +
+  const got = shape(capturePrefetch((c: any, db: any) => ({
+    source: db.query("SELECT s", c.id),
+    target: db.query("SELECT t", c.data.target_id),
+    all: db.queryAll("SELECT a", ...c.data.ids),
+  }), ctx, [...two, { key: "all", mode: "queryAll" }]));
+  const want = `source=query(SELECT s|${ctx.id}) target=query(SELECT t|${ctx.data.target_id}) ` +
     "all=queryAll(SELECT a|x,y,z)";
   check("every declared query is learned, named, with its parameters", got === want, got);
 }
 
 // --- A query assigned to a name first is the same declaration.
 {
-  const got = shape(capturePrefetch((m: any, db: any) => {
-    const source = db.query("SELECT s", m.id);
-    const target = db.query("SELECT t", m.body.target_id);
+  const got = shape(capturePrefetch((c: any, db: any) => {
+    const source = db.query("SELECT s", c.id);
+    const target = db.query("SELECT t", c.data.target_id);
     return { source, target };
-  }, msg, two));
+  }, ctx, two));
   check("a query held in a name and returned is the same", got ===
-    `source=query(SELECT s|${msg.id}) target=query(SELECT t|${msg.body.target_id})`, got);
+    `source=query(SELECT s|${ctx.id}) target=query(SELECT t|${ctx.data.target_id})`, got);
 }
 
 // --- No queries.
 {
   check("a prefetch with nothing to read declares nothing",
-    shape(capturePrefetch(() => ({}), msg, [])) === "");
+    shape(capturePrefetch(() => ({}), ctx, [])) === "");
 }
 
 // --- The names follow the queries, and must be in the build's order:
 // rows come back in the order the queries were made.
 {
-  const reason = refusal((m: any, db: any) => {
-    const target = db.query("SELECT t", m.body.target_id);
-    const source = db.query("SELECT s", m.id);
+  const reason = refusal((c: any, db: any) => {
+    const target = db.query("SELECT t", c.data.target_id);
+    const source = db.query("SELECT s", c.id);
     return { source, target };
   }, two);
   check("queries made in another order than they are named are refused",
@@ -140,7 +140,7 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
 {
   let thrown: unknown = null;
   try {
-    capturePrefetch(() => { throw new Error("boom"); }, msg, []);
+    capturePrefetch(() => { throw new Error("boom"); }, ctx, []);
   } catch (e) {
     thrown = e;
   }
@@ -157,7 +157,7 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
   const expected = Array.from({ length: capture_queries_max }, (_, i) =>
     ({ key: `r${i}`, mode: "query" as const }));
   check("as many as the limit are learned",
-    capturePrefetch(many(capture_queries_max), msg, expected).queries.length ===
+    capturePrefetch(many(capture_queries_max), ctx, expected).queries.length ===
       capture_queries_max);
   check("one more is refused",
     refusal(many(capture_queries_max + 1), expected).includes("more than"));
@@ -174,16 +174,16 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
     refusal(declaring("S".repeat(4097), []), one) ===
       "db.query: the SQL is 4097 bytes; it is 1 to 4096");
   check("SQL at the limit is learned",
-    capturePrefetch(declaring("S".repeat(4096), []), msg, one).queries.length === 1);
+    capturePrefetch(declaring("S".repeat(4096), []), ctx, one).queries.length === 1);
   check("256 parameters are refused",
     refusal(declaring("S", new Array(256).fill(1)), one) ===
       "db.query: 256 parameters; the most is 255");
   check("255 parameters are learned",
-    capturePrefetch(declaring("S", new Array(255).fill(1)), msg, one)
+    capturePrefetch(declaring("S", new Array(255).fill(1)), ctx, one)
       .queries[0].params.length === 255);
   let stack = "";
   try {
-    capturePrefetch((_m: any, db: any) => ({ a: db.queryAll("") }), msg,
+    capturePrefetch((_m: any, db: any) => ({ a: db.queryAll("") }), ctx,
       [{ key: "a", mode: "queryAll" }]);
   } catch (e) {
     stack = String((e as Error).stack);

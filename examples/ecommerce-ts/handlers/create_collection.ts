@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .create_collection
 // match POST /collections
@@ -9,13 +9,13 @@ export function route(req: RouteRequest): RouteResult | null {
   // The client names it: 32 lowercase hex digits (create_order.ts).
   const id = String(parsed.id || "");
   if (!/^[0-9a-f]{32}$/.test(id)) return null;
-  return { id, body: { id, name } };
+  return { id, data: { id, name } };
 }
 
 // [prefetch] .create_collection
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    existing: db.query("SELECT id FROM collections WHERE id = ?1", msg.id),
+    existing: db.query("SELECT id FROM collections WHERE id = ?1", ctx.id),
   };
 }
 
@@ -24,7 +24,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (ctx.prefetched.existing) return "version_conflict";
   db.execute(
     "INSERT INTO collections (id, name, active) VALUES (?1, ?2, ?3)",
-    ctx.body.id, ctx.body.name, true,
+    ctx.data.id, ctx.data.name, true,
   );
   return "ok";
 }

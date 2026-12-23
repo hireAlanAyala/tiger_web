@@ -57,10 +57,10 @@ const phases = table<any>({
   echo: {
     ...unrouted,
     handle: (ctx: any, db: any) => {
-      db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.body.name);
+      db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name);
       return "ok";
     },
-    render: (ctx: any) => `<p>${ctx.body.name} at ${ctx.now}</p>`,
+    render: (ctx: any) => `<p>${ctx.data.name} at ${ctx.now}</p>`,
   },
   counter: {
     ...unrouted,
@@ -75,12 +75,12 @@ const phases = table<any>({
   // A worker, and the operation the server submits when it fails.
   send_note: {},
   note_failed: {
-    prefetch: (msg: any, db: any) => ({
+    prefetch: (ctx: any, db: any) => ({
       note: db.query("SELECT state FROM notes WHERE id = ?1 AND worker = ?2",
-        msg.id, msg.body.worker),
+        ctx.id, ctx.data.worker),
     }),
     handle: (ctx: any, db: any) => {
-      db.execute("UPDATE notes SET state = ?1 WHERE id = ?2", ctx.body.ended, ctx.id);
+      db.execute("UPDATE notes SET state = ?1 WHERE id = ?2", ctx.data.ended, ctx.id);
       return "ok";
     },
   },
@@ -196,7 +196,7 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   const first = Uint8Array.from(replayAnswer(answer, call));
   const again = Uint8Array.from(replayAnswer(answer, call));
   const text = decoder.decode(first);
-  check("a submitted_prefetch is answered with its declarations, read from the id and body",
+  check("a submitted_prefetch is answered with its declarations, read from the id and data",
     first[9] === ResultFlag.success && first[10] === 1 &&
     text.includes("SELECT state FROM notes") && text.includes("send_note"),
     JSON.stringify(reports));
@@ -222,7 +222,7 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   const handleFrame = new Uint8Array(11 + 13 + handleArgs.length);
   const handled = replayAnswer(answer, handleFrame.subarray(0,
     buildCallFrame(handleFrame, 12n, "handle_render", handleArgs)));
-  check("then its handle runs, given the failure body, and nothing renders",
+  check("then its handle runs, given the failure data, and nothing renders",
     handled[9] === ResultFlag.success && decoder.decode(handled).includes("no_answer") &&
     decoder.decode(handled).endsWith("\u0000"), decoder.decode(handled.subarray(10)));
 }
@@ -255,8 +255,8 @@ const unrouted = { route: () => null, prefetch: () => ({}) };
 export const phases = table({
   echo: {
     ...unrouted,
-    handle: (ctx: any) => { console.log("handle saw", ctx.body.name); return "ok"; },
-    render: (ctx: any) => \`<p>\${ctx.body.name}</p>\`,
+    handle: (ctx: any) => { console.log("handle saw", ctx.data.name); return "ok"; },
+    render: (ctx: any) => \`<p>\${ctx.data.name}</p>\`,
   },
   counter: { ...unrouted, handle: () => { seen += 1; return "ok"; }, render: () => \`<p>seen=\${seen}</p>\` },
   thrower: { ...unrouted, handle: () => helper(), render: () => "" },

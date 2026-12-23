@@ -35,11 +35,11 @@ const encoder = new TextEncoder();
 /// Checked by this SDK only: the server cannot see past the byte.
 export const params_max = 0xFF;
 
-/// The longest body `route` may return, in bytes of JSON, whatever the
+/// The longest data `route` may return, in bytes of JSON, whatever the
 /// project's limit: the route result carries its length in two bytes.
 export const route_body_max = 0xFFFF;
 
-/// Refuse a body `route` returned that is longer than the project's
+/// Refuse the data `route` returned when it is longer than the project's
 /// limit: `bodyMax`, the project's `body_max` in `.tigerweb` (or the
 /// framework's default, `body_max_default`), which is the server's
 /// `App.body_max`. On two trips the body crosses to the server, which
@@ -50,7 +50,7 @@ export function routeBodyCheck(operation: string, bodyBytes: number, bodyMax: nu
   assert(bodyMax > 0 && bodyMax <= route_body_max, "the body limit fits its two-byte length");
   if (bodyBytes > bodyMax) {
     throw new Error(
-      `[route] .${operation}: route returned a body of ${bodyBytes} bytes of JSON; ` +
+      `[route] .${operation}: route returned data of ${bodyBytes} bytes of JSON; ` +
       `the most is ${bodyMax} (raise it with body_max in .tigerweb, at most ${route_body_max})`);
   }
 }
