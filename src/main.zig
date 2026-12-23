@@ -28,7 +28,7 @@ const CallText = call_text.CallTextType(call_text.ProjectType(App));
 
 const Server = ServerType(App, IO, App.Storage);
 const supervisor = @import("framework/supervisor.zig");
-const Supervisor = supervisor.Supervisor;
+const Supervisor = supervisor.SupervisorType(supervisor.OS);
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
 
@@ -243,6 +243,9 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         null;
     if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
 
+    // The system's process calls, which the supervisor and the kills
+    // of the sidecars the server gave up on make.
+    var os: supervisor.OS = .{};
     if (opts.sidecar_argv) |argv| {
         var env_requests = try sidecar_env_init(allocator, &server, sidecar_path.?, .requests);
         defer env_requests.deinit();
@@ -252,6 +255,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
 
         var sup = try Supervisor.init(
             allocator,
+            &os,
             argv,
             &env_requests,
             &env_workers,
@@ -263,6 +267,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .server = &server,
             .io = &io,
             .time = time_real.time(),
+            .os = &os,
             .supervisor = sup,
             .tracer = &tracer,
             .admin = AdminSocket.init(actual_port),
@@ -278,6 +283,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .server = &server,
             .io = &io,
             .time = time_real.time(),
+            .os = &os,
             .supervisor = null,
             .tracer = &tracer,
             .admin = AdminSocket.init(actual_port),
@@ -1321,6 +1327,7 @@ const RunState = struct {
     /// Paces the ticks. Monotonic: a wall-clock step must not stretch
     /// or skip one.
     time: Time,
+    os: *supervisor.OS,
     supervisor: ?Supervisor,
     tracer: *Trace.Tracer,
     admin: AdminSocket,
@@ -1461,11 +1468,11 @@ fn run_loop(state: *RunState) void {
 /// pid, and kills none itself (`Server.sidecar_kills`). Called after
 /// every call into the server, so that each kill follows its request in
 /// the same turn of the loop, while the pid still names that process
-/// (why that matters: `supervisor.kill_sidecar`); `tick` asserts all
-/// were taken. Who is killed, and why SIGKILL: `supervisor.kill_sidecar`.
+/// (why that matters: `Supervisor.kill_sidecar`); `tick` asserts all
+/// were taken. Who is killed, and why SIGKILL: `Supervisor.kill_sidecar`.
 fn sidecar_kills_carry_out(state: *RunState) void {
     while (state.server.sidecar_kill_take()) |pid| {
-        supervisor.kill_sidecar(if (state.supervisor) |*sup| sup else null, pid);
+        Supervisor.kill_sidecar(state.os, if (state.supervisor) |*sup| sup else null, pid);
     }
 }
 
