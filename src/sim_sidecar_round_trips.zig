@@ -998,3 +998,46 @@ test "operation time: both round trips carry one time, and the log entry is stam
     try std.testing.expectEqual(@divFloor(now_ms, std.time.ms_per_s), entry.timestamp);
     try std.testing.expect(@divFloor(h.sm.now_ms, std.time.ms_per_s) > entry.timestamp);
 }
+
+test "order of dispatch: the Kissly-Request header reaches every CALL of its request" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const header = "Kissly-Request: 00000000000000000000000000c0ffee 7\r\n";
+    const stated: http.Dispatch = .{ .page = 0xc0ffee, .order = 7 };
+
+    // Two round trips: both CALLs carry it.
+    const body = "{\"name\":\"A\"}";
+    h.io.inject_post_with_headers(TestHarness.http_slot, two_trips_path, body, header);
+    const two = h.wait_response() orelse return error.TestUnexpectedResult;
+    try two.expect_ok();
+    try std.testing.expectEqual(@as(u32, 2), h.sidecar.call_times_count);
+    try std.testing.expect(h.sidecar.call_times[0].function == .route_prefetch);
+    try std.testing.expectEqual(stated, h.sidecar.call_times[0].dispatch);
+    try std.testing.expectEqual(stated, h.sidecar.call_times[1].dispatch);
+    h.prepare_next_request();
+
+    // Without the header (a navigation, a form): none.
+    h.inject_post();
+    const one = h.wait_response() orelse return error.TestUnexpectedResult;
+    try one.expect_ok();
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.call_times_count);
+    try std.testing.expectEqual(http.Dispatch.none, h.sidecar.call_times[2].dispatch);
+    h.prepare_next_request();
+
+    // Malformed: invalid HTTP, the connection closed, the sidecar not asked.
+    const calls_before = h.sidecar.calls_processed;
+    const mark = marks.check("invalid HTTP");
+    h.io.inject_post_with_headers(
+        TestHarness.http_slot,
+        "/products",
+        "{}",
+        "Kissly-Request: 00000000000000000000000000c0ffee 07\r\n",
+    );
+    h.run_until(http_server_closed);
+    try mark.expect_hit();
+    try std.testing.expectEqual(calls_before, h.sidecar.calls_processed);
+}

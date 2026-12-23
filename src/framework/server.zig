@@ -346,6 +346,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// Null for a worker's completion and a cron's run, which
             /// have no browser.
             identity: ?App.Identity = null,
+            /// A request's order of dispatch (`http.Dispatch`), its
+            /// connection's, copied with its identity; none for every
+            /// other kind, a stream's re-render too. In every CALL.
+            dispatch: http.Dispatch = http.Dispatch.none,
             /// The operation's time: the server's clock
             /// (`StateMachine.now_ms`) when the operation took this slot,
             /// in milliseconds since the Unix epoch. Fixed for the
@@ -905,6 +909,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // for a Datastar request (`failure_page.zig`), and some are
             // given before a slot exists (`dispatch_sidecar`).
             conn.is_datastar_request = parsed.is_datastar_request;
+            conn.dispatch = parsed.dispatch;
             // Who is asking, once per request: a request dispatched
             // again after a wait (for a slot, a sidecar, the mutation
             // turn) keeps the visitor it was given, which is the one
@@ -971,6 +976,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.connection = conn;
             assert(slot.identity == null);
             slot.identity = conn.identity.?;
+            slot.dispatch = conn.dispatch;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
             Failures.slot_reference_take(server, slot);
@@ -1067,6 +1073,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.connection = conn;
             assert(slot.identity == null);
             slot.identity = conn.identity.?;
+            slot.dispatch = conn.dispatch;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             // Time, reference and seed are fixed here, for both round
@@ -2661,11 +2668,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // Pair: `dispatch_native`, `dispatch_sidecar` and
                     // `stream_rerender_try` copied it.
                     assert(slot.connection.?.identity.?.visitor == identity.visitor);
+                    // A re-render: no call asked for it.
+                    if (slot.kind == .stream) assert(slot.dispatch.page == 0);
                     return .{
                         .now_ms = slot.now_ms,
                         .visitor = identity.visitor,
                         .user = identity.user,
                         .seed = slot.random.seed,
+                        .dispatch = slot.dispatch,
                     };
                 },
                 .submitted, .cron => {
@@ -2677,8 +2687,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         assert(slot.sidecar.is_mutation);
                         assert(App.is_submitted(slot.sidecar.operation));
                     }
-                    const seed = slot.random.seed;
-                    return .{ .now_ms = slot.now_ms, .visitor = 0, .user = 0, .seed = seed };
+                    assert(slot.dispatch.page == 0);
+                    return .{
+                        .now_ms = slot.now_ms,
+                        .visitor = 0,
+                        .user = 0,
+                        .seed = slot.random.seed,
+                        .dispatch = http.Dispatch.none,
+                    };
                 },
             }
         }

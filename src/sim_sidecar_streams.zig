@@ -23,6 +23,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
+const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
@@ -915,6 +916,34 @@ test "streams: a write to a table its page read sends it again, one to another t
     try std.testing.expect(call.now_ms > h.sidecar.call_times[0].now_ms);
     try std.testing.expectEqual(@as(u64, 0), metric(&h, .stream_rerenders_failed));
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+}
+
+test "streams: a re-render states no order of dispatch; the first render, its request's" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try client_connect(&h, client_first);
+    h.io.inject_get_with_headers(
+        client_first,
+        order_path,
+        "Datastar-Request: true\r\nKissly-Request: 0000000000000000000000000000beef 1\r\n",
+    );
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (stream_settled(&h, client_first)) break;
+    } else return error.TestUnexpectedResult;
+    const first = h.sidecar.call_times[h.sidecar.call_times_count - 1];
+    try std.testing.expectEqual(http.Dispatch{ .page = 0xbeef, .order = 1 }, first.dispatch);
+
+    h.sidecar.page = "<div>two</div>";
+    table_write(&h, "DELETE FROM orders");
+    _ = try run_until_counted(&h, .stream_rerenders_sent, 1);
+    const again = h.sidecar.call_times[h.sidecar.call_times_count - 1];
+    try std.testing.expectEqual(@as(u128, 1), again.visitor);
+    try std.testing.expectEqual(http.Dispatch.none, again.dispatch);
 }
 
 test "streams: a re-render of a page the same as the last sends nothing" {

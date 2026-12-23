@@ -812,6 +812,14 @@ pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !
         context.visitor,
         context.user,
     });
+    if (context.dispatch.page == 0) {
+        try out.writeAll("call dispatch     none\n");
+    } else {
+        try out.print("call dispatch     page {x:0>32} order {d}\n", .{
+            context.dispatch.page,
+            context.dispatch.order,
+        });
+    }
     var reader = Reader{ .bytes = args, .pos = protocol.operation_context_size };
     const decoded = if (std.mem.eql(u8, function, "handle_render"))
         handle_render_write(out, &reader, names, registry)
@@ -1108,6 +1116,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
             .visitor = 0xabc,
             .user = 0,
             .seed = @splat(0x5e),
+            .dispatch = .{ .page = 0xd15, .order = 3 },
         },
         .operation = 7,
         .id = 0xfeed,
@@ -1122,6 +1131,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
     try call_write(output.writer(), frame[0..len], test_names, test_registry);
     try expect_has(output.items, "call function     handle_render");
     try expect_has(output.items, "call operation    7 .create_thing");
+    try expect_has(output.items, "call dispatch     page " ++ "0" ** 29 ++ "d15 order 3\n");
     try expect_has(output.items, "call body         " ++ body);
     try expect_has(output.items, "call row sets     0");
 

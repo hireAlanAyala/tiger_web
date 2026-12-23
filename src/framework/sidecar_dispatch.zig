@@ -53,7 +53,7 @@ const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
 pub fn HandleRenderType(comptime body_max: u32) type {
     return struct {
         /// Everything in handle_render args except the row sets, at its
-        /// largest: [context:72][operation:2][id:16][route_len:2][method:1]
+        /// largest: [context:92][operation:2][id:16][route_len:2][method:1]
         /// [path][params_len:2][params][body_len:2][body][row_set_count:1].
         const args_fixed_max = protocol.operation_context_size + 2 + 16 + 2 + 1 +
             http.max_header_size + 2 + handle_render_params_max + 2 + body_max + 1;
@@ -66,14 +66,14 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// always fits the SHM slot.
         /// Why this number: what is left of a frame (`protocol.frame_max`,
         /// 262,144) after the CALL's header (24) and the rest of its args at
-        /// their largest (9,314 bytes and the body limit: the operation's
+        /// their largest (9,334 bytes and the body limit: the operation's
         /// context, a path of a whole header, a body of `body_max`, the
         /// parameters the 1-RT check carries). At the default body limit
-        /// (`http.body_max`, 4,096) that is 248,710 bytes: three values of
+        /// (`http.body_max`, 4,096) that is 248,690 bytes: three values of
         /// `protocol.cell_value_max` fit, with their tags and lengths; four
         /// do not. Each byte a project adds to its body limit is a byte
         /// less here: at the highest limit (`http.body_max_ceiling`,
-        /// 65,535) the room is 187,271 bytes, and two such values fit, not
+        /// 65,535) the room is 187,251 bytes, and two such values fit, not
         /// three.
         /// What rows over it get: the query whose rows reach past it fails,
         /// and the request with it, with nothing applied; never a row set cut
@@ -226,14 +226,14 @@ comptime {
     // the highest.
     assert(handle_render_header_size == 24);
     const default = HandleRenderType(http.body_max);
-    assert(default.args_fixed_max == 13_410);
-    assert(default.args_fixed_max - http.body_max == 9_314);
-    assert(default.rows_max == 248_710);
+    assert(default.args_fixed_max == 13_430);
+    assert(default.args_fixed_max - http.body_max == 9_334);
+    assert(default.rows_max == 248_690);
     const value_max_encoded = 1 + 2 + protocol.cell_value_max;
     assert(3 * value_max_encoded < default.rows_max);
     assert(4 * value_max_encoded > default.rows_max);
     const highest = HandleRenderType(http.body_max_ceiling);
-    assert(highest.rows_max == 187_271);
+    assert(highest.rows_max == 187_251);
     assert(2 * value_max_encoded < highest.rows_max);
     assert(3 * value_max_encoded > highest.rows_max);
 }
@@ -261,7 +261,7 @@ pub fn route_prefetch_args_max(comptime request_body_max: u32) usize {
 /// Build route_prefetch args: the one definition of the layout, for the
 /// server's CALL and for a CALL encoded from text (`call_text.zig`).
 ///
-///   [context:72][method:1][path_len:2 BE][path][body_len:2 BE][body]
+///   [context:92][method:1][path_len:2 BE][path][body_len:2 BE][body]
 pub fn build_route_prefetch_args(buffer: []u8, args: *const RoutePrefetch) usize {
     assert(args.path.len > 0);
     assert(args.path[0] == '/');
@@ -321,7 +321,7 @@ pub fn submitted_prefetch_args_max(comptime body_max: u32) usize {
 /// Build submitted_prefetch args: the one definition of the layout, for
 /// the server's CALL and for a CALL encoded from text (`call_text.zig`).
 ///
-///   [context:72][operation:2 BE][id:16 LE][body_len:2 BE][body]
+///   [context:92][operation:2 BE][id:16 LE][body_len:2 BE][body]
 pub fn build_submitted_prefetch_args(buffer: []u8, args: *const SubmittedPrefetch) usize {
     assert(args.context.now_ms > 0);
     // No browser: a submitted operation is the server's, not a visitor's.
@@ -351,7 +351,7 @@ pub fn build_submitted_prefetch_args(buffer: []u8, args: *const SubmittedPrefetc
 comptime {
     // At the default body limit and at the highest, the args fit a
     // frame with room to spare: the largest body a project can have.
-    assert(submitted_prefetch_args_max(http.body_max) == 4_188);
+    assert(submitted_prefetch_args_max(http.body_max) == 4_208);
     assert(submitted_prefetch_args_max(http.body_max_ceiling) < protocol.frame_max);
 }
 

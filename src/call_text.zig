@@ -42,7 +42,8 @@ const stdx = @import("stdx");
 
 /// The version of the text's shape, its first field. A file of another
 /// is refused: a field read another way would be a CALL not meant.
-pub const format_version = 1;
+/// Version 2 is `context.dispatch`, the order of dispatch (protocol 20).
+pub const format_version = 2;
 
 /// The most bytes of a CALL's text read, and of one written.
 ///
@@ -296,6 +297,12 @@ pub fn CallTextType(comptime Project: type) type {
             if (std.mem.allEqual(u8, &context.seed, 0)) {
                 return refuse(arena, d, "context.seed: all zeros: no operation has that seed, " ++
                     "and the handlers refuse it", .{});
+            }
+            // `dispatch_read` took both or neither.
+            assert(context.dispatch.valid());
+            if (context.visitor == 0 and context.dispatch.page != 0) {
+                return refuse(arena, d, "context.dispatch: an order of dispatch with no " ++
+                    "visitor: a call is a page's, on some browser", .{});
             }
         }
 
@@ -983,7 +990,10 @@ pub fn CallTextType(comptime Project: type) type {
             };
             const top = try object_of(arena, d, root, "the text");
             const version = try field_get(arena, d, top, "", "tiger_web_call");
-            if (version != .number_string or !std.mem.eql(u8, version.number_string, "1")) {
+            const version_text = std.fmt.comptimePrint("{d}", .{format_version});
+            const version_known = version == .number_string and
+                std.mem.eql(u8, version.number_string, version_text);
+            if (!version_known) {
                 return refuse(arena, d, "tiger_web_call: this build reads the text of version " ++
                     "{d}", .{format_version});
             }
@@ -1058,7 +1068,12 @@ pub fn CallTextType(comptime Project: type) type {
             value: std.json.Value,
         ) Error!protocol.OperationContext {
             const object = try object_of(arena, d, value, "context");
-            try fields_known(arena, d, object, "context.", &.{ "visitor", "user", "seed" }, &.{
+            try fields_known(arena, d, object, "context.", &.{
+                "visitor",
+                "user",
+                "seed",
+                "dispatch",
+            }, &.{
                 "time_ms",
                 "time",
             });
@@ -1086,7 +1101,33 @@ pub fn CallTextType(comptime Project: type) type {
                 .visitor = try id_or_null_of(arena, d, object.get("visitor").?, "context.visitor"),
                 .user = try id_or_null_of(arena, d, object.get("user").?, "context.user"),
                 .seed = seed,
+                .dispatch = try dispatch_read(arena, d, object.get("dispatch").?),
             };
+        }
+
+        /// `null`, or `{"page": <32 hex digits>, "order": <1 to 2^32-1>}`.
+        fn dispatch_read(
+            arena: std.mem.Allocator,
+            d: *Diagnostic,
+            value: std.json.Value,
+        ) Error!http.Dispatch {
+            if (value == .null) return http.Dispatch.none;
+            const object = try object_of(arena, d, value, "context.dispatch");
+            try fields_known(arena, d, object, "context.dispatch.", &.{ "page", "order" }, &.{});
+            const page = try id_of(arena, d, object.get("page").?, "context.dispatch.page");
+            if (page == 0) {
+                return refuse(arena, d, "context.dispatch.page: zeros: a page is never zero; " ++
+                    "with no order of dispatch, context.dispatch is null", .{});
+            }
+            const order_value = object.get("order").?;
+            const order = try integer_of(arena, d, u32, order_value, "context.dispatch.order");
+            if (order == 0) {
+                return refuse(arena, d, "context.dispatch.order: 0: a page's calls are counted " ++
+                    "from 1", .{});
+            }
+            const dispatch: http.Dispatch = .{ .page = page, .order = order };
+            assert(dispatch.valid());
+            return dispatch;
         }
 
         fn route_read(
@@ -1499,9 +1540,19 @@ pub fn CallTextType(comptime Project: type) type {
             try id_or_null_write(w, context.visitor);
             try w.writeAll(",\n    \"user\": ");
             try id_or_null_write(w, context.user);
-            try w.print(",\n    \"seed\": \"{s}\"\n  }},\n", .{
+            try w.print(",\n    \"seed\": \"{s}\",\n    \"dispatch\": ", .{
                 std.fmt.fmtSliceHexLower(&context.seed),
             });
+            assert(context.dispatch.valid());
+            if (context.dispatch.page == 0) {
+                try w.writeAll("null");
+            } else {
+                try w.print("{{\"page\": \"{x:0>32}\", \"order\": {d}}}", .{
+                    context.dispatch.page,
+                    context.dispatch.order,
+                });
+            }
+            try w.writeAll("\n  },\n");
         }
 
         fn id_or_null_write(w: anytype, id: u128) !void {
@@ -1777,6 +1828,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
             .visitor = test_visitor,
             .user = 9,
             .seed = test_seed,
+            .dispatch = .{ .page = 0xfeedface, .order = 4_294_967_295 },
         },
         .operation = .get_thing,
         .id = 0xfeed,
@@ -1795,7 +1847,13 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
     const two_trips: TestText.Call = .{
         .kind = .handle_render,
         .request_id = 7,
-        .context = .{ .now_ms = 1, .visitor = 1, .user = 0, .seed = test_seed },
+        .context = .{
+            .now_ms = 1,
+            .visitor = 1,
+            .user = 0,
+            .seed = test_seed,
+            .dispatch = http.Dispatch.none,
+        },
         .operation = .list_things,
         .id = 0,
         .route = null,
@@ -1808,7 +1866,13 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
     const cron: TestText.Call = .{
         .kind = .handle_render,
         .request_id = std.math.maxInt(u64),
-        .context = .{ .now_ms = 1 << 53, .visitor = 0, .user = 0, .seed = test_seed },
+        .context = .{
+            .now_ms = 1 << 53,
+            .visitor = 0,
+            .user = 0,
+            .seed = test_seed,
+            .dispatch = http.Dispatch.none,
+        },
         .operation = .sweep,
         .id = 0,
         .route = null,
@@ -1818,7 +1882,13 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
     const named: TestText.Call = .{
         .kind = .submitted_prefetch,
         .request_id = 1,
-        .context = .{ .now_ms = 1_765_000_000_000, .visitor = 0, .user = 0, .seed = test_seed },
+        .context = .{
+            .now_ms = 1_765_000_000_000,
+            .visitor = 0,
+            .user = 0,
+            .seed = test_seed,
+            .dispatch = http.Dispatch.none,
+        },
         .operation = .thing_made,
         .id = std.math.maxInt(u128),
         .route = null,
@@ -1840,6 +1910,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
             .visitor = test_visitor,
             .user = 0,
             .seed = test_seed,
+            .dispatch = http.Dispatch.none,
         },
         .operation = null,
         .id = 0,
@@ -1938,13 +2009,14 @@ test "call text: an edited text is encoded as edited" {
     var diagnostic: Diagnostic = .{};
     const text =
         \\{
-        \\  "tiger_web_call": 1,
+        \\  "tiger_web_call": 2,
         \\  "kind": "handle_render",
         \\  "operation": "list_things",
         \\  "id": "00000000000000000000000000000000",
         \\  "context": {"time": "2026-12-12T07:29:47.123Z",
         \\    "visitor": "00000000000000000000000000000001", "user": null,
-        \\    "seed": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"},
+        \\    "seed": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+        \\    "dispatch": {"page": "000000000000000000000000000000ff", "order": 2}},
         \\  "route": null,
         \\  "data": { "name": "edited", "n": [1, 2] },
         \\  "rows": [
@@ -1957,6 +2029,7 @@ test "call text: an edited text is encoded as edited" {
     const len = try TestText.import_frame(arena, text, frame, &diagnostic);
     const call = try TestText.call_decode(arena, frame[0..len], &diagnostic);
     try testing.expectEqual(@as(u64, 1), call.request_id);
+    try testing.expectEqual(http.Dispatch{ .page = 0xff, .order = 2 }, call.context.dispatch);
     try testing.expectEqual(@as(i64, 1_797_060_587_123), call.context.now_ms);
     try testing.expectEqualStrings("{\"name\":\"edited\",\"n\":[1,2]}", call.body);
     try testing.expectEqual(@as(usize, 2), call.rows[0].rows.len);
@@ -1998,7 +2071,7 @@ test "call text: what is not a CALL is refused, naming the field" {
             "\"kind\": \"submitted_prefetch\"",
             "route: not a field",
         },
-        .{ "\"tiger_web_call\": 1", "\"tiger_web_call\": 2", "tiger_web_call:" },
+        .{ "\"tiger_web_call\": 2", "\"tiger_web_call\": 1", "tiger_web_call:" },
         .{ "\"request_id\": 7", "\"request_id\": 7, \"extra\": 1", "extra: not a field" },
         .{ "\"request_id\": 7", "\"request_id\": -7", "request_id: -7" },
         .{
@@ -2023,6 +2096,38 @@ test "call text: what is not a CALL is refused, naming the field" {
             "context.time: \"1970-02-30",
         },
         .{ "\"seed\": \"5e", "\"seed\": \"5", "context.seed: 64 hex digits" },
+        .{ "\"dispatch\": null", "\"dispatch\": 1", "context.dispatch: an object" },
+        .{ ",\n    \"dispatch\": null", "", "context.dispatch: missing" },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"" ++ "0" ** 32 ++ "\", \"order\": 1}",
+            "context.dispatch.page: zeros",
+        },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"" ++ "0" ** 31 ++ "1\", \"order\": 0}",
+            "context.dispatch.order: 0",
+        },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"" ++ "0" ** 31 ++ "1\", \"order\": 4294967296}",
+            "context.dispatch.order: 4294967296",
+        },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"" ++ "0" ** 31 ++ "1\"}",
+            "context.dispatch.order: missing",
+        },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"1\", \"order\": 1}",
+            "context.dispatch.page: 32 hex digits",
+        },
+        .{
+            "\"dispatch\": null",
+            "\"dispatch\": {\"page\": \"" ++ "0" ** 31 ++ "1\", \"order\": 1, \"x\": 1}",
+            "context.dispatch.x: not a field",
+        },
         .{ "\"data\": {", "\"data_text\": \"\", \"data\": {", "data: give one of" },
         // `body` is the request's own body: on a CALL with no request,
         // the field's name before `data` does not belong.
@@ -2101,7 +2206,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     for (accepted) |call| try TestText.call_check(arena, &call, &diagnostic);
 
     const Case = struct { call: TestText.Call, message: []const u8 };
-    var cases: [11]Case = undefined;
+    var cases: [12]Case = undefined;
     for (&cases) |*case| case.call = named;
     cases[0].call.context.visitor = visitor;
     cases[0].message = "context.visitor: a submitted_prefetch is of an operation the server " ++
@@ -2111,6 +2216,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     cases[2].call = calls[0];
     cases[2].call.context.visitor = 0;
     cases[2].call.context.user = 0;
+    cases[2].call.context.dispatch = http.Dispatch.none;
     cases[2].message = "context.visitor: .get_thing is a request's operation, and a request " ++
         "has a visitor";
     cases[3].call = calls[1];
@@ -2135,6 +2241,8 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     cases[9].message = "route: a submitted operation has no request";
     cases[10].call.rows = named_handle.rows;
     cases[10].message = "rows: only a handle_render carries rows";
+    cases[11].call.context.dispatch = .{ .page = 1, .order = 1 };
+    cases[11].message = "context.dispatch: an order of dispatch with no visitor";
     for (cases) |case| {
         diagnostic = .{};
         try testing.expectError(error.Refused, TestText.call_check(arena, &case.call, &diagnostic));

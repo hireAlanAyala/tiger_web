@@ -8,6 +8,7 @@
 export type {
   Now,
   Random,
+  DispatchOrder,
   RouteRequest,
   RouteResult,
   PrefetchContext,

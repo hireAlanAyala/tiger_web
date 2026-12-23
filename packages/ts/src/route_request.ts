@@ -12,7 +12,7 @@ import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
 import { phaseRun } from "./ambient.ts";
-import { assert, type Random } from "./types.ts";
+import { assert, type DispatchOrder, type Random } from "./types.ts";
 
 export interface RouteEntry {
   method: string;
@@ -36,6 +36,7 @@ export type RouteFunction = (request: {
   visitor: string | null;
   user: string | null;
   random: Random;
+  dispatch: DispatchOrder | null;
 }) => RouteOutcome | null | undefined;
 
 /** The operation's context a CALL carries (answer.ts,
@@ -46,6 +47,8 @@ export interface RequestContext {
   visitor: string | null;
   user: string | null;
   random: Random;
+  /** The order of dispatch (types.ts, `DispatchOrder`), or null. */
+  dispatch: DispatchOrder | null;
 }
 
 /** Method names by wire value. Order is http.Method's (method_vectors.json). */
@@ -91,7 +94,7 @@ export function runRoute(
   try {
     outcome = phaseRun("route", routeFn, {
       method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
-      random: context.random,
+      random: context.random, dispatch: context.dispatch,
     });
   } catch (e: any) {
     const error = new Error(`[route] .${entry.operation}: ${e?.message ?? e}`);

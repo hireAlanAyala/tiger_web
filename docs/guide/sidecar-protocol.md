@@ -302,10 +302,10 @@ text in the next, so every value carries its own tag.
 
 ## Function-Specific Payloads
 
-### The operation's context: its time, who is asking, its seed
+### The operation's context: its time, who is asking, its seed, its order of dispatch
 
 The args of every CALL of an operation (`route_prefetch`,
-`handle_render`, `submitted_prefetch`) begin with its context, 72 bytes
+`handle_render`, `submitted_prefetch`) begin with its context, 92 bytes
 (`operation_context_size`):
 
 ```
@@ -313,6 +313,8 @@ The args of every CALL of an operation (`route_prefetch`,
 [visitor: 16 bytes LE]        — the browser's id; 0 for a submitted operation or a cron's run
 [user: 16 bytes LE]           — the user signed in; 0 for nobody (always 0 when visitor is)
 [seed: 32 bytes]              — the operation's randomness; never all zeros
+[dispatch_page: 16 bytes LE]  — the page that called; 0 for none
+[dispatch_order: u32 BE]      — the call's place among the page's calls, from 1; 0 for none
 ```
 
 The server reads its clock once a tick and an operation takes that
@@ -361,6 +363,18 @@ adapter must implement it exactly and pass
 (`src/framework/handler_random.zig`,
 `docs/internal/decision-handler-random.md`). A seed of all zeros is
 refused as a failure. Worker CALLs carry none.
+
+`dispatch_page` and `dispatch_order` are the order of dispatch (protocol
+20): a request whose `Kissly-Request` header is `<page> <order>` (the
+page as 32 lowercase hex digits, never zero; the order in decimal, 1 to
+4,294,967,295, no leading zero) carries them in every CALL; a header
+written any other way, or sent twice, makes the request invalid HTTP.
+Both are 0 for a request without the header, a submitted operation, a
+cron's run and a live page rendered again. The adapter gives every
+function of the operation `dispatch` (`req.dispatch`, `ctx.dispatch`):
+`{ page, order }`, the page as 32 lowercase hex digits, or null for 0.
+An adapter refuses as a failure a page without an order or an order
+without a page, and either with visitor 0.
 
 ### handle_render CALL args
 
@@ -791,9 +805,9 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 19 | Sent in READY; the server refuses any other |
+| `protocol_version` | 20 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
-| `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and submitted_prefetch |
+| `operation_context_size` | 92 | The operation's time, visitor, user, seed and order of dispatch that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
 | `pipeline_slots_max` | 8 (default) | Request SHM slot count |
 | `max_in_flight_workers` | 16 | Worker SHM slot count |

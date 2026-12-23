@@ -459,6 +459,8 @@ pub const SimSidecar = struct {
         user: u128,
         /// The operation's seed (`handler_random.zig`).
         seed: [32]u8,
+        /// The order of dispatch the CALL stated (`http.Dispatch`).
+        dispatch: http.Dispatch,
     };
 
     pub const Function = enum { handle_render, route_prefetch, submitted_prefetch };
@@ -740,6 +742,8 @@ pub const SimSidecar = struct {
         const request = !cron and !submitted;
         assert((context.visitor != 0) == request);
         if (!request) assert(context.user == 0);
+        // Pair: `Server.operation_context` states one only for a request.
+        if (!request) assert(context.dispatch.page == 0);
         if (submitted) {
             const operation: App.Operation =
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
@@ -758,6 +762,7 @@ pub const SimSidecar = struct {
                 .visitor = context.visitor,
                 .user = context.user,
                 .seed = context.seed,
+                .dispatch = context.dispatch,
             };
         }
         self.call_times_count += 1;

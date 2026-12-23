@@ -478,7 +478,8 @@ const _emptyParams: Record<string, string> = {};
 // each CALL's seed before any phase runs (random.ts).
 const _random = new HandlerRandom();
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, data: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
@@ -489,7 +490,8 @@ const _writeDb = { execute: dbExecute };
 const _noItems: readonly RenderItem[] = Object.freeze([]);
 
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", data: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  status: "", data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
@@ -516,6 +518,7 @@ function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uin
     _random.seedSet(read.seed);
     const context: RequestContext = {
       now: read.now, visitor: read.visitor, user: read.user, random: _random,
+      dispatch: read.dispatch,
     };
     const rest = args.subarray(operation_context_size);
     switch (funcIndex) {
@@ -660,6 +663,7 @@ function prefetchResult(
     visitor: context.visitor,
     user: context.user,
     random: context.random,
+    dispatch: context.dispatch,
   };
   let captured: PrefetchCapture;
   try {
@@ -851,7 +855,7 @@ function dispatchHandleRender(
 
   const ctx = _handleCtx;
   ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.data = body;
-  ctx.visitor = context.visitor; ctx.user = context.user;
+  ctx.visitor = context.visitor; ctx.user = context.user; ctx.dispatch = context.dispatch;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run and a submitted operation have no visitor: no page.
   return handleRender(requestId, opName, entry, ctx, browser, startTime, t0);
@@ -920,7 +924,7 @@ function dispatchSubmittedPrefetch(
   assert(typeof prefetch === "function", `${opName} has a prefetch`);
   const prefetchCtx = {
     operation: opName, id, data: body,
-    now: context.now, visitor: null, user: null, random: context.random,
+    now: context.now, visitor: null, user: null, random: context.random, dispatch: null,
   };
   let captured: PrefetchCapture;
   try {
@@ -1005,7 +1009,7 @@ function handleRender(
     assert(typeof renderFn === "function", `${opName} has a render`);
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
-    rc.visitor = ctx.visitor; rc.user = ctx.user;
+    rc.visitor = ctx.visitor; rc.user = ctx.user; rc.dispatch = ctx.dispatch;
     rc.data = body; rc.prefetched = prefetched;
     let returned: unknown;
     try {

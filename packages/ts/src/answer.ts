@@ -22,7 +22,7 @@ import {
 } from "./protocol_generated.ts";
 import type { RenderItem } from "./items.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
-import { assert } from "./types.ts";
+import { assert, type DispatchOrder } from "./types.ts";
 import { random_seed_size } from "./random.ts";
 import type { Dispatch } from "./worker.ts";
 import type { CapturedQuery } from "./prefetch_capture.ts";
@@ -483,7 +483,8 @@ function statementEncode(
 /// The operation's context, which the args of every CALL of an
 /// operation begin with (src/framework/protocol.zig,
 /// `operation_context_size`): [now_ms: u64 BE][visitor: 16 LE]
-/// [user: 16 LE][seed: 32], the same in every CALL of one operation.
+/// [user: 16 LE][seed: 32][dispatch page: 16 LE][dispatch order: u32 BE],
+/// the same in every CALL of one operation.
 ///
 /// `now`: milliseconds since the Unix epoch, what `Date.now()` returns,
 /// given to each phase as `now`. `visitor` and `user`: who is asking,
@@ -494,22 +495,31 @@ function statementEncode(
 /// `seed`: the operation's randomness, 32 bytes, from which `random`
 /// draws (random.ts); a view of the args, to be copied before they are
 /// reused.
+/// `dispatch`: the order of dispatch a call from the browser's engine
+/// stated (protocol 20): the page that called, as 32 lowercase hex
+/// characters, and the call's place among its calls, from 1; null when
+/// there is none (a navigation, a form, a cron's run, a submitted
+/// operation, a live page rendered again).
 ///
 /// Throws, failing the CALL, when the args are too short to hold it,
 /// the time is zero or past what a number holds exactly (2^53 ms, the
-/// year 287,396), a user comes with no visitor, or the seed is all
-/// zeros: the server sends none of them, and a context read wrongly is
+/// year 287,396), a user comes with no visitor, the seed is all zeros,
+/// a page of dispatch comes without an order or an order without a
+/// page, or an order of dispatch with no visitor: the server sends none of them, and a context read wrongly is
 /// worse than none.
 export interface OperationContext {
   now: number;
   visitor: string | null;
   user: string | null;
   seed: Uint8Array;
+  dispatch: DispatchOrder | null;
 }
 
-// The seed ends the context: time (8), visitor and user (16 each), seed.
-assert(8 + 16 + 16 + random_seed_size === operation_context_size,
-  "the operation's context is its time, visitor, user and seed");
+// Time (8), visitor and user (16 each), seed, then the order of
+// dispatch: its page (16) and order (4).
+assert(8 + 16 + 16 + random_seed_size + 16 + 4 === operation_context_size,
+  "the operation's context is its time, visitor, user, seed and order of dispatch");
+const contextDispatchAt = 8 + 16 + 16 + random_seed_size;
 
 export function operationContextRead(args: Uint8Array): OperationContext {
   if (args.length < operation_context_size) {
@@ -530,7 +540,16 @@ export function operationContextRead(args: Uint8Array): OperationContext {
   if (seed.every((byte) => byte === 0)) {
     throw new Error("a CALL's seed is all zeros: no operation's");
   }
-  return { now: Number(nowMs), visitor, user, seed };
+  const page = idRead(args, contextDispatchAt);
+  const order = dv.getUint32(contextDispatchAt + 16, false);
+  if ((page === null) !== (order === 0)) {
+    throw new Error(`a CALL's order of dispatch is page ${page} and order ${order}: both or neither`);
+  }
+  if (page !== null && visitor === null) {
+    throw new Error("a CALL states an order of dispatch with no visitor");
+  }
+  const dispatch = page === null ? null : Object.freeze({ page, order });
+  return { now: Number(nowMs), visitor, user, seed, dispatch };
 }
 
 const hexDigits: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));

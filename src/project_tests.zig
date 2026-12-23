@@ -259,7 +259,9 @@ const clock_item_source =
     \\export function render(ctx: RenderContext): string {
     \\  const clock = ctx.prefetched.clock as { now: number };
     \\  const due = (ctx.prefetched.due as { name: string }[]).map((item) => item.name);
-    \\  return `<p>prefetch=${clock.now} render=${ctx.now} due=${due.join(",")}</p>`;
+    \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
+    \\  const times = `prefetch=${clock.now} render=${ctx.now}`;
+    \\  return `<p>${times} due=${due.join(",")} dispatch=${order}</p>`;
     \\}
     \\
 ;
@@ -275,7 +277,8 @@ const clock_back_source =
     \\// [route] .clock_back
     \\// match GET /clock-back
     \\export function route(req: RouteRequest): RouteResult | null {
-    \\  return { id: "0".repeat(32), data: { at: req.now } };
+    \\  const order = req.dispatch ? req.dispatch.order : 0;
+    \\  return { id: "0".repeat(32), data: { at: req.now, order } };
     \\}
     \\
     \\// [prefetch] .clock_back
@@ -291,7 +294,9 @@ const clock_back_source =
     \\// [render] .clock_back
     \\export function render(ctx: RenderContext): string {
     \\  const back = ctx.prefetched.back as { before: number };
-    \\  return `<p>route=${ctx.data.at} before=${back.before} render=${ctx.now}</p>`;
+    \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
+    \\  const times = `route=${ctx.data.at} before=${back.before} render=${ctx.now}`;
+    \\  return `<p>${times} routed=${ctx.data.order} dispatch=${order}</p>`;
     \\}
     \\
 ;
@@ -1855,7 +1860,7 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     const prefetch_ms = try number_after(clock.body, "prefetch=");
     try std.testing.expectEqual(prefetch_ms, try number_after(clock.body, "render="));
     try expect_time_near(prefetch_ms, before_ms, after_ms);
-    try std.testing.expect(std.mem.indexOf(u8, clock.body, "due=1000<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clock.body, "due=1000 dispatch=none<") != null);
 
     const written = try dev.request(.GET, "/find?q=clock-", null);
     try written.expect_ok();
@@ -1878,6 +1883,28 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     try std.testing.expectEqual(route_ms, try number_after(back.body, "render="));
     try std.testing.expectEqual(route_ms - 86_400_000, try number_after(back.body, "before="));
     try expect_time_near(route_ms, before_back_ms, after_back_ms);
+    try std.testing.expect(std.mem.indexOf(u8, back.body, "routed=0 dispatch=none<") != null);
+
+    // A call from a page: its order of dispatch reaches every phase, on
+    // one trip and on two.
+    const page_hex = "0123456789abcdef0123456789abcdef";
+    const stated = [_]std.http.Header{.{ .name = "Kissly-Request", .value = page_hex ++ " 42" }};
+    const clock_called = try dev.request_headers(
+        .POST,
+        "/clock",
+        "{\"id\":\"" ++ "c10d" ++ "0" ** 28 ++ "\"}",
+        &stated,
+    );
+    try clock_called.expect_ok();
+    const clock_expected = "dispatch=" ++ page_hex ++ "/42<";
+    try std.testing.expect(std.mem.indexOf(u8, clock_called.body, clock_expected) != null);
+    const back_called = try dev.request_headers(.GET, "/clock-back", null, &stated);
+    try back_called.expect_ok();
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        back_called.body,
+        "routed=42 dispatch=" ++ page_hex ++ "/42<",
+    ) != null);
 }
 
 /// The decimal number after `label` in a page.
@@ -4334,6 +4361,17 @@ pub const ProjectServer = struct {
         path: []const u8,
         payload: ?[]const u8,
     ) !Response {
+        return dev.request_headers(method, path, payload, &.{});
+    }
+
+    /// As `request`, with `headers` sent beside the client's own.
+    pub fn request_headers(
+        dev: *const ProjectServer,
+        method: std.http.Method,
+        path: []const u8,
+        payload: ?[]const u8,
+        headers: []const std.http.Header,
+    ) !Response {
         assert(dev.port != 0);
         assert(path.len > 0);
         assert(path[0] == '/');
@@ -4348,6 +4386,7 @@ pub const ProjectServer = struct {
             .location = .{ .url = url },
             .method = method,
             .payload = payload,
+            .extra_headers = headers,
             .response_storage = .{ .dynamic = &body },
         });
         return .{ .status = result.status, .body = body.items };
