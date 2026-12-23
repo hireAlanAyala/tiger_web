@@ -218,7 +218,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
                     var pos = sse.encode_headers(send_buf, set_cookie);
                     pos += kissly.event_write(send_buf[pos..], stamp_value, list);
                     assert(pos <= answer_size);
-                    return .{ .offset = 0, .len = @intCast(pos), .keep_alive = false };
+                    return .{ .offset = 0, .len = @intCast(pos), .after = .close };
                 },
                 .engine_document => {
                     const live = App.is_live(slot.sidecar.operation);
@@ -289,7 +289,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             };
             var pos = sse.encode_headers(&conn.send_buf, set_cookie);
             pos += kissly.event_write(conn.send_buf[pos..], stamp_value, &list);
-            return .{ .offset = 0, .len = @intCast(pos), .keep_alive = false };
+            return .{ .offset = 0, .len = @intCast(pos), .after = .close };
         }
 
         /// Answer the engine's call on `conn` with one of its notices
@@ -315,8 +315,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
                 null,
                 null,
             );
-            conn.keep_alive = false;
-            server.respond(conn, 0, len);
+            server.respond(conn, 0, len, .close);
         }
     };
 }

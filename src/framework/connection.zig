@@ -188,8 +188,10 @@ pub fn ConnectionType(
         // Used to shift leftover bytes for keep-alive pipelining.
         request_consumed: u32,
 
-        // Whether the client wants keep-alive (HTTP/1.1 default) or close (HTTP/1.0 default).
-        keep_alive: bool,
+        /// What the response being sent asks of the connection
+        /// (`set_response`): its own wish, read with the request's
+        /// (`closes_after_response`). Of no meaning outside `.sending`.
+        response_after: http_response.After,
 
         /// The request read, parsed once (`try_parse_request`): which
         /// client it is, what it asks, its order of dispatch. Held from
@@ -243,7 +245,7 @@ pub fn ConnectionType(
                 .send_pos = 0,
                 .send_completion = .{},
                 .request_consumed = 0,
-                .keep_alive = true,
+                .response_after = .close,
                 .request = null,
                 .ending_chunk_pending = false,
                 .identity = null,
@@ -450,7 +452,6 @@ pub fn ConnectionType(
                     assert(conn.request == null);
                     conn.request = http.Request.of(&parsed, engine_built);
                     conn.request_consumed = parsed.total_len;
-                    conn.keep_alive = parsed.keep_alive;
                     conn.state = .ready;
                 },
                 .incomplete => {},
@@ -480,11 +481,34 @@ pub fn ConnectionType(
         /// TB pattern: don't wait for tick to flush — send now. What
         /// became of it within this call is the result (`Responded`):
         /// no callback is called from here.
-        pub fn set_response(conn: *Connection, offset: u32, len: u32) Responded {
+        ///
+        /// `after` is the response's own wish for the
+        /// connection; the request has one too (`http.Request.close`).
+        /// They are combined here and nowhere else
+        /// (`closes_after_response`): the connection is closed after the
+        /// response when either asks, and a response written to be kept
+        /// is made to say `Connection: close` first, so that the header
+        /// sent is what the server does.
+        pub fn set_response(
+            conn: *Connection,
+            offset: u32,
+            len: u32,
+            after: http_response.After,
+        ) Responded {
             assert(conn.state == .ready);
             assert(len > 0);
-            conn.send_start = offset;
-            conn.send_len = len;
+            conn.response_after = after;
+            const response: http_response.Response = .{
+                .offset = offset,
+                .len = len,
+                .after = after,
+            };
+            const sent = if (after == .keep and conn.closes_after_response())
+                http_response.close_instead(conn.send_buffer_own(), response)
+            else
+                response;
+            conn.send_start = sent.offset;
+            conn.send_len = sent.len;
             conn.send_pos = 0;
             conn.state = .sending;
             if (conn.send_now_all()) return conn.send_complete(.caller);
@@ -500,12 +524,30 @@ pub fn ConnectionType(
             buffer: *ResponsePool.Buffer,
             offset: u32,
             len: u32,
+            after: http_response.After,
         ) Responded {
             assert(conn.state == .ready);
             assert(conn.send_buf_large == null);
             assert(conn.response_pool.held(buffer));
             conn.send_buf_large = buffer;
-            return conn.set_response(offset, len);
+            return conn.set_response(offset, len, after);
+        }
+
+        /// Whether the connection is closed once the response being
+        /// sent is: the response asks it (an event, a failure page), or
+        /// the request did (`Connection: close`, or HTTP/1.0 without
+        /// `Connection: keep-alive`). The one place the two are
+        /// combined.
+        fn closes_after_response(conn: *const Connection) bool {
+            return conn.response_after == .close or conn.request.?.close;
+        }
+
+        /// As `send_buffer`, to write: the response's headers, before
+        /// its send starts.
+        fn send_buffer_own(conn: *Connection) []u8 {
+            assert(conn.state == .ready);
+            if (conn.send_buf_large) |buffer| return buffer;
+            return &conn.send_buf;
         }
 
         /// The buffer the response is sent from: the borrowed one, if
@@ -605,7 +647,7 @@ pub fn ConnectionType(
             // Before either branch: the next pipelined request may be
             // dispatched below, and its large page may want this one.
             conn.send_buffer_release();
-            if (!conn.keep_alive) {
+            if (conn.closes_after_response()) {
                 conn.close(told);
                 return .closed;
             }
@@ -877,7 +919,6 @@ pub fn ConnectionType(
                 },
                 .datastar => {},
             }
-            conn.keep_alive = false;
             conn.state = .refusing;
             return conn.stream_answer_send(encoded);
         }
@@ -916,7 +957,6 @@ pub fn ConnectionType(
             const end = encoded.offset + encoded.len;
             stdx.copy_disjoint(.exact, u8, conn.send_buf[end..][0..chunk.len], chunk);
             encoded.len += chunk.len;
-            conn.keep_alive = false;
             conn.state = .ending;
             _ = conn.stream_answer_send(encoded);
         }
@@ -1075,7 +1115,7 @@ pub fn ConnectionType(
             conn.recv_completion = .{};
             conn.send_completion = .{};
             conn.request_consumed = 0;
-            conn.keep_alive = true;
+            conn.response_after = .close;
             conn.request = null;
             conn.ending_chunk_pending = false;
             conn.identity = null;

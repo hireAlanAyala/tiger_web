@@ -265,6 +265,57 @@ test "requests together: two and three in one write, each answered in order" {
     }
 }
 
+/// A native page asked with `request_line_rest` after the path: its
+/// response's head, and whether the server closed the connection.
+fn native_page_connection(comptime request_line_rest: []const u8, keep: bool) !void {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    io.inject_bytes(0, "GET /products " ++ request_line_rest ++ "\r\n\r\n");
+    var head_end: ?usize = null;
+    for (0..500) |_| {
+        run_ticks(&server, &io, 1);
+        const bytes = io.clients[0].recv_buf[0..io.clients[0].recv_len];
+        head_end = std.mem.indexOf(u8, bytes, "\r\n\r\n");
+        if (head_end != null and (!keep or io.clients[0].recv_len > head_end.? + 4)) break;
+    }
+    run_ticks(&server, &io, 20);
+    const head = io.clients[0].recv_buf[0..head_end.?];
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK\r\n"));
+    const said = if (keep) "\r\nConnection: keep-alive" else "\r\nConnection: close";
+    try std.testing.expect(std.mem.indexOf(u8, head, said) != null);
+    try std.testing.expectEqual(!keep, io.clients[0].server_closed);
+}
+
+test "connection: a native page asked closed says so and closes; one not asked is kept" {
+    try native_page_connection("HTTP/1.1\r\nConnection: close", false);
+    try native_page_connection("HTTP/1.0", false);
+    try native_page_connection("HTTP/1.1", true);
+    try native_page_connection("HTTP/1.0\r\nConnection: keep-alive", true);
+}
+
 test "connection drops and reconnects — state machine survives" {
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));

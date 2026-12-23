@@ -880,8 +880,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Start the send of the answer written in the connection's
         /// buffer, and do what its end asks when it ended within the
         /// call: nothing calls the server back from inside this.
-        pub fn respond(server: *Server, conn: *Connection, offset: u32, len: u32) void {
-            server.responded(conn, conn.set_response(offset, len));
+        /// `after`: what the response asks of the connection, close or
+        /// keep; the request's own wish is the connection's to add.
+        pub fn respond(
+            server: *Server,
+            conn: *Connection,
+            offset: u32,
+            len: u32,
+            after: http_response.After,
+        ) void {
+            server.responded(conn, conn.set_response(offset, len, after));
         }
 
         /// What a response sent within the call that started it left
@@ -3186,8 +3194,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(server.commit_dispatch_entered);
                     server.commit_dispatch_completed = true;
                     server.pipeline_reset(slot);
-                    conn.keep_alive = response.keep_alive;
-                    server.respond(conn, response.offset, response.len);
+                    server.respond(conn, response.offset, response.len, response.after);
                     return;
                 },
                 .navigation, .datastar => {},
@@ -3220,8 +3227,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // at once (the connection closed, or its next request
             // found) finds no slot that names the connection.
             server.pipeline_reset(slot);
-            conn.keep_alive = commit_result.response.keep_alive;
-            server.respond(conn, commit_result.response.offset, commit_result.response.len);
+            const response = commit_result.response;
+            server.respond(conn, response.offset, response.len, response.after);
         }
 
         /// Null when the handle answer is accepted; otherwise what its
@@ -4054,12 +4061,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
-            conn.keep_alive = response.keep_alive;
             if (buffer) |large| {
-                const result = conn.set_response_large(large, response.offset, response.len);
-                server.responded(conn, result);
+                server.responded(conn, conn.set_response_large(
+                    large,
+                    response.offset,
+                    response.len,
+                    response.after,
+                ));
             } else {
-                server.respond(conn, response.offset, response.len);
+                server.respond(conn, response.offset, response.len, response.after);
             }
             return false;
         }
@@ -4612,8 +4622,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .navigation, .datastar => {},
             }
             const resp = unmapped_response(conn);
-            conn.keep_alive = false;
-            server.respond(conn, resp.offset, resp.len);
+            server.respond(conn, resp.offset, resp.len, .close);
         }
 
         /// Write a short error response for requests that parsed as valid HTTP
@@ -4671,8 +4680,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 reference,
             );
             assert(len > 0);
-            conn.keep_alive = false;
-            server.respond(conn, 0, len);
+            server.respond(conn, 0, len, .close);
         }
 
         /// The session change a slot's handle answered, for the page

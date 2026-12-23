@@ -835,7 +835,7 @@ pub fn encode_response(
         }
         return .{
             .status = status,
-            .response = .{ .offset = 0, .len = @intCast(pos), .keep_alive = false },
+            .response = .{ .offset = 0, .len = @intCast(pos), .after = .close },
         };
     } else {
         // If `html` was already rendered directly into `send_buf` at

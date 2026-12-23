@@ -324,8 +324,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     failure_page.write(&conn.send_buf, .failed, client == .datastar, null, null),
             };
             assert(len > 0);
-            conn.keep_alive = false;
-            server.respond(conn, 0, len);
+            server.respond(conn, 0, len, .close);
         }
 
         /// A CALL was sent for the slot: its number in the operation,

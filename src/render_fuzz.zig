@@ -20,7 +20,7 @@
 //!     full-page path right-aligns headers into the reserved prefix
 //!     so they abut the body, see http_response.backfill_headers.)
 //!   - For Datastar responses: offset is zero (SSE writes from the
-//!     start of the buffer), `keep_alive == false`, and the wire
+//!     start of the buffer), `after == .close`, and the wire
 //!     begins with the HTTP status line. The event, read back as the
 //!     browser reads it (`sse.read_event_value`), is the page with each
 //!     line break (CR LF, CR or LF) as LF, and its size is the one this
@@ -273,7 +273,7 @@ fn assert_datastar_response(
 ) void {
     // SSE writes from offset 0 (Connection: close, no header reserve).
     assert(result.response.offset == 0);
-    assert(!result.response.keep_alive);
+    assert(result.response.after == .close);
     assert(starts_with(wire, "HTTP/1.1 200 OK"));
     // Header terminator must exist — otherwise the client never sees
     // a header block end and assert_no_header_injection silently

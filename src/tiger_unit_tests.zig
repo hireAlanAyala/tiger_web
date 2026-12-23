@@ -72,6 +72,7 @@ comptime {
     _ = @import("framework/handler_dispatch_test.zig");
     _ = @import("framework/handler_random.zig");
     _ = @import("framework/http.zig");
+    _ = @import("framework/http_response.zig");
     _ = @import("framework/io.zig");
     _ = @import("framework/io/test.zig");
     _ = @import("framework/iops.zig");

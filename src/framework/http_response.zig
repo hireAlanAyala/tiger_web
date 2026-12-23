@@ -15,9 +15,70 @@ pub const Response = struct {
     offset: u32,
     /// Total response length (headers + body).
     len: u32,
-    /// Whether the connection can be reused.
-    keep_alive: bool,
+    /// What the response asks of its connection once sent: its own
+    /// wish, whatever the request's (`After`).
+    after: After,
 };
+
+/// What a response asks of its connection once it is sent. A response
+/// with no Content-Length (an event) and a failure page ask it closed;
+/// a page with its length lets it be kept. The request has a wish too
+/// (`http.Request.close`): the connection combines the two, in one
+/// place (`ConnectionType.set_response`), and a response written to be
+/// kept that will be closed is made to say so (`close_instead`).
+pub const After = enum { keep, close };
+
+const header_connection = "\r\nConnection: ";
+const header_keep_alive = "keep-alive";
+const header_close = "close";
+
+/// The response `backfill_headers` wrote into `send_buf`, saying
+/// `Connection: close` in place of `Connection: keep-alive`: for a
+/// request that asked its connection closed, so that the header says
+/// what the server does. The headers before the value move five bytes
+/// towards the body; nothing after it moves. Where the value is, is
+/// `backfill_headers`' layout: the status line, the content type and
+/// the Content-Length's digits, none of them searched for.
+pub fn close_instead(send_buf: []u8, response: Response) Response {
+    assert(response.after == .keep);
+    comptime assert(header_keep_alive.len > header_close.len);
+    const shift = header_keep_alive.len - header_close.len;
+    const digits_at = response.offset + backfill_status_line.len +
+        backfill_content_type.len + backfill_length_prefix.len;
+    var value_at: usize = digits_at;
+    while (send_buf[value_at] >= '0' and send_buf[value_at] <= '9') value_at += 1;
+    assert(value_at > digits_at);
+    assert(value_at <= digits_at + 10);
+    // Pair: `backfill_headers` wrote the header here.
+    assert(stdx.equal_bytes(
+        [header_connection.len]u8,
+        send_buf[value_at..][0..header_connection.len],
+        header_connection[0..header_connection.len],
+    ));
+    value_at += header_connection.len;
+    assert(stdx.equal_bytes(
+        [header_keep_alive.len]u8,
+        send_buf[value_at..][0..header_keep_alive.len],
+        header_keep_alive[0..header_keep_alive.len],
+    ));
+    stdx.copy_right(
+        .exact,
+        u8,
+        send_buf[response.offset + shift .. value_at + shift],
+        send_buf[response.offset..value_at],
+    );
+    stdx.copy_disjoint(
+        .exact,
+        u8,
+        send_buf[value_at + shift ..][0..header_close.len],
+        header_close,
+    );
+    return .{
+        .offset = @intCast(response.offset + shift),
+        .len = @intCast(response.len - shift),
+        .after = .close,
+    };
+}
 
 /// Reserve space for HTTP headers so we can backfill Content-Length.
 /// "HTTP/1.1 200 OK\r\n" (17) +
@@ -330,15 +391,15 @@ pub fn backfill_headers(
     var hdr_buf: [header_reserve]u8 = undefined;
     var pos: usize = 0;
 
-    const status_line = "HTTP/1.1 200 OK\r\n";
+    const status_line = backfill_status_line;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..status_line.len], status_line);
     pos += status_line.len;
 
-    const content_type = "Content-Type: text/html; charset=utf-8\r\n";
+    const content_type = backfill_content_type;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..content_type.len], content_type);
     pos += content_type.len;
 
-    const cl_prefix = "Content-Length: ";
+    const cl_prefix = backfill_length_prefix;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..cl_prefix.len], cl_prefix);
     pos += cl_prefix.len;
 
@@ -347,7 +408,7 @@ pub fn backfill_headers(
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..cl_str.len], cl_str);
     pos += cl_str.len;
 
-    const conn_cache = "\r\nConnection: keep-alive\r\n" ++
+    const conn_cache = header_connection ++ header_keep_alive ++ "\r\n" ++
         "Cache-Control: no-cache\r\n";
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..conn_cache.len], conn_cache);
     pos += conn_cache.len;
@@ -378,9 +439,15 @@ pub fn backfill_headers(
     return .{
         .offset = @intCast(start),
         .len = @intCast(pos + body_len),
-        .keep_alive = true,
+        .after = .keep,
     };
 }
+
+// What `backfill_headers` writes before the Content-Length's digits:
+// `close_instead` finds the `Connection` header by them.
+const backfill_status_line = "HTTP/1.1 200 OK\r\n";
+const backfill_content_type = "Content-Type: text/html; charset=utf-8\r\n";
+const backfill_length_prefix = "Content-Length: ";
 
 /// Formatted Set-Cookie header value.
 pub const CookieHeader = struct {
@@ -431,4 +498,54 @@ pub fn format_cookie_header(
     assert(hdr.len == auth.set_cookie_header_max);
     result.len = @intCast(hdr.len);
     return result;
+}
+
+test "close_instead: a kept response says close, and nothing else of it changes" {
+    // Every length of Content-Length's digits, with and without the
+    // cookie and the policy: the response `close_instead` leaves is the
+    // one `backfill_headers` wrote, its `keep-alive` read as `close`.
+    const allocator = std.testing.allocator;
+    const buffer = try allocator.alloc(u8, http.response_large_max);
+    defer allocator.free(buffer);
+
+    const expected = try allocator.alloc(u8, http.response_large_max);
+    defer allocator.free(expected);
+
+    var cookie: [auth.set_cookie_header_max]u8 = undefined;
+    @memset(&cookie, 'c');
+    const body_most = http.response_large_max - header_reserve;
+    const body_lens = [_]usize{ 0, 9, 10, 99, 100, 12_345, body_most };
+    for (body_lens) |body_len| {
+        for ([_]bool{ false, true }) |with_cookie| {
+            for ([_]bool{ false, true }) |policy| {
+                for (buffer[header_reserve..][0..body_len], 0..) |*byte, index| {
+                    byte.* = @truncate(index);
+                }
+                const kept = backfill_headers(
+                    buffer,
+                    body_len,
+                    if (with_cookie) &cookie else null,
+                    policy,
+                );
+                try std.testing.expectEqual(After.keep, kept.after);
+                const kept_bytes = buffer[kept.offset..][0..kept.len];
+                const keep_text = header_connection ++ header_keep_alive ++ "\r\n";
+                const close_text = header_connection ++ header_close ++ "\r\n";
+                const keeps = std.mem.count(u8, kept_bytes, keep_text);
+                try std.testing.expectEqual(@as(usize, 1), keeps);
+                const expected_len = std.mem.replacementSize(u8, kept_bytes, keep_text, close_text);
+                _ = std.mem.replace(u8, kept_bytes, keep_text, close_text, expected);
+
+                const closed = close_instead(buffer, kept);
+                try std.testing.expectEqual(After.close, closed.after);
+                try std.testing.expectEqual(expected_len, closed.len);
+                try std.testing.expectEqual(kept.offset + kept.len, closed.offset + closed.len);
+                try std.testing.expectEqualSlices(
+                    u8,
+                    expected[0..expected_len],
+                    buffer[closed.offset..][0..closed.len],
+                );
+            }
+        }
+    }
 }

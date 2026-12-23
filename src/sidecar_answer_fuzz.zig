@@ -227,7 +227,24 @@ pub const Headers = struct {
     /// `Kissly-Stream: 1`, sent with or without `Kissly-Request`
     /// (meaningless without it).
     stream: bool,
+    /// `Connection`: not sent, `close` or `keep-alive`.
+    connection: ConnectionAsk = .unstated,
 };
+
+/// What a request's `Connection` header says, if it has one.
+pub const ConnectionAsk = enum { unstated, close, keep_alive };
+
+/// Whether the request asks its connection closed after its answer, as
+/// the server must read it, written here from the rule: its
+/// `Connection` header when it has one, else its version (HTTP/1.0
+/// closes, HTTP/1.1 keeps).
+fn close_asked_model(headers: Headers, http_1_0: bool) bool {
+    return switch (headers.connection) {
+        .close => true,
+        .keep_alive => false,
+        .unstated => http_1_0,
+    };
+}
 
 /// `Kissly-Build`: the server's, another (another value, or the
 /// server's in capitals, a shape no build has), or none.
@@ -939,8 +956,11 @@ const Request = struct {
     /// Its visitor holds its places, and no stream of its key: refused
     /// for no place, before any CALL (`stream_room_refused`).
     room_refused: bool = false,
-    /// HTTP/1.0: answered once, never a stream, the connection closed.
+    /// HTTP/1.0: answered once, never a stream.
     http_1_0: bool = false,
+    /// It asks its connection closed after its answer
+    /// (`close_asked_model`).
+    close_asked: bool = false,
     /// The first chunk of its stream response, with the head: the bytes
     /// the stream client drops when it keeps the stream.
     stream_consumed: u32 = 0,
@@ -1075,6 +1095,10 @@ const Stats = struct {
     /// server could not read, and requests of the operation with a Zig
     /// handler answered with its page.
     http_1_0: u64 = 0,
+    /// Documents sent with `Connection: close` because their request
+    /// asked it, and those kept.
+    documents_closed: u64 = 0,
+    documents_kept: u64 = 0,
     cross_site: u64 = 0,
     invalid: u64 = 0,
     native: u64 = 0,
@@ -1305,7 +1329,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "streams_server_ended={d} streams_replaced={d} streams_ended_session={d} " ++
         "streams_ended_failing={d} streams_ended_lifetime={d} heartbeats={d} " ++
         "stream_notices={d} http_1_0={d} cross_site={d} invalid={d} native={d} " ++
-        "parked={d} large_exhausted={d} pipelines={d} pipelined={d}", .{
+        "parked={d} large_exhausted={d} pipelines={d} pipelined={d} " ++
+        "documents_closed={d} documents_kept={d}", .{
         env.stats.rerenders_sent,
         env.stats.rerenders_unchanged,
         env.stats.rerenders_failed,
@@ -1326,6 +1351,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.large_exhausted,
         env.stats.pipelines,
         env.stats.pipelined,
+        env.stats.documents_closed,
+        env.stats.documents_kept,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 10_000) {
@@ -1339,6 +1366,12 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.engine_events > 0);
         assert(env.stats.out_of_date > 0);
         assert(env.stats.http_1_0 > 0);
+        // Where a seed's weights send documents at all (some send only
+        // Datastar's or the engine's requests): both ways.
+        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
+            assert(env.stats.documents_closed > 0);
+            assert(env.stats.documents_kept > 0);
+        }
         assert(env.stats.cross_site > 0);
         assert(env.stats.native > 0);
         assert(env.stats.stream_notices > 0);
@@ -1817,6 +1850,7 @@ fn request_start(env: *Env, plan: ?StreamPlan) void {
         .native = plan == null and prng.chance(PRNG.ratio(1, 24)),
     };
     const request = &env.request;
+    request.close_asked = close_asked_model(headers, request.http_1_0);
     const malformed = plan == null and prng.chance(PRNG.ratio(1, 40));
     const write = request.native or kind == .one_trip_mutation or kind == .two_trip;
     const site = site_draw(prng, write);
@@ -2032,17 +2066,25 @@ fn headers_draw(env: *Env) Headers {
         } else null,
         .build = build,
         .stream = prng.chance(weights.stream),
+        // At a rate no seed's weights change, as HTTP/1.0 is.
+        .connection = switch (prng.int_inclusive(u8, 11)) {
+            0, 1 => .close,
+            2 => .keep_alive,
+            else => .unstated,
+        },
     };
 }
 
-/// The headers as a client sends them. Datastar's with `Connection:
-/// close`, as `SimIO.inject_post_datastar` sends it. A wrong build is
-/// another value, or the server's in capitals (no build of that shape).
+/// The headers as a client sends them. A wrong build is another value,
+/// or the server's in capitals (no build of that shape).
 fn headers_write(headers: Headers, buf: *[256]u8) []const u8 {
     var stream = std.io.fixedBufferStream(buf);
     const writer = stream.writer();
-    if (headers.datastar) {
-        writer.writeAll("Datastar-Request: true\r\nConnection: close\r\n") catch unreachable;
+    if (headers.datastar) writer.writeAll("Datastar-Request: true\r\n") catch unreachable;
+    switch (headers.connection) {
+        .unstated => {},
+        .close => writer.writeAll("Connection: close\r\n") catch unreachable,
+        .keep_alive => writer.writeAll("Connection: keep-alive\r\n") catch unreachable,
     }
     if (headers.kissly) |stated| {
         writer.print("Kissly-Request: {x:0>32} {d}\r\n", .{ stated.page, stated.order }) catch
@@ -2212,7 +2254,13 @@ fn request_end(env: *Env) void {
     env.request.active = false;
     const request = &env.request;
     const client = &env.io.clients[request.client];
-    if (request.close_expected) server_close_wait(env, request.client);
+    if (request.close_expected) {
+        server_close_wait(env, request.client);
+    } else if (request.stream_response == .none and request.expect != .invalid) {
+        // Kept: the server is reading its next request.
+        assert(!client.server_closed);
+        assert(client_connection(env, request.client).?.state == .receiving);
+    }
     if (request.plan) |plan| {
         // A stream ended for its key while this request's first event was
         // on its way: it was given it.
@@ -3505,14 +3553,12 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         env.stats.streams_room_refused += 1;
     }
     if (request.http_1_0) {
-        // Answered once, never as a stream. The connection is not
-        // closed after it: the server answers every page with
-        // `Connection: keep-alive` and keeps it, whatever the request's
-        // version or its own `Connection` says (reported, not modelled).
+        // Answered once, never as a stream.
         assert(request.stream_response == .none);
         env.stats.http_1_0 += 1;
     }
     if (request.stream_response != .none) return stream_response_check(env, response);
+    connection_check(env, response);
     // A stream's request that holds its place, or that was refused or
     // failed before any CALL, is told to ask again, or given its first
     // event; any other response only when no route takes it.
@@ -3590,6 +3636,36 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         // Answered in `request_poll`: no response.
         .invalid => unreachable,
         .native => native_check(env, response),
+    }
+}
+
+/// What the response says of its connection is what was asked and what
+/// the server does. A document sent with its length (a page, the
+/// engine's document; never a failure's page) is kept, unless its
+/// request asked the connection closed; every other answer closes it.
+/// It says one of the two, never both, and `request_end` holds the
+/// server to it: closed once the response is sent, or left open.
+fn connection_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    const head = response_head(env);
+    const says_close = std.mem.indexOf(u8, head, "\r\nConnection: close\r\n") != null;
+    const says_keep = std.mem.indexOf(u8, head, "\r\nConnection: keep-alive\r\n") != null;
+    assert(says_close != says_keep);
+    const document = response.failure() == null and
+        std.mem.indexOf(u8, head, "\r\nContent-Type: text/html") != null;
+    if (says_keep != (document and !request.close_asked)) {
+        std.debug.panic("sidecar answer fuzz: a response that says keep={} of its connection " ++
+            "(document={} close_asked={} http_1_0={} expect={s})", .{
+            says_keep,
+            document,
+            request.close_asked,
+            request.http_1_0,
+            @tagName(request.expect),
+        });
+    }
+    request.close_expected = says_close;
+    if (document) {
+        if (says_close) env.stats.documents_closed += 1 else env.stats.documents_kept += 1;
     }
 }
 

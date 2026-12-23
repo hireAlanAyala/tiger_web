@@ -1600,3 +1600,95 @@ test "engine stream: a replacement with bytes after its request leaves the old o
     try std.testing.expectEqual(@as(u32, 1), h.server.live.open_count());
     try expect_old_drawing(&h, client_first);
 }
+
+// =====================================================================
+// A request that asks the connection closed (HTTP/1.1 with
+// `Connection: close`, or HTTP/1.0 without `Connection: keep-alive`)
+// is answered with `Connection: close`, and the connection is closed
+// after it. One that does not is kept.
+// =====================================================================
+
+const CloseCase = enum { page, engine_document, engine_call, failure };
+const close_versions = [_][]const u8{ "HTTP/1.1\r\nConnection: close", "HTTP/1.0" };
+
+/// Send `case` asked closed by `version`, or kept alive when `version`
+/// is plain HTTP/1.1, and return its head and body; `closed`: whether
+/// the server closed the connection after it.
+fn close_case_run(
+    h: *TestHarness,
+    comptime case: CloseCase,
+    comptime version: []const u8,
+) !struct { response: SimIO.HttpResponse, closed: bool } {
+    h.connect_sidecar();
+    h.connect_http();
+    var body_buf: [128]u8 = undefined;
+    const body = h.post_body(&body_buf);
+    var request_buf: [1024]u8 = undefined;
+    const request = switch (case) {
+        .engine_document => "GET " ++ login_path ++ " " ++ version ++ "\r\n\r\n",
+        .page, .failure => try std.fmt.bufPrint(&request_buf, "POST /products " ++ version ++
+            "\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }),
+        .engine_call => try std.fmt.bufPrint(&request_buf, "POST /products " ++ version ++
+            "\r\n" ++ call_headers ++ "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body }),
+    };
+    if (case == .failure) h.sidecar.handle_fails = true;
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    for (0..64) |_| h.tick_all();
+    switch (case) {
+        .page => try std.testing.expect(response.failure() == null),
+        .engine_document => try std.testing.expect(
+            std.mem.indexOf(u8, response.body, "kissly-answer") != null,
+        ),
+        .engine_call => try std.testing.expect(std.mem.startsWith(u8, response.body, "event: ")),
+        .failure => try std.testing.expect(response.failure() != null),
+    }
+    return .{ .response = response, .closed = h.io.clients[TestHarness.http_slot].server_closed };
+}
+
+fn close_asked_check(comptime case: CloseCase, comptime version: []const u8) !void {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const result = try close_case_run(&h, case, version);
+    try std.testing.expect(head_has(&h, "\r\nConnection: close\r\n"));
+    try std.testing.expect(!head_has(&h, "keep-alive"));
+    try std.testing.expect(result.closed);
+}
+
+fn close_not_asked_check(comptime case: CloseCase) !void {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const result = try close_case_run(&h, case, "HTTP/1.1");
+    // A full page and a document are kept; an event and the failure
+    // page close, as before.
+    const kept = case == .page or case == .engine_document;
+    try std.testing.expectEqual(kept, head_has(&h, "\r\nConnection: keep-alive\r\n"));
+    try std.testing.expectEqual(!kept, head_has(&h, "\r\nConnection: close\r\n"));
+    try std.testing.expectEqual(!kept, result.closed);
+}
+
+test "connection: a request that asks its connection closed is answered so, and closed" {
+    // Each case in a function of its own: a harness is too large for
+    // several in one frame.
+    inline for (comptime std.enums.values(CloseCase)) |case| {
+        inline for (close_versions) |version| try close_asked_check(case, version);
+    }
+}
+
+test "connection: a request that asks nothing of HTTP/1.1 keeps its connection for a page" {
+    inline for (comptime std.enums.values(CloseCase)) |case| try close_not_asked_check(case);
+}
+
+test "connection: HTTP/1.0 asking keep-alive keeps its connection for a page" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const result = try close_case_run(&h, .page, "HTTP/1.0\r\nConnection: keep-alive");
+    try std.testing.expect(head_has(&h, "\r\nConnection: keep-alive\r\n"));
+    try std.testing.expect(!result.closed);
+}
