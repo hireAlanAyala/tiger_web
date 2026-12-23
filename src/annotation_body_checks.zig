@@ -699,6 +699,10 @@ pub fn operation_uses_check(
         const text = content[token.start..token.end];
         const use: PrimitiveUse = if (text[0] == '`') use: {
             if (!template_calls(text, primitive_operation)) continue;
+            // Outside a worker's body the text is a page's: its script
+            // and handlers call the browser's `operation`
+            // (`client_build.zig` reads those calls).
+            if (!in_phase_body(file, annotations, .worker, token.start)) continue;
             break :use .in_template;
         } else use: {
             if (!std.mem.eql(u8, text, primitive_operation)) continue;

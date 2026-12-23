@@ -8,12 +8,23 @@
 //! imports it), so a recorded call replays the same. An edit under `dev`
 //! is rewritten again.
 //!
+//! And one page end to end (`docs/plans/client-travel.md`), on the built
+//! server with the real sidecar: a read whose page has a signals script,
+//! a handler and two `{{ }}`, and the write it calls. First by plain
+//! HTTP: the document (the markers, the appended answer script, the
+//! policy header, the engine's script element), the engine's file at the
+//! address the page names (its digest the address's, its bytes what
+//! `packages/client/bundle.js` joins from the same table), the engine's
+//! call and its `kissly` event. Then the same page in a real browser
+//! (`packages/client/test/project_page.js`): no browser is a failure.
+//!
 //! In a file of its own (`project_tests.zig` is near the size past which
 //! a file is split), imported by that file: it uses its helpers, and so
 //! is in its binary.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
 
@@ -151,4 +162,294 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
         });
         try project_tests.replay_expect(replay, 1, &.{"(changed)\n"}, &.{});
     }
+}
+
+const tally_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+    \\import { esc, html, signals, value } from "tigerweb-node";
+    \\
+    \\const hex32 = /^[0-9a-f]{32}$/;
+    \\
+    \\// [route] .show_tally
+    \\// match GET /tally
+    \\export function route(_req: RouteRequest): RouteResult | null {
+    \\  return {};
+    \\}
+    \\
+    \\// [prefetch] .show_tally
+    \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { tally: db.query("SELECT count(*) AS total FROM items") };
+    \\}
+    \\
+    \\// [handle] .show_tally
+    \\export function handle(_ctx: HandleContext): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .show_tally
+    \\export function render(ctx: RenderContext): string {
+    \\  const total = Number(ctx.prefetched.tally.total);
+    \\  return `<!DOCTYPE html><html><head><title>Tally</title></head><body>
+    \\<script type="kissly">sig total = ${value(total)};
+    \\sig state = "idle";
+    \\async function add(name) {
+    \\  state = "sending";
+    \\  await operation.add_tally(null, { id: crypto.randomUUID().replaceAll("-", ""), name });
+    \\  state = "answered";
+    \\}</script>
+    \\<p id="last">Nothing added yet.</p>
+    \\<button id="add" onclick="add('pear')">Add ({{total}} so far, {{state}})</button>
+    \\</body></html>`;
+    \\}
+    \\
+    \\// [route] .add_tally
+    \\// match POST /tally/add
+    \\export function add_route(req: RouteRequest): RouteResult | null {
+    \\  const parsed = JSON.parse(req.body || "{}");
+    \\  const name = String(parsed.name || "");
+    \\  const id = String(parsed.id || "");
+    \\  if (!name || !hex32.test(id)) return null;
+    \\  return { id, data: { name } };
+    \\}
+    \\
+    \\// [prefetch] .add_tally
+    \\export function add_prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+    \\  return { tally: db.query("SELECT count(*) AS total FROM items") };
+    \\}
+    \\
+    \\// [handle] .add_tally
+    \\export function add_handle(ctx: HandleContext, db: WriteDb): string {
+    \\  db.execute("INSERT INTO items (id, name) VALUES (?1, ?2)", ctx.id, ctx.data.name)
+    \\    .expectRows(1);
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .add_tally
+    \\export function add_render(ctx: RenderContext) {
+    \\  return [
+    \\    html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`),
+    \\    signals({ total: Number(ctx.prefetched.tally.total) + 1 }),
+    \\  ];
+    \\}
+    \\
+;
+
+/// A response as the server sent it: its headers, and its body by its
+/// stated length, or up to the server's close when it states none (an
+/// event stream).
+const Exchange = struct {
+    head: []const u8,
+    body: []const u8,
+
+    fn header(response: Exchange, comptime name: []const u8) ?[]const u8 {
+        const start = (std.mem.indexOf(u8, response.head, "\r\n" ++ name ++ ": ") orelse
+            return null) + name.len + 4;
+        const end = std.mem.indexOfScalarPos(u8, response.head, start, '\r').?;
+        return response.head[start..end];
+    }
+};
+
+const exchange_size_max = 1024 * 1024;
+
+fn http_exchange(shell: *Shell, port: u16, request: []const u8) !Exchange {
+    assert(port != 0);
+    const socket = try std.net.tcpConnectToAddress(
+        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port),
+    );
+    defer socket.close();
+
+    // A response that does not come fails the test; it does not hang it.
+    const timeout: std.posix.timeval = .{ .sec = 20, .usec = 0 };
+    try std.posix.setsockopt(
+        socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&timeout),
+    );
+    try socket.writeAll(request);
+    const buffer = try shell.arena.allocator().alloc(u8, exchange_size_max);
+    var received: usize = 0;
+    var wanted: usize = buffer.len;
+    var head_end: usize = 0;
+    while (received < wanted) {
+        const count = try socket.read(buffer[received..wanted]);
+        if (count == 0) break;
+        received += count;
+        if (head_end != 0) continue;
+        head_end = (std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n") orelse continue) + 4;
+        const response: Exchange = .{ .head = buffer[0..head_end], .body = "" };
+        if (std.mem.startsWith(u8, request, "HEAD ")) {
+            wanted = head_end;
+        } else if (response.header("Content-Length")) |length| {
+            wanted = head_end + try std.fmt.parseInt(usize, length, 10);
+        }
+        if (wanted > buffer.len) return error.TestUnexpectedResult;
+    }
+    if (head_end == 0 or received == buffer.len) return error.TestUnexpectedResult;
+    return .{ .head = buffer[0..head_end], .body = buffer[head_end..received] };
+}
+
+fn expect_holds(text: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, text, part) != null) return;
+    std.debug.print("not found: {s}\nin: {s}\n", .{ part, text });
+    return error.TestExpectedEqual;
+}
+
+test "scaffolded project: one page of the client's end to end, by HTTP and in a browser" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_tests.project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = "src/tally.ts", .data = tally_source });
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try project_tests.toolchain_cache(shell));
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
+    }
+    const arena = shell.arena.allocator();
+
+    // The engine's file as the build wrote it: the bytes
+    // `packages/client/bundle.js` joins from the same table in node,
+    // which the engine's own tests run on.
+    const engine = try dir.readFileAlloc(arena, "tigerweb/kissly.generated.js", 1 << 20);
+    try shell.exec("node packages/client/bundle.js {table} {output}", .{
+        .table = try shell.fmt("{s}/tigerweb/project.generated.js", .{project}),
+        .output = try shell.fmt("{s}/bundled.js", .{project}),
+    });
+    const bundled = try dir.readFileAlloc(arena, "bundled.js", 1 << 20);
+    try std.testing.expect(std.mem.eql(u8, engine, bundled));
+
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(engine, &hash, .{});
+    const build = std.fmt.bytesToHex(hash[0..16].*, .lower);
+    const address = try shell.fmt("/kissly-{s}.js", .{&build});
+
+    const socket_path = try shell.fmt("/tmp/tigerweb-page-{d}.sock", .{std.os.linux.getpid()});
+    defer std.fs.cwd().deleteFile(socket_path) catch {};
+
+    var server = try ProjectServer.start_built(shell, project, socket_path, 0);
+    defer server.stop();
+
+    const port = server.port;
+    defer project_tests.shared_memory_remove(shell, port);
+
+    try server.wait_until_body(.GET, "/tally", "Nothing added yet.");
+
+    // The document: the build's markers where the handler and the
+    // bindings were written, the engine's script element at the address
+    // of its digest, the policy, and the answer script after the page.
+    const page = try http_exchange(
+        shell,
+        port,
+        "GET /tally HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    try std.testing.expectEqualStrings(
+        "script-src 'self'; object-src 'none'; base-uri 'none'",
+        page.header("Content-Security-Policy").?,
+    );
+    try expect_holds(
+        page.body,
+        try shell.fmt("<head><script src={s}></script><title>", .{address}),
+    );
+    try expect_holds(
+        page.body,
+        "<script type=\"kissly\">sig total = 0;\nsig state = \"idle\";",
+    );
+    try expect_holds(
+        page.body,
+        "<button id=\"add\" data-k-h-click=\"0\">Add (<!--k:0--><!--/k--> " ++
+            "so far, <!--k:1-->idle<!--/k-->)</button>",
+    );
+    try expect_holds(page.body, try shell.fmt(
+        "</body></html><script type=\"kissly-answer\">\nat {s} ",
+        .{&build},
+    ));
+    try std.testing.expect(std.mem.endsWith(u8, page.body, "\n</script>"));
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "onclick=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "{{") == null);
+
+    // The engine's file, at the address the page names: the bytes the
+    // address's digest is of, cached for good, nobody's.
+    const file = try http_exchange(shell, port, try shell.fmt(
+        "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        .{address},
+    ));
+    try std.testing.expect(std.mem.startsWith(u8, file.head, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.eql(u8, engine, file.body));
+    try std.testing.expectEqualStrings(
+        "text/javascript; charset=utf-8",
+        file.header("Content-Type").?,
+    );
+    try std.testing.expectEqualStrings(
+        "public, max-age=31536000, immutable",
+        file.header("Cache-Control").?,
+    );
+    try std.testing.expectEqualStrings(
+        try shell.fmt("{d}", .{engine.len}),
+        file.header("Content-Length").?,
+    );
+    try std.testing.expect(file.header("Set-Cookie") == null);
+
+    const head = try http_exchange(shell, port, try shell.fmt(
+        "HEAD {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        .{address},
+    ));
+    try std.testing.expectEqualStrings(
+        try shell.fmt("{d}", .{engine.len}),
+        head.header("Content-Length").?,
+    );
+    try std.testing.expectEqual(@as(usize, 0), head.body.len);
+
+    // Another build's address is no file's: what any unmapped address
+    // gets.
+    const other = try http_exchange(
+        shell,
+        port,
+        "GET /kissly-00000000000000000000000000000000.js HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    try std.testing.expectEqualStrings("text/plain", other.header("Content-Type").?);
+    try std.testing.expect(other.header("Cache-Control") == null);
+
+    // The engine's call, as the engine sends it: one `kissly` event,
+    // stamped with the build, the render's items in order.
+    const body = "{\"id\":\"" ++ "a" ** 32 ++ "\",\"name\":\"pear\"}";
+    const call_format = "POST /tally/add HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+        "Content-Type: application/json\r\nContent-Length: {d}\r\n" ++
+        "Kissly-Request: 0123456789abcdef0123456789abcdef {d}\r\nKissly-Build: {s}\r\n" ++
+        "Connection: close\r\n\r\n{s}";
+    const call = try http_exchange(shell, port, try shell.fmt(call_format, .{
+        body.len, 1, &build, body,
+    }));
+    try std.testing.expectEqualStrings("text/event-stream", call.header("Content-Type").?);
+    try expect_holds(call.body, try shell.fmt("event: kissly\ndata: at {s} ", .{&build}));
+    try expect_holds(call.body, "\ndata: html <p id=\"last\">Added pear.</p>\n" ++
+        "data: signals {\"total\":1}\n\n");
+
+    // A page of another build is told so, and nothing is written.
+    const stale_body = "{\"id\":\"" ++ "b" ** 32 ++ "\",\"name\":\"plum\"}";
+    const stale = try http_exchange(shell, port, try shell.fmt(call_format, .{
+        stale_body.len, 2, "0" ** 32, stale_body,
+    }));
+    try expect_holds(stale.body, "This page is out of date.");
+    try server.wait_until_body(.GET, "/tally", "sig total = 1;");
+
+    // The same page in a real browser, against this server.
+    try shell.exec("node packages/client/test/project_page.js {base}", .{
+        .base = try shell.fmt("http://127.0.0.1:{d}", .{port}),
+    });
+    try server.wait_until_body(.GET, "/tally", "sig total = 3;");
 }

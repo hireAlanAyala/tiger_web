@@ -91,6 +91,7 @@ const Binding = annotation_binding.Binding;
 // mistake, written once at the end (`build_diagnostic.zig`).
 const diagnostic = @import("build_diagnostic.zig");
 const annotation_client = @import("annotation_client.zig");
+const annotation_files = @import("annotation_files.zig");
 pub const Diagnostics = diagnostic.List;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Kind = diagnostic.Kind;
@@ -2480,6 +2481,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             };
             if (result.output.active) run_dir = client_options.run_dir;
         }
+        // The files the server serves, written beside the project file,
+        // which embeds them (`annotation_files.zig`).
+        var served_text: []const u8 = "";
+        if (client) |result| {
+            const served = try annotation_files.built(allocator, result);
+            try annotation_files.write(std.fs.path.dirname(out_path) orelse ".", served);
+            served_text = try annotation_files.project_text(
+                allocator,
+                annotations.items,
+                registry.items,
+                served,
+            );
+        }
         try generated_write(
             allocator,
             out_path,
@@ -2491,6 +2505,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             op_statuses.items,
             opts.body_max,
             run_dir,
+            served_text,
         );
         try stdout.print("Project: {s}\n", .{out_path});
         try stdout.print("Manifest: {s}\n", .{manifest_path.?});
@@ -4965,21 +4980,27 @@ fn generated_write(
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
     run_dir: ?[]const u8,
+    /// The project file's text for the files the server serves
+    /// (`annotation_files.project_text`); empty when there is none.
+    served_text: []const u8,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
     const out_dir = std.fs.path.dirname(project_zig_path) orelse ".";
-    const project_text = try project_zig_text(
-        arena,
-        annotations,
-        registry,
-        targets,
-        statuses,
-        body_max,
-        out_dir,
-    );
+    const project_text = try std.mem.concat(arena, u8, &.{
+        try project_zig_text(
+            arena,
+            annotations,
+            registry,
+            targets,
+            statuses,
+            body_max,
+            out_dir,
+        ),
+        served_text,
+    });
     const manifest = try annotation_client.manifest_run_add(
         arena,
         try manifest_text(arena, annotations, targets, op_statuses, body_max),

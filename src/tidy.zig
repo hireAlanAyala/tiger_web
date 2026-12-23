@@ -1485,6 +1485,9 @@ const DeadFilesDetector = struct {
             "sim_sidecar.zig",
             // The root of the sidecar simulation's project module.
             "sim_sidecar_project.zig",
+            // The root of the module that holds the browser engine's
+            // sources (packages/client/), named by build.zig.
+            "kissly_engine_sources.zig",
             "fuzz_tests.zig",
             "integration_tests.zig",
             "project_tests.zig",

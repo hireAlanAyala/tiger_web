@@ -36,6 +36,7 @@ const literals_reader = @import("client_literals.zig");
 const markup = @import("client_markup.zig");
 const sql = @import("annotation_sql.zig");
 const body_checks = @import("annotation_body_checks.zig");
+const client_engine = @import("client_engine.zig");
 
 const Span = diagnostic.Span;
 const Kind = diagnostic.Kind;
@@ -77,7 +78,7 @@ pub const Output = struct {
     /// joined with. Empty when not active.
     table: []const u8,
     /// The engine's file, the bytes served at `/kissly-<digest>.js`:
-    /// null until the engine is joined (`engine_file`).
+    /// null when not active.
     engine: ?[]const u8,
     /// The digest the engine's script element names, 32 hex.
     digest: [32]u8,
@@ -91,16 +92,12 @@ pub fn engine_tag(arena: std.mem.Allocator, digest: [32]u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "<script src=/kissly-{s}.js></script>", .{&digest});
 }
 
-/// The seam where the engine's bytes go: the engine of
-/// `packages/client/` joined with the table into the one file a browser
-/// loads (`packages/client/bundle.js` does it in node today). Null
-/// until that join is built into the tool; the digest is then the
-/// table's, which changes exactly when the compiled pieces or the
+/// The engine's bytes: the engine of `packages/client/` joined with the
+/// table into the one file a browser loads (`client_engine.zig`). Its
+/// digest changes exactly when the engine, the compiled pieces or the
 /// routes do.
 pub fn engine_file(arena: std.mem.Allocator, table: []const u8) !?[]const u8 {
-    _ = arena;
-    _ = table;
-    return null;
+    return try client_engine.join(arena, table);
 }
 
 /// What a handler is wrapped in to be read as JavaScript: the function

@@ -385,10 +385,10 @@ pub fn is_live(operation: Operation) bool {
 /// document. Zero and none when the project declares neither: every
 /// request is answered as before the engine.
 ///
-/// The seam the build fills: `tiger-web build` is to write both into the
-/// project file, from the engine's file it generates and the pages it
-/// rewrote (step 2 of the plan). Until it does, the project of the
-/// sidecar simulation declares them (`src/sim_sidecar_project.zig`).
+/// `tiger-web build` writes both into the project file of a project
+/// that writes the client's syntax, from the engine's file it joins
+/// (`annotation_files.zig`); the project of the sidecar simulation
+/// declares its own (`src/sim_sidecar_project.zig`).
 pub const engine_build: u128 = if (@hasDecl(project, "engine_build")) project.engine_build else 0;
 pub const engine_pages: [live_operations.len]bool = if (@hasDecl(project, "engine_pages"))
     project.engine_pages

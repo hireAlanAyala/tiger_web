@@ -1,0 +1,82 @@
+// One page of a real project, in a real browser: headless Chromium over
+// the DevTools protocol (chromium.js) against a project's own built
+// server, with its real sidecar. Nothing here stands in for anything:
+// the page is the build's rewrite of a handler's markup, the engine is
+// the file the build joined and the server serves from its binary, and
+// the call's answer is the server's.
+//
+//   node packages/client/test/project_page.js <base url>
+//
+// Run by `zig build test-project` (src/project_tests_client.zig), which
+// builds the project, starts its server and gives its address. The page
+// is that test's `/tally`: a signals script, a handler, two `{{ }}`, and
+// a call of a write operation whose render sends markup and a signal.
+// No browser: the run fails, naming where it looked.
+import { launch } from './chromium.js'
+
+if (process.argv.length !== 3) {
+  console.error('usage: node packages/client/test/project_page.js <base url>')
+  process.exit(2)
+}
+const base = process.argv[2]
+const { browser, cdp, js, logs, close } = await launch()
+console.log(`browser: ${browser}`)
+
+const results = []
+function check(name, actual, expected) {
+  const pass = JSON.stringify(actual) === JSON.stringify(expected)
+  results.push({ name, pass })
+  console.log(`${pass ? 'pass' : 'FAIL'}  ${name}${pass ? '' : `\n      expected ${JSON.stringify(expected)}\n      actual   ${JSON.stringify(actual)}`}`)
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function until(expression, what, ms = 8000) {
+  for (let t = 0; t < ms; t += 15) {
+    try { if (await js(expression)) return } catch {}
+    await sleep(15)
+  }
+  throw new Error(`timed out waiting for ${what}\n${logs.slice(-8).join('\n')}`)
+}
+
+// Before any script of the page: the policy's violations.
+await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+  window.__violations = [];
+  document.addEventListener('securitypolicyviolation', (e) => window.__violations.push({ directive: e.effectiveDirective, blocked: e.blockedURI, sample: e.sample }), true);
+` })
+const button = () => js(`document.getElementById('add').textContent`)
+const last = () => js(`document.getElementById('last').textContent`)
+
+try {
+  await cdp('Page.navigate', { url: base + '/tally' })
+  await until(`document.readyState === 'complete' && document.getElementById('add') !== null && !document.getElementById('add').textContent.includes('( so far')`, 'the page and its first fill')
+  const src = await js(`document.querySelector('script[src^="/kissly-"]').getAttribute('src')`)
+  check('the page names the engine\'s file by its digest', /^\/kissly-[0-9a-f]{32}\.js$/.test(src), true)
+  check('the document carries its answer in one inert script', await js(`document.querySelectorAll('script[type="kissly-answer"]').length`), 1)
+  const before = await button()
+  const shown = /^Add \((\d+) so far, idle\)$/.exec(before)
+  check('the bindings show the signals\' first values: the server\'s through `value`, and a literal', shown !== null, true)
+  const total = shown === null ? 0 : Number(shown[1])
+  check('before the call, the markup is the page\'s own', await last(), 'Nothing added yet.')
+
+  await js(`document.getElementById('add').click()`)
+  await until(`document.getElementById('add').textContent.includes('answered')`, 'the handler\'s code after its await')
+  check('the click ran the handler, its call reached the server, and the answer\'s markup is on the page', await last(), 'Added pear.')
+  check('the answer\'s signal is applied, and the call\'s promise resolved: the code after `await` ran', await button(), `Add (${total + 1} so far, answered)`)
+
+  await js(`document.getElementById('add').click()`)
+  await until(`document.getElementById('add').textContent.includes('${total + 2} so far, answered')`, 'a second call')
+  check('a second call counts on', await button(), `Add (${total + 2} so far, answered)`)
+
+  await cdp('Page.reload')
+  await until(`document.readyState === 'complete' && document.getElementById('add') !== null && /\\d so far, idle/.test(document.getElementById('add').textContent)`, 'the page again')
+  check('the page asked for again shows what the calls wrote', await button(), `Add (${total + 2} so far, idle)`)
+
+  check('no policy violation: the page, the engine\'s file, the handler, the call and its answer', await js('window.__violations'), [])
+  check('nothing in the console', logs.filter((line) => /error|EXCEPTION|violat/i.test(line)), [])
+} catch (error) {
+  results.push({ name: 'the run', pass: false })
+  console.log(`FAIL  the run stopped: ${error.stack ?? error}`)
+}
+await close()
+const failed = results.filter((r) => !r.pass)
+console.log(`${results.length} checks: ${results.length - failed.length} passed, ${failed.length} failed`)
+process.exit(failed.length === 0 && results.length > 0 ? 0 : 1)

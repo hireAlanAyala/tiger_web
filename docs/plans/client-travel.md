@@ -439,6 +439,28 @@ step 6 removes it.
    literal and compiled; the rewrite and the copy that runs; the
    refusals of `client-light-state.md`; the engine's file generated,
    digested and embedded; a project's listed files.
+   The engine's file, built: `src/client_engine.zig` joins the
+   engine's modules, compiled into the tool, with the project's table,
+   in `packages/client/bundle.js`'s form byte for byte (the engine's
+   own tests still join with bundle.js in node; `test-project`
+   compares the two). The build writes it to
+   `tigerweb/kissly.generated.js` and the project file embeds it
+   (`src/annotation_files.zig`); the server serves it from its binary
+   (`framework/server_files.zig`, `connection_files.zig`). Chosen in
+   building it, where this document is silent:
+   - `engine_pages` is every operation with a GET route that a
+     sidecar renders: the build puts the engine's script element after
+     every `<head>` of a project that writes the client's syntax, so
+     every page of it loads the engine.
+   - The table holds each piece's place (`// path:line:column`), so an
+     edit that moves a piece changes the engine's file, its digest and
+     the project file: `dev` compiles the server again for it.
+   - A request for a file is answered before it is anyone's: no
+     cross-site check, no visitor, no cookie. A HEAD is a GET that
+     wants no body, for a file and for nothing else.
+   - A page's script calls `operation.<name>(...)` inside a template
+     literal: the build's rule against `operation` in a template now
+     holds in a `[worker]`'s body only.
 3. **The engine**, the arrival rules as one pure function with its
    model and fuzzer, and tests in a real browser. The gate fails
    where no browser is found; it does not skip. Built:
@@ -479,8 +501,9 @@ step 6 removes it.
      `engine_build` (the digest of the engine's file, which is served
      at `/kissly-<build>.js`) and `engine_pages` (by operation, whether
      a navigation's answer is the engine's document); `src/app.zig`
-     reads both, zero and none when absent. Until the build writes
-     them, the sidecar simulation's project declares them. A page of
+     reads both, zero and none when absent. The build writes them
+     (step 2, "The engine's file"); the sidecar simulation's project
+     declares its own. A page of
      the engine is a sidecar's GET operation; a Zig handler still
      answers an engine's call, its page an event of one html item
      (Open 4).

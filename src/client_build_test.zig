@@ -175,12 +175,14 @@ test "client_build: the engine's address is the digest of what it serves, in eve
         });
         try testing.expectEqual(@as(u32, 0), list.errors_total);
         try client_build.table_check(output.table);
-        // Until the engine is joined (`engine_file`), what is served
-        // is the table: the digest is its.
-        try testing.expect(output.engine == null);
+        // What is served is the engine's file, the engine joined with
+        // the table: the digest is its.
+        const engine = output.engine.?;
+        try testing.expect(std.mem.indexOf(u8, engine, "\n// ./project.generated.js\n") != null);
+        try testing.expect(engine.len > output.table.len);
         var expected: [32]u8 = undefined;
         var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(output.table, &hash, .{});
+        std.crypto.hash.sha2.Sha256.hash(engine, &hash, .{});
         expected = std.fmt.bytesToHex(hash[0..16].*, .lower);
         try testing.expectEqualStrings(&expected, &output.digest);
         const tag = try client_build.engine_tag(arena.allocator(), output.digest);

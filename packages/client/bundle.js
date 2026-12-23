@@ -7,6 +7,12 @@
 //
 //   node packages/client/bundle.js <project.generated.js> <output.js>
 //
+// `tiger-web build` joins the same modules in the same form without node
+// (src/client_engine.zig), and `zig build test-project` compares the two
+// byte for byte on a real project's table. This file is what the engine's
+// own tests join with, where no build tool is at hand: a change to the
+// form or the list here is a change there.
+//
 // Prints the output's size, raw and gzipped. The modules are written in a
 // small subset of module syntax, which this reads and refuses past:
 //   import { a, b } from './x.js'      import * as x from './x.js'
