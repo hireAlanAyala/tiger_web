@@ -504,7 +504,7 @@ step 6 removes it.
      renders) is sent the terminating chunk after any send in progress;
      one whose send is overdue is cut without it.
    - A request of a stream's key replaces it only when its open will
-     be taken (`live.zig`, `open_admits`: not paused, the session the
+     be taken (`live.zig`, `open_decide`: not paused, the session the
      same, a free place, the old one not counted for its visitor);
      refused, the old stream is kept and the request is told why.
    - Taken, the two are a pair (`replaces`, `replaced_by`): the old

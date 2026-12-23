@@ -897,6 +897,55 @@ test "engine stream: a second request of the key while the first waits for its p
     try std.testing.expectEqual(@as(u32, 1), h.server.live.open_count());
 }
 
+test "engine stream: a request of its key that is refused leaves the one waiting before it" {
+    // A request waits for its first page, to replace the stream of its
+    // key. A third of the key, refused (its cookie crossed a session
+    // change), ends nothing: the one that waits is still the page's.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Visitor 1 signs out; its stream opens with the cookie it has now.
+    h.prepare_next_request();
+    h.sidecar.session = .sign_out;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.session = .none;
+    h.io.cookie = cookie_of(1, 0);
+    try engine_stream_open(&h, client_first, page_hex);
+    h.sidecar.hang_visitor = 1;
+    try replacement_send(&h, client_first + 1);
+    for (0..ticks_max) |_| {
+        if (h.sidecar.hang_calls == 1) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    h.sidecar.hang_visitor = null;
+    const old = stream_of(&h, client_first);
+    const waiting = h.server.live.streams.entries[old].replaced_by.?;
+    // The third, with the cookie from before the sign-out: refused.
+    h.io.cookie = cookie_of(1, 1);
+    try client_connect(&h, client_first + 2);
+    const mark = marks.check("stream: a request of its key pending, ended");
+    h.io.inject_get_with_headers(client_first + 2, collection_path, stream_headers(page_hex));
+    try wait_closed(&h, client_first + 2);
+    try mark.expect_not_hit();
+    var buf: [1024]u8 = undefined;
+    const chunks = try chunks_of(received(&h, client_first + 2), &buf);
+    try std.testing.expect(chunks.ended);
+    try std.testing.expect(std.mem.startsWith(u8, chunks.data, "retry: "));
+    // The one that waits still does, the old stream's pair.
+    const entries = &h.server.live.streams.entries;
+    try std.testing.expect(entries[waiting].state == .open);
+    try std.testing.expectEqual(@as(?u8, old), entries[waiting].replaces);
+    try std.testing.expectEqual(@as(?u8, waiting), entries[old].replaced_by);
+    try std.testing.expectEqual(.streaming, connection_of(&h, client_first).?.state);
+    try std.testing.expect(connection_of(&h, client_first + 1) != null);
+    try std.testing.expect(!h.io.clients[client_first + 1].server_closed);
+}
+
 test "engine stream: a replacement at the visitor's limit is not refused for it" {
     var h: TestHarness = undefined;
     try h.init();

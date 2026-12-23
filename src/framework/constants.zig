@@ -413,15 +413,33 @@ comptime {
 /// (measured: 64 streams at 5 ms a render took 64% of the sidecar
 /// before that rule). What a stream request past it gets: no place,
 /// refused before any handler runs, told to retry later
-/// (`live_retry_*`). Who checks: `Streams.open`.
+/// (`live_retry_*`). Who checks: `Streams.open_decide`.
 pub const live_streams_max: u8 = 64;
 
 /// The most streams one visitor may hold. Why 4: a browser opens at
 /// most 6 connections to a host, and 2 are left for the page's own
 /// requests, so a visitor's streams can never starve its own page.
 /// What a fifth gets: refused as for no place. Who checks:
-/// `Streams.open`.
+/// `Streams.open_decide`.
+///
+/// A stream being replaced by a request of its key is not counted: it
+/// keeps its place until its replacement's first page is sent
+/// (`live.Streams.open_decide`), so that a page is never without its
+/// stream. That does not open the browser's limit: the engine aborts
+/// the old request before it sends the new one, so the browser holds
+/// one connection a key, and it is the server alone that still holds
+/// the old one. Nor is it without bound: each stream being replaced
+/// has one replacement, which is counted, so a visitor holds at most
+/// `live_streams_per_visitor_open_max` open streams, and holds the
+/// extra ones no longer than a request may take
+/// (`request_deadline_ticks`): its replacement is given its page, or
+/// fails, or is ended, within that.
 pub const live_streams_per_visitor_max: u8 = 4;
+
+/// The most open streams one visitor holds: those counted toward
+/// `live_streams_per_visitor_max`, and one being replaced for each.
+/// Who checks: `live.Streams.invariants`.
+pub const live_streams_per_visitor_open_max: u8 = 2 * live_streams_per_visitor_max;
 
 /// The least time between the end of one render of a stream and the
 /// start of its next. What it bounds: how often one stream's page is
@@ -483,7 +501,7 @@ pub const live_rerender_failures_max: u32 = 8;
 /// 30 s, a hang costs at most a sixth of the time, and less with each
 /// doubling; 10 minutes is a stream's lifetime, the longest a reader
 /// is kept waiting for any change. Who checks: `Streams.next` and
-/// `Streams.open`.
+/// `Streams.open_decide`.
 pub const live_pause_min_ms: u32 = 30_000;
 pub const live_pause_max_ms: u32 = 600_000;
 
@@ -508,7 +526,7 @@ pub const live_send_max_ms: u32 = 30_000;
 /// arrives within a round trip or two; 5 s is far past that, and short
 /// enough that the list stays small. Beyond it a copied cookie still
 /// opens a stream, as it can make any request
-/// (`decision-sessions.md`). Who checks: `Streams.open`.
+/// (`decision-sessions.md`). Who checks: `Streams.open_decide`.
 pub const live_session_window_ms: u32 = 5_000;
 
 /// The most session changes the list for `live_session_window_ms`
@@ -571,7 +589,7 @@ pub const live_heartbeat_ms: u32 = 30_000;
 /// sooner, so asking again sooner is mostly refused again. Why at most
 /// 60 s: past a minute, a page that should be live reads as stale. What
 /// the count covers past the window: `live_refusal_bucket_ms`. Who
-/// computes it: `Streams.open`; the browser is told it in `retry: N`.
+/// computes it: `Streams.open_commit`; the browser is told it in `retry: N`.
 pub const live_refusal_window_ms: u32 = 5_000;
 pub const live_retry_per_refusal_ms: u32 = 50;
 pub const live_retry_min_ms: u32 = 5_000;
@@ -648,6 +666,7 @@ comptime {
     assert(live_streams_max <= 64);
     assert(live_streams_per_visitor_max >= 1);
     assert(live_streams_per_visitor_max <= live_streams_max);
+    assert(live_streams_per_visitor_open_max <= live_streams_max);
     // Every duration is a whole number of ticks.
     assert(live_render_gap_ticks * tick_ms == live_render_gap_ms);
     assert(live_backoff_min_ticks * tick_ms == live_backoff_min_ms);

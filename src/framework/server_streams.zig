@@ -224,47 +224,56 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             // refused, or never given its page, leaves the page its
             // stream.
             var replacing: ?u8 = null;
+            // A request of the key that is itself waiting for its first
+            // page is the client's no longer once this one is admitted,
+            // and this one replaces the stream it would have.
+            var ending: ?u8 = null;
+            const entries = &server_streams.streams.entries;
             if (server_streams.key_held(connections, conn, operation)) |held| {
-                const entries = &server_streams.streams.entries;
-                // A request of the key that is itself waiting for its first
-                // page is the client's no longer: it ends now, and this one
-                // replaces the stream it would have.
-                // Copied out before `end` changes the entry it was read from.
-                var target: ?u8 = null;
+                replacing = held;
                 if (!entries[held].rendered) {
-                    if (entries[held].replaces) |older| target = older;
-                }
-                if (target) |older| {
-                    log.mark.debug("stream: a request of its key pending, ended stream={d}", .{
-                        held,
-                    });
-                    server_streams.end(connections, held, tick);
-                    assert(entries[older].replaced_by == null);
-                }
-                const replaced = target orelse held;
-                if (server_streams.streams.open_admits(
-                    tick,
-                    identity.visitor,
-                    identity.user,
-                    operation,
-                    replaced,
-                )) {
-                    replacing = replaced;
-                } else {
-                    log.mark.debug("stream: a request of its key refused, kept stream={d}", .{
-                        replaced,
-                    });
+                    if (entries[held].replaces) |older| {
+                        replacing = older;
+                        ending = held;
+                    }
                 }
             }
-            const opened = server_streams.streams.open(
+            // Decided first, with nothing changed: only a request that
+            // is admitted ends the one waiting before it.
+            const decision = server_streams.streams.open_decide(
                 tick,
+                identity.visitor,
+                identity.user,
+                operation,
+                replacing,
+                ending,
+            );
+            switch (decision) {
+                .admit => if (ending) |pending| {
+                    log.mark.debug("stream: a request of its key pending, ended stream={d}", .{
+                        pending,
+                    });
+                    server_streams.end(connections, pending, tick);
+                    assert(entries[replacing.?].replaced_by == null);
+                    ending = null;
+                },
+                .paused, .session, .room => if (replacing) |kept| {
+                    log.mark.debug("stream: a request of its key refused, kept stream={d}", .{
+                        kept,
+                    });
+                },
+            }
+            const opened = server_streams.streams.open_commit(
+                tick,
+                decision,
                 identity.visitor,
                 identity.user,
                 operation,
                 random,
                 replacing,
+                ending,
             );
-            if (replacing != null) assert(opened == .stream);
+            assert((decision == .admit) == (opened == .stream));
             switch (opened) {
                 .stream => |stream| {
                     place.* = .{ .held = stream };
@@ -579,7 +588,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         /// A session change committed for `visitor`, who has `user` now
         /// (zero after a sign-out): its streams end, and for
         /// `live_session_window_ms` a stream request of it whose cookie
-        /// names another user is refused (`Streams.open`).
+        /// names another user is refused (`Streams.open_decide`).
         pub fn visitor_end(
             server_streams: *ServerStreams,
             connections: []Connection,

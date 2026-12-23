@@ -305,7 +305,7 @@ pub const stream_end_ticks_max = constants.live_refusal_hold_ticks + 100;
 
 /// A kept stream's lifetime, counted from when it was kept: it opened at
 /// most a request's ticks before, and lives its lifetime spread by
-/// `live_spread_percent` either way (`Streams.open`).
+/// `live_spread_percent` either way (`Streams.open_decide`).
 pub const stream_lifetime_min_ticks = constants.live_lifetime_ticks *
     (100 - constants.live_spread_percent) / 100 - request_ticks_max;
 pub const stream_lifetime_max_ticks = constants.live_lifetime_ticks *
