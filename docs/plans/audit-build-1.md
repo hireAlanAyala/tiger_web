@@ -383,3 +383,21 @@ beetle wants for these". So:
   templates as the entire client render will be rewritten."
 
 These three join step 5 of the order of building.
+
+### No warnings (2026-12-22, later)
+
+Asked whether the build's two warnings should each become an error,
+the owner: "Yes to all". So the build has errors only, as Zig has:
+
+- `sql_not_written_out` becomes the error section 2 already rules
+  (`sql_not_literal`).
+- `route_shared` becomes an error: two operations may not match the
+  same method and path. Each example's `GET /products` (list and
+  search, told apart by `?q=`) becomes one operation. The run-time
+  assertion that caught two routes both taking a request has then
+  nothing left to catch.
+- With no warning left, the warning's half of `build_diagnostic.zig`
+  (the severity, the second list, its limit) is removed.
+
+Built with section 2's rules (step 5 of the order).
+
