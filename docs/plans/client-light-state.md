@@ -591,6 +591,18 @@ Where they split:
   request (today only a CALL has one, 5 s), or the browser gives up
   while the server commits and a second press makes a second record.
 
+**Settled from the splits (2026-12-22).** Text typed while a save is
+in flight is not the framework's: an explicit `signals({ body: "" })`
+means that and nothing less, and an engine that set it aside for
+something typed since would make the render's word depend on the
+browser's history. For the guide: empty the box in the handler as the
+call is made (`operation.send_message(id, { body }); body = ''`; the
+call took its data), and choose that or the server's confirmation
+knowing what each loses. The handler's spelling: the owner, "Yes keep
+on click": native `on<event>` in the source; the server's pass turns
+it into a `data-` attribute before a browser sees it, so the policy
+has nothing to report.
+
 Found on the way, in the server: a live stream re-renders the request
 it was opened with, so a filter applied by `operation` on a live page
 is undone at the next commit; an open page after a deploy calls with
