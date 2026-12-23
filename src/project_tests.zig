@@ -2132,7 +2132,9 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
     }
 
     // The default is less than a worker's failure operation is given:
-    // the build stops, saying what to set.
+    // the build stops, saying what to set, at the first worker in order
+    // of paths (`src/stamp_item.ts` before `src/stamp_late.ts`), on
+    // every file system.
     {
         try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb_new });
         try shell.pushd(project);

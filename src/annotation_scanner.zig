@@ -1946,17 +1946,31 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         else
             scan_dir;
 
+        // The files in order of their paths, not in the order the file
+        // system lists them (which differs from one machine to another):
+        // what the build says, and where, is the same everywhere. A check
+        // that names "the first" of several (the first worker, an
+        // operation's first annotation) names the same one.
         var walker = try dir.walk(allocator);
         defer walker.deinit();
 
+        var entries = std.ArrayList([]const u8).init(allocator);
+        defer entries.deinit();
+
         while (try walker.next()) |entry| {
             if (entry.kind != .file) continue;
+            if (comment_prefix(entry.basename) == null) continue;
+            // The walker reuses its buffer: the path is copied.
+            try entries.append(try allocator.dupe(u8, entry.path));
+        }
+        std.mem.sort([]const u8, entries.items, {}, string_less);
 
-            const prefix = comment_prefix(entry.basename) orelse continue;
+        for (entries.items) |entry_path| {
+            const prefix = comment_prefix(std.fs.path.basename(entry_path)).?;
 
-            const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_name, entry.path });
+            const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_name, entry_path });
 
-            const content = dir.readFileAlloc(allocator, entry.path, 1024 * 1024) catch |err| {
+            const content = dir.readFileAlloc(allocator, entry_path, 1024 * 1024) catch |err| {
                 try stderr.print("error: cannot read '{s}': {}\n", .{ path, err });
                 errors += 1;
                 continue;
