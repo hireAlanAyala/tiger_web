@@ -4,7 +4,8 @@ The design of the path that `client-light-state.md` leaves open: what
 a render's list is on the wire, what the server does to it, what the
 browser is sent for a navigation, a call and a live event, and what
 the engine does on arrival. Written 2026-12-22 from the code as it is
-(protocol 16); the facts it rests on are cited where they bind. It
+(protocol 16; 18 since, with the keep byte and each write's rows);
+the facts it rests on are cited where they bind. It
 follows `docs/internal/decision-teapot.md`: every answer is 200, the
 page is the channel, no status reaches the developer's code.
 
@@ -25,7 +26,7 @@ ends (a call), or one event on a stream (a live page). The event is
 one server-sent event named `kissly`, so an answer is applied whole or
 not at all. The engine applies its items in order, in one step.
 
-## 1. The handle answer (sidecar to server), protocol 17
+## 1. The handle answer (sidecar to server), protocol 19
 
 Today the page is "every remaining byte" after the dispatches, with no
 length and no type (`sidecar_answer.zig`). It becomes a list:
@@ -425,7 +426,7 @@ step 6 removes it.
    (`/mnt/ssd/replaceable/kissly-light-state-experiment-5`, outside
    the repository) and the sixth (`...-experiment-6`), whose findings
    this document now holds.
-1. **Protocol 17**: the list in the handle answer, the order of
+1. **Protocol 19**: the list in the handle answer, the order of
    dispatch in the context; `html`, `js`, `signals` in the SDK; the
    server's checks and the JSON validator. Until step 5 a list with a
    `js` or `signals` item is refused on the Datastar path.
