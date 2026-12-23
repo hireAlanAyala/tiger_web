@@ -1,0 +1,547 @@
+// The engine in a real browser: headless Chromium over the DevTools
+// protocol (chromium.js), the engine as the one file bundle.js makes from
+// the stand-in's table, against the stand-in server (stand_in/server.js).
+// No browser: the run fails, naming where it looked.
+//
+//   node packages/client/test/browser_test.js [sections]
+//
+// sections: a comma-separated subset of A to K; all when none is given.
+//   A  a live operation whose render is a whole document
+//   B  rule 2: what a stream draws, nothing else touches
+//   C  rule 3: calls of one read operation answered out of order
+//   D  the items of an answer, in a document and in an event
+//   E  a cut response, no reply, and the browser's own resend
+//   F  the failure notice, an address no route takes, another build
+//   G  a stream's reopening, its sum, heartbeats, and its replacement
+//   H  the back/forward cache
+//   J  timings on 1,020 elements
+//   K  a form: a signals script's functions, a submit, bound attributes
+//   I  the policy over every page above, and the console
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { bundle } from '../bundle.js'
+import { standIn, hostile, policy } from './stand_in/server.js'
+import * as itemsPage from './stand_in/pages/items.js'
+import { launch } from './chromium.js'
+
+const sections = process.argv[2] === undefined ? null : new Set(process.argv[2].split(','))
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kissly-engine-'))
+const engineFile = path.join(scratch, 'kissly.js')
+fs.writeFileSync(engineFile, bundle(path.join(import.meta.dirname, 'stand_in', 'project.generated.js')))
+const { server, control } = standIn(engineFile)
+const ctl = control.ctl
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+const base = `http://127.0.0.1:${server.address().port}`
+const { browser, cdp, js, logs, close, on } = await launch()
+console.log(`browser: ${browser}`)
+
+const results = []
+let section = ''
+function check(name, actual, expected) {
+  const pass = JSON.stringify(actual) === JSON.stringify(expected)
+  results.push({ section, name, pass })
+  console.log(`${pass ? 'pass' : 'FAIL'}  ${section} ${name}${pass ? '' : `\n      expected ${JSON.stringify(expected)}\n      actual   ${JSON.stringify(actual)}`}`)
+}
+const note = (name, value) => console.log(`note  ${section} ${name}: ${JSON.stringify(value)}`)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function until(expression, what = expression, ms = 8000) {
+  for (let t = 0; t < ms; t += 15) {
+    try { if (await js(expression)) return } catch {}
+    await sleep(15)
+  }
+  throw new Error(`timed out waiting for ${what}\n${logs.slice(-8).join('\n')}`)
+}
+async function untilServer(fn, what, ms = 8000) {
+  for (let t = 0; t < ms; t += 15) { if (fn()) return; await sleep(15) }
+  throw new Error(`timed out waiting for ${what}`)
+}
+
+// Before any script of a page: the policy's violations, and pageshow.
+await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+  window.__violations = [];
+  document.addEventListener('securitypolicyviolation', (e) => window.__violations.push({ directive: e.effectiveDirective, blocked: e.blockedURI, sample: e.sample }), true);
+  window.__shows = [];
+  addEventListener('pageshow', (e) => window.__shows.push(e.persisted));
+  window.__promises = {};
+` })
+const bfcacheNotUsed = []
+on('Page.backForwardCacheNotUsed', (params) => bfcacheNotUsed.push(params.notRestoredExplanations.map((x) => x.reason)))
+
+const violations = []
+const consoleErrors = []
+async function harvest(where) {
+  const found = await js('window.__violations ? window.__violations.slice() : []').catch(() => [])
+  violations.push(...found.map((v) => ({ where, ...v })))
+  for (const line of logs.splice(0)) {
+    if (/kissly \(development\)/.test(line)) continue
+    if (/error|EXCEPTION|violat/i.test(line)) consoleErrors.push({ where, line })
+  }
+}
+let current = null
+async function open(url) {
+  if (current !== null) await harvest(current)
+  current = section + ' ' + url
+  await js('window.__old = true').catch(() => {})
+  await cdp('Page.navigate', { url: base + url })
+  await until('!window.__old && document.readyState !== "loading" && (!document.querySelector("script[src^=\'/kissly-\']") || (window.kissly && kissly.ready))', `page ${url}`)
+}
+let promises = 0
+async function start(expression) {
+  const n = ++promises
+  await js(`(() => { const n = ${n}; window.__promises[n] = 'pending'; try { (${expression}).then(() => { window.__promises[n] = 'resolved' }, (e) => { window.__promises[n] = 'rejected:' + e.name + ':' + (e.detail || e.message) }) } catch (e) { window.__promises[n] = 'threw:' + e.name + ':' + e.message } })()`)
+  return n
+}
+const promise = (n) => js(`window.__promises[${n}]`)
+async function settle(n, ms) { await until(`window.__promises[${n}] !== 'pending'`, `promise ${n}`, ms); return promise(n) }
+const text = (selector) => js(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? null`)
+const record = 'kissly.debug.record'
+const decisions = () => js(`${record}.decisions.length`)
+async function nextDecision(before) { await until(`${record}.decisions.length > ${before}`, 'a decision'); return js(`${record}.decisions[${before}]`) }
+const reports = () => js(`${record}.reports.map((r) => r.kind + ': ' + (typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail)))`)
+const streamOpens = (op) => ctl.log.filter((l) => l.kind === 'stream-open' && (op === undefined || l.op === op)).length
+const runs = (s) => sections === null || sections.has(s)
+const networkError = /^log\.error: Failed to load resource: net::ERR_(INCOMPLETE_CHUNKED_ENCODING|CONTENT_LENGTH_MISMATCH|EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_CLOSED)$/
+
+try {
+  if (runs('A')) await sectionA()
+  if (runs('B')) await sectionB()
+  if (runs('C')) await sectionC()
+  if (runs('D')) await sectionD()
+  if (runs('E')) await sectionE()
+  if (runs('F')) await sectionF()
+  if (runs('G')) await sectionG()
+  if (runs('H')) await sectionH()
+  if (runs('J')) await sectionJ()
+  if (runs('K')) await sectionK()
+  if (runs('I')) await sectionI()
+} catch (error) {
+  results.push({ section, name: 'the run', pass: false })
+  console.log(`FAIL  ${section} the run stopped: ${error.stack ?? error}`)
+}
+await close()
+server.close()
+const engine = fs.readFileSync(engineFile)
+fs.rmSync(scratch, { recursive: true, force: true })
+console.log(`\nengine (the stand-in's table): ${engine.length} bytes, ${zlib.gzipSync(engine, { level: 9 }).length} gzipped`)
+const failed = results.filter((r) => !r.pass)
+const bySection = {}
+for (const r of results) { bySection[r.section] ??= [0, 0]; bySection[r.section][r.pass ? 0 : 1]++ }
+console.log(`per section (passed, failed): ${JSON.stringify(bySection)}`)
+console.log(`${results.length} checks: ${results.length - failed.length} passed, ${failed.length} failed`)
+process.exit(failed.length === 0 && results.length > 0 ? 0 : 1)
+
+async function sectionA() {
+  section = 'A'
+  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  await until(`${record}.decisions.some((d) => d.reason.startsWith('the same sum'))`, 'the first event')
+  check('the first event after the navigation is skipped by its sum (it repeats the document)', await js(`${record}.decisions.map((d) => d.reason)`), ['the same sum as the last event of this stream'])
+  check('the document\'s js item ran once', await js('window.__liveRuns'), [1])
+  // What a person does to the page.
+  await js(`document.getElementById('more').open = true; document.getElementById('more2').open = true; document.getElementById('scroller').scrollTop = 200`)
+  await js(`document.getElementById('memo').focus()`); await cdp('Input.insertText', { text: 'memo text' })
+  await js(`document.getElementById('draft').focus()`); await cdp('Input.insertText', { text: 'drafted' })
+  await js(`document.getElementById('plain').focus()`); await cdp('Input.insertText', { text: 'typed text' })
+  await js(`document.getElementById('plain').setSelectionRange(3, 5)`)
+  const before = await decisions()
+  control.commit(['board'], (db) => { db.board.version++; db.board.cards.push({ id: 'c2', text: 'Second card' }) })
+  const decision = await nextDecision(before)
+  check('a live whole-document event is applied', [decision.via, decision.apply, decision.actions], ['stream', true, ['apply']])
+  await until(`document.getElementById('count').textContent === '2 cards'`, 'the new board')
+  const kept = await js(`(() => { const a = document.activeElement; return {
+    focus: a.id, selection: [a.selectionStart, a.selectionEnd], plain: document.getElementById('plain').value,
+    memo: document.getElementById('memo').value, draft: document.getElementById('draft').value, draftSignal: kissly.debug.value('draft'),
+    scroll: document.getElementById('scroller').scrollTop, cards: document.querySelectorAll('#cards li').length,
+    h1: document.getElementById('title').textContent, bodyVersion: document.body.dataset.version } })()`)
+  check('focus, the selection, typed text (plain input, bound input, textarea) and scroll are kept', kept,
+    { focus: 'plain', selection: [3, 5], plain: 'typed text', memo: 'memo text', draft: 'drafted', draftSignal: 'drafted', scroll: 200, cards: 2, h1: 'Board 2', bodyVersion: '2' })
+  check('the js item of the live render ran once more (a new answer)', await js('window.__liveRuns'), [1, 2])
+  check('a <details> the person opened is closed by the event (the copied swap copies the server\'s attributes; for the guide)', await js(`document.getElementById('more').open`), false)
+  check('a <details data-preserve-attr="open"> (the swap\'s own escape) stays open', await js(`document.getElementById('more2').open`), true)
+  const head = await js(`({ title: document.title, link: document.querySelector('link[rel=stylesheet]').getAttribute('href'), style: getComputedStyle(document.body).getPropertyValue('--style-version').trim(), headScripts: document.querySelectorAll('head script').length })`)
+  check('a whole document sets the title and leaves the rest of <head> (the stylesheet stays the first document\'s)', head, { title: 'Board (2)', link: '/style-1.css', style: '1', headScripts: 1 })
+  check('the engine\'s own failure place survives the whole-document event', await js(`document.querySelectorAll('#kissly-failure').length`), 1)
+}
+
+async function sectionB() {
+  section = 'B'
+  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  await open('/shop')
+  check('before any stream, the inventory is the page\'s', await js(`document.getElementById('inventory').dataset.drawnBy`), 'page')
+  let n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  check('a call of a live operation opens its stream; its promise resolves at the first event', await settle(n), 'resolved')
+  check('the stream\'s first event drew the inventory', await js(`document.getElementById('inventory').dataset.drawnBy ?? null`), null)
+  check('what a stream drew is known by id in the engine\'s state, not marked on the element',
+    [await js(`kissly.debug.state().owner`), await js(`[...document.getElementById('inventory').attributes].map((a) => a.name)`)],
+    [{ inventory: 'get_inventory' }, ['id', 'data-filter', 'data-version']])
+  for (const first of ['write', 'event', 'write', 'event']) {
+    control.hold((i) => i.kind === 'call' && i.op === 'buy', { once: true })
+    control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
+    const id = first === 'write' ? '1' : '2'
+    const b0 = await decisions()
+    n = await start(`kissly.operation.buy('${id}', {})`)
+    await control.waitHeld((i) => (i.kind === 'call' && i.op === 'buy') || (i.kind === 'event' && i.op === 'get_inventory'), 2)
+    const [call] = control.held((i) => i.kind === 'call' && i.op === 'buy')
+    const [event] = control.held((i) => i.kind === 'event')
+    const ordered = first === 'write' ? [call, event] : [event, call]
+    control.release(ordered[0]); await nextDecision(b0)
+    control.release(ordered[1]); await nextDecision(b0 + 1)
+    await settle(n)
+    const want = ctl.db.inventory.items.find((x) => x.id === id).qty
+    const got = await js(`({ qty: document.getElementById('qty-${id}').textContent, buyMarkup: document.querySelectorAll('[data-drawn-by=buy]').length, note: document.getElementById('buy-note').textContent, message: document.getElementById('shop-message').textContent })`)
+    check(`buy(${id}), the ${first} answered first: the page is the newest state; the write's markup inside the live part is not applied; its markup beside it and its signal are`, got,
+      { qty: String(want), buyMarkup: 0, note: `Bought ${id === '1' ? 'apple' : 'banana'}: ${want} left`, message: `Bought ${id === '1' ? 'apple' : 'banana'}` })
+  }
+  check('development says each markup it did not apply', (await reports()).filter((r) => r.startsWith('markup not applied (skip-drawn)')).length, 4)
+  n = await start(`kissly.operation.restock(null, {})`)
+  await settle(n)
+  await until(`document.getElementById('qty-1').textContent === '5'`, 'the restock event')
+  check('a call\'s markup for the element a stream drew is not applied; the stream\'s event shows the change', [await js(`document.querySelectorAll('[data-drawn-by=restock]').length`), await text('#shop-message')], [0, 'Restocked'])
+  n = await start(`kissly.operation.restyle_shop(null, { keep: false })`)
+  await settle(n)
+  check('a call\'s markup for an element that holds the live part, with no place for it: not applied', [await js(`document.getElementById('shop-main').className`), await js(`!!document.getElementById('inventory')`)], ['v1', true])
+  n = await start(`kissly.operation.restyle_shop(null, { keep: true })`)
+  await settle(n)
+  check('a call\'s markup for an element that holds the live part, with a place for it: not applied either', await js(`({ cls: document.getElementById('shop-main').className, h: document.getElementById('shop-h').textContent, rows: document.querySelectorAll('#inventory li').length, stale: document.getElementById('inventory').textContent.includes('stale') })`), { cls: 'v1', h: 'Shop', rows: 3, stale: false })
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'an' })`)
+  await settle(n)
+  check('a filter call replaces the stream; the filtered rows are drawn; the element stays the operation\'s', [await js(`[...document.querySelectorAll('#inventory li')].map((l) => l.id)`), await js(`kissly.debug.state().owner`)], [['item-2'], { inventory: 'get_inventory' }])
+  n = await start(`kissly.operation.buy('2', {})`)
+  await settle(n)
+  await until(`document.getElementById('qty-2').textContent === '${ctl.db.inventory.items[1].qty}'`, 'the filtered stream\'s event')
+  check('after the replacement a write\'s markup inside the live part is still not applied', await js(`document.querySelectorAll('[data-drawn-by=buy]').length`), 0)
+}
+
+async function sectionC() {
+  section = 'C'
+  control.reset()
+  await open('/shop')
+  const words = ['a', 'ab', 'abc']
+  for (const permutation of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const rule = control.hold((i) => i.kind === 'call' && i.op === 'search')
+    const js0 = await js('(window.__searchJs || []).length')
+    const signals0 = await js(`${record}.effects.filter((e) => e[0] === 'signals').length`)
+    const started = []
+    for (const q of words) started.push(await start(`kissly.operation.search(null, { q: '${q}' })`))
+    await control.waitHeld((i) => i.op === 'search', 3)
+    const held = control.held((i) => i.op === 'search').sort((x, y) => x.info.order - y.info.order)
+    control.unhold(rule)
+    let b0 = await decisions()
+    for (const k of permutation) { control.release(held[k]); await nextDecision(b0); b0++ }
+    const states = []
+    for (const n of started) states.push(await settle(n))
+    const expected = []
+    let newest = -1
+    for (const k of permutation) if (k > newest) { expected.push(words[k]); newest = k }
+    const got = await js(`({ q: document.getElementById('results').dataset.q, resultsFor: kissly.debug.value('resultsFor'), shown: document.getElementById('results-for').textContent,
+      js: window.__searchJs.slice(${js0}), signals: ${record}.effects.filter((e) => e[0] === 'signals').slice(${signals0}).map((e) => e[1].resultsFor) })`)
+    check(`answers in the order ${permutation.map((k) => words[k]).join(', ')}: the page is abc's; only answers not older than one applied ran their signals and js; every promise resolved`,
+      { ...got, states }, { q: 'abc', resultsFor: 'abc', shown: 'abc', js: expected, signals: expected, states: ['resolved', 'resolved', 'resolved'] })
+  }
+  // One read operation with another id, drawing the same element.
+  const rule = control.hold((i) => i.kind === 'call' && i.op === 'select_item')
+  const first = await start(`kissly.operation.select_item('1', {})`)
+  const second = await start(`kissly.operation.select_item('2', {})`)
+  await control.waitHeld((i) => i.op === 'select_item', 2)
+  const [held1, held2] = control.held((i) => i.op === 'select_item').sort((x, y) => x.info.order - y.info.order)
+  control.unhold(rule)
+  control.release(held2); await settle(second)
+  control.release(held1); await settle(first)
+  check('rule 3 is by operation, not by id: select 1 then 2, answered 2 then 1: the detail shows item 2, the one chosen last', await text('#detail'), 'Item 2')
+  // A live filter typed quickly: each call replaces the stream.
+  const rule2 = control.hold((i) => i.kind === 'first' && i.op === 'get_inventory')
+  const filters = []
+  for (const filter of ['a', 'an', 'ana']) filters.push(await start(`kissly.operation.get_inventory(null, { filter: '${filter}' })`))
+  await control.waitHeld((i) => i.kind === 'first' && i.op === 'get_inventory', 3)
+  control.unhold(rule2)
+  for (const entry of control.held((i) => i.kind === 'first').reverse()) control.release(entry)
+  const states = []
+  for (const n of filters) states.push(await settle(n))
+  check('a live filter typed quickly (a, an, ana): each call replaces the stream; the page is the last one\'s; every promise resolves (a replaced one with no answer)', [await js(`document.getElementById('inventory').dataset.filter`), states], ['ana', ['resolved', 'resolved', 'resolved']])
+}
+
+async function sectionD() {
+  section = 'D'
+  control.reset()
+  await open('/items?shape=fragments&n=1')
+  check('a document: [html(A), js(B), html(C), signals(D)]: B sees C and D\'s old value; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before']], 'after1'])
+  let n = await start(`kissly.operation.get_items(null, { shape: 'fragments', n: '2' })`)
+  await settle(n)
+  check('the same list as an event: B sees the new C and D\'s value from before the answer; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before'], ['C2', 'after1']], 'after2'])
+  await open('/items?shape=split&n=1')
+  check('a document split over two html items is refused (by the SDK, naming the render): the failure page', await js(`document.title`), 'Failed')
+  n = await start(`kissly.operation.get_items(null, { shape: 'split', n: '3' })`)
+  await settle(n)
+  check('the same list asked for by a call: the failure notice', await js(`document.getElementById('kissly-failure').textContent.includes('The operation failed')`), true)
+  await open('/items?shape=edges&n=1')
+  check('a document: adjacent items, an empty item, a trailing newline, CR LF in a textarea', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-1', x2: '2-1', x3: 't1', x4: 'a1\nb\nc' })
+  check('the answer script: a js value holding </script>, <!--, quotes and 30 KB arrives exact; a raw U+2028 from another SDK too', await js(`[window.__edge[0] === ${JSON.stringify(hostile)}, window.__edge[0].length, window.__edge[1] === 'raw\\u2028and\\u2029']`), [true, hostile.length, true])
+  n = await start(`kissly.operation.get_items(null, { shape: 'edges', n: '2' })`)
+  await settle(n)
+  const sent = itemsPage.render({ status: 'ok', id: null, prefetched: { shape: 'edges', n: '2', hostile } })
+  const want = sent.map((item) => ({ kind: item.kind, text: item.kind === 'html' ? item.text.replace(/\r\n?/g, '\n') : item.text }))
+  check('the event: the engine reads back every item with its boundary (adjacent, empty, a trailing newline; CR LF and CR as LF)', await js(`${record}.answers.at(-1).items`), want)
+  check('the event applied: adjacent items each replaced their element; the textarea follows the copied swap', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-2', x2: '2-2', x3: 't2', x4: 'a2\nb\nc' })
+  check('the event\'s js values arrive exact', await js(`[window.__edge[2] === ${JSON.stringify(hostile)}, window.__edge[3] === 'raw\\u2028and\\u2029']`), [true, true])
+  check('the empty item has no element and is not reported', (await reports()).filter((r) => r.includes('skip')).length, 0)
+}
+
+async function sectionE() {
+  section = 'E'
+  control.reset(); ctl.retryMs = 100
+  await open('/shop')
+  control.hold((i) => i.op === 'search', { once: true })
+  let n = await start(`kissly.operation.search(null, { q: 'ab' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  control.release(control.held((i) => i.op === 'search')[0], { cut: true })
+  check('cut mid-way: nothing applied; the promise rejects with NoReply', [await settle(n), await js(`document.getElementById('results').children.length`), await js(`kissly.debug.value('resultsFor')`)], ['rejected:NoReply:cut, with part of an event', 0, ''])
+  const calls = (op) => ctl.log.filter((l) => l.kind === 'call' && l.op === op).length
+  let c0 = calls('search')
+  control.hold((i) => i.op === 'search', { once: true, drop: true })
+  n = await start(`kissly.operation.search(null, { q: 'ab' })`)
+  check('closed before any byte of a reply, once: Chromium sends the GET again by itself, and the engine sees an answer (section 6)', [await settle(n), calls('search') - c0], ['resolved', 2])
+  c0 = calls('board_add')
+  const cards0 = ctl.db.board.cards.length
+  control.hold((i) => i.op === 'board_add', { once: true, drop: true })
+  n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
+  check('... a POST too: the write runs twice, which only the operation\'s own rows can tell (section 6)', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['resolved', 2, 2])
+  control.hold((i) => i.op === 'search', { times: 2, drop: true })
+  n = await start(`kissly.operation.search(null, { q: 'ab' })`)
+  check('closed before any byte twice (the browser\'s resend too): NoReply', await settle(n), 'rejected:NoReply:connection')
+  await js('kissly.debug.options.replyBeginMs = 300')
+  control.hold((i) => i.op === 'search', { once: true, early: true })
+  n = await start(`kissly.operation.search(null, { q: 'abc' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  await sleep(700)
+  check('a response that began is waited for past the time to begin (30 s, here 300 ms)', await promise(n), 'pending')
+  control.release(control.held((i) => i.op === 'search')[0])
+  check('... and applied when it comes', [await settle(n), await text('#results-for')], ['resolved', 'abc'])
+  control.hold((i) => i.op === 'search', { once: true })
+  n = await start(`kissly.operation.search(null, { q: 'b' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  check('no response begun within the time: NoReply', await settle(n, 3000), 'rejected:NoReply:timeout')
+  const b0 = await decisions()
+  control.release(control.held((i) => i.op === 'search')[0])
+  await sleep(200)
+  check('... and its answer, sent later, is never applied (the engine aborted the request)', [await decisions() - b0, await text('#results-for')], [0, 'abc'])
+  await js('kissly.debug.options.replyBeginMs = 30000')
+  control.hold((i) => i.op === 'search', { once: true })
+  n = await start(`kissly.operation.search(null, { q: 'ba' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  control.release(control.held((i) => i.op === 'search')[0], { cutAfterEvent: true })
+  check('a whole event, then the connection cut: applied and resolved (at the blank line, not at the end)', [await settle(n), await text('#results-for')], ['resolved', 'ba'])
+  n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  await settle(n)
+  control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
+  const opens = streamOpens()
+  const b1 = await decisions()
+  n = await start(`kissly.operation.buy('3', {})`)
+  await settle(n)
+  await control.waitHeld((i) => i.kind === 'event')
+  control.release(control.held((i) => i.kind === 'event')[0], { cut: true })
+  await untilServer(() => streamOpens() > opens, 'the reopened stream')
+  await until(`document.getElementById('qty-3').textContent === '4'`, 'the newest inventory')
+  check('a live event cut mid-way applies nothing; the stream is opened again and its first event shows the newest state', await js(`${record}.decisions.slice(${b1}).map((d) => d.via + ':' + d.reason)`), ['call:applied', 'stream:applied'])
+}
+
+async function sectionF() {
+  section = 'F'
+  control.reset(); ctl.retryMs = 100
+  await open('/shop')
+  let n = await start(`kissly.operation.fail(null, {})`); await settle(n)
+  n = await start(`kissly.operation.fail(null, {})`)
+  check('a failure\'s promise resolves (the teapot)', await settle(n), 'resolved')
+  check('two failures in a row leave one notice, the second, at the end of <body>', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent, last: document.body.lastElementChild.id })`), { count: 1, text: `The operation failed. Nothing was applied. Reference ${ctl.references.toString(16).padStart(8, '0')}.`, last: 'kissly-failure' })
+  n = await start(`kissly.operation.gone(null, {})`)
+  check('an address no route takes: "This could not be done", resolved', [await settle(n), await text('#kissly-failure')], ['resolved', 'This could not be done.'])
+  await open('/own-failure')
+  n = await start(`kissly.operation.fail(null, {})`); await settle(n)
+  check('a page with its own #kissly-failure gets the notice there', await js(`({ count: document.querySelectorAll('#kissly-failure').length, after: document.getElementById('kissly-failure').previousElementSibling.id, text: document.getElementById('kissly-failure').textContent.startsWith('The operation failed') })`), { count: 1, after: 'top', text: true })
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  n = await start(`kissly.operation.fail(null, {})`); await settle(n)
+  const b0 = await decisions()
+  control.commit(['board'], (db) => { db.board.version++; db.board.cards.push({ id: 'c9', text: 'x' }) })
+  await nextDecision(b0)
+  check('a stream\'s whole-document event does not delete the engine\'s notice', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent.startsWith('The operation failed') })`), { count: 1, text: true })
+  check('a write\'s notice is applied on a live whole-document page (no stream draws #kissly-failure)', await js(`${record}.decisions.filter((d) => d.op === 'fail').map((d) => d.actions)`), [['apply']])
+  const requests = () => ctl.log.filter((l) => l.kind === 'stream-request').length
+  let r0 = requests()
+  ctl.build = 'f'.repeat(32)
+  n = await start(`kissly.operation.board_add(null, { text: 'late' })`)
+  check('a page of another build: its call is not run, the out-of-date notice, resolved', [await settle(n), await text('#kissly-failure'), ctl.db.board.cards.some((c) => c.text === 'late')], ['resolved', 'This page is out of date. Nothing was changed. Reload to continue.', false])
+  control.kill()
+  await sleep(500)
+  check('... and its stream is not opened again', requests() - r0, 0)
+  ctl.build = ctl.engineBuild
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  ctl.build = 'e'.repeat(32)
+  control.kill()
+  await until(`document.getElementById('kissly-failure').textContent.includes('out of date')`, 'the out-of-date notice on the stream')
+  r0 = requests()
+  await sleep(500)
+  check('a deploy under a live page: the reopening gets the notice, and nothing opens again', requests() - r0, 0)
+  ctl.build = ctl.engineBuild
+}
+
+async function sectionG() {
+  section = 'G'
+  control.reset(); ctl.retryMs = 50; ctl.heartbeatMs = 200
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  await harvest(current)
+  const errors0 = consoleErrors.length
+  for (let k = 0; k < 10; k++) {
+    const opened = streamOpens('get_board')
+    control.kill()
+    await untilServer(() => streamOpens('get_board') > opened && control.streams().length > 0, 'a reopening')
+    await until(`${record}.decisions.length >= ${k + 2}`, 'its first event')
+  }
+  check('the stream ended by the server 10 times: opened again 10 times; the live render\'s js ran once (the document\'s), not at each reopening', [streamOpens('get_board'), await js('window.__liveRuns')], [11, [1]])
+  check('every first event after a reopening was skipped by its sum', await js(`${record}.decisions.map((d) => d.reason)`), Array(11).fill('the same sum as the last event of this stream'))
+  await harvest(current)
+  check('a stream the server ends with the terminating chunk logs no error in the browser', consoleErrors.slice(errors0).map((e) => e.line), [])
+  control.commit(['board'], (db) => { db.board.version++ })
+  await until(`window.__liveRuns.length === 2`, 'the new answer\'s js')
+  for (let k = 0; k < 3; k++) { const opened = streamOpens(); control.kill(); await untilServer(() => streamOpens() > opened, 'a reopening'); await sleep(100) }
+  check('a new answer runs its js once; three more reopenings run nothing', await js('window.__liveRuns'), [1, 2])
+  const heartbeats = await decisions()
+  await sleep(500)
+  check('heartbeats apply nothing', await decisions(), heartbeats)
+  await open('/shop')
+  let n = await start(`kissly.operation.get_inventory(null, { filter: '' })`); await settle(n)
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'an' })`); await settle(n)
+  const l0 = ctl.log.length
+  control.kill()
+  await untilServer(() => ctl.log.slice(l0).some((l) => l.kind === 'stream-open'), 'the reopening')
+  check('after a replacement by a filter call, the reopening asks the filtered request, with order 0', ctl.log.slice(l0).filter((l) => l.kind === 'stream-request').map((l) => [l.url, l.order]), [['/inventory?filter=an', 0]])
+  check('the server holds one stream for the key', control.streams().map((s) => s.url), ['/inventory?filter=an'])
+  await sleep(200)
+  check('the live part\'s js ran once per distinct answer ("" first, then "an"); the reopening ran nothing', await js('window.__invRuns'), ['1:', '1:an'])
+  ctl.keepReplacedUntilReleased = true
+  control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
+  control.commit(['inventory'], (db) => { db.inventory.items[1].qty = 41; db.inventory.version++ })
+  await control.waitHeld((i) => i.kind === 'event')
+  const old = control.held((i) => i.kind === 'event')[0]
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'a' })`); await settle(n)
+  const b0 = await decisions()
+  control.release(old)
+  await sleep(300)
+  check('an event of the replaced stream, released after the replacement, is not applied', [await js(`${record}.decisions.slice(${b0}).map((d) => d.reason)`), await js(`document.getElementById('inventory').dataset.filter`)], [[], 'a'])
+  ctl.keepReplacedUntilReleased = false
+  // Two events in one chunk; the first's js replaces the stream, so the
+  // second is of a replaced instance (rule 1).
+  control.hold((i) => i.kind === 'first' && i.op === 'get_inventory', { once: true })
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'replace' })`)
+  await control.waitHeld((i) => i.kind === 'first')
+  control.commit(['inventory'], (db) => { db.inventory.version++ })
+  const b1 = await decisions()
+  control.release(control.held((i) => i.kind === 'first')[0])
+  await settle(n)
+  await until(`document.getElementById('inventory').dataset.filter === 'a'`, 'the replacing stream')
+  await sleep(200)
+  check('two events read in one chunk, the first replacing the stream: the second is ignored, and the page is the replacing stream\'s',
+    [await js(`${record}.decisions.slice(${b1}).map((d) => d.reason)`), await js(`document.getElementById('inventory').dataset.filter`)],
+    [['applied', 'rule 1: an event of a replaced or closed stream', 'applied'], 'a'])
+  // A refusal for room: the call waits through the retries, each the call.
+  ctl.streamsPerVisitor = 0; ctl.refuseRetryMs = 100
+  const l1 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'ban' })`)
+  await untilServer(() => ctl.log.slice(l1).filter((l) => l.kind === 'stream-refused').length >= 2, 'two refusals')
+  const waiting = await promise(n)
+  ctl.streamsPerVisitor = 4
+  check('a stream refused for room: the call\'s promise waits through the retries and resolves at its first event; every request until then carries its order',
+    [waiting, await settle(n), [...new Set(ctl.log.slice(l1).filter((l) => l.kind === 'stream-request').map((l) => l.order))].map((o) => o > 0), await js(`document.getElementById('inventory').dataset.filter`)],
+    ['pending', 'resolved', [true], 'ban'])
+}
+
+async function sectionH() {
+  section = 'H'
+  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  const opened = streamOpens()
+  await js('window.__mark = 1')
+  await cdp('Page.navigate', { url: base + '/own-failure' })
+  await until(`window.__mark === undefined && location.pathname === '/own-failure' && window.kissly && kissly.ready`, 'away')
+  await sleep(300)
+  const history = await cdp('Page.getNavigationHistory')
+  const reasons0 = bfcacheNotUsed.length
+  await cdp('Page.navigateToHistoryEntry', { entryId: history.entries[history.currentIndex - 1].id })
+  await until(`location.pathname !== '/own-failure' && document.readyState === 'complete'`, 'back')
+  await sleep(400)
+  const restored = (await js('window.__mark === 1')) && (await js('window.__shows.at(-1)')) === true
+  check('a live page (its stream closed by the engine as it went) enters the back/forward cache and is restored', { restored, reasons: bfcacheNotUsed.slice(reasons0).flat() }, { restored: true, reasons: [] })
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the reopened stream')
+  check('its stream was closed when it went in and opened again when it came back', [ctl.log.some((l) => l.kind === 'stream-close' && l.why === 'client'), streamOpens() - opened], [true, 1])
+  await sleep(200)
+  check('the reopened stream\'s first event repeats nothing', await js(`${record}.decisions.at(-1).reason`), 'the same sum as the last event of this stream')
+}
+
+async function sectionJ() {
+  section = 'J'
+  control.reset()
+  await open('/big')
+  check('the page holds 1,020 elements in its grid', await js(`document.querySelectorAll('#grid *').length`), 1020)
+  for (let k = 1; k <= 20; k++) { const n = await start(`kissly.operation.refresh_grid(null, { n: ${k} })`); await settle(n) }
+  const callMs = await js(`${record}.applyMs.slice(-20)`)
+  check('20 calls applied', await js(`document.getElementById('grid').dataset.n`), '20')
+  await open('/live-big')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_live_big'), 'the stream')
+  await js(`document.getElementById('typed').focus()`); await cdp('Input.insertText', { text: 'kept' })
+  for (let k = 1; k <= 20; k++) {
+    const b0 = await decisions()
+    control.commit(['big'], (db) => { db.big.version++ })
+    await nextDecision(b0)
+  }
+  const liveMs = await js(`${record}.applyMs.slice(-20)`)
+  check('20 live whole-document events applied; typed text kept', [await js(`document.getElementById('grid').dataset.n`), await js(`document.getElementById('typed').value`)], ['20', 'kept'])
+  const median = (xs) => { const sorted = [...xs].sort((a, b) => a - b); return +((sorted[9] + sorted[10]) / 2).toFixed(2) }
+  note('applying a call\'s answer (a 1,020-element #grid), ms', { median: median(callMs), max: +Math.max(...callMs).toFixed(2) })
+  note('applying a live whole-document event (1,020 elements), ms', { median: median(liveMs), max: +Math.max(...liveMs).toFixed(2) })
+}
+
+async function sectionK() {
+  section = 'K'
+  control.reset()
+  await open('/note')
+  const page = () => js(`({ body: document.getElementById('body').value, left: document.getElementById('left').textContent,
+    disabled: document.getElementById('save').disabled, href: document.getElementById('view').getAttribute('href'),
+    message: document.getElementById('note-message').textContent, sending: kissly.debug.value('sending') })`)
+  check('the first fill: a textarea from its signal, a function of a signals script, a true-or-false attribute, an attribute of text and an expression', await page(),
+    { body: 'first', left: '15', disabled: false, href: '/n/n1/view', message: '', sending: false })
+  await js(`(() => { const box = document.getElementById('body'); box.focus(); box.setSelectionRange(box.value.length, box.value.length) })()`)
+  await cdp('Input.insertText', { text: ' draft' })
+  check('typing assigns the signal in the handler and redraws what reads it at once', await page(),
+    { body: 'first draft', left: '9', disabled: false, href: '/n/n1/view', message: '', sending: false })
+  control.hold((i) => i.op === 'save_note', { once: true })
+  const location0 = await js('location.href')
+  await js(`document.getElementById('save').click()`)
+  await control.waitHeld((i) => i.op === 'save_note')
+  check('the submit runs the script\'s function, which calls the operation; while it is in flight the button is disabled; the browser\'s own submit is stopped', [await js(`kissly.debug.value('sending')`), await js(`document.getElementById('save').disabled`), await js('location.href')], [true, true, location0])
+  control.release(control.held((i) => i.op === 'save_note')[0])
+  await until(`document.getElementById('note-message').textContent !== ''`, 'the saved message')
+  await until(`kissly.debug.value('sending') === false`, 'the end of the save')
+  check('the write\'s render sets signals: the message and an empty body; the textarea\'s value follows; after await, sending is false and the empty body disables the button', await page(),
+    { body: '', left: '20', disabled: true, href: '/n/n1/view', message: 'Saved: first draft', sending: false })
+  check('the server received the body the signal held', ctl.db.notes, ['first draft'])
+}
+
+async function sectionI() {
+  section = 'I'
+  control.reset()
+  await open('/board')
+  check('the document carries its answer in one inert script', await js(`document.querySelectorAll('script[type="kissly-answer"]').length`), 1)
+  check('the policy header is the design\'s', (await fetch(base + '/board')).headers.get('content-security-policy'), policy)
+  check('the engine\'s address is cached for ever', (await fetch(base + await js(`document.querySelector('script[src^="/kissly-"]').getAttribute('src')`))).headers.get('cache-control'), 'public, max-age=31536000, immutable')
+  await harvest(current)
+  current = null
+  check('no policy violation anywhere in this run (loads, calls, live events, every notice, the answer script)', violations, [])
+  const network = consoleErrors.filter((e) => networkError.test(e.line))
+  check('no console error but the network errors of the answers this run cuts on purpose', consoleErrors.filter((e) => !network.includes(e)), [])
+  note('network errors in the console over the run (each a response cut on purpose)', network.length)
+}

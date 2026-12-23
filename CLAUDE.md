@@ -126,6 +126,8 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
+./zig/zig build test-client  # the browser engine: its arrival model, then a headless Chromium
+node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
 ./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
@@ -145,7 +147,7 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # check of both projects, tidy, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
-# test-integration, test-project. What CI runs beyond them (npm
+# test-integration, test-project, test-client. What CI runs beyond them (npm
 # ci, the example's own build, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
@@ -395,6 +397,25 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/items.ts` | What a render returns: the page, a string, or a list of `html(markup)`, `js(code, values)` and `signals(values)` (`renderItems`), each checked where it is made as the server will check it: markup with no control character but tab, line feed and carriage return; js and signals as one line of JSON, `<`, U+2028, U+2029 and DEL escaped, at most `json_depth_max` deep, no lone surrogate; at most `items_max` items; a whole document the only html item of its list. `test/items_test.ts` |
 | `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer with its items) and reads the context (time, visitor, user, seed, order of dispatch) and rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
+
+### Browser engine (`packages/client/`)
+
+Plain JavaScript a browser runs as written; no npm dependency, no
+bundler. Its design: `docs/plans/client-travel.md` and
+`client-light-state.md`. The build (step 2 of that plan) generates a
+project's table and embeds the single file; until then the tests use
+the stand-in's.
+
+| File | Role |
+|---|---|
+| `packages/client/src/engine.js` | The engine: signals and `{{ }}` from the build's markers and compiled functions (the table's shape at its top), handlers, `operation.<name>(id, data)` with `Kissly-Request` and `Kissly-Build`, NoReply, live streams (instances, reopening, the back/forward cache), the failure notice's place, and each answer applied in one step as `arrival.js` decides |
+| `packages/client/src/arrival.js` | The arrival rules as one pure function (`arrive`, with `opened` and `closed`): rule 1 (a replaced or closed instance's events ignored), rule 2 (what a stream drew, nothing else touches), rule 3 (an older read's answer ignored, by operation), rule 4, the order within an answer, the check of each top-level element, the sum-skip, another build |
+| `packages/client/src/wire.js` | Server-sent events (bounded by `eventSizeMax`), the `kissly` event's lines, the document's answer script |
+| `packages/client/src/signals_script.js` | Reads a signals script's `sig`s; `scriptKey`, shared with the build |
+| `packages/client/src/vendor/morph.js` | Datastar 1.0.5's morph, copied (licence: `LICENSE.txt` beside it) |
+| `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
+| `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |
+| `packages/client/test/browser_test.js` | The engine in headless Chromium over the DevTools protocol (`chromium.js`, no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where no browser is found |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 

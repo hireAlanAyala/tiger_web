@@ -336,6 +336,10 @@ pub fn build(b: *std.Build) void {
             "Scaffold a project with the CLI and run it end to end",
         ),
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
+        .test_client = b.step(
+            "test-client",
+            "Run the browser engine's arrival model and its tests in a headless Chromium",
+        ),
         .bench = b.step("bench", "Run micro-benchmarks (real mode)"),
         .ci = b.step("ci", "Run the full CI pipeline"),
     };
@@ -477,6 +481,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = steps.test_adapter,
         .native_addon = native_addon_step,
     });
+    build_client_tests(b, .{ .test_client = steps.test_client });
 
     // --- CI orchestration (must run after scripts_exe is built) ---
     build_ci(b, .{ .ci = steps.ci }, .{
@@ -1389,6 +1394,23 @@ fn build_adapter_tests(
     steps.test_adapter.dependOn(&limits.step);
 }
 
+/// The browser engine (packages/client/): its arrival rules against a
+/// model, from a random seed the test prints (`node
+/// packages/client/test/model_test.js <seed>` runs it again), then the
+/// engine in a real headless Chromium against the stand-in server. No
+/// browser is a failure, never a skip (docs/plans/client-travel.md, step
+/// 3). Plain node: neither test imports a package.
+fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Step }) void {
+    const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
+    model.setName("client model");
+    model.has_side_effects = true;
+    const browser = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
+    browser.setName("client browser");
+    browser.has_side_effects = true;
+    browser.step.dependOn(&model.step);
+    steps.test_client.dependOn(&browser.step);
+}
+
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
 /// Invokes build steps as subprocesses so each has its own exit code.
 fn build_ci(
@@ -1405,7 +1427,7 @@ fn build_ci(
         smoke, // Fast-fail: fmt + compile-check + scripts --help. Mirrors TB.
         @"test", // Main test suite: scan, unit tests, sim tests, fuzz smoke.
         fuzz, // Fuzz smoke + commit-SHA seeded fuzz run.
-        clients, // Example project tests (adapter + integration).
+        clients, // Example project tests (adapter + integration), the browser engine.
         // The canonical scan and its freshness check, alone: part of
         // `test`, and run by `src/scripts/gates.sh`, which runs the
         // rest of `test` gate by gate.
@@ -1565,6 +1587,8 @@ fn build_ci(
         // A new user's path end to end: scaffold, compile the project's
         // own server, run it with the real sidecar.
         build_ci_step(b, step_ci, &.{"test-project"});
+        // The browser engine, in the Chrome GitHub's Ubuntu runner has.
+        build_ci_step(b, step_ci, &.{"test-client"});
     }
 }
 

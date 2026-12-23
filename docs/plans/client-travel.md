@@ -441,7 +441,30 @@ step 6 removes it.
    digested and embedded; a project's listed files.
 3. **The engine**, the arrival rules as one pure function with its
    model and fuzzer, and tests in a real browser. The gate fails
-   where no browser is found; it does not skip.
+   where no browser is found; it does not skip. Built:
+   `packages/client/` (`zig build test-client`, in the gates and CI's
+   clients job), against a stand-in of step 4's answers in node.
+   Chosen in building it, where this document is silent:
+   - Rule 2 holds against another stream too: only the stream that
+     drew an element draws it again.
+   - Rule 3's "read" is the operation's own (the build's table gives
+     each route `read`, from the manifest), not the method.
+   - An element that an earlier item of the same answer brings counts
+     as on the page for a later item's check.
+   - A stream's elements are known from its first event, not from
+     the moment it is asked for: the engine cannot know them sooner.
+     A call that removes a live part before the stream first draws it
+     leaves no element for the stream to draw (the model counts it).
+   - A call of a live operation sends its order on every request of
+     its stream until its first event arrives (a refusal for room ran
+     nothing, so its retry is still the call); after that, 0.
+   - A stream's pending call is resolved when another build's answer
+     stops the streams.
+   - An id given to an operation whose route takes none throws before
+     anything is sent.
+   - The reader of events holds at most 131,072 characters of one
+     event (the largest buffer the server answers from); past it the
+     response is read no further and the call has no reply.
 4. **The server's answers**: the document with its appended script
    and policy; the call; the stream and its key; the notices; the
    request deadline.
