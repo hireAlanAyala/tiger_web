@@ -498,7 +498,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `examples/ecommerce-zig/message.zig` | The shop's types: Product, ProductCollection, OrderRequest, …; binds the framework's `Message` to the app's operations and body limit; MessageResponse |
 | `src/state_machine.zig` | `StateMachineType(Storage, Handlers)` — prefetch/commit pipeline, HandleResult, transaction boundaries; `resolve_identity` (a request's cookie to its visitor and user, or a new visitor; a session past 30 days, stamped ahead of the clock or revoked names nobody), the revocations' cache and the revoke's write, commit and sign-in stamp (`revoke_cutoff`, `revoke_write`, `revoke_committed`, `sign_in_stamp`); `now_ms`, the server's clock as of the last tick (an operation's time is its slot's, not this) |
 | `examples/ecommerce-zig/sql.zig` | Shared SQL constants — single source of truth for write statements (INSERT/UPDATE per table) |
-| `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (24 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig`, whose `handlers` table binds each phase to the function under its annotation |
+| `examples/ecommerce-zig/handlers/*.zig` | Per-operation handlers (23 of them) — `route`, `prefetch`, `handle`, `render` annotations scanned into `examples/ecommerce-zig/generated/project.generated.zig`, whose `handlers` table binds each phase to the function under its annotation |
 
 **Sidecar & process lifecycle**
 
