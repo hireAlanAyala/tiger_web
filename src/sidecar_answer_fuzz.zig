@@ -737,6 +737,7 @@ const Env = struct {
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     comptime_check_budgets();
+    scripts_check();
     const events_max = args.events_max orelse 2_000;
 
     const env = try allocator.create(Env);
@@ -3038,12 +3039,13 @@ fn control_forbidden(prng: *PRNG) u8 {
 const ScriptItem = struct { kind: protocol.ItemKind, json: []const u8 };
 
 /// A js item's values nested `depth` deep in all, the outermost object
-/// counted: at `json_validate.depth_max` valid, one more refused.
+/// counted: at `json_validate.depth_max` valid, one more refused. The
+/// outer object is one, so `values` is `depth - 1` objects.
 fn script_nested(comptime depth: u32) []const u8 {
     comptime {
         assert(depth >= 2);
         var values: []const u8 = "1";
-        for (2..depth) |_| values = "{\"a\":" ++ values ++ "}";
+        for (1..depth) |_| values = "{\"a\":" ++ values ++ "}";
         return "{\"code\":\"f(a)\",\"values\":" ++ values ++ "}";
     }
 }
@@ -3091,6 +3093,27 @@ comptime {
         assert(item.json.len < items_fault_room - protocol.item_header_size - 1);
         for (item.json) |byte| assert(byte >= 0x20 and byte != 0x7f and byte != '<');
     }
+}
+
+/// The tables above against the validator the server runs, at every
+/// start: a table that says "invalid" of an item the server finds valid
+/// makes the model expect a refusal the server never gives (seed 92,
+/// a depth one short of its doc).
+fn scripts_check() void {
+    for (scripts_valid) |item| {
+        assert(json_validate.validate(item.json, script_shape(item.kind)) == null);
+    }
+    for (scripts_invalid) |item| {
+        assert(json_validate.validate(item.json, script_shape(item.kind)) != null);
+    }
+}
+
+fn script_shape(kind: protocol.ItemKind) json_validate.Shape {
+    return switch (kind) {
+        .html => unreachable,
+        .js => .js,
+        .signals => .signals,
+    };
 }
 
 /// A js or signals item, with its header: a valid one, one that is not
