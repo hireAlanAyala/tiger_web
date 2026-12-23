@@ -4,7 +4,7 @@
 // Usage: tigerweb-codegen <manifest.json> <output.ts> [operations.json] [operations.ts]
 // Called by the .tigerweb build hook.
 
-import { runCodegen } from "../codegen.ts";
+import { codegenFailureSay, runCodegen } from "../codegen.ts";
 
 const manifestPath = process.argv[2];
 const outputPath = process.argv[3];
@@ -16,18 +16,13 @@ if (!manifestPath || !outputPath) {
   process.exit(1);
 }
 
-// Codegen runs after the build has checked every handler, so whatever
-// it refuses is the build's own files disagreeing: a fault of the
-// framework, not of the developer's code. Said as such, with its cause,
-// without a stack the developer cannot act on.
+// What fails is said once, without a stack: the developer's setup (a
+// path in `build =` in `.tigerweb`) plainly, with what to do, and
+// anything else as the framework's fault, with its cause
+// (`codegenFailureSay`).
 try {
   runCodegen({ manifestPath, outputPath, opsRegistryPath, opsOutputPath });
 } catch (error) {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(
-    "error: the framework failed to write your project's generated files. This is a fault " +
-      "in the framework, not in your code; please report it with the cause below.\n" +
-      `  cause: ${message}`,
-  );
+  console.error(codegenFailureSay(error));
   process.exit(1);
 }
