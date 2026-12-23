@@ -164,6 +164,18 @@ goes too; every worker names the operation a failed run runs
 `decision-worker-api.md`. Detail and what was recovered of the original
 design: `syntax-audit.md`, piece 3, "Workers and crons".
 
+~~**Two gaps PR #19 left in workers.**~~ **Done** (2026-12-23,
+sidecar protocol 21, log format 5; `worker-gaps` design, PR B): a
+failure operation whose request process died under it was not sent
+again, and one that did not commit ended its dispatch dead, so the
+application never learned of the failure; and `operation_failed` did
+not carry what the run named. Now each run's end is in the log (entry
+5); a lost operation is sent again (twice at most); a refused failure
+operation is held until other code pairs or a restart; the failure
+body carries `named`; and nothing worker-related commits without its
+entry. `docs/internal/lifecycles.md`. The third gap (a kill that can
+reach a reused pid) is PR C.
+
 ## The plans
 
 1. **Simulation testing** — Phase 1 DONE, Phase 2-3 pending

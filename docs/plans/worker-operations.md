@@ -89,7 +89,8 @@ change if the owner decides otherwise.
   set `body_max` to at least 4,208, so the default project (4,096) is
   affected; the scaffold and the example set 8,192. The other choice,
   not counting the envelope against the project's limit, needs no
-  setting.
+  setting. (2026-12-23, `worker-gaps`: the other choice was taken; the
+  framework sizes the message for the failure body, now with `named`.)
 - **`operation` is imported**, as `worker` is (`import { operation }
   from "tigerweb-node"`), not a true global: TypeScript needs a
   declaration either way and the build's check is the same.

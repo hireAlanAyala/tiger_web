@@ -886,6 +886,12 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// same database and log.
         test_die_at_commit: bool = false,
         test_died: bool = false,
+        /// Test only: the log's descriptor, given by a test that runs a
+        /// server on it. A process that died writes nothing more: at
+        /// the death its descriptor is made to name `/dev/full`, and
+        /// every later COMMIT rolls back too, so that what the code
+        /// after the death does reaches neither file.
+        test_log_fd: ?std.posix.fd_t = null,
 
         pub fn init(path: [*:0]const u8) !Storage {
             var db: ?*c.sqlite3 = null;
@@ -1098,15 +1104,27 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         pub fn commit(self: *Storage) void {
             assert(self.in_transaction());
             const written = self.tables_written_take();
-            if (builtin.is_test and self.test_die_at_commit) {
+            if (builtin.is_test and (self.test_die_at_commit or self.test_died)) {
                 self.test_die_at_commit = false;
-                self.test_died = true;
+                if (!self.test_died) {
+                    self.test_died = true;
+                    if (self.test_log_fd) |fd| test_log_end(fd);
+                }
                 exec(self.db, "ROLLBACK;");
                 return;
             }
             exec(self.db, "COMMIT;");
             assert(!self.in_transaction());
             if (written != 0) self.commits.commit(written);
+        }
+
+        fn test_log_end(fd: std.posix.fd_t) void {
+            comptime assert(builtin.is_test);
+            const full = std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0) catch
+                @panic("test_log_end: /dev/full");
+            defer std.posix.close(full);
+
+            std.posix.dup2(full, fd) catch @panic("test_log_end: dup2");
         }
 
         /// A transaction is open on this connection.
@@ -3624,6 +3642,8 @@ test "log marker: moves with the transaction that moves it, and not without" {
     s.test_die_at_commit = true;
     s.commit();
     try std.testing.expect(s.test_died);
+    // The next process: a dead one commits nothing more.
+    s.test_died = false;
     identity = (try s.log_identity_read()).?;
     try std.testing.expectEqual(@as(u64, 5), identity.marker_op);
 
@@ -4096,6 +4116,8 @@ test "commits: marked after COMMIT only; a rollback, or a death at COMMIT, marks
     s.test_die_at_commit = true;
     s.commit();
     try std.testing.expect(s.test_died);
+    // The next process: a dead one commits nothing more.
+    s.test_died = false;
     // A transaction that wrote nothing marks nothing.
     s.begin();
     try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM a"));

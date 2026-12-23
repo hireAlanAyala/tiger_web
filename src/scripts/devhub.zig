@@ -603,6 +603,7 @@ const coverage_events_max = .{
     .failure_record = 1_000, // Each event writes, damages and reads a file.
     .call_text = 10_000,
     .json_validate = 100_000, // Bytes against std.json: no server, no file.
+    .json_check = 10_000,
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
     .mutation_turn = 10_000, // 2.6 s without kcov.

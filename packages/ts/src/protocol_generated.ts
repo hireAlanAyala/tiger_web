@@ -65,7 +65,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 20;
+export const protocol_version = 21;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const worker_name_max = 64;
@@ -79,7 +79,7 @@ export const body_max_default = 4096;
 export const page_max = 130688;
 export const operation_context_size = 92;
 export const worker_processes_max = 16;
-export const worker_failure_body_max = 4208;
+export const worker_failure_body_max = 8616;
 export const items_max = 16;
 export const json_depth_max = 16;
 

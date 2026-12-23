@@ -35,6 +35,7 @@ pub const names = [_][]const u8{
     "failure_record",
     "call_text",
     "json_validate",
+    "json_check",
 };
 
 /// Run by `tiger-fuzz-sidecar`, compiled with the sidecar simulation's

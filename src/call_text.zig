@@ -468,8 +468,8 @@ pub fn CallTextType(comptime Project: type) type {
                 else
                     .{ Project.body_max, "body_max" },
                 // The data a worker named, or its failure's
-                // `{worker, ended, data}`: the build holds `body_max` to
-                // both (`protocol.worker_failure_body_max`).
+                // `{worker, ended, data, named}`: the framework sizes
+                // `body_max` for both (`protocol.worker_failure_body_max`).
                 .submitted_prefetch => .{ Project.body_max, "body_max" },
             };
             if (call.body.len > max) {
