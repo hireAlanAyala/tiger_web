@@ -363,6 +363,21 @@ sends the bytes to the store or the server takes them, the server's
 disk or an outside store, how a file is served back and who may read
 it, the failure record and replay, every limit.
 
+**The owner on large data, 2026-12-22:** "Outside store. Client sends
+them. There's an unpack primitive on the server." And from the chat's
+history of 2026-05-03 (the owner's message, paraphrased there): the
+spellings `pack(data)`, `unpack(url)` and `unpack(url).stream`; the
+reference is a URL; `unpack` is called in a worker; data too large
+that is not packed is a build error. Suggested by the chat then and
+not known to be approved: the browser writes with a signed, one-use
+permission; packed bytes never change (named by their content), so a
+replay finds the same bytes; only a worker may unpack. Never settled:
+who signs and when, what the browser may write, whether the server
+checks the bytes are there before the handle runs, how the store is
+set up and where its secret is kept, how a file is shown to a visitor
+and who may see it, bytes nobody attached, replay, every limit. This
+is a design of its own, after the engine.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
