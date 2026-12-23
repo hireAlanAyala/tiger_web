@@ -194,6 +194,33 @@ Not done: the first paint as the advisers later advised (here a
 radio; Firefox and Safari; the cost of redrawing a large page (every
 write rescans the document); a rendered page's check in development.
 
+## Which parser reads the page's JavaScript (researched, not ruled)
+
+The owner leans to the framework's Zig tool. What was read and
+measured, 2026-12-22 (Zig 0.14.1, our pin):
+
+| Route | Fits our Zig | Gives | Costs |
+|---|---|---|---|
+| tree-sitter and its JavaScript grammar (C, MIT) | yes; compiled here for Linux and macOS, both architectures; about 600 KB of object code | every token with its bytes and its kind: a reference, a binding in a pattern, a property are told apart | no scopes; `parser.c` is 2.9 MB and generated, so fetched by hash, not committed; accepts some programs JavaScript refuses; an error has a place and no message; the grammar quiet since 2025-09 |
+| A parser written in Zig (Yuku and others, MIT) | no: all need Zig 0.17 or later | the tree, scopes, references resolved, messages; Yuku passes all of test262's parsing | moving the tool to a newer Zig, or porting back |
+| oxc (Rust, MIT) | as a linked library | the most proven; tree and scopes | Rust in how the tool is built, and a bridge |
+| QuickJS and the like (C) | yes | nothing usable: straight to bytecode, no tree | |
+| A scanner of our own in Zig | yes | exact only for a subset the build would have to enforce: a regex against a division, a pattern against an object, an arrow's parameters defeat it | |
+| Node and a parser from npm | n/a | exact; what both experiments used | Node at build time for every project, whatever its server's language |
+
+Bun's parser is no longer Zig. `sig` and `let` are both three bytes:
+`sig` in declaration position is read as `let`, and every offset,
+line and column stays exact.
+
+The session's reading: tree-sitter in the Zig tool, with one rule
+that removes the need for scopes: **a signal's name may not be
+declared again** (a local, a parameter, a name in a pattern) within
+its declaring element's code; the build refuses it, as Zig refuses
+shadowing. Then each use of the name is, by its kind in the tree, a
+reference (rewritten), a declaration (refused) or a property (left).
+The second experiment let a local hide a signal; this rule replaces
+that.
+
 ## The owner on the open points, 2026-12-22
 
 1. Sending: "I think we landed on a global object called Operation
