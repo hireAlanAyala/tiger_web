@@ -224,11 +224,18 @@ pub const Cause = enum(u8) {
     /// it (`write_before_refusal`).
     refusal_unkept = 20,
     /// A sidecar handle's answer whose render's list holds a js or
-    /// signals item, which the server cannot deliver yet (protocol 19):
-    /// none of its writes applied. A tracked follow-up: it ends when
-    /// the server's answers carry the whole list
-    /// (`docs/plans/client-travel.md`, step 4).
+    /// signals item, to a request whose answer cannot deliver one: a
+    /// Datastar request's, or a navigation of a page that does not use
+    /// the browser's engine (protocol 19): none of its writes applied.
+    /// The engine's answers carry the whole list
+    /// (`framework/server_answers.zig`). A tracked follow-up: it ends
+    /// when Datastar's path is deleted (`docs/plans/client-travel.md`,
+    /// step 6).
     items_undeliverable = 21,
+    /// A request that waited past `constants.request_deadline_ms` before
+    /// its last CALL was sent: for a slot, a sidecar's handshake or the
+    /// mutation turn. Nothing applied.
+    request_deadline = 22,
 };
 
 /// Every cause's kind, in one place.
@@ -257,6 +264,7 @@ pub fn kind_of(cause: Cause) Kind {
         .time_limit,
         .worker_process_ended,
         .worker_server_restarted,
+        .request_deadline,
         => .infrastructure,
     };
 }

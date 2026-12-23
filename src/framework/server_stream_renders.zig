@@ -31,7 +31,9 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         const Streams = @FieldType(Server, "live").Streams;
 
         /// At the first dispatch of a request routed to `operation`: a
-        /// Datastar GET over HTTP/1.1 to a live operation takes a place
+        /// Datastar GET, or the engine's GET with `Kissly-Stream: 1`
+        /// (`docs/plans/client-travel.md`, section 5), over HTTP/1.1 to
+        /// a live operation takes a place
         /// before any handler runs (`.stream`), or is refused and
         /// answered (`.refused`): for no place, for its operation's
         /// pause after a time limit, or for a session change its cookie
@@ -46,7 +48,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         ) enum { none, stream, refused } {
             assert(conn.state == .ready);
             if (!App.is_live(operation)) return .none;
-            if (!conn.is_datastar_request) return .none;
+            const engine_stream = if (conn.engine) |engine| engine.stream else false;
+            if (!conn.is_datastar_request and !engine_stream) return .none;
             if (http_1_0) return .none;
             const random = server.state_machine.prng.int(u64);
             const opened = server.live.open(
@@ -90,7 +93,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         /// its connection.
         pub fn stream_first_render_failed(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request);
+            assert(conn.is_datastar_request != (conn.engine != null));
             const random = server.state_machine.prng.int(u64);
             const retry_ms = server.live.streams.retry_now(server.tick_count, random);
             log.mark.debug("stream: first page not given, told to ask again fd={d} retry={d}ms", .{
@@ -116,6 +119,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             );
             const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
             conn.stream_refuse(retry_ms, cookie);
+            // The engine's ends cleanly once sent, held until it is.
+            if (conn.state == .ending) {
+                server.live.ending_hold(server.connections, conn, server.tick_count);
+            }
         }
 
         /// Answer a ready request the server could not carry out: the
@@ -254,9 +261,11 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             // Pair: `stream_page_refused` refused a session change and a
             // page a stream does not carry.
             assert(slot.sidecar.handle_session == .none);
-            const html = slot.sidecar.html();
-            // A walk of the page: `stream_page_refused` checked it.
-            if (constants.verify) assert(http_response.stream_page_fits(html));
+            // A walk of the page: `stream_page_refused` checked it. The
+            // engine's event is checked where it is written.
+            if (constants.verify and !slot.sidecar.items_kept) {
+                assert(http_response.stream_page_fits(slot.sidecar.html()));
+            }
             const entry = &server.live.streams.entries[slot.stream.?];
             assert(entry.rendering);
             assert(entry.counter_dispatched <= slot.reads_counter.?);
@@ -299,7 +308,12 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                         server.state_machine.secret_key,
                     );
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                    conn.stream_open(slot.sidecar.html(), cookie);
+                    if (conn.engine != null) {
+                        const event_len = Server.Answers.stream_event_write(slot, conn);
+                        conn.stream_open_written(event_len, cookie);
+                    } else {
+                        conn.stream_open(slot.sidecar.html(), cookie);
+                    }
                 },
                 .closed => {
                     server.tracer.count(
@@ -334,7 +348,11 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             )) {
                 .send => {
                     server.tracer.count(.stream_rerenders_sent, 1);
-                    conn.stream_event(slot.sidecar.html());
+                    if (conn.engine != null) {
+                        conn.stream_event_written(Server.Answers.stream_event_write(slot, conn));
+                    } else {
+                        conn.stream_event(slot.sidecar.html());
+                    }
                 },
                 .unchanged => server.tracer.count(.stream_rerenders_unchanged, 1),
                 .closed => {},
@@ -444,6 +462,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                     "stream and answered a session change", .{ slot.reference, operation });
                 return .violation;
             }
+            if (slot.sidecar.items_kept) return Server.Answers.stream_refused(slot);
             const html = slot.sidecar.html();
             if (http_response.stream_page_fits(html)) return null;
             log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
@@ -453,8 +472,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 html.len,
                 http_response.stream_page_max,
             });
-            const sdk_page_max = comptime App.response_body_max(.large, false);
-            return if (html.len > sdk_page_max) .violation else .failed;
+            return if (html.len > http_response.answer_page_max) .violation else .failed;
         }
     };
 }

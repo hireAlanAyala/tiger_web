@@ -147,17 +147,29 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// The items of the render's list (protocol 19), at most
             /// `protocol.items_max`; 0 for a render that was not run.
             handle_item_count: u8 = 0,
-            /// How many of them are js or signals items, which the
-            /// server cannot deliver yet (`items_undeliverable`).
+            /// How many of them are js or signals items, which only the
+            /// browser engine's answers carry (`items_undeliverable`).
             handle_item_scripts: u8 = 0,
+            /// The answer is the browser engine's (`server_answers.zig`):
+            /// its list is kept whole, each item apart, never joined, and
+            /// a js or signals item is delivered. Set by the server before
+            /// the answer is read; false for a Datastar request's and a
+            /// document that does not use the engine, whose html items are
+            /// joined into one page.
+            items_kept: bool = false,
+            /// Where the list lies in `handle_buf`, from its count to its
+            /// last byte, when it is kept (`items`).
+            items_offset: u32 = 0,
+            items_len: u32 = 0,
             /// The checksum of the list as the sidecar encoded it, from
             /// its count to its last byte: what a stream compares to
             /// tell an unchanged page (`stream_page` in `server_stream_renders.zig`),
             /// taken before the html items are joined in place.
             handle_items_checksum: u128 = 0,
-            /// The list holds a js or signals item, which the server
-            /// cannot deliver yet: the answer was refused, its cause
-            /// `items_undeliverable` (`Failures.refused_cause`).
+            /// The list holds a js or signals item, and the answer is not
+            /// the engine's, which alone can deliver one: the answer was
+            /// refused, its cause `items_undeliverable`
+            /// (`Failures.refused_cause`).
             handle_items_undeliverable: bool = false,
             body_len: u16 = 0,
 
@@ -195,8 +207,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return self.handle_buf[off..][0..self.handle_dispatches_len];
             }
             pub fn html(self: *const Slot) []const u8 {
+                assert(!self.items_kept);
                 assert(self.html_offset + self.html_len <= self.handle_len);
                 return self.handle_buf[self.html_offset..][0..self.html_len];
+            }
+            /// The list as the sidecar encoded it, kept whole
+            /// (`items_kept`): `kissly.items_of` reads it.
+            pub fn items(self: *const Slot) []const u8 {
+                assert(self.items_kept);
+                assert(self.items_len >= 1);
+                assert(self.items_offset + self.items_len == self.handle_len);
+                return self.handle_buf[self.items_offset..][0..self.items_len];
             }
         };
 
@@ -479,18 +500,20 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 }
             }
             if (refusal_unkept(slot, reference)) |refusal| return refusal;
+            if (slot.items_kept) return null;
             return items_undeliverable(slot, reference);
         }
 
-        /// The server delivers a page today, on the Datastar path, and
-        /// nothing else: an answer whose list holds a js or signals
-        /// item fails, nothing of it applied, its cause
-        /// `items_undeliverable`. A tracked follow-up, not a
-        /// placeholder: it ends with the server's answers that carry
-        /// the whole list (`docs/plans/client-travel.md`, "What changes
-        /// in the code", step 4), when this refusal is deleted. Not a
-        /// violation: the SDK encodes what the render returned.
+        /// Only the browser engine's answers carry a js or signals item
+        /// (`items_kept`): a Datastar request's, and a document of a page
+        /// that does not use the engine, carry one page. An answer to one
+        /// of them whose list holds a js or signals item fails, nothing
+        /// of it applied, its cause `items_undeliverable`. It ends with
+        /// Datastar's path (`docs/plans/client-travel.md`, "What changes
+        /// in the code", step 6). Not a violation: the SDK encodes what
+        /// the render returned, not knowing which a request is.
         fn items_undeliverable(slot: *Slot, reference: u128) ?Refusal {
+            assert(!slot.items_kept);
             assert(!slot.handle_items_undeliverable);
             assert(!slot.handle_refused_unkept);
             assert(slot.handle_item_scripts <= slot.handle_item_count);
@@ -509,7 +532,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// `[kind][len: u32 BE][bytes]`, nothing after the last. Each
         /// item checked (`item_check`); false, with a warning, when the
         /// list is refused, a violation, as no correct SDK sends it.
-        /// When it is read: its checksum taken, and its html items
+        /// When it is read: its checksum taken, and, unless it is kept
+        /// (`items_kept`: `items_offset`, `items_len`), its html items
         /// joined in order over it, in place, as the page
         /// (`html_offset`, `html_len`).
         fn items_read(slot: *Slot, answer: []u8, start: u32, reference: u128) bool {
@@ -567,6 +591,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot.handle_items_checksum = checksum(answer[start..]);
             slot.html_offset = start;
             slot.html_len = 0;
+            if (slot.items_kept) {
+                slot.items_offset = start;
+                slot.items_len = @intCast(answer.len - start);
+                return true;
+            }
             // A list with a js or signals item is refused
             // (`items_undeliverable`): it has no page to join.
             if (scripts == 0) items_join(slot, answer, start);

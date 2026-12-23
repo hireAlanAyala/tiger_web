@@ -209,6 +209,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_concurrency.zig",
     "src/sim_sidecar_harness.zig",
     "src/sim_sidecar_cron.zig",
+    "src/sim_sidecar_engine.zig",
     "src/sim_sidecar_failures.zig",
     "src/sim_sidecar_lifecycle.zig",
     "src/sim_sidecar_native.zig",

@@ -11,7 +11,8 @@
 //! (`ServerType` over `SimIO`, SQLite in memory, a write-ahead log on
 //! disk) is sent HTTP requests, and a simulated sidecar answers every
 //! CALL with bytes made here: for a request of either runtime (one trip
-//! or two, read or mutation, Datastar or full page), for an operation a
+//! or two, read or mutation; a navigation, a Datastar request or a call
+//! of the browser's engine), for an operation a
 //! worker's run submitted (the one it named, or the worker's failure
 //! operation: a worker process, simulated too, answers each run with
 //! protocol 16's RESULT) and for a cron's run (the project's crons run
@@ -54,6 +55,23 @@
 //! names its user in a CALL, and its response rewrites it; one issued
 //! after names it; a sign-in is stamped after every cutoff committed.
 //!
+//! The answer's form (`framework/server_answers.zig`). A call of the
+//! engine (`Kissly-Request` and the server's `Kissly-Build`) is answered
+//! with one `kissly` event; a navigation routed to a page of the engine
+//! (here, two trips to the login page or the collection's, a live page)
+//! with the engine's document and its policy header; any other request
+//! as before, its html items joined into one page. The engine's forms
+//! keep the list whole, so a valid js or signals item is delivered, not
+//! failed. Each form has its own limits: the engine's are its answer's
+//! bytes in a large buffer, and for a live page's document its event in
+//! a stream's, measured before any write is applied; limit answers are
+//! built at them and one byte over. A taken answer's response is
+//! checked byte for byte against a model of each form written here
+//! (`engine_event_model`, `engine_document_model`), not the server's
+//! writer, and a failure to a call is the engine's notice. A call of
+//! another build, or of none, is told it is out of date, and no CALL is
+//! made.
+//!
 //! The database and the log are read right before each RESULT is
 //! written and right after the server took it: the server applies an
 //! answer in the poll that reads it. The response is checked when the
@@ -73,7 +91,11 @@ const wal_mod = @import("framework/wal.zig");
 const revocations = @import("framework/revocations.zig");
 const App = @import("app.zig");
 const sim_io = @import("sim_io.zig");
-const FailureOutcome = @import("framework/failure_page.zig").Outcome;
+const failure_page = @import("framework/failure_page.zig");
+const FailureOutcome = failure_page.Outcome;
+const checksum = @import("framework/checksum.zig").checksum;
+const http_response = @import("framework/http_response.zig");
+const kissly = @import("framework/kissly.zig");
 const SimIO = sim_io.SimIO;
 const Trace = @import("trace.zig");
 
@@ -114,12 +136,78 @@ const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 20
 /// one (131,072), less the full page's header reserve (512), or less the
 /// event stream's headers with room for a cookie (352) and one patch
 /// event's framing (48).
-fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
-    const size: u32 = switch (buffer) {
+fn page_max(buffer: Buffer, datastar: bool) u32 {
+    return if (datastar) buffer_size(buffer) - 352 - 48 else buffer_size(buffer) - 512;
+}
+
+const Buffer = enum { connection, large };
+
+fn buffer_size(buffer: Buffer) u32 {
+    return switch (buffer) {
         .connection => 65_536,
         .large => 131_072,
     };
-    return if (datastar) size - 352 - 48 else size - 512;
+}
+
+/// The forms of a request: a navigation, a Datastar request, or a call
+/// of the browser's engine.
+const RequestForm = enum { page, datastar, engine };
+
+/// The forms of an answer, as the server chooses them
+/// (`server_answers.Form`), modelled here: a call's is the engine's
+/// event whatever it is routed to; a navigation's is the engine's
+/// document when its operation's page uses the engine.
+const AnswerForm = enum { page, datastar, engine_event, engine_document };
+
+fn answer_form_of(form: RequestForm, operation: App.Operation) AnswerForm {
+    return switch (form) {
+        .page => if (App.engine_page(operation)) .engine_document else .page,
+        .datastar => .datastar,
+        .engine => .engine_event,
+    };
+}
+
+fn answer_form_engine(form: AnswerForm) bool {
+    return form == .engine_event or form == .engine_document;
+}
+
+/// The engine's limits, worked out here as `page_max` works out a
+/// page's, and checked against the server's in `engine_budgets_check`:
+/// an event stream's headers with room for a cookie (352); a document's
+/// header reserve (512); a stream's event, what a connection's buffer
+/// leaves after a stream's headers, its chunk's size line (391) and its
+/// CR LF (2).
+const engine_event_headers = 352;
+const engine_document_headers = 512;
+const engine_stream_event_max = 65_536 - 391 - 2;
+
+/// The bytes the engine's forms add to one html item of letters, at
+/// least one: an event's name, stamp and end (90) and the item's one
+/// data line (12); a document's wrap (127), and its answer script (108,
+/// and 5 for `live`).
+const engine_event_one_overhead = 90 + 12;
+
+fn engine_document_one_overhead(live: bool) u32 {
+    return 127 + 108 + @as(u32, if (live) 5 else 0);
+}
+
+/// The most bytes of page an answer in `form` carries in `buffer`, as
+/// one html item of letters for the engine's forms (the limit cases are
+/// built so). A live page's document is held to a stream's event too.
+fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
+    return switch (form) {
+        .page => page_max(buffer, false),
+        .datastar => page_max(buffer, true),
+        .engine_event => buffer_size(buffer) - engine_event_headers - engine_event_one_overhead,
+        .engine_document => document: {
+            const fits = buffer_size(buffer) - engine_document_headers -
+                engine_document_one_overhead(live);
+            if (buffer == .large and live) {
+                break :document @min(fits, engine_stream_event_max - engine_event_one_overhead);
+            }
+            break :document fits;
+        },
+    };
 }
 
 /// The SDK's `page_max`: the larger of the two budgets in a large
@@ -180,9 +268,20 @@ const worker_operations = operations: {
     break :operations list;
 };
 
+/// The operations a route may name whose pages use the engine: a
+/// navigation routed to one is answered with the engine's document.
+const engine_page_operations = operations: {
+    var list: []const App.Operation = &.{};
+    for (route_operations) |operation| {
+        if (App.engine_page(operation)) list = list ++ .{operation};
+    }
+    break :operations list;
+};
+
 comptime {
     assert(route_operations.len > 0);
     assert(worker_operations.len > 0);
+    assert(engine_page_operations.len > 0);
 }
 
 fn route_operation(value: u16) bool {
@@ -299,9 +398,9 @@ const HandleLimit = enum {
     item_script_byte,
     /// A js or signals item that is not JSON of its shape: a violation.
     item_script_json,
-    /// A valid js or signals item beside the html items: failed, the
-    /// sidecar kept, nothing applied (the server cannot deliver one
-    /// yet, `items_undeliverable`).
+    /// A valid js or signals item beside the html items: taken in the
+    /// engine's forms, which keep the list whole; in the others failed,
+    /// the sidecar kept, nothing applied (`items_undeliverable`).
     item_script_valid,
 };
 
@@ -358,6 +457,7 @@ const RouteField = enum {
 
 const Weights = struct {
     request: PRNG.EnumWeightsType(RequestKind),
+    form: PRNG.EnumWeightsType(RequestForm),
     flag: PRNG.EnumWeightsType(FlagMode),
     answer: PRNG.EnumWeightsType(AnswerMode),
     route: PRNG.EnumWeightsType(RouteMode),
@@ -373,6 +473,7 @@ const Weights = struct {
     fn init(prng: *PRNG) Weights {
         var weights: Weights = .{
             .request = fuzz.random_enum_weights(prng, RequestKind),
+            .form = fuzz.random_enum_weights(prng, RequestForm),
             .flag = fuzz.random_enum_weights(prng, FlagMode),
             .answer = fuzz.random_enum_weights(prng, AnswerMode),
             .route = fuzz.random_enum_weights(prng, RouteMode),
@@ -426,9 +527,12 @@ const Encoder = struct {
 /// far as its verdict depends on them.
 const HandleContext = struct {
     mutation: bool,
-    /// The request's kind of response; null for a submitted operation
+    /// The form of the request's answer; null for a submitted operation
     /// or a cron's run, which have no page.
-    datastar: ?bool,
+    form: ?AnswerForm,
+    /// The operation's page is live: an engine's document is held to a
+    /// stream's event too.
+    live: bool = false,
     pool_free: u8,
     /// The dispatches the pending index has room for.
     dispatch_room: u8,
@@ -497,8 +601,15 @@ const items_built_max = protocol.items_max + 1;
 const items_fault_room = 256;
 
 /// A built list as the server must count it: the count byte it carries
-/// and the length of its html items joined.
-const List = struct { count: u8, page_len: u32 };
+/// and the length of its html items joined; for the engine's forms, the
+/// bytes its answer takes in its buffer and whether it fits (its buffer,
+/// and for a live page's document a stream's event), when it reads.
+const List = struct {
+    count: u8,
+    page_len: u32,
+    engine_size: usize = 0,
+    engine_fits: bool = true,
+};
 
 /// The session part of a built handle answer: none, a sign-in (as a
 /// user not zero), a sign-out, a revoke of a user of the pool, or a
@@ -614,16 +725,26 @@ const Expect = enum {
     /// comes whose operation, body and row set count are the route
     /// result's own bytes.
     either_route,
+    /// A call of the engine of another build, or of none: the engine's
+    /// notice, before any CALL.
+    out_of_date,
 };
 
 /// The request in flight, and what its response must be.
 const Request = struct {
     active: bool = false,
     kind: RequestKind = undefined,
-    datastar: bool = false,
+    form: RequestForm = .page,
+    /// The form of the answer of its last handle_render CALL, and
+    /// whether that operation's page is live.
+    answer_form: AnswerForm = .page,
+    live: bool = false,
+    /// The order of dispatch a call states (`Kissly-Request`): every
+    /// CALL of it carries it; none for any other request.
+    dispatch: @import("framework/http.zig").Dispatch = .none,
     ticks: u32 = 0,
     expect: Expect = .pending,
-    /// The page of `.page`, or the answer of `.either_handle`, or the
+    /// The list of `.page`, or the answer of `.either_handle`, or the
     /// route result of `.either_route`, or one a handle_render CALL must
     /// follow (`route_follows`).
     saved_len: u32 = 0,
@@ -676,6 +797,10 @@ const Stats = struct {
     crons: u64 = 0,
     crons_accepted: u64 = 0,
     pages_large: u64 = 0,
+    /// Answers taken in the engine's forms, and calls of another build.
+    engine_events: u64 = 0,
+    engine_documents: u64 = 0,
+    out_of_date: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
@@ -752,6 +877,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     try env_init(env, allocator, args.seed);
     defer env_deinit(env);
 
+    engine_budgets_check(env);
     sidecar_connect(env);
     worker_connect(env);
     while (env.stats.results < events_max) step(env);
@@ -761,7 +887,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "submitted={d} submitted_accepted={d} crons={d} crons_accepted={d} " ++
-        "pages_large={d} timeouts={d} violations={d} kills={d} sessions={d} " ++
+        "pages_large={d} engine_events={d} engine_documents={d} out_of_date={d} " ++
+        "timeouts={d} violations={d} kills={d} sessions={d} " ++
         "new_visitors={d} revokes={d} sessions_ended={d} runs_none={d} runs_named={d} " ++
         "runs_threw={d} runs_stopped={d} worker_kills={d}", .{
         env.stats.requests,
@@ -777,6 +904,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.crons,
         env.stats.crons_accepted,
         env.stats.pages_large,
+        env.stats.engine_events,
+        env.stats.engine_documents,
+        env.stats.out_of_date,
         env.stats.timeouts,
         env.stats.violations,
         env.stats.kills,
@@ -806,7 +936,46 @@ fn comptime_check_budgets() void {
         assert(App.response_body_max(.connection, datastar) == page_max(.connection, datastar));
         assert(App.response_body_max(.large, datastar) == page_max(.large, datastar));
     }
-    assert(sdk_page_max() == @import("framework/http_response.zig").answer_page_max);
+    assert(sdk_page_max() == http_response.answer_page_max);
+    assert(engine_event_headers == sse.headers_max);
+    assert(engine_document_headers == http_response.header_reserve);
+    assert(engine_stream_event_max == http_response.engine_stream_event_max);
+    assert(buffer_size(.connection) == @import("framework/http.zig").send_buf_max);
+    assert(buffer_size(.large) == @import("framework/http.zig").response_large_max);
+}
+
+/// The engine's budgets worked out here are the server's: for each form,
+/// buffer and liveness, one html item of letters at the budget is the
+/// limit exactly, in this file's model and in the server's sizes
+/// (`http_response`), and one more byte is past it.
+fn engine_budgets_check(env: *Env) void {
+    const letters = env.expected_buf;
+    @memset(letters, 'a');
+    for ([_]AnswerForm{ .engine_event, .engine_document }) |form| {
+        for ([_]Buffer{ .connection, .large }) |buffer| {
+            for ([_]bool{ false, true }) |live| {
+                const budget = page_budget(form, buffer, live);
+                for ([_]u32{ budget, budget + 1 }) |len| {
+                    const bytes = letters[0..len];
+                    const items = [_]ModelItem{.{ .kind = .html, .bytes = bytes }};
+                    const kissly_items = [_]kissly.Item{.{ .kind = .html, .bytes = bytes }};
+                    const sizes = engine_sizes(form, live, &items);
+                    const size_server = if (form == .engine_event)
+                        http_response.engine_event_size(&kissly_items)
+                    else
+                        http_response.engine_document_size(&kissly_items, live);
+                    assert(sizes.size == size_server);
+                    assert(sizes.event == kissly.event_size(&kissly_items));
+                    const stream_bound = form == .engine_document and live and buffer == .large;
+                    const limit = if (stream_bound)
+                        sizes.event <= engine_stream_event_max
+                    else
+                        sizes.size <= buffer_size(buffer);
+                    assert(limit == (len == budget));
+                }
+            }
+        }
+    }
 }
 
 fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
@@ -1107,10 +1276,17 @@ fn request_poll(env: *Env) void {
 
 fn request_start(env: *Env) void {
     const kind = env.prng.enum_weighted(RequestKind, env.weights.request);
-    const datastar = env.prng.boolean();
-    env.request = .{ .active = true, .kind = kind, .datastar = datastar };
+    const form = env.prng.enum_weighted(RequestForm, env.weights.form);
+    env.request = .{ .active = true, .kind = kind, .form = form };
     env.stats.requests += 1;
     cookie_choose(env);
+    var headers_buf: [128]u8 = undefined;
+    const headers: []const u8 = switch (form) {
+        .page => "",
+        // As `SimIO.inject_post_datastar` sends it.
+        .datastar => "Datastar-Request: true\r\nConnection: close\r\n",
+        .engine => engine_headers(env, &headers_buf),
+    };
     switch (kind) {
         .one_trip_mutation => {
             env.post_next += 1;
@@ -1120,24 +1296,40 @@ fn request_start(env: *Env) void {
                 "{{\"id\":\"{x:0>32}\",\"name\":\"Widget\",\"price_cents\":100}}",
                 .{@as(u128, env.post_next)},
             ) catch unreachable;
-            if (datastar) {
-                env.io.inject_post_datastar(http_client, "/products", body);
-            } else {
-                env.io.inject_post(http_client, "/products", body);
-            }
+            env.io.inject_post_with_headers(http_client, "/products", body, headers);
         },
         // `list_collections`: the server runs its query, one trip.
-        .one_trip_read => if (datastar) {
-            env.io.inject_get_datastar(http_client, "/collections");
-        } else {
-            env.io.inject_get(http_client, "/collections");
-        },
-        .two_trip => if (datastar) {
-            env.io.inject_post_datastar(http_client, "/orders", "{}");
-        } else {
-            env.io.inject_post(http_client, "/orders", "{}");
-        },
+        .one_trip_read => env.io.inject_get_with_headers(http_client, "/collections", headers),
+        .two_trip => env.io.inject_post_with_headers(http_client, "/orders", "{}", headers),
     }
+}
+
+/// A call's headers: its page and order (`Kissly-Request`), and the
+/// server's build; now and then another build, or none, and then the
+/// call is told it is out of date before any CALL.
+fn engine_headers(env: *Env, buf: *[128]u8) []const u8 {
+    const prng = &env.prng;
+    const request = &env.request;
+    request.dispatch = .{
+        .page = prng.int(u128) | 1,
+        .order = prng.range_inclusive(u32, 1, std.math.maxInt(u32)),
+    };
+    const stale = prng.chance(PRNG.ratio(1, 32));
+    const build: ?u128 = if (!stale)
+        App.engine_build
+    else if (prng.boolean())
+        App.engine_build ^ (prng.int(u128) | 1)
+    else
+        null;
+    if (stale) request.expect = .out_of_date;
+    const head = std.fmt.bufPrint(buf, "Kissly-Request: {x:0>32} {d}\r\n", .{
+        request.dispatch.page,
+        request.dispatch.order,
+    }) catch unreachable;
+    const value = build orelse return head;
+    const tail = std.fmt.bufPrint(buf[head.len..], "Kissly-Build: {x:0>32}\r\n", .{value}) catch
+        unreachable;
+    return buf[0 .. head.len + tail.len];
 }
 
 /// The cookie the request sends: signed for a visitor, signed in or
@@ -1568,7 +1760,11 @@ fn call_answer(env: *Env, call: Call) void {
     // carries the one time and identity it was given, on one trip or
     // two: its cookie's, or a new visitor with no user.
     assert(env.request.active);
+    // A call of another build is told so before any CALL.
+    assert(env.request.expect != .out_of_date);
     if (env.request.context == null) {
+        // The order of dispatch a call stated, none for any other.
+        assert(std.meta.eql(call.context.dispatch, env.request.dispatch));
         if (env.request.cookie) |cookie| {
             assert(call.context.visitor == cookie.visitor);
             // Its session as the model said when it started, or, with
@@ -1626,13 +1822,17 @@ fn handle_render_answer(env: *Env, call: Call) void {
     // A route result that names a worker's operation is refused, from
     // any bytes: no request's CALL names one.
     assert(!operation.is_worker());
+    // The form of the answer is the operation's, as this CALL names it
+    // (a route result or a reroute may have named another).
+    env.request.answer_form = answer_form_of(env.request.form, operation);
+    env.request.live = App.is_live(operation);
 
     const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
     var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation };
     var data: []const u8 = &.{};
     switch (flag) {
         .success => {
-            const context = request_context(env, operation.is_mutation());
+            const context = request_context(env, operation);
             const record = handle_make(env, context);
             answered.verdict = record.verdict;
             answered.handle = record;
@@ -1781,7 +1981,7 @@ fn submitted_answer(env: *Env, call: Call) void {
     if (flag == .success) {
         const record = handle_make(env, .{
             .mutation = true,
-            .datastar = null,
+            .form = null,
             .pool_free = env.server.response_pool.free_count(),
             .dispatch_room = dispatch_room(env, 1),
         });
@@ -1823,7 +2023,7 @@ fn cron_answer(env: *Env, call: Call) void {
     if (flag == .success) {
         const record = handle_make(env, .{
             .mutation = operation.is_mutation(),
-            .datastar = null,
+            .form = null,
             .pool_free = env.server.response_pool.free_count(),
             .dispatch_room = dispatch_room(env, 0),
         });
@@ -1875,10 +2075,12 @@ fn cron_checked(
     }
 }
 
-fn request_context(env: *Env, mutation: bool) HandleContext {
+fn request_context(env: *Env, operation: App.Operation) HandleContext {
+    assert(env.request.answer_form == answer_form_of(env.request.form, operation));
     return .{
-        .mutation = mutation,
-        .datastar = env.request.datastar,
+        .mutation = operation.is_mutation(),
+        .form = env.request.answer_form,
+        .live = env.request.live,
         .pool_free = env.server.response_pool.free_count(),
         .dispatch_room = dispatch_room(env, 0),
     };
@@ -2149,14 +2351,22 @@ fn handle_checked(
             entry_check(env, answered, record, entry, false);
             rows_check(env, record, before, after);
             assert(after.pending == before.pending + record.dispatch_count);
-            // The page is the list's html items joined, in order.
+            // The list, kept to hold the response to: in the engine's
+            // forms each item apart, in the others the page its html
+            // items join into.
             const list = env.answer[record.items_at..record.len];
-            const page_len = items_page(list, env.saved).?;
-            assert(page_len == record.page_len);
-            env.request.saved_len = page_len;
+            const form = env.request.answer_form;
+            if (answer_form_engine(form)) {
+                var items: [protocol.items_max]ModelItem = undefined;
+                assert(items_parse(list, &items) != null);
+            } else {
+                assert(items_page(list, env.page_buf).? == record.page_len);
+            }
+            stdx.copy_disjoint(.exact, u8, env.saved[0..list.len], list);
+            env.request.saved_len = @intCast(list.len);
             env.request.session = record.session;
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
-            if (page_len > page_max(.connection, env.request.datastar)) {
+            if (record.page_len > page_budget(form, .connection, env.request.live)) {
                 env.stats.pages_large += 1;
             }
             request_expect(env, .page);
@@ -2359,7 +2569,7 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         .page => {
             assert(response.status_code == 200);
             assert(response.failure() == null);
-            page_check(env, response.body, env.saved[0..request.saved_len]);
+            answer_check(env, response, env.saved[0..request.saved_len]);
             env.stats.accepted += 1;
         },
         .refused => {
@@ -2376,8 +2586,19 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
         },
         .unmapped => {
             assert(response.status_code == 200);
-            assert(std.mem.eql(u8, response.body, unmapped_body));
+            if (request.form == .engine) {
+                // A call: the engine's notice that this could not be done.
+                notice_check(response, .not_done);
+            } else {
+                assert(std.mem.eql(u8, response.body, unmapped_body));
+            }
             env.stats.unmapped += 1;
+        },
+        .out_of_date => {
+            assert(response.status_code == 200);
+            assert(request.context == null);
+            notice_check(response, .out_of_date);
+            env.stats.out_of_date += 1;
         },
         .either_handle => either_handle_check(env, response),
         .either_route => {
@@ -2396,7 +2617,9 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
 /// request's cookie's, or a new one) and the user after the change.
 fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAction) void {
     const request = &env.request;
-    if (request.expect == .unmapped) {
+    // The plain answer to a request no route takes; a call's notice
+    // carries a cookie as a failure's does.
+    if (request.expect == .unmapped and request.form != .engine) {
         assert(response.set_cookie == null);
         return;
     }
@@ -2471,7 +2694,9 @@ fn answer_session(answer: []const u8) App.SessionAction {
 }
 
 /// The framework's failure page for `outcome`, answered 200, of the kind
-/// the request is: a whole document, or one event for Datastar.
+/// the request is: a whole document, one event for Datastar, or the
+/// engine's notice for a call (`failure_page.write_engine`), whatever
+/// page its operation is.
 fn failure_check(
     env: *const Env,
     response: SimIO.HttpResponse,
@@ -2480,13 +2705,71 @@ fn failure_check(
     assert(response.status_code == 200);
     assert(response.failure() == outcome);
     const event = "event: datastar-patch-elements\n";
-    assert(std.mem.startsWith(u8, response.body, event) == env.request.datastar);
+    const datastar = env.request.form == .datastar;
+    assert(std.mem.startsWith(u8, response.body, event) == datastar);
+    if (env.request.form == .engine) {
+        notice_check(response, failure_page.Notice.of(outcome));
+    } else {
+        assert(failure_page.notice_of(response.body) == null);
+    }
+}
+
+/// The engine's notice: one `kissly` event, its element the engine's.
+fn notice_check(response: SimIO.HttpResponse, notice: failure_page.Notice) void {
+    assert(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
+    assert(std.mem.endsWith(u8, response.body, "</div>\n\n"));
+    assert(failure_page.notice_of(response.body) == notice);
+}
+
+/// The response to a taken answer, its list `list`, in the form the
+/// request's answer takes: the page its html items join into, as is or
+/// in one patch event for Datastar; or the engine's event or document,
+/// every item apart, under the build and the list's sum, every byte as
+/// this file's model writes it. A document of the engine is sent with
+/// its policy header, and no other answer is.
+fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void {
+    const head = response_head(env);
+    const policy = std.mem.indexOf(u8, head, engine_policy_header) != null;
+    assert(policy == (env.request.answer_form == .engine_document));
+    switch (env.request.answer_form) {
+        .page, .datastar => {
+            assert(std.mem.indexOf(u8, head, "Content-Security-Policy") == null);
+            const page_len = items_page(list, env.page_buf).?;
+            if (env.request.answer_form == .page) assert(response.body.len == page_len);
+            page_check(env, response.body, env.page_buf[0..page_len]);
+        },
+        .engine_event, .engine_document => {
+            var items_buf: [protocol.items_max]ModelItem = undefined;
+            const items = items_parse(list, &items_buf).?;
+            const sum = checksum(list);
+            var out: ModelOut = .{ .buf = env.expected_buf };
+            if (env.request.answer_form == .engine_event) {
+                assert(std.mem.indexOf(u8, head, "Content-Type: text/event-stream\r\n") != null);
+                engine_event_model(&out, sum, items);
+                env.stats.engine_events += 1;
+            } else {
+                assert(std.mem.indexOf(u8, head, "Content-Type: text/html") != null);
+                engine_document_model(&out, sum, env.request.live, items);
+                env.stats.engine_documents += 1;
+            }
+            assert(std.mem.eql(u8, response.body, env.expected_buf[0..out.len]));
+        },
+    }
+}
+
+/// The head of the response the client has, to its last header's CR LF.
+fn response_head(env: *const Env) []const u8 {
+    const client = &env.io.clients[http_client];
+    const bytes = client.recv_buf[0..client.recv_len];
+    const end = std.mem.indexOf(u8, bytes, "\r\n\r\n").?;
+    return bytes[0 .. end + 2];
 }
 
 /// The page the client was sent is the page the answer carried, every
 /// byte: as is, or in one patch event for Datastar (none for no page).
 fn page_check(env: *Env, body: []const u8, page: []const u8) void {
-    if (!env.request.datastar) {
+    assert(!answer_form_engine(env.request.answer_form));
+    if (env.request.answer_form != .datastar) {
         assert(std.mem.eql(u8, body, page));
         return;
     }
@@ -2517,8 +2800,9 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
 }
 
 /// An answer the server could take or not: refused, nothing changed;
-/// taken, the answer's last bytes are a list of html items alone, and
-/// the page sent is their join; what comes before the list is the
+/// taken, the answer's last bytes are a list the request's form reads
+/// (`answer_check`: html items alone joined into the page, or the
+/// engine's items apart); what comes before the list is the
 /// header, the writes and dispatches the log entry holds
 /// (`entry_account`, checked when it was taken), and the dispatch
 /// count; none of it cut.
@@ -2545,9 +2829,9 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
     }
     // What is not the list: the header, then the log entry's body
     // and the dispatch count between its two sections. The list is
-    // what is left, and it gives the page: its size in a Datastar
-    // response depends on its line breaks, so it is not read off the
-    // response.
+    // what is left, and it gives the response: its size in a Datastar
+    // response or an engine's event depends on its line breaks, so it
+    // is not read off the response.
     const header_len = answer_header_len(answer);
     const body_len = if (request.either_entry_len == 0)
         0
@@ -2555,9 +2839,7 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
         request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
     assert(header_len + body_len + 1 <= answer.len);
     const list = answer[header_len + body_len + 1 ..];
-    const page_len = items_page(list, env.page_buf).?;
-    if (!request.datastar) assert(page_len == response.body.len);
-    page_check(env, response.body, env.page_buf[0..page_len]);
+    answer_check(env, response, list);
     env.stats.either_accepted += 1;
     env.stats.accepted += 1;
 }
@@ -2569,7 +2851,8 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
 /// the list: one it refuses as a violation (over `items_max`, cut short,
 /// bytes after it, a kind none of `ItemKind`, html that is not UTF-8 or
 /// holds a control byte but TAB, LF and CR), or one holding a js or
-/// signals item, which fails whether or not it is valid.
+/// signals item, which a form that joins the list fails whether or not
+/// it is valid (the engine's forms read it with `items_parse`).
 fn items_page(list: []const u8, page: []u8) ?u32 {
     assert(page.len >= list.len);
     if (list.len == 0) return null;
@@ -2599,6 +2882,195 @@ fn items_page(list: []const u8, page: []u8) ?u32 {
 }
 
 // =====================================================================
+// The engine's answers, modelled: written here from the rules
+// (`docs/plans/client-travel.md`, section 3; the vectors of
+// `packages/vectors/answer_vectors.json`), not with `kissly.zig`, so
+// that a change to the server's writer is a difference here.
+// =====================================================================
+
+/// One item of a list the engine keeps: its kind and its bytes, a slice
+/// of the list.
+const ModelItem = struct { kind: protocol.ItemKind, bytes: []const u8 };
+
+/// The policy a document of the engine is sent with.
+const engine_policy_header = "Content-Security-Policy: script-src 'self'; " ++
+    "object-src 'none'; base-uri 'none'\r\n";
+
+/// The items of a list the engine's forms keep, as the server must read
+/// it (`items_read`, `item_check`): the count, then each item's kind,
+/// length and bytes, nothing after the last; each item UTF-8, html with
+/// no control byte but TAB, LF and CR, a js or signals item with no
+/// control byte and no `<`, and JSON of its shape. Null when the server
+/// must refuse it.
+fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]const ModelItem {
+    if (list.len == 0) return null;
+    const count = list[0];
+    if (count > protocol.items_max) return null;
+    var pos: usize = 1;
+    for (out[0..count]) |*item| {
+        if (list.len - pos < protocol.item_header_size) return null;
+        const kind = std.meta.intToEnum(protocol.ItemKind, list[pos]) catch return null;
+        const len = std.mem.readInt(u32, list[pos + 1 ..][0..4], .big);
+        pos += protocol.item_header_size;
+        if (list.len - pos < len) return null;
+        const bytes = list[pos..][0..len];
+        if (!std.unicode.utf8ValidateSlice(bytes)) return null;
+        for (bytes) |byte| {
+            const control = byte < 0x20 or byte == 0x7f;
+            const allowed = switch (kind) {
+                .html => !control or byte == '\t' or byte == '\n' or byte == '\r',
+                .js, .signals => !control and byte != '<',
+            };
+            if (!allowed) return null;
+        }
+        if (kind != .html) {
+            if (json_validate.validate(bytes, script_shape(kind)) != null) return null;
+        }
+        item.* = .{ .kind = kind, .bytes = bytes };
+        pos += len;
+    }
+    if (pos != list.len) return null;
+    return out[0..count];
+}
+
+/// Where the model writes, or, with no buffer, only counts.
+const ModelOut = struct {
+    buf: ?[]u8,
+    len: usize = 0,
+
+    fn raw(out: *ModelOut, bytes: []const u8) void {
+        if (out.buf) |buf| stdx.copy_disjoint(.exact, u8, buf[out.len..][0..bytes.len], bytes);
+        out.len += bytes.len;
+    }
+
+    /// 32 lowercase hex digits.
+    fn hex(out: *ModelOut, value: u128) void {
+        var digits: [32]u8 = undefined;
+        assert((std.fmt.bufPrint(&digits, "{x:0>32}", .{value}) catch unreachable).len == 32);
+        out.raw(&digits);
+    }
+
+    fn stamp(out: *ModelOut, sum: u128) void {
+        out.hex(App.engine_build);
+        out.raw(" ");
+        out.hex(sum);
+    }
+};
+
+/// A call's answer: one event named `kissly`; its stamp line, `at` and
+/// the build and the sum; each item in the list's order, markup one
+/// data line a line of it (cut at CR LF, CR or LF; `html` begins an
+/// item, `+` continues it, the line after one space, none for an empty
+/// line), a js or signals item one data line of its kind and bytes;
+/// then the blank line.
+fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) void {
+    out.raw("event: kissly\ndata: at ");
+    out.stamp(sum);
+    out.raw("\n");
+    for (items) |item| {
+        switch (item.kind) {
+            .html => {
+                var start: usize = 0;
+                // Bounded: a line for each line break, and the last.
+                for (0..item.bytes.len + 1) |line_index| {
+                    const end = std.mem.indexOfAnyPos(u8, item.bytes, start, "\r\n");
+                    const line = item.bytes[start .. end orelse item.bytes.len];
+                    out.raw(if (line_index == 0) "data: html" else "data: +");
+                    if (line.len > 0) {
+                        out.raw(" ");
+                        out.raw(line);
+                    }
+                    out.raw("\n");
+                    const at = end orelse break;
+                    const crlf = item.bytes[at] == '\r' and at + 1 < item.bytes.len and
+                        item.bytes[at + 1] == '\n';
+                    start = at + @as(usize, if (crlf) 2 else 1);
+                } else unreachable;
+            },
+            .js, .signals => {
+                out.raw("data: ");
+                out.raw(@tagName(item.kind));
+                out.raw(" ");
+                out.raw(item.bytes);
+                out.raw("\n");
+            },
+        }
+    }
+    out.raw("\n");
+}
+
+/// A navigation's document: the html items as they are, inside the
+/// document that loads the engine unless their markup begins (after
+/// spaces, tabs and line breaks, in any case) with `<!doctype` or
+/// `<html`; then the inert answer script, its stamp, ` live` for a live
+/// page, and each js or signals item a line of its kind and bytes.
+fn engine_document_model(out: *ModelOut, sum: u128, live: bool, items: []const ModelItem) void {
+    if (engine_document_wraps(items)) {
+        out.raw("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-");
+        out.hex(App.engine_build);
+        out.raw(".js></script></head><body>");
+    }
+    for (items) |item| {
+        if (item.kind == .html) out.raw(item.bytes);
+    }
+    out.raw("<script type=\"kissly-answer\">\nat ");
+    out.stamp(sum);
+    if (live) out.raw(" live");
+    out.raw("\n");
+    for (items) |item| {
+        if (item.kind == .html) continue;
+        out.raw(@tagName(item.kind));
+        out.raw(" ");
+        out.raw(item.bytes);
+        out.raw("\n");
+    }
+    out.raw("</script>");
+}
+
+/// Whether a document's markup is put inside the one that loads the
+/// engine: its first nine bytes after white space, lowercased, begin
+/// with neither word.
+fn engine_document_wraps(items: []const ModelItem) bool {
+    var prefix: [9]u8 = undefined;
+    var prefix_len: usize = 0;
+    var started = false;
+    for (items) |item| {
+        if (item.kind != .html) continue;
+        for (item.bytes) |byte| {
+            if (prefix_len == prefix.len) break;
+            const space = byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+            if (!started and space) continue;
+            started = true;
+            prefix[prefix_len] = std.ascii.toLower(byte);
+            prefix_len += 1;
+        }
+    }
+    const markup = prefix[0..prefix_len];
+    if (std.mem.startsWith(u8, markup, "<!doctype")) return false;
+    return !std.mem.startsWith(u8, markup, "<html");
+}
+
+/// The bytes an answer in the engine's `form` takes in its buffer (its
+/// headers' room, then its event or document), and its event's bytes,
+/// which a live page's document is held to as a stream's.
+fn engine_sizes(form: AnswerForm, live: bool, items: []const ModelItem) struct {
+    size: usize,
+    event: usize,
+} {
+    var event: ModelOut = .{ .buf = null };
+    engine_event_model(&event, 0, items);
+    switch (form) {
+        .engine_event => return .{ .size = engine_event_headers + event.len, .event = event.len },
+        .engine_document => {
+            var document: ModelOut = .{ .buf = null };
+            engine_document_model(&document, 0, live, items);
+            return .{ .size = engine_document_headers + document.len, .event = event.len };
+        },
+        .page, .datastar => unreachable,
+    }
+}
+
+// =====================================================================
 // Handle answers.
 // =====================================================================
 
@@ -2622,7 +3094,7 @@ fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
     // operation's or a cron's does not (`.session_no_browser`). A mutation's, any
     // of them, revokes now and then (`.session_revoke_read`).
     if (prng.chance(PRNG.ratio(1, 4))) {
-        const browser = context.datastar != null;
+        const browser = context.form != null;
         shape.session = switch (prng.int_inclusive(u8, 3)) {
             0 => if (browser) .sign_in else .none,
             1 => if (browser) .sign_out else .none,
@@ -2649,7 +3121,7 @@ fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
         shape.status_unknown = true;
         if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
     }
-    items_settle(prng, &shape, context.datastar != null);
+    items_settle(prng, &shape, context.form != null);
     return shape;
 }
 
@@ -2673,16 +3145,16 @@ fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
     shape.fails_index = env.prng.int_inclusive(u8, shape.writes - 1);
     // Now and then with a page in a large buffer, which the failure
     // must give back.
-    if (context.datastar) |datastar| {
+    if (context.form) |form| {
         if (env.prng.boolean()) {
             shape.page_len = env.prng.range_inclusive(
                 u32,
-                page_max(.connection, datastar) + 1,
-                page_max(.large, datastar),
+                page_budget(form, .connection, context.live) + 1,
+                page_budget(form, .large, context.live),
             );
         }
     }
-    items_settle(&env.prng, &shape, context.datastar != null);
+    items_settle(&env.prng, &shape, context.form != null);
     return shape;
 }
 
@@ -2692,9 +3164,9 @@ fn page_len_random(env: *Env, context: HandleContext) u32 {
     const prng = &env.prng;
     // A submitted operation and a cron have no render: no page
     // (`.page_no_browser`).
-    const datastar = context.datastar orelse return 0;
-    const connection_max = page_max(.connection, datastar);
-    const large_max = page_max(.large, datastar);
+    const form = context.form orelse return 0;
+    const connection_max = page_budget(form, .connection, context.live);
+    const large_max = page_budget(form, .large, context.live);
     return switch (prng.int_inclusive(u8, 9)) {
         0 => 0,
         1...5 => prng.int_inclusive(u32, 300),
@@ -2712,9 +3184,10 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
     // A submitted operation's or a cron's page is refused: none, but where the
     // limit is a page's.
     var shape: HandleShape = .{
-        .page_len = if (context.datastar == null) 0 else prng.int_inclusive(u32, 64),
+        .page_len = if (context.form == null) 0 else prng.int_inclusive(u32, 64),
     };
-    const datastar = context.datastar orelse prng.boolean();
+    // With no browser, a budget of either form of a page.
+    const form = context.form orelse if (prng.boolean()) AnswerForm.datastar else .page;
     switch (limit) {
         .writes_at => shape.writes = protocol.writes_max,
         .writes_over => shape.writes = protocol.writes_max + 1,
@@ -2739,10 +3212,17 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         },
         .dispatches_at => shape.dispatches = constants.dispatches_per_handle_max,
         .dispatches_over => shape.dispatches = constants.dispatches_per_handle_max + 1,
-        .page_connection_at => shape.page_len = page_max(.connection, datastar),
-        .page_connection_over => shape.page_len = page_max(.connection, datastar) + 1,
-        .page_large_at => shape.page_len = page_max(.large, datastar),
-        .page_large_over => shape.page_len = page_max(.large, datastar) + 1,
+        .page_connection_at, .page_connection_over, .page_large_at, .page_large_over => {
+            const buffer: Buffer = switch (limit) {
+                .page_connection_at, .page_connection_over => .connection,
+                else => .large,
+            };
+            const over = limit == .page_connection_over or limit == .page_large_over;
+            shape.page_len = page_budget(form, buffer, context.live) + @intFromBool(over);
+            // The engine's budgets are of one item: split, each item
+            // adds its own line.
+            if (answer_form_engine(form)) shape.items = 1;
+        },
         .session_unknown => shape.session = .unknown_byte,
         .session_user_zero => shape.session = .sign_in_zero,
         .session_revoke_zero => shape.session = .revoke_zero,
@@ -2787,7 +3267,7 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         },
         else => handle_shape_limit_items(prng, &shape, limit),
     }
-    items_settle(prng, &shape, context.datastar != null);
+    items_settle(prng, &shape, context.form != null);
     if (shape.items_fault == .kind_unknown) shape.items = @max(shape.items, 1);
     return shape;
 }
@@ -2818,7 +3298,7 @@ fn handle_shape_limit_items(prng: *PRNG, shape: *HandleShape, limit: HandleLimit
 fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdict {
     switch (shape.session) {
         .none, .revoke => {},
-        .sign_in, .sign_out, .revoke_sign_in => if (context.datastar == null) return .refuse,
+        .sign_in, .sign_out, .revoke_sign_in => if (context.form == null) return .refuse,
         .unknown_byte, .sign_in_zero, .revoke_zero => return .refuse,
     }
     if (shape.keep > 1) return .refuse;
@@ -2850,22 +3330,33 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
     if (shape.status_unknown and shape.keep == 0 and (shape.writes > 0 or shape.dispatches > 0)) {
         return .refuse_kept;
     }
-    // A js or signals item: failed, the sidecar kept, whatever the page.
-    if (shape.items_fault == .script_valid) return .refuse_kept;
+    // A js or signals item: failed, the sidecar kept, whatever the page,
+    // but to the engine's forms, which keep the list whole.
+    const engine = if (context.form) |form| answer_form_engine(form) else false;
+    if (shape.items_fault == .script_valid and !engine) return .refuse_kept;
     const page_len = list.page_len;
-    if (context.datastar) |datastar| {
-        if (page_len > sdk_page_max()) return .refuse;
-        if (page_len > page_max(.large, datastar)) return .refuse_kept;
+    if (context.form) |form| {
+        // Over its budget, as the SDK refuses it, a violation; within
+        // the SDK's and over the request's, the render's failure.
+        if (engine) {
+            if (!list.engine_fits) return if (page_len > sdk_page_max()) .refuse else .refuse_kept;
+        } else {
+            if (page_len > sdk_page_max()) return .refuse;
+            if (page_len > page_max(.large, form == .datastar)) return .refuse_kept;
+        }
     } else if (list.count > 0) {
         // A submitted operation's or a cron's: no browser, no render,
         // and so no item, empty or not.
         return .refuse;
     }
     if (shape.dispatches > context.dispatch_room) return .nothing_applied;
-    if (context.datastar) |datastar| {
-        if (page_len > page_max(.connection, datastar) and context.pool_free == 0) {
-            return .nothing_applied;
-        }
+    if (context.form) |form| {
+        // Over a connection's own buffer: a large one, or none free.
+        const large = if (engine)
+            list.engine_size > buffer_size(.connection)
+        else
+            page_len > page_max(.connection, form == .datastar);
+        if (large and context.pool_free == 0) return .nothing_applied;
     }
     if (shape.fails_index != null) return .fail;
     if (shape.rows_wrong_index != null) return .fail;
@@ -2910,11 +3401,34 @@ fn handle_build(
         record.dispatch_at[index] = encoder.len;
         dispatch_build(env, encoder);
     }
-    const list = items_build(env, encoder, shape, &record);
+    var list = items_build(env, encoder, shape, &record);
     if (shape.frame_full) assert(encoder.len == answer_max);
     record.len = encoder.len;
+    if (context.form) |form| {
+        if (answer_form_engine(form)) {
+            engine_measure(&list, encoder.buf[record.items_at..record.len], form, context.live);
+        }
+    }
     record.verdict = handle_verdict(context, shape, list);
     return record;
+}
+
+/// The bytes the engine's answer of a built list takes, and whether it
+/// fits: its buffer, a large one at most; for a live page's document,
+/// its event within a stream's too. A list the server refuses on sight
+/// is measured as nothing: its verdict says so first.
+fn engine_measure(list: *List, bytes: []const u8, form: AnswerForm, live: bool) void {
+    var items_buf: [protocol.items_max]ModelItem = undefined;
+    const items = items_parse(bytes, &items_buf) orelse {
+        assert(list.engine_size == 0);
+        return;
+    };
+    const sizes = engine_sizes(form, live, items);
+    list.engine_size = sizes.size;
+    const fits_buffer = sizes.size <= buffer_size(.large);
+    const fits_stream = form != .engine_document or !live or
+        sizes.event <= engine_stream_event_max;
+    list.engine_fits = fits_buffer and fits_stream;
 }
 
 /// The render's list (protocol 19): `shape.items` html items of letters
@@ -3638,8 +4152,14 @@ fn route_shape_valid(env: *Env) RouteShape {
         prng.int_inclusive(u8, protocol.queries_max)
     else
         prng.int_inclusive(u8, 3);
+    // Now and then a page of the engine: two of the many operations,
+    // too rare otherwise for a navigation to reach its document.
+    const operations = if (prng.chance(PRNG.ratio(1, 4)))
+        engine_page_operations
+    else
+        route_operations;
     return .{
-        .operation = @intFromEnum(route_operations[prng.index(route_operations)]),
+        .operation = @intFromEnum(operations[prng.index(operations)]),
         .body_len = if (prng.chance(PRNG.ratio(1, 8)))
             prng.int_inclusive(u32, App.body_max)
         else

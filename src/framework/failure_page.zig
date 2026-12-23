@@ -48,6 +48,7 @@ const sse = @import("sse.zig");
 const protocol = @import("protocol.zig");
 const failure_record = @import("failure_record.zig");
 const cross_site = @import("cross_site.zig");
+const kissly = @import("kissly.zig");
 
 /// What the server knows about a request it could not carry out, and
 /// so what the page may tell the reader.
@@ -453,7 +454,7 @@ pub fn write_development(
 
     var section_buffer: [section_size_max]u8 = undefined;
     var section_out = Out{ .buffer = &section_buffer };
-    section_write(&section_out, outcome, shown, development.db_path());
+    section_write(&section_out, outcome, shown, development.db_path(), .page);
     const section = section_out.written();
     // One line, as a Datastar event's data line must be: every value
     // was escaped (`Out.escaped`). On a failure, in development only.
@@ -652,8 +653,15 @@ const navigation_head_after_length = "\r\nConnection: close\r\n";
 /// it does not remove the notice (`onclick` on the section), so its
 /// commands can be selected and copied.
 const section_open = "<section data-tiger-web-record onclick=\"event.stopPropagation()\" " ++
-    "style=\"margin-top:1rem;padding-top:0.5rem;border-top:1px solid #d99;" ++
-    "cursor:auto;user-select:text;max-height:70vh;overflow:auto\">";
+    section_style ++ ">";
+/// The engine's notice has no handler to stop: the policy runs no
+/// inline script, and the notice is not removed by a click.
+const section_open_engine = "<section data-tiger-web-record " ++ section_style ++ ">";
+const section_style = "style=\"margin-top:1rem;padding-top:0.5rem;border-top:1px solid #d99;" ++
+    "cursor:auto;user-select:text;max-height:70vh;overflow:auto\"";
+
+/// Where a section is shown: a page or Datastar notice, or the engine's.
+const SectionHost = enum { page, engine };
 const pre_open = "<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere;margin:0.5rem 0\">";
 
 /// What every section begins with: why the page shows more.
@@ -668,8 +676,12 @@ fn section_write(
     outcome: Outcome,
     shown_maybe: ?*const Shown,
     db_path: []const u8,
+    host: SectionHost,
 ) void {
-    out.raw(section_open);
+    out.raw(switch (host) {
+        .page => section_open,
+        .engine => section_open_engine,
+    });
     out.raw(section_preface);
     const shown = shown_maybe orelse {
         out.raw("<p>No record: this request was answered before it held a slot (no " ++
@@ -848,6 +860,196 @@ pub fn reference_of(body: []const u8) ?u128 {
     const value = std.fmt.parseInt(u128, digits, 16) catch return null;
     if (value == 0) return null;
     return value;
+}
+
+// =====================================================================
+// The browser engine's notices (`docs/plans/client-travel.md`, section
+// 3, "The framework's own answers"): the answer to a call of the engine
+// that the server could not carry out, or will not. One `kissly` event
+// (`kissly.zig`) whose one `html` item is the notice, an element with
+// the id `kissly-failure`: the engine keeps an empty element of that id
+// at the end of the page's body, and swaps the notice into it, so a
+// second notice replaces the first. No handler on it: the page's
+// policy runs no inline script (`kissly.policy_header`). A navigation
+// is answered as today (`write`), a document.
+// =====================================================================
+
+/// What a notice to the engine says: a failure's outcome, as the other
+/// pages say it, or one of the engine's own two.
+pub const Notice = enum {
+    nothing_applied,
+    failed,
+    saved_not_shown,
+    /// The call's page is of another build (its `Kissly-Build` is not
+    /// the server's): told before any route runs, so an old page's call
+    /// is never run as another operation.
+    out_of_date,
+    /// What it asked for is no operation: no route takes its address,
+    /// or the route declined it.
+    not_done,
+
+    pub fn of(outcome_value: Outcome) Notice {
+        return switch (outcome_value) {
+            .nothing_applied => .nothing_applied,
+            .failed => .failed,
+            .saved_not_shown => .saved_not_shown,
+        };
+    }
+
+    fn outcome_of_notice(notice: Notice) ?Outcome {
+        return switch (notice) {
+            .nothing_applied => .nothing_applied,
+            .failed => .failed,
+            .saved_not_shown => .saved_not_shown,
+            .out_of_date, .not_done => null,
+        };
+    }
+};
+
+fn notice_wording(comptime notice: Notice) Wording {
+    return switch (notice) {
+        .nothing_applied => wording(.nothing_applied),
+        .failed => wording(.failed),
+        .saved_not_shown => wording(.saved_not_shown),
+        .out_of_date => .{
+            .heading = "This page is out of date.",
+            .paragraph = "Nothing was changed. Reload to continue.",
+            .marker = "out-of-date",
+        },
+        .not_done => .{
+            .heading = "This could not be done",
+            .paragraph = "Nothing was changed.",
+            .marker = "not-done",
+        },
+    };
+}
+
+/// The notice, an element on one line, before its last `</div>`, where
+/// the development record goes. Fixed at the top of the viewport, as
+/// the Datastar notice is, but with no handler and no pointer.
+fn engine_element_before(comptime notice: Notice, comptime with_reference: bool) []const u8 {
+    const words = comptime notice_wording(notice);
+    const reference = if (with_reference)
+        " <span>" ++ reference_label ++ reference_placeholder ++ "</span>"
+    else
+        "";
+    const element = "<div id=\"kissly-failure\" class=\"tiger-web-failure\" role=\"alert\" " ++
+        marker_attribute ++ words.marker ++ "\" " ++
+        "style=\"position:fixed;top:0;left:0;right:0;z-index:2147483647;" ++
+        "padding:0.75rem 1rem;background:#fff4f4;color:#222;" ++
+        "border-bottom:1px solid #d99;font-family:system-ui,sans-serif\">" ++
+        "<strong>" ++ words.heading ++ "</strong> " ++ words.paragraph ++ reference;
+    comptime {
+        @setEvalBranchQuota(64 * element.len);
+        assert(std.mem.indexOfAny(u8, element, "\r\n") == null);
+    }
+    return element;
+}
+
+const engine_element_after = "</div>";
+
+/// The longest notice element, its record aside.
+const engine_element_size_max: u32 = size_max: {
+    @setEvalBranchQuota(100_000);
+    var size: usize = 0;
+    for (std.enums.values(Notice)) |notice| {
+        for ([_]bool{ false, true }) |with_reference| {
+            size = @max(size, engine_element_before(notice, with_reference).len);
+        }
+    }
+    break :size_max size + engine_element_after.len;
+};
+
+/// The longest answer to the engine: the event stream's headers with
+/// the longest cookie (`sse.headers_max`), and the one event of the
+/// longest element, its record in it (one line: `kissly.event_size`).
+pub const engine_response_size_max: u32 = sse.headers_max +
+    kissly.event_empty_size + kissly.html_line_overhead + engine_element_size_max +
+    section_size_max;
+
+comptime {
+    // Written into a connection's own send buffer, as every failure page.
+    assert(engine_response_size_max <= http.send_buf_max);
+    assert(engine_element_size_max < 1024);
+}
+
+/// Write the engine's notice into `buffer`: the event stream's headers,
+/// with `set_cookie`, then one `kissly` event under `build`, whose one
+/// item is the element, with `reference` when the request held a slot.
+/// In development (`development` not null) a failure's element holds
+/// its record, as `write_development`'s pages do; the engine's own two
+/// notices have none. Returns the length. The caller sends it and
+/// closes the connection.
+pub fn write_engine(
+    buffer: []u8,
+    notice: Notice,
+    build: u128,
+    set_cookie: ?[]const u8,
+    reference: ?u128,
+    development: ?*const Development,
+) u32 {
+    assert(buffer.len >= engine_response_size_max);
+    if (set_cookie) |cookie_header| assert(cookie_header.len == auth.set_cookie_header_max);
+    if (reference) |value| assert(value != 0);
+    // The engine's own two are told before a slot is taken.
+    if (notice.outcome_of_notice() == null) assert(reference == null);
+
+    var element_buffer: [engine_element_size_max + section_size_max]u8 = undefined;
+    var element = Out{ .buffer = &element_buffer };
+    switch (notice) {
+        inline else => |notice_comptime| if (reference) |value| {
+            const before = comptime engine_element_before(notice_comptime, true);
+            element.raw(before);
+            const offset = comptime reference_offset_in(before);
+            reference_write(element_buffer[offset..][0..reference_digits], value);
+        } else {
+            element.raw(comptime engine_element_before(notice_comptime, false));
+        },
+    }
+    if (development) |value| {
+        if (notice.outcome_of_notice()) |outcome| {
+            const shown: ?*const Shown = if (reference) |reference_value| shown: {
+                const shown = &value.shown.?;
+                // Pair: the record kept is this request's (`shown_set`).
+                assert(shown.reference == reference_value);
+                break :shown shown;
+            } else null;
+            section_write(&element, outcome, shown, value.db_path(), .engine);
+        }
+    }
+    element.raw(engine_element_after);
+    const html = element.written();
+    // One line: every value of the record was escaped (`Out.escaped`).
+    assert(std.mem.indexOfAny(u8, html, "\r\n") == null);
+
+    const items = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
+    const stamp: kissly.Stamp = .{ .build = build, .sum = kissly.sum(&items) };
+    var pos = sse.encode_headers(buffer, set_cookie);
+    pos += kissly.event_write(buffer[pos..], stamp, &items);
+    assert(pos <= engine_response_size_max);
+    return @intCast(pos);
+}
+
+/// Where the reference's digits are in an element.
+fn reference_offset_in(comptime bytes: []const u8) usize {
+    @setEvalBranchQuota(64 * bytes.len);
+    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+    return label + reference_label.len;
+}
+
+/// The notice an engine's answer holds, read back for tests and tools,
+/// as `outcome_of`: null for an answer that is not one.
+pub fn notice_of(body: []const u8) ?Notice {
+    if (std.mem.indexOf(u8, body, "id=\"kissly-failure\"") == null) return null;
+    const start = std.mem.indexOf(u8, body, marker_attribute) orelse return null;
+    const value_start = start + marker_attribute.len;
+    const value_len = std.mem.indexOfScalar(u8, body[value_start..], '"') orelse return null;
+    const value = body[value_start..][0..value_len];
+    inline for (comptime std.enums.values(Notice)) |notice| {
+        if (std.mem.eql(u8, value, comptime notice_wording(notice).marker)) return notice;
+    }
+    return null;
 }
 
 // =====================================================================
@@ -1249,7 +1451,7 @@ test "failure page: the record's section: the worst case fits" {
     development.shown_set(least);
     var section_buffer: [section_size_max]u8 = undefined;
     var words = Out{ .buffer = &section_buffer };
-    section_write(&words, .saved_not_shown, &development.shown.?, development.db_path());
+    section_write(&words, .saved_not_shown, &development.shown.?, development.db_path(), .page);
     try testing.expect(words.written().len <= section_words_max);
 
     // Every value at its longest, each byte the one that grows most.
@@ -1265,7 +1467,7 @@ test "failure page: the record's section: the worst case fits" {
     most.call_duration = .{ .ticks = std.math.maxInt(u32), .tick_ms = std.math.maxInt(u16) };
     development.shown_set(most);
     var longest = Out{ .buffer = &section_buffer };
-    section_write(&longest, .saved_not_shown, &development.shown.?, development.db_path());
+    section_write(&longest, .saved_not_shown, &development.shown.?, development.db_path(), .page);
     try testing.expect(longest.written().len <= section_size_max);
     const cookie = "Set-Cookie: __Host-tiger_id=" ++ "a" ** auth.cookie_value_max ++
         "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n";

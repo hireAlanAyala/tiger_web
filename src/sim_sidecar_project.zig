@@ -104,6 +104,22 @@ pub const live_operations = live: {
     break :live live;
 };
 
+/// The browser engine (`src/app.zig`, `engine_build`): declared here,
+/// as the build is to declare it in a project file, so that every test
+/// of the simulation runs with a server whose pages may use the engine.
+/// A request with no `Kissly-Request` is answered as before, but a
+/// navigation of one of `engine_pages`: the login page, which no other
+/// test navigates to, and `live_operation_two_trips`, a live page,
+/// which the stream tests ask for only as Datastar or the engine.
+pub const engine_build: u128 = 0x0123456789abcdef0011223344556677;
+pub const engine_page: Operation = .page_load_login;
+pub const engine_pages = pages: {
+    var pages = [_]bool{false} ** live_operations.len;
+    pages[@intFromEnum(engine_page)] = true;
+    pages[@intFromEnum(live_operation_two_trips)] = true;
+    break :pages pages;
+};
+
 /// The crons: the example's (`purge_login_codes`, every minute), and a
 /// second for the tests of two crons (`sim_sidecar_cron.zig`):
 /// `list_items`, an operation the registry keeps with no handler and no

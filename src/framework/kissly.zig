@@ -118,11 +118,19 @@ pub fn sum(items: []const Item) u128 {
     return stream.finish();
 }
 
+/// The bytes of an event with no item: its name, its stamp and the
+/// blank line that ends it.
+pub const event_empty_size = event_head.len + stamp_prefix.len + stamp_size + 1 + 1;
+
+/// The bytes one line of markup adds to an event beside its own: its
+/// prefix, the space after it and its line feed.
+pub const html_line_overhead = html_prefix.len + 2;
+
 /// The bytes `event_write` writes for `items`.
 pub fn event_size(items: []const Item) usize {
-    var size: usize = event_head.len + stamp_prefix.len + stamp_size + 1;
+    var size: usize = event_empty_size;
     for (items) |item| size += item_event_size(item);
-    return size + 1;
+    return size;
 }
 
 fn item_event_size(item: Item) usize {
@@ -313,7 +321,7 @@ const Out = struct {
 };
 
 comptime {
-    assert(event_head.len + stamp_prefix.len + stamp_size + 1 + 1 == 90);
+    assert(event_empty_size == 90);
     assert(wrap_size == 127);
     assert(policy_header.len == 80);
 }

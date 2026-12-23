@@ -641,7 +641,8 @@ const Harness = struct {
                 continue;
             }
             taken += 1;
-            if (stream.visitor == visitor) taken_visitor += 1;
+            // An ending stream is not its visitor's (`Streams.open`).
+            if (stream.state == .open and stream.visitor == visitor) taken_visitor += 1;
         }
         const result = harness.streams.open(harness.tick(), visitor, user, operation, random);
         harness.stats.opens += 1;

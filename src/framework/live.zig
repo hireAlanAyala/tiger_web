@@ -350,7 +350,11 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     if (free == null) free = @intCast(index);
                 } else {
                     taken += 1;
-                    if (entry.visitor == visitor) taken_visitor += 1;
+                    // An ending stream's render runs on for no
+                    // connection: not the visitor's any more, so that a
+                    // stream replaced by a request of its key
+                    // (`ServerStreams.replace`) never meets the limit.
+                    if (entry.state == .open and entry.visitor == visitor) taken_visitor += 1;
                 }
             }
             assert((free == null) == (taken == streams_max));
@@ -747,7 +751,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
                 }
                 var visitor_count: u32 = 0;
                 for (&streams.entries) |*other| {
-                    if (other.state == .free) continue;
+                    if (other.state != .open) continue;
                     if (other.visitor == entry.visitor) visitor_count += 1;
                 }
                 assert(visitor_count <= constants.live_streams_per_visitor_max);

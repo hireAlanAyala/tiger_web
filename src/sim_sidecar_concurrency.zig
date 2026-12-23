@@ -6,6 +6,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const assert = std.debug.assert;
 const App = @import("app.zig");
 const marks = @import("framework/marks.zig");
+const constants = @import("framework/constants.zig");
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
 const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
@@ -525,4 +526,43 @@ test "operation time: the clock moves while a slot is held; a later request gets
     }
     try std.testing.expect(seen_first);
     try std.testing.expect(seen_second);
+}
+
+test "request deadline: a two-trip mutation waiting in its slot for the turn is answered at it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
+    h.run_server_until(two_slots_route_prefetch_pending);
+    h.sidecar.tick();
+    h.run_server_until(one_slot_waits_for_the_turn);
+    const waiting = for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage == .execute_route_prefetch) break slot;
+    } else unreachable;
+    // Its wait began a deadline ago: a sidecar's CALL is given up on
+    // sooner (5 s), so the turn's holder is answered or cut before a
+    // wait this long can be reached here by ticks alone. Earlier waits
+    // (for a slot, a handshake) are what make it reachable.
+    const conn = waiting.connection.?;
+    conn.dispatched_tick -%= constants.request_deadline_ticks;
+    const late_a = h.io.clients[TestHarness.http_slot].fd == conn.fd;
+    const holder = h.server.mutation_turn.?;
+    const mark = marks.check("request deadline: waited");
+    run_server_ticks(&h, 1);
+    try mark.expect_hit();
+    try std.testing.expectEqual(.idle, waiting.stage);
+    try std.testing.expectEqual(@as(?u8, holder), h.server.mutation_turn);
+    try std.testing.expectEqual(.handle_pending, h.server.pipeline_slots[holder].stage);
+    // The holder is answered as before; the late request, nothing applied.
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    const late = if (late_a) resps.a else resps.b;
+    const first = if (late_a) resps.b else resps.a;
+    try late.expect_failure(.nothing_applied);
+    try first.expect_ok();
+    try std.testing.expect(h.server.mutation_turn == null);
 }

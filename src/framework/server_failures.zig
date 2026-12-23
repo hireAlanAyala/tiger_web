@@ -240,9 +240,23 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             buffer: []u8,
             outcome: failure_page.Outcome,
             is_datastar_request: bool,
+            engine: bool,
             set_cookie: ?[]const u8,
             reference: ?u128,
         ) u32 {
+            // The engine's call: its notice, the record in it in
+            // development (`failure_page.write_engine`).
+            if (engine) {
+                assert(!is_datastar_request);
+                return failure_page.write_engine(
+                    buffer,
+                    failure_page.Notice.of(outcome),
+                    App.engine_build,
+                    set_cookie,
+                    reference,
+                    server.failure_development,
+                );
+            }
             const development = server.failure_development orelse
                 return failure_page.write(
                     buffer,
@@ -287,7 +301,18 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             }
             server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, 1);
             comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
-            const len = if (server.failure_development != null)
+            // The engine's call: its notice, the page's outcome; the
+            // cause is in the log line above.
+            const len = if (conn.engine != null)
+                failure_page.write_engine(
+                    &conn.send_buf,
+                    .failed,
+                    App.engine_build,
+                    null,
+                    null,
+                    null,
+                )
+            else if (server.failure_development != null)
                 failure_page.write_refused_development(
                     &conn.send_buf,
                     conn.is_datastar_request,

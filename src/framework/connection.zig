@@ -58,6 +58,14 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             /// ends it at once. It is not a stream: it holds no place,
             /// and nothing more is sent on it. Ours, not TigerBeetle's.
             refusing,
+            /// The engine's stream the server ended, or the engine's
+            /// stream request it refused: its last bytes are sent, the
+            /// terminating chunk last (`docs/plans/client-travel.md`,
+            /// section 3, "A live event"), and it is terminated when they
+            /// are, or when its hold ends first (`ending_cut`). It holds
+            /// no place; the server holds it (`ServerStreams.ending_hold`).
+            /// Ours: a Datastar stream is cut, never ended cleanly.
+            ending,
             /// A stream or a refusal that ended, from either side: its
             /// socket is shut down, and the kernel still owns a
             /// completion of it, its receive, its send or both. Freed
@@ -143,6 +151,16 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// request, none between requests. The slot copies it.
         dispatch: http.Dispatch,
 
+        /// The browser engine's request (`http.EngineRequest`), set with
+        /// `is_datastar_request` by the server when its project's pages
+        /// use the engine (`Server.try_dispatch`), and kept, as the
+        /// request is, for a stream's whole life. Null between requests.
+        engine: ?http.EngineRequest,
+
+        /// `.ending` with a send of the stream in progress: the
+        /// terminating chunk is sent when it ends.
+        ending_chunk_pending: bool,
+
         /// Who is asking, from the request's cookie: resolved once, when
         /// the request is first dispatched (`Server.try_dispatch`), and
         /// kept while it waits (for a slot, a sidecar or the mutation
@@ -150,6 +168,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// with, has the same visitor. Null from the response's end to
         /// the next request's dispatch.
         identity: ?Identity,
+
+        /// The server's tick when the request was first dispatched, set
+        /// with `identity` and meaningful only while it is set: the start
+        /// of the request's deadline (`constants.request_deadline_ms`).
+        dispatched_tick: u32,
 
         pub fn init(
             io: *IO,
@@ -182,7 +205,10 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .keep_alive = true,
                 .is_datastar_request = false,
                 .dispatch = http.Dispatch.none,
+                .engine = null,
+                .ending_chunk_pending = false,
                 .identity = null,
+                .dispatched_tick = 0,
             };
         }
 
@@ -225,6 +251,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.recv_completion.operation == .none);
                     assert(conn.send_completion.operation == .none);
                     assert(!conn.is_datastar_request);
+                    assert(conn.engine == null);
+                    assert(!conn.ending_chunk_pending);
                     assert(conn.identity == null);
                 },
                 .receiving => {
@@ -247,7 +275,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.send_pos <= conn.send_len);
                     assert(conn.recv_completion.operation == .none);
                 },
-                .streaming, .refusing => conn.invariants_streaming(),
+                .streaming, .refusing, .ending => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
                     // Else it would be free (`close_join`).
@@ -260,9 +288,16 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// A stream's and a refusal's: both keep their request, arm a
         /// receive and send from the connection's own buffer.
         fn invariants_streaming(conn: *const Connection) void {
-            assert(conn.state == .streaming or conn.state == .refusing);
+            assert(conn.state == .streaming or conn.state == .refusing or
+                conn.state == .ending);
             assert(conn.fd > 0);
-            assert(conn.is_datastar_request);
+            // A Datastar request's, or the engine's, never both.
+            assert(conn.is_datastar_request != (conn.engine != null));
+            if (conn.state == .ending) assert(conn.engine != null);
+            if (conn.ending_chunk_pending) {
+                assert(conn.state == .ending);
+                assert(conn.send_len > 0);
+            }
             assert(conn.identity != null);
             // The request, kept for the re-renders, and nothing after it.
             assert(conn.request_consumed > 0);
@@ -305,6 +340,13 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .refusing => {
                     log.mark.debug(
                         "refusal: ended by the client fd={d} result={d}",
+                        .{ conn.fd, result },
+                    );
+                    conn.terminate();
+                },
+                .ending => {
+                    log.mark.debug(
+                        "stream: ended by the client while ending fd={d} result={d}",
                         .{ conn.fd, result },
                     );
                     conn.terminate();
@@ -420,7 +462,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// fall back to async if the socket would block.
         pub fn submit_send(conn: *Connection) void {
             assert(conn.state == .sending or conn.state == .streaming or
-                conn.state == .refusing);
+                conn.state == .refusing or conn.state == .ending);
             assert(conn.send_pos < conn.send_len);
             assert(conn.send_completion.operation == .none);
 
@@ -461,6 +503,20 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     conn.send_pos = 0;
                     conn.on_stream_sent_fn(conn.context, conn);
                 },
+                // The send it was ended during is over: the chunk now.
+                // Or the chunk is sent: the stream ended cleanly.
+                .ending => {
+                    conn.send_start = 0;
+                    conn.send_len = 0;
+                    conn.send_pos = 0;
+                    if (conn.ending_chunk_pending) {
+                        conn.ending_chunk_pending = false;
+                        conn.ending_chunk_send();
+                    } else {
+                        log.debug("stream: ended with its terminating chunk fd={d}", .{conn.fd});
+                        conn.terminate();
+                    }
+                },
                 .free, .receiving, .ready, .closing => unreachable,
             }
         }
@@ -495,6 +551,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.request_consumed = 0;
             conn.is_datastar_request = false;
             conn.dispatch = http.Dispatch.none;
+            conn.engine = null;
             conn.identity = null;
             conn.state = .receiving;
 
@@ -521,7 +578,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             defer if (constants.verify) conn.invariants();
 
             switch (conn.state) {
-                .sending, .streaming, .refusing => {},
+                .sending, .streaming, .refusing, .ending => {},
                 // The stream ended while its send was in flight: the
                 // shutdown made the kernel give it back, sent or not.
                 .closing => {
@@ -536,7 +593,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 log.mark.debug("send: error fd={d} result={d}", .{ conn.fd, result });
                 switch (conn.state) {
                     .sending => conn.do_close(),
-                    .streaming, .refusing => conn.terminate(),
+                    .streaming, .refusing, .ending => conn.terminate(),
                     else => unreachable,
                 }
                 return;
@@ -585,13 +642,35 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         ) void {
             assert(conn.state == .ready);
             assert(conn.is_datastar_request);
+            stream_page_check(page);
+            const encoded = sse.encode_stream_open(&conn.send_buf, set_cookie_header, page);
+            conn.stream_open_encoded(encoded);
+        }
+
+        /// As `stream_open`, for the engine's stream: its first event,
+        /// `event_len` bytes, the server wrote at `sse.stream_event_offset`
+        /// of `send_buf` (`kissly.event_write`), within a stream's event
+        /// (`http_response.engine_stream_event_fits`).
+        pub fn stream_open_written(
+            conn: *Connection,
+            event_len: usize,
+            set_cookie_header: ?[]const u8,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.engine != null);
+            assert(event_len <= http_response.engine_stream_event_max);
+            conn.stream_open_encoded(
+                sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len),
+            );
+        }
+
+        fn stream_open_encoded(conn: *Connection, encoded: sse.StreamBytes) void {
+            assert(conn.state == .ready);
+            assert(conn.is_datastar_request != (conn.engine != null));
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
-            stream_page_check(page);
-
-            const encoded = sse.encode_stream_open(&conn.send_buf, set_cookie_header, page);
             conn.state = .streaming;
             // What the last response on this connection left: no send.
             conn.send_start = 0;
@@ -617,9 +696,20 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// Send `page` as the stream's next event.
         pub fn stream_event(conn: *Connection, page: []const u8) void {
             assert(conn.state == .streaming);
+            assert(conn.is_datastar_request);
             assert(!conn.stream_sending());
             stream_page_check(page);
             conn.stream_send(sse.encode_stream_event(&conn.send_buf, page));
+        }
+
+        /// As `stream_event`, for the engine's stream: the event the
+        /// server wrote at `sse.stream_event_offset` (`stream_open_written`).
+        pub fn stream_event_written(conn: *Connection, event_len: usize) void {
+            assert(conn.state == .streaming);
+            assert(conn.engine != null);
+            assert(!conn.stream_sending());
+            assert(event_len <= http_response.engine_stream_event_max);
+            conn.stream_send(sse.stream_event_frame(&conn.send_buf, event_len));
         }
 
         /// Send the stream a heartbeat: an SSE comment, which the
@@ -642,6 +732,40 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.terminate();
         }
 
+        /// End the engine's stream from the server's side cleanly: the
+        /// terminating chunk is sent, after the send in progress if one
+        /// is, and the connection is terminated when it is. `.ending`
+        /// until then; the server bounds it with a hold
+        /// (`ServerStreams.ending_hold`, `ending_cut`).
+        pub fn stream_finish(conn: *Connection) void {
+            assert(conn.state == .streaming);
+            assert(conn.engine != null);
+            assert(!conn.ending_chunk_pending);
+            log.debug("stream: ending with its terminating chunk fd={d}", .{conn.fd});
+            conn.state = .ending;
+            if (conn.send_len > 0) {
+                conn.ending_chunk_pending = true;
+            } else {
+                conn.ending_chunk_send();
+            }
+        }
+
+        /// Its hold ended before its last bytes were sent: cut.
+        pub fn ending_cut(conn: *Connection) void {
+            assert(conn.state == .ending);
+            log.mark.debug("stream: its terminating chunk not sent in its hold fd={d}", .{conn.fd});
+            conn.terminate();
+        }
+
+        fn ending_chunk_send(conn: *Connection) void {
+            assert(conn.state == .ending);
+            assert(conn.send_len == 0);
+            assert(!conn.ending_chunk_pending);
+            const chunk = sse.stream_end_chunk;
+            stdx.copy_disjoint(.exact, u8, conn.send_buf[0..chunk.len], chunk);
+            conn.stream_send(.{ .offset = 0, .len = chunk.len });
+        }
+
         /// Refuse the ready stream request, for no place or because its
         /// first page could not be given: a stream's headers and one
         /// chunk with the SSE retry of `retry_ms`, then `.refusing`
@@ -656,15 +780,26 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             set_cookie_header: ?[]const u8,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request);
+            assert(conn.is_datastar_request != (conn.engine != null));
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
             assert(retry_ms > 0);
-            const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
+            var encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
             conn.keep_alive = false;
-            conn.state = .refusing;
+            if (conn.engine != null) {
+                // The engine's: ended cleanly once its retry is sent, as
+                // the engine opens a stream again after a clean end too,
+                // after the wait it read. `.ending`, held by the server.
+                const chunk = sse.stream_end_chunk;
+                const end = encoded.offset + encoded.len;
+                stdx.copy_disjoint(.exact, u8, conn.send_buf[end..][0..chunk.len], chunk);
+                encoded.len += chunk.len;
+                conn.state = .ending;
+            } else {
+                conn.state = .refusing;
+            }
             conn.send_start = 0;
             conn.send_len = 0;
             conn.send_pos = 0;
@@ -702,7 +837,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         }
 
         fn stream_send(conn: *Connection, encoded: sse.StreamBytes) void {
-            assert(conn.state == .streaming or conn.state == .refusing);
+            assert(conn.state == .streaming or conn.state == .refusing or
+                conn.state == .ending);
             assert(conn.send_len == 0);
             assert(encoded.len > 0);
             assert(encoded.offset + encoded.len <= conn.send_buf.len);
@@ -736,7 +872,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// TigerBeetle's message bus (`terminate`, `terminate_join`,
         /// `terminate_close`); `SimIO` models the kernel's side.
         fn terminate(conn: *Connection) void {
-            assert(conn.state == .streaming or conn.state == .refusing);
+            assert(conn.state == .streaming or conn.state == .refusing or
+                conn.state == .ending);
+            conn.ending_chunk_pending = false;
             conn.io.shutdown(conn.fd, .both);
             conn.state = .closing;
             conn.close_join();
@@ -788,6 +926,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.keep_alive = true;
             conn.is_datastar_request = false;
             conn.dispatch = http.Dispatch.none;
+            conn.engine = null;
+            conn.ending_chunk_pending = false;
             conn.identity = null;
             conn.active_next = null;
             conn.on_close_fn(conn.context, conn);

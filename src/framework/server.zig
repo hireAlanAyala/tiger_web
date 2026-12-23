@@ -17,6 +17,7 @@ const ServerStreamsType = @import("server_streams.zig").ServerStreamsType;
 const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const ServerStreamRendersType = @import("server_stream_renders.zig").ServerStreamRendersType;
+const ServerAnswersType = @import("server_answers.zig").ServerAnswersType;
 const FailureWriter = @import("failure_record.zig").Writer;
 const FailureCause = @import("failure_record.zig").Cause;
 const TableSet = @import("storage.zig").TableSet;
@@ -275,6 +276,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub const Failures = ServerFailuresType(App, Server);
         /// Its live pages' renders (`server_stream_renders.zig`).
         const StreamRenders = ServerStreamRendersType(App, Server);
+        /// The engine's answers (`server_answers.zig`).
+        pub const Answers = ServerAnswersType(App, Server);
 
         pub const connections_max = constants.connections_max;
 
@@ -912,6 +915,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // given before a slot exists (`dispatch_sidecar`).
             conn.is_datastar_request = parsed.is_datastar_request;
             conn.dispatch = parsed.dispatch;
+            // The engine's request, when the project's pages use the
+            // engine (`server_answers.zig`): its answer is the engine's,
+            // a Datastar header beside it ignored. A server with no
+            // engine answers it as any request, `Kissly-Request` giving
+            // only the order of dispatch.
+            conn.engine = if (App.engine_build != 0) parsed.engine else null;
+            if (conn.engine != null) conn.is_datastar_request = false;
             // Who is asking, once per request: a request dispatched
             // again after a wait (for a slot, a sidecar, the mutation
             // turn) keeps the visitor it was given, which is the one
@@ -924,6 +934,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     return Failures.cross_site_refuse(server, conn, decision, &parsed.cross_site);
                 }
                 conn.identity = server.state_machine.resolve_identity(parsed.identity_cookie);
+                conn.dispatched_tick = server.tick_count;
+                // A call of a page of another build, or of none: told so
+                // before any route runs, so that an old page's call is
+                // never run as the operation its address names now.
+                if (conn.engine) |engine| {
+                    if (engine.build != App.engine_build) {
+                        log.mark.debug("engine: a call of another build fd={d}", .{conn.fd});
+                        return Answers.notice_respond(server, conn, .out_of_date);
+                    }
+                }
             }
 
             if (native_route(parsed.method, parsed.path)) |route_result| {
@@ -961,9 +981,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 "unmapped request: {s} {s} fd={d}",
                 .{ @tagName(parsed.method), parsed.path, conn.fd },
             );
-            const resp = unmapped_response(conn);
-            conn.keep_alive = false;
-            conn.set_response(resp.offset, resp.len);
+            server.unmapped_respond(conn);
         }
 
         /// Native dispatch: acquire an idle pipeline slot, set
@@ -1981,7 +1999,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (conn.state) {
                 .streaming => server.live.sent(server.connections, conn, server.tick_count),
                 .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .closing => unreachable,
+                .free, .receiving, .ready, .sending, .ending, .closing => unreachable,
             }
         }
 
@@ -2163,6 +2181,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (server.sidecar_bus_wired) {
                 server.timeout_sidecar_response();
             }
+            server.request_deadline_check();
             server.poll_sidecar();
             if (server.sidecar_bus_wired) {
                 Workers.check_worker_deadlines(server);
@@ -2559,9 +2578,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "unmapped request: {s} {s} fd={d}",
                     .{ @tagName(parsed.method), parsed.path, conn.fd },
                 );
-                const resp = unmapped_response(conn);
-                conn.keep_alive = false;
-                conn.set_response(resp.offset, resp.len);
+                server.unmapped_respond(conn);
                 // Pair assertion: completion sites must be inside a
                 // dispatch (the defer reads commit_dispatch_completed).
                 assert(server.commit_dispatch_entered);
@@ -2973,9 +2990,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // so encode_response can skip the body copy. SSE path uses
             // the scratch buffer because SSE framing wraps the body.
             // See `App.render_buf_for_response` for the rationale.
+            // The engine's call is answered with the page as its one html
+            // item (`Answers.native_write`), written from the scratch
+            // buffer as a Datastar page is.
             const render_buf = App.render_buf_for_response(
                 &conn.send_buf,
-                conn.is_datastar_request,
+                conn.is_datastar_request or conn.engine != null,
             );
             const html = handler.handler_render(
                 slot.cache.?,
@@ -2998,7 +3018,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // so. When it kept nothing (a read, or a mutation whose
             // handle wrote nothing), nothing was changed, and the same
             // request makes the same page.
-            if (!App.response_page_fits(.connection, conn.is_datastar_request, html)) {
+            const fits = if (conn.engine != null)
+                Answers.native_fits(html)
+            else
+                App.response_page_fits(.connection, conn.is_datastar_request, html);
+            if (!fits) {
                 log.mark.warn("ref={x:0>32}: render: the page of .{s} is {d} bytes, the " ++
                     "limit is {d}{s}", .{
                     slot.reference,
@@ -3033,6 +3057,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .render);
             assert(conn.state == .ready);
             const sm = server.state_machine;
+            if (conn.engine != null) {
+                const cookie_header = http_response.format_cookie_header(
+                    &slot.identity.?,
+                    pipeline_resp.session,
+                    sm.secret_key,
+                );
+                const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+                const response = Answers.native_write(conn, html, cookie);
+                server.tracer.stop(.{ .pipeline_stage = .{
+                    .stage = .render,
+                    .slot = server.slot_index(slot),
+                    .op = @intFromEnum(msg.operation),
+                } });
+                conn.keep_alive = response.keep_alive;
+                conn.set_response(response.offset, response.len);
+                assert(server.commit_dispatch_entered);
+                server.commit_dispatch_completed = true;
+                server.pipeline_reset(slot);
+                return;
+            }
             const commit_result = App.encode_response(
                 pipeline_resp.status,
                 html,
@@ -3078,6 +3122,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
         ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
+            slot.sidecar.items_kept = Answers.items_kept(slot);
             if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data, slot.reference)) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,
@@ -3130,6 +3175,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return .violation;
             };
             if (slot.stream != null) return StreamRenders.stream_page_refused(slot);
+            if (slot.sidecar.items_kept) return Answers.refused(slot, conn);
             const datastar = conn.is_datastar_request;
             if (App.response_page_fits(.large, datastar, slot.sidecar.html())) return null;
             log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
@@ -3165,21 +3211,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A stream's page is sent from the connection's own buffer
             // (`stream_page_refused`).
             if (slot.stream != null) return true;
-            const html_len = slot.sidecar.html_len;
-            const html = slot.sidecar.html();
-            const datastar = conn.is_datastar_request;
-            // Pair: `page_refused` refused a page that does not fit this.
-            assert(html_len <= App.response_body_max(.large, datastar));
-            if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
-            if (App.response_page_fits(.connection, datastar, html)) return true;
+            if (slot.sidecar.items_kept) {
+                if (Answers.fits_connection(slot, conn)) return true;
+            } else {
+                const html = slot.sidecar.html();
+                const datastar = conn.is_datastar_request;
+                // Pair: `page_refused` refused a page that does not fit this.
+                assert(html.len <= App.response_body_max(.large, datastar));
+                if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
+                if (App.response_page_fits(.connection, datastar, html)) return true;
+            }
             slot.response_large = server.response_pool.acquire() orelse {
-                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
-                    "is {d} bytes, over a connection's {d}, and all {d} large response " ++
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the answer of .{s} " ++
+                    "is over a connection's buffer, and all {d} large response " ++
                     "buffers are in use", .{
                     slot.reference,
                     @tagName(slot.sidecar.operation),
-                    html_len,
-                    App.response_body_max(.connection, conn.is_datastar_request),
                     ResponsePool.count,
                 });
                 return false;
@@ -3735,11 +3782,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.connection) |conn| {
                 if (conn.state == .ready) {
                     switch (outcome) {
-                        .unmapped => {
-                            conn.keep_alive = false;
-                            const resp = unmapped_response(conn);
-                            conn.set_response(resp.offset, resp.len);
-                        },
+                        .unmapped => server.unmapped_respond(conn),
                         // A stream's request is told to ask again
                         // (`request_failure_respond`).
                         .nothing_applied, .no_room => StreamRenders.request_failure_respond(
@@ -3827,26 +3870,36 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             const sm = server.state_machine;
             const msg = slot.msg.?;
-            const html = slot.sidecar.html();
-            // Pair: `page_buffer_reserve` took a large buffer for a page
-            // over the connection's own, and refused one over that.
+            // Pair: `page_buffer_reserve` took a large buffer for an
+            // answer over the connection's own, and refused one over that.
             const buffer = slot.response_large;
-            const buffer_kind: App.ResponseBuffer = if (buffer == null) .connection else .large;
-            assert(html.len <= App.response_body_max(buffer_kind, conn.is_datastar_request));
-            if (constants.verify) {
-                assert(App.response_page_fits(buffer_kind, conn.is_datastar_request, html));
-            }
             const send_buf: []u8 = if (buffer) |large| large else &conn.send_buf;
-
-            const commit_result = App.encode_response(
-                slot.sidecar.handle_status,
-                html,
-                send_buf,
-                conn.is_datastar_request,
-                &slot.identity.?,
-                slot.sidecar.handle_session,
-                sm.secret_key,
-            );
+            const response = if (slot.sidecar.items_kept) response: {
+                const cookie_header = http_response.format_cookie_header(
+                    &slot.identity.?,
+                    slot.sidecar.handle_session,
+                    sm.secret_key,
+                );
+                const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+                break :response Answers.write(slot, conn, send_buf, cookie);
+            } else response: {
+                const html = slot.sidecar.html();
+                const buffer_kind: App.ResponseBuffer =
+                    if (buffer == null) .connection else .large;
+                assert(html.len <= App.response_body_max(buffer_kind, conn.is_datastar_request));
+                if (constants.verify) {
+                    assert(App.response_page_fits(buffer_kind, conn.is_datastar_request, html));
+                }
+                break :response App.encode_response(
+                    slot.sidecar.handle_status,
+                    html,
+                    send_buf,
+                    conn.is_datastar_request,
+                    &slot.identity.?,
+                    slot.sidecar.handle_session,
+                    sm.secret_key,
+                ).response;
+            };
 
             const trace_idx = server.slot_index(slot);
             server.tracer.stop(.{ .pipeline_stage = .{
@@ -3855,8 +3908,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(msg.operation),
             } });
 
-            conn.keep_alive = commit_result.response.keep_alive;
-            const response = commit_result.response;
+            conn.keep_alive = response.keep_alive;
             if (buffer) |large| {
                 // The hand-over: the slot lets go, the connection holds
                 // it until its send ends.
@@ -4465,6 +4517,70 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
+        /// Answer every request that has waited past its deadline
+        /// (`constants.request_deadline_ms`) before its last CALL was
+        /// sent, nothing applied: a connection waiting for a slot or a
+        /// sidecar's handshake, one waiting for the mutation turn, and a
+        /// two-trip mutation's slot waiting for it after its route. A
+        /// request whose CALL is out is bounded by the CALL's own limit.
+        fn request_deadline_check(server: *Server) void {
+            assert(!server.commit_dispatch_entered);
+            server.waiting_expire(&server.suspended_head, &server.suspended_tail);
+            server.waiting_expire(&server.mutation_waiting_head, &server.mutation_waiting_tail);
+            for (server.pipeline_slots) |*slot| {
+                if (slot.stage != .execute_route_prefetch) continue;
+                // A submitted operation waits for the turn too: it has
+                // no client to answer, and its worker's dispatch waits.
+                if (slot.kind != .request) continue;
+                const conn = slot.connection.?;
+                if (!server.deadline_passed(conn)) continue;
+                log.mark.warn("ref={x:0>32}: request deadline: waited {d} ticks for the " ++
+                    "mutation turn after its route, op={s}", .{
+                    slot.reference,
+                    server.tick_count -% conn.dispatched_tick,
+                    @tagName(slot.sidecar.operation),
+                });
+                server.cancel_slot(slot, .out_of_dispatch, .nothing_applied, .{
+                    .cause = .request_deadline,
+                });
+            }
+        }
+
+        fn deadline_passed(server: *const Server, conn: *const Connection) bool {
+            assert(conn.identity != null);
+            return server.tick_count -% conn.dispatched_tick >= constants.request_deadline_ticks;
+        }
+
+        /// Take the connections past their deadline out of a queue of
+        /// waiting connections (`suspended_*` or `mutation_waiting_*`),
+        /// and answer them: nothing applied, no slot to record it in.
+        fn waiting_expire(server: *Server, head: *?*Connection, tail: *?*Connection) void {
+            assert((head.* == null) == (tail.* == null));
+            var previous: ?*Connection = null;
+            var next = head.*;
+            while (next) |conn| {
+                next = conn.active_next;
+                // A suspended connection closed while it waited is
+                // skipped by the queue's drain (`resume_suspended`).
+                if (conn.state != .ready or !server.deadline_passed(conn)) {
+                    previous = conn;
+                    continue;
+                }
+                if (previous) |before| before.active_next = next else head.* = next;
+                if (tail.* == conn) tail.* = previous;
+                conn.active_next = null;
+                const waited = server.tick_count -% conn.dispatched_tick;
+                log.mark.warn("request deadline: waited {d} ticks for a slot, a sidecar or " ++
+                    "the mutation turn fd={d}", .{ waited, conn.fd });
+                server.tracer.count(
+                    .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
+                    1,
+                );
+                StreamRenders.request_failure_respond(server, conn, .nothing_applied, .none, null);
+            }
+            assert((head.* == null) == (tail.* == null));
+        }
+
         fn log_metrics(server: *Server) void {
             comptime assert(metrics_interval_ticks > 0);
             if (server.tick_count % metrics_interval_ticks != 0) return;
@@ -4482,7 +4598,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
                     .sending => connections_sending += 1,
-                    .streaming, .refusing, .closing, .free => {},
+                    .streaming, .refusing, .ending, .closing, .free => {},
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.
@@ -4495,6 +4611,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.tracer.gauge(.streams_open, server.live.open_count());
 
             server.tracer.emit_metrics();
+        }
+
+        /// Answer a request no route takes, or whose route declined it,
+        /// and close: the engine's notice "This could not be done" to the
+        /// engine's call (`server_answers.zig`); to anything else the
+        /// plain answer.
+        fn unmapped_respond(server: *const Server, conn: *Connection) void {
+            if (conn.engine != null) return Answers.notice_respond(server, conn, .not_done);
+            const resp = unmapped_response(conn);
+            conn.keep_alive = false;
+            conn.set_response(resp.offset, resp.len);
         }
 
         /// Write a short error response for requests that parsed as valid HTTP
@@ -4548,6 +4675,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &conn.send_buf,
                 outcome,
                 conn.is_datastar_request,
+                conn.engine != null,
                 if (cookie_header.len > 0) cookie_header.slice() else null,
                 reference,
             );

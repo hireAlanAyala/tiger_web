@@ -22,6 +22,13 @@
 //!   begins (`constants.live_refusal_hold_ms`).
 //! - `place_release_unrendered`: a request that took a place is
 //!   refused before its first render started.
+//! - `replace`: the engine's stream request with the key of an open
+//!   stream (visitor, page, operation) ends that stream first.
+//!
+//! The engine's stream the server ends, and the engine's request it
+//! refuses, end cleanly: the terminating chunk is sent
+//! (`Connection.stream_finish`), and the connection is held while it is
+//! (`ending_hold`), cut if its hold ends first. A Datastar stream is cut.
 //!
 //! What a connection holds is its `Place`, kept here by the
 //! connection's index in the server's pool: the one record of which
@@ -52,7 +59,8 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         /// What each connection holds, by its index in the server's
         /// pool (`Server.connections`).
         places: [connections_max]Place,
-        /// The refusals held open (`Connection.State.refusing`), by
+        /// The refusals held open (`Connection.State.refusing`), and the
+        /// engine's connections ending (`.ending`), by
         /// connection index, in the order their answers were sent: a
         /// list linked both ways, so that a client that leaves during
         /// its hold is taken out at once, and every hold lasts the same
@@ -125,6 +133,31 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             tick: u32,
         ) void {
             assert(conn.state == .refusing);
+            server_streams.hold_begin(connections, conn, tick);
+        }
+
+        /// The engine's connection on `conn` is ending (its stream ended
+        /// by the server, or its request refused): held as a refusal is,
+        /// so that a client that reads nothing more is cut at the hold's
+        /// end (`periodic`). Ours.
+        pub fn ending_hold(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *const Connection,
+            tick: u32,
+        ) void {
+            assert(conn.state == .ending);
+            assert(conn.engine != null);
+            server_streams.hold_begin(connections, conn, tick);
+        }
+
+        fn hold_begin(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *const Connection,
+            tick: u32,
+        ) void {
+            assert(conn.state == .refusing or conn.state == .ending);
             const connection_index: u8 = @intCast(index(connections, conn));
             const hold = &server_streams.holds[connection_index];
             assert(!hold.held);
@@ -184,10 +217,11 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             random: u64,
         ) Streams.Open {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request);
+            assert(conn.is_datastar_request != (conn.engine != null));
             const place = &server_streams.places[index(connections, conn)];
             assert(place.* == .none);
             const identity = conn.identity.?;
+            server_streams.replace(connections, conn, operation, tick);
             const opened = server_streams.streams.open(
                 tick,
                 identity.visitor,
@@ -214,6 +248,43 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 ),
             }
             return opened;
+        }
+
+        /// The engine's stream request on `conn` has the key of a stream
+        /// that is open, its visitor's, its page's (`Kissly-Request`) and
+        /// of `operation`: that stream ends now, so that the request takes
+        /// its place in the same tick (`docs/plans/client-travel.md`,
+        /// section 5). A call of a page's live operation replaces its
+        /// page's stream this way. The stream ended is not its visitor's
+        /// any more while its render runs on (`Streams.open`).
+        fn replace(
+            server_streams: *ServerStreams,
+            connections: []Connection,
+            conn: *const Connection,
+            operation: u16,
+            tick: u32,
+        ) void {
+            const engine = conn.engine orelse return;
+            const visitor = conn.identity.?.visitor;
+            for (server_streams.places, connections) |place, *other| {
+                const stream = switch (place) {
+                    .held => |held| held,
+                    .none, .ended => continue,
+                };
+                const other_engine = other.engine orelse continue;
+                if (other_engine.page != engine.page) continue;
+                const entry = &server_streams.streams.entries[stream];
+                if (entry.visitor != visitor) continue;
+                if (entry.operation != operation) continue;
+                // Pair: one place a key (this function, at every open).
+                assert(other != conn);
+                log.mark.debug("stream: replaced by a request of its key stream={d} fd={d}", .{
+                    stream,
+                    other.fd,
+                });
+                server_streams.end(connections, stream, tick);
+                return;
+            }
         }
 
         pub fn place_of(
@@ -329,7 +400,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 log.mark.warn("stream: ended after {d} re-renders in a row failed stream={d} " ++
                     "fd={d}", .{ constants.live_rerender_failures_max, stream, conn.fd });
                 place.* = .none;
-                conn.stream_end();
+                server_streams.stream_close(connections, conn, tick);
             }
             return ended;
         }
@@ -386,8 +457,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         }
 
         /// End `stream` from the server's side: in the bookkeeping now,
-        /// and on its connection: a stream is cut without the
-        /// terminating chunk; a request not answered yet is told to ask
+        /// and on its connection: a Datastar stream is cut without the
+        /// terminating chunk, the engine's ended with it (`stream_close`);
+        /// a request not answered yet is told to ask
         /// again (`ended`); a connection the client has
         /// already ended is waited for (`connection_closed`).
         pub fn end(
@@ -395,6 +467,18 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             connections: []Connection,
             stream: u8,
             tick: u32,
+        ) void {
+            server_streams.end_how(connections, stream, tick, .clean);
+        }
+
+        /// As `end`, `.cut` for a stream whose send is overdue: no chunk
+        /// is sent to a reader that reads nothing.
+        fn end_how(
+            server_streams: *ServerStreams,
+            connections: []Connection,
+            stream: u8,
+            tick: u32,
+            how: enum { clean, cut },
         ) void {
             const connection_index = server_streams.connection_of(stream);
             const conn = &connections[connection_index];
@@ -404,13 +488,37 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             switch (conn.state) {
                 .streaming => {
                     place.* = .none;
-                    conn.stream_end();
+                    switch (how) {
+                        .clean => server_streams.stream_close(connections, conn, tick),
+                        .cut => conn.stream_end(),
+                    }
                 },
                 .closing => place.* = .none,
                 .ready, .sending => place.* = .ended,
-                // A refusal holds no place (`place_release_unrendered`).
-                .free, .receiving, .refusing => unreachable,
+                // A refusal holds no place (`place_release_unrendered`),
+                // nor a connection ending.
+                .free, .receiving, .refusing, .ending => unreachable,
             }
+        }
+
+        /// The streaming connection `conn`, whose place is let go, is
+        /// ended by the server: the engine's with its terminating chunk,
+        /// held while it is sent (`ending_hold`); a Datastar stream cut.
+        fn stream_close(
+            server_streams: *ServerStreams,
+            connections: []const Connection,
+            conn: *Connection,
+            tick: u32,
+        ) void {
+            assert(conn.state == .streaming);
+            assert(server_streams.places[index(connections, conn)] == .none);
+            if (conn.engine == null) {
+                conn.stream_end();
+                return;
+            }
+            conn.stream_finish();
+            // The chunk may be sent, and the connection ended, at once.
+            if (conn.state == .ending) server_streams.ending_hold(connections, conn, tick);
         }
 
         /// A session change committed for `visitor`, who has `user` now
@@ -483,7 +591,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                     constants.live_send_max_ms,
                     stream,
                 });
-                server_streams.end(connections, stream, tick_now);
+                server_streams.end_how(connections, stream, tick_now, .cut);
                 send_overdue += 1;
             } else unreachable;
             for (0..streams_max + 1) |_| {
@@ -511,6 +619,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 // waits for the kernel's completions, and is over.
                 switch (conn.state) {
                     .refusing => conn.refusal_end(),
+                    .ending => conn.ending_cut(),
                     .closing => {},
                     .free, .receiving, .ready, .sending, .streaming => unreachable,
                 }
@@ -554,6 +663,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                         // its first render ran lets go of it when that
                         // render ends, in the same call.
                         assert(conn.state != .refusing);
+                        assert(conn.state != .ending);
                         if (conn.state == .streaming) assert(entry.rendered);
                         // A client's end frees its connection at once
                         // unless a send is in flight (`terminate`), and
@@ -600,7 +710,8 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 // end: none is seen past it.
                 assert(tick_now -% hold.sent <= constants.live_refusal_hold_ticks);
                 const conn = &connections[connection_index];
-                assert(conn.state == .refusing or conn.state == .closing);
+                assert(conn.state == .refusing or conn.state == .ending or
+                    conn.state == .closing);
                 if (conn.state == .refusing) assert(conn.send_len == 0);
                 prev = connection_index;
                 count += 1;
@@ -614,6 +725,8 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 assert(hold.next == null);
                 // Not held: its answer is still being sent.
                 if (conn.state == .refusing) assert(conn.send_len > 0);
+                // An ending connection is held from the moment it ends.
+                assert(conn.state != .ending);
             }
         }
 

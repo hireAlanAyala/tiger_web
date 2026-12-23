@@ -375,6 +375,47 @@ pub fn is_live(operation: Operation) bool {
     return live_operations[@intFromEnum(operation)];
 }
 
+/// The browser engine of the project's pages (`docs/plans/client-travel.md`,
+/// `framework/server_answers.zig`). `engine_build`: the digest of the
+/// engine's file the project was built with, the build every answer of
+/// the engine is stamped with and every call states (`Kissly-Build`);
+/// the engine's file is served at `/kissly-<build>.js`. `engine_pages`:
+/// by operation value, whether a navigation's answer is the engine's
+/// document. Zero and none when the project declares neither: every
+/// request is answered as before the engine.
+///
+/// The seam the build fills: `tiger-web build` is to write both into the
+/// project file, from the engine's file it generates and the pages it
+/// rewrote (step 2 of the plan). Until it does, the project of the
+/// sidecar simulation declares them (`src/sim_sidecar_project.zig`).
+pub const engine_build: u128 = if (@hasDecl(project, "engine_build")) project.engine_build else 0;
+pub const engine_pages: [live_operations.len]bool = if (@hasDecl(project, "engine_pages"))
+    project.engine_pages
+else
+    .{false} ** live_operations.len;
+
+comptime {
+    project_shapes.engine_pages_check(Operation, engine_build, &engine_pages, routes);
+    // A page of the engine is a sidecar's operation: its answer is a
+    // render's list, which a Zig handler's render does not make (Open 4
+    // of the plan). A Zig handler still answers the engine's call, its
+    // page the list's one html item (`Answers.native_write`).
+    for (engine_pages, 0..) |page, value| {
+        if (!page) continue;
+        const operation: Operation = @enumFromInt(value);
+        if (!handler_dispatch.is_sidecar_operation(operation)) {
+            @compileError("operation " ++ @tagName(operation) ++ " is a page of the engine " ++
+                "and has a Zig handler: only a sidecar's operation renders a list");
+        }
+    }
+}
+
+/// Whether a navigation routed to `operation` is answered with the
+/// engine's document.
+pub fn engine_page(operation: Operation) bool {
+    return engine_pages[@intFromEnum(operation)];
+}
+
 // Ours, for now: a live operation runs in the sidecar. A stream's first
 // render is answered where a sidecar's page is (`server.zig`,
 // `stream_first_render_end`), and its re-renders are dispatched as a

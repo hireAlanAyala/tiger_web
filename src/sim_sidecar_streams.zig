@@ -929,7 +929,8 @@ test "streams: a re-render states no order of dispatch; the first render, its re
     h.io.inject_get_with_headers(
         client_first,
         order_path,
-        "Datastar-Request: true\r\nKissly-Request: 0000000000000000000000000000beef 1\r\n",
+        "Kissly-Request: 0000000000000000000000000000beef 1\r\nKissly-Stream: 1\r\n" ++
+            sidecar_harness.engine_build_header,
     );
     for (0..ticks_max) |_| {
         h.tick_all();

@@ -316,6 +316,33 @@ comptime {
 pub const sidecar_response_timeout_ms: u32 = protocol.sidecar_response_timeout_ms;
 pub const sidecar_response_timeout_ticks: u32 = sidecar_response_timeout_ms / tick_ms;
 
+/// The most a request waits before its last CALL is sent
+/// (`docs/plans/client-travel.md`, section 8), through every wait there
+/// is: for a pipeline slot, for a sidecar's handshake, and for the
+/// mutation turn, before its first CALL and after it (a two-trip
+/// mutation waits for the turn between its route and its handle). Each
+/// wait alone is unbounded: a slot or the turn is held by requests that
+/// keep coming, a handshake by a sidecar that never says READY.
+///
+/// What it bounds: from the request's first dispatch, the time until it
+/// is answered or its last CALL is out. Why 10 s: the browser's engine
+/// waits 30 s for a response to start; 10 s of waiting and the two
+/// CALLs of `sidecar_response_timeout_ms` (5 s each) leave 10 s for the
+/// commit, the send and the network. A request past it is told nothing
+/// was changed (cause `request_deadline`) and may be sent again. Who
+/// checks: the server, once a tick (`Server.request_deadline_check`).
+pub const request_deadline_ms: u32 = 10_000;
+pub const request_deadline_ticks: u32 = request_deadline_ms / tick_ms;
+
+comptime {
+    assert(request_deadline_ticks * tick_ms == request_deadline_ms);
+    // Longer than one CALL's limit: a request that waits behind one
+    // stuck CALL is answered by that CALL's end, not by its own deadline.
+    assert(request_deadline_ms > sidecar_response_timeout_ms);
+    // Within the engine's 30 s to a response's start, with both CALLs.
+    assert(request_deadline_ms + 2 * sidecar_response_timeout_ms < 30_000);
+}
+
 // The server has no timeout of its own on an HTTP connection; the
 // kernel's are set on each one (`io.zig`, `set_tcp_options`), and what
 // they close was measured (`docs/internal/send-stall-findings.md`):

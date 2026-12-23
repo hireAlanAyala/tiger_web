@@ -1009,7 +1009,9 @@ test "order of dispatch: the Kissly-Request header reaches every CALL of its req
 
     h.connect_sidecar();
     h.connect_http();
-    const header = "Kissly-Request: 00000000000000000000000000c0ffee 7\r\n";
+    // With the server's build: the engine's call, its answer the engine's.
+    const header = "Kissly-Request: 00000000000000000000000000c0ffee 7\r\n" ++
+        sidecar_harness.engine_build_header;
     const stated: http.Dispatch = .{ .page = 0xc0ffee, .order = 7 };
 
     // Two round trips: both CALLs carry it.

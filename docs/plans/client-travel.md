@@ -467,7 +467,50 @@ step 6 removes it.
      response is read no further and the call has no reply.
 4. **The server's answers**: the document with its appended script
    and policy; the call; the stream and its key; the notices; the
-   request deadline.
+   request deadline. Built: `framework/server_answers.zig` (the form
+   of each answer, its size, its bytes), `framework/kissly.zig` (the
+   wire form and its vectors), the engine's notices in
+   `failure_page.zig`, the engine's stream in `server_streams.zig`
+   and `connection.zig` (`.ending`), `constants.request_deadline_ms`;
+   tested by `src/sim_sidecar_engine.zig`, the sidecar answer fuzzer's
+   engine form, and the vectors. Chosen in building it, where this
+   document is silent:
+   - The seam the build fills: the project file declares
+     `engine_build` (the digest of the engine's file, which is served
+     at `/kissly-<build>.js`) and `engine_pages` (by operation, whether
+     a navigation's answer is the engine's document); `src/app.zig`
+     reads both, zero and none when absent. Until the build writes
+     them, the sidecar simulation's project declares them. A page of
+     the engine is a sidecar's GET operation; a Zig handler still
+     answers an engine's call, its page an event of one html item
+     (Open 4).
+   - A server with no engine answers `Kissly-Request` as any request:
+     the header gives only the order of dispatch. With an engine, an
+     engine's request wins over `Datastar-Request` beside it.
+   - Another build, or a call that states none: the out-of-date
+     notice, after the cross-site check and the visitor, before the
+     route ("This page is out of date." / "Nothing was changed. Reload
+     to continue."). An address no route takes: "This could not be
+     done" / "Nothing was changed.". A cross-site refusal to the
+     engine: its failure notice, without the record.
+   - A navigation of an engine's page that fails gets today's failure
+     document, not the engine's element.
+   - The engine's refusal for room sends its retry and the terminating
+     chunk at once and ends cleanly, held as a refusal is. A stream the
+     server ends (its time, a session change, a replacement, failing
+     renders) is sent the terminating chunk after any send in progress;
+     one whose send is overdue is cut without it.
+   - A replaced stream's place stops counting toward its visitor's
+     limit when it is replaced, before its connection is gone.
+   - A live page's document is also held to a stream event's size, so
+     that a page that loads is a page whose updates fit.
+   - The engine's answer too large is a protocol violation only when
+     its html is over `page_max` (what the SDK refuses); otherwise the
+     render's failure, the sidecar kept.
+   - `request_deadline_ms` is checked once a tick over the connections
+     waiting for a slot or a handshake, those waiting for the mutation
+     turn, and the slots waiting for it after their route; past it the
+     request is told nothing was changed (cause `request_deadline`).
 5. **One live page of the example moved over**, end to end: the
    first thing that runs. Then the rest of the example and the
    template, run through a proxy that buffers, a restart and a deploy

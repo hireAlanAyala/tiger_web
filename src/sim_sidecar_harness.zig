@@ -57,6 +57,13 @@ pub const registry_checksum_compiled = protocol.registry_checksum(App.Operation)
 /// The build the server under test is of: what READY must state.
 pub const build_digest_compiled: u128 = App.build_digest;
 
+/// The engine's build of the server under test (`App.engine_build`), as
+/// a call states it: the header line every engine's request here sends.
+pub const engine_build_header = std.fmt.comptimePrint(
+    "Kissly-Build: {x:0>32}\r\n",
+    .{App.engine_build},
+);
+
 /// What a simulated sidecar's READY says, where a test makes it say
 /// otherwise than the server under test expects.
 pub const ReadyOptions = struct {
@@ -438,6 +445,10 @@ pub const SimSidecar = struct {
     /// The page a request's handle answer carries (`build_handle_result`):
     /// a stream's test changes it to see a re-render sent.
     page: []const u8,
+    /// A request's render's whole list, encoded (`[count]` then per item
+    /// `[kind][len: u32 BE][bytes]`), in place of `page`: the engine's
+    /// tests answer js and signals items, and markup in several.
+    items: ?[]const u8 = null,
     /// The page a submitted operation's answer and a scripted cron's
     /// carry: none, as a correct sidecar sends. A test sets one to see
     /// it refused.
@@ -840,8 +851,14 @@ pub const SimSidecar = struct {
                     if (writes) self.write_sql else null,
                     if (writes) self.write_sql_second else null,
                 );
-                // A request's render ran: its page is one html item.
-                data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
+                // A request's render ran: its page is one html item, or
+                // the list a test gave.
+                if (self.items) |list| {
+                    stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..list.len], list);
+                    data_pos += list.len;
+                } else {
+                    data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
+                }
                 if (self.handle_result_cut_short) data_pos = 1;
             }
         } else {
