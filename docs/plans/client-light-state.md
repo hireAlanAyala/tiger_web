@@ -294,6 +294,72 @@ Named by TigerBeetle's and not settled: the read after an ok brings a
 page whose place for the status message is empty, so the swap removes
 "Saved" the moment it appears; a live update does the same.
 
+## The advisers' third round, 2026-12-22
+
+The owner on three points the second experiment raised: on rows, "Is
+there an easy way to do this with the primitive we decided on already
+or should we say at that point you must reach out to a server
+operation with a resource id"; on the module and on the `operation`
+call's details, "Ask the auditors". Each adviser was shown the
+others' earlier positions and asked to choose or change.
+
+**Rows: all three agree, no new primitive.**
+
+- A declaring element is never repeated. State of "which one row"
+  (the open one, the selected one, the one being edited) is one
+  signal on the list holding a row's id; the row carries its id as
+  data from the server:
+
+  ```html
+  <ul id="orders">
+    <script>sig open = "";</script>
+    <li id="order-${o.id}" data-id="${o.id}">
+      <button onclick="open = this.closest('li').dataset.id">Details</button>
+      <div hidden="{{open !== this.closest('li').dataset.id}}">...</div>
+    </li>
+  </ul>
+  ```
+
+- `this` in a `{{ }}` is the element the expression is on (for text,
+  the element that holds it), the same as in a handler.
+- State of each row apart is a native control's own (kept across a
+  swap by the element's id; `<details>` to be tested, not assumed)
+  or the server's, by an operation called with the row's id.
+- For the guide: an id read from the page is a string; a row's id is
+  its record's, not its position. A `sig` script in a loop is
+  refused where the build can see it, a second declaring element of
+  one id refused at load.
+
+**The module: all three keep it**, for the strict policy; no mix of
+two ways. Said plainly in the guide: strict mode, nothing on
+`window` unless assigned there, the code runs after the page is
+read. Refused: the same top-level name in two scripts,
+`document.write`, `document.currentScript`, `with`. Two of the three
+would also refuse a bare name that nothing declares (so `reset()`
+in a form says "write `this.form.reset()`"); the chat, only where
+the build can be sure. That check needs the names a function
+declares, which the tree-sitter route does not give by itself: open.
+
+**The `operation` call:**
+
+| | Zig | TigerBeetle | The chat |
+|---|---|---|---|
+| a. Returns | a promise of the status; never rejects, `"unknown"` a value | the same, changed from "nothing": each status, `"failed"`, `"unknown"`, `"busy"` | a promise of the status; a lost answer rejects |
+| b. A create's id | the server's render, changed: a second press sends the same id | the developer, at the call, changed | the developer's choice |
+| c. The read after an ok | the engine's | the developer's, changed: `operation.get_x(id)` | the developer's |
+| d. One write in flight | per page, changed | per page | per page |
+| e. "Saved" removed by the read | the engine applies the write's part after the read's page, into a place the swap keeps | a place marked for the swap to leave, filled only from a write's render | a signal: `message = "Saved"`, the developer's |
+| f. The name | `operation` | `operation` | `operation` |
+
+So settled among them: a promise of the status (two of three: it
+never rejects); one write per page; lowercase. On b all three come
+to the same advice for the guide: the id is the developer's, and an
+id made once when the form is rendered makes a second press after
+"unknown" safe, where one made at each press makes a second record.
+On c two of three leave the read to the developer. On e three
+answers; the chat's needs no mechanism, since a signal keeps its
+value when the read's page declares it the same.
+
 ## Open
 
 1. The differences in the table above, and the message a read
