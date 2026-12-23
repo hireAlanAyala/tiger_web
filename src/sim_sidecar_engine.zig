@@ -1470,7 +1470,25 @@ test "engine HTTP/1.0: a call is answered with its one event, and the connection
     try std.testing.expectEqual(rows_before + 1, sidecar_harness.rows_count(&h));
 }
 
-test "engine HTTP/1.0: a stream's request takes no place, and is answered with one event" {
+/// The `retry` event the answer to a request that polls begins with
+/// (`http.Request.polls`): its wait, and the answer after it.
+const Polled = struct { retry_ms: u32, rest: []const u8 };
+
+fn polled_of(body: []const u8) !Polled {
+    const field = "retry: ";
+    if (!std.mem.startsWith(u8, body, field)) return error.TestUnexpectedResult;
+    const end = std.mem.indexOf(u8, body, "\n\n") orelse return error.TestUnexpectedResult;
+    const retry_ms = try std.fmt.parseInt(u32, body[field.len..end], 10);
+    // A refusal's wait (`Streams.retry_now`), never a loop.
+    try std.testing.expect(retry_ms >= constants.live_retry_min_ms / 2);
+    try std.testing.expect(retry_ms <= constants.live_retry_max_ms * 2);
+    return .{ .retry_ms = retry_ms, .rest = body[end + "\n\n".len ..] };
+}
+
+const stream_request_1_0 = "GET " ++ collection_path ++ " HTTP/1.0\r\n" ++
+    stream_headers(page_hex) ++ "\r\n";
+
+test "engine HTTP/1.0: a stream's request takes no place; its one answer says when to ask again" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -1479,18 +1497,66 @@ test "engine HTTP/1.0: a stream's request takes no place, and is answered with o
     h.connect_http();
     h.sidecar.route_operation = project.live_operation_two_trips;
     h.sidecar.route_query_sql = "SELECT id, name FROM collections";
-    const request = "GET " ++ collection_path ++ " HTTP/1.0\r\n" ++
-        comptime stream_headers(page_hex) ++ "\r\n";
-    h.io.inject_bytes(TestHarness.http_slot, request);
+    h.io.inject_bytes(TestHarness.http_slot, stream_request_1_0);
     const response = h.wait_response() orelse return error.TestUnexpectedResult;
     try response.expect_ok();
     try std.testing.expect(h.io.clients[TestHarness.http_slot].server_closed);
     try std.testing.expect(!head_has(&h, "Transfer-Encoding"));
+    // The engine opens a stream that ended again: told to wait as long
+    // as a refused stream is, it comes back as a slow poll, not a loop.
+    const polled = try polled_of(response.body);
     var expected_buf: [1024]u8 = undefined;
     const expected = events_of(&.{"<div>sim</div>"}, &expected_buf);
-    try std.testing.expectEqualStrings(expected, response.body);
+    try std.testing.expectEqualStrings(expected, polled.rest);
     try std.testing.expectEqual(@as(u32, 0), h.server.live.open_count());
     try std.testing.expectEqual(@as(u32, 0), h.server.live.holds_count);
+}
+
+test "engine HTTP/1.0: a stream's request that fails is told when to ask again too" {
+    // Each answer the engine is written, not the page alone: the
+    // handler threw (a slot's failure), no sidecar is ready (answered
+    // before a slot), and a cross-site refusal (before it is anyone's).
+    const Case = enum { throws, no_sidecar, cross_site };
+    for ([_]Case{ .throws, .no_sidecar, .cross_site }) |case| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        if (case != .no_sidecar) h.connect_sidecar();
+        h.connect_http();
+        h.sidecar.route_operation = project.live_operation_two_trips;
+        h.sidecar.route_query_sql = "SELECT id, name FROM collections";
+        h.sidecar.handle_fails = case == .throws;
+        const request = if (case == .cross_site)
+            "POST /products HTTP/1.0\r\n" ++ comptime stream_headers(page_hex) ++
+                "Sec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+        else
+            stream_request_1_0;
+        h.io.inject_bytes(TestHarness.http_slot, request);
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(h.io.clients[TestHarness.http_slot].server_closed);
+        const polled = try polled_of(response.body);
+        try notice_expect(polled.rest, switch (case) {
+            .throws, .cross_site => .failed,
+            .no_sidecar => .nothing_applied,
+        });
+        try std.testing.expectEqual(@as(u32, 0), h.server.live.open_count());
+    }
+}
+
+test "engine HTTP/1.0: a call that fails is told no wait" {
+    // The retry is the poll's alone: a call is asked once, and its
+    // answer begins with its event.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_http();
+    const request = "GET " ++ collection_path ++ " HTTP/1.0\r\n" ++ call_headers ++ "\r\n";
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
+    try notice_expect(response.body, .nothing_applied);
 }
 
 // =====================================================================
@@ -1532,6 +1598,42 @@ test "engine: a cross-site write is refused with the engine's notice, nothing ap
         h.prepare_next_request();
     }
     try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+}
+
+test "engine: in development a cross-site write's notice names the cause and the headers" {
+    // As the other clients' refusals do (`write_refused_development`):
+    // the same section, in the notice's element.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.failures_on_page("tiger_web.db");
+    h.connect_sidecar();
+    h.connect_http();
+    const calls = h.sidecar.calls_processed;
+    const cross = call_headers ++ "Origin: https://other.example\r\n";
+    var body_buf: [128]u8 = undefined;
+    const body = h.post_body(&body_buf);
+    h.io.inject_post_with_headers(TestHarness.http_slot, "/products", body, cross);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try notice_expect(response.body, .failed);
+    try std.testing.expect(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
+    // One event of one html line: the section is inside the element.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, response.body, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, response.body, "</pre></section></div>\n\n"));
+    for ([_][]const u8{
+        "This write was refused as cross-site (<code>",
+        "Origin          https://other.example&#10;",
+        "Sec-Fetch-Site  (not sent)",
+    }) |part| {
+        if (std.mem.indexOf(u8, response.body, part) == null) {
+            std.debug.print("not found: {s}\nin: {s}\n", .{ part, response.body });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "onclick") == null);
+    try std.testing.expect(response.set_cookie == null);
     try std.testing.expectEqual(calls, h.sidecar.calls_processed);
 }
 

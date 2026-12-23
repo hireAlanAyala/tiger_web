@@ -288,6 +288,16 @@ pub const Request = struct {
             .client = Client.of(parsed, engine_built),
         };
     }
+
+    /// Whether the request asks for a stream that cannot be one: the
+    /// engine's, over HTTP/1.0, which has no chunked response. It is
+    /// answered once, as a call is, and its answer tells the engine
+    /// when to ask again (`sse.encode_headers`): the engine opens a
+    /// stream that ended again, so without the wait it would ask in a
+    /// loop.
+    pub fn polls(request: *const Request) bool {
+        return request.http_1_0 and request.client == .engine_stream;
+    }
 };
 
 /// A header the server reads for one decision and that a request may

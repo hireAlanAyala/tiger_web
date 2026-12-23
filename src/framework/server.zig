@@ -276,7 +276,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Its failures' references, lines and records (`server_failures.zig`).
         pub const Failures = ServerFailuresType(App, Server);
         /// Its live pages' renders (`server_stream_renders.zig`).
-        const StreamRenders = ServerStreamRendersType(App, Server);
+        pub const StreamRenders = ServerStreamRendersType(App, Server);
         /// The engine's answers (`server_answers.zig`).
         pub const Answers = ServerAnswersType(App, Server);
         /// Its sidecar processes' kills, recorded for its owner to carry
@@ -3185,7 +3185,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         sm.secret_key,
                     );
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                    const response = Answers.native_write(conn, html, cookie);
+                    const response = Answers.native_write(
+                        conn,
+                        html,
+                        cookie,
+                        StreamRenders.poll_retry(server, conn),
+                    );
                     server.tracer.stop(.{ .pipeline_stage = .{
                         .stage = .render,
                         .slot = server.slot_index(slot),
@@ -4025,7 +4030,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     sm.secret_key,
                 );
                 const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                break :response Answers.write(slot, conn, send_buf, cookie);
+                const retry_ms = StreamRenders.poll_retry(server, conn);
+                break :response Answers.write(slot, conn, send_buf, cookie, retry_ms);
             } else response: {
                 const html = slot.sidecar.html();
                 const buffer_kind: App.ResponseBuffer =
@@ -4677,6 +4683,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 outcome,
                 conn.client(),
                 if (cookie_header.len > 0) cookie_header.slice() else null,
+                StreamRenders.poll_retry(server, conn),
                 reference,
             );
             assert(len > 0);

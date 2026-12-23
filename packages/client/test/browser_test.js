@@ -492,6 +492,23 @@ async function sectionG() {
       after.filter((l) => l.kind === 'stream-request').length, after.filter((l) => l.kind === 'stream-call-failed').length,
       await js(`${record}.decisions.at(-1).reason`), await js(`kissly.debug.state().streams.get_inventory?.open ?? null`)],
     ['resolved', 'failed', 1, 1, 'a live call answered with the notice: no stream opened', false])
+  // A stream's request answered once, as the server answers one over
+  // HTTP/1.0: the `retry` beside its event is the wait before the engine
+  // asks again. The engine's own wait is 50 ms here; the server says 600.
+  control.reset(); ctl.pollRetryMs = 600
+  await open('/board')
+  const polled = () => ctl.log.filter((l) => l.kind === 'stream-polled')
+  await untilServer(() => polled().length >= 1, 'the first poll')
+  await sleep(350)
+  const early = polled().length
+  control.commit(['board'], (db) => { db.board.version++ })
+  await untilServer(() => polled().length >= 3, 'the third poll', 5000)
+  const gaps = polled().slice(0, 3).map((l, k, all) => (k === 0 ? null : l.at - all[k - 1].at >= 550)).slice(1)
+  await until(`window.__liveRuns.length === 2`, 'the poll\'s new answer')
+  check('a stream answered once with a retry beside its event (HTTP/1.0): the engine asks again after the server\'s wait, not its own; each answer is applied as a stream\'s event; no stream is held',
+    [early, gaps, await js('window.__liveRuns'), control.streams().length, [...new Set(polled().map((l) => l.order))]],
+    [1, [true, true], [1, 2], 0, [0]])
+  ctl.pollRetryMs = null
 }
 
 async function sectionH() {

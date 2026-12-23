@@ -958,6 +958,10 @@ const Request = struct {
     room_refused: bool = false,
     /// HTTP/1.0: answered once, never a stream.
     http_1_0: bool = false,
+    /// The engine's stream request over HTTP/1.0: its one answer,
+    /// whatever it is, begins with the `retry` that makes the engine a
+    /// slow poll (`poll_retry_take`).
+    polls: bool = false,
     /// It asks its connection closed after its answer
     /// (`close_asked_model`).
     close_asked: bool = false,
@@ -1095,6 +1099,7 @@ const Stats = struct {
     /// server could not read, and requests of the operation with a Zig
     /// handler answered with its page.
     http_1_0: u64 = 0,
+    polls: u64 = 0,
     /// Documents sent with `Connection: close` because their request
     /// asked it, and those kept.
     documents_closed: u64 = 0,
@@ -1330,7 +1335,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "streams_ended_failing={d} streams_ended_lifetime={d} heartbeats={d} " ++
         "stream_notices={d} http_1_0={d} cross_site={d} invalid={d} native={d} " ++
         "parked={d} large_exhausted={d} pipelines={d} pipelined={d} " ++
-        "documents_closed={d} documents_kept={d}", .{
+        "documents_closed={d} documents_kept={d} polls={d}", .{
         env.stats.rerenders_sent,
         env.stats.rerenders_unchanged,
         env.stats.rerenders_failed,
@@ -1353,6 +1358,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.pipelined,
         env.stats.documents_closed,
         env.stats.documents_kept,
+        env.stats.polls,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 10_000) {
@@ -1851,6 +1857,7 @@ fn request_start(env: *Env, plan: ?StreamPlan) void {
     };
     const request = &env.request;
     request.close_asked = close_asked_model(headers, request.http_1_0);
+    request.polls = request.http_1_0 and headers.kissly != null and headers.stream;
     const malformed = plan == null and prng.chance(PRNG.ratio(1, 40));
     const write = request.native or kind == .one_trip_mutation or kind == .two_trip;
     const site = site_draw(prng, write);
@@ -3543,8 +3550,37 @@ fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
     assert(std.mem.eql(u8, body[writes.len..], dispatches));
 }
 
-fn response_check(env: *Env, response: SimIO.HttpResponse) void {
+/// The answer to a request that polls (`http.Request.polls`) begins
+/// with one `retry` event, a refusal's wait, before the answer every
+/// other check reads: taken off here. No other request's answer, a
+/// stream's refusal aside, begins with one.
+fn poll_retry_take(env: *Env, response: SimIO.HttpResponse) SimIO.HttpResponse {
+    const field = "retry: ";
+    if (!env.request.polls) {
+        if (env.request.stream_response == .none) {
+            assert(!std.mem.startsWith(u8, response.body, field));
+        }
+        return response;
+    }
+    assert(env.request.stream_response == .none);
+    assert(std.mem.startsWith(u8, response.body, field));
+    const end = std.mem.indexOf(u8, response.body, "\n\n").?;
+    const digits = response.body[field.len..end];
+    assert(digits.len > 0);
+    assert(digits[0] != '0');
+    const retry_ms = std.fmt.parseInt(u32, digits, 10) catch unreachable;
+    const spread_percent = constants.live_spread_percent;
+    assert(retry_ms >= constants.live_retry_min_ms * (100 - spread_percent) / 100);
+    assert(retry_ms <= constants.live_retry_max_ms * (100 + spread_percent) / 100);
+    env.stats.polls += 1;
+    var rest = response;
+    rest.body = response.body[end + "\n\n".len ..];
+    return rest;
+}
+
+fn response_check(env: *Env, response_sent: SimIO.HttpResponse) void {
     const request = &env.request;
+    const response = poll_retry_take(env, response_sent);
     if (request.room_refused) {
         // Its visitor's places are full: told to ask again, before any
         // CALL.

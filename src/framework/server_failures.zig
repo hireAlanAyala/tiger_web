@@ -241,8 +241,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             outcome: failure_page.Outcome,
             client: http.Client,
             set_cookie: ?[]const u8,
+            retry_ms: ?u32,
             reference: ?u128,
         ) u32 {
+            if (retry_ms != null) assert(client == .engine_stream);
             const is_datastar_request = switch (client) {
                 // The engine's call: its notice, the record in it in
                 // development (`failure_page.write_engine`).
@@ -251,6 +253,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     failure_page.Notice.of(outcome),
                     App.engine_build,
                     set_cookie,
+                    retry_ms,
                     reference,
                     server.failure_development,
                 ),
@@ -301,18 +304,29 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             }
             server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, 1);
             comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
-            // The engine's call: its notice, the page's outcome; the
-            // cause is in the log line above.
+            // The engine's call: its notice, the page's outcome, and in
+            // development the same section the other clients are shown.
             const client = conn.client();
+            const retry_ms = Server.StreamRenders.poll_retry(server, conn);
             const len = switch (client) {
-                .engine_call, .engine_stream => failure_page.write_engine(
-                    &conn.send_buf,
-                    .failed,
-                    App.engine_build,
-                    null,
-                    null,
-                    null,
-                ),
+                .engine_call, .engine_stream => if (server.failure_development != null)
+                    failure_page.write_engine_refused_development(
+                        &conn.send_buf,
+                        App.engine_build,
+                        retry_ms,
+                        @tagName(decision),
+                        headers,
+                    )
+                else
+                    failure_page.write_engine(
+                        &conn.send_buf,
+                        .failed,
+                        App.engine_build,
+                        null,
+                        retry_ms,
+                        null,
+                        null,
+                    ),
                 .navigation, .datastar => if (server.failure_development != null)
                     failure_page.write_refused_development(
                         &conn.send_buf,

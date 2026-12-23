@@ -8,6 +8,9 @@
 //     (visitor, page, operation), which a request of the same key replaces,
 //     with heartbeats, a lifetime, the refusal for room with `retry:`, and
 //     an end with the terminating chunk; no `retry:` at its opening;
+//     over HTTP/1.0, which has no chunked response, one answer as a call's
+//     that begins with `retry:` (ctl.pollRetryMs: no browser asks so, but
+//     a proxy may);
 //   - the framework's own answers: a notice into #kissly-failure (a failure,
 //     a page of another build, an address no route takes), in the words
 //     and element of src/framework/failure_page.zig; to a navigation, the
@@ -106,7 +109,7 @@ export function standIn(engineFile) {
   const ctl = {
     build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, refuseRetryMs: 500,
     streamsPerVisitor: 4, keepReplacedUntilReleased: false, log: [], db: database(), references: 0,
-    throwIn: new Set(),
+    throwIn: new Set(), pollRetryMs: null,
   }
   const db = () => ctl.db
   const routes = routesOf(db)
@@ -277,6 +280,14 @@ export function standIn(engineFile) {
     ctl.log.push({ kind: 'stream-call-failed', key, url })
     res.socket.end(streamHead + chunkOf(eventFor(items).text) + streamEndChunk)
   }
+  // A stream's request the server cannot give a stream (HTTP/1.0: no
+  // chunked response) is answered once, as a call is, whatever the answer:
+  // a `retry` event of a refusal's wait, then its event, then the end
+  // (`http.Request.polls`, `sse.encode_headers`). No place is taken.
+  function streamPolled(res, key, url, order, result) {
+    ctl.log.push({ kind: 'stream-polled', key, url, order, at: Date.now() })
+    callSendWhole(res, `retry: ${ctl.pollRetryMs}\n\n` + eventFor(result.items).text)
+  }
   // The stream a request of its key replaces keeps drawing until the new
   // one's first page goes out: a refusal or a failure leaves it, and it
   // is not counted toward the visitor's streams (`live.zig`).
@@ -286,6 +297,7 @@ export function standIn(engineFile) {
     const visitorStreams = [...streams.values()].filter((stream) => stream.visitor === visitor && !stream.closed && stream !== old)
     if (visitorStreams.length >= ctl.streamsPerVisitor) return streamRefuse(res, key, url, 'room')
     const result = run(route, { id: null, query, body: {} })
+    if (ctl.pollRetryMs !== null) return streamPolled(res, key, url, order, result)
     if (result.failed && order !== 0) return streamCallFailed(res, key, url, result.items)
     if (result.failed) return streamRefuse(res, key, url, 'first render failed')
     if (old !== undefined) {
@@ -391,6 +403,7 @@ export function standIn(engineFile) {
       ctl.db = database()
       ctl.log.length = 0
       ctl.throwIn.clear()
+      ctl.pollRetryMs = null
       gate.rules.length = 0
       for (const entry of gate.held.splice(0)) if (entry.kind === 'call') entry.deliver()
       for (const stream of [...streams.values()]) streamClose(stream, 'reset')

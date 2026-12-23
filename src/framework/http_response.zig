@@ -280,6 +280,11 @@ comptime {
     const sse_headers_without_cookie = sse.headers_max - 256;
     assert(auth.set_cookie_header_max <= 256);
     assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
+    // And, after the longest cookie, the `retry` event an answer to a
+    // request that polls begins with (`sse.encode_headers`): no
+    // answer's budget is less for it.
+    assert(sse_headers_without_cookie + auth.set_cookie_header_max + sse.retry_event_max <=
+        sse.headers_max);
 }
 
 /// The most bytes of page a stream's event carries, for a page of one

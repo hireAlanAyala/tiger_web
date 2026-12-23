@@ -460,7 +460,7 @@ fn vectors_write(allocator: std.mem.Allocator) ![]u8 {
 
         // A call's whole response: its headers, then its event.
         try w.writeAll(",\n      \"call_response\": ");
-        var call_len = sse.encode_headers(scratch, null);
+        var call_len = sse.encode_headers(scratch, null, null);
         call_len += event_write(scratch[call_len..], stamp, case.items);
         try std.json.stringify(scratch[0..call_len], .{}, w);
         // A navigation's whole response: its head (Content-Length, the
@@ -513,7 +513,8 @@ fn vectors_write_framework(w: anytype, scratch: []u8) !void {
     });
     const notices = std.enums.values(failure_page.Notice);
     for (notices, 0..) |notice, index| {
-        const len = failure_page.write_engine(scratch, notice, vector_build, null, null, null);
+        const len =
+            failure_page.write_engine(scratch, notice, vector_build, null, null, null, null);
         try w.print("    {{\"notice\": \"{s}\", \"response\": ", .{@tagName(notice)});
         try std.json.stringify(scratch[0..len], .{}, w);
         try w.print("}}{s}\n", .{if (index + 1 < notices.len) "," else ""});

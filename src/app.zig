@@ -825,7 +825,7 @@ pub fn encode_response(
     }
     if (is_datastar_request) {
         var pos: usize = 0;
-        pos += sse.encode_headers(send_buf[pos..], set_cookie);
+        pos += sse.encode_headers(send_buf[pos..], set_cookie, null);
         if (html.len > 0) {
             const event_len = sse.encode_render_result(send_buf[pos..], html);
             // Pair: the size `response_page_fits` checked is the size

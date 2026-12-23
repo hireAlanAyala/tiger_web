@@ -488,14 +488,27 @@ step 6 removes it.
    - A server with no engine answers `Kissly-Request` as any request:
      the header gives only the order of dispatch. With an engine, an
      engine's request wins over `Datastar-Request` beside it, decided
-     in one place (`Answers.client_of`) for the dispatch and its pair
-     assertions alike.
+     in one place (`http.Client.of`) for the dispatch and every answer
+     alike.
    - Another build, or a call that states none: the out-of-date
      notice, after the cross-site check and the visitor, before the
      route ("This page is out of date." / "Nothing was changed. Reload
      to continue."). An address no route takes: "This could not be
      done" / "Nothing was changed.". A cross-site refusal to the
-     engine: its failure notice, without the record.
+     engine: its failure notice; in development the notice holds the
+     section the other clients' refusals show (the cause, the three
+     headers), from the one writer.
+   - A stream's request over HTTP/1.0 (nginx's default to the server)
+     cannot be a stream: there is no chunked response. It is answered
+     once, as a call is, and its answer, whatever it is (the page, a
+     notice), begins with a `retry` event of a refusal's wait
+     (`http.Request.polls`, `StreamRenders.poll_retry`): the engine
+     opens a stream that ended again, so without it the page would ask
+     every second. With it the page is live as a slow poll. The retry
+     is written by the event stream's headers' writer
+     (`sse.encode_headers`), which every answer to the engine goes
+     through and must say yes or no to, inside the room the headers
+     already keep for a cookie: no answer's budget changed.
    - A navigation of an engine's page that fails gets today's failure
      document, not the engine's element.
    - The engine's refusal for room sends its retry and the terminating

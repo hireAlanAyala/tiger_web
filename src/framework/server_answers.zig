@@ -203,7 +203,10 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             conn: *const Connection,
             send_buf: []u8,
             set_cookie: ?[]const u8,
+            retry_ms: ?u32,
         ) http_response.Response {
+            // Pair: `StreamRenders.poll_retry` gave it, for this request.
+            assert((retry_ms != null) == conn.request.?.polls());
             const form_value = form(conn, slot.sidecar.operation);
             var out: [protocol.items_max]kissly.Item = undefined;
             const list = items(slot, &out);
@@ -215,12 +218,13 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             const stamp_value = stamp(slot);
             switch (form_value) {
                 .engine_event => {
-                    var pos = sse.encode_headers(send_buf, set_cookie);
+                    var pos = sse.encode_headers(send_buf, set_cookie, retry_ms);
                     pos += kissly.event_write(send_buf[pos..], stamp_value, list);
                     assert(pos <= answer_size);
                     return .{ .offset = 0, .len = @intCast(pos), .after = .close };
                 },
                 .engine_document => {
+                    assert(retry_ms == null);
                     const live = App.is_live(slot.sidecar.operation);
                     const body = send_buf[http_response.header_reserve..];
                     const len = kissly.document_write(body, stamp_value, live, list);
@@ -278,8 +282,10 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             conn: *Connection,
             html: []const u8,
             set_cookie: ?[]const u8,
+            retry_ms: ?u32,
         ) http_response.Response {
             assert(conn.client().engine() != null);
+            assert((retry_ms != null) == conn.request.?.polls());
             // A walk of the page: `native_fits` said so at the caller.
             if (constants.verify) assert(native_fits(html));
             const list = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
@@ -287,7 +293,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
                 .build = App.engine_build,
                 .sum = kissly.sum(&list),
             };
-            var pos = sse.encode_headers(&conn.send_buf, set_cookie);
+            var pos = sse.encode_headers(&conn.send_buf, set_cookie, retry_ms);
             pos += kissly.event_write(conn.send_buf[pos..], stamp_value, &list);
             return .{ .offset = 0, .len = @intCast(pos), .after = .close };
         }
@@ -312,6 +318,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
                 notice,
                 App.engine_build,
                 if (cookie_header.len > 0) cookie_header.slice() else null,
+                Server.StreamRenders.poll_retry(server, conn),
                 null,
                 null,
             );

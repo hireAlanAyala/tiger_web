@@ -94,6 +94,20 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             return .refused;
         }
 
+        /// The retry the one answer of the request on `conn` begins
+        /// with, when it asked for a stream and cannot be given one
+        /// (`http.Request.polls`: the engine's, over HTTP/1.0): what a
+        /// refusal now would be told (`Streams.retry_now`), not counted
+        /// as one. Null for every other request. Every answer the
+        /// engine is written takes it (`sse.encode_headers`), so the
+        /// engine, which opens a stream that ended again, comes back as
+        /// a slow poll whatever the answer was.
+        pub fn poll_retry(server: *Server, conn: *const Connection) ?u32 {
+            if (!conn.request.?.polls()) return null;
+            const random = server.state_machine.prng.int(u64);
+            return server.live.streams.retry_now(server.tick_count, random);
+        }
+
         /// A stream request that took a place and is not given its first
         /// page: its first render failed (the handler threw, the sidecar
         /// was killed or is not there, the time limit passed, the page
