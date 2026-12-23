@@ -497,6 +497,57 @@ signals), and "no new extra client syntax. Just a light signal api"
 (this is a keyword and `{{expr}}`, and needs the build to compile
 them). Which stands is the owner's.
 
+## A source signal when the server's page arrives: the rule and its review
+
+Ruled by the owner, 2026-12-22: "Sif and {{ allowed" (`sig` and
+`{{expr}}`). On derived signals the owner asked the session's view
+(keep them, compiled as named expressions, with two compile errors:
+assignment and a cycle); not yet ruled.
+
+The rule proposed, Datastar's outcome with two corrections: the new
+page declares the same value as the page before, the client's value
+is kept; a different value, the server's replaces it; a new signal,
+the server's; no longer declared, it ends; values compared, not text;
+a navigation ends all.
+
+A TigerBeetle-minded review, told to take the owner's rulings on the
+client as given, did not accept it as written. What it would close:
+
+1. **Pages out of order.** A write's answer can arrive after a newer
+   live page, and the person then sees and submits an older state.
+   Each page carries the storage's commit number; an older page than
+   the last applied is dropped whole.
+2. **A server value written into the script element** (`sig name =
+   ${row.name}`): raw text, so `</script>` ends it and a quote makes
+   another program. A source's first value is one primitive written
+   by the framework's encoder; the build refuses anything else.
+3. **A signal and the control it mirrors disagree**: the swap gives
+   the control the server's new value, the rule keeps the signal; the
+   page shows a total from one and sends the other. Its fix: such a
+   control takes its value from `{{signal}}`, and the build refuses
+   another pairing.
+4. **Identity.** A signal is its declaring element's id and its name;
+   it ends when no element of that id declares that name after the
+   swap. A declaring element with no id, a name twice, a nested name
+   hiding an outer one: refused.
+5. **A handler that runs during the swap** (a `blur` as a focused
+   element is removed, in one browser and not another): the swap, the
+   rule and the redraw are one step, events raised in it run after.
+6. **A write answered with another page's content**, or the same
+   route for another record: ids match by coincidence and a draft
+   lands in an unrelated form. Each page carries a key; another key
+   is a navigation.
+7. A strict comparison that includes the type.
+
+Left to the developer and documented: a draft's survival depending on
+timing when data changes under it and back; row ids made from
+position; typing after a submit; a signal that ends and comes back.
+
+The session's reading against the owner's principle: take 1, 2, 4, 6
+and 7 (each is small, and 2 is a security hole); take of 5 only that
+the swap and the rule are one synchronous step; leave 3 as a
+documented convention with no build check. To be ruled.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
