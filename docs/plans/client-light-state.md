@@ -135,21 +135,86 @@ comparison, so both are kept or both replaced.
 - What the copy removes of what the engine set, the redraw sets
   again in the same step.
 
+## The owner on the open points, 2026-12-22
+
+1. Sending: "I think we landed on a global object called Operation
+   that has methods inside of it named after every operation in the
+   server, and we invoke it like a local function, but underneath the
+   hood it actually makes an API call." The earlier conversation it
+   came from was not found (the saved chats, the owner's ChatGPT
+   history, the plans, the notes); the server has the same shape for
+   workers, `operation.x(id, data)`.
+2. Where the markup is: "Not sure". Open until the render rewrite.
+3. The first paint: put to the advisers.
+4. Which tool compiles the scripts: "Probably with the zig compiler
+   for the framework". So the build's reading of JavaScript is the
+   framework's own, in Zig, not a parser from npm; the second
+   experiment uses one from npm only to test the design.
+
+## The advisers on the first paint and on sending
+
+One brief to each, no recommendation in it. The Zig and TigerBeetle
+answers are points of view simulated from public positions.
+
+**The first paint: all three the same.** The browser fills every
+`{{ }}`; the server never runs the page's JavaScript (a second
+evaluator in every server language would drift from the browser's).
+
+- On each arriving page the new page is filled before the swap, and
+  reading, the rule, the fill and the swap are the one step of rule
+  6: a live update never shows an empty place. It is also what makes
+  `value="{{body}}"` work: filled first, the swap compares the
+  signal's value on both sides, where a raw `{{body}}` against a
+  filled value would differ at every page and lose what was typed.
+- At the first load an element that declares signals is not shown
+  (it keeps its room) until it is filled: a button that must start
+  disabled cannot be pressed early. If the engine fails, an error is
+  shown there, not nothing for ever (the chat).
+- The build never sends a raw `{{` in an attribute: `hidden="{{x}}"`
+  as text hides the element whatever x is, and `disabled="false"`
+  disables. A true-or-false attribute is present or absent.
+
+**Sending: agreed by all three.**
+
+- A lowercase `operation`, generated from the server's operations
+  that a browser may call (no worker's completion, no cron), shaped as
+  the server's: `operation.save_note(id, { body })`. An unknown name,
+  where the call is a literal, is a build error; `operation[name]` is
+  refused. A call inside `{{ }}` is refused: it would send at every
+  redraw.
+- The data is read when the call is made.
+- A non-ok status is that status's render, which the developer
+  already writes. A failure the server said is the framework's page.
+  An answer that never came is "unknown", never "failed", and nothing
+  is sent again by the engine.
+- A second write while one is unanswered is refused, not queued.
+- A native `<form onsubmit="operation.x(...)">` is kept (Enter,
+  autofill, password managers, the browser's validation); the engine
+  itself stops the browser's own submit.
+
+**Sending: where they differ.**
+
+| | Zig | TigerBeetle | The chat |
+|---|---|---|---|
+| What the call returns | a promise of the status; a failure is a value, `"failed"` | nothing, and the build refuses a use of it | a promise of the status; a lost answer rejects |
+| A create's id | made at the call, `id.new()` | made by the server's render, put in the page | the developer's, at the call |
+| After an ok | the status's render, then the engine reads the page again (a live page gets its update) | the same, the engine reads on live pages too; another address if the render names one | the status's render; the developer asks for the read |
+| One write in flight | per call site | per page | per page |
+| Fields checked by the build | against what the handler reads | the same, missing and unknown | only what is literal; the route still validates |
+
+Named by TigerBeetle's and not settled: the read after an ok brings a
+page whose place for the status message is empty, so the swap removes
+"Saved" the moment it appears; a live update does the same.
+
 ## Open
 
-1. **Sending.** The owner: "one primitive for communicating data".
-   Proposed and not ruled: a `<form data-operation="...">` whose
-   named controls are sent, the browser never posting it itself.
-2. **Where the markup is.** The build can compile only what it can
-   read as a literal; how pages are written after the render rewrite
-   decides that. To be designed with this.
-3. **The first paint.** A `{{ }}` is filled in the browser; whether
-   the server also renders its first value, or the page shows it a
-   moment late.
-4. **Other languages.** The scripts are JavaScript whatever the
-   server's language; which part of the toolchain compiles them.
-5. **The copy's tests** are ours, in a browser; Datastar's has none.
-6. Refusal 4 in practice: how often markup is literal enough.
+1. The differences in the table above, and the message a read
+   removes.
+2. **Where the markup is** (the render rewrite).
+3. **The copy's tests** are ours, in a browser; Datastar's has none.
+4. How often markup is literal enough for the build's checks.
+5. How much of JavaScript the Zig build must read to leave "every
+   other line alone".
 
 ## Next
 
