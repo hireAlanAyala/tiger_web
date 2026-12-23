@@ -215,19 +215,36 @@ pub const IO = struct {
         return fd;
     }
 
-    /// The process on the other end of a connected Unix socket, as the
-    /// kernel recorded it when that process connected: `SO_PEERCRED`
-    /// on Linux, `LOCAL_PEERPID` on macOS. Null when the kernel gives
-    /// none (a peer in another pid namespace reads as 0).
+    /// The process group of the process on the other end of a connected
+    /// Unix socket: the pid the kernel recorded when that process
+    /// connected (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS),
+    /// and that pid's group now (getpgid(2)). Null when the kernel gives
+    /// none (a peer in another pid namespace reads as 0), or when no
+    /// process has that pid any more.
     ///
     /// **Principled addition to TB's IO surface:** TB's peers are
     /// replicas and clients it never signals. The server reads this
-    /// once, at accept, so that it can name the sidecar process to
-    /// kill when that process stops answering
-    /// (`docs/internal/decision-sidecar-fault-model.md`). The syscall
-    /// is called directly: `posix.getsockopt` leaves its length
-    /// argument unset on the way in.
-    pub fn peer_pid(_: *IO, fd: fd_t) ?posix.pid_t {
+    /// once, at accept, and checks it against the group of the process
+    /// a READY says it is, which its supervisor started: a process is
+    /// paired only if it runs in that group, so that a kill of that
+    /// group reaches it (`Server.Processes.sidecar_ready_attested`,
+    /// `docs/internal/decision-sidecar-fault-model.md`). A pid is never
+    /// kept, nor signalled: by the time it is read it may be another
+    /// process's. A pid reused between the connect and this call names
+    /// the group of whoever took it, which matches a supervised group
+    /// only if that process runs in it. The syscall is called directly:
+    /// `posix.getsockopt` leaves its length argument unset on the way in.
+    pub fn peer_group(_: *IO, fd: fd_t) ?posix.pid_t {
+        assert(fd >= 0);
+        const pid = peer_pid(fd) orelse return null;
+        const group = getpgid(pid);
+        if (group <= 0) return null;
+        return group;
+    }
+
+    /// The pid of the process that connected the Unix socket `fd`, as
+    /// the kernel recorded it then; null when it gives none.
+    fn peer_pid(fd: fd_t) ?posix.pid_t {
         assert(fd >= 0);
         const pid: posix.pid_t = switch (builtin.target.os.tag) {
             .linux => pid: {
@@ -276,6 +293,9 @@ pub const IO = struct {
     /// standard library does not declare.
     const darwin_sol_local: i32 = 0;
     const darwin_local_peerpid: u32 = 0x002;
+
+    /// getpgid(2), which the standard library does not declare.
+    extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
 
     /// Submit an async recv through io_uring.
     pub fn recv(
@@ -470,17 +490,18 @@ pub const IO = struct {
     }
 };
 
-test "peer_pid: the peer of a socket is the process that connected it" {
+test "peer_group: the group of the process that connected a socket" {
     var fds: [2]posix.fd_t = undefined;
     const result = std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
     try std.testing.expectEqual(@as(c_int, 0), result);
     defer for (fds) |fd| posix.close(fd);
 
-    // `peer_pid` reads no state of the IO: no ring is needed.
+    // `peer_group` reads no state of the IO: no ring is needed.
     var io: IO = undefined;
-    const self_pid: posix.pid_t = std.c.getpid();
-    try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[0]));
-    try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[1]));
+    const self_group = IO.getpgid(0);
+    try std.testing.expect(self_group > 0);
+    try std.testing.expectEqual(@as(?posix.pid_t, self_group), io.peer_group(fds[0]));
+    try std.testing.expectEqual(@as(?posix.pid_t, self_group), io.peer_group(fds[1]));
 }
 
 /// What the kernel does with a socket's operations in flight when it is

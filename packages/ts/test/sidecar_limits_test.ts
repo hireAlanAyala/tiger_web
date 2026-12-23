@@ -419,6 +419,8 @@ const processId = await new Promise<bigint>((resolve) => {
         check("READY is 48 bytes", received.readUInt32BE(0) === 48 && received.length === 8 + 48);
         check("READY names the process a requests process",
           received[8 + 47] === ProcessRole.requests);
+        check("READY names the process by the id it was started with",
+          received.readBigUInt64BE(8 + 7) === 0x5eed_0001n);
         check("READY carries the handlers' fingerprint it was given",
           received.readBigUInt64BE(8 + 15) === 0xfeedn && received.readBigUInt64BE(8 + 23) === 0xf00dn);
         check("READY carries the build's digest of its generated table",
@@ -429,7 +431,7 @@ const processId = await new Promise<bigint>((resolve) => {
     });
   });
   server.listen(socketPath, () =>
-    createSidecar(shmName, socketPath, registry, 0xfeedn << 64n | 0xf00dn));
+    createSidecar(shmName, socketPath, registry, 0xfeedn << 64n | 0xf00dn, 0x5eed_0001n));
 });
 
 let requestId = 100n;
@@ -1263,7 +1265,7 @@ function loadRegistry(over: Partial<SidecarRegistry>): SidecarRegistry {
 /** What creating a sidecar over `registry` threw, or "". */
 function loadRefused(registry: SidecarRegistry): string {
   try {
-    createSidecar(`${shmName}-never`, "", registry, 1n);
+    createSidecar(`${shmName}-never`, "", registry, 1n, 0x5eed_0002n);
   } catch (e: any) {
     return String(e?.message ?? e);
   }

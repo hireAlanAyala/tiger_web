@@ -380,8 +380,9 @@ const Env = struct {
     dispatches_count: u8,
     /// The run each worker process of the harness may be in, by index.
     runs: [harness.sim_worker_processes]?Run,
-    /// Each process's id when last seen: another means the server had
-    /// it killed (`TestHarness.worker_killed`).
+    /// Each process's id when last seen: another means it ended (the
+    /// server had it killed, or it died) and its supervisor started its
+    /// place again (`TestHarness.actors_follow`).
     processes: [harness.sim_worker_processes]u64,
     /// The newest worker CALL seen of this server (request ids are a
     /// server's own and only grow).
@@ -676,7 +677,7 @@ fn request_process_replace(env: *Env) void {
         h.sidecar.enabled = false;
     }
     if (!request_process_closed(h)) h.run_server_until(request_process_closed);
-    h.sidecar.restart_as_new_process();
+    h.sidecar_restart_as_new_process(&h.sidecar);
     const mood = env.mood;
     env.mood = .commits;
     mood_apply(env);
@@ -936,7 +937,7 @@ fn worker_die(env: *Env, index: usize) void {
 /// read. The bus closes the connection with no word of the server's,
 /// and the process, which wrote it, runs on, in its run if it is in
 /// one: the server, seeing the close, asks its kill before it frees the
-/// run's entry, and the kill ends it (`TestHarness.worker_killed`), in
+/// run's entry, and the kill ends it (`TestHarness.actors_follow`), in
 /// the tick that read the close. Until then the process keeps its run's
 /// entry (`runs_check`, after every tick); after, the run ended with it
 /// (`kills_observe`).
@@ -1163,8 +1164,7 @@ fn drain(env: *Env) void {
 }
 
 /// No worker process is in a run the model knows of: one killed is
-/// not over until its supervisor has started its place
-/// (`kills_observe`).
+/// not over until its process runs no more (`kills_observe`).
 fn runs_none(env: *const Env) bool {
     for (env.runs) |run| {
         if (run != null) return false;
@@ -1213,13 +1213,28 @@ fn observe(h: *TestHarness) void {
 
 /// The kills the server asked since the last tick, and the processes
 /// they ended: a process ended so ends its run.
+///
+/// A process ends when the kill reaches it, in the turn of the loop
+/// that asked it (`TestHarness.kills_take`); its place is started again,
+/// with a new id, only once its supervisor has reaped it and waited out
+/// its backoff, ticks later (`Supervisor.tick`). So its run ends when
+/// its process runs no more, not when its place's id changes: a server
+/// that frees the run's entry in the tick that asked the kill may settle
+/// before the place is started again (`drain`).
 fn kills_observe(env: *Env) void {
     const h = &env.h;
     env.stats.kills += h.killed_count;
     // The harness keeps a bounded record of them, for its tests.
     h.killed_count = 0;
     for (&env.processes, &h.workers, &env.runs) |*process, *worker, *run| {
-        if (process.* == worker.process) continue;
+        if (process.* == worker.process) {
+            // Ended, and its place not yet started again.
+            if (run.* != null and h.process_gone(process.*)) run.* = null;
+            continue;
+        }
+        // Its place was started again: the process it held ended. A
+        // process this fuzzer ended itself is not seen here
+        // (`worker_die` takes the new id).
         process.* = worker.process;
         run.* = null;
         env.stats.worker_kills += 1;

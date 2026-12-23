@@ -50,7 +50,7 @@ import {
   type WorkerCall,
 } from "./worker_slot.ts";
 import { runWorker, RunScope } from "./operation.ts";
-import { controlConnect, processIdDraw, readyPayload } from "./sidecar.ts";
+import { controlConnect, readyPayload } from "./sidecar.ts";
 import type { SidecarRegistry } from "./dispatch.ts";
 import { assert } from "./types.ts";
 
@@ -492,14 +492,16 @@ function workerRegionOpen(shmName: string): WorkerRegion {
 }
 
 /** Start a worker process: open the worker region, send READY with the
- *  role `worker`, and poll. */
+ *  role `worker` and the id the server started it with (`processId`,
+ *  from `TIGERWEB_PROCESS`: a server pairs a worker process only if it
+ *  started it), and poll. */
 export function createWorkerHost(
   shmName: string, socketPath: string, registry: SidecarRegistry, handlersFingerprint: bigint,
+  processId: bigint,
 ): void {
   if (Object.keys(registry.workerFunctions).length === 0) {
     throw new Error("this project has no [worker]: the server starts no worker process for it");
   }
-  const processId = processIdDraw();
   const region = workerRegionOpen(shmName);
   console.log(`[worker] ${shmName}-workers: ${region.slotCount} slots of ${region.frameMax} bytes`);
   const host = new WorkerHost(region, processId, registry, (line) => console.error(line));
