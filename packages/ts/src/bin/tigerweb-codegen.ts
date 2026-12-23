@@ -16,4 +16,18 @@ if (!manifestPath || !outputPath) {
   process.exit(1);
 }
 
-runCodegen({ manifestPath, outputPath, opsRegistryPath, opsOutputPath });
+// Codegen runs after the build has checked every handler, so whatever
+// it refuses is the build's own files disagreeing: a fault of the
+// framework, not of the developer's code. Said as such, with its cause,
+// without a stack the developer cannot act on.
+try {
+  runCodegen({ manifestPath, outputPath, opsRegistryPath, opsOutputPath });
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(
+    "error: the framework failed to write your project's generated files. This is a fault " +
+      "in the framework, not in your code; please report it with the cause below.\n" +
+      `  cause: ${message}`,
+  );
+  process.exit(1);
+}
