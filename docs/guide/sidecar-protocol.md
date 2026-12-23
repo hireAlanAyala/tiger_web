@@ -437,6 +437,7 @@ The route section says whether the handler's `route` still has to run.
 [status: status_len bytes]    — status string (e.g., "ok", "not_found")
 [session: u8]                 — 0=none, 1=sign in, 2=sign out
 [user: 16 bytes LE]           — only after 1: the user to sign in as, never 0
+[keep: u8]                    — 1: a refusal keeps its writes and dispatches; else 0
 [write_count: u8]
 [writes: ...]                 — write_count × { u16 sql_len, sql, u8 param_count, params }
 [dispatch_count: u8]
@@ -462,6 +463,15 @@ now (no room among the dispatches waiting, no large response buffer
 free).
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
+
+A status other than `ok` is a refusal, and a refusal changes nothing:
+an answer that refuses with writes or dispatches and a keep byte of 0
+fails, none of them applied (the failure page, "nothing was changed",
+cause `refusal_unkept` in the failure record). The handle said its
+refusal keeps them with `keep: true` beside its status; the keep byte
+is then 1. A keep byte other than 0 or 1, or 1 beside `ok`, breaks the
+protocol. The adapter sends what the handle returned, and the build
+refuses the handle that can answer this (`write_before_refusal`).
 
 The session part signs the browser in as a user or out. The server sets
 the cookie only once the answer's writes have committed and the page is

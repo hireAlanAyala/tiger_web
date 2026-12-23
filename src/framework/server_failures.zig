@@ -623,10 +623,19 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
 
         /// The cause of a sidecar's answer refused when it was read
         /// (`parse_combined_result_into_slot`, a two-trip route result).
-        pub fn refused_cause(outcome: CancelOutcome) failure_record.Cause {
+        /// An answer that refused with writes it did not keep failed,
+        /// not over a limit: its handle's, an application's, cause.
+        pub fn refused_cause(
+            slot: *const PipelineSlot,
+            outcome: CancelOutcome,
+        ) failure_record.Cause {
+            if (slot.sidecar.handle_refused_unkept) assert(outcome == .failed);
             return switch (outcome) {
                 .violation => .answer_violation,
-                .failed => .answer_over_limit,
+                .failed => if (slot.sidecar.handle_refused_unkept)
+                    .refusal_unkept
+                else
+                    .answer_over_limit,
                 .no_room => .no_room,
                 .no_log => .no_log,
                 .unmapped, .nothing_applied, .saved_not_shown => unreachable,

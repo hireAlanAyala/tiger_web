@@ -2062,6 +2062,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 );
                 defer code.deinit();
 
+                handle_checks.refusal_after_write_check(&diagnostics, ann, content, &code);
                 break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
             },
         };

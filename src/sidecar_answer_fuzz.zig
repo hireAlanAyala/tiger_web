@@ -260,6 +260,12 @@ const HandleLimit = enum {
     /// A page of a few bytes: refused from a submitted operation or a
     /// cron, which have no browser and no render.
     page_no_browser,
+    /// A keep byte that is neither 0 nor 1: a violation.
+    keep_byte_unknown,
+    /// Keep beside `ok`: a violation.
+    keep_beside_ok,
+    /// A refusal with a write it does not keep: failed, none applied.
+    refusal_unkept,
 };
 
 const RouteLimit = enum {
@@ -403,6 +409,12 @@ const HandleShape = struct {
     /// bytes, with a page of `page_len`.
     frame_full: bool = false,
     session: SessionShape = .none,
+    /// A status the project does not have, which the server takes as
+    /// `storage_error`: a refusal. Otherwise `ok`.
+    status_unknown: bool = false,
+    /// The keep byte (protocol 17): 1 keeps a refusal's writes and
+    /// dispatches, and is refused beside `ok`; past 1, refused.
+    keep: u8 = 0,
 };
 
 /// The session part of a built handle answer: none, a sign-in (as a
@@ -2146,7 +2158,7 @@ fn entry_check(
 
 /// A taken answer whose sections the construction does not tell: its
 /// log entry must be its own bytes. The answer is
-///   [status_len][status][session][user?][write_count] writes
+///   [status_len][status][session][user?][keep][write_count] writes
 ///   [dispatch_count] dispatches page
 /// and the entry's body is the writes and the dispatches; where the
 /// writes end is read from the entry, which the log can always read.
@@ -2327,13 +2339,13 @@ fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAct
 }
 
 /// The length of a handle answer's header as the server reads it: the
-/// status, the session part (a byte, and a user after a sign-in) and
-/// the write count.
+/// status, the session part (a byte, and a user after a sign-in), the
+/// keep byte and the write count.
 fn answer_header_len(answer: []const u8) usize {
     const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
     const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
     const user_len: usize = if (byte.names_user()) protocol.session_user_size else 0;
-    return session_at + 1 + user_len + 1;
+    return session_at + 1 + user_len + 1 + 1;
 }
 
 /// The session change of a handle answer the server took.
@@ -2489,6 +2501,12 @@ fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
             shape.dispatches = prng.range_inclusive(u8, 1, room);
         }
     }
+    // A refusal now and then, keeping its writes when it has some
+    // (`.refusal_unkept` is the one that does not).
+    if (prng.chance(PRNG.ratio(1, 8))) {
+        shape.status_unknown = true;
+        if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
+    }
     return shape;
 }
 
@@ -2578,6 +2596,16 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         },
         .session_revoke_read => shape.session = .revoke,
         .page_no_browser => shape.page_len = prng.range_inclusive(u32, 1, 64),
+        .keep_byte_unknown => {
+            shape.status_unknown = prng.boolean();
+            shape.keep = prng.range_inclusive(u8, 2, 255);
+        },
+        .keep_beside_ok => shape.keep = 1,
+        .refusal_unkept => {
+            shape.status_unknown = true;
+            shape.writes = prng.int_inclusive(u8, 2);
+            if (shape.writes == 0) shape.dispatches = 1;
+        },
         .frame_full => {
             // A mutation's rows fill the frame; a read's page does,
             // over every budget.
@@ -2600,6 +2628,8 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
         .sign_in, .sign_out, .revoke_sign_in => if (context.datastar == null) return .refuse,
         .unknown_byte, .sign_in_zero, .revoke_zero => return .refuse,
     }
+    if (shape.keep > 1) return .refuse;
+    if (shape.keep == 1 and !shape.status_unknown) return .refuse;
     if (shape.writes > protocol.writes_max) return .refuse;
     if (shape.sql_len_index != null) {
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
@@ -2607,6 +2637,10 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
     if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
     const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
     if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
+        return .refuse_kept;
+    }
+    // A refusal that writes or dispatches and does not keep them.
+    if (shape.status_unknown and shape.keep == 0 and (shape.writes > 0 or shape.dispatches > 0)) {
         return .refuse_kept;
     }
     if (context.datastar) |datastar| {
@@ -2635,10 +2669,11 @@ fn handle_build(
     const prng = &env.prng;
     // The status: "ok", or one the project does not have, which the
     // server takes as `storage_error`.
-    const status: []const u8 = if (prng.chance(PRNG.ratio(1, 8))) "zz" else "ok";
+    const status: []const u8 = if (shape.status_unknown) "zz" else "ok";
     encoder.int(u16, @intCast(status.len));
     encoder.bytes(status);
     const session = session_build(prng, encoder, shape.session);
+    encoder.int(u8, shape.keep);
     encoder.int(u8, shape.writes);
     var record: HandleRecord = .{
         .verdict = undefined,
@@ -2803,12 +2838,13 @@ fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
     };
     prng.fill(encoder.buf[0..len]);
     // Now and then a header the server reads past: a short status, no
-    // session action, a few writes.
-    if (len >= 6 and prng.boolean()) {
+    // session action, keep now and then, a few writes.
+    if (len >= 7 and prng.boolean()) {
         const status_len = prng.int_inclusive(u16, 2);
         std.mem.writeInt(u16, encoder.buf[0..2], status_len, .big);
         encoder.buf[2 + status_len] = 0;
-        encoder.buf[3 + status_len] = prng.int_inclusive(u8, 3);
+        encoder.buf[3 + status_len] = prng.int_inclusive(u8, 1);
+        encoder.buf[4 + status_len] = prng.int_inclusive(u8, 3);
     }
     encoder.len = len;
     return .{

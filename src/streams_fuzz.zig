@@ -2468,7 +2468,8 @@ fn request_of_body(env: *Env, body: []const u8) *Request {
     return request;
 }
 
-/// `[status_len][status "ok"][session][user, when the byte names one][write_count]`.
+/// `[status_len][status "ok"][session][user, when the byte names one]
+/// [keep][write_count]`.
 fn answer_head_encode(encoder: *Encoder, session: Session, write_count: u8) void {
     const status = "ok";
     encoder.int(u16, status.len);
@@ -2494,6 +2495,7 @@ fn answer_head_encode(encoder: *Encoder, session: Session, write_count: u8) void
             encoder.len += protocol.session_user_size;
         },
     }
+    encoder.int(u8, 0);
     encoder.int(u8, write_count);
 }
 

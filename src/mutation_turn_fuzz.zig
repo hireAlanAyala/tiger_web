@@ -2032,12 +2032,15 @@ fn rows_read(rows: []const u8, pos_in: usize, out: []AccountRow, count: u8) usiz
     return pos;
 }
 
-/// `[status_len][status][session][write_count]`: no session change.
+/// `[status_len][status][session][keep][write_count]`: no session
+/// change, and a refusal that writes nothing, so keeps nothing.
 fn answer_head_encode(encoder: *Encoder, status: []const u8, write_count: u8) void {
     assert(App.Status.from_string(status) != null);
+    if (!std.mem.eql(u8, status, "ok")) assert(write_count == 0);
     encoder.int(u16, @intCast(status.len));
     encoder.bytes(status);
     encoder.int(u8, @intFromEnum(protocol.SessionByte.none));
+    encoder.int(u8, 0);
     encoder.int(u8, write_count);
 }
 

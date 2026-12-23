@@ -768,6 +768,33 @@ error[status_spelling]: a [handle] returns a status that is not lowercase letter
   = why: a status crosses to every language by its name, which each writes as an identifier, and an empty status names none
   = help: write the status in lowercase letters, digits and `_`: `return "sold_out";`
 
+error[write_before_refusal]: a [handle] refuses after it has written
+ --> src/orders.ts:4:30
+  |
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id);
+4 |   if (!ctx.data.paid) return "unpaid";
+  |                              ^^^^^^^^ a refusal after a write
+ --> src/orders.ts:3:3
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id);
+  |   ^^^^^^^^^^ the write it follows
+  |
+  = in: [handle] .place_order
+  = why: a status that is not `ok` is a refusal, and a refusal changes nothing: the server commits none of the writes and dispatches of an answer that refuses
+  = help: decide before writing: move the check above the write; if the writes are meant to stay, say so: `return { status: "invalid_password", keep: true };`
+
+error[keep_without_write]: a [handle] returns `keep: true` that keeps nothing
+ --> src/orders.ts:3:50
+  |
+2 | export function handle(ctx, db) {
+3 |   if (!ctx.data.paid) return { status: "unpaid", keep: true };
+  |                                                  ^^^^ nothing to keep
+  |
+  = in: [handle] .place_order
+  = why: `keep: true` says that a refusal's writes stay, so it is written only on a status that is not `ok` and that a write comes before
+  = help: remove it: `return { status: "invalid_password" };`, or `return "ok";`
+
 error[status_name_invalid]: a [handle] returns a status whose name is not snake_case
  --> src/orders.ts:3:11
   |

@@ -660,6 +660,8 @@ pub const Kind = enum(u8) {
     render_status_missing,
     status_not_literal,
     status_spelling,
+    write_before_refusal,
+    keep_without_write,
     status_name_invalid,
     statuses_too_many,
     // Dispatching a worker, and what a worker names.
@@ -1348,6 +1350,22 @@ const texts_status = .{
         "a status crosses to every language by its name, which each writes as an " ++
             "identifier, and an empty status names none",
         "write the status in lowercase letters, digits and `_`: `return \"sold_out\";`",
+    ),
+    .write_before_refusal = related_text(
+        "a [handle] refuses after it has written",
+        "a refusal after a write",
+        "the write it follows",
+        "a status that is not `ok` is a refusal, and a refusal changes nothing: the " ++
+            "server commits none of the writes and dispatches of an answer that refuses",
+        "decide before writing: move the check above the write; if the writes are " ++
+            "meant to stay, say so: `return { status: \"invalid_password\", keep: true };`",
+    ),
+    .keep_without_write = error_text(
+        "a [handle] returns `keep: true` that keeps nothing",
+        "nothing to keep",
+        "`keep: true` says that a refusal's writes stay, so it is written only on a " ++
+            "status that is not `ok` and that a write comes before",
+        "remove it: `return { status: \"invalid_password\" };`, or `return \"ok\";`",
     ),
     .status_name_invalid = error_text(
         "a [handle] returns a status whose name is not snake_case",

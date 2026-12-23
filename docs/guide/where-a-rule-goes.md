@@ -150,6 +150,13 @@ Use a status, not an assertion, for anything a user can cause: an
 assertion gives them the failure page, which says trying again will not
 help.
 
+Decide before you write. A status other than `"ok"` is a refusal, and a
+refusal saves nothing: the build refuses a handle that can return one
+after a `db.execute`, a `ctx.write` or a `worker.` call
+(`write_before_refusal`). When the writes are meant to stay (a failed
+sign-in that counts the attempt), say so on that return:
+`return { status: "invalid_password", keep: true };`.
+
 ## A write that depends on the current value: write it relative
 
 Write the change, not the result you computed:

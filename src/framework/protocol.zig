@@ -560,7 +560,11 @@ pub const CallTag = enum(u8) {
 /// gone, and function 6 is `submitted_prefetch`, the first trip of an
 /// operation a worker's end submits (`sidecar_dispatch.zig`); a stopped
 /// run's process answers with nothing.
-pub const protocol_version: u16 = 16;
+/// Version 17 is the keep byte: a handle answer says, after its
+/// session, whether a refusal's writes and dispatches are kept
+/// (`keep: true`). One that refuses with writes or dispatches and does
+/// not keep them is failed, nothing of it applied (`sidecar_answer.zig`).
+pub const protocol_version: u16 = 17;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -2400,16 +2404,16 @@ pub const session_user_size = 16;
 // Handle RESULT payload layout:
 //   [status_len: u16 BE][status_str][session: u8]
 //   [user: 16 LE, when the session byte names one (`names_user`)]
-//   [write_count: u8][writes...]
+//   [keep: u8, 0 or 1][write_count: u8][writes...]
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
-// status_len(2) + session(1) + write_count(1) + dispatch_count(1)
-// minimum (empty status, no session change).
-pub const handle_result_min_size = 2 + 1 + 1 + 1;
+// status_len(2) + session(1) + keep(1) + write_count(1) +
+// dispatch_count(1) minimum (empty status, no session change).
+pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1;
 
 comptime {
-    assert(handle_result_min_size == 5);
+    assert(handle_result_min_size == 6);
 }
 
 // =====================================================================

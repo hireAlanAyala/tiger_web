@@ -218,12 +218,22 @@ pub const Cause = enum(u8) {
     /// had one, ended with the server that started it. It is not run
     /// again; its failure operation is submitted.
     worker_server_restarted = 19,
+    /// A sidecar handle's answer refused (a status that is not `ok`)
+    /// with writes or dispatches it did not keep (`keep: true`): none
+    /// of them applied. The build refuses the handle that can answer
+    /// it (`write_before_refusal`).
+    refusal_unkept = 20,
 };
 
 /// Every cause's kind, in one place.
 pub fn kind_of(cause: Cause) Kind {
     return switch (cause) {
-        .sidecar_failed, .query_failed, .write_failed, .worker_failed => .application,
+        .sidecar_failed,
+        .query_failed,
+        .write_failed,
+        .worker_failed,
+        .refusal_unkept,
+        => .application,
         .answer_over_limit,
         .handle_refused,
         .page_too_large,

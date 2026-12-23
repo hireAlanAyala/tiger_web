@@ -1727,7 +1727,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     } });
                     if (server.parse_combined_result_into_slot(slot, data)) |refused| {
                         server.cancel_slot(slot, .out_of_dispatch, refused, .{
-                            .cause = Failures.refused_cause(refused),
+                            .cause = Failures.refused_cause(slot, refused),
                         });
                         return;
                     }
@@ -1769,7 +1769,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.parse_route_prefetch_result_into_slot(slot, data);
             if (refused) |refused_outcome| {
                 server.cancel_slot(slot, .out_of_dispatch, refused_outcome, .{
-                    .cause = Failures.refused_cause(refused_outcome),
+                    .cause = Failures.refused_cause(slot, refused_outcome),
                 });
                 return;
             }

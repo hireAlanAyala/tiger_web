@@ -950,3 +950,38 @@ test "failures: without --failures-on-page the page is the production page, byte
         try std.testing.expect(std.mem.indexOf(u8, response.body, "data-tiger-web-record") == null);
     }
 }
+
+test "failures: a refusal with a write it does not keep: an application's failure, recorded" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+
+    h.connect_sidecar();
+    h.connect_http();
+    var answer = try Answer.init_status("zz", 0, 1);
+    defer answer.deinit();
+
+    answer.write(Answer.insert_sql, &.{ "a", "code" });
+    answer.int(u8, 0);
+    answer.page(16);
+    h.sidecar.handle_result_data = answer.data();
+    const mark = marks.check("given up:");
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    var line_buffer: [1024]u8 = undefined;
+    const line_kept = line_copy(mark, &line_buffer);
+    try mark.expect_hit();
+    try response.expect_failure(.failed);
+
+    const header = try expect_recorded(&h, try page_reference(response), line_kept, .{
+        .operation = .create_product,
+        .cause = .refusal_unkept,
+        .outcome = .failed,
+        .stage = .handle_pending,
+    });
+    const application: u8 = @intFromEnum(failure_record.Kind.application);
+    try std.testing.expectEqual(application, header.kind);
+    h.sidecar.handle_result_data = null;
+}

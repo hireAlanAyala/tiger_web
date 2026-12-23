@@ -592,6 +592,22 @@ fn example_names_a(kind: Kind) ?Example {
             .at = "\"sold-out\"",
             .in = "[handle] .place_order",
         },
+        .write_before_refusal => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  db.execute(\"UPDATE stock SET held = 1 WHERE id = ?1\", ctx.id);\n" ++
+                "  if (!ctx.data.paid) return \"unpaid\";\n",
+            .at = "\"unpaid\"",
+            .in = "[handle] .place_order",
+            .related = .{ .at = "db.execute" },
+        },
+        .keep_without_write => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.data.paid) return { status: \"unpaid\", keep: true };\n",
+            .at = "keep",
+            .in = "[handle] .place_order",
+        },
         .status_name_invalid => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++

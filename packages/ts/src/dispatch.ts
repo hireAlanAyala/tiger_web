@@ -26,7 +26,7 @@ import {
   isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
 } from "./synchronous.ts";
 import {
-  declarationsEncode, handleAnswerEncode, operationContextRead, prefetchedRead,
+  declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
   routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, writeRecord,
   type SessionAnswer, type Write,
 } from "./answer.ts";
@@ -960,6 +960,7 @@ function handleRender(
 
   let status = "ok";
   let session: SessionAnswer = { kind: "none" };
+  let keep = false;
   // Null: a request's handle the project skipped, which writes nothing
   // and answers "ok". Any other kind's is a function (`registryCheck`).
   const handle = entry.handle;
@@ -986,6 +987,7 @@ function handleRender(
       // Only a request has a browser to sign in or out: `render` is
       // true for a request alone.
       session = sessionRead(opName, r as Record<string, unknown>, render);
+      keep = keepRead(opName, r as Record<string, unknown>, status);
     }
   }
   const t2 = _budgetProfileEnabled ? performance.now() : 0;
@@ -1023,7 +1025,8 @@ function handleRender(
 
   // Build RESULT directly into pre-allocated buffer.
   // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1]
-  //   [user:16, sign in only][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  //   [user:16, sign in only][keep:1][write_count:1][writes...][dispatch_count:1]
+  //   [dispatches...][html]
   // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
   // A page that does not fit what the writes and dispatches leave
   // throws: the request fails, and none of its writes is applied.
@@ -1031,7 +1034,7 @@ function handleRender(
   _resultDv.setBigUint64(1, requestId, false);
   _resultBuf[9] = 0x00; // success flag
   const rpos = handleAnswerEncode(
-    _resultBuf, _resultDv, 10, opName, status, session, _writes, scope.dispatches,
+    _resultBuf, _resultDv, 10, opName, status, session, keep, _writes, scope.dispatches,
     html,
   );
 

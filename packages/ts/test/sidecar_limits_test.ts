@@ -81,9 +81,9 @@ const declarationSql = "SELECT name FROM items WHERE name = ?1";
 const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 1 + 2 * 3;
 
 // An answer's bytes besides its page, with status "ok" and no writes or
-// dispatches: the status (2 + 2), the session action, write count and
-// dispatch count (1 each).
-const answerNoWrites = 4 + 3;
+// dispatches: the status (2 + 2), the session action, keep, write
+// count and dispatch count (1 each).
+const answerNoWrites = 4 + 4;
 
 // A helper a handler calls, which reads the machine's clock: the build
 // reads the handler's body, not this; the sidecar refuses it at the call.
@@ -604,7 +604,7 @@ function failure(answer: { flag: number; data: Uint8Array }): string {
 
 /** The write count of a successful handle answer with status "ok". */
 function writeCount(answer: { flag: number; data: Uint8Array }): number {
-  return answer.flag === ResultFlag.success ? answer.data[2 + 2 + 1] : -1;
+  return answer.flag === ResultFlag.success ? answer.data[2 + 2 + 2] : -1;
 }
 
 // --- Writes: at most writes_max, by either way of writing, counted at the call.
@@ -649,8 +649,9 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("256 parameters by ctx.write too",
     ctxOver.includes("ctx.write: 256 parameters; the most is 255"), ctxOver);
   const atLimit = await handle("params_at_limit");
-  const sqlLength = new DataView(atLimit.data.buffer).getUint16(2 + 2 + 2, false);
-  const countAt = 2 + 2 + 2 + 2 + sqlLength;
+  // After the status (2 + "ok"), the session, keep and write count.
+  const sqlLength = new DataView(atLimit.data.buffer).getUint16(2 + 2 + 3, false);
+  const countAt = 2 + 2 + 3 + 2 + sqlLength;
   check("255 parameters are answered, and counted 255",
     atLimit.flag === ResultFlag.success && atLimit.data[countAt] === 255,
     `flag ${atLimit.flag}, count ${atLimit.data[countAt]}`);
@@ -1090,18 +1091,19 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     signIn.flag === ResultFlag.success && signIn.data[sessionAt] === 1 &&
     JSON.stringify(idBytes) === JSON.stringify([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
     `${failure(signIn)} ${idBytes}`);
-  check("and the write count after it", signIn.data[sessionAt + 17] === 0);
+  check("and the keep byte and the write count after it",
+    signIn.data[sessionAt + 17] === 0 && signIn.data[sessionAt + 18] === 0);
   const littleEndian = JSON.stringify([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
   const revoke = await answerFor({ status: "ok", session: { revoke: user } });
   check("revoke: byte 3, then the id, 16 bytes little-endian",
     revoke.flag === ResultFlag.success && revoke.data[sessionAt] === 3 &&
     JSON.stringify(Array.from(revoke.data.subarray(sessionAt + 1, sessionAt + 17))) === littleEndian &&
-    revoke.data[sessionAt + 17] === 0, failure(revoke));
+    revoke.data[sessionAt + 18] === 0, failure(revoke));
   const revokeSignIn = await answerFor({ status: "ok", session: { revoke: true, signIn: user } });
   check("revoke and sign in: byte 4, then the id",
     revokeSignIn.flag === ResultFlag.success && revokeSignIn.data[sessionAt] === 4 &&
     JSON.stringify(Array.from(revokeSignIn.data.subarray(sessionAt + 1, sessionAt + 17))) ===
-      littleEndian && revokeSignIn.data[sessionAt + 17] === 0, failure(revokeSignIn));
+      littleEndian && revokeSignIn.data[sessionAt + 18] === 0, failure(revokeSignIn));
   const refusals: Array<[string, unknown, string]> = [
     ["an id of zero", { signIn: "0".repeat(32) }, "not all zero"],
     ["an id too short", { signIn: "abc" }, "32 hex characters"],
@@ -1119,6 +1121,25 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   for (const [what, session, text] of refusals) {
     const refused = failure(await answerFor({ status: "ok", session }));
     check(`session refused: ${what}`, refused.includes(text), refused);
+  }
+  // Keep (protocol 17): the byte after the session, 1 when a refusal
+  // keeps its writes; `keep` that is not true, or beside "ok", fails.
+  const kept = await answerFor({ status: "held", keep: true });
+  const keptAt = 2 + "held".length + 1;
+  check("keep: true beside a refusal: the byte after the session is 1",
+    kept.flag === ResultFlag.success && kept.data[keptAt] === 1, failure(kept));
+  const notKept = await answerFor({ status: "held" });
+  check("a refusal that says nothing: the byte is 0",
+    notKept.flag === ResultFlag.success && notKept.data[keptAt] === 0, failure(notKept));
+  const keepRefusals: Array<[string, unknown, string]> = [
+    ["beside ok", { status: "ok", keep: true }, "beside \"ok\""],
+    ["a status left out, which is ok", { keep: true }, "beside \"ok\""],
+    ["keep: false", { status: "held", keep: false }, "keep is false; it is true or left out"],
+    ["keep: 1", { status: "held", keep: 1 }, "keep is 1; it is true or left out"],
+  ];
+  for (const [what, returned, text] of keepRefusals) {
+    const refused = failure(await answerFor(returned));
+    check(`keep refused: ${what}`, refused.includes(text), refused);
   }
   const old = failure(await answerFor({ status: "ok", sessionAction: "set_authenticated" }));
   check("the old sessionAction is refused by name", old.includes("`sessionAction` is gone"), old);

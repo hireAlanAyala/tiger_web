@@ -435,7 +435,7 @@ pub fn WalType(comptime Operation: type) type {
         // A revoke's record is logged after the RESULT's writes and
         // dispatches (`body_max`): the RESULT's bytes that are not
         // logged pay for it. Tag, request id, flag, status length,
-        // session byte, write count and dispatch count
+        // session byte, keep byte, write count and dispatch count
         // (`result_prefix_size`, `handle_result_min_size`), and the user
         // the session byte names, which the record holds again. Here,
         // in the type, and not at the top of the file: a file that
@@ -443,7 +443,7 @@ pub fn WalType(comptime Operation: type) type {
         // without the build's options, which `revocations.zig` reaches.
         const result_unlogged = protocol.result_prefix_size + protocol.handle_result_min_size +
             protocol.session_user_size;
-        assert(result_unlogged == 31);
+        assert(result_unlogged == 32);
         assert(result_unlogged >= revocations.record_size);
     }
     return struct {

@@ -201,15 +201,38 @@ export function sessionRead(
   return read;
 }
 
+/// Whether a handle's refusal keeps its writes and dispatches: `keep`
+/// of `{ status, keep: true }` (protocol 17). A status that is not
+/// `"ok"` is a refusal, and a refusal changes nothing unless it says
+/// so; the server fails one that writes and does not
+/// (`sidecar_answer.zig`). Throws, failing the request, for a `keep`
+/// that is not `true`, and for one beside `"ok"`, whose writes commit
+/// anyway; the build refuses both (`keep_without_write`).
+export function keepRead(
+  operation: string, answer: Record<string, unknown>, status: string,
+): boolean {
+  if (!Object.hasOwn(answer, "keep")) return false;
+  if (answer.keep !== true) {
+    throw new Error(
+      `[handle] .${operation}: keep is ${JSON.stringify(answer.keep)}; it is true or left out`);
+  }
+  if (status === "ok") {
+    throw new Error(
+      `[handle] .${operation}: keep: true beside "ok"; the writes of "ok" are kept anyway`);
+  }
+  return true;
+}
+
 /// Write a handle's answer at `start` in `buf`:
 ///   [status_len:2 BE][status][session:1][user:16, but for none and sign out]
-///   [write_count:1][writes...][dispatch_count:1][dispatches...][page]
+///   [keep:1][write_count:1][writes...][dispatch_count:1][dispatches...][page]
 /// and return where it ends. Throws, failing the request, when the
 /// page is over what a response carries (`page_max`), or the page or
 /// the whole answer does not fit `buf`.
 export function handleAnswerEncode(
   buf: Uint8Array, dv: DataView, start: number, operation: string,
-  status: string, session: SessionAnswer, writes: Write[], dispatches: Dispatch[], page: string,
+  status: string, session: SessionAnswer, keep: boolean, writes: Write[], dispatches: Dispatch[],
+  page: string,
 ): number {
   assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
   assert(dv.buffer === buf.buffer, "dv is a view of buf");
@@ -217,6 +240,7 @@ export function handleAnswerEncode(
   // Checked at the call (writeRecord, worker.ts).
   assert(writes.length <= writes_max, "writes are counted where they are made");
   assert(dispatches.length <= dispatches_per_handle_max, "dispatches are counted where made");
+  assert(!keep || status !== "ok", "keep is never beside ok (keepRead)");
   let pos = start;
   try {
     pos = writeText16(dv, pos, status, "status");
@@ -225,6 +249,7 @@ export function handleAnswerEncode(
       assert(session.user.length === 16, "a user id is 16 bytes (sessionRead)");
       buf.set(session.user, pos); pos += 16;
     }
+    dv.setUint8(pos, keep ? 1 : 0); pos += 1;
     dv.setUint8(pos, writes.length); pos += 1;
     for (const write of writes) {
       pos = statementEncode(dv, pos, write.sql, write.params, "write SQL");

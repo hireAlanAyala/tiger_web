@@ -1337,7 +1337,8 @@ pub const SimSidecar = struct {
 
     /// Build handle RESULT data:
     /// [status_name_len: u16 BE]["ok"][session: 0 or 2, or 1, 3 or 4
-    /// and the user: 16 LE][write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
+    /// and the user: 16 LE][keep: 0][write_count: u8] then per write
+    /// [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
@@ -1354,6 +1355,8 @@ pub const SimSidecar = struct {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..status_name.len], status_name);
         pos += status_name.len;
         pos += session_write(buf[pos..], session);
+        buf[pos] = 0; // keep: "ok" keeps nothing of its own
+        pos += 1;
         if (write_sql == null) assert(write_sql_second == null);
         const write_count_pos = pos;
         buf[write_count_pos] = 0;
@@ -2806,21 +2809,30 @@ pub const Answer = struct {
     buf: []u8,
     len: usize,
 
-    /// The status "ok", no session change, and the write count.
-    pub const header_size = 2 + "ok".len + 1 + 1;
+    /// The status "ok", no session change, no keep, and the write count.
+    pub const header_size = 2 + "ok".len + 1 + 1 + 1;
     /// The write each test makes: one row of `login_codes`.
     pub const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
 
     pub fn init(write_count: u8) !Answer {
+        const answer = try init_status("ok", 0, write_count);
+        assert(answer.len == header_size);
+        return answer;
+    }
+
+    /// The status `status`, no session change, the keep byte `keep`
+    /// (any byte, for the tests of the ones refused), and the write
+    /// count.
+    pub fn init_status(status: []const u8, keep: u8, write_count: u8) !Answer {
         var answer: Answer = .{
             .buf = try std.testing.allocator.alloc(u8, Server.handle_answer_max),
             .len = 0,
         };
-        answer.int(u16, "ok".len);
-        answer.bytes("ok");
+        answer.int(u16, @intCast(status.len));
+        answer.bytes(status);
         answer.int(u8, @intFromEnum(protocol.SessionByte.none));
+        answer.int(u8, keep);
         answer.int(u8, write_count);
-        assert(answer.len == header_size);
         return answer;
     }
 

@@ -130,6 +130,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// the answer carried) or out, or none. Written into the
             /// response's cookie after the commit (`commit_render_sidecar`).
             handle_session: App.SessionAction = .none,
+            /// The handle said a refusal's writes and dispatches are
+            /// kept (`keep: true`; protocol 17). Never with `ok`.
+            handle_keep: bool = false,
+            /// The answer was refused because it refuses, writes or
+            /// dispatches and does not keep them: the cause its record
+            /// gives (`Failures.refused_cause`).
+            handle_refused_unkept: bool = false,
             handle_write_count: u8 = 0,
             handle_dispatch_count: u8 = 0,
             body_len: u16 = 0,
@@ -397,7 +404,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                         "sidecar: handle RESULT refused: {d} bytes " ++
                         "do not hold a status, session and write count", .{ reference, data.len }),
                     // Logged where it was read.
-                    error.Session => {},
+                    error.Session, error.Keep => {},
                 }
                 return .violation;
             };
@@ -441,27 +448,55 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return .failed;
                 }
             }
-            return null;
+            return refusal_unkept(slot, reference);
+        }
+
+        /// A status that is not `ok` is a refusal, and a refusal changes
+        /// nothing: an answer that refuses with writes or dispatches it
+        /// does not keep (`keep: true`) fails, none of them applied.
+        /// The build refuses the handle that can answer it
+        /// (`write_before_refusal`); this is the check behind it, for a
+        /// handle the build could not read the same way. Not a
+        /// violation: the SDK sends what the handle returned.
+        fn refusal_unkept(slot: *Slot, reference: u128) ?Refusal {
+            assert(!slot.handle_refused_unkept);
+            if (slot.handle_keep) assert(slot.handle_status != .ok);
+            if (slot.handle_status == .ok or slot.handle_keep) return null;
+            const write_count = slot.handle_write_count;
+            const dispatch_count = slot.handle_dispatch_count;
+            if (write_count == 0 and dispatch_count == 0) return null;
+            log.mark.warn("ref={x:0>32}: sidecar: .{s} refused with {s} after {d} writes and " ++
+                "{d} dispatches, and does not keep them. Failed: a refusal changes nothing; " ++
+                "return `keep: true` beside the status to keep them.", .{
+                reference,
+                @tagName(slot.operation),
+                @tagName(slot.handle_status),
+                write_count,
+                dispatch_count,
+            });
+            slot.handle_refused_unkept = true;
+            return .failed;
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the
         /// slot: status, session, write count. Returns the byte offset
         /// past the header. `error.Short` when the frame is cut short;
         /// `error.Session` (logged here) when its session part is not
-        /// one a handle may answer.
+        /// one a handle may answer; `error.Keep` (logged here) when its
+        /// keep byte is neither 0 nor 1, or keeps the writes of `ok`.
         fn parse_combined_header_into_slot(
             slot: *Slot,
             data: []const u8,
             reference: u128,
-        ) error{ Short, Session }!u32 {
+        ) error{ Short, Session, Keep }!u32 {
             const protocol = @import("protocol.zig");
             if (data.len < protocol.handle_result_min_size) return error.Short;
 
             var pos: u32 = 0;
             const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
-            // +3 for session, write_count, dispatch_count.
-            if (pos + status_len + 3 > data.len) return error.Short;
+            // +4 for session, keep, write_count, dispatch_count.
+            if (pos + status_len + 4 > data.len) return error.Short;
             assert(pos + status_len <= data.len);
 
             const status_slice = data[pos..][0..status_len];
@@ -476,9 +511,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
 
             pos = try parse_session_into_slot(slot, data, pos, reference);
 
-            // The write count, then (read by the dispatches section)
-            // the dispatch count.
-            if (pos + 2 > data.len) return error.Short;
+            // The keep byte, the write count, then (read by the
+            // dispatches section) the dispatch count.
+            if (pos + 3 > data.len) return error.Short;
+            if (data[pos] > 1 or (data[pos] == 1 and slot.handle_status == .ok)) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered " ++
+                    "keep byte {d} with status {s}", .{
+                    reference,
+                    @tagName(slot.operation),
+                    data[pos],
+                    @tagName(slot.handle_status),
+                });
+                return error.Keep;
+            }
+            slot.handle_keep = data[pos] == 1;
+            pos += 1;
             slot.handle_write_count = data[pos];
             pos += 1;
             assert(pos <= data.len);

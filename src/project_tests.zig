@@ -53,7 +53,9 @@ const dev_log_size_max = 1024 * 1024;
 /// A handler the scaffold does not ship: its `handle` returns a status
 /// that only this project defines, and its `render` echoes the status
 /// it was given. The `case` labels are there for the scanner, which
-/// requires a render to name every status its `handle` can return.
+/// requires a render to name every status its `handle` can return. A
+/// status that is not `ok` is a refusal, which keeps its write only
+/// when it says so (`keep: true`; the build refuses it otherwise).
 const archive_item_source =
     \\import type {
     \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
@@ -74,7 +76,7 @@ const archive_item_source =
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id);
-    \\  return "archived";
+    \\  return { status: "archived", keep: true };
     \\}
     \\
     \\// [render] .archive_item
@@ -699,6 +701,15 @@ const tick_items_unit_refused_source = tick_items_unit_refused: {
         tick_items_source[at + accepted.len ..];
 };
 
+/// The cron's handle refusing after its write and its dispatch: a
+/// refusal changes nothing, so the build refuses it at its status.
+const tick_items_refusal_refused_source = tick_items_refusal_refused: {
+    const accepted = "  return \"ok\";\n";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_refusal_refused tick_items_source[0..at] ++ "  return \"late\";\n" ++
+        tick_items_source[at + accepted.len ..];
+};
+
 /// The cron with arithmetic on its time in a query's parameter: the
 /// server, which runs a cron's prefetch, has no value to give it.
 const tick_items_arithmetic_refused_source = tick_items_arithmetic_refused: {
@@ -938,7 +949,8 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-307200") == null);
 
-    // A status only this project defines reaches its render.
+    // A status only this project defines reaches its render, and the
+    // write its refusal keeps is applied and logged (below).
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
     try archived.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, archived.body, "status=archived") != null);
@@ -1877,6 +1889,10 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try build_refused(shell, project, tick_path, tick_items_old_names_refused_source, .{
         .kind = "prefetch_parameters",
         .place = tick_path ++ ":8:26",
+    });
+    try build_refused(shell, project, tick_path, tick_items_refusal_refused_source, .{
+        .kind = "write_before_refusal",
+        .place = tick_path ++ ":18:10",
     });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});

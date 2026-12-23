@@ -523,6 +523,14 @@ fn handle_answer_decode(
         })
     else
         @tagName(session) });
+    // The keep byte (protocol 17): shown only when a refusal keeps its
+    // writes, the one case it changes what was applied.
+    const keep = (try reader.take(1))[0];
+    if (keep > 1) {
+        try fields.append(.{ .label = "keep", .value = "(unknown)" });
+        return error.CutShort;
+    }
+    if (keep == 1) try fields.append(.{ .label = "keep", .value = "true" });
     const write_count = (try reader.take(1))[0];
     try fields.append(.{
         .label = "writes",
@@ -1178,6 +1186,7 @@ fn test_handle_answer(buffer: []u8, status: []const u8, page: []const u8) []cons
     writer.writeInt(u16, @intCast(status.len), .big) catch unreachable;
     writer.writeAll(status) catch unreachable;
     writer.writeByte(@intFromEnum(protocol.SessionByte.none)) catch unreachable;
+    writer.writeByte(0) catch unreachable; // keep: nothing kept
     writer.writeByte(1) catch unreachable;
     const sql = "INSERT INTO things (id, n) VALUES (?1, ?2)";
     writer.writeInt(u16, sql.len, .big) catch unreachable;

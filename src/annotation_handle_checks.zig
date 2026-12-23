@@ -2,7 +2,9 @@
 //! handle's own (`handle_read`), not those of a function written inside
 //! it (`items.filter(function (i) { return i.qty > 5; })`), in which of
 //! its blocks each is, and the status each returns (`return_branches`,
-//! `handle_statuses`): the rules of `docs/plans/audit-build-1.md`,
+//! `handle_statuses`), and which returns a write or a dispatch can
+//! reach (`refusal_after_write_check`): the rules of
+//! `docs/plans/audit-build-1.md`,
 //! section 2, that need the handle's control flow and not only its
 //! words. In a file of its own because the scanner and its body checks
 //! are near the 256 KiB a file may have (tidy, "tidy no large blobs").
@@ -439,18 +441,27 @@ fn regex_skip(content: []const u8, pos: usize, end: usize) usize {
     return end;
 }
 
-/// `db.execute` or `worker.<name>` for the word `db` or `worker` at
-/// `start`, when a call follows: what records a write or a dispatch.
+/// `db.execute`, `ctx.write` or `worker.<name>` for the word `db`,
+/// `ctx` or `worker` at `start`, when a call follows: what records a
+/// write (the SDK's two ways, `dispatch.ts`) or a dispatch.
 fn write_call(content: []const u8, start: usize, word_end: usize, end: usize) ?Span {
     assert(start < word_end);
     const text = content[start..word_end];
-    const db = std.mem.eql(u8, text, "db");
-    if (!db and !std.mem.eql(u8, text, body_checks.primitive_worker)) return null;
+    const method: ?[]const u8 = if (std.mem.eql(u8, text, "db"))
+        "execute"
+    else if (std.mem.eql(u8, text, "ctx"))
+        "write"
+    else if (std.mem.eql(u8, text, body_checks.primitive_worker))
+        null
+    else
+        return null;
     if (word_end == end or content[word_end] != '.') return null;
     var name_end = word_end + 1;
     while (name_end < end and is_identifier_char(content[name_end])) name_end += 1;
     if (name_end == word_end + 1) return null;
-    if (db and !std.mem.eql(u8, content[word_end + 1 .. name_end], "execute")) return null;
+    if (method) |name| {
+        if (!std.mem.eql(u8, content[word_end + 1 .. name_end], name)) return null;
+    }
     var after = name_end;
     while (after < end and (content[after] == ' ' or content[after] == '\t')) after += 1;
     if (after == end or content[after] != '(') return null;
@@ -802,4 +813,103 @@ pub fn handle_statuses(
     statuses.add("ok");
     assert(scanner.has_name(&statuses, "ok"));
     return statuses;
+}
+
+// =====================================================================
+// No refusal after a write
+//
+// A handle decides before it writes: a return of a status that is not
+// `ok` that can be reached after a `db.execute` or a `worker.` call is
+// refused, unless it says its writes are kept (`keep: true`). Reached:
+// later than the write and not in another branch of an `if`/`else`
+// chain the write is in, or anywhere in a loop that writes (its next
+// turn comes after the write). An `else` that does not follow a branch
+// in braces, and the cases of a `switch`, are taken as reached: the
+// build errs towards refusing. A `keep` that no write can reach, or on
+// `ok`, says nothing and is refused as well.
+// =====================================================================
+
+/// The first write or dispatch from which `returned` can be reached,
+/// or null when none can reach it.
+pub fn write_reaching(code: *const HandleCode, returned: Return) ?Write {
+    for (code.writes.items) |write| {
+        if (loop_around_both(code, write, returned)) return write;
+        if (write.call.start >= returned.keyword.start) continue;
+        if (branches_apart(code, write.block, returned.block)) continue;
+        return write;
+    }
+    return null;
+}
+
+/// Whether a loop the return is in holds the write too.
+fn loop_around_both(code: *const HandleCode, write: Write, returned: Return) bool {
+    var at: ?u32 = returned.block;
+    for (0..code.blocks.items.len) |_| {
+        const index = at orelse return false;
+        const block = code.blocks.items[index];
+        if (block.kind == .loop and write.call.start >= block.start and
+            write.call.end <= block.end) return true;
+        at = block.parent;
+    } else return false;
+}
+
+/// Whether blocks `a` and `b` are in two branches of one `if`/`else`
+/// chain: one never runs after the other.
+fn branches_apart(code: *const HandleCode, a: u32, b: u32) bool {
+    var at_a: ?u32 = a;
+    for (0..code.blocks.items.len) |_| {
+        const index_a = at_a orelse return false;
+        const block_a = code.blocks.items[index_a];
+        if (block_a.chain) |chain| {
+            var at_b: ?u32 = b;
+            for (0..code.blocks.items.len) |_| {
+                const index_b = at_b orelse break;
+                const block_b = code.blocks.items[index_b];
+                if (index_b != index_a and block_b.chain == chain) return true;
+                at_b = block_b.parent;
+            }
+        }
+        at_a = block_a.parent;
+    } else return false;
+}
+
+/// Each return of a status that is not `ok` that a write or a dispatch
+/// can reach, refused at its status, unless it keeps the writes; and
+/// each `keep` that says nothing, refused at it.
+pub fn refusal_after_write_check(
+    diagnostics: *Diagnostics,
+    handle: Annotation,
+    content: []const u8,
+    code: *const HandleCode,
+) void {
+    assert(handle.phase == .execute);
+    for (code.returns.items) |returned| {
+        const reaching = write_reaching(code, returned);
+        const branches = return_branches(content, returned);
+        for (branches.slice()) |branch| {
+            const status = switch (branch) {
+                .status => |status| status,
+                // Refused already, as a status the build cannot read.
+                .refused => continue,
+            };
+            const ok = std.mem.eql(u8, status.name.text(content), "ok");
+            if (status.keep) |keep| {
+                if (ok or reaching == null) {
+                    diagnostics.add(diagnostic.make(.keep_without_write, handle.file_index, keep, .{
+                        .annotation = handle.span,
+                    }));
+                }
+                continue;
+            }
+            if (ok) continue;
+            const write = reaching orelse continue;
+            diagnostics.add(diagnostic.make(.write_before_refusal, handle.file_index, .{
+                .start = status.name.start - 1,
+                .end = status.name.end + 1,
+            }, .{
+                .annotation = handle.span,
+                .related = .{ .file = handle.file_index, .span = write.call },
+            }));
+        }
+    }
 }

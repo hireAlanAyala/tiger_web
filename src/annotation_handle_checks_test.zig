@@ -1,6 +1,7 @@
 //! The build's tests of a sidecar `[handle]` read as statements
 //! (`annotation_handle_checks.zig`): which returns are the handle's own,
-//! and that each returns a literal status. In a file of their own
+//! that each returns a literal status, and that none refuses after a
+//! write unless it keeps the writes. In a file of their own
 //! because the scanner's tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -56,6 +57,7 @@ const TestHandle = struct {
             );
             defer code.deinit();
 
+            handle_checks.refusal_after_write_check(&handle.diagnostics, ann, content, &code);
             handle.statuses = handle_checks.handle_statuses(
                 &handle.diagnostics,
                 ann,
@@ -260,4 +262,105 @@ test "status: the statuses of a handle are slices of its file, read where return
     try std.testing.expectEqualStrings("sold_out", name);
     const span = Span.of(content, name);
     try std.testing.expectEqualStrings("sold_out", span.text(content));
+}
+
+test "refusal after a write: a refusal before the write, or in another branch, is not one" {
+    try test_statuses(test_wrap(
+        \\  if (!ctx.prefetched.order) return "not_found";
+        \\  db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
+        \\  return "ok";
+        \\
+    ), &.{"not_found"});
+    // An if/else chain: the write and the refusal never both run.
+    try test_statuses(test_wrap(
+        \\  if (ctx.data.a) {
+        \\    db.execute("DELETE FROM carts WHERE id = ?1", ctx.id);
+        \\  } else if (ctx.data.b) {
+        \\    return "refused_b";
+        \\  } else {
+        \\    if (ctx.data.c) { return "refused_c"; }
+        \\  }
+        \\  return "ok";
+        \\
+    ), &.{ "refused_b", "refused_c" });
+    // A write the build cannot reach the refusal from: in a function
+    // of its own the handle returns before calling; and a return of
+    // that function is not the handle's.
+    try test_statuses(test_wrap(
+        \\  if (ctx.data.empty) return "empty";
+        \\  ctx.data.items.forEach((item) => { db.execute("DELETE FROM i WHERE id = ?1", item); });
+        \\  const f = () => { db.execute("DELETE FROM j"); return "x"; };
+        \\  return "ok";
+        \\
+    ), &.{"empty"});
+    // Not a write: another object's `execute`, a member named `db`.
+    try test_statuses(test_wrap(
+        \\  other.db.execute("x");
+        \\  ctx.writeLater("x");
+        \\  plan.execute("x");
+        \\  return "later";
+        \\
+    ), &.{"later"});
+}
+
+test "refusal after a write: a refusal a write or a dispatch reaches is refused, at its status" {
+    try test_refused(test_wrap(
+        \\  db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id);
+        \\  if (!ctx.data.paid) return "unpaid";
+        \\  return "ok";
+        \\
+    ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 30 }});
+    // A dispatch, `ctx.write`, a conditional's end, an object's status.
+    try test_refused(test_wrap(
+        \\  worker.charge(ctx.id, {});
+        \\  if (a) return b ? "ok" : "declined";
+        \\  ctx.write(["DELETE FROM carts WHERE id = ?1", ctx.id]);
+        \\  return { status: "late" };
+        \\
+    ), &.{
+        .{ .kind = .write_before_refusal, .line = 4, .column = 28 },
+        .{ .kind = .write_before_refusal, .line = 6, .column = 20 },
+    });
+    // In a loop that writes, a refusal written before the write is
+    // reached on the next turn.
+    try test_refused(test_wrap(
+        \\  for (const item of ctx.data.items) {
+        \\    if (item.qty < 1) return "bad_quantity";
+        \\    db.execute("INSERT INTO lines (id) VALUES (?1)", item.id);
+        \\  }
+        \\  return "ok";
+        \\
+    ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 30 }});
+    // A write in a branch, a refusal after the chain: both run.
+    try test_refused(test_wrap(
+        \\  if (ctx.data.a) {
+        \\    db.execute("DELETE FROM carts WHERE id = ?1", ctx.id);
+        \\  }
+        \\  return "after";
+        \\
+    ), &.{.{ .kind = .write_before_refusal, .line = 6, .column = 10 }});
+}
+
+test "refusal after a write: keep: true keeps the writes, and is refused where it says nothing" {
+    try test_statuses(test_wrap(
+        \\  db.execute("UPDATE users SET attempts = attempts + 1 WHERE id = ?1", ctx.id);
+        \\  if (!ctx.data.match) return { status: "invalid_password", keep: true };
+        \\  return "ok";
+        \\
+    ), &.{"invalid_password"});
+    try test_refused(test_wrap(
+        \\  if (a) return { status: "early", keep: true };
+        \\  db.execute("DELETE FROM carts WHERE id = ?1", ctx.id);
+        \\  return { status: "ok", keep: true };
+        \\
+    ), &.{
+        .{ .kind = .keep_without_write, .line = 3, .column = 36 },
+        .{ .kind = .keep_without_write, .line = 5, .column = 26 },
+    });
+    // `keep` that is not `true` is not read as keeping: a refusal.
+    try test_refused(test_wrap(
+        \\  db.execute("DELETE FROM carts WHERE id = ?1", ctx.id);
+        \\  return { status: "held", keep: false };
+        \\
+    ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 20 }});
 }

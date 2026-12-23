@@ -265,7 +265,8 @@ test "handle answer: more writes than the limit are refused, the limit is applie
 }
 
 test "handle answer: a write cut short is refused, and the server keeps running" {
-    // One write counted, none carried: [status_len 0][session][1][dispatches 0].
+    // One write counted, none carried:
+    // [status_len 0][session][keep][1][dispatches 0].
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -274,7 +275,7 @@ test "handle answer: a write cut short is refused, and the server keeps running"
     h.connect_http();
     try expect_answer_refused(
         &h,
-        &.{ 0, 0, 0, 1, 0 },
+        &.{ 0, 0, 0, 0, 1, 0 },
         "write {d} of {d} from .{s} is cut short",
         .violation,
     );
@@ -1148,4 +1149,109 @@ test "sidecar: a cron's run that answers a page is refused as a failure of the r
         if (operation == .purge_login_codes) break index;
     } else unreachable;
     try std.testing.expectEqual(@as(u32, 1), h.server.cron_schedule.entries[purge_index].failures);
+}
+
+test "handle answer: a refusal with a write it does not keep fails; one that keeps it commits" {
+    // A status that is not `ok` (one the project does not have is
+    // `storage_error`) with one write: failed, nothing applied, the
+    // sidecar kept (the SDK sends what the handle returned).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var unkept = try Answer.init_status("zz", 0, 1);
+    defer unkept.deinit();
+
+    unkept.write(Answer.insert_sql, &.{ "a", "code" });
+    unkept.int(u8, 0);
+    unkept.page(16);
+    const failures_before = failures_counted(&h);
+    h.sidecar.handle_result_data = unkept.data();
+    const mark = marks.check("and does not keep them");
+    h.inject_post();
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try refused.expect_failure(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
+    try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+    try std.testing.expect(h.server.sidecar_any_ready());
+    h.prepare_next_request();
+
+    // The same, keeping its write: committed, its page served.
+    var kept = try Answer.init_status("zz", 1, 1);
+    defer kept.deinit();
+
+    kept.write(Answer.insert_sql, &.{ "a", "code" });
+    kept.int(u8, 0);
+    kept.page(16);
+    h.sidecar.handle_result_data = kept.data();
+    const mark_kept = marks.check("and does not keep them");
+    h.inject_post();
+    const committed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark_kept.expect_not_hit();
+    try committed.expect_ok();
+    try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: a refusal that writes nothing needs no keep; a dispatch is kept or refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var nothing = try Answer.init_status("zz", 0, 0);
+    defer nothing.deinit();
+
+    nothing.int(u8, 0);
+    nothing.page(16);
+    h.sidecar.handle_result_data = nothing.data();
+    h.inject_post();
+    const answered = h.wait_response() orelse return error.TestUnexpectedResult;
+    try answered.expect_ok();
+    h.prepare_next_request();
+
+    // A dispatch and no write, not kept: failed.
+    var dispatch = try Answer.init_status("zz", 0, 0);
+    defer dispatch.deinit();
+
+    dispatch.int(u8, 1);
+    dispatch.int(u8, worker_name.len);
+    dispatch.bytes(worker_name);
+    dispatch.int(u16, 16 + 2);
+    dispatch.bytes(&([_]u8{1} ** 16));
+    dispatch.bytes("{}");
+    dispatch.page(16);
+    h.sidecar.handle_result_data = dispatch.data();
+    const mark = marks.check("and does not keep them");
+    h.inject_post();
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try refused.expect_failure(.failed);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: a keep byte past 1, or keep beside ok, is a violation" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    for ([_]struct { status: []const u8, keep: u8 }{
+        .{ .status = "zz", .keep = 2 },
+        .{ .status = "ok", .keep = 255 },
+        .{ .status = "ok", .keep = 1 },
+    }) |case| {
+        var answer = try Answer.init_status(case.status, case.keep, 1);
+        defer answer.deinit();
+
+        answer.write(Answer.insert_sql, &.{ "a", "code" });
+        answer.int(u8, 0);
+        try expect_answer_refused(&h, answer.data(), "answered keep byte", .violation);
+    }
 }
