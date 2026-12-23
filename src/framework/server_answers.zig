@@ -276,6 +276,13 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             return http_response.engine_event_size(&list) <= http.send_buf_max;
         }
 
+        /// The most bytes of a native page of one line that
+        /// `native_fits`: a connection's buffer less the event stream's
+        /// headers and the event's framing. Each line break takes a data
+        /// line of its own. For the warning that names the limit.
+        pub const native_page_max: u32 = http.send_buf_max - sse.headers_max -
+            (kissly.event_empty_size + kissly.html_line_overhead);
+
         /// Write a native handler's page, rendered into the scratch
         /// buffer (`App.render_buf_for_response`), as the engine's call's
         /// answer into `conn.send_buf`.

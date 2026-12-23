@@ -158,6 +158,15 @@ pub fn StreamsType(comptime operations_count: u16) type {
             /// Once `rendered`: the ticks since its last send ended, not
             /// counted while one is in progress.
             quiet_ticks: u32,
+            /// The engine's stream of the same key that this one replaces
+            /// once its first page is sent (`replace_take`): until then the
+            /// old one stays open and keeps drawing, so that a new request
+            /// that never gets its page leaves the page its stream. Ours.
+            replaces: ?u8,
+            /// Pair of `replaces`: the stream that will replace this one.
+            /// Not counted toward its visitor's limit, so that the pair is
+            /// never refused for it (`room`).
+            replaced_by: ?u8,
         };
 
         pub const Pause = struct {
@@ -260,6 +269,8 @@ pub fn StreamsType(comptime operations_count: u16) type {
             .failures = 0,
             .life_ticks = 0,
             .quiet_ticks = 0,
+            .replaces = null,
+            .replaced_by = null,
         };
 
         /// No streams, at `tick`.
@@ -314,6 +325,8 @@ pub fn StreamsType(comptime operations_count: u16) type {
         /// for `operation`: its place, or the retry it is told. `random`
         /// is uniformly random: it spreads the lifetime of a stream, or
         /// the retry of a refusal.
+        /// `replacing`: an open stream of the same visitor that the new
+        /// one replaces once its first page is sent (`Entry.replaces`).
         pub fn open(
             streams: *Streams,
             tick: u32,
@@ -321,9 +334,15 @@ pub fn StreamsType(comptime operations_count: u16) type {
             user: u128,
             operation: u16,
             random: u64,
+            replacing: ?u8,
         ) Open {
             assert(visitor != 0);
             assert(operation < operations_count);
+            if (replacing) |old| {
+                assert(streams.entries[old].state == .open);
+                assert(streams.entries[old].visitor == visitor);
+                assert(streams.entries[old].replaced_by == null);
+            }
             streams.advance(tick);
             const pause = &streams.pauses[operation];
             if (pause.ticks > 0) {
@@ -342,7 +361,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     return .{ .session = spread(constants.live_session_retry_ms, random) };
                 }
             }
-            const places = streams.room(visitor, null);
+            const places = streams.room(visitor, replacing);
             if (places.free) |stream| {
                 if (places.visitor_free) {
                     streams.entries[stream] = entry_free;
@@ -352,6 +371,10 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     streams.entries[stream].operation = operation;
                     streams.entries[stream].life_ticks =
                         spread(constants.live_lifetime_ticks, random);
+                    if (replacing) |old| {
+                        streams.entries[stream].replaces = old;
+                        streams.entries[old].replaced_by = stream;
+                    }
                     if (constants.verify) streams.invariants();
                     return .{ .stream = stream };
                 }
@@ -363,15 +386,14 @@ pub fn StreamsType(comptime operations_count: u16) type {
             return .{ .refused = retry };
         }
 
-        /// Whether a stream request would be given a place if `replaced`,
-        /// an open stream of the same visitor, were closed first
-        /// (`ServerStreams.open`): the engine's stream of a key is replaced
-        /// only by a request that then opens, so that a refusal (its
-        /// operation paused, its cookie across a session change, no place)
-        /// leaves the page its stream. The replaced stream's place is free
-        /// after it closes only when no render of it runs: a render keeps
-        /// it, `.ending`, until the render ends. Changes nothing but the
-        /// clock's advance, which `open` makes the same.
+        /// Whether a stream request that replaces `replaced`, an open
+        /// stream of the same visitor, would be given a place
+        /// (`ServerStreams.open`): the replaced stream keeps its place
+        /// until the new one's first page is sent, but is not counted
+        /// toward its visitor's limit. A refusal (its operation paused,
+        /// its cookie across a session change, no place) leaves the page
+        /// its stream. Changes nothing but the clock's advance, which
+        /// `open` makes the same.
         pub fn open_admits(
             streams: *Streams,
             tick: u32,
@@ -385,6 +407,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
             assert(replaced < streams_max);
             assert(streams.entries[replaced].state == .open);
             assert(streams.entries[replaced].visitor == visitor);
+            assert(streams.entries[replaced].replaced_by == null);
             streams.advance(tick);
             if (streams.pauses[operation].ticks > 0) return false;
             if (streams.sessions.user_now(visitor)) |user_now| {
@@ -401,33 +424,70 @@ pub fn StreamsType(comptime operations_count: u16) type {
             visitor_free: bool,
         };
 
-        /// The places as an open would find them, with `closing`, when
-        /// given, counted as closed first: its place free unless a render
-        /// of it runs on, and not its visitor's either way.
-        fn room(streams: *const Streams, visitor: u128, closing: ?u8) Room {
+        /// The places as an open would find them, `replacing`, when
+        /// given, being replaced: its place still taken, and not its
+        /// visitor's.
+        fn room(streams: *const Streams, visitor: u128, replacing: ?u8) Room {
             var taken: u32 = 0;
             var taken_visitor: u32 = 0;
             var free: ?u8 = null;
             for (&streams.entries, 0..) |*entry, index| {
-                const closed = closing != null and closing.? == index;
-                const entry_free_after = entry.state == .free or (closed and !entry.rendering);
-                if (entry_free_after) {
+                if (entry.state == .free) {
                     if (free == null) free = @intCast(index);
                     continue;
                 }
                 taken += 1;
-                // An ending stream's render runs on for no connection:
-                // not the visitor's any more, so that a stream replaced
-                // by a request of its key never meets the limit.
-                if (closed) continue;
-                if (entry.state == .open and entry.visitor == visitor) taken_visitor += 1;
+                if (replacing != null and replacing.? == index) continue;
+                if (visitor_counted(entry) and entry.visitor == visitor) taken_visitor += 1;
             }
             assert((free == null) == (taken == streams_max));
             assert(taken_visitor <= constants.live_streams_per_visitor_max);
+            if (replacing) |old| assert(visitor_counted(&streams.entries[old]));
             return .{
                 .free = free,
                 .visitor_free = taken_visitor < constants.live_streams_per_visitor_max,
             };
+        }
+
+        /// Counted toward its visitor's limit: open, and not on its way
+        /// out for a stream of its key (`Entry.replaced_by`). An ending
+        /// stream's render runs on for no connection.
+        fn visitor_counted(entry: *const Entry) bool {
+            return entry.state == .open and entry.replaced_by == null;
+        }
+
+        /// The first page of `stream` was sent: the stream it replaces,
+        /// if any, is the server's to end now (`ServerStreams.end`). The
+        /// pair is let go of here.
+        pub fn replace_take(streams: *Streams, stream: u8) ?u8 {
+            assert(stream < streams_max);
+            const entry = &streams.entries[stream];
+            assert(entry.state == .open);
+            assert(entry.rendered);
+            const old = entry.replaces orelse return null;
+            assert(streams.entries[old].state == .open);
+            assert(streams.entries[old].replaced_by.? == stream);
+            entry.replaces = null;
+            streams.entries[old].replaced_by = null;
+            return old;
+        }
+
+        /// `stream` stops being one of a replacing pair: a stream that
+        /// ends before its first page is sent leaves the one it would
+        /// have replaced open and counted again; one replaced that ends
+        /// first leaves the new one nothing to end.
+        fn pair_release(streams: *Streams, stream: u8) void {
+            const entry = &streams.entries[stream];
+            if (entry.replaces) |old| {
+                assert(streams.entries[old].replaced_by.? == stream);
+                streams.entries[old].replaced_by = null;
+                entry.replaces = null;
+            }
+            if (entry.replaced_by) |new| {
+                assert(streams.entries[new].replaces.? == stream);
+                streams.entries[new].replaces = null;
+                entry.replaced_by = null;
+            }
         }
 
         /// The retry told a stream request that took a place and could not
@@ -468,6 +528,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
             streams.advance(tick);
             const entry = &streams.entries[stream];
             assert(entry.state == .open);
+            streams.pair_release(stream);
             if (entry.rendering) {
                 assert(!entry.sending);
                 // The render runs on: its place, and the re-render in
@@ -595,6 +656,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
             switch (rendered) {
                 .failed, .cut => {
                     if (!rerender) {
+                        streams.pair_release(stream);
                         entry.* = entry_free;
                         return .closed;
                     }
@@ -604,6 +666,7 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     if (time_limited) return .failed;
                     entry.failures +|= 1;
                     if (entry.failures >= constants.live_rerender_failures_max) {
+                        streams.pair_release(stream);
                         entry.* = entry_free;
                         return .ended;
                     }
@@ -799,9 +862,21 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     assert(streams.rerender.? == stream);
                     rerender_count += 1;
                 }
+                if (entry.replaces) |old| {
+                    // Rendered too, from its first page's render end to
+                    // that page's send (`replace_take`).
+                    assert(entry.state == .open);
+                    assert(streams.entries[old].state == .open);
+                    assert(streams.entries[old].visitor == entry.visitor);
+                    assert(streams.entries[old].replaced_by.? == stream);
+                }
+                if (entry.replaced_by) |new| {
+                    assert(entry.state == .open);
+                    assert(streams.entries[new].replaces.? == stream);
+                }
                 var visitor_count: u32 = 0;
                 for (&streams.entries) |*other| {
-                    if (other.state != .open) continue;
+                    if (!visitor_counted(other)) continue;
                     if (other.visitor == entry.visitor) visitor_count += 1;
                 }
                 assert(visitor_count <= constants.live_streams_per_visitor_max);
@@ -1052,7 +1127,7 @@ fn tick_ns(tick: u32) u64 {
 }
 
 fn test_open(streams: *TestStreams, tick: u32, visitor: u128) u8 {
-    return streams.open(tick, visitor, user_a, operation_a, 0).stream;
+    return streams.open(tick, visitor, user_a, operation_a, 0, null).stream;
 }
 
 /// Open a stream of `operation` and run its first render, which reads
@@ -1064,7 +1139,7 @@ fn test_open_rendered_operation(
     visitor: u128,
     operation: u16,
 ) u8 {
-    const stream = streams.open(tick, visitor, user_a, operation, 0).stream;
+    const stream = streams.open(tick, visitor, user_a, operation, 0, null).stream;
     streams.render_start(stream, tick, tick_ns(tick), commits);
     const ended = streams.render_end(stream, tick, tick_ns(tick), .{ .page = .{
         .reads = table,
@@ -1101,7 +1176,7 @@ test "live: places, per visitor and in all" {
     var streams: TestStreams = undefined;
     streams.init(0);
     for (0..constants.live_streams_per_visitor_max) |_| _ = test_open(&streams, 0, visitor_a);
-    try testing.expect(streams.open(0, visitor_a, user_a, operation_a, 0) == .refused);
+    try testing.expect(streams.open(0, visitor_a, user_a, operation_a, 0, null) == .refused);
     // Another visitor still has places.
     _ = test_open(&streams, 0, visitor_b);
     // Closing one frees it for its visitor.
@@ -1109,7 +1184,7 @@ test "live: places, per visitor and in all" {
     try testing.expectEqual(@as(u8, 0), test_open(&streams, 0, visitor_a));
 
     var visitor: u128 = 0x100;
-    while (streams.open(0, visitor, user_a, operation_a, 0) == .stream) visitor += 1;
+    while (streams.open(0, visitor, user_a, operation_a, 0, null) == .stream) visitor += 1;
     var taken: u32 = 0;
     for (streams.entries) |entry| taken += @intFromBool(entry.state != .free);
     try testing.expectEqual(@as(u32, streams_max), taken);
@@ -1121,26 +1196,33 @@ test "live: the retry grows with refusals in the window, within its bounds" {
     streams.init(0);
     for (0..constants.live_streams_per_visitor_max) |_| _ = test_open(&streams, 0, visitor_a);
     // Random zero: the least of the spread.
-    const first = streams.open(0, visitor_a, user_a, operation_a, 0).refused;
+    const first = streams.open(0, visitor_a, user_a, operation_a, 0, null).refused;
     try testing.expectEqual(spread_min(constants.live_retry_min_ms), first);
     // 200 refusals: 10 s, spread to 8 s..12 s.
-    for (0..198) |_| _ = streams.open(0, visitor_a, user_a, operation_a, 0);
+    for (0..198) |_| _ = streams.open(0, visitor_a, user_a, operation_a, 0, null);
     try testing.expectEqual(
         @as(u32, 8_000),
-        streams.open(0, visitor_a, user_a, operation_a, 0).refused,
+        streams.open(0, visitor_a, user_a, operation_a, 0, null).refused,
     );
     // 201: 10.05 s, its most by the spread's widest random.
-    const widest = streams.open(0, visitor_a, user_a, operation_a, 2 * 2_010).refused;
+    const widest = streams.open(0, visitor_a, user_a, operation_a, 2 * 2_010, null).refused;
     try testing.expectEqual(@as(u32, 12_060), widest);
     // Past the window, the count starts again.
     const later = 6 * second_ticks;
     try testing.expectEqual(
         @as(u32, 5_000),
-        streams.open(later, visitor_a, user_a, operation_a, 1_000).refused,
+        streams.open(later, visitor_a, user_a, operation_a, 1_000, null).refused,
     );
     // The most, however many.
-    for (0..5_000) |_| _ = streams.open(later, visitor_a, user_a, operation_a, 0);
-    const most = streams.open(later, visitor_a, user_a, operation_a, std.math.maxInt(u64)).refused;
+    for (0..5_000) |_| _ = streams.open(later, visitor_a, user_a, operation_a, 0, null);
+    const most = streams.open(
+        later,
+        visitor_a,
+        user_a,
+        operation_a,
+        std.math.maxInt(u64),
+        null,
+    ).refused;
     try testing.expect(most <= spread_max(constants.live_retry_max_ms));
     try testing.expect(most >= spread_min(constants.live_retry_max_ms));
 }
@@ -1158,14 +1240,14 @@ test "live: the retry after a first page not given is a refusal's now, not count
     for (0..constants.live_streams_per_visitor_max) |_| _ = test_open(&streams, 0, visitor_a);
     try testing.expectEqual(
         @as(u32, 5_000),
-        streams.open(0, visitor_a, user_a, operation_a, 1_000).refused,
+        streams.open(0, visitor_a, user_a, operation_a, 1_000, null).refused,
     );
     // 200 refusals in the window: the retry now is the 201st's.
-    for (0..199) |_| _ = streams.open(0, visitor_a, user_a, operation_a, 0);
+    for (0..199) |_| _ = streams.open(0, visitor_a, user_a, operation_a, 0, null);
     try testing.expectEqual(@as(u32, 12_060), streams.retry_now(0, 2 * 2_010));
     try testing.expectEqual(
         @as(u32, 12_060),
-        streams.open(0, visitor_a, user_a, operation_a, 2 * 2_010).refused,
+        streams.open(0, visitor_a, user_a, operation_a, 2 * 2_010, null).refused,
     );
 }
 
@@ -1328,12 +1410,12 @@ test "live: a time limit pauses its operation, doubling to the most; a page ends
         _ = test_rerender(&streams, stream_b, tick, &commits, page_b);
         // A stream request for it is refused, told at least what is
         // left, up to the most a retry is.
-        const paused = streams.open(tick, 0xc, user_a, operation_a, 0).paused;
+        const paused = streams.open(tick, 0xc, user_a, operation_a, 0, null).paused;
         try testing.expect(
             paused >= @min(expected * constants.tick_ms, constants.live_retry_max_ms),
         );
         try testing.expect(paused <= spread_max(constants.live_retry_max_ms));
-        const opened_b = streams.open(tick, 0xc, user_a, operation_b, 0).stream;
+        const opened_b = streams.open(tick, 0xc, user_a, operation_b, 0, null).stream;
         streams.close(opened_b, tick);
         try testing.expectEqual(
             @as(?u8, null),
@@ -1346,18 +1428,18 @@ test "live: a time limit pauses its operation, doubling to the most; a page ends
     try testing.expectEqual(constants.live_pause_max_ticks, expected);
     // A first render that passes the time limit pauses too; a page of
     // the operation, from a first render here, ends the pause.
-    const first = streams.open(tick, 0xd, user_a, operation_a, 0).stream;
+    const first = streams.open(tick, 0xd, user_a, operation_a, 0, null).stream;
     streams.render_start(first, tick, tick_ns(tick), &commits);
     _ = streams.render_time_limit(first, tick);
     try testing.expectEqual(
         TestStreams.RenderEnd.closed,
         streams.render_end(first, tick, tick_ns(tick), .cut),
     );
-    try testing.expect(streams.open(tick, 0xd, user_a, operation_a, 0) == .paused);
+    try testing.expect(streams.open(tick, 0xd, user_a, operation_a, 0, null) == .paused);
     try testing.expect(streams.pause_ticks(operation_a) > 0);
     var reopened = streams;
     reopened.pauses[operation_a].ticks = 0;
-    const second = reopened.open(tick, 0xd, user_a, operation_a, 0).stream;
+    const second = reopened.open(tick, 0xd, user_a, operation_a, 0, null).stream;
     reopened.render_start(second, tick, tick_ns(tick), &commits);
     const page: TestStreams.Rendered = .{ .page = .{ .reads = table, .checksum = 1 } };
     try testing.expectEqual(
@@ -1396,25 +1478,25 @@ test "live: a stream request crossing a session change is refused for its window
     streams.init(0);
     try testing.expect(!streams.session_changed(0, visitor_a, 0));
     // The old cookie names the user signed out; the new one, none.
-    const stale = streams.open(1, visitor_a, user_a, operation_a, 0).session;
+    const stale = streams.open(1, visitor_a, user_a, operation_a, 0, null).session;
     try testing.expectEqual(spread_min(constants.live_session_retry_ms), stale);
-    try testing.expect(streams.open(1, visitor_a, 0, operation_a, 0) == .stream);
+    try testing.expect(streams.open(1, visitor_a, 0, operation_a, 0, null) == .stream);
     // Another visitor is not concerned.
-    try testing.expect(streams.open(1, visitor_b, user_a, operation_a, 0) == .stream);
+    try testing.expect(streams.open(1, visitor_b, user_a, operation_a, 0, null) == .stream);
     // A sign-in after it: the newest change is the one that holds.
     try testing.expect(!streams.session_changed(2, visitor_a, user_a));
-    try testing.expect(streams.open(2, visitor_a, 0, operation_a, 0) == .session);
-    try testing.expect(streams.open(2, visitor_a, user_a, operation_a, 0) == .stream);
+    try testing.expect(streams.open(2, visitor_a, 0, operation_a, 0, null) == .session);
+    try testing.expect(streams.open(2, visitor_a, user_a, operation_a, 0, null) == .stream);
     // Past the window, any cookie of the visitor opens a stream.
     const after = 2 + constants.live_session_window_ticks;
-    try testing.expect(streams.open(after, visitor_a, 0x77, operation_a, 0) == .stream);
+    try testing.expect(streams.open(after, visitor_a, 0x77, operation_a, 0, null) == .stream);
     // Full: the newest takes the place of a change still in its window.
     for (0..constants.live_session_changes_max) |index| {
         try testing.expect(!streams.session_changed(after, 0x1000 + index, 0));
     }
     try testing.expect(streams.session_changed(after, visitor_b, 0));
-    try testing.expect(streams.open(after, 0x1000, 0x77, operation_a, 0) == .stream);
-    try testing.expect(streams.open(after, 0x1001, 0x77, operation_a, 0) == .session);
+    try testing.expect(streams.open(after, 0x1000, 0x77, operation_a, 0, null) == .stream);
+    try testing.expect(streams.open(after, 0x1001, 0x77, operation_a, 0, null) == .session);
 }
 
 test "live: a stream ended while rendering holds its place until the render ends" {

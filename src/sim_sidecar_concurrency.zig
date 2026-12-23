@@ -664,3 +664,88 @@ fn waiting_count(h: *const TestHarness) u32 {
     while (next) |conn| : (next = conn.active_next) count += 1;
     return count;
 }
+
+// =====================================================================
+// Requests written together: a client that sends its next request
+// before the answer to the last (keep-alive) has them read by one
+// receive. Each is answered, in order: the next is dispatched after
+// the slot of the one before is reset, never from inside its dispatch.
+// =====================================================================
+
+/// The answers the client has read: each begins with the status line.
+fn answers_count(h: *TestHarness, client: usize) u32 {
+    const sim_client = &h.io.clients[client];
+    const bytes = sim_client.recv_buf[0..sim_client.recv_len];
+    return @intCast(std.mem.count(u8, bytes, "HTTP/1.1 200 OK\r\n"));
+}
+
+/// Write `count` copies of `request` in one write, and wait for an
+/// answer to each.
+fn requests_together(h: *TestHarness, request: []const u8, count: u32) !void {
+    h.io.clients[TestHarness.http_slot].recv_len = 0;
+    for (0..count) |_| h.io.inject_bytes(TestHarness.http_slot, request);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(h, TestHarness.http_slot) == count and h.pipeline_idle()) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    run_server_ticks(h, 10);
+    try std.testing.expectEqual(count, answers_count(h, TestHarness.http_slot));
+    // Nothing is left behind: the connection is reading again, in no
+    // queue, on no slot.
+    try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+const engine_document_request = "GET /login HTTP/1.1\r\n\r\n";
+
+test "requests together: two and three pages of a sidecar's read, each answered in order" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 2);
+    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 3);
+}
+
+test "requests together: two navigations of an engine's page, each its document" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try requests_together(&h, engine_document_request, 2);
+    const sim_client = &h.io.clients[TestHarness.http_slot];
+    const bytes = sim_client.recv_buf[0..sim_client.recv_len];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "kissly-answer"));
+}
+
+test "requests together: two calls of the engine, the first answered and the connection ended" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var body_buf: [128]u8 = undefined;
+    const body = h.post_body(&body_buf);
+    var request_buf: [512]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buf, "POST /products HTTP/1.1\r\n" ++
+        "Kissly-Request: 0000000000000000000000000000a11e 3\r\n" ++
+        sidecar_harness.engine_build_header ++ "Content-Length: {d}\r\n\r\n{s}", .{
+        body.len,
+        body,
+    });
+    // An event's answer ends its connection: the second is never read.
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.clients[TestHarness.http_slot].server_closed) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), answers_count(&h, TestHarness.http_slot));
+    try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
+}

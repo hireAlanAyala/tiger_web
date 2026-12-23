@@ -7,7 +7,13 @@
 // refusal for room, and each of the framework's notices. The engine must
 // read each back to its items; the stand-in must write the same bytes, its
 // HTTP answers taken off a socket from the writers the stand-in serves
-// with. One side writes, both test: a drift on either side fails here.
+// with.
+//
+// This test reads only the JSON file; it writes nothing and runs no Zig.
+// The Zig test in kissly.zig compares what the server writes with the
+// committed file (and rewrites it only with TIGER_WEB_VECTORS_WRITE), so a
+// drift on the server's side fails there, and one on the engine's or the
+// stand-in's side fails here.
 //
 // The sum is the Zig server's checksum, taken from the vector: the engine
 // reads it as an opaque name, and the stand-in's own (sumOf, SHA-256) is

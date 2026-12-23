@@ -786,20 +786,64 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
             assert(retry_ms > 0);
-            var encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
-            conn.keep_alive = false;
+            const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
             if (conn.engine != null) {
                 // The engine's: ended cleanly once its retry is sent, as
                 // the engine opens a stream again after a clean end too,
                 // after the wait it read. `.ending`, held by the server.
-                const chunk = sse.stream_end_chunk;
-                const end = encoded.offset + encoded.len;
-                stdx.copy_disjoint(.exact, u8, conn.send_buf[end..][0..chunk.len], chunk);
-                encoded.len += chunk.len;
-                conn.state = .ending;
-            } else {
-                conn.state = .refusing;
+                conn.stream_answer_ending(encoded);
+                return;
             }
+            conn.keep_alive = false;
+            conn.state = .refusing;
+            conn.stream_answer_send(encoded);
+        }
+
+        /// Answer the ready engine stream request of a live call that
+        /// failed (`Kissly-Request` with an order) with the failure
+        /// notice, as any call's: a stream's headers, one chunk with the
+        /// notice's event, `event_len` bytes the server wrote at
+        /// `sse.stream_event_offset` (`failure_page.write_engine_event`),
+        /// and the terminating chunk. The engine resolves the call and
+        /// opens no stream again. `.ending`, held by the server, as the
+        /// engine's refusal. No stream is opened.
+        pub fn stream_call_failed_written(
+            conn: *Connection,
+            event_len: usize,
+            set_cookie_header: ?[]const u8,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.engine.?.order != 0);
+            assert(!conn.is_datastar_request);
+            assert(conn.identity != null);
+            assert(conn.send_buf_large == null);
+            assert(conn.request_consumed > 0);
+            assert(event_len <= http_response.engine_stream_event_max);
+            conn.stream_answer_ending(
+                sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len),
+            );
+        }
+
+        /// The engine's stream answer that opens no stream, `encoded`
+        /// (headers and one chunk), with the terminating chunk after it:
+        /// `.ending` until it is sent.
+        fn stream_answer_ending(conn: *Connection, encoded_answer: sse.StreamBytes) void {
+            assert(conn.engine != null);
+            var encoded = encoded_answer;
+            const chunk = sse.stream_end_chunk;
+            const end = encoded.offset + encoded.len;
+            stdx.copy_disjoint(.exact, u8, conn.send_buf[end..][0..chunk.len], chunk);
+            encoded.len += chunk.len;
+            conn.keep_alive = false;
+            conn.state = .ending;
+            conn.stream_answer_send(encoded);
+        }
+
+        /// Send a stream answer that opens no stream, its state set: a
+        /// refusal's or a failed live call's.
+        fn stream_answer_send(conn: *Connection, encoded: sse.StreamBytes) void {
+            assert(conn.state == .refusing or conn.state == .ending);
+            assert(conn.request_consumed <= conn.recv_pos);
             conn.send_start = 0;
             conn.send_len = 0;
             conn.send_pos = 0;

@@ -1557,7 +1557,16 @@ pub const TestHarness = struct {
         dispatch: pd.DispatchId,
     };
 
-    const wal_path_test: [:0]const u8 = "/tmp/tiger_sim_sidecar_worker_test.wal";
+    fn wal_path_test() [:0]const u8 {
+        // The process's id in the name: two test binaries, or the gates of
+        // two checkouts on one machine, run at once without sharing a log.
+        const static = struct {
+            var buf: [96]u8 = undefined;
+        };
+        return std.fmt.bufPrintZ(&static.buf, "/tmp/tiger_sim_sidecar_worker_test.{d}.wal", .{
+            std.os.linux.getpid(),
+        }) catch unreachable;
+    }
     pub const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;
     const sidecar_slot: usize = 0;
@@ -1579,7 +1588,7 @@ pub const TestHarness = struct {
     pub fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
         try h.init_with(std.testing.allocator, .{
             .wal = options.wal,
-            .wal_path = wal_path_test,
+            .wal_path = wal_path_test(),
             .seed = std.testing.random_seed,
         });
     }

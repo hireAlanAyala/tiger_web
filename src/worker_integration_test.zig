@@ -53,7 +53,14 @@ const PendingIndex = Wal.PendingIndex;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 
 fn test_wal_path() [:0]const u8 {
-    return "/tmp/tiger_worker_integration_test.wal";
+    // The process's id in the name: two test binaries, or the gates of
+    // two checkouts on one machine, run at once without sharing a log.
+    const static = struct {
+        var buf: [96]u8 = undefined;
+    };
+    return std.fmt.bufPrintZ(&static.buf, "/tmp/tiger_worker_integration_test.{d}.wal", .{
+        std.os.linux.getpid(),
+    }) catch unreachable;
 }
 
 /// The marker a database would hold for the log under test.

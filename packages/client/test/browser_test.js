@@ -477,6 +477,21 @@ async function sectionG() {
   check('a stream refused for room: the call\'s promise waits through the retries and resolves at its first event; every request until then carries its order',
     [waiting, await settle(n), [...new Set(ctl.log.slice(l1).filter((l) => l.kind === 'stream-request').map((l) => l.order))].map((o) => o > 0), await js(`document.getElementById('inventory').dataset.filter`)],
     ['pending', 'resolved', [true], 'ban'])
+  // A live call whose first page cannot be given is a call that failed:
+  // its notice, then the end of the answer. The promise resolves, the
+  // call is not sent again, and no stream of its key is opened again.
+  ctl.throwIn.add('get_inventory')
+  const l2 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'thrown' })`)
+  const resolved = await settle(n)
+  await sleep(600)
+  ctl.throwIn.delete('get_inventory')
+  const after = ctl.log.slice(l2)
+  check('a live call that failed: resolved, its notice shown, sent once, no stream opened again',
+    [resolved, await js(`document.getElementById('kissly-failure')?.dataset.tigerWebFailure ?? null`),
+      after.filter((l) => l.kind === 'stream-request').length, after.filter((l) => l.kind === 'stream-call-failed').length,
+      await js(`${record}.decisions.at(-1).reason`), await js(`kissly.debug.state().streams.get_inventory?.open ?? null`)],
+    ['resolved', 'failed', 1, 1, 'a live call answered with the notice: no stream opened', false])
 }
 
 async function sectionH() {

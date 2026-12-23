@@ -41,7 +41,14 @@ const Operation = enum(u16) {
 };
 
 fn test_path() [:0]const u8 {
-    return "/tmp/tiger_web_wal_test.wal";
+    // The process's id in the name: two test binaries, or the gates of
+    // two checkouts on one machine, run at once without sharing a log.
+    const static = struct {
+        var buf: [96]u8 = undefined;
+    };
+    return std.fmt.bufPrintZ(&static.buf, "/tmp/tiger_web_wal_test.{d}.wal", .{
+        std.os.linux.getpid(),
+    }) catch unreachable;
 }
 
 /// The marker a database would hold for the log under test.

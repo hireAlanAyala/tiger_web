@@ -817,7 +817,7 @@ pub fn table_write(h: *TestHarness, sql: []const u8) void {
     h.sidecar.write_sql = null;
 }
 
-fn metric(h: *const TestHarness, event: Trace.EventMetric) u64 {
+pub fn metric(h: *const TestHarness, event: Trace.EventMetric) u64 {
     const aggregate = h.tracer.events_metric[event.slot()] orelse return 0;
     return @intCast(aggregate.value);
 }

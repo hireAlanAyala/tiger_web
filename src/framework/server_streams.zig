@@ -221,22 +221,38 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             const place = &server_streams.places[index(connections, conn)];
             assert(place.* == .none);
             const identity = conn.identity.?;
-            // The engine's stream of the same key is replaced only by a
-            // request that is given a place: one refused leaves the page
-            // its stream (`Streams.open_admits`).
-            if (server_streams.key_held(connections, conn, operation)) |replaced| {
-                const admits = server_streams.streams.open_admits(
+            // The engine's stream of the same key is replaced by a
+            // request that is given a place, once that request's first
+            // page is sent (`Streams.replace_take`, `replaced_end`): one
+            // refused, or never given its page, leaves the page its
+            // stream.
+            var replacing: ?u8 = null;
+            if (server_streams.key_held(connections, conn, operation)) |held| {
+                const entries = &server_streams.streams.entries;
+                // A request of the key that is itself waiting for its first
+                // page is the client's no longer: it ends now, and this one
+                // replaces the stream it would have.
+                // Copied out before `end` changes the entry it was read from.
+                var target: ?u8 = null;
+                if (!entries[held].rendered) {
+                    if (entries[held].replaces) |older| target = older;
+                }
+                if (target) |older| {
+                    log.mark.debug("stream: a request of its key pending, ended stream={d}", .{
+                        held,
+                    });
+                    server_streams.end(connections, held, tick);
+                    assert(entries[older].replaced_by == null);
+                }
+                const replaced = target orelse held;
+                if (server_streams.streams.open_admits(
                     tick,
                     identity.visitor,
                     identity.user,
                     operation,
                     replaced,
-                );
-                if (admits) {
-                    log.mark.debug("stream: replaced by a request of its key stream={d}", .{
-                        replaced,
-                    });
-                    server_streams.end(connections, replaced, tick);
+                )) {
+                    replacing = replaced;
                 } else {
                     log.mark.debug("stream: a request of its key refused, kept stream={d}", .{
                         replaced,
@@ -249,7 +265,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 identity.user,
                 operation,
                 random,
+                replacing,
             );
+            if (replacing != null) assert(opened == .stream);
             switch (opened) {
                 .stream => |stream| {
                     place.* = .{ .held = stream };
@@ -294,7 +312,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 const entry = &server_streams.streams.entries[stream];
                 if (entry.visitor != visitor) continue;
                 if (entry.operation != operation) continue;
-                // Pair: one place a key.
+                // One being replaced: its key's newest is the other.
+                if (entry.replaced_by != null) continue;
+                // Pair: one place a key, but for a pair being replaced.
                 assert(other != conn);
                 assert(entry.state == .open);
                 return stream;
@@ -365,6 +385,21 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 .unchanged, .failed, .ended => unreachable,
             }
             return ended;
+        }
+
+        /// The first page of `stream` was sent: the stream of its key it
+        /// replaces, if any, ends now, with its terminating chunk. Until
+        /// now it kept its place and drew its page, and a request that
+        /// failed before its page left it so.
+        pub fn replaced_end(
+            server_streams: *ServerStreams,
+            connections: []Connection,
+            stream: u8,
+            tick: u32,
+        ) void {
+            const old = server_streams.streams.replace_take(stream) orelse return;
+            log.mark.debug("stream: replaced by a request of its key stream={d}", .{old});
+            server_streams.end(connections, old, tick);
         }
 
         /// The re-render of `stream`, on `conn`, ended. A stream its

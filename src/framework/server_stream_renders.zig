@@ -19,6 +19,7 @@ const http = @import("http.zig");
 const http_response = @import("http_response.zig");
 const marks = @import("marks.zig");
 const server_file = @import("server.zig");
+const sse = @import("sse.zig");
 // The server's scope: these lines are the server's, wherever they are.
 const log = marks.wrap_log(std.log.scoped(.server));
 
@@ -83,26 +84,92 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         /// was killed or is not there, the time limit passed, the page
         /// does not fit a stream, the answer changed the session), or
         /// its stream was ended (a session change, its lifetime) before
-        /// that page was sent. It is answered as a refusal is, never
-        /// with the failure page: an event appended to a page that is
-        /// fine, and a clean end, after which Datastar never asks again,
-        /// so that the page would not be live until reloaded. The retry
-        /// is the one a refusal now would be told (`Streams.retry_now`),
-        /// not counted as a refusal: its own counter, and the place, if
-        /// it still holds one, is freed by whoever ends its render or
-        /// its connection.
-        pub fn stream_first_render_failed(server: *Server, conn: *Connection) void {
+        /// that page was sent. The place, if it still holds one, is
+        /// freed here, or by whoever ends its render or its connection
+        /// when one is in flight (`place_release_unrendered`); one it
+        /// replaces keeps drawing (`live.zig`, `pair_release`).
+        ///
+        /// An engine's live call (`Kissly-Request` with an order) is a
+        /// call: answered with the failure notice of `outcome`, with
+        /// `reference` when it held a slot, as any call's, then the
+        /// terminating chunk. The engine resolves the call and does not
+        /// send it again by itself (`stream_call_failed_respond`).
+        ///
+        /// Any other (Datastar's, the engine's page stream or its
+        /// reopening, order 0) is answered as a refusal is, never with
+        /// the failure page: an event appended to a page that is fine,
+        /// and a clean end, after which Datastar never asks again, so
+        /// that the page would not be live until reloaded. The retry is
+        /// the one a refusal now would be told (`Streams.retry_now`), not
+        /// counted as a refusal: its own counter.
+        pub fn stream_first_render_failed(
+            server: *Server,
+            conn: *Connection,
+            outcome: failure_page.Outcome,
+            reference: ?u128,
+        ) void {
             assert(conn.state == .ready);
             assert(conn.is_datastar_request != (conn.engine != null));
+            // A live operation is a read: nothing saved and not shown.
+            assert(outcome != .saved_not_shown);
+            server.tracer.count(.streams_first_render_failed, 1);
+            server.live.place_release_unrendered(server.connections, conn, server.tick_count);
+            if (conn.engine) |engine| {
+                if (engine.order != 0) {
+                    stream_call_failed_respond(server, conn, outcome, reference);
+                    return;
+                }
+            }
             const random = server.state_machine.prng.int(u64);
             const retry_ms = server.live.streams.retry_now(server.tick_count, random);
             log.mark.debug("stream: first page not given, told to ask again fd={d} retry={d}ms", .{
                 conn.fd,
                 retry_ms,
             });
-            server.tracer.count(.streams_first_render_failed, 1);
-            server.live.place_release_unrendered(server.connections, conn, server.tick_count);
             stream_retry_respond(server, conn, retry_ms);
+        }
+
+        comptime {
+            // The notice's event is one chunk of a stream, in the
+            // connection's own send buffer with the terminating chunk.
+            assert(failure_page.engine_event_size_max <= http_response.engine_stream_event_max);
+            assert(sse.stream_event_offset + failure_page.engine_event_size_max +
+                sse.stream_chunk_tail.len + sse.stream_end_chunk.len <= http.send_buf_max);
+        }
+
+        /// Answer a failed live call of the engine with the failure
+        /// notice as one chunk of a stream, then the terminating chunk
+        /// (`Connection.stream_call_failed_written`). Its cookie: a new
+        /// visitor's, as on any answer; a live operation changes no
+        /// session.
+        fn stream_call_failed_respond(
+            server: *Server,
+            conn: *Connection,
+            outcome: failure_page.Outcome,
+            reference: ?u128,
+        ) void {
+            assert(conn.state == .ready);
+            assert(conn.engine.?.order != 0);
+            log.mark.debug("stream: a live call's first page not given, its notice sent fd={d}", .{
+                conn.fd,
+            });
+            const cookie_header = http_response.format_cookie_header(
+                &conn.identity.?,
+                .none,
+                server.state_machine.secret_key,
+            );
+            const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+            const event_len = failure_page.write_engine_event(
+                conn.send_buf[sse.stream_event_offset..],
+                failure_page.Notice.of(outcome),
+                App.engine_build,
+                reference,
+                server.failure_development,
+            );
+            conn.stream_call_failed_written(event_len, cookie);
+            if (conn.state == .ending) {
+                server.live.ending_hold(server.connections, conn, server.tick_count);
+            }
         }
 
         /// Answer the ready stream request with a stream's headers and
@@ -142,9 +209,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             switch (server.live.place_of(server.connections, conn)) {
                 .none => server.failure_respond(conn, outcome, session, reference),
                 .held, .ended => {
-                    assert(outcome != .saved_not_shown);
                     assert(session == .none);
-                    stream_first_render_failed(server, conn);
+                    stream_first_render_failed(server, conn, outcome, reference);
                 },
             }
         }
@@ -308,6 +374,15 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                         server.state_machine.secret_key,
                     );
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+                    // Its first page goes out now: the stream of its key it
+                    // replaces ends, before this send can end anything. Not
+                    // when bytes came after the request: the open ends it
+                    // unsent (`Connection.stream_open_encoded`), and the
+                    // old one, its pair let go when this connection
+                    // closes, keeps drawing.
+                    if (conn.recv_pos == conn.request_consumed) {
+                        server.live.replaced_end(server.connections, stream, server.tick_count);
+                    }
                     if (conn.engine != null) {
                         const event_len = Server.Answers.stream_event_write(slot, conn);
                         conn.stream_open_written(event_len, cookie);
@@ -320,7 +395,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                         .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                         1,
                     );
-                    stream_first_render_failed(server, conn);
+                    stream_first_render_failed(server, conn, .nothing_applied, null);
                 },
                 .unchanged, .failed, .ended => unreachable,
             }

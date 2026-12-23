@@ -106,6 +106,7 @@ export function standIn(engineFile) {
   const ctl = {
     build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, refuseRetryMs: 500,
     streamsPerVisitor: 4, keepReplacedUntilReleased: false, log: [], db: database(), references: 0,
+    throwIn: new Set(),
   }
   const db = () => ctl.db
   const routes = routesOf(db)
@@ -134,6 +135,7 @@ export function standIn(engineFile) {
   // carried out.
   function run(route, args) {
     try {
+      if (ctl.throwIn.has(route.op)) throw new Error('the handler threw (the test asked)')
       const handled = route.handle ? route.handle(args) : {}
       if (route.writes.length > 0) commitsPending.push(route.writes)
       const prefetched = route.prefetch ? { ...handled, ...route.prefetch(args) } : handled
@@ -261,24 +263,36 @@ export function standIn(engineFile) {
     else if (!stream.headSent) stream.out.socket.end(streamRefusalOf(ctl.refuseRetryMs))
     else stream.out.end()
   }
-  // A refusal: for room, or because the first page could not be given
-  // (`stream_first_render_failed`: the retry, never the failure notice).
+  // A refusal: for room, or because the first page of the page's own
+  // stream (order 0) could not be given (`stream_first_render_failed`:
+  // the retry).
   function streamRefuse(res, key, url, why) {
     ctl.log.push({ kind: 'stream-refused', key, url, why })
     streamRefusalSend(res, ctl.refuseRetryMs)
   }
+  // A live call (an order) whose first page could not be given: the
+  // notice as any call's, one chunk, then the terminating chunk
+  // (`stream_call_failed_respond`).
+  function streamCallFailed(res, key, url, items) {
+    ctl.log.push({ kind: 'stream-call-failed', key, url })
+    res.socket.end(streamHead + chunkOf(eventFor(items).text) + streamEndChunk)
+  }
+  // The stream a request of its key replaces keeps drawing until the new
+  // one's first page goes out: a refusal or a failure leaves it, and it
+  // is not counted toward the visitor's streams (`live.zig`).
   function streamOpen(res, route, visitor, page, order, query, url) {
     const key = `${visitor} ${page} ${route.op}`
     const old = streams.get(key)
+    const visitorStreams = [...streams.values()].filter((stream) => stream.visitor === visitor && !stream.closed && stream !== old)
+    if (visitorStreams.length >= ctl.streamsPerVisitor) return streamRefuse(res, key, url, 'room')
+    const result = run(route, { id: null, query, body: {} })
+    if (result.failed && order !== 0) return streamCallFailed(res, key, url, result.items)
+    if (result.failed) return streamRefuse(res, key, url, 'first render failed')
     if (old !== undefined) {
       streams.delete(key)
       if (ctl.keepReplacedUntilReleased && old.queue.some((entry) => entry.held)) old.closeWhenDrained = true
       else streamClose(old, 'replaced')
     }
-    const visitorStreams = [...streams.values()].filter((stream) => stream.visitor === visitor && !stream.closed)
-    if (visitorStreams.length >= ctl.streamsPerVisitor) return streamRefuse(res, key, url, 'room')
-    const result = run(route, { id: null, query, body: {} })
-    if (result.failed) return streamRefuse(res, key, url, 'first render failed')
     const out = streamOf(res)
     const stream = { key, visitor, page, route, query, url, out, queue: [], lastSum: null, closed: false, order, headSent: false }
     streams.set(key, stream)
@@ -376,6 +390,7 @@ export function standIn(engineFile) {
     reset() {
       ctl.db = database()
       ctl.log.length = 0
+      ctl.throwIn.clear()
       gate.rules.length = 0
       for (const entry of gate.held.splice(0)) if (entry.kind === 'call') entry.deliver()
       for (const stream of [...streams.values()]) streamClose(stream, 'reset')

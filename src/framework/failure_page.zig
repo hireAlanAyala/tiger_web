@@ -960,12 +960,16 @@ const engine_element_size_max: u32 = size_max: {
     break :size_max size + engine_element_after.len;
 };
 
+/// The longest notice event: the one `kissly` event of the longest
+/// element, its record in it (one line: `kissly.event_size`). A call
+/// answers it after the event stream's headers (`write_engine`), a live
+/// call as its stream's one chunk (`write_engine_event`).
+pub const engine_event_size_max: u32 = kissly.event_empty_size + kissly.html_line_overhead +
+    engine_element_size_max + section_size_max;
+
 /// The longest answer to the engine: the event stream's headers with
-/// the longest cookie (`sse.headers_max`), and the one event of the
-/// longest element, its record in it (one line: `kissly.event_size`).
-pub const engine_response_size_max: u32 = sse.headers_max +
-    kissly.event_empty_size + kissly.html_line_overhead + engine_element_size_max +
-    section_size_max;
+/// the longest cookie (`sse.headers_max`), and the notice's event.
+pub const engine_response_size_max: u32 = sse.headers_max + engine_event_size_max;
 
 comptime {
     // Written into a connection's own send buffer, as every failure page.
@@ -974,12 +978,8 @@ comptime {
 }
 
 /// Write the engine's notice into `buffer`: the event stream's headers,
-/// with `set_cookie`, then one `kissly` event under `build`, whose one
-/// item is the element, with `reference` when the request held a slot.
-/// In development (`development` not null) a failure's element holds
-/// its record, as `write_development`'s pages do; the engine's own two
-/// notices have none. Returns the length. The caller sends it and
-/// closes the connection.
+/// with `set_cookie`, then its event (`write_engine_event`). Returns the
+/// length. The caller sends it and closes the connection.
 pub fn write_engine(
     buffer: []u8,
     notice: Notice,
@@ -990,6 +990,25 @@ pub fn write_engine(
 ) u32 {
     assert(buffer.len >= engine_response_size_max);
     if (set_cookie) |cookie_header| assert(cookie_header.len == auth.set_cookie_header_max);
+    const pos = sse.encode_headers(buffer, set_cookie);
+    const event_len = write_engine_event(buffer[pos..], notice, build, reference, development);
+    assert(pos + event_len <= engine_response_size_max);
+    return @intCast(pos + event_len);
+}
+
+/// Write the engine's notice as one `kissly` event under `build` at the
+/// start of `buffer`, whose one item is the element, with `reference`
+/// when the request held a slot. In development (`development` not
+/// null) a failure's element holds its record, as `write_development`'s
+/// pages do; the engine's own two notices have none. Returns the length.
+pub fn write_engine_event(
+    buffer: []u8,
+    notice: Notice,
+    build: u128,
+    reference: ?u128,
+    development: ?*const Development,
+) u32 {
+    assert(buffer.len >= engine_event_size_max);
     if (reference) |value| assert(value != 0);
     // The engine's own two are told before a slot is taken.
     if (notice.outcome_of_notice() == null) assert(reference == null);
@@ -1019,15 +1038,17 @@ pub fn write_engine(
     }
     element.raw(engine_element_after);
     const html = element.written();
-    // One line: every value of the record was escaped (`Out.escaped`).
-    assert(std.mem.indexOfAny(u8, html, "\r\n") == null);
+    assert(html.len > 0);
 
     const items = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
     const stamp: kissly.Stamp = .{ .build = build, .sum = kissly.sum(&items) };
-    var pos = sse.encode_headers(buffer, set_cookie);
-    pos += kissly.event_write(buffer[pos..], stamp, &items);
-    assert(pos <= engine_response_size_max);
-    return @intCast(pos);
+    const event_len = kissly.event_write(buffer, stamp, &items);
+    // One line: every value of the record was escaped (`Out.escaped`).
+    // Checked by length, not by a scan: a line break would have given
+    // the event a second data line, and a length past this one.
+    assert(event_len == kissly.event_empty_size + kissly.html_line_overhead + html.len);
+    assert(event_len <= engine_event_size_max);
+    return @intCast(event_len);
 }
 
 /// Where the reference's digits are in an element.
@@ -1531,5 +1552,93 @@ test "failure page: a cross-site write refused, in development, names the cause 
             };
             try testing.expect(std.mem.indexOf(u8, body, expected) != null);
         }
+    }
+}
+
+test "failure page: the engine's notice in development holds its record, on one line" {
+    // `write_engine` (a call's answer) and `write_engine_event` (a live
+    // call's chunk) with `development`: the failure's record inside the
+    // notice's element, escaped onto its one data line, for each outcome;
+    // "no record" without a reference; and nothing added to the engine's
+    // own two notices, which no failure made.
+    const buffer = try testing.allocator.alloc(u8, engine_response_size_max);
+    defer testing.allocator.free(buffer);
+
+    const production_buffer = try testing.allocator.alloc(u8, engine_response_size_max);
+    defer testing.allocator.free(production_buffer);
+
+    const event_buffer = try testing.allocator.alloc(u8, engine_event_size_max);
+    defer testing.allocator.free(event_buffer);
+
+    const build: u128 = 0x00000000000000000000000000c0ffee;
+    // HTML, a line break and an event of its own: they stay in the text.
+    const hostile = "</pre></section></div><script>alert('x')</script>\n\n" ++
+        "event: kissly\ndata: html <p>owned</p>\n\n";
+    var development = Development.init("tiger_web.db");
+    const shown = test_shown(hostile);
+    development.shown_set(shown);
+    for ([_]Notice{ .nothing_applied, .failed, .saved_not_shown }) |notice| {
+        for ([_]?u128{ shown.reference, null }) |reference| {
+            const len = write_engine(buffer, notice, build, null, reference, &development);
+            const bytes = buffer[0..len];
+            try testing.expect(std.mem.startsWith(u8, bytes, sse.status_and_headers));
+            const body = body_of(bytes);
+            try testing.expectEqual(@as(?Notice, notice), notice_of(body));
+            // One event: its name, its stamp, one html line, the blank line.
+            try testing.expect(std.mem.startsWith(u8, body, "event: kissly\ndata: at "));
+            try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "\n"));
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\ndata: html "));
+            try testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
+            try testing.expect(std.mem.endsWith(u8, body, "</section></div>\n\n"));
+            try testing.expect(std.mem.indexOf(u8, body, section_open_engine) != null);
+            // The engine's section has no handler: the policy runs none.
+            try testing.expect(std.mem.indexOf(u8, body, "onclick") == null);
+            if (reference) |value| {
+                try testing.expectEqual(@as(?u128, value), reference_of(body));
+                const parts = [_][]const u8{
+                    "operation  .create_order&#10;stage      handle_pending&#10;",
+                    "tiger-web failures tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
+                    "tiger-web replay tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
+                    "&lt;/pre&gt;&lt;/section&gt;&lt;/div&gt;&lt;script&gt;alert(&#39;x&#39;)" ++
+                        "&lt;/script&gt;&#10;&#10;event: kissly&#10;data: html &lt;p&gt;owned",
+                };
+                for (parts) |part| {
+                    if (std.mem.indexOf(u8, body, part) == null) {
+                        std.debug.print("not found: {s}\nin: {s}\n", .{ part, body });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+                try testing.expect(std.mem.indexOf(u8, body, "<script") == null);
+                try testing.expect(std.mem.indexOf(u8, body, "<p>owned") == null);
+            } else {
+                try testing.expectEqual(@as(?u128, null), reference_of(body));
+                try testing.expect(std.mem.indexOf(u8, body, "<p>No record: ") != null);
+            }
+            // A live call's chunk is the same event.
+            const event_len =
+                write_engine_event(event_buffer, notice, build, reference, &development);
+            try testing.expectEqualStrings(body, event_buffer[0..event_len]);
+            // The production notice is these bytes, the section taken out
+            // (the stamp's sum aside: it is the element's).
+            const production_len =
+                write_engine(production_buffer, notice, build, null, reference, null);
+            const production = body_of(production_buffer[0..production_len]);
+            try testing.expect(std.mem.indexOf(u8, production, "<section") == null);
+            const element = "data: html ";
+            const start = std.mem.indexOf(u8, body, element).?;
+            const section_start = std.mem.indexOf(u8, body, "<section ").?;
+            const production_start = std.mem.indexOf(u8, production, element).?;
+            try testing.expectEqualStrings(
+                production[production_start .. production.len - "</div>\n\n".len],
+                body[start..section_start],
+            );
+        }
+    }
+    // The engine's own notices: no failure, no record, in development too.
+    for ([_]Notice{ .out_of_date, .not_done }) |notice| {
+        const len = write_engine(buffer, notice, build, null, null, &development);
+        const production_len = write_engine(production_buffer, notice, build, null, null, null);
+        try testing.expectEqualStrings(production_buffer[0..production_len], buffer[0..len]);
+        try testing.expect(std.mem.indexOf(u8, buffer[0..len], "<section") == null);
     }
 }

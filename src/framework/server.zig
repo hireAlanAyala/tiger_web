@@ -862,6 +862,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn on_connection_ready(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             assert(conn.state == .ready);
+            // A request written together with the one before it is
+            // found when that one's answer is sent, which can be inside
+            // its dispatch (a send that completes at once), its slot not
+            // yet reset. Dispatched from here it would run inside that
+            // dispatch, and find its connection still on the slot. It
+            // waits in the queue for a slot instead: the drain after the
+            // dispatch (`drain_suspended_after_dispatch`), or the tick's
+            // (`resume_suspended`), takes it once the slot is free. A
+            // callback only changes state; the dispatch and the tick act.
+            if (server.commit_dispatch_entered or server.connection_dispatched(conn)) {
+                log.mark.debug("connection: a request written with the one before waits " ++
+                    "for its slot fd={d}", .{conn.fd});
+                server.suspend_connection(conn);
+                return;
+            }
             server.try_dispatch(conn);
         }
 
@@ -961,7 +976,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                             1,
                         );
-                        StreamRenders.stream_first_render_failed(server, conn);
+                        StreamRenders.stream_first_render_failed(
+                            server,
+                            conn,
+                            .nothing_applied,
+                            null,
+                        );
                         return;
                     }
                     server.dispatch_sidecar(conn, &route_result);
@@ -3026,8 +3046,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     slot.reference,
                     @tagName(msg.operation),
                     html.len,
-                    App.response_body_max(.connection, conn.is_datastar_request),
-                    if (conn.is_datastar_request)
+                    if (conn.engine != null)
+                        Answers.native_page_max
+                    else
+                        App.response_body_max(.connection, conn.is_datastar_request),
+                    if (conn.engine != null)
+                        " for the engine's call of one line (each line break takes more)"
+                    else if (conn.is_datastar_request)
                         " for a Datastar request of one line (each line break takes 15 more)"
                     else
                         "",
