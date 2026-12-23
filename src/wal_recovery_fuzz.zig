@@ -658,11 +658,18 @@ fn log_kind_unknown(env: *Env) !void {
     var keep_buf: [200]u8 = undefined;
     const keep = env.path(&keep_buf, "kept-{d}.wal", 1);
     try std.fs.cwd().copyFile(env.wal_path, std.fs.cwd(), keep, .{});
+    // Past the last kind of this version: `run_ended`, which version 5
+    // added, is not one (until then this drew it now and then, and the
+    // start took the entry as the kind it is).
     const flags = env.prng.range_inclusive(
         u8,
-        @intFromEnum(wal_mod.EntryFlags.completion_failure) + 1,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
         std.math.maxInt(u8),
     );
+    comptime assert(!wal_mod.entry_kind_known(
+        wal_mod.format_version,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
+    ));
     // Its checksum is made to match. The marker is not this log's
     // database's, and is not used.
     var marker = wt.Marker{};
