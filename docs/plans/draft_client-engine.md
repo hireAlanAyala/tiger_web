@@ -285,3 +285,9 @@ opted out of being swapped; React is "the tenant not the landlord".
 
 Answer 6 also answers one of the questions above: pages are not
 required to work without JavaScript.
+
+Later the same day, on handlers and on declaring signals, the owner:
+"Im not sure about the small vocabulary. Should we stick to js? But
+rewrite it if we see a signal. Also we landed on declaring signals
+with sig explicitly". The design that follows from all of this, with
+what is left to rule, is `client-light-state.md`.
