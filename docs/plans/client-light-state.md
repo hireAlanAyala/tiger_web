@@ -260,8 +260,10 @@ from its `sig`.
 - For `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
   carries the signal's server value in the control, and the engine
   writes the property, never the attribute.
-- Without the engine, a bare signal and a control show the server's
-  value, an expression shows nothing, and no handler runs.
+- Without the engine, a signal whose first value is a literal shows
+  it; one whose first value comes from the server, and an expression,
+  show nothing; no handler runs. (The build's rewrite cannot put the
+  server's value in two places; the sixth experiment.)
 
 ## When an answer arrives
 
@@ -595,8 +597,8 @@ arguments of `html`, `js` and a returned string).
 
 1. **owner**: how a project lists its own files (a library, a
    stylesheet, an image) and names them in markup.
-2. **design**: what the build's rewrite refuses, tested against the
-   fourth experiment's attacks (the sixth experiment).
+2. **design**: the words of the rewrite's refusals (listed in
+   `client-travel.md`, Open 3).
 3. **design**: Firefox, Safari, the stream through a real proxy;
    select, radio, `<details>`.
 4. **design**: the example's `create_collection` refuses an empty

@@ -103,10 +103,28 @@ handlers that run are the rewritten copy:
   literals, and a way to run the copy (an output directory or a
   loader).
 
-The server holds no tokenizer and does not read markup. The fourth
-experiment's pass is not built. To be shown before it is relied on
-(the sixth experiment): the rewrite passes the 70 attacks and the
-generated fragments the pass passed.
+- A literal is markup when it holds a tag, a comment or a doctype,
+  or sits in a hole of one that does, and is not one the build
+  already knows as SQL. An e-mail's text with a `{{` is left alone.
+- The markers: `{{x}}` in text becomes `<!--k:N-->first value<!--/k-->`,
+  on an attribute `data-k-a-N`, a handler `data-k-h-<event>="N"`. A
+  visitor's text through `esc` can write neither a comment nor an
+  attribute.
+
+The server holds no tokenizer and does not read markup. The sixth
+experiment (2026-12-23) ran this: every check of the fifth still
+passed; no visitor text became a binding or a handler in 3,078 attack
+pages and 600 generated literals, with the encoder escaping both
+braces, one or neither; a throw on line 17 reports line 17; appending
+the script takes 18 µs an answer where the pass took 493.
+
+What it cost, taken: without the engine a signal shows its first
+value only when that value is a literal in the same file; a value
+from the server, an expression and the changing part of a mixed
+attribute show nothing. With no encoder at all (a developer's bug) a
+visitor can copy a real marker and so run one of the page's own
+compiled handlers, never code of their own: the policy held in every
+case.
 
 ## 3. What the browser is sent
 
@@ -405,8 +423,8 @@ step 6 removes it.
 
 0. Done: the fifth experiment
    (`/mnt/ssd/replaceable/kissly-light-state-experiment-5`, outside
-   the repository), whose findings this document now holds. Next: the
-   sixth, the build's rewrite against the fourth's attacks.
+   the repository) and the sixth (`...-experiment-6`), whose findings
+   this document now holds.
 1. **Protocol 17**: the list in the handle answer, the order of
    dispatch in the context; `html`, `js`, `signals` in the SDK; the
    server's checks and the JSON validator. Until step 5 a list with a
@@ -449,9 +467,11 @@ step 6 removes it.
    markup.
 2. The server sends no compressed response; the engine is about 17 KB
    as written. Left to a proxy.
-3. What the build's rewrite refuses in a literal it cannot place,
-   and how a literal that begins inside a tag is read: the sixth
-   experiment.
+3. The rewrite's refusals found by the sixth experiment, to be named
+   in the build's errors: a literal that ends inside a tag, a binding
+   beside a hole in one value, an unquoted handler, a handler in
+   `<noscript>` or in a raw-text element inside SVG, an encoded
+   script type.
 4. Native Zig handlers keep today's shape (one page, no list) until a
    Zig render needs more.
 5. Six connections to an origin over HTTP/1.1, to be measured with
