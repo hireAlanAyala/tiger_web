@@ -587,6 +587,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `commit_dispatch_entered` guarantees non-re-entrancy — at
         /// most one slot's completion is in flight at a time.
         commit_dispatch_completed: bool = false,
+        /// The drain after a dispatch is running (`drain_after_dispatch`):
+        /// a dispatch that completes inside it asks for one more pass
+        /// (`drain_again`) and the loop makes it, so that dispatches the
+        /// drain starts never nest a drain of their own.
+        draining: bool = false,
+        drain_again: bool = false,
 
         // --- Sidecar dispatch state (substep 2.3b migration) ---
         // Server-owned identifiers + the mutation turn for
@@ -2541,7 +2547,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (server.commit_dispatch_completed) {
                     assert(slot.stage == .idle);
                     server.commit_dispatch_completed = false;
-                    server.drain_suspended_after_dispatch();
+                    server.drain_after_dispatch();
                 }
             }
 
@@ -2584,14 +2590,48 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.commit_dispatch(slot);
         }
 
-        /// Drain one suspended connection onto a freed slot, if any.
-        /// Called from `commit_dispatch`'s defer block (where the
-        /// re-entrancy guard is already cleared) to preserve the
-        /// "no extra tick of latency for the next request" property
-        /// that pipeline_reset previously inlined. One drain per
-        /// outer dispatch — multiple suspended connections drain
-        /// across successive top-level dispatches, not via recursion.
-        fn drain_suspended_after_dispatch(server: *Server) void {
+        /// The most passes one drain makes. Every pass after the first
+        /// follows a dispatch that completed inside the pass before it,
+        /// and no IO runs inside a drain, so each such dispatch ended a
+        /// slot that was in flight when the drain began, or a request
+        /// already in a connection's receive buffer: at most
+        /// `http.requests_per_buffer_max` of those a connection (a
+        /// client that writes many short requests at once, each to an
+        /// operation a Zig handler answers within its dispatch). Past it
+        /// the drain is not ending: a bug, and the server stops.
+        const drain_passes_max: u32 = 1 + pipeline_slots_max +
+            connections_max * http.requests_per_buffer_max(App.request_body_max);
+
+        /// After a dispatch that let go of its slot, or a slot cancelled
+        /// out of one: give the freed slot, and the mutation turn if it
+        /// was given back, to what waits (`drain_pass`), and again for
+        /// as long as a pass completed a dispatch. A loop, not a
+        /// recursion: a dispatch that completes inside a pass calls
+        /// here, finds the drain running and asks for another pass.
+        /// Requests written together to a Zig operation used to nest one
+        /// dispatch a request, hundreds deep.
+        fn drain_after_dispatch(server: *Server) void {
+            assert(!server.commit_dispatch_entered);
+            if (server.draining) {
+                server.drain_again = true;
+                return;
+            }
+            assert(!server.drain_again);
+            server.draining = true;
+            defer server.draining = false;
+
+            for (0..drain_passes_max) |_| {
+                server.drain_again = false;
+                server.drain_pass();
+                if (!server.drain_again) break;
+            } else unreachable;
+            assert(!server.drain_again);
+        }
+
+        /// One pass of the drain: the mutation turn to the next waiter,
+        /// an overdue stream's re-render, then one connection that
+        /// waits for a slot.
+        fn drain_pass(server: *Server) void {
             assert(!server.commit_dispatch_entered);
             // The dispatch that just ended may have given the mutation
             // turn back.
@@ -3913,7 +3953,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (violated) |index| Processes.terminate_sidecar_connection(server, index);
             switch (ctx) {
                 .in_dispatch => server.commit_dispatch_completed = true,
-                .out_of_dispatch => server.drain_suspended_after_dispatch(),
+                .out_of_dispatch => server.drain_after_dispatch(),
                 .out_of_dispatch_caller_drains => {},
             }
         }
@@ -4036,7 +4076,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // The one place the turn is given back, but for a dropped
             // guess (`shm_on_rerouted`): written or abandoned, this
             // slot's mutation is over. Whoever reset the slot wakes
-            // the next (`drain_suspended_after_dispatch`, or `tick`).
+            // the next (`drain_after_dispatch`, or `tick`).
             if (server.mutation_turn == idx) server.mutation_turn = null;
             // Pair with `cron_run_end`: a cron's run is reported ended
             // to the schedule before its slot is let go.
@@ -4384,7 +4424,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (role_ended == .worker) assert(cancelled == 0);
             // As many drains as slots freed, as when each cancel
             // drained for itself.
-            for (0..cancelled) |_| server.drain_suspended_after_dispatch();
+            for (0..cancelled) |_| server.drain_after_dispatch();
         }
 
         /// Whether a kill asked waits to be taken (`sidecar_kill_take`).

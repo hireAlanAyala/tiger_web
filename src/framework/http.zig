@@ -109,6 +109,18 @@ pub fn recv_buf_size(comptime request_body_max: u32) u32 {
     return max_header_size + request_body_max;
 }
 
+/// The shortest request the parser reads whole: the shortest method, the
+/// shortest path, and no header. What bounds how many requests one
+/// receive buffer can hold (`requests_per_buffer_max`).
+pub const request_size_min = "GET / HTTP/1.1\r\n\r\n".len;
+
+/// The most whole requests a connection's receive buffer holds at once:
+/// a client that writes many short ones together. The server's drain
+/// after a dispatch is bounded by it (`Server.drain_passes_max`).
+pub fn requests_per_buffer_max(comptime request_body_max: u32) u32 {
+    return recv_buf_size(request_body_max) / request_size_min;
+}
+
 /// Maximum send buffer: HTTP response headers + body.
 /// Sized for paginated list responses (the shop's list_max=15 worst-case
 /// product cards; 18 before escaping's growth was counted as 6, not 5).
@@ -1122,4 +1134,17 @@ test "fuzz — parse_request at every truncation point" {
         try std.testing.expect(result == .complete);
         try std.testing.expectEqual(result.complete.total_len, @as(u32, @intCast(req.len)));
     }
+}
+
+test "the shortest request is read whole, and nothing shorter is" {
+    const shortest = "GET / HTTP/1.1\r\n\r\n";
+    comptime assert(shortest.len == request_size_min);
+    try std.testing.expect(parse_request(shortest, body_max) == .complete);
+    // No method is shorter than GET, no path than "/", no version than
+    // HTTP/1.x: one byte less is not a request.
+    for (0..shortest.len) |cut| {
+        try std.testing.expect(parse_request(shortest[0..cut], body_max) != .complete);
+    }
+    try std.testing.expect(parse_request("GE / HTTP/1.1\r\n\r\n", body_max) != .complete);
+    try std.testing.expect(parse_request("GET  HTTP/1.1\r\n\r\n", body_max) != .complete);
 }

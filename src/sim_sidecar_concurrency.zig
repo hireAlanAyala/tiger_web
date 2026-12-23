@@ -764,6 +764,7 @@ test "requests together: three to a Zig operation, among requests that wait for 
     try h.init_options(.{ .wal = true });
     defer h.deinit();
     defer sidecar_harness.native_script.reset();
+
     sidecar_harness.native_script.dispatch_count = 0;
 
     // Accepted, and no READY yet.
@@ -807,5 +808,38 @@ test "requests together: three to a Zig operation, among requests that wait for 
             answers_count(&h, TestHarness.http_slot_b) == 1 and h.pipeline_idle()) break;
         h.tick_all();
     } else return error.TestUnexpectedResult;
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+test "requests together: a hundred to a Zig operation, answered by one drain's loop" {
+    // Each is answered within its dispatch, and the next is found by
+    // that answer's send: the drain after the first dispatch takes
+    // them one a pass, never one dispatch nested in another.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer sidecar_harness.native_script.reset();
+
+    sidecar_harness.native_script.dispatch_count = 0;
+
+    h.connect_sidecar();
+    h.connect_http();
+    const native = "POST " ++ sidecar_harness.native_path ++
+        " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    const count = 100;
+    comptime assert(native.len * count <=
+        @import("framework/http.zig").recv_buf_size(App.request_body_max));
+    h.io.clients[TestHarness.http_slot].recv_len = 0;
+    h.io.recv_whole = true;
+    for (0..count) |_| h.io.inject_bytes(TestHarness.http_slot, native);
+    const ticks_before = h.server.tick_count;
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, TestHarness.http_slot) == count) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    // One receive, one drain: all within the IO of one tick.
+    try std.testing.expect(h.server.tick_count - ticks_before <= 2);
+    try std.testing.expect(!h.server.draining);
+    try std.testing.expect(h.pipeline_idle());
     try std.testing.expect(h.server.suspended_head == null);
 }
