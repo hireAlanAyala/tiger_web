@@ -579,6 +579,47 @@ the old shape and is declined in silence (asked for: the build's
 fingerprint on the page and on each call, a mismatch answered with a
 reload).
 
+## What the fourth experiment found (2026-12-22): the server's pass, run
+
+One forward pass over the rendered markup in the server, before it is
+sent: a handler attribute becomes a `data-` attribute, the
+developer's `{{ }}` a marker, the page's commit number and session are
+written onto `<html>`. In `kissly-light-state-experiment-4`, outside
+the repository; a state machine of about 60 states after HTML's own
+tokenizer rules, written to be ported to Zig, every state bounded.
+Rerun by the session, with a seed of its own for the fuzzer.
+
+- **Both findings of the third experiment are closed.** No policy
+  violation and no console error under the strict policy, at load and
+  at every arriving page; with no engine and no policy nothing runs
+  natively. A visitor's `{{x}}` stays their text in nine hostile
+  spellings in thirteen places each.
+- **The encoder must escape `}` as well as `{`.** With `{` alone, a
+  developer's stray `{{` is closed by a visitor's `}}` and their text
+  becomes an expression (7 of 1,500 generated fragments in the
+  session's run). With both: none.
+- **The pass and Chromium's parser never disagreed dangerously**: in
+  4,500 generated fragments and 70 named attacks, the browser had no
+  handler and no binding the pass did not make. Harmless
+  disagreements: inside `<noscript>`, an unclosed HTML child of
+  `foreignObject`, duplicate attributes.
+- The copied morph is unchanged. The same 1,020-element page arriving
+  again takes 5 to 6 ms (10 before); the pass 0.6 ms in node, 9% more
+  bytes, 1.6% gzipped; the engine 6.6 KB gzipped.
+- **Each language's SDK gives the encoder for markup and the encoder
+  for a script, nothing else.** The build still reads each language's
+  literals, to compile the pieces and to refuse a server value inside
+  a handler or a `{{ }}`, which the pass cannot see.
+- It asks of the developer's markup: data through the encoder, in
+  quoted attribute values; handlers quoted; a signals script before
+  the place that shows its value. Without the engine a bare signal
+  and a control show the server's value and an expression shows
+  nothing.
+
+Not done: the html5lib tokenizer tests the advisers asked for, the
+strict subset that refuses what it does not accept (this pass follows
+foreign content where they would refuse it), Firefox, Safari, SSE.
+
 ## Left to the developer, and said in the guide
 
 - The page after a write, and any message about it.
