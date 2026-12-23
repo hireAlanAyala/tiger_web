@@ -418,6 +418,27 @@ the rendered markup on its way out. There the bytes still tell the
 developer's `{{` from a visitor's (the encoder wrote that one as an
 entity), which the browser erases before the engine can look.
 
+**How the server changes a signal (the owner, 2026-12-22: "Yes this
+seems fine").** `sig x = ...` sets the value once, when the signal
+first appears (and again after it went and came back, or in a new
+document). After that a page that arrives never changes it; the
+server changes it only by `signals({ x: ... })` in a render's list.
+The browser assigns it whenever it likes, with no trip to the server:
+that is what it is for. A read's render may not send a signal that
+the browser's code assigns (refused by the build): a live page's
+re-render would undo what the person did. This replaces rule 3 of
+"When the server's page arrives" ("kept unless the server's value
+changed"). Explored first in 25 places of the 33 features: the old
+rule went wrong in 12, in silence and set off by other people; this
+one in 4, each a line left out of a render, the same every time. What
+it gives up: a value that both the person and the server move (a
+wizard's step an approver moves), written by hand in four lines where
+it is needed; a `sig` marked to follow the server can be added later
+without changing what today's code means. For the guide: change the
+signal first and dispatch second for a thing that should feel instant,
+and do not send that value back from the write's own render (two fast
+presses would show the first answer's number for a moment).
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
