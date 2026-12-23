@@ -101,11 +101,13 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             server_streams.holds_count = 0;
         }
 
-        /// The refused request on `conn` was told to ask again before
-        /// its stream's first render started: no sidecar was ready, or
-        /// no slot. The stream it opened is over now, so that a refusal
-        /// never holds a place. One whose render is in flight lets go
-        /// of it when that render ends (`first_render_end`).
+        /// The request on `conn` is about to be told to ask again, with
+        /// no render of its stream in flight: no sidecar was ready, or
+        /// no slot, its wait passed the deadline, or its render ended
+        /// (its slot is let go before its client is answered:
+        /// `Server.cancel_slot`). The stream it opened, if it still holds
+        /// one, is over now, and a place the server ended is let go: a
+        /// refusal never holds a place.
         pub fn place_release_unrendered(
             server_streams: *ServerStreams,
             connections: []const Connection,
@@ -118,11 +120,11 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 .held => |stream| {
                     const entry = &server_streams.streams.entries[stream];
                     assert(!entry.rendered);
-                    if (entry.rendering) return;
+                    assert(!entry.rendering);
                     server_streams.streams.close(stream, tick);
-                    place.* = .none;
                 },
             }
+            place.* = .none;
         }
 
         /// The refusal on `conn` is sent: its hold begins, last in line.
@@ -161,13 +163,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             const connection_index: u8 = @intCast(index(connections, conn));
             const hold = &server_streams.holds[connection_index];
             assert(!hold.held);
-            // Pair: a refusal holds no place, but for a first render
-            // in flight, whose end lets go of it in the same call
-            // (`Server.cancel_slot` answers, then resets the slot).
-            switch (server_streams.places[connection_index]) {
-                .none, .ended => {},
-                .held => |stream| assert(server_streams.streams.entries[stream].rendering),
-            }
+            // Pair: a refusal holds no place (`place_release_unrendered`),
+            // nor does a connection ending (`end_how`).
+            assert(server_streams.places[connection_index] == .none);
             hold.* = .{
                 .held = true,
                 .sent = tick,
@@ -709,9 +707,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                         assert(entry.state == .open);
                         assert(conn.state != .free);
                         assert(conn.state != .receiving);
-                        // A refusal holds no place: one refused while
-                        // its first render ran lets go of it when that
-                        // render ends, in the same call.
+                        // A refusal holds no place.
                         assert(conn.state != .refusing);
                         assert(conn.state != .ending);
                         if (conn.state == .streaming) assert(entry.rendered);

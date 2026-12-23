@@ -400,6 +400,28 @@ test "calls: a failed CALL is in its failure's record only; the trip before it i
     try expect_frames(&h, failure, seen_last(&h));
 }
 
+test "calls: a declared query that fails leaves the failure's record alone" {
+    // Two trips: the route's CALL was answered, and a query it declared
+    // cannot be run. The request failed with that CALL the newest: it is
+    // in the failure's record, and in no call record beside it.
+    var h: TestHarness = undefined;
+    try harness_init(&h, false);
+    defer h.deinit();
+
+    h.sidecar.route_query_sql = "SELECT id FROM no_such_table";
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_failure(.failed);
+    const reference = response.reference() orelse return error.TestUnexpectedResult;
+
+    var headers: [4]SlotHeader = undefined;
+    const records = try records_of(&h, reference, &headers);
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    try std.testing.expect(!records[0].answered());
+    try std.testing.expectEqual(@as(u8, 1), records[0].call_number);
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+}
+
 test "calls: an answer taken whose writes fail leaves the failure's record alone" {
     var h: TestHarness = undefined;
     try harness_init(&h, true);

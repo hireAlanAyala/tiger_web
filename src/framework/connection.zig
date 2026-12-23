@@ -647,17 +647,19 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.stream_open_encoded(encoded);
         }
 
-        /// As `stream_open`, for the engine's stream: its first event,
-        /// `event_len` bytes, the server wrote at `sse.stream_event_offset`
-        /// of `send_buf` (`kissly.event_write`), within a stream's event
-        /// (`http_response.engine_stream_event_fits`).
+        /// As `stream_open`, for a first event the server wrote at
+        /// `sse.stream_event_offset` of `send_buf`, `event_len` bytes: the
+        /// engine's (`kissly.event_write`, within a stream's event:
+        /// `http_response.engine_stream_event_fits`), or a Datastar patch
+        /// event of a page that fits (`http_response.stream_page_fits`).
+        /// The server writes before it lets go of the slot the page is
+        /// in, and sends after.
         pub fn stream_open_written(
             conn: *Connection,
             event_len: usize,
             set_cookie_header: ?[]const u8,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.engine != null);
             assert(event_len <= http_response.engine_stream_event_max);
             conn.stream_open_encoded(
                 sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len),
@@ -702,11 +704,10 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.stream_send(sse.encode_stream_event(&conn.send_buf, page));
         }
 
-        /// As `stream_event`, for the engine's stream: the event the
-        /// server wrote at `sse.stream_event_offset` (`stream_open_written`).
+        /// As `stream_event`, for the event the server wrote at
+        /// `sse.stream_event_offset` (`stream_open_written`).
         pub fn stream_event_written(conn: *Connection, event_len: usize) void {
             assert(conn.state == .streaming);
-            assert(conn.engine != null);
             assert(!conn.stream_sending());
             assert(event_len <= http_response.engine_stream_event_max);
             conn.stream_send(sse.stream_event_frame(&conn.send_buf, event_len));

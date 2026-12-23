@@ -359,20 +359,27 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             const page = stream_page(server, slot);
             const stream = slot.stream.?;
             slot.stream = null;
-            switch (server.live.first_render_end(
+            const ended = server.live.first_render_end(
                 server.connections,
                 conn,
                 stream,
                 server.tick_count,
                 monotonic_ns(server),
                 page,
-            )) {
+            );
+            // What is sent is written, and the slot let go, before any
+            // send starts (`Server.encode_and_respond`).
+            const cookie_header = http_response.format_cookie_header(
+                &slot.identity.?,
+                .none,
+                server.state_machine.secret_key,
+            );
+            const event_len = if (ended == .send) stream_event_write(slot, conn) else 0;
+            assert(server.commit_dispatch_entered);
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
+            switch (ended) {
                 .send => {
-                    const cookie_header = http_response.format_cookie_header(
-                        &slot.identity.?,
-                        .none,
-                        server.state_machine.secret_key,
-                    );
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
                     // Its first page goes out now: the stream of its key it
                     // replaces ends, before this send can end anything. Not
@@ -383,12 +390,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                     if (conn.recv_pos == conn.request_consumed) {
                         server.live.replaced_end(server.connections, stream, server.tick_count);
                     }
-                    if (conn.engine != null) {
-                        const event_len = Server.Answers.stream_event_write(slot, conn);
-                        conn.stream_open_written(event_len, cookie);
-                    } else {
-                        conn.stream_open(slot.sidecar.html(), cookie);
-                    }
+                    conn.stream_open_written(event_len, cookie);
                 },
                 .closed => {
                     server.tracer.count(
@@ -399,10 +401,19 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 },
                 .unchanged, .failed, .ended => unreachable,
             }
-            assert(server.commit_dispatch_entered);
-            server.commit_dispatch_completed = true;
-            server.pipeline_reset(slot);
             return false;
+        }
+
+        /// The event of the page of `slot`, written at
+        /// `sse.stream_event_offset` of its connection's send buffer for
+        /// `stream_open_written` or `stream_event_written`: the engine's
+        /// `kissly` event, or a Datastar patch event. Its length.
+        fn stream_event_write(slot: *const PipelineSlot, conn: *Connection) usize {
+            if (conn.engine != null) return Server.Answers.stream_event_write(slot, conn);
+            return sse.encode_patch_event(
+                conn.send_buf[sse.stream_event_offset..],
+                slot.sidecar.html(),
+            );
         }
 
         /// A re-render ended with a page: sent as the stream's next
@@ -413,29 +424,27 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             const page = stream_page(server, slot);
             const stream = slot.stream.?;
             slot.stream = null;
-            switch (server.live.rerender_end(
+            const ended = server.live.rerender_end(
                 server.connections,
                 conn,
                 stream,
                 server.tick_count,
                 monotonic_ns(server),
                 page,
-            )) {
+            );
+            const event_len = if (ended == .send) stream_event_write(slot, conn) else 0;
+            assert(server.commit_dispatch_entered);
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
+            switch (ended) {
                 .send => {
                     server.tracer.count(.stream_rerenders_sent, 1);
-                    if (conn.engine != null) {
-                        conn.stream_event_written(Server.Answers.stream_event_write(slot, conn));
-                    } else {
-                        conn.stream_event(slot.sidecar.html());
-                    }
+                    conn.stream_event_written(event_len);
                 },
                 .unchanged => server.tracer.count(.stream_rerenders_unchanged, 1),
                 .closed => {},
                 .failed, .ended => unreachable,
             }
-            assert(server.commit_dispatch_entered);
-            server.commit_dispatch_completed = true;
-            server.pipeline_reset(slot);
             return false;
         }
 

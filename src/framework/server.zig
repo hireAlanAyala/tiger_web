@@ -2035,6 +2035,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Cancel any pipeline slot using this connection.
             for (server.pipeline_slots, 0..) |*slot, si| {
                 if (slot.connection == conn and slot.stage != .idle) {
+                    // Its client went while it waited for its sidecar or
+                    // the mutation turn: never from inside a dispatch,
+                    // whose slot is let go before its answer is sent.
+                    assert(!server.commit_dispatch_entered);
                     server.tracer.cancel_slot(@intCast(si));
                     Failures.call_abandoned(server, slot);
                     server.pipeline_reset(slot);
@@ -2600,12 +2604,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     "unmapped request: {s} {s} fd={d}",
                     .{ @tagName(parsed.method), parsed.path, conn.fd },
                 );
-                server.unmapped_respond(conn);
                 // Pair assertion: completion sites must be inside a
                 // dispatch (the defer reads commit_dispatch_completed).
                 assert(server.commit_dispatch_entered);
                 server.commit_dispatch_completed = true;
+                // The slot is let go before its answer is sent
+                // (`slot_done_respond`'s rule, at every site).
                 server.pipeline_reset(slot);
+                server.unmapped_respond(conn);
                 return false;
             };
             // Pair: `dispatch_native` gave the slot its connection's.
@@ -3097,11 +3103,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .slot = server.slot_index(slot),
                     .op = @intFromEnum(msg.operation),
                 } });
-                conn.keep_alive = response.keep_alive;
-                conn.set_response(response.offset, response.len);
                 assert(server.commit_dispatch_entered);
                 server.commit_dispatch_completed = true;
                 server.pipeline_reset(slot);
+                conn.keep_alive = response.keep_alive;
+                conn.set_response(response.offset, response.len);
                 return;
             }
             const commit_result = App.encode_response(
@@ -3123,17 +3129,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 } },
             );
 
-            // Set keep_alive BEFORE set_response — set_response triggers
-            // submit_send which may complete synchronously via send_now.
-            // send_complete checks keep_alive to decide close vs recv.
-            conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
-
             // Pair assertion: completion sites must be inside a dispatch
             // (the defer reads commit_dispatch_completed).
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
+            // The slot is let go before its answer is sent: the answer
+            // is whole in the connection's buffer, and a send that ends
+            // at once (the connection closed, or its next request
+            // found) finds no slot that names the connection.
             server.pipeline_reset(slot);
+            conn.keep_alive = commit_result.response.keep_alive;
+            conn.set_response(commit_result.response.offset, commit_result.response.len);
         }
 
         /// Null when the handle answer is accepted; otherwise what its
@@ -3806,46 +3812,68 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // failed or was refused; nothing applied is a render it never
             // answered (its process gone, its CALL not sent).
             if (slot.stream != null) slot.stream_answered = outcome != .nothing_applied;
-            if (slot.connection) |conn| {
-                if (conn.state == .ready) {
-                    switch (outcome) {
-                        .unmapped => server.unmapped_respond(conn),
-                        // A stream's request is told to ask again
-                        // (`request_failure_respond`).
-                        .nothing_applied, .no_room => StreamRenders.request_failure_respond(
-                            server,
-                            conn,
-                            .nothing_applied,
-                            .none,
-                            slot.reference,
-                        ),
-                        .failed, .violation, .no_log => StreamRenders.request_failure_respond(
-                            server,
-                            conn,
-                            .failed,
-                            .none,
-                            slot.reference,
-                        ),
-                        // The writes committed, and the session change
-                        // with them: the cookie says so. Only a native
-                        // handle's (`commit_render`), and a live
-                        // operation's handle is never native.
-                        .saved_not_shown => {
-                            assert(slot.stream == null);
-                            StreamRenders.request_failure_respond(
-                                server,
-                                conn,
-                                .saved_not_shown,
-                                slot_session(slot),
-                                slot.reference,
-                            );
-                        },
-                    }
-                }
-            }
+            // What its client is told, taken before the reset clears it:
+            // the slot's client, its reference, the session change that
+            // committed, and whether the request holds a stream's place
+            // (the reset lets go of the place a first render held).
+            const answer: ?struct {
+                conn: *Connection,
+                reference: u128,
+                session: App.SessionAction,
+                stream_request: bool,
+            } = switch (slot.kind) {
+                .request => answer: {
+                    const conn = slot.connection.?;
+                    // Its request waits, unanswered, for as long as it
+                    // has a slot.
+                    assert(conn.state == .ready);
+                    break :answer .{
+                        .conn = conn,
+                        .reference = slot.reference,
+                        .session = if (outcome == .saved_not_shown) slot_session(slot) else .none,
+                        .stream_request = server.live.place_of(server.connections, conn) != .none,
+                    };
+                },
+                // A re-render's stream is sent nothing; the others have
+                // no client.
+                .stream, .submitted, .cron => null,
+                .none => unreachable,
+            };
             // Cancel any open tracer spans for this slot.
             server.tracer.cancel_slot(server.slot_index(slot));
+            // The slot is let go before its client is answered: the
+            // answer's send may end at once, and close the connection.
             server.pipeline_reset(slot);
+            if (answer) |told| {
+                assert(told.conn.state == .ready);
+                const page_outcome: ?failure_page.Outcome = switch (outcome) {
+                    .unmapped => null,
+                    .nothing_applied, .no_room => .nothing_applied,
+                    .failed, .violation, .no_log => .failed,
+                    // The writes committed, and the session change with
+                    // them: the cookie says so. Only a native handle's
+                    // (`commit_render`), and a live operation's handle
+                    // is never native.
+                    .saved_not_shown => .saved_not_shown,
+                };
+                if (page_outcome) |page| {
+                    if (told.stream_request) {
+                        // A stream's request is told to ask again, never
+                        // given the failure page.
+                        assert(page != .saved_not_shown);
+                        StreamRenders.stream_first_render_failed(
+                            server,
+                            told.conn,
+                            page,
+                            told.reference,
+                        );
+                    } else {
+                        server.failure_respond(told.conn, page, told.session, told.reference);
+                    }
+                } else {
+                    server.unmapped_respond(told.conn);
+                }
+            }
             // Before the drain: no waiting request is given to it.
             if (violated) |index| Processes.terminate_sidecar_connection(server, index);
             switch (ctx) {
@@ -3935,19 +3963,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(msg.operation),
             } });
 
+            // The hand-over of a large buffer: the slot lets go, the
+            // connection holds it until its send ends.
+            slot.response_large = null;
+            // The slot is let go before its answer is sent, as a
+            // native page's (`encode_and_respond`).
+            assert(server.commit_dispatch_entered);
+            server.commit_dispatch_completed = true;
+            server.pipeline_reset(slot);
             conn.keep_alive = response.keep_alive;
             if (buffer) |large| {
-                // The hand-over: the slot lets go, the connection holds
-                // it until its send ends.
-                slot.response_large = null;
                 conn.set_response_large(large, response.offset, response.len);
             } else {
                 conn.set_response(response.offset, response.len);
             }
-
-            assert(server.commit_dispatch_entered);
-            server.commit_dispatch_completed = true;
-            server.pipeline_reset(slot);
             return false;
         }
 
