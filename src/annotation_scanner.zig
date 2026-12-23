@@ -84,6 +84,7 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
 const handle_checks = @import("annotation_handle_checks.zig");
+const sql_calls = @import("annotation_sql.zig");
 const Binding = annotation_binding.Binding;
 
 // What the build says of a project it refuses: one diagnostic per
@@ -1038,7 +1039,10 @@ pub const LanguageAdapter = struct {
     comment_prefix: []const u8,
     handle_patterns: []const StatusPattern,
     render_patterns: []const StatusPattern,
-    sql_quote: u8 = '"', // quote character for SQL string literals
+    /// The quote of the SQL literals a native handler's body holds
+    /// (`SqlStringIterator`). A sidecar's SQL is read at the calls that
+    /// run it, in every quote of its language (`annotation_sql.zig`).
+    sql_quote: u8 = '"',
     /// Runtime where handlers in this language execute. Recorded in the
     /// manifest per operation; used by the server's
     /// per-operation fork to route each request to the right runtime.
@@ -2295,22 +2299,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     }
                 }
 
-                var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
+                // A Zig prefetch prefetches for itself, in process: its
+                // SQL is its project's constants (`sql.zig`), which its
+                // compiler checks are there, and the strings of its body
+                // that begin as SQL are held to a read.
+                if (adapter.runtime == .native) {
+                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
+                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                    continue;
                 }
-                // A Zig prefetch's SQL is its project's constants
-                // (`sql.zig`), which its compiler checks are there.
-                if (adapter.runtime == .sidecar) {
-                    handle_checks.sql_literal_check(
-                        &diagnostics,
-                        ann,
-                        content,
-                        adapter.comment_prefix,
-                    );
-                }
+                sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
@@ -2321,9 +2319,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     allocator,
                     reading.body,
                     reading.literal,
-                    quote,
                     adapter.comment_prefix,
-                    found_sql,
                     ann.param_hints,
                     ann.param_hint_count,
                 );
@@ -2369,15 +2365,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 }
             },
             .execute => {
-                var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
                 if (adapter.runtime == .sidecar) {
-                    handle_checks.sql_literal_check(
-                        &diagnostics,
-                        ann,
-                        content,
-                        adapter.comment_prefix,
-                    );
+                    sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
+                } else {
+                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
+                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
                 }
             },
             .render => {
@@ -3289,11 +3281,9 @@ const PrefetchPlan = union(enum) {
 pub const TwoTrips = enum {
     /// A `for` loop: how many queries it makes is known when it runs.
     loop,
-    /// A query whose SQL is not one SELECT in double quotes, its first
-    /// argument: in a sidecar, a template or a string in single quotes,
-    /// which `sql_literal_check` lets through and this does not read
-    /// (SQL built up in a variable is refused there); in a Zig handler,
-    /// its project's constant.
+    /// A query whose SQL is not one SELECT written out as its first
+    /// argument, which `annotation_sql.calls_check` refuses as well
+    /// (`sql_not_literal`, `prefetch_sql_not_select`).
     sql_built,
     /// More queries than the server runs ahead of a handler.
     queries_many,
@@ -3313,8 +3303,8 @@ pub const TwoTrips = enum {
     pub fn reason(two_trips: TwoTrips) []const u8 {
         return switch (two_trips) {
             .loop => "a loop (`for`): how many queries it makes is known only when it runs",
-            .sql_built => "a query's SQL is not one SELECT in double quotes, the SQL the " ++
-                "build reads",
+            .sql_built => "a query's SQL is not one SELECT written out, the SQL the build " ++
+                "reads",
             .queries_many => std.fmt.comptimePrint(
                 "more than {d} queries, the most the server runs ahead of a handler",
                 .{max_prefetch_queries},
@@ -3328,13 +3318,11 @@ pub const TwoTrips = enum {
     }
 };
 
-/// Decide between them from a prefetch function's body. `found_sql` is
-/// whether the body has an SQL string literal.
+/// Decide between them from a sidecar's prefetch function's body.
 ///
-/// A body that calls the database with no SQL literal (the SQL is a
-/// template, or built up in a variable) is two trips. It used to be
-/// taken for a prefetch with no queries: the server ran none and the
-/// handler was given no rows.
+/// A body that calls the database with SQL the build does not read is
+/// two trips. It used to be taken for a prefetch with no queries: the
+/// server ran none and the handler was given no rows.
 ///
 /// Comments are not code: the body is read with each comment replaced
 /// by a space (`comments_blank`), so that a comment cannot change how a
@@ -3345,26 +3333,20 @@ pub fn prefetch_plan(
     body_source: []const u8,
     /// The body is an arrow's object literal (`prefetch_reading`).
     literal_body: bool,
-    quote: u8,
     line_comment: []const u8,
-    found_sql: bool,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !PrefetchPlan {
     const body = try comments_blank(allocator, body_source, line_comment);
     assert(body.len == body_source.len);
-    if (found_sql) {
-        return extract_prefetch_queries(
-            allocator,
-            body,
-            literal_body,
-            quote,
-            param_hints,
-            hint_count,
-        );
-    }
-    if (find_db_query_call(body, 0) != null) return .{ .two_trips = .sql_built };
-    return .{ .one_trip = &.{} };
+    return extract_prefetch_queries(
+        allocator,
+        body,
+        literal_body,
+        line_comment,
+        param_hints,
+        hint_count,
+    );
 }
 
 /// A copy of `body` with every comment (`line_comment` to the end of
@@ -3406,15 +3388,16 @@ fn comments_blank(
 }
 
 /// Extract prefetch queries from a function body, comments blanked.
-/// Scans for `db.query(` and `db.queryAll(` calls, extracts the SQL
-/// string and parameter expressions. Two trips, with the reason, if
-/// extraction fails (dynamic SQL, unrecognized param pattern,
-/// loop-based queries).
+/// Scans for `db.query(` and `db.queryAll(` calls, reads the SQL of
+/// each as the SDK sends it (`annotation_sql.literal_read`: any quote,
+/// escapes decoded) and its parameter expressions. Two trips, with the
+/// reason, if extraction fails (SQL not written out, a statement that
+/// is not a SELECT, an unrecognized parameter, loop-based queries).
 fn extract_prefetch_queries(
     allocator: std.mem.Allocator,
     body: []const u8,
     literal_body: bool,
-    quote: u8,
+    line_comment: []const u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !PrefetchPlan {
@@ -3438,23 +3421,15 @@ fn extract_prefetch_queries(
 
         if (query_count >= max_prefetch_queries) return .{ .two_trips = .queries_many };
 
-        // Extract SQL string — the first quoted argument.
-        const sql_start = std.mem.indexOfScalarPos(u8, body, pos, quote) orelse
+        // The SQL: the call's first argument, one literal.
+        var buffer: [sql_calls.text_max]u8 = undefined;
+        const sql_start = sql_calls.space_skip(body, pos, body.len, line_comment);
+        const literal = sql_calls.literal_read(body, sql_start, body.len, &buffer) catch
             return .{ .two_trips = .sql_built };
-        var sql_end = sql_start + 1;
-        while (sql_end < body.len) : (sql_end += 1) {
-            if (body[sql_end] == '\\') {
-                sql_end += 1;
-                continue;
-            }
-            if (body[sql_end] == quote) break;
+        if (sql_calls.statement_read(literal.text).verb != .select) {
+            return .{ .two_trips = .sql_built };
         }
-        if (sql_end >= body.len) return .{ .two_trips = .sql_built };
-
-        const sql = body[sql_start + 1 .. sql_end];
-        if (!sql_starts_with_select(sql)) return .{ .two_trips = .sql_built };
-
-        pos = sql_end + 1;
+        pos = literal.span.end;
 
         // Extract params — everything between the SQL closing quote and the
         // closing ) of the db.query() call. Skip the comma after the SQL string.
@@ -3462,14 +3437,13 @@ fn extract_prefetch_queries(
             allocator,
             body,
             pos,
-            quote,
             param_hints,
             hint_count,
         ) orelse return .{ .two_trips = .parameter };
         pos = params.end_pos;
 
         queries[query_count] = .{
-            .sql = sql,
+            .sql = try allocator.dupe(u8, literal.text),
             .mode = query_call.mode,
             .params = params.specs,
             .key = "", // filled in by extract_return_keys
@@ -3521,7 +3495,6 @@ fn extract_param_specs(
     allocator: std.mem.Allocator,
     body: []const u8,
     start: usize,
-    quote: u8,
     param_hints: [max_annotation_param_hints]?ParamHint,
     hint_count: u8,
 ) !?ExtractedParams {
@@ -3533,13 +3506,10 @@ fn extract_param_specs(
     var depth: u32 = 1;
     const call_end = blk: {
         var p = pos;
-        while (p < body.len) : (p += 1) {
-            if (body[p] == quote) {
-                // Skip string literals.
-                p += 1;
-                while (p < body.len and body[p] != quote) : (p += 1) {
-                    if (body[p] == '\\') p += 1;
-                }
+        while (p < body.len) {
+            if (body[p] == '"' or body[p] == '\'' or body[p] == '`') {
+                // A string literal is text, whatever brackets it holds.
+                p = skip_string_literal(body, p);
                 continue;
             }
             if (body[p] == '(') depth += 1;
@@ -3547,6 +3517,7 @@ fn extract_param_specs(
                 depth -= 1;
                 if (depth == 0) break :blk p;
             }
+            p += 1;
         }
         return null;
     };
@@ -5395,7 +5366,9 @@ fn emit_prefetch_section(
             assert(ann.prefetch_server_queries.len == ann.prefetch_queries.len);
             for (ann.prefetch_queries, ann.prefetch_server_queries) |q, server_params| {
                 try w.print("            .{{\n", .{});
-                try w.print("                .sql = \"{s}\",\n", .{q.sql});
+                // The SQL as the SDK sends it, written as Zig writes
+                // a string: a template's line breaks, a quote.
+                try w.print("                .sql = \"{}\",\n", .{std.zig.fmtEscapes(q.sql)});
                 try w.print("                .mode = .{s},\n", .{@tagName(q.mode)});
 
                 // Params, as the server takes them from the request. As

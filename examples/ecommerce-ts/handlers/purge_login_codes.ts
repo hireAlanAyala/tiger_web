@@ -22,7 +22,10 @@ import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerw
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     expired: db.queryAll(
-      "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
+      `SELECT email FROM login_codes
+       WHERE expires_at < ?1
+       ORDER BY expires_at, email
+       LIMIT 16`,
       ctx.now,
     ),
   };

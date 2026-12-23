@@ -158,10 +158,12 @@ saved, and the failure's record names the write, the count it said and
 the count it found.
 
 The SQL of a write, as of a query, is written out at the call: one
-string, or one template with no `${...}`, its values in parameters
-(`?1`). A constant, strings joined with `+` or a template with `${...}`
-is refused (`sql_not_literal`). SQL in double quotes is also checked
-against the schema.
+string in any quotes, or one template with no `${...}`, its values in
+parameters (`?1`). A constant, strings joined with `+` or a template
+with `${...}` is refused (`sql_not_literal`). The build reads it as
+JavaScript does, escapes and line breaks included, and checks it: a
+`prefetch` reads (`SELECT`, or `WITH ... SELECT`), a `handle` writes,
+and neither names a table of the framework's.
 
 Use a status, not an assertion, for anything a user can cause: an
 assertion gives them the failure page, which says trying again will not

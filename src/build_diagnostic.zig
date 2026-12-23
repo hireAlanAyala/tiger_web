@@ -687,6 +687,7 @@ pub const Kind = enum(u8) {
     handle_sql_not_write,
     sql_names_reserved_table,
     sql_not_literal,
+    sql_too_long,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -1687,6 +1688,8 @@ const texts_phase_code = .{
     ),
 };
 
+const sql_max_text = std.fmt.comptimePrint("{d}", .{protocol.sql_max});
+
 const sql_preview_why = "the build holds each phase to its side of the database: a " ++
     "prefetch reads, a handle writes";
 
@@ -1721,12 +1724,20 @@ const texts_sql = .{
     .sql_not_literal = error_text(
         "SQL is not written out where it is run",
         "not written out here",
-        "the build checks a phase's SQL against the schema, and the server runs a " ++
-            "prefetch's queries itself, only by reading the SQL at the call; a constant, " ++
-            "strings joined with `+` or a template with `${}` hide it from both",
-        "write the SQL at the call, as one string, in backticks when it spans lines; " ++
-            "a value is a parameter: " ++
+        "the build checks a phase's SQL, and the server runs a prefetch's queries " ++
+            "itself, only by reading the SQL at the call; a constant, strings joined " ++
+            "with `+` or a template with `${}` hide it from both",
+        "write the SQL at the call, as one string in any quotes, in backticks when it " ++
+            "spans lines; a value is a parameter: " ++
             "`db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id)`",
+    ),
+    .sql_too_long = error_text(
+        "SQL is longer than the server runs",
+        "over " ++ sql_max_text ++ " bytes",
+        "the server runs a statement of at most " ++ sql_max_text ++ " bytes, and " ++
+            "refuses a longer one when it is run",
+        "write a shorter statement: a list of values is one parameter, " ++
+            "`WHERE id IN (SELECT value FROM json_each(?1))`",
     ),
 };
 

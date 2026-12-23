@@ -951,6 +951,14 @@ fn example_code_b(kind: Kind) ?Example {
             .at = "statements.paid",
             .in = "[handle] .place_order",
         },
+        .sql_too_long => .{
+            .path = ts,
+            .source = prefetch ++ "  return { order: db.query(`SELECT * FROM orders WHERE " ++
+                "id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 ...`) };\n",
+            .at = "`SELECT * FROM orders WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, " ++
+                "?11, ?12, ?13, ?14 ...`",
+            .in = "[prefetch] .get_order",
+        },
         else => null,
     };
 }

@@ -18,7 +18,14 @@ export function route(req: RouteRequest): RouteResult | null {
 // [prefetch] .list_products
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    products: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') ORDER BY id LIMIT 50", ctx.data.query),
+    products: db.queryAll(
+      `SELECT id, name, description, price_cents, inventory, version, active
+       FROM products
+       WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%')
+       ORDER BY id
+       LIMIT 50`,
+      ctx.data.query,
+    ),
   };
 }
 

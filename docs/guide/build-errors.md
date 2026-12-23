@@ -2149,6 +2149,23 @@ error[sql_not_literal]: SQL is not written out where it is run
   |              ^^^^^^^^^^^^^^^ not written out here
   |
   = in: [handle] .place_order
-  = why: the build checks a phase's SQL against the schema, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
-  = help: write the SQL at the call, as one string, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
+  = why: the build checks a phase's SQL, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
+  = help: write the SQL at the call, as one string in any quotes, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
+```
+
+## `sql_too_long`
+
+SQL is longer than the server runs.
+
+```
+error[sql_too_long]: SQL is longer than the server runs
+ --> src/orders.ts:3:28
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query(`SELECT * FROM orders WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 ...`) };
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ over 4096 bytes
+  |
+  = in: [prefetch] .get_order
+  = why: the server runs a statement of at most 4096 bytes, and refuses a longer one when it is run
+  = help: write a shorter statement: a list of values is one parameter, `WHERE id IN (SELECT value FROM json_each(?1))`
 ```

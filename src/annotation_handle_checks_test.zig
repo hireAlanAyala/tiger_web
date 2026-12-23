@@ -10,6 +10,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const handle_checks = @import("annotation_handle_checks.zig");
+const sql = @import("annotation_sql.zig");
 const build_diagnostic = @import("build_diagnostic.zig");
 
 const Diagnostics = build_diagnostic.List;
@@ -381,7 +382,7 @@ fn test_rows_refused(content: []const u8, expected: []const TestRefusal) !void {
     var handle = try TestHandle.init_checked(content, true);
     defer handle.deinit();
 
-    var wanted: [8]Expected = undefined;
+    var wanted: [16]Expected = undefined;
     assert(expected.len <= wanted.len);
     for (expected, 0..) |refusal, index| {
         wanted[index] = .{
@@ -408,15 +409,23 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
         \\  ctx.write(["UPDATE stock SET n = n - 1 WHERE id = ?1", ctx.id]).expectRows(0);
         \\  db.execute("insert into t (id) values (?1) on conflict (id) do nothing", ctx.id)
         \\    .expectRows(4294967295);
+        \\  db.execute('INSERT INTO t (id) VALUES (?1) ON CONFLICT DO NOTHING', ctx.id)
+        \\    .expectRows("any");
         \\  return "ok";
         \\
     ), &.{});
     // Not a write that can miss: a plain INSERT, `ON CONFLICT` inside a
-    // string of the SQL, an `INSERT OR IGNORE` (the plan names upserts
-    // by `ON CONFLICT`), a dispatch; SQL not written out is refused
-    // for that, not here.
+    // string or a comment of the SQL, in any quote, an `INSERT OR
+    // IGNORE` (the plan names upserts by `ON CONFLICT`), a dispatch; SQL
+    // not written out is refused for that, not here.
     try test_rows_refused(test_wrap(
         \\  db.execute("INSERT INTO t (id, note) VALUES (?1, 'on conflict')", ctx.id);
+        \\  db.execute('INSERT INTO t (id) VALUES (?1) -- on conflict', ctx.id);
+        \\  db.execute(`INSERT INTO t
+        \\    DEFAULT VALUES`);
+        \\  db.execute("INSERT OR FAIL INTO t (id) VALUES (?1)", ctx.id);
+        \\  ctx.write(['INSERT OR ABORT INTO t (id) VALUES (\'a\')']);
+        \\  db.execute("INSERT OR ROLLBACK INTO t (id) VALUES ((SELECT max(id) FROM t))");
         \\  db.execute("INSERT OR IGNORE INTO t (id) VALUES (?1)", ctx.id);
         \\  worker.update_all(ctx.id, {});
         \\  db.execute(sql, ctx.id);
@@ -436,6 +445,11 @@ test "rows: unsaid, refused at the call; a count not written out, at the count" 
         \\  db.execute("UPDATE a SET b = 3").expectRows(4294967296);
         \\  db.execute("UPDATE a SET b = 4").expectRows("all");
         \\  db.execute("UPDATE a SET b = 5").expectRow(1);
+        \\  db.execute('UPDATE a SET b = \'6\'');
+        \\  db.execute(`
+        \\    DELETE FROM a`);
+        \\  db.execute("WITH gone AS (SELECT 1) DELETE FROM t WHERE id IN gone");
+        \\  db.execute("\x55PDATE a SET b = 7");
         \\  return "ok";
         \\
     ), &.{
@@ -447,6 +461,10 @@ test "rows: unsaid, refused at the call; a count not written out, at the count" 
         .{ .kind = .write_rows_unstated, .line = 8, .column = 47 },
         .{ .kind = .write_rows_unstated, .line = 9, .column = 47 },
         .{ .kind = .write_rows_unstated, .line = 10, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 11, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 12, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 14, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 15, .column = 3 },
     });
 }
 
@@ -477,7 +495,7 @@ fn test_sql_refused(content: []const u8, expected: []const TestRefusal) !void {
     var checked: u32 = 0;
     for (annotations.items) |ann| {
         if (ann.phase != .prefetch and ann.phase != .execute) continue;
-        handle_checks.sql_literal_check(&diagnostics, ann, content, "//");
+        sql.calls_check(&diagnostics, ann, content, "//");
         checked += 1;
     }
     assert(checked > 0);
@@ -566,4 +584,45 @@ test "sql: a constant, a join, a template with ${}, a tag or a call is refused a
         .{ .kind = .sql_not_literal, .line = 17, .column = 14 },
         .{ .kind = .sql_not_literal, .line = 18, .column = 14 },
     });
+}
+
+test "sql: read in any quote, escapes decoded, against what its phase may run" {
+    try test_sql_refused(
+        \\// [prefetch] .t
+        \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+        \\  return {
+        \\    a: db.query('DELETE FROM t'),
+        \\    b: db.query(`WITH x AS (SELECT 1) SELECT * FROM x`),
+        \\    c: db.query("\x53ELECT 1"),
+        \\    d: db.query(`REPLACE INTO t VALUES (1)`),
+        \\    e: db.query('SELECT * FROM tiger_web_log'),
+        \\  };
+        \\}
+        \\
+        \\// [handle] .t
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  db.execute('SELECT 1');
+        \\  db.execute(`REPLACE INTO t VALUES (1)`);
+        \\  db.execute("WITH x AS (SELECT 1) DELETE FROM t").expectRows("any");
+        \\  db.execute("PRAGMA journal_mode = OFF");
+        \\  return "ok";
+        \\}
+        \\
+    , &.{
+        .{ .kind = .prefetch_sql_not_select, .line = 4, .column = 18 },
+        .{ .kind = .prefetch_sql_not_select, .line = 7, .column = 18 },
+        .{ .kind = .sql_names_reserved_table, .line = 8, .column = 18 },
+        .{ .kind = .handle_sql_not_write, .line = 14, .column = 15 },
+        .{ .kind = .handle_sql_not_write, .line = 17, .column = 15 },
+    });
+}
+
+test "sql: a value longer than the server runs is refused at its argument" {
+    const longest = "SELECT 1" ++ " " ** (sql.text_max - "SELECT 1".len);
+    try test_sql_refused(
+        "// [prefetch] .t\nexport function prefetch(ctx: PrefetchContext, db: PrefetchDb) {\n" ++
+            "  return {\n    a: db.query('" ++ longest ++ "'),\n" ++
+            "    b: db.query(`" ++ longest ++ " `),\n  };\n}\n",
+        &.{.{ .kind = .sql_too_long, .line = 5, .column = 17 }},
+    );
 }

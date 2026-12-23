@@ -427,7 +427,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
         .{ .queries = &.{} }, // .create_item — no prefetch
         .{ .queries = &.{
             .{
-                .sql = "SELECT email FROM login_codes WHERE expires_at < ?1 ORDER BY expires_at, email LIMIT 16",
+                .sql = "SELECT email FROM login_codes\n       WHERE expires_at < ?1\n       ORDER BY expires_at, email\n       LIMIT 16",
                 .mode = .query_all,
                 .params = &.{.{ .source = .now, .field = "", .int_val = 0 }},
                 .key = "expired",
@@ -737,4 +737,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x27a366c4b25bf7cdd3075b25b83d5f67;
+pub const build_digest: u128 = 0x2a7d98850bd59e569b34f5349c5f8a36;

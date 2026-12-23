@@ -141,7 +141,9 @@ const find_item_source =
 ;
 
 /// Two queries the server reads from the source and runs itself (one
-/// round trip), each held in a name before it is returned.
+/// round trip), each held in a name before it is returned. Their SQL is
+/// written in single quotes, with an escaped quote, and in a template
+/// over lines: the build reads each as the SDK sends it.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
@@ -154,8 +156,11 @@ const count_items_source =
     \\
     \\// [prefetch] .count_items
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
-    \\  const first = db.query("SELECT name FROM items ORDER BY name LIMIT ?1", 1);
-    \\  const names = db.queryAll("SELECT name FROM items ORDER BY name LIMIT ?1", 50);
+    \\  const first = db.query('SELECT name FROM items WHERE name <> \'\' \
+    \\ORDER BY name LIMIT ?1', 1);
+    \\  const names = db.queryAll(`SELECT name
+    \\    FROM items -- every one
+    \\    ORDER BY name LIMIT ?1`, 50);
     \\  return { first, names };
     \\}
     \\
@@ -1782,14 +1787,27 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
         try created.expect_ok();
     }
 
-    // One trip: the server reads both queries from the source and runs
-    // them before the sidecar is called.
+    // One trip: the server reads both queries from the source, in
+    // single quotes and in a template, and runs them before the sidecar
+    // is called, as the SDK would have sent them.
     const generated = try std.fs.cwd().readFileAlloc(
         shell.arena.allocator(),
         try shell.fmt("{s}/tigerweb/project.generated.zig", .{project}),
         1024 * 1024,
     );
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_items") == null);
+    // Decoded: the escaped quotes and the line continuation, and the
+    // template's line breaks, written as Zig writes them.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        generated,
+        "\"SELECT name FROM items WHERE name <> '' ORDER BY name LIMIT ?1\"",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        generated,
+        "\"SELECT name\\n    FROM items -- every one\\n    ORDER BY name LIMIT ?1\"",
+    ) != null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "null, // .count_named") != null);
     const all = try dev.request(.GET, "/count", null);
     try all.expect_ok();

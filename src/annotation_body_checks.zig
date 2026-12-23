@@ -30,6 +30,7 @@ const LanguageAdapter = scanner.LanguageAdapter;
 const PrefetchQuery = scanner.PrefetchQuery;
 const find_adapter = scanner.find_adapter;
 const diagnostic = @import("build_diagnostic.zig");
+const sql = @import("annotation_sql.zig");
 const Diagnostics = diagnostic.List;
 const Span = diagnostic.Span;
 
@@ -1605,6 +1606,7 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
 /// How a worker's read's SQL departs from what a read may be.
 pub const WorkerReadError = error{
     SqlNotLiteral,
+    SqlTooLong,
     SqlNotSelect,
 };
 
@@ -1668,6 +1670,7 @@ pub fn worker_reads_check(
             const argument = worker_read_argument(body, open, line_comment);
             const kind: diagnostic.Kind = switch (err) {
                 error.SqlNotLiteral => .worker_sql_not_literal,
+                error.SqlTooLong => .sql_too_long,
                 error.SqlNotSelect => .worker_sql_not_select,
             };
             const span = at.span(body_start, argument.start, argument.end);
@@ -1753,22 +1756,24 @@ fn worker_db_named(header: []const u8, line_comment: []const u8) bool {
     }
 }
 
-/// The first argument of the call whose `(` is at `open`.
+/// The first argument of the call whose `(` is at `open`: one literal,
+/// in any quote, read as the SDK sends it (`annotation_sql.literal_read`),
+/// that is a SELECT.
 fn worker_read_sql(body: []const u8, open: usize, line_comment: []const u8) WorkerReadError!void {
     assert(open < body.len);
     assert(body[open] == '(');
     const start = skip_space_and_comments(body, open + 1, line_comment);
-    if (start == body.len) return error.SqlNotLiteral;
-    const quote = body[start];
-    if (quote != '"' and quote != '\'') return error.SqlNotLiteral;
-    const end = skip_string_literal(body, start);
-    assert(end > start);
-    // An unclosed string runs to the end of its line.
-    if (end - start < 2 or body[end - 1] != quote) return error.SqlNotLiteral;
-    const after = skip_space_and_comments(body, end, line_comment);
+    var buffer: [sql.text_max]u8 = undefined;
+    const literal = sql.literal_read(body, start, body.len, &buffer) catch |err| switch (err) {
+        error.TooLong => return error.SqlTooLong,
+        error.NotLiteral, error.Unclosed, error.Substitution, error.Escape => {
+            return error.SqlNotLiteral;
+        },
+    };
+    const after = skip_space_and_comments(body, literal.span.end, line_comment);
     if (after == body.len) return error.SqlNotLiteral;
     if (body[after] != ',' and body[after] != ')') return error.SqlNotLiteral;
-    if (!scanner.sql_starts_with_select(body[start + 1 .. end - 1])) return error.SqlNotSelect;
+    if (sql.statement_read(literal.text).verb != .select) return error.SqlNotSelect;
 }
 
 /// The operations the workers name: each worker's `// failed`, and each
