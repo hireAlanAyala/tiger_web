@@ -280,7 +280,10 @@ pub const SimSidecar = struct {
     route_search: bool,
 
     /// When set, a route_prefetch RESULT (not a search's) returns
-    /// these bytes as the body `route` built, in place of the request's.
+    /// these bytes as the data `route` built. Unset, the simulated
+    /// `route` returns the request's body as its data, as a route that
+    /// writes `data: JSON.parse(req.body)` does: its choice, not the
+    /// framework's (a route that returns no data gives `{}`).
     route_body: ?[]const u8,
 
     /// When set, a route_prefetch RESULT names this operation in place

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .transfer_inventory
 // match POST /products/:id/transfer-inventory/:sub_id
@@ -8,15 +8,15 @@ export function route(req: RouteRequest): RouteResult | null {
   if (!Number.isSafeInteger(quantity) || quantity <= 0) return null;
   return {
     id: req.params.id,
-    body: { target_id: req.params.sub_id, quantity },
+    data: { target_id: req.params.sub_id, quantity },
   };
 }
 
 // [prefetch] .transfer_inventory
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    source: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", msg.id),
-    target: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", msg.body.target_id),
+    source: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", ctx.id),
+    target: db.query("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1", ctx.data.target_id),
   };
 }
 
@@ -26,7 +26,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const target = ctx.prefetched.target;
   if (!source || !target) return "not_found";
   if (!source.active || !target.active) return "not_found";
-  const qty = ctx.body.quantity as number;
+  const qty = ctx.data.quantity as number;
   // What a user can cause is answered here, from the row prefetched:
   // the source has too little.
   if (source.inventory < qty) return "insufficient_inventory";
@@ -42,7 +42,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   );
   db.execute(
     "UPDATE products SET inventory = inventory + ?2, version = version + 1 WHERE id = ?1",
-    ctx.body.target_id, qty,
+    ctx.data.target_id, qty,
   );
   return "ok";
 }

@@ -36,8 +36,8 @@ pub fn RouteType(comptime Operation: type) type {
 /// Where the server takes a query parameter from in the request,
 /// before the handler's route function has run. `id` is the path's
 /// `:id`; `field` names a path parameter or a body field. `now` is the
-/// operation's time, `msg.now`, and `visitor` and `user` are who is
-/// asking, `msg.visitor` and `msg.user` (`protocol.operation_context_size`):
+/// operation's time, `ctx.now`, and `visitor` and `user` are who is
+/// asking, `ctx.visitor` and `ctx.user` (`protocol.operation_context_size`):
 /// the server fixed them before it runs the queries and sends the same
 /// values in the CALL, so they are known exactly, not predicted. A user
 /// of nobody is NULL.

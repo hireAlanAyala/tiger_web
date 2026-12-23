@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // [route] .search_products
@@ -8,12 +8,12 @@ export function route(req: RouteRequest): RouteResult | null {
   // q is extracted by the framework from // query annotation into req.params.
   const q = req.params.q || "";
   if (q.length === 0) return null;
-  return { id: "0".repeat(32), body: { query: q } };
+  return { id: "0".repeat(32), data: { query: q } };
 }
 
 // [prefetch] .search_products
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const q = String(msg.body.query || "");
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  const q = String(ctx.data.query || "");
   return {
     results: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 AND name LIKE ?1 ORDER BY id LIMIT 50", `%${q}%`),
   };

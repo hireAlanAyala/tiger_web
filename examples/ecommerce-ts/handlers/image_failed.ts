@@ -3,19 +3,19 @@
 // was dispatched for; an edit gives it another try.
 
 import type {
-  PrefetchMessage, PrefetchDb, HandleContext, WriteDb, WorkerFailure,
+  PrefetchContext, PrefetchDb, HandleContext, WriteDb, WorkerFailure,
 } from "tigerweb-node";
 
 // [prefetch] .image_failed
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    product: db.query("SELECT image_status, image_url FROM products WHERE id = ?1", msg.id),
+    product: db.query("SELECT image_status, image_url FROM products WHERE id = ?1", ctx.id),
   };
 }
 
 // [handle] .image_failed
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  const failure = ctx.body as WorkerFailure<{ url: string }>;
+  const failure = ctx.data as WorkerFailure<{ url: string }>;
   const product = ctx.prefetched.product;
   if (!product) return "not_found";
   if (product.image_status !== "processing") return "ignored";

@@ -109,8 +109,8 @@ for (const [form, reach, why] of sources) {
 // --- Named in the phase's own words, as the build names them ---------------
 check("route: `req.now`", refusedIn("route", () => Date.now())?.message ===
   "uses `Date.now()`, which reads the machine's clock: use `req.now`, the operation's time");
-check("prefetch: `msg.random`", refusedIn("prefetch", () => Math.random())?.message ===
-  "uses `Math.random()`, which is not the operation's randomness: use `msg.random`");
+check("prefetch: `ctx.random`", refusedIn("prefetch", () => Math.random())?.message ===
+  "uses `Math.random()`, which is not the operation's randomness: use `ctx.random`");
 check("render: `ctx.now`",
   refusedIn("render", () => new Date())?.message?.includes("`ctx.now`") === true);
 

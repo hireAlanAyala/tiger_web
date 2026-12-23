@@ -165,11 +165,11 @@ pub const PrefetchQuery = struct {
 };
 
 const ParamSpec = struct {
-    /// `now` is `msg.now`, the operation's time, used as it is: no
-    /// arithmetic on it (`msg.now - 1000` is not read, and the
+    /// `now` is `ctx.now`, the operation's time, used as it is: no
+    /// arithmetic on it (`ctx.now - 1000` is not read, and the
     /// operation takes two round trips, where the sidecar runs the
     /// prefetch and the arithmetic is the handler's own). `visitor`
-    /// and `user` are `msg.visitor` and `msg.user`, who is asking, used
+    /// and `user` are `ctx.visitor` and `ctx.user`, who is asking, used
     /// as they are, in the same way.
     source: enum { id, body_field, literal_int, body_json_array, now, visitor, user },
     field: []const u8, // body field name when source = .body_field or .body_json_array
@@ -2231,6 +2231,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 var declared_ok = adapter.runtime == .sidecar;
                 const reading = annotation_binding.prefetch_reading(function, content);
                 if (adapter.runtime == .sidecar) {
+                    if (body_checks.prefetch_parameter_misnamed(reading.header)) |misnamed| {
+                        const header = Span.of(content, reading.header);
+                        diagnostics.add(diagnostic.make(.prefetch_parameters, ann.file_index, .{
+                            .start = header.start + @as(u32, @intCast(misnamed.start)),
+                            .end = header.start + @as(u32, @intCast(misnamed.end)),
+                        }, .{ .annotation = ann.span }));
+                        declared_ok = false;
+                    }
                     const declared_read = prefetch_declared(
                         reading.header,
                         reading.body,
@@ -2350,6 +2358,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // the queries are extracted, above.
     cron_prefetch_check(&diagnostics, annotations.items);
     live_check(&diagnostics, annotations.items, files.items);
+    route_body_returned_check(&diagnostics, annotations.items, files.items);
     // The body limit the project file is written with, against its
     // workers. A scan that writes no project file is given no limit.
     if (project_zig_path != null) {
@@ -2715,8 +2724,8 @@ fn sql_identifier_char(char: u8) bool {
 //
 // To answer in one round trip the server runs a sidecar operation's
 // prefetch queries before the handler's `route` has run. The queries'
-// parameters are written in terms of what `route` returns (`msg.id`,
-// `msg.body.field`), so the server needs to know where `route` takes
+// parameters are written in terms of what `route` returns (`ctx.id`,
+// `ctx.data.field`), so the server needs to know where `route` takes
 // those from in the request. The scanner reads that off the route
 // function's source, for the shapes below and no others.
 //
@@ -2754,9 +2763,12 @@ pub const RouteTrace = struct {
 
     const Body = union(enum) {
         unknown,
-        /// `route` returned no body: the handler sees the request's own.
+        /// The handler sees the request's body: a handler language the
+        /// scanner does not follow, whose server reads the body itself
+        /// (`request_shaped`). A followed `route` that returns no
+        /// `data` gives `{}`: no fields.
         request,
-        /// `route` built the body, field by field.
+        /// `route` built its `data`, field by field.
         fields: []const Field,
     };
     const Field = struct { name: []const u8, value: RouteValue };
@@ -2794,7 +2806,7 @@ pub const ServerParam = union(enum) {
     /// The operation's time: not the request's, and not `route`'s to
     /// change, so whatever `route` does it is known.
     now,
-    /// Who is asking (`msg.visitor`, `msg.user`): the server's, from
+    /// Who is asking (`ctx.visitor`, `ctx.user`): the server's, from
     /// the cookie, and not `route`'s to change, as the time.
     visitor,
     user,
@@ -2855,7 +2867,7 @@ pub fn server_queries(
 /// braces, `request_name` its parameter, `path_params` the names in
 /// its pattern.
 ///
-/// Followed: one `return { id, body: { ... } }` (any other return must
+/// Followed: one `return { id, data: { ... } }` (any other return must
 /// be `null`), whose values are `req.params.name`, `"0".repeat(32)`,
 /// `parsed.field`, `String(parsed.field || "")`,
 /// `String(parsed.field || "0".repeat(32))`, or a `const` bound to one
@@ -2875,13 +2887,15 @@ pub fn route_trace_ts(
     };
     const object = follow.returned_object() orelse return RouteTrace.unknown;
 
-    var trace: RouteTrace = .{ .id = .zero_id, .body = .request };
+    // No `data` returned: the handlers' `ctx.data` is `{}`, never the
+    // request's body, so no field of it comes from the request.
+    var trace: RouteTrace = .{ .id = .zero_id, .body = .{ .fields = &.{} } };
     var entries = JsEntryIterator{ .text = object };
     while (entries.next()) |entry| {
         const property = js_property(entry) orelse return RouteTrace.unknown;
         if (std.mem.eql(u8, property.key, "id")) {
             trace.id = follow.value(property.value, 0);
-        } else if (std.mem.eql(u8, property.key, "body")) {
+        } else if (std.mem.eql(u8, property.key, "data")) {
             trace.body = follow.body_fields(allocator, property.value);
         }
         // `params` and anything else do not reach a query parameter.
@@ -3148,6 +3162,48 @@ fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 }
     return .{ .key = key, .value = entry[colon + 1 ..] };
 }
 
+/// A sidecar route that returns `body`, the key's name before `data`:
+/// refused at the key, in each object literal a `return` of the
+/// function gives (the SDK refuses it, and any key it does not read,
+/// when the route runs). A key in a spread or a built object is the
+/// SDK's to see.
+pub fn route_body_returned_check(
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) void {
+    for (annotations) |ann| {
+        if (ann.phase != .translate) continue;
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        if (adapter.runtime != .sidecar) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped, .refused => continue,
+        };
+        const content = files[ann.file_index].content;
+        const body = function.body.text(content);
+        var tokens = CodeTokenIterator{ .body = body, .line_comment = adapter.comment_prefix };
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, body[token.start..token.end], "return")) continue;
+            const rest = std.mem.trimLeft(u8, body[token.end..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "{")) continue;
+            const open = body.len - rest.len;
+            const close = js_bracket_end(body, open) orelse continue;
+            var entries = JsEntryIterator{ .text = body[open + 1 .. close] };
+            while (entries.next()) |entry| {
+                const property = js_property(entry) orelse continue;
+                if (!std.mem.eql(u8, property.key, "body")) continue;
+                diagnostics.add(diagnostic.make(
+                    .route_returns_body,
+                    ann.file_index,
+                    Span.of(content, property.key),
+                    .{ .annotation = ann.span },
+                ));
+            }
+        }
+    }
+}
+
 /// The name a route function gives its request parameter: the first
 /// identifier after the first `(` of its header (`Function.header`).
 pub fn route_request_name(header: []const u8) ?[]const u8 {
@@ -3261,8 +3317,8 @@ pub const TwoTrips = enum {
                 "more than {d} queries, the most the server runs ahead of a handler",
                 .{max_prefetch_queries},
             ),
-            .parameter => "a parameter that is not msg.id, msg.body.<field>, msg.now, " ++
-                "msg.visitor, msg.user or a number, as it is",
+            .parameter => "a parameter that is not ctx.id, ctx.data.<field>, ctx.now, " ++
+                "ctx.visitor, ctx.user or a number, as it is",
             .returned_object => "the object it returns could not be read",
             .route => "a parameter comes from `route` in a way the build does not follow",
             .keys => "the names it returns its queries under are not the ones the build read",
@@ -3457,7 +3513,7 @@ const ExtractedParams = struct {
 };
 
 /// Extract parameter specs after the SQL string in a db.query() call.
-/// Parses: `, msg.id`, `, msg.body.field`, `, 50`, etc.
+/// Parses: `, ctx.id`, `, ctx.data.field`, `, 50`, etc.
 /// Returns null if any param is unrecognized.
 fn extract_param_specs(
     allocator: std.mem.Allocator,
@@ -3505,16 +3561,16 @@ fn extract_param_specs(
         if (param.len == 0) continue;
         if (count >= max_prefetch_params) return null;
 
-        if (std.mem.eql(u8, param, "msg.id")) {
+        if (std.mem.eql(u8, param, "ctx.id")) {
             specs[count] = .{ .source = .id, .field = "", .int_val = 0 };
-        } else if (std.mem.eql(u8, param, "msg.now")) {
+        } else if (std.mem.eql(u8, param, "ctx.now")) {
             specs[count] = .{ .source = .now, .field = "", .int_val = 0 };
-        } else if (std.mem.eql(u8, param, "msg.visitor")) {
+        } else if (std.mem.eql(u8, param, "ctx.visitor")) {
             specs[count] = .{ .source = .visitor, .field = "", .int_val = 0 };
-        } else if (std.mem.eql(u8, param, "msg.user")) {
+        } else if (std.mem.eql(u8, param, "ctx.user")) {
             specs[count] = .{ .source = .user, .field = "", .int_val = 0 };
-        } else if (std.mem.startsWith(u8, param, "msg.body.")) {
-            const field = param["msg.body.".len..];
+        } else if (std.mem.startsWith(u8, param, "ctx.data.")) {
+            const field = param["ctx.data.".len..];
             if (field.len == 0) return null;
             specs[count] = .{ .source = .body_field, .field = field, .int_val = 0 };
         } else if (parse_int_literal(param)) |val| {
@@ -3952,7 +4008,7 @@ pub fn cron_check(diagnostics: *Diagnostics, annotations: []const Annotation) vo
 /// A cron's prefetch is run by the server, always: the sidecar is called
 /// once, for the handle. So its queries must be ones the build extracted
 /// (`prefetch_plan`, one trip), and each parameter one the server has
-/// with no request: the operation's time, `msg.now` as it is, or a
+/// with no request: the operation's time, `ctx.now` as it is, or a
 /// number. Run after the queries are extracted. Each error is added to
 /// `diagnostics`, at the prefetch's annotation.
 pub fn cron_prefetch_check(diagnostics: *Diagnostics, annotations: []const Annotation) void {
@@ -4913,7 +4969,7 @@ pub fn project_zig_text(
         // handler is its message's on one trip (`src/app.zig`).
         try w.print(
             \\/// `body_max` in `.tigerweb`: the most bytes of a request's body,
-            \\/// and of the body `route` returns.
+            \\/// and of the data `route` returns, as JSON.
             \\pub const request_body_max = {d};
             \\pub const body_max = {d};
             \\

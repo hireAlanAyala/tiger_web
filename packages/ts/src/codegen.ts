@@ -448,7 +448,7 @@ function phasesTable(operations: OperationShape[]): string {
   let out = `
 export interface OperationPhases {
   route?: (req: any) => any | null;
-  prefetch?: (msg: any, db: any) => any;
+  prefetch?: (ctx: any, db: any) => any;
   /** A status, or a status and a session. null: the request's handle
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;

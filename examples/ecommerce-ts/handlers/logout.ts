@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 
 // [route] .logout
 // match POST /logout
@@ -7,7 +7,7 @@ export function route(_req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .logout
-export function prefetch(_msg: PrefetchMessage, _db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {};
 }
 

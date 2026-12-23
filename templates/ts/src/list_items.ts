@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc } from "tigerweb-node";
 
 // [route] .list_items
@@ -8,7 +8,7 @@ export function route(_req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .list_items
-export function prefetch(_msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     items: db.queryAll("SELECT id, name FROM items ORDER BY id LIMIT ?1", 50),
   };

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 import { esc, price, worker } from "tigerweb-node";
 
 // [route] .complete_order
@@ -9,7 +9,7 @@ export function route(req: RouteRequest): RouteResult | null {
   if (result !== "confirmed" && result !== "failed") return null;
   return {
     id: req.params.id,
-    body: {
+    data: {
       result,
       payment_ref: String(parsed.payment_ref || ""),
       email: String(parsed.email || ""),
@@ -22,9 +22,9 @@ export function route(req: RouteRequest): RouteResult | null {
 // told it does not exist, as for an id no order has.
 
 // [prefetch] .complete_order
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", msg.id, msg.visitor, msg.user),
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", ctx.id, ctx.visitor, ctx.user),
   };
 }
 
@@ -35,14 +35,14 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   // TODO: restore inventory if failed, set payment_ref
   db.execute(
     "UPDATE orders SET status = ?2 WHERE id = ?1",
-    ctx.id, ctx.body.result,
+    ctx.id, ctx.data.result,
   );
   // A confirmed order with somewhere to write to gets its email
   // (send_order_email.ts), which is `sending` until the worker's
   // operation records how it went.
-  if (ctx.body.result === "confirmed" && ctx.body.email) {
+  if (ctx.data.result === "confirmed" && ctx.data.email) {
     db.execute("UPDATE orders SET email_status = 'sending' WHERE id = ?1", ctx.id);
-    worker.send_order_email(ctx.id, { email: ctx.body.email });
+    worker.send_order_email(ctx.id, { email: ctx.data.email });
   }
   return "ok";
 }

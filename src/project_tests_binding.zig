@@ -36,7 +36,7 @@ const save_note_source =
     \\export function accept(req: RouteRequest): RouteResult | null {
     \\  const id = String(JSON.parse(req.body || "{}").id || "");
     \\  if (!hex32.test(id)) return null;
-    \\  return { id, body: {} };
+    \\  return { id, data: {} };
     \\}
     \\
     \\// [prefetch] .save_note
@@ -67,7 +67,7 @@ const pair_source =
     \\export function first_accept(req: RouteRequest): RouteResult | null {
     \\  const id = String(JSON.parse(req.body || "{}").id || "");
     \\  if (!hex32.test(id)) return null;
-    \\  return { id, body: {} };
+    \\  return { id, data: {} };
     \\}
     \\
     \\// [prefetch] .pair_first
@@ -89,7 +89,7 @@ const pair_source =
     \\export function second_accept(req: RouteRequest): RouteResult | null {
     \\  const id = String(JSON.parse(req.body || "{}").id || "");
     \\  if (!hex32.test(id)) return null;
-    \\  return { id, body: {} };
+    \\  return { id, data: {} };
     \\}
     \\
     \\// [prefetch] .pair_second
@@ -119,7 +119,7 @@ const split_a_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const id = String(JSON.parse(req.body || "{}").id || "");
     \\  if (!hex32.test(id)) return null;
-    \\  return { id, body: {} };
+    \\  return { id, data: {} };
     \\}
     \\
     \\// [prefetch] .split_item

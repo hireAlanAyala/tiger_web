@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 import { assert, worker } from "tigerweb-node";
 
 // The most products one order holds. A handle makes at most 21 writes,
@@ -36,7 +36,7 @@ export function route(req: RouteRequest): RouteResult | null {
     quantities.set(product_id, total);
   }
   const items = [...quantities].map(([product_id, quantity]) => ({ product_id, quantity }));
-  return { id, body: { items } };
+  return { id, data: { items } };
 }
 
 // The products of an order are one query with a list of ids, not one
@@ -45,8 +45,8 @@ export function route(req: RouteRequest): RouteResult | null {
 // the source and this prefetch is run to learn it (two round trips).
 
 // [prefetch] .create_order
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
-  const items = msg.body.items as Array<{ product_id: string; quantity: number }>;
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+  const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
   const ids = items.map(it => it.product_id);
   const placeholders = ids.map((_, i) => `?${i + 1}`).join(", ");
   return {
@@ -59,7 +59,7 @@ export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
 
 // [handle] .create_order
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  const items = ctx.body.items as Array<{ product_id: string; quantity: number }>;
+  const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
   const products = (ctx.prefetched as any).products as Array<any>;
   if (items.length > order_products_max) return "too_many_products";
 

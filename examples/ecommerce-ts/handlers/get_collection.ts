@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc } from "tigerweb-node";
 
 // [route] .get_collection
@@ -8,9 +8,9 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .get_collection
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", msg.id),
+    collection: db.query("SELECT id, name, active FROM collections WHERE id = ?1", ctx.id),
   };
 }
 

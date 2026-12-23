@@ -18,19 +18,19 @@ Every function of a request is given both:
 
 ```ts
 export function route(req: RouteRequest) { /* req.visitor, req.user */ }
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) { /* msg.visitor, msg.user */ }
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) { /* ctx.visitor, ctx.user */ }
 export function handle(ctx: HandleContext, db: WriteDb) { /* ctx.visitor, ctx.user */ }
 export function render(ctx: RenderContext) { /* ctx.visitor, ctx.user */ }
 ```
 
-A prefetch may pass `msg.visitor` or `msg.user` to a query as they are.
+A prefetch may pass `ctx.visitor` or `ctx.user` to a query as they are.
 A null user is SQL `NULL`, so a query for the user's row finds none:
 
 ```ts
 // [prefetch] .page_load_login
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+    account: db.query("SELECT email FROM users WHERE user_id = ?1", ctx.user),
   };
 }
 ```
@@ -51,7 +51,7 @@ export function handle(ctx: HandleContext, db: WriteDb) {
   const user = ctx.prefetched.user;
   if (user) return { status: "ok", session: { signIn: user.user_id } };
   // The first sign-in makes the account, with this browser's id.
-  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.body.email);
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.data.email);
   return { status: "ok", session: { signIn: ctx.visitor } };
 }
 

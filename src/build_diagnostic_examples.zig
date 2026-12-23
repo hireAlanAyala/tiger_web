@@ -424,7 +424,7 @@ fn example_phases_b(kind: Kind) ?Example {
         },
         .cron_prefetch_needs_request => .{
             .path = ts,
-            .source = "// [prefetch] .purge_carts\nexport function prefetch(msg, db) {\n",
+            .source = "// [prefetch] .purge_carts\nexport function prefetch(ctx, db) {\n",
             .at = "[prefetch] .purge_carts",
             .in = "[prefetch] .purge_carts",
         },
@@ -785,6 +785,13 @@ fn example_code_a(kind: Kind) ?Example {
             .at = "async",
             .in = "[route] .get_order",
         },
+        .route_returns_body => .{
+            .path = ts,
+            .source = "// [route] .get_order\nexport function route(req) {\n" ++
+                "  return { id: req.params.id, body: { tab: req.params.tab } };\n",
+            .at = "body",
+            .in = "[route] .get_order",
+        },
         .handle_async => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport async function handle(ctx, db) {\n",
@@ -838,12 +845,19 @@ fn example_code_a(kind: Kind) ?Example {
 
 fn example_code_b(kind: Kind) ?Example {
     const handle = "// [handle] .place_order\nexport function handle(ctx, db) {\n";
-    const prefetch = "// [prefetch] .get_order\nexport function prefetch(msg, db) {\n";
+    const prefetch = "// [prefetch] .get_order\nexport function prefetch(ctx, db) {\n";
     const render = "// [render] .get_order\nexport function render(ctx) {\n";
     return switch (kind) {
+        .prefetch_parameters => .{
+            .path = ts,
+            .source = "// [prefetch] .get_order\nexport function prefetch(msg, db) {\n" ++
+                "  return { order: db.query(\"SELECT id FROM orders WHERE id = ?1\", msg.id) };\n",
+            .at = "msg",
+            .in = "[prefetch] .get_order",
+        },
         .prefetch_async => .{
             .path = ts,
-            .source = "// [prefetch] .get_order\nexport async function prefetch(msg, db) {\n",
+            .source = "// [prefetch] .get_order\nexport async function prefetch(ctx, db) {\n",
             .at = "async",
             .in = "[prefetch] .get_order",
         },

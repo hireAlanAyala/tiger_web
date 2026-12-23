@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc } from "tigerweb-node";
 
 // [route] .page_load_login
@@ -8,11 +8,11 @@ export function route(_req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .page_load_login
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   // The account of the user signed in on this browser; none (no row)
   // when nobody is.
   return {
-    account: db.query("SELECT email FROM users WHERE user_id = ?1", msg.user),
+    account: db.query("SELECT email FROM users WHERE user_id = ?1", ctx.user),
   };
 }
 

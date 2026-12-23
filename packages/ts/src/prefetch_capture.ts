@@ -53,16 +53,16 @@ class Declared {
   constructor(readonly index: number) {}
 }
 
-type PrefetchFn = (msg: unknown, db: unknown) => unknown;
+type PrefetchFn = (ctx: unknown, db: unknown) => unknown;
 
 const not_async =
   "A prefetch declares what to read and returns it by name " +
   "(`return { order: db.query(...) }`); it is not async and waits for nothing.";
 
-/// Run `prefetch` on `msg` and return the queries it declared, named.
+/// Run `prefetch` on `ctx` and return the queries it declared, named.
 /// `expected` is the build's list for the operation.
 export function capturePrefetch(
-  prefetch: PrefetchFn, msg: unknown, expected: PrefetchKeyInfo[],
+  prefetch: PrefetchFn, ctx: unknown, expected: PrefetchKeyInfo[],
 ): PrefetchCapture {
   const queries: CapturedQuery[] = [];
   let open = true;
@@ -93,7 +93,7 @@ export function capturePrefetch(
     // With the clock, randomness, the outside and waiting withheld
     // (ambient.ts): only the call, not the checks of what it returned.
     returned = phaseRun(
-      "prefetch", prefetch, msg, { query: record("query"), queryAll: record("queryAll") });
+      "prefetch", prefetch, ctx, { query: record("query"), queryAll: record("queryAll") });
   } finally {
     open = false;
   }

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
 
 // [route] .create_product
 // match POST /products
@@ -18,7 +18,7 @@ export function route(req: RouteRequest): RouteResult | null {
   if (!Number.isSafeInteger(inventory) || inventory < 0) return null;
   return {
     id,
-    body: {
+    data: {
       id, name,
       description: String(parsed.description || ""),
       price_cents,
@@ -28,9 +28,9 @@ export function route(req: RouteRequest): RouteResult | null {
 }
 
 // [prefetch] .create_product
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    existing: db.query("SELECT id FROM products WHERE id = ?1", msg.id),
+    existing: db.query("SELECT id FROM products WHERE id = ?1", ctx.id),
   };
 }
 
@@ -39,7 +39,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (ctx.prefetched.existing) return "version_conflict";
   db.execute(
     "INSERT INTO products (id, name, description, price_cents, inventory, version, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    ctx.body.id, ctx.body.name, ctx.body.description || "", ctx.body.price_cents || 0, ctx.body.inventory || 0, 1, true,
+    ctx.data.id, ctx.data.name, ctx.data.description || "", ctx.data.price_cents || 0, ctx.data.inventory || 0, 1, true,
   );
   return "ok";
 }

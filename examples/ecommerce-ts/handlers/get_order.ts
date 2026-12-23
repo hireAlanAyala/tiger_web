@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchMessage, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // An order's page, live: a browser that has it open is sent it again
@@ -32,13 +32,13 @@ export function route(req: RouteRequest): RouteResult | null {
 // An order is shown only to whoever placed it: the same browser, or
 // the same user signed in on another. To anyone else it does not exist,
 // on a navigation and on the stream alike (the stream's renders are
-// for the visitor that opened it). `msg.user` is null when nobody is
+// for the visitor that opened it). `ctx.user` is null when nobody is
 // signed in, and `user_id = NULL` matches no row.
 
 // [prefetch] .get_order
-export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
+export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", msg.id, msg.visitor, msg.user),
+    order: db.query("SELECT id, total_cents, items_len, status, timeout_at, payment_ref, payment_status, charge_id, email_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", ctx.id, ctx.visitor, ctx.user),
   };
 }
 

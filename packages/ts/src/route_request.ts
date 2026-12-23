@@ -24,7 +24,7 @@ export interface RouteEntry {
 /** What a handler's `route` returned. */
 export interface RouteOutcome {
   id?: string;
-  body?: unknown;
+  data?: unknown;
   params?: Record<string, unknown>;
 }
 
@@ -56,7 +56,7 @@ export const methodNames = ["get", "put", "post", "delete"] as const;
  * Run one route on a request. Null when the entry's method or pattern
  * does not match, or when the handler's `route` declines. Throws when
  * `route` returns a promise: a promise is not an answer, and would be
- * read as one that accepts with no id and no body (synchronous.ts).
+ * read as one that accepts with no id and no data (synchronous.ts).
  *
  * `path` is the request target, query string included. `context` is
  * the operation's (answer.ts, operationContextRead): its time, who is
@@ -104,12 +104,56 @@ export function runRoute(
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
   }
   if (!outcome) return null;
+  outcomeKeysCheck(entry.operation, outcome);
   // An id that is not one names nothing: the client's, most likely (a
   // path or body it wrote). The route does not match, as if `route`
   // had declined, and the request is answered as one no route matches.
   // Never read as another id, and not the sidecar's failure.
   if (idPresent(outcome) && idParse(outcome.id) === null) return null;
   return outcome;
+}
+
+/** A route's `data` is a plain object (`{ ... }`), or left out: what
+ *  the later phases read as `ctx.data`, written as a JSON object. Not
+ *  null, an array, a primitive or an object of a class (a `Date` writes
+ *  as a string): refused, naming the operation. */
+function dataCheck(operation: string, data: unknown): void {
+  if (data === undefined) return;
+  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
+    const prototype = Object.getPrototypeOf(data);
+    if (prototype === Object.prototype || prototype === null) return;
+  }
+  let shown: string;
+  try { shown = String(JSON.stringify(data)); } catch { shown = `a ${typeof data}`; }
+  throw new Error(`[route] .${operation}: route returned \`data\` that is not an object ` +
+    `(\`{ ... }\`): ${shown}; leave it out for none`);
+}
+
+/** The keys of a route's result the framework reads: the id, the data
+ *  the later phases are given, and `params`, spread into a two-trip
+ *  prefetch's `ctx` (docs/plans/audit-build-1.md section 2 plans its
+ *  deletion). Any other key would be dropped without a word: refused. */
+const outcomeKeys = ["id", "data", "params"] as const;
+
+/** Throws, naming the operation and the key, when `route` returned a
+ *  key no phase reads. `body`, the key's name before `data`, is told
+ *  so. A loop over the few keys a route returns, allocating nothing
+ *  unless it throws. */
+function outcomeKeysCheck(operation: string, outcome: object): void {
+  for (const key in outcome) {
+    if (!Object.prototype.hasOwnProperty.call(outcome, key)) continue;
+    if (key === "data") {
+      dataCheck(operation, (outcome as RouteOutcome).data);
+      continue;
+    }
+    if (key === "id" || key === "params") continue;
+    if (key === "body") {
+      throw new Error(`[route] .${operation}: route returned \`body\`: a route returns ` +
+        `the operation's data as \`data\` (\`req.body\` is the request's own)`);
+    }
+    throw new Error(`[route] .${operation}: route returned \`${key}\`, which nothing ` +
+      `reads: a route returns ${outcomeKeys.map((name) => `\`${name}\``).join(", ")}`);
+  }
 }
 
 const idZero = "0".repeat(32);
@@ -150,30 +194,34 @@ export function routedId(outcome: RouteOutcome): string {
 }
 
 /**
- * The body a handler sees, as JSON text: the one `route` returned, or
- * the request's own when it returned none. Text, because on 2-RT the
- * body crosses to the server and back; `routedBody` parses it.
+ * The data a handler sees, as JSON text: the `data` `route` returned,
+ * and `{}` when it returned none. Never the request's body: `ctx.data`
+ * is what `route` made of the request, nothing else. Text, because on
+ * 2-RT the data crosses to the server and back; `routedBody` parses it.
+ * Only for an outcome `runRoute` accepted, whose data is an object.
  */
-export function routedBodyJson(outcome: RouteOutcome, requestBody: string): string {
-  if (outcome.body) return JSON.stringify(outcome.body);
-  return requestBody.length > 0 ? JSON.stringify(JSON.parse(requestBody)) : "{}";
+export function routedBodyJson(outcome: RouteOutcome): string {
+  if (outcome.data === undefined) return "{}";
+  const json = JSON.stringify(outcome.data);
+  assert(json.startsWith("{"), "data runRoute accepted is an object");
+  return json;
 }
 
 /**
- * The body a handler sees. Goes through JSON text even when `route`
+ * The data a handler sees (`ctx.data`). Goes through JSON text even when `route`
  * built the object in this process, so values JSON cannot carry
  * (undefined, NaN, Date) look the same on 1-RT as after the 2-RT
  * crossing.
  */
-export function routedBody(outcome: RouteOutcome, requestBody: string): unknown {
-  return JSON.parse(routedBodyJson(outcome, requestBody));
+export function routedBody(outcome: RouteOutcome): unknown {
+  return JSON.parse(routedBodyJson(outcome));
 }
 
 // --- The server's own prefetch, checked against `route`'s result ---
 //
 // To stay at one round trip the server runs an operation's prefetch
 // queries before `route` has run, on parameters it took from the
-// request itself. Only `route` decides the id and body, so the sidecar
+// request itself. Only `route` decides the id and data, so the sidecar
 // works out the parameters the queries call for from `route`'s result
 // and compares. If they differ, the server's rows are for the wrong
 // parameters and must not reach `handle`.
@@ -215,7 +263,7 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
  *  returned, and the operation's time and who is asking. */
 export interface RoutedMessage {
   id: string;
-  body: unknown;
+  data: unknown;
   now: number;
   visitor: string | null;
   user: string | null;
@@ -224,10 +272,10 @@ export interface RoutedMessage {
 /** The value a handler's own `prefetch` would pass for this parameter. */
 function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
   const id = msg.id;
-  const body: any = msg.body;
+  const data: any = msg.data;
   switch (spec.source) {
     case "id": return id;
-    // The number itself, as `msg.now`: the server wrote the same time
+    // The number itself, as `ctx.now`: the server wrote the same time
     // as an integer, so the bytes agree.
     case "now": return msg.now;
     // The ids as the CALL gave them (32 lowercase hex), text as the
@@ -235,10 +283,10 @@ function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
     // NULL.
     case "visitor": return msg.visitor;
     case "user": return msg.user;
-    case "body_field": return body?.[spec.field];
+    case "body_field": return data?.[spec.field];
     case "literal_int": return spec.value;
     case "body_json_array": {
-      const items = body?.[spec.field];
+      const items = data?.[spec.field];
       if (!Array.isArray(items)) return undefined;
       return JSON.stringify(items.map((item: any) => item?.[spec.subfield]));
     }
@@ -247,7 +295,7 @@ function paramValue(spec: PrefetchParamSpec, msg: RoutedMessage): unknown {
 
 /**
  * The parameters an operation's queries call for, given the id and
- * body `route` produced and the operation's time, in the layout the
+ * data `route` produced and the operation's time, in the layout the
  * server sends its own:
  *
  *   [query_count:1] then per query [param_count:1][params...]

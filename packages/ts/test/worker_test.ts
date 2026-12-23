@@ -127,12 +127,12 @@ check("a call outside any handle throws",
 {
   const scope = new DispatchScope("bodies");
   const refusals: Array<[string, unknown, string]> = [
-    ["an array", [1], "the body is an object, the data the worker is given; got [1]"],
+    ["an array", [1], "the data is an object, the worker's ctx.data; got [1]"],
     ["null", null, "got null"],
     ["a string", "x", "got \"x\""],
     ["a number", 5, "got 5"],
     ["a bigint", 5n, "got a bigint"],
-    ["an object JSON cannot write", { amount: 1n }, "the body cannot be written as JSON"],
+    ["an object JSON cannot write", { amount: 1n }, "the data cannot be written as JSON"],
     ["an object that writes as an array", { toJSON: () => [1] },
       "written as JSON it is [1]"],
     ["a Date, which writes as a string", new Date(0), "written as JSON it is \"1970"],
