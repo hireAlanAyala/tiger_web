@@ -250,8 +250,8 @@ from its `sig`.
 - The page carries everything at once: the render's list is folded
   into the one document, its signals as first values and its `js` as
   inert data the engine runs once loaded. Advisers agree; not ruled.
-- The engine's file is loaded by a script element the server's pass
-  writes into the head; the developer writes none. Its address holds
+- The engine's file is loaded by a script element the build writes
+  into the head; the developer writes none. Its address holds
   the digest of its bytes. It runs before the body is read, hides the
   page until the first fill, and shows an error if that fails.
 - The browser fills every `{{ }}`; the server never runs the page's
@@ -278,13 +278,14 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
    the engine does no navigation, so an answer is always for the
    document that asked.
 1. **A stream's events are applied in the order they arrive.**
-2. **What a stream draws, only that stream redraws.** A call's markup
-   for an element a stream drew, or one inside it, is not applied. On
+2. **What a stream draws, a call does not touch.** A call's markup
+   for an element a stream drew, one inside it or one around it, is
+   not applied. On
    a live page a write's render says what happened with `signals`,
    `js` and elements outside the live part. Chosen, the owner's to
    change.
-3. **Of two calls of one operation with one id, an answer to the
-   earlier is ignored whole** once the later's has been applied.
+3. **Of two calls of one read operation, an answer to the earlier is
+   ignored whole** once a later one's has been applied.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
 5. **Within an answer, markup first**, then its `signals` and `js` in
@@ -353,38 +354,34 @@ that the operation succeeded; the page says whether it did.
   listener. The engine gives up when the connection fails or no
   response has begun within 30 seconds.
 
-## Markup, the policy and the server's pass
+## Markup, the policy and the build's rewrite
 
 **Pages are strings** in the handler's own language, in every
-language. Nothing in the developer's source is rewritten.
+language.
 
-**The build reads each language's literals.** It finds, in the
-project's string literals, three things: a signals script, an
-`on<event>="..."` attribute and a `{{...}}`. It compiles each and
-writes one file, served at an address that holds its digest: the engine and a table from each
-piece's exact text to its compiled function. It also refuses a server
-value inside a handler or a `{{ }}`, which the pass cannot see. An
-adapter for another language needs only what it needs for SQL already:
-finding the string literals.
+**The build reads each language's literals and rewrites them.** The
+owner, 2026-12-23: "We can rewrite files." It finds, in the project's
+string literals, three things: a signals script, an `on<event>="..."`
+attribute and a `{{...}}`. It compiles each and writes one file,
+served at an address that holds its digest: the engine and the
+compiled functions. In the copy of the handlers that runs, a handler
+attribute is an inert `data-` attribute and a `{{ }}` is a marker,
+each naming its function; a rewrite stays on its line. It refuses a
+server value inside a handler or a `{{ }}`. An adapter for another
+language needs what it needs for SQL already, finding the string
+literals, and a way to run the copy.
 
 **Each language's SDK gives two encoders**, one for markup and one for
-a script, nothing else. The markup encoder escapes both `{` and `}`:
-with `{` alone, a developer's stray `{{` is closed by a visitor's `}}`
-and their text becomes an expression.
+a script, nothing else. The markup encoder still escapes both `{` and
+`}`, so that without the engine a visitor's braces read as they do
+with it; safety no longer rests on it, since only what the build
+marked is a binding.
 
-**The server's pass** runs over the rendered markup before it is sent,
-one program for every language. A handler attribute becomes a `data-`
-attribute, the developer's `{{ }}` becomes a marker, and the page's
-commit number and session are written onto `<html>`. There the bytes
-still tell the developer's `{{` from a visitor's (the encoder wrote
-that one as an entity), which the browser erases before the engine can
-look. A build that only reads cannot tell them apart, and a rewrite of
-each language's source is ruled out by "every language".
-
-**The pass is sound only as a real HTML tokenizer over a strict subset
-that refuses the rest**, checked against the html5lib tokenizer tests
-and by a fuzzer that compares a browser's parse before and after.
-Advisers agree; not ruled. Every state of it is bounded.
+**The server reads no markup.** The pass of the fourth experiment (a
+tokenizer in the server, over every answer) was designed while a
+rewrite of source was thought ruled out by "every language"; it is
+not built. Markup that is in no literal of the project is shown and
+runs nothing.
 
 **The engine ties text to code in the browser.** At load, and in the
 one step when an answer arrives, it reads each signals script for its
@@ -598,9 +595,8 @@ arguments of `html`, `js` and a returned string).
 
 1. **owner**: how a project lists its own files (a library, a
    stylesheet, an image) and names them in markup.
-2. **design**: the pass's strict subset and the html5lib tokenizer
-   tests; the fuzzer against a browser's parse, ported with the pass
-   to Zig.
+2. **design**: what the build's rewrite refuses, tested against the
+   fourth experiment's attacks (the sixth experiment).
 3. **design**: Firefox, Safari, the stream through a real proxy;
    select, radio, `<details>`.
 4. **design**: the example's `create_collection` refuses an empty

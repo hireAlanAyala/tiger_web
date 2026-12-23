@@ -1390,3 +1390,41 @@ language" excludes a source rewrite); dropping the order of dispatch
 from the CALL (the owner ruled the server knows it); one JSON value
 per event in place of lines (the lines keep markup readable in a
 browser's tools and cost less of the 64 KiB).
+
+
+## The fifth experiment: the travel design in a browser (2026-12-23)
+
+The whole of `client-travel.md` as a node stand-in for the server and
+an engine, in Chromium: 83 browser checks, a model test of the
+arrival rules (5,000 runs, seven planted faults caught). Held: one
+event per answer applied whole or not at all; the policy with no
+violation anywhere; the filter typed quickly, in all six orders;
+`js` of a live render once per distinct answer across ten reconnects;
+one failure notice; about 4 ms to apply an answer on 1,020 elements.
+The engine is 10.5 KB gzipped (6.6 before streams and the rules).
+
+What it changed in the design:
+
+- "The earlier of two calls is ignored" also dropped writes' answers
+  (2,434 in 5,000 runs). Now reads only.
+- Keyed by operation and id, a detail pane showed the older of two
+  choices. Now by operation.
+- A stream's elements must be its own from the moment it is asked
+  for, a live document's from the load; a call's markup for an
+  element around a live part had no rule. Now not applied.
+- A whole document is the only markup item of its answer.
+- Leaving `<head>` alone lost the title. Now the title is set.
+- A stream ended without the terminating chunk logs an error in the
+  console at each end. Now the chunk is sent.
+- A response that ends without a whole event is `NoReply`.
+- A later item's target can be removed by an earlier item of the same
+  answer: checked at its turn.
+- Chromium sends a request again, a POST too, when its connection
+  closes before any reply. Not remembered by the framework: the
+  server always answers what it has read, and an operation that must
+  not run twice says so with the order of dispatch.
+
+The owner, asked whether "every language" excluded a rewrite of
+source by the build: "We can rewrite files. Continue with the rules
+ensure we are staying pragmatic". The server's pass is dropped for a
+rewrite of the project's literals by the build.

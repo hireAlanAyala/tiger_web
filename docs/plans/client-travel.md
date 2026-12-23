@@ -8,14 +8,19 @@ the engine does on arrival. Written 2026-12-22 from the code as it is
 follows `docs/internal/decision-teapot.md`: every answer is 200, the
 page is the channel, no status reaches the developer's code.
 
-Not built. To be reviewed by the advisers before any of it is.
+Not built. Reviewed twice by the advisers, then run in a browser (the
+fifth experiment, 2026-12-23), whose findings are in it. The owner,
+2026-12-23: "We can rewrite files. Continue with the rules ensure we
+are staying pragmatic". So the markup is rewritten by the build, not
+by the server, and each rule below is the smallest that closed a case
+the experiment showed.
 
 ## The shape, in one paragraph
 
 A render returns a string or a list of `html`, `js` and `signals`.
+The build has already rewritten the markup in the project's literals.
 The SDK encodes the list as items in the handle answer. The server
-checks the items, runs its pass over the markup, and sends one of
-three things: a document (a navigation), one event on a response that
+checks the items, reads no markup, and sends one of three things: a document (a navigation), one event on a response that
 ends (a call), or one event on a stream (a live page). The event is
 one server-sent event named `kissly`, so an answer is applied whole or
 not at all. The engine applies its items in order, in one step.
@@ -73,39 +78,35 @@ answer whole:
 The operation context of a CALL grows by the order of dispatch
 (section 6): 72 bytes become 92.
 
-## 2. The server's pass
+## 2. The build's rewrite
 
-One forward pass over each `html` item, as the fourth experiment ran
-it and as the advisers held it to. It is in the server, not the
-build, because the build may not rewrite a language's source ("every
-language"), and only the rendered bytes tell a visitor's brace from
-the developer's.
+The build finds the project's string literals already, for SQL and to
+compile the client's pieces. It now also rewrites them, and the
+handlers that run are the rewritten copy:
 
-- A tokenizer after HTML's own rules, over a strict subset. Markup
-  outside the subset refuses the answer (`failed`, recorded, kind
-  application, with the place): unquoted attribute values, a
-  duplicated attribute, foreign content that holds a handler, a `{{`
-  in a comment, NUL, any script but `type="kissly"`, an attribute in
-  the framework's own `data-k-` names.
-- A handler attribute becomes a `data-k-` attribute; the developer's
-  `{{ }}` becomes a marker; a visitor's braces, written by `esc` as
-  entities, are left.
-- On a document it also writes the answer's stamp onto `<html>`,
-  the engine's script into `<head>` and the folded items before
-  `</body>` (section 3).
-- It runs twice per answer, with no allocation: once to measure, before
-  any write is applied, so an answer that will not fit or is refused
-  changes nothing; once to write, straight into the response's buffer.
-  One implementation with two sinks, never two.
-- It is a pure function of the sidecar's bytes. The failure record and
-  the live comparison hold those bytes, not its output, so replay
-  compares what the handler said.
+- `on<event>="..."` becomes an inert `data-k-` attribute naming the
+  compiled function; a `{{ }}` becomes a marker naming its own; the
+  engine's script element is written after `<head>`.
+- A rewrite stays on its line, so a line number in an error or a
+  stack is the source's.
+- Only what the build marked is a binding. A visitor's braces are
+  text whatever the encoder does, and markup that is not in a literal
+  of the project (a library's, a database's) is shown and runs
+  nothing: the policy stops its handlers, and development says so
+  from the browser's own report of the violation.
+- The build refuses what it cannot place: a handler or `{{` whose
+  literal does not show whether it is in text or in an attribute, a
+  server value inside either, the framework's own names (`data-k-`,
+  `data-kissly`, `kissly-failure` as a handler's target, a script of
+  type `kissly-answer`).
+- An adapter for a language gives what it gives for SQL, the
+  literals, and a way to run the copy (an output directory or a
+  loader).
 
-Its tests: the html5lib tokenizer fixtures for the states it has; a
-fuzzer (registered in `fuzzers.zig` and CFO) on generated markup,
-asserting every `on<event>` is gone, every marker is one it wrote, the
-output's size is within the bound it computed; and a browser run that
-compares the parse before and after.
+The server holds no tokenizer and does not read markup. The fourth
+experiment's pass is not built. To be shown before it is relied on
+(the sixth experiment): the rewrite passes the 70 attacks and the
+generated fragments the pass passed.
 
 ## 3. What the browser is sent
 
@@ -126,35 +127,39 @@ Section 7 says why none is needed.
 ### A navigation
 
 No `Kissly-Request` header. One HTML document, Content-Length, as
-today, with:
+today: the `html` item, then one inert script the server appends:
 
 ```
-<html data-kissly="<stamp>" [data-kissly-live]>
-<head><script src="/kissly-<build>.js"></script> ...
+<!doctype html><html><head><script src="/kissly-<build>.js"></script>
 ...
+</body></html>
 <script type="kissly-answer">
+at <stamp> [live]
 js {"code":"...","values":{...}}
 signals {"message":"Saved"}
-</script></body>
+</script>
 ```
 
-- The `html` items, in order, are the document.
-- The `js` and `signals` items are folded into one inert script, a
-  line each, in the list's order. The engine applies them once it has
-  filled the page. A script of a type the browser does not run is not
-  subject to the policy. The pass refuses a document that holds an
-  element of that type of the developer's.
-- `data-kissly-live` says the operation is live; the engine opens its
-  stream (section 5). A live operation's document is held to a live
-  event's size at the navigation too, so a page that loads is a page
-  whose updates fit.
-- The pass writes the engine's script element. The developer writes
-  none: its address holds the digest of its own bytes, so it can be
-  cached for ever and is never an old engine on a new page.
-- A header is added: `Content-Security-Policy: script-src 'self';
-  object-src 'none'; base-uri 'none'`. Styles are not restricted. The
-  header reserve grows from 384 bytes to 512, and every budget and
-  pinned test with it.
+- A document is one `html` item, the only one of its answer: the SDK
+  refuses a list with a document and other markup.
+- The script is appended, so the server searches nothing. A browser
+  places it at the end of the body. It holds the lines an event
+  holds: the stamp, then the `js` and `signals` items in the list's
+  order. A script of a type the browser does not run is not subject
+  to the policy.
+- `live` says the operation is live; the engine opens its stream
+  (section 5). A live operation's document is held to a live event's
+  size at the navigation too, so a page that loads is a page whose
+  updates fit.
+- The engine's script element is the build's (section 2). Its address
+  holds the digest of its own bytes, so it can be cached for ever and
+  is never an old engine on a new page.
+- Two headers are added: `Content-Security-Policy: script-src 'self';
+  object-src 'none'; base-uri 'none'`, and never `Cache-Control:
+  no-store`, which would keep the page out of the browser's
+  back/forward cache. Styles are not restricted. The header reserve
+  grows from 384 bytes to 512, and every budget and pinned test with
+  it.
 
 ### A call
 
@@ -185,8 +190,10 @@ data: signals {"message":"Saved"}\n
 ### A live event
 
 The same event, as one chunk of the stream, as a Datastar event is
-today. Heartbeats, the refusal with `retry:`, the lifetime and the end
-without a terminating chunk are unchanged.
+today. Heartbeats, the refusal with `retry:` and the lifetime are
+unchanged. A stream the server ends is ended with the terminating
+chunk: the engine opens it again after a clean end too, and without
+the chunk a browser logs an error at each.
 
 "Unchanged, so not sent" compares `sum`: the whole list, where it was
 the page.
@@ -217,7 +224,7 @@ Each is an answer: the promise resolves (the teapot).
 ## 4. Sizes
 
 The budgets are today's, less the larger header reserve, measured on
-the pass's output:
+the items as the sidecar sent them:
 
 | Going to | Buffer | Holds |
 |---|---|---|
@@ -228,8 +235,7 @@ the pass's output:
 A large buffer is borrowed only for an answer over the connection's
 own, and reserved before a write is applied, as today. An answer over
 its budget is refused before a write is applied, as a page is today.
-The pass's growth is bounded per attribute and per marker, computed
-and asserted. A line break in markup costs the event's prefix on each
+A line break in markup costs the event's prefix on each
 line, as today (`data: + `, 8 bytes, where `data: elements ` was 15).
 
 **The server serves the files compiled into it**, and no others: the
@@ -259,7 +265,10 @@ a browser fetch, and a build that passes it is refused by name.
   is filtered stays filtered at the next commit, where today the
   stream would re-render the request it was opened with.
 - In the engine each stream has an instance number; an event from an
-  instance that was replaced or closed is ignored.
+  instance that was replaced or closed is ignored. A live call that
+  is replaced before its first event has its promise resolved.
+- The document's own stream and every reopening send order 0 in
+  `Kissly-Request`: they are not calls.
 - A stream that ends is opened again with the same request, after the
   wait the server gave or a second. The engine skips an event whose
   `sum` is the last it applied from that stream's key, so a `js` item
@@ -304,47 +313,66 @@ Kissly-Build: <build : 32 hex>
   submission, a cron, a re-render, a navigation. It is not in the
   write-ahead log, which records writes.
 
-**No reply.** The promise rejects with `NoReply` when the connection
-fails, or when no response has begun within 30 seconds. Once a
-response has begun the engine waits for it: a slow answer is an
-answer, and rejecting it would invite a second press of a write that
-was applied.
+**No reply.** The promise rejects with `NoReply` when a response ends
+without a whole event, or when none has begun within 30 seconds. A
+response that has begun and not ended is waited for: a slow answer is
+an answer, and rejecting it would invite a second press of a write
+that was applied.
+
+**A request a browser sends twice.** Chromium sends a request again,
+a POST too, when its connection closes before any byte of a reply.
+The server never closes a connection whose request it has read
+without answering it (the teapot), so this happens only when the
+server or a proxy dies with the request in hand. Nothing of the
+framework's remembers calls across that. An operation that must not
+run twice says so in its own rows, with `ctx.dispatch`.
 
 ## 7. The engine, on arrival
 
 What goes stale in a browser is a picture arriving after a newer one.
 Four rules keep that from happening where the framework can know, with
-no commit number in the browser:
+no commit number in the browser. They are one pure function in the
+engine, tested against a model (the fifth experiment: 5,000 random
+runs, seven planted faults all caught).
 
 1. **A stream's events are applied in the order they arrive.** They
    come over one connection, so that is the order the server made
    them in.
-2. **What a stream draws, only that stream redraws.** The engine
-   marks the elements a stream's events put in place. A call's markup
-   for a marked element, or for one inside it, is not applied, and
-   development says so. On a live page a write's render therefore
-   says what happened with `signals`, `js` and elements outside the
-   live part, and the live update shows the new state: the two cannot
-   cross, whichever arrives first.
-3. **Of two calls of one operation with one id, an answer to the
-   earlier is ignored whole once the later's has been applied**: its
-   markup, its signals and its script. (A filter typed quickly.)
+2. **What a stream draws, a call does not touch.** A stream's
+   elements are the top-level elements of its markup, by id, from the
+   moment the stream is asked for (a live document's are its own from
+   the load). A call's markup for one of them, for an element inside
+   one, or for an element that holds one, is not applied, and
+   development says so. On a live page a write's render says what
+   happened with `signals`, `js` and elements beside the live part,
+   and the live update shows the new state: the two cannot cross,
+   whichever arrives first. A live page that is a whole document has
+   nothing beside it: there a write answers with `signals` and `js`.
+3. **Of two calls of one read operation, an answer to the earlier is
+   ignored whole once a later one's has been applied**: its markup,
+   its signals and its script. (A filter typed quickly; one item
+   chosen, then another.) Reads only, and by operation, not by id:
+   the experiment showed a write's message lost by the first form and
+   a detail pane showing the older choice by the second.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
 
 What this leaves, said in the guide: on a page with no stream, a read
 sent before a write and answered after it shows the older state until
-something asks again.
+something asks again; one read operation that fills two parts of a
+page shows only the later call's.
 
 For one answer, in one uninterrupted step:
 
 1. If `build` is not the engine's own, the engine applies the notice
    the answer holds and opens no stream again.
 2. The `html` items, in the list's order, through the copied swap. A
-   top-level element with an id replaces the element of that id. A
-   whole document replaces the page's `<body>`, and its `<head>` is
-   left. A top-level element with no id, or whose id is not on the
-   page, is not applied, and development says so.
+   top-level element with an id replaces the element of that id, if
+   it is still on the page when its turn comes. A whole document
+   replaces the page's `<body>` and sets the page's title; the rest of
+   `<head>` is left (a new stylesheet is a new build). A top-level
+   element with no id, or whose id is not on the page, is not applied,
+   and development says so.
 3. Then the `signals` and `js` items, in the list's order. A signal
    no script on the page declares is not set; code the build never
    compiled is not run; a function that throws is reported and the
@@ -355,6 +383,9 @@ For one answer, in one uninterrupted step:
 Markup is applied before signals and script in every answer, so a
 list means the same in a document, where the markup is the document,
 as in an event.
+
+For the guide: the swap closes a `<details>` a person opened unless
+it carries the swap's own `data-preserve-attr="open"`.
 
 ## 8. A bound on a whole request
 
@@ -370,40 +401,42 @@ waited for.
 ## What changes in the code, in the order it can land
 
 Each step passes the gates on its own. The Datastar path stays until
-step 7 removes it.
+step 6 removes it.
 
-0. **A browser experiment** that settles section 7 before anything is
-   fixed on the wire: a whole document as an event, the marking of
-   what a stream drew, the four rules under answers arriving in every
-   order, the fold, the notice's place.
-1. **The rules of section 7 as one pure function** with a model and a
-   fuzzer, in the engine's source.
-2. **Protocol 17**: the list in the handle answer, the order of
+0. Done: the fifth experiment
+   (`/mnt/ssd/replaceable/kissly-light-state-experiment-5`, outside
+   the repository), whose findings this document now holds. Next: the
+   sixth, the build's rewrite against the fourth's attacks.
+1. **Protocol 17**: the list in the handle answer, the order of
    dispatch in the context; `html`, `js`, `signals` in the SDK; the
-   server's checks and the JSON validator. Until step 6 a list with a
+   server's checks and the JSON validator. Until step 5 a list with a
    `js` or `signals` item is refused on the Datastar path.
-3. **The pass**, in Zig, with its fixtures and fuzzer.
-4. **The build**: tree-sitter in the tool; the pieces read from each
-   literal and compiled; the refusals of `client-light-state.md`; the
-   engine's file generated, digested and embedded; a project's listed
-   files.
-5. **The engine**, with tests in a real browser. The gate fails where
-   no browser is found; it does not skip.
-6. **The server's answers**: the document with its stamp, fold and
-   policy; the call; the stream and its key; the notices; the request
-   deadline.
-7. **The example and the template moved over**, run through a proxy
-   that buffers, a restart and a deploy with old pages open; then
-   Datastar's path, its events and `Datastar-Request` deleted; the
+2. **The build**: tree-sitter in the tool; the pieces read from each
+   literal and compiled; the rewrite and the copy that runs; the
+   refusals of `client-light-state.md`; the engine's file generated,
+   digested and embedded; a project's listed files.
+3. **The engine**, the arrival rules as one pure function with its
+   model and fuzzer, and tests in a real browser. The gate fails
+   where no browser is found; it does not skip.
+4. **The server's answers**: the document with its appended script
+   and policy; the call; the stream and its key; the notices; the
+   request deadline.
+5. **One live page of the example moved over**, end to end: the
+   first thing that runs. Then the rest of the example and the
+   template, run through a proxy that buffers, a restart and a deploy
+   with old pages open.
+6. Datastar's path, its events and `Datastar-Request` deleted; the
    guides.
 
 ## Chosen here, the owner's to change
 
-- **What a stream draws, only that stream redraws** (section 7, rule
+- **What a stream draws, a call does not touch** (section 7, rule
   2). It is what lets the browser hold no commit number. Its cost: on
-  a live page a write's render cannot send markup into the live part.
-- The developer writes no script element for the engine; the pass
+  a live page a write's render cannot send markup into the live part,
+  nor for an element around it.
+- The developer writes no script element for the engine; the build
   adds it.
+- A request a browser sends twice is not remembered by the framework.
 - The policy restricts scripts and leaves styles alone.
 - The failure notice's place is an element with the id
   `kissly-failure`.
@@ -416,9 +449,9 @@ step 7 removes it.
    markup.
 2. The server sends no compressed response; the engine is about 17 KB
    as written. Left to a proxy.
-3. Markup outside the pass's subset refuses the answer. A library's
-   static HTML with an unquoted attribute is refused with the rest;
-   whether the subset can let it through unread is to be tested.
+3. What the build's rewrite refuses in a literal it cannot place,
+   and how a literal that begins inside a tag is read: the sixth
+   experiment.
 4. Native Zig handlers keep today's shape (one page, no list) until a
    Zig render needs more.
 5. Six connections to an origin over HTTP/1.1, to be measured with
