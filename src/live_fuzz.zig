@@ -272,6 +272,9 @@ const Stats = struct {
     send_overdue: u64 = 0,
     budget_waits: u64 = 0,
     cut: u64 = 0,
+    replaced: u64 = 0,
+    replace_refused: u64 = 0,
+    replace_refused_room: u64 = 0,
 };
 
 /// What a run is for, beside everything else it does.
@@ -303,6 +306,10 @@ const Action = enum {
     waiting,
     flood,
     session_flood,
+    /// A request of an open stream's key (the engine's): it replaces
+    /// the stream only when it would then be given a place
+    /// (`Streams.open_admits`).
+    replace,
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -327,17 +334,18 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "expired={d} sessions={d} quiet={d} floods={d} refused_paused={d} " ++
         "refused_session={d} time_limits={d} pause_capped={d} pauses_ended={d} " ++
         "ended_failing={d} send_overdue={d} budget_waits={d} cut={d} " ++
-        "sessions_dropped={d}", .{
-        stats.steps,             stats.opens,            stats.refused_visitor,
-        stats.refused_all,       stats.sent,             stats.unchanged,
-        stats.failed,            stats.backoff_capped,   stats.rerenders,
-        stats.rerenders_overdue, stats.fairness_checks,  stats.closed_rendering,
-        stats.first_failed,      stats.first_retries,    stats.heartbeats,
-        stats.expired,           stats.sessions,         stats.quiet,
-        stats.floods,            stats.refused_paused,   stats.refused_session,
-        stats.time_limits,       stats.pause_capped,     stats.pauses_ended_by_page,
-        stats.ended_failing,     stats.send_overdue,     stats.budget_waits,
-        stats.cut,               stats.sessions_dropped,
+        "sessions_dropped={d} replaced={d} replace_refused={d} replace_refused_room={d}", .{
+        stats.steps,             stats.opens,                stats.refused_visitor,
+        stats.refused_all,       stats.sent,                 stats.unchanged,
+        stats.failed,            stats.backoff_capped,       stats.rerenders,
+        stats.rerenders_overdue, stats.fairness_checks,      stats.closed_rendering,
+        stats.first_failed,      stats.first_retries,        stats.heartbeats,
+        stats.expired,           stats.sessions,             stats.quiet,
+        stats.floods,            stats.refused_paused,       stats.refused_session,
+        stats.time_limits,       stats.pause_capped,         stats.pauses_ended_by_page,
+        stats.ended_failing,     stats.send_overdue,         stats.budget_waits,
+        stats.cut,               stats.sessions_dropped,     stats.replaced,
+        stats.replace_refused,   stats.replace_refused_room,
     });
     if (events_max >= 10_000) {
         // The steps reached what they are for.
@@ -363,13 +371,18 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.send_overdue > 0);
         assert(stats.budget_waits > 0);
         assert(stats.cut > 0);
+        assert(stats.replaced > 0);
     }
     if (events_max >= 50_000) {
         // Rarer: eight failures in a row take a minute and a half of
         // backoff, a full list a flood of session changes, and a pause
         // ended by a page a render of the operation already in flight
-        // when the pause began: a run of a smoke's size may not have them.
+        // when the pause began, and a request of a stream's key refused
+        // (its operation paused, its visitor's session changed or no
+        // place) while the stream is open: a run of a smoke's size may
+        // not have them.
         assert(stats.ended_failing > 0);
+        assert(stats.replace_refused > 0);
         assert(stats.pauses_ended_by_page > 0);
         assert(stats.sessions_dropped > 0);
     }
@@ -437,6 +450,9 @@ const Harness = struct {
                 .waiting = prng.range_inclusive(u64, 1, 5),
                 .flood = 1,
                 .session_flood = prng.int_inclusive(u64, 1),
+                // Not in a run for failures: a replacement ends the
+                // stream whose failures in a row the run counts.
+                .replace = if (mode == .failing) 0 else prng.range_inclusive(u64, 0, 5),
             },
         };
         harness.streams.init(tick_first);
@@ -492,6 +508,7 @@ const Harness = struct {
                 .waiting => harness.waiting = !harness.waiting,
                 .flood => harness.step_flood(),
                 .session_flood => harness.step_session_flood(),
+                .replace => harness.step_replace(),
             }
             // The server asks every tick: the stream named is not
             // always started.
@@ -602,9 +619,65 @@ const Harness = struct {
     }
 
     fn open(harness: *Harness, visitor: u128) void {
-        const random = harness.random_spread();
         const operation = harness.prng.int_inclusive(u16, operations_count - 1);
         const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        harness.open_as(visitor, user, operation);
+    }
+
+    /// A request of the key of an open stream: its visitor and
+    /// operation, a user drawn (one across a session change is
+    /// refused). The model says whether it is admitted with the stream
+    /// closed first: not paused, its user the visitor's now, a place free
+    /// once the stream is closed (its own only when no render of it
+    /// runs), and room for the visitor, the stream not counted. Admitted:
+    /// the stream is closed and the request opens. Not: the stream stays
+    /// open, and the request is refused as an open would refuse it.
+    fn step_replace(harness: *Harness) void {
+        const index = harness.pick(is_open) orelse return;
+        const stream = harness.model.streams[index];
+        const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        const model = &harness.model;
+        const paused = harness.now < model.pauses[stream.operation].end;
+        const session_ok = if (model.session_user(stream.visitor, harness.now)) |user_now|
+            user_now == user
+        else
+            true;
+        var taken: u32 = 0;
+        var taken_visitor: u32 = 0;
+        for (&model.streams, 0..) |*other, other_index| {
+            if (other.state == .free) continue;
+            if (other_index == index) {
+                if (other.rendering) taken += 1;
+                continue;
+            }
+            taken += 1;
+            if (other.state == .open and other.visitor == stream.visitor) taken_visitor += 1;
+        }
+        const room = taken < streams_max and
+            taken_visitor < constants.live_streams_per_visitor_max;
+        const admits = !paused and session_ok and room;
+        const answer = harness.streams.open_admits(
+            harness.tick(),
+            stream.visitor,
+            user,
+            stream.operation,
+            index,
+        );
+        assert(answer == admits);
+        if (admits) {
+            harness.stats.replaced += 1;
+            harness.close(index);
+        } else {
+            harness.stats.replace_refused += 1;
+            if (!paused and session_ok) harness.stats.replace_refused_room += 1;
+            // Nothing changed: the stream is as it was.
+            assert(harness.streams.entries[index].state == .open);
+        }
+        harness.open_as(stream.visitor, user, stream.operation);
+    }
+
+    fn open_as(harness: *Harness, visitor: u128, user: u128, operation: u16) void {
+        const random = harness.random_spread();
         const model = &harness.model;
         const pause = &model.pauses[operation];
         if (harness.now < pause.end) {

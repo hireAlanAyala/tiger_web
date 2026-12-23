@@ -553,6 +553,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             var pos: u32 = start + 1;
             var scripts: u8 = 0;
+            // The page: the html items together, held to the SDK's
+            // `page_max` here, as the SDK holds it at the render
+            // (`answer.ts`, `itemsEncode`), whatever form the request is
+            // answered in. Within it, what the form does not fit is the
+            // render's failure, decided by the server.
+            const page_max = @import("http_response.zig").answer_page_max;
+            var page_len: u64 = 0;
             for (0..count) |index| {
                 if (answer.len - pos < proto.item_header_size) {
                     log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} of " ++
@@ -577,8 +584,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return false;
                 }
                 if (kind != .html) scripts += 1;
+                if (kind == .html) page_len += len;
+                if (page_len > page_max) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of " ++
+                        ".{s} is {d} bytes, the limit is {d} (the SDK's page_max)", .{
+                        reference, operation, page_len, page_max,
+                    });
+                    return false;
+                }
                 pos += len;
             }
+            assert(page_len <= page_max);
             assert(pos <= answer.len);
             if (pos != answer.len) {
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: {d} bytes after " ++

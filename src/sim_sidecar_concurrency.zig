@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const App = @import("app.zig");
 const marks = @import("framework/marks.zig");
 const constants = @import("framework/constants.zig");
+const SimIO = @import("sim_io.zig").SimIO;
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
 const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
@@ -565,4 +566,101 @@ test "request deadline: a two-trip mutation waiting in its slot for the turn is 
     try late.expect_failure(.nothing_applied);
     try first.expect_ok();
     try std.testing.expect(h.server.mutation_turn == null);
+}
+
+test "request deadline: a mutation waiting for the turn without a slot is answered at it" {
+    // The sidecar answers each mutation's handle slowly, within its
+    // CALL's limit: the turn passes from one to the next, and the last
+    // in the queue has waited past its deadline before its turn comes.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    var clients: [4]usize = undefined;
+    for (&clients, 0..) |*client, index| client.* = SimIO.client_small_first + index;
+    for (clients) |client| {
+        h.io.connect_client(client, TestHarness.http_listen_fd);
+        for (0..TestHarness.max_wait_ticks) |_| {
+            h.tick_server();
+            if (h.io.clients[client].accepted) break;
+        } else return error.TestUnexpectedResult;
+    }
+    const mark_waits = marks.check("mutation turn: connection waits");
+    for (clients, 0..) |client, index| {
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/products/aabbccdd11223344aabbccdd1122000{d}", .{
+            index + 1,
+        }) catch unreachable;
+        h.io.inject_put(client, path, "{\"name\":\"A\"}");
+        run_server_ticks(&h, 2);
+    }
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (waiting_count(&h) == clients.len - 1) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    try mark_waits.expect_hit();
+    // The queue's order is the order the server read the requests in.
+    const last = client_of(&h, h.server.mutation_waiting_tail.?);
+    // Two waits end before the second holder's deadline; a third holder's
+    // turn does not end before the last's.
+    const slow_ticks = constants.request_deadline_ticks * 2 / 5;
+    comptime assert(slow_ticks < constants.sidecar_response_timeout_ticks);
+    for (0..2) |index| {
+        const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
+        try std.testing.expectEqual(.handle_pending, holder.stage);
+        const client = client_of(&h, holder.connection.?);
+        try std.testing.expect(client != last);
+        const reference = holder.reference;
+        run_server_ticks(&h, slow_ticks);
+        // The sidecar reads the CALL and answers in the ticks the
+        // simulated socket takes; the next holder's CALL, in the same
+        // slot or the other, is not answered here.
+        for (0..TestHarness.max_wait_ticks) |_| {
+            if (holder.stage != .handle_pending or holder.reference != reference) break;
+            h.sidecar.tick();
+            h.tick_server();
+        } else return error.TestUnexpectedResult;
+        for (0..TestHarness.max_wait_ticks) |_| {
+            if (h.io.read_response(client) != null and h.server.mutation_turn != null) break;
+            h.tick_server();
+        } else return error.TestUnexpectedResult;
+        try h.io.read_response(client).?.expect_ok();
+        try std.testing.expectEqual(@as(u32, @intCast(clients.len - 2 - index)), waiting_count(&h));
+    }
+    // The third has the turn; the last has waited in the queue, without
+    // a slot, since its dispatch: past its deadline it is answered,
+    // nothing applied, before the third's CALL reaches its limit.
+    const third = client_of(&h, h.server.pipeline_slots[h.server.mutation_turn.?].connection.?);
+    try std.testing.expectEqual(h.server.mutation_waiting_head, h.server.mutation_waiting_tail);
+    const mark = marks.check("request deadline: waited");
+    var ticks: u32 = 0;
+    while (h.io.read_response(last) == null) : (ticks += 1) {
+        if (ticks > slow_ticks) return error.TestUnexpectedResult;
+        h.tick_server();
+    }
+    try mark.expect_hit();
+    try h.io.read_response(last).?.expect_failure(.nothing_applied);
+    try std.testing.expect(h.server.mutation_waiting_head == null);
+    try std.testing.expect(h.server.mutation_turn != null);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.read_response(third) != null) break;
+        h.tick_all();
+    }
+    try h.io.read_response(third).?.expect_ok();
+}
+
+/// The client whose connection `conn` is.
+fn client_of(h: *const TestHarness, conn: anytype) usize {
+    for (&h.io.clients, 0..) |*client, index| {
+        if (client.accepted and client.fd == conn.fd) return index;
+    }
+    unreachable;
+}
+
+fn waiting_count(h: *const TestHarness) u32 {
+    var count: u32 = 0;
+    var next = h.server.mutation_waiting_head;
+    while (next) |conn| : (next = conn.active_next) count += 1;
+    return count;
 }

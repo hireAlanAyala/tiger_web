@@ -7,9 +7,11 @@
 //   - a live operation asked for with Kissly-Stream: 1: a stream keyed by
 //     (visitor, page, operation), which a request of the same key replaces,
 //     with heartbeats, a lifetime, the refusal for room with `retry:`, and
-//     an end with the terminating chunk;
+//     an end with the terminating chunk; no `retry:` at its opening;
 //   - the framework's own answers: a notice into #kissly-failure (a failure,
-//     a page of another build, an address no route takes).
+//     a page of another build, an address no route takes), in the words
+//     and element of src/framework/failure_page.zig; to a navigation, the
+//     failure document or the plain answer, as the server's.
 // The server reads no markup: the pages are the build's rewrite (pages/),
 // and the engine's script element is the build's (pages/head.js).
 //
@@ -18,17 +20,62 @@
 // held one: one connection.
 import http from 'node:http'
 import fs from 'node:fs'
-import { sumOf, digest, itemsCheck, eventOf, answerScriptOf, documentOf } from './wire.js'
+import {
+  sumOf, digest, itemsCheck, eventOf, documentOf, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
+  streamHead, streamEndChunk, chunkOf, streamRefusalOf,
+} from './wire.js'
 import { renderItems } from '../../../ts/src/items.ts'
-import { engineElement, engineElementSet } from './pages/head.js'
+import { engineElementSet } from './pages/head.js'
 import * as board from './pages/board.js'
 import * as shop from './pages/shop.js'
 import * as itemsPage from './pages/items.js'
 import * as misc from './pages/misc.js'
 import * as form from './pages/form.js'
 
-export const policy = "script-src 'self'; object-src 'none'; base-uri 'none'"
+export { policy }
 export const hostile = '</script><!--<script>  "\'`\\ ${x} </SCRIPT ' + 'x'.repeat(30 * 1024)
+
+// The writers of the server's answers over node's http, exported for the
+// vectors' check of their bytes (vectors_test.js).
+//
+// A call's answer: a body with no length that ends when the connection
+// closes, as the server's (`Connection: close`, no Content-Length).
+export function callHeadSend(res) {
+  res.sendDate = false
+  res.useChunkedEncodingByDefault = false
+  res.writeHead(200, callHeaders)
+}
+export function callSendWhole(res, event) {
+  if (!res.headersSent) callHeadSend(res)
+  res.write(event)
+  res.end()
+}
+// A navigation's document, with a new visitor's cookie when it has none.
+export function documentSendWhole(res, document, cookie = null) {
+  res.sendDate = false
+  const headers = documentHeaders(document.length)
+  if (cookie !== null) headers['Set-Cookie'] = cookie
+  res.writeHead(200, headers)
+  res.end(document)
+}
+// A stream is written on its socket as the server writes it: node's own
+// chunked answer adds `Connection: keep-alive` and `Keep-Alive`, which
+// the server does not send. The connection is the stream's to its end:
+// node writes nothing on it, and it is closed after the terminating
+// chunk (`Connection.stream_finish`).
+export function streamOf(res) {
+  const socket = res.socket
+  return {
+    socket,
+    write: (text) => { if (!socket.destroyed) socket.write(text) },
+    end: () => { if (!socket.destroyed) socket.end(streamEndChunk) },
+    destroy: () => socket.destroy(),
+    onClose: (fn) => socket.on('close', fn),
+  }
+}
+export function streamRefusalSend(res, retryMs) {
+  res.socket.end(streamRefusalOf(retryMs))
+}
 
 function database() {
   return {
@@ -57,7 +104,7 @@ export function standIn(engineFile) {
   const engineBuild = digest(engineBytes)
   engineElementSet(engineBuild)
   const ctl = {
-    build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, retryMs: 1000, refuseRetryMs: 500,
+    build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, refuseRetryMs: 500,
     streamsPerVisitor: 4, keepReplacedUntilReleased: false, log: [], db: database(), references: 0,
   }
   const db = () => ctl.db
@@ -76,11 +123,12 @@ export function standIn(engineFile) {
   }
 
   // --- answers ---------------------------------------------------------------
-  const notice = (text) => [{ kind: 'html', text: `<div id="kissly-failure" role="alert" class="kissly-notice"><p>${text}</p></div>` }]
-  function failureItems(why) {
-    const reference = (++ctl.references).toString(16).padStart(8, '0')
+  // A failure here is a handler that threw, or a list the SDK or the
+  // server refused: outcome `failed`, as the server's for the same.
+  function failureReference(why) {
+    const reference = (++ctl.references).toString(16).padStart(32, '0')
     ctl.log.push({ kind: 'failure', reference, why })
-    return notice(`The operation failed. Nothing was applied. Reference ${reference}.`)
+    return reference
   }
   // The render's list, checked; the failure notice where it could not be
   // carried out.
@@ -94,22 +142,29 @@ export function standIn(engineFile) {
       return { items, failed: false }
     } catch (error) {
       if (!(error instanceof Error)) throw error
-      return { items: failureItems(error.message), failed: true }
+      const reference = failureReference(error.message)
+      return { items: noticeItems('failed', reference), failed: true, reference }
     }
   }
   function eventFor(items) {
     const sum = sumOf(items)
     return { sum, text: eventOf(`${ctl.build} ${sum}`, items) }
   }
-  // A navigation's document: the render's markup as it is, then its answer
-  // script. The server's own documents (the failure page, a fragment asked
-  // for by a navigation) carry the engine's element, which it knows.
-  function navigationOf(items, failed, live) {
-    const sum = sumOf(items)
-    if (!failed) return documentOf(engineBuild, `${ctl.build} ${sum}`, live, items)
-    const markup = `<!DOCTYPE html><html><head><meta charset="utf-8">${engineElement}<title>Failed</title></head><body>${items[0].text}</body></html>`
-    return markup + answerScriptOf(`${ctl.build} ${sum}`, false, [])
+
+  // A navigation that failed: the server's failure document, today's, not
+  // the engine's element (`failure_page.write`): no engine, no answer
+  // script, no policy, never cached.
+  function failureDocumentSend(req, res, reference) {
+    const document = Buffer.from(failureDocument('failed', reference))
+    const headers = {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': document.length, Connection: 'close',
+    }
+    if (cookies(req).kv === undefined) headers['Set-Cookie'] = visitorCookie()
+    res.sendDate = false
+    res.writeHead(200, headers)
+    res.end(document)
   }
+  const visitorCookie = () => `kv=${ctl.references}${Date.now().toString(16)}; Path=/; SameSite=Lax`
 
   // --- the gate ----------------------------------------------------------------
   function held(entry) {
@@ -128,51 +183,58 @@ export function standIn(engineFile) {
     return rule
   }
 
-  // A call's answer: headers and the event together, or the headers at once
-  // with `early`.
+  // A call's answer (`callSendWhole`): headers and the event together, or
+  // the headers at once with `early`. A cut closes the connection mid-way:
+  // as the body has no length, the browser reads that as the body's end;
+  // with `reset` the connection is reset instead, which it reads as an
+  // error (a proxy or the network between).
   function callSend(res, info, event) {
-    const headers = {
-      'content-type': 'text/event-stream', 'cache-control': 'no-store', 'content-security-policy': policy,
-      'content-length': Buffer.byteLength(event.text),
-    }
     const entry = { id: gate.nextId++, info: { ...info, sum: event.sum }, kind: 'call' }
     entry.deliver = (options = {}) => {
       if (res.destroyed) return
-      if (!res.headersSent) res.writeHead(200, headers)
+      if (!res.headersSent) callHeadSend(res)
+      const cut = () => (options.reset ? res.socket.resetAndDestroy() : res.socket.end())
       if (options.cut) {
         const lines = event.text.split('\n')
         res.write(lines.slice(0, Math.max(1, Math.floor(lines.length / 2))).join('\n') + '\n')
-        setTimeout(() => res.destroy(), 30)
+        setTimeout(cut, 30)
       } else if (options.cutAfterEvent) {
         res.write(event.text)
-        setTimeout(() => res.destroy(), 30)
-      } else res.end(event.text)
+        setTimeout(cut, 30)
+      } else callSendWhole(res, event.text)
     }
     const rule = ruleFor(entry.info)
     if (rule === null) return entry.deliver()
-    if (rule.early) { res.writeHead(200, headers); res.flushHeaders() }
+    if (rule.early) { callHeadSend(res); res.flushHeaders() }
     if (rule.drop) { res.destroy(); return }
     held(entry)
   }
 
   // --- streams ---------------------------------------------------------------
-  // The events ready at once go out in one write, as a server flushes
-  // what it has: a browser may read them in one chunk.
+  // Each event is one chunk; the events ready at once go out in one write,
+  // as a server flushes what it has: a browser may read them at once. The
+  // headers go with the first event, as the server's do
+  // (`sse.stream_open_frame`): a stream whose first event is held has not
+  // begun.
   function pump(stream) {
     let ready = ''
+    const head = () => { if (stream.headSent) return ''; stream.headSent = true; return streamHead }
     while (stream.queue.length > 0 && !stream.queue[0].held) {
       const entry = stream.queue.shift()
       if (stream.closed) continue
       if (entry.options?.cut) {
         const lines = entry.text.split('\n')
-        stream.res.write(ready + lines.slice(0, Math.max(1, Math.floor(lines.length / 2))).join('\n') + '\n')
+        const part = Buffer.byteLength(lines.slice(0, Math.max(1, Math.floor(lines.length / 2))).join('\n') + '\n')
+        const bytes = Buffer.from(ready + head() + chunkOf(entry.text))
+        const whole = bytes.length - Buffer.byteLength(entry.text) - 2
+        stream.out.write(bytes.subarray(0, whole + part))
         stream.queue.length = 0
         setTimeout(() => streamClose(stream, 'cut'), 30)
         return
       }
-      ready += entry.text
+      ready += head() + chunkOf(entry.text)
     }
-    if (ready !== '' && !stream.closed) stream.res.write(ready)
+    if (ready !== '' && !stream.closed) stream.out.write(ready)
     if (stream.closeWhenDrained && stream.queue.length === 0) streamClose(stream, 'replaced (after its held events)')
   }
   function enqueue(stream, kind, event, extra = {}) {
@@ -184,8 +246,10 @@ export function standIn(engineFile) {
     if (entry.held) held(entry)
     pump(stream)
   }
-  // A stream the server ends is ended with the terminating chunk; one that
-  // is cut loses its connection mid-event.
+  // A stream the server ends is ended with the terminating chunk, and its
+  // connection closed after it; one that is cut loses its connection
+  // mid-event. One ended before its first event was sent is told to ask
+  // again, as a refusal is (`server_streams.zig`: its place `ended`).
   function streamClose(stream, why) {
     if (stream.closed) return
     stream.closed = true
@@ -193,8 +257,15 @@ export function standIn(engineFile) {
     clearTimeout(stream.lifetime)
     if (streams.get(stream.key) === stream) streams.delete(stream.key)
     ctl.log.push({ kind: 'stream-close', key: stream.key, url: stream.url, why })
-    if (why === 'cut' || why === 'client') stream.res.destroy()
-    else stream.res.end()
+    if (why === 'cut' || why === 'client') stream.out.destroy()
+    else if (!stream.headSent) stream.out.socket.end(streamRefusalOf(ctl.refuseRetryMs))
+    else stream.out.end()
+  }
+  // A refusal: for room, or because the first page could not be given
+  // (`stream_first_render_failed`: the retry, never the failure notice).
+  function streamRefuse(res, key, url, why) {
+    ctl.log.push({ kind: 'stream-refused', key, url, why })
+    streamRefusalSend(res, ctl.refuseRetryMs)
   }
   function streamOpen(res, route, visitor, page, order, query, url) {
     const key = `${visitor} ${page} ${route.op}`
@@ -205,31 +276,29 @@ export function standIn(engineFile) {
       else streamClose(old, 'replaced')
     }
     const visitorStreams = [...streams.values()].filter((stream) => stream.visitor === visitor && !stream.closed)
-    if (visitorStreams.length >= ctl.streamsPerVisitor) {
-      ctl.log.push({ kind: 'stream-refused', key, url })
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'content-security-policy': policy })
-      res.end(`retry: ${ctl.refuseRetryMs}\n\n`)
-      return
-    }
-    res.writeHead(200, {
-      'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no', 'content-security-policy': policy,
-    })
-    res.write(`retry: ${ctl.retryMs}\n\n`)
-    const stream = { key, visitor, page, route, query, url, res, queue: [], lastSum: null, closed: false, order }
+    if (visitorStreams.length >= ctl.streamsPerVisitor) return streamRefuse(res, key, url, 'room')
+    const result = run(route, { id: null, query, body: {} })
+    if (result.failed) return streamRefuse(res, key, url, 'first render failed')
+    const out = streamOf(res)
+    const stream = { key, visitor, page, route, query, url, out, queue: [], lastSum: null, closed: false, order, headSent: false }
     streams.set(key, stream)
     ctl.log.push({ kind: 'stream-open', key, url, order, op: route.op })
-    // The heartbeat the Zig server sends (sse.zig): an empty comment.
-    stream.heartbeat = setInterval(() => { if (stream.queue.length === 0) stream.res.write(':\n\n') }, ctl.heartbeatMs)
+    // The heartbeat the Zig server sends (sse.zig): an empty comment, one
+    // chunk.
+    stream.heartbeat = setInterval(() => { if (stream.headSent && stream.queue.length === 0) stream.out.write(chunkOf(':\n\n')) }, ctl.heartbeatMs)
     stream.lifetime = setTimeout(() => streamClose(stream, 'lifetime'), ctl.lifetimeMs)
-    res.on('close', () => streamClose(stream, 'client'))
-    const result = run(route, { id: null, query, body: {} })
+    out.onClose(() => streamClose(stream, 'client'))
     enqueue(stream, 'first', eventFor(result.items), { order })
     commitsFlush()
   }
   function rerender(tables) {
     for (const stream of [...streams.values()]) {
       if (stream.closed || !stream.route.reads.some((table) => tables.includes(table))) continue
-      const event = eventFor(run(stream.route, { id: null, query: stream.query, body: {} }).items)
+      const result = run(stream.route, { id: null, query: stream.query, body: {} })
+      // A re-render that failed sends nothing (the server backs off and
+      // tries again; its stream ends after failures in a row).
+      if (result.failed) continue
+      const event = eventFor(result.items)
       // Unchanged, so not sent: the sum of the whole list.
       if (event.sum !== stream.lastSum) enqueue(stream, 'event', event)
     }
@@ -266,17 +335,20 @@ export function standIn(engineFile) {
 
     if (request === undefined) {
       if (found === null) {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy })
-        return res.end('<!DOCTYPE html><title>Not found</title><p>This could not be done.</p>')
+        // The plain answer, as today (`unmapped_response` in server.zig).
+        const plain = 'invalid request\n'
+        res.sendDate = false
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': plain.length, connection: 'close' })
+        return res.end(plain)
       }
       ctl.log.push({ kind: 'navigation', url: req.url })
       const result = run(found.route, { id: found.id, query: url.searchParams, body })
       commitsFlush()
-      const document = Buffer.from(navigationOf(result.items, result.failed, found.route.live))
-      const headers = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy, 'content-length': document.length }
-      if (cookies(req).kv === undefined) headers['set-cookie'] = `kv=${ctl.references}${Date.now().toString(16)}; Path=/; SameSite=Lax`
-      res.writeHead(200, headers)
-      return res.end(document)
+      res.sendDate = false
+      if (result.failed) return failureDocumentSend(req, res, result.reference)
+      const sum = sumOf(result.items)
+      const document = Buffer.from(documentOf(engineBuild, `${ctl.build} ${sum}`, found.route.live, result.items))
+      return documentSendWhole(res, document, cookies(req).kv === undefined ? visitorCookie() : null)
     }
 
     const fields = /^([0-9a-f]{32}) (\d+)$/.exec(request)
@@ -288,9 +360,9 @@ export function standIn(engineFile) {
     }
     ctl.log.push({ kind: wantsStream ? 'stream-request' : 'call', url: req.url, order, op: info.op, build: req.headers['kissly-build'] })
     if (req.headers['kissly-build'] !== ctl.build) {
-      return callSend(res, { ...info, notice: 'out-of-date' }, eventFor(notice('This page is out of date. Nothing was changed. Reload to continue.')))
+      return callSend(res, { ...info, notice: 'out-of-date' }, eventFor(noticeItems('out_of_date', null)))
     }
-    if (found === null) return callSend(res, { ...info, notice: 'no-route' }, eventFor(notice('This could not be done.')))
+    if (found === null) return callSend(res, { ...info, notice: 'no-route' }, eventFor(noticeItems('not_done', null)))
     if (wantsStream && found.route.live) return streamOpen(res, found.route, visitor, page, order, url.searchParams, req.url)
     const result = run(found.route, { id: found.id, query: url.searchParams, body })
     const event = eventFor(result.items)

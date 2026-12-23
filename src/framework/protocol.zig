@@ -1819,12 +1819,12 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // none has it, and the SDK refuses a route body over it at the
         // `route` that returned it, as the server does at the RESULT.
         "\"body_max_default\":{d}," ++
-        // The most bytes of page a handle answer can carry: the larger
-        // of a full page's and a Datastar page's budgets in a large
-        // response buffer (`http_response.answer_page_max`). The CALL
-        // does not say which the request is, so the SDK checks the
-        // larger; the server refuses a full page in the 112 bytes
-        // between them.
+        // The most bytes of page a handle answer can carry: the page of
+        // one line every form of answer delivers from a large response
+        // buffer, the smallest of their budgets
+        // (`http_response.answer_page_max`, 130,320). The CALL does not
+        // say which form its request is answered in, so the SDK and the
+        // server hold a page to this one number.
         "\"page_max\":{d}," ++
         // The bytes of the operation's context (time, visitor, user,
         // seed) that start the args of an operation's CALLs.

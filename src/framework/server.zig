@@ -913,15 +913,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // is a whole document for a navigation and a Datastar event
             // for a Datastar request (`failure_page.zig`), and some are
             // given before a slot exists (`dispatch_sidecar`).
-            conn.is_datastar_request = parsed.is_datastar_request;
+            // Which client it is: `Answers.client_of` decides.
+            const client = Answers.client_of(parsed);
+            conn.is_datastar_request = client.datastar;
+            conn.engine = client.engine;
             conn.dispatch = parsed.dispatch;
-            // The engine's request, when the project's pages use the
-            // engine (`server_answers.zig`): its answer is the engine's,
-            // a Datastar header beside it ignored. A server with no
-            // engine answers it as any request, `Kissly-Request` giving
-            // only the order of dispatch.
-            conn.engine = if (App.engine_build != 0) parsed.engine else null;
-            if (conn.engine != null) conn.is_datastar_request = false;
             // Who is asking, once per request: a request dispatched
             // again after a wait (for a slot, a sidecar, the mutation
             // turn) keeps the visitor it was given, which is the one
@@ -1094,7 +1090,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .incomplete, .invalid => unreachable,
             };
             // Pair: `try_dispatch` set it from the same request.
-            assert(conn.is_datastar_request == parsed.is_datastar_request);
+            assert(conn.is_datastar_request == Answers.client_of(parsed).datastar);
+            assert((conn.engine != null) == (Answers.client_of(parsed).engine != null));
 
             // No route names a cron (`project.cron_intervals_check`).
             assert(!App.is_cron(route.operation));
@@ -2570,7 +2567,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .incomplete, .invalid => unreachable,
             };
             // Pair: `try_dispatch` set it from the same request.
-            assert(conn.is_datastar_request == parsed.is_datastar_request);
+            assert(conn.is_datastar_request == Answers.client_of(parsed).datastar);
+            assert((conn.engine != null) == (Answers.client_of(parsed).engine != null));
 
             const msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
                 if (handler.is_handler_pending()) return false;
@@ -3147,11 +3145,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// is for once encoded, in a large buffer if not in the
         /// connection's own (`App.response_page_fits(.large, ...)`: a
         /// Datastar page by its size as an event, a data line for each
-        /// of its lines); otherwise, with a warning, a violation when
-        /// the SDK refuses the same page (`answer.ts`,
-        /// `handleAnswerEncode`). The SDK checks a full page's budget,
-        /// not knowing whether a request is Datastar's: a Datastar page
-        /// within that budget that does not fit just fails. Checked
+        /// of its lines); otherwise, with a warning, the render's
+        /// failure. A page the SDK refuses (`answer.ts`, `itemsEncode`:
+        /// over `page_max`, one number for every form) was refused, a
+        /// violation, where the answer was read (`items_read`); a page
+        /// within it whose lines' framing does not fit just fails. Checked
         /// here, before `.execute_writes`, so a page that cannot be
         /// sent fails the request with none of its writes applied. A
         /// submitted operation and a cron's run have no browser and no
@@ -3189,12 +3187,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 else
                     "",
             });
-            // The SDK refuses a page over its `page_max`
-            // (`http_response.answer_page_max`): a larger one is the
-            // sidecar's fault; one within it that this request's budget
-            // does not fit is the render's failure.
-            const sdk_page_max = http_response.answer_page_max;
-            return if (html_len > sdk_page_max) .violation else .failed;
+            // A page over the SDK's `page_max` was refused where the
+            // answer was read (`sidecar_answer.zig`, `items_read`), a
+            // violation: one within it that this request's budget does
+            // not fit is the render's failure.
+            assert(html_len <= http_response.answer_page_max);
+            return .failed;
         }
 
         /// Reserve the buffer the page will be sent from: none for a page

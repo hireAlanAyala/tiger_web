@@ -1308,13 +1308,13 @@ fn run_server_and_sidecar(h: *TestHarness, ticks: u32) void {
 // refused.
 // =====================================================================
 
-fn pause_ticks_of(h: *const TestHarness, operation: project.Operation) u32 {
+pub fn pause_ticks_of(h: *const TestHarness, operation: project.Operation) u32 {
     return h.server.live.streams.pause_ticks(@intFromEnum(operation));
 }
 
 /// Tick everything until the server has asked for `count` kills, the
 /// last by the time limit of a render of the hung visitor's.
-fn run_until_killed(h: *TestHarness, count: usize) !void {
+pub fn run_until_killed(h: *TestHarness, count: usize) !void {
     for (0..constants.sidecar_response_timeout_ticks + ticks_max) |_| {
         if (h.kills().len == count) return;
         h.tick_all();

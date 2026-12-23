@@ -221,7 +221,28 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             const place = &server_streams.places[index(connections, conn)];
             assert(place.* == .none);
             const identity = conn.identity.?;
-            server_streams.replace(connections, conn, operation, tick);
+            // The engine's stream of the same key is replaced only by a
+            // request that is given a place: one refused leaves the page
+            // its stream (`Streams.open_admits`).
+            if (server_streams.key_held(connections, conn, operation)) |replaced| {
+                const admits = server_streams.streams.open_admits(
+                    tick,
+                    identity.visitor,
+                    identity.user,
+                    operation,
+                    replaced,
+                );
+                if (admits) {
+                    log.mark.debug("stream: replaced by a request of its key stream={d}", .{
+                        replaced,
+                    });
+                    server_streams.end(connections, replaced, tick);
+                } else {
+                    log.mark.debug("stream: a request of its key refused, kept stream={d}", .{
+                        replaced,
+                    });
+                }
+            }
             const opened = server_streams.streams.open(
                 tick,
                 identity.visitor,
@@ -250,21 +271,18 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             return opened;
         }
 
-        /// The engine's stream request on `conn` has the key of a stream
-        /// that is open, its visitor's, its page's (`Kissly-Request`) and
-        /// of `operation`: that stream ends now, so that the request takes
-        /// its place in the same tick (`docs/plans/client-travel.md`,
-        /// section 5). A call of a page's live operation replaces its
-        /// page's stream this way. The stream ended is not its visitor's
-        /// any more while its render runs on (`Streams.open`).
-        fn replace(
-            server_streams: *ServerStreams,
-            connections: []Connection,
+        /// The open stream with the key of the engine's stream request on
+        /// `conn`, if one is: its visitor's, its page's (`Kissly-Request`)
+        /// and of `operation` (`docs/plans/client-travel.md`, section 5).
+        /// A call of a page's live operation replaces its page's stream.
+        /// One place a key: every open looks here first.
+        fn key_held(
+            server_streams: *const ServerStreams,
+            connections: []const Connection,
             conn: *const Connection,
             operation: u16,
-            tick: u32,
-        ) void {
-            const engine = conn.engine orelse return;
+        ) ?u8 {
+            const engine = conn.engine orelse return null;
             const visitor = conn.identity.?.visitor;
             for (server_streams.places, connections) |place, *other| {
                 const stream = switch (place) {
@@ -276,15 +294,12 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 const entry = &server_streams.streams.entries[stream];
                 if (entry.visitor != visitor) continue;
                 if (entry.operation != operation) continue;
-                // Pair: one place a key (this function, at every open).
+                // Pair: one place a key.
                 assert(other != conn);
-                log.mark.debug("stream: replaced by a request of its key stream={d} fd={d}", .{
-                    stream,
-                    other.fd,
-                });
-                server_streams.end(connections, stream, tick);
-                return;
+                assert(entry.state == .open);
+                return stream;
             }
+            return null;
         }
 
         pub fn place_of(

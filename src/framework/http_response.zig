@@ -83,6 +83,9 @@ pub const ResponseBuffer = enum {
 /// | connection's, 65,536   | 65,536-512 = 65,024  | 65,536-352-48 = 65,136    |
 /// | large, 131,072         | 131,072-512 = 130,560| 131,072-352-48 = 130,672  |
 ///
+/// A sidecar's page is held to the smallest of every form's,
+/// `answer_page_max` (130,320), by the SDK.
+///
 /// No length on the way is narrower than 32 bits: the response's offset
 /// and length (`Response`), the connection's send positions, and
 /// Content-Length, formatted from a u32 (6 digits here). The event
@@ -117,18 +120,53 @@ pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
         buffer.size() - header_reserve;
 }
 
-/// The most bytes of page a handle answer can carry, the larger of the
-/// two budgets in a large buffer: the CALL does not say which a request
-/// is, so the SDK holds a page to this (`page_max` in the vectors) and
-/// the server refuses, as the render's failure, a page within it that
-/// its own request's budget does not fit. Since the header reserve grew
-/// to hold the engine's policy (512), a Datastar page's budget is the
-/// larger, by 112 bytes.
-pub const answer_page_max: u32 = @max(page_max(.large, false), page_max(.large, true));
+/// The most bytes of page a handle answer can carry: the page of one
+/// line that every form of answer delivers from a large buffer, the
+/// smallest of their budgets. The CALL does not say which form its
+/// request is answered in, so the SDK holds a render's html to this one
+/// number (`page_max` in the generated protocol constants), and the
+/// server takes a page of one line at it in every form:
+///
+/// | form                    | budget in a large buffer, one line       |
+/// |-------------------------|------------------------------------------|
+/// | a full page             | 131,072-512 = 130,560                    |
+/// | Datastar's event        | 131,072-352-48 = 130,672                 |
+/// | the engine's event      | 131,072-352-102 = 130,618                |
+/// | the engine's document   | 131,072-512-240 = 130,320 (live; 130,325)|
+///
+/// What the SDK cannot see stays the server's to refuse, as the
+/// render's failure (nothing applied, the sidecar kept): a page of many
+/// lines whose lines' framing does not fit (Datastar's and the engine's
+/// events give each line a data line of its own), and a live page's
+/// document or event over a stream's event (`engine_stream_event_max`).
+/// A page over this one number broke the protocol: the SDK refuses it at
+/// the render, the server where it reads the answer
+/// (`sidecar_answer.zig`, `items_read`), whatever the form. Before the
+/// engine this was 130,672, Datastar's budget, and a full page between
+/// 130,561 and 130,672 passed the SDK and failed at the server.
+pub const answer_page_max: u32 = @min(
+    @min(page_max(.large, false), page_max(.large, true)),
+    @min(engine_event_page_max, engine_document_page_max),
+);
+
+/// The html of one item of one line that the engine's call event holds
+/// in a large buffer: the event's headers, its head and stamp, the
+/// item's data line.
+const engine_event_page_max: u32 = http.response_large_max - sse.headers_max -
+    (kissly.event_empty_size + kissly.html_line_overhead);
+
+/// The same for a navigation's document, live (the longer script): the
+/// header reserve, the document's wrapping and its answer script.
+const engine_document_page_max: u32 = http.response_large_max - header_reserve -
+    @as(u32, @intCast(kissly.document_size(&.{.{ .kind = .html, .bytes = "" }}, true)));
 
 comptime {
-    assert(answer_page_max == 130_672);
-    assert(answer_page_max == page_max(.large, true));
+    assert(answer_page_max == 130_320);
+    assert(answer_page_max == engine_document_page_max);
+    assert(engine_event_page_max == 130_618);
+    // At the limit, a page of one line fits every form.
+    assert(answer_page_max <= page_max(.large, false));
+    assert(answer_page_max <= page_max(.large, true));
 }
 
 /// Whether `page` fits the response it is for, in `buffer`, once

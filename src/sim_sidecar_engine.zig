@@ -21,7 +21,9 @@ const assert = std.debug.assert;
 const App = @import("app.zig");
 const constants = @import("framework/constants.zig");
 const failure_page = @import("framework/failure_page.zig");
+const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
+const http_response = @import("framework/http_response.zig");
 const kissly = @import("framework/kissly.zig");
 const protocol = @import("framework/protocol.zig");
 const sse = @import("framework/sse.zig");
@@ -29,6 +31,7 @@ const project = @import("project");
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const streams_tests = @import("sim_sidecar_streams.zig");
 const stdx = @import("stdx");
+const SimIO = @import("sim_io.zig").SimIO;
 const cookie_issued_ms = @import("sim_io.zig").cookie_issued_ms;
 const TestHarness = sidecar_harness.TestHarness;
 const Server = sidecar_harness.Server;
@@ -237,6 +240,61 @@ test "engine: an answer over its buffer is refused before any write is applied" 
     try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
     // The sidecar is kept: no protocol broken.
     try std.testing.expect(h.server.sidecar_any_ready());
+}
+
+test "engine: a page at the SDK's limit fits each form; one byte over broke the protocol" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // One line: no framing per line to fit, only the form's own.
+    const page_max = http_response.answer_page_max;
+    const markup = try std.testing.allocator.alloc(u8, page_max + 1);
+    defer std.testing.allocator.free(markup);
+
+    @memset(markup, 'x');
+    const list = try std.testing.allocator.alloc(u8, markup.len + 16);
+    defer std.testing.allocator.free(list);
+
+    const at_limit = [_]kissly.Item{html(markup[0..page_max])};
+    h.sidecar.items = list_encode(list, &at_limit);
+    // A call: its event.
+    call_post(&h);
+    const event = h.wait_response() orelse return error.TestUnexpectedResult;
+    try event.expect_ok();
+    try std.testing.expectEqual(kissly.event_size(&at_limit), event.body.len);
+    h.prepare_next_request();
+    // A navigation: its document.
+    h.io.inject_get(TestHarness.http_slot, login_path);
+    const document = h.wait_response() orelse return error.TestUnexpectedResult;
+    try document.expect_ok();
+    try std.testing.expectEqual(kissly.document_size(&at_limit, false), document.body.len);
+    h.prepare_next_request();
+    // A live page's document, the longest form, fits a large buffer
+    // (the limit is its), but not a stream's event: the render's
+    // failure, the sidecar kept.
+    comptime assert(http.response_large_max - http_response.header_reserve ==
+        http_response.answer_page_max + 240);
+    h.sidecar.route_operation = project.live_operation_two_trips;
+    h.io.inject_get(TestHarness.http_slot, collection_path);
+    const live = h.wait_response() orelse return error.TestUnexpectedResult;
+    try live.expect_failure(.failed);
+    try std.testing.expect(h.server.sidecar_any_ready());
+    h.sidecar.route_operation = null;
+    h.prepare_next_request();
+    // One byte over: no correct sidecar sends it.
+    const over = [_]kissly.Item{html(markup)};
+    h.sidecar.items = list_encode(list, &over);
+    const rows_before = sidecar_harness.rows_count(&h);
+    const mark = marks.check("(the SDK's page_max)");
+    call_post(&h);
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try notice_expect(refused.body, .failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    try std.testing.expect(!h.server.sidecar_any_ready());
 }
 
 test "engine: a call of another build is told it is out of date, before any route runs" {
@@ -517,4 +575,189 @@ test "engine stream: another visitor's request of the same page does not replace
     try engine_stream_open(&h, client_first + 1, page_hex);
     try std.testing.expectEqual(@as(u32, 2), h.server.live.open_count());
     try std.testing.expect(connection_of(&h, client_first) != null);
+}
+
+// =====================================================================
+// Both clients' headers on one request: the engine's answer.
+// =====================================================================
+
+/// An engine's call that also says `Datastar-Request`: the engine's
+/// headers win (`server_answers.client_of`), the Datastar header is
+/// ignored.
+const both_headers = call_headers ++ "Datastar-Request: true\r\n";
+
+test "engine: a call with Datastar's header too is the engine's, for a sidecar's operation" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var list_buf: [512]u8 = undefined;
+    h.sidecar.items = list_encode(&list_buf, &items_ordered);
+    var body_buf: [128]u8 = undefined;
+    const body = h.post_body(&body_buf);
+    h.io.inject_post_with_headers(TestHarness.http_slot, "/products", body, both_headers);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    var event_buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(event_of(&event_buf, &items_ordered), response.body);
+}
+
+test "engine: a call with Datastar's header too is the engine's, for a Zig handler's" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const path = sidecar_harness.native_path;
+    h.io.inject_post_with_headers(TestHarness.http_slot, path, "{}", both_headers);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
+}
+
+test "engine stream: a stream's request with Datastar's header too is the engine's stream" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try client_connect(&h, client_first);
+    h.sidecar.route_operation = project.live_operation_two_trips;
+    h.sidecar.route_query_sql = "SELECT id, name FROM collections";
+    const headers = comptime stream_headers(page_hex) ++ "Datastar-Request: true\r\n";
+    h.io.inject_get_with_headers(client_first, collection_path, headers);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (stream_settled(&h, client_first)) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(connection_of(&h, client_first).?.engine != null);
+    var buf: [8 * 1024]u8 = undefined;
+    const chunks = try chunks_of(received(&h, client_first), &buf);
+    var expected_buf: [4 * 1024]u8 = undefined;
+    try std.testing.expectEqualStrings(events_of(&.{"<div>sim</div>"}, &expected_buf), chunks.data);
+}
+
+// =====================================================================
+// A request of a stream's key that is refused leaves the stream.
+// =====================================================================
+
+fn cookie_of(visitor: u128, user: u128) SimIO.RequestCookie {
+    return .{ .signed = .{ .visitor = visitor, .user = user, .issued_ms = cookie_issued_ms } };
+}
+
+/// The stream on `client` is still open and the request of its key on
+/// `refused` was refused, its retry and terminating chunk sent.
+fn expect_kept(
+    h: *TestHarness,
+    client: usize,
+    refused: usize,
+    comptime mark_text: []const u8,
+) !void {
+    const mark = marks.check(mark_text);
+    h.io.inject_get_with_headers(refused, collection_path, stream_headers(page_hex));
+    try wait_closed(h, refused);
+    try mark.expect_hit();
+    var buf: [1024]u8 = undefined;
+    const chunks = try chunks_of(received(h, refused), &buf);
+    try std.testing.expect(chunks.ended);
+    try std.testing.expect(std.mem.startsWith(u8, chunks.data, "retry: "));
+    const kept = connection_of(h, client) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.streaming, kept.state);
+    try std.testing.expect(!h.io.clients[client].server_closed);
+}
+
+test "engine stream: a request of its key refused for a session change leaves it open" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Visitor 1 signs out; the page's stream opens with the new cookie.
+    h.prepare_next_request();
+    h.sidecar.session = .sign_out;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.session = .none;
+    h.io.cookie = cookie_of(1, 0);
+    try engine_stream_open(&h, client_first, page_hex);
+    // A request of its key sent with the cookie before the sign-out.
+    h.io.cookie = cookie_of(1, 1);
+    try client_connect(&h, client_first + 1);
+    try expect_kept(&h, client_first, client_first + 1, "its cookie crossed a session change");
+}
+
+test "engine stream: a request of its key refused for its paused operation leaves it open" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try engine_stream_open(&h, client_first, page_hex);
+    // Another visitor's stream of the same operation hangs its re-render:
+    // the operation is paused.
+    h.io.cookie = cookie_of(0xa, 1);
+    try engine_stream_open(&h, client_first + 1, page_other_hex);
+    h.io.cookie = cookie_of(1, 1);
+    for (0..constants.live_render_gap_ticks + 1) |_| h.tick_all();
+    h.sidecar.hang_visitor = 0xa;
+    streams_tests.table_write(&h, "DELETE FROM collections");
+    try streams_tests.run_until_killed(&h, 1);
+    h.sidecar_replace_closed();
+    try std.testing.expect(streams_tests.pause_ticks_of(&h, project.live_operation_two_trips) > 0);
+    try client_connect(&h, client_first + 2);
+    try expect_kept(&h, client_first, client_first + 2, "its operation is paused");
+}
+
+test "engine stream: a request of its key refused for no place leaves it open" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try engine_stream_open(&h, client_first, page_hex);
+    // Every other place taken, by other visitors' streams of orders.
+    for (1..constants.live_streams_max) |index| {
+        h.io.cookie = cookie_of(2 + index / constants.live_streams_per_visitor_max, 1);
+        try streams_tests.stream_open(&h, client_first + index, streams_tests.order_path);
+    }
+    try std.testing.expectEqual(@as(u32, constants.live_streams_max), h.server.live.open_count());
+    // Its re-render runs, and holds its place, when the request comes:
+    // replacing it would free nothing.
+    h.io.cookie = cookie_of(1, 1);
+    const stream = stream_of(&h, client_first);
+    streams_tests.table_write(&h, "DELETE FROM collections");
+    for (0..ticks_max) |_| {
+        if (h.server.live.streams.entries[stream].rendering) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    const refused = client_first + constants.live_streams_max;
+    try client_connect_server(&h, refused);
+    const mark = marks.check("stream: refused for no place");
+    h.io.inject_get_with_headers(refused, collection_path, stream_headers(page_hex));
+    for (0..ticks_max) |_| {
+        if (h.io.clients[refused].server_closed) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expect(h.server.live.streams.entries[stream].state == .open);
+    // The render ends: the stream is open, and sends its page.
+    h.sidecar.page = "<div id=\"c\">after</div>";
+    _ = try streams_tests.run_until_counted(&h, .stream_rerenders_sent, 1);
+    try std.testing.expectEqual(.streaming, connection_of(&h, client_first).?.state);
+}
+
+fn client_connect_server(h: *TestHarness, client: usize) !void {
+    h.io.connect_client(client, TestHarness.http_listen_fd);
+    for (0..ticks_max) |_| {
+        h.tick_server();
+        if (h.io.clients[client].accepted) return;
+    }
+    return error.TestUnexpectedResult;
 }

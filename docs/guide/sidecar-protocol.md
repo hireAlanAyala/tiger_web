@@ -855,7 +855,7 @@ A column has no type of its own: read each value by its own tag.
 | `body_max_default` | 4096 | A route body's limit unless the project sets `body_max` (1,024 to 65,535) in `.tigerweb` |
 | `items_max` | 16 | Max items of a render's list in one handle answer |
 | `json_depth_max` | 16 | Max nesting of a js or signals item, its own object counted |
-| `page_max` | 130672 | Max page of a response: a Datastar page's of one line (130,560 for a full page, whose header reserve holds the engine's policy); over a connection's own buffer it borrows a large one, refused when none is free |
+| `page_max` | 130320 | Max page of a response: the page of one line every form of answer carries from a large buffer (a full page 130,560, Datastar's 130,672, the engine's event 130,618, its live document 130,320); over a connection's own buffer it borrows a large one, refused when none is free. A page of many lines, or a live page's over a stream's event, can still be refused as the render's failure |
 
 These limits come from `packages/vectors` (the TypeScript SDK reads
 them from its generated `protocol_generated.ts`): take them from there,

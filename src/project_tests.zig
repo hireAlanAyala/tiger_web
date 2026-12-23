@@ -525,7 +525,7 @@ const stamp_late_refused_source = stamp_late_refused: {
 /// A handler that writes and then renders a page of the size it is
 /// asked for. Of 100 KB, over a connection's own send buffer (64 KiB),
 /// the page is sent from a large one the server lends; of 300 KB, over
-/// what any response carries (130,672), the sidecar refuses the page
+/// what any response carries (130,320), the sidecar refuses the page
 /// instead of cutting it: the request fails, and its write is not
 /// applied.
 const big_page_source =
@@ -975,7 +975,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     // the same way.
     try big.expect_failure(.failed);
     try dev.wait_until_log_count(
-        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130672",
+        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130320",
         1,
     );
     const list_after_big = try dev.request(.GET, "/", null);

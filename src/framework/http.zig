@@ -127,6 +127,8 @@ pub const send_buf_max = 64 * 1024;
 /// is `http_response.page_max`: 130,560 for a full page (its header
 /// reserve holds the engine's policy), 130,672 for a Datastar request's
 /// page of one line (less with line breaks: `http_response.page_fits`).
+/// A sidecar's page is held to the smallest of every form's,
+/// `http_response.answer_page_max` (130,320).
 ///
 /// Why 128 KiB: twice a connection's own. A sidecar's handle answer is
 /// 256 KiB at most (`Server.handle_answer_max`, 262,134 bytes),

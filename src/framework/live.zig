@@ -342,26 +342,9 @@ pub fn StreamsType(comptime operations_count: u16) type {
                     return .{ .session = spread(constants.live_session_retry_ms, random) };
                 }
             }
-            var taken: u32 = 0;
-            var taken_visitor: u32 = 0;
-            var free: ?u8 = null;
-            for (&streams.entries, 0..) |*entry, index| {
-                if (entry.state == .free) {
-                    if (free == null) free = @intCast(index);
-                } else {
-                    taken += 1;
-                    // An ending stream's render runs on for no
-                    // connection: not the visitor's any more, so that a
-                    // stream replaced by a request of its key
-                    // (`ServerStreams.replace`) never meets the limit.
-                    if (entry.state == .open and entry.visitor == visitor) taken_visitor += 1;
-                }
-            }
-            assert((free == null) == (taken == streams_max));
-            assert(taken_visitor <= constants.live_streams_per_visitor_max);
-            if (taken < streams_max) {
-                if (taken_visitor < constants.live_streams_per_visitor_max) {
-                    const stream = free.?;
+            const places = streams.room(visitor, null);
+            if (places.free) |stream| {
+                if (places.visitor_free) {
                     streams.entries[stream] = entry_free;
                     streams.entries[stream].state = .open;
                     streams.entries[stream].visitor = visitor;
@@ -378,6 +361,73 @@ pub fn StreamsType(comptime operations_count: u16) type {
             assert(retry >= spread_min(constants.live_retry_min_ms));
             assert(retry <= spread_max(constants.live_retry_max_ms));
             return .{ .refused = retry };
+        }
+
+        /// Whether a stream request would be given a place if `replaced`,
+        /// an open stream of the same visitor, were closed first
+        /// (`ServerStreams.open`): the engine's stream of a key is replaced
+        /// only by a request that then opens, so that a refusal (its
+        /// operation paused, its cookie across a session change, no place)
+        /// leaves the page its stream. The replaced stream's place is free
+        /// after it closes only when no render of it runs: a render keeps
+        /// it, `.ending`, until the render ends. Changes nothing but the
+        /// clock's advance, which `open` makes the same.
+        pub fn open_admits(
+            streams: *Streams,
+            tick: u32,
+            visitor: u128,
+            user: u128,
+            operation: u16,
+            replaced: u8,
+        ) bool {
+            assert(visitor != 0);
+            assert(operation < operations_count);
+            assert(replaced < streams_max);
+            assert(streams.entries[replaced].state == .open);
+            assert(streams.entries[replaced].visitor == visitor);
+            streams.advance(tick);
+            if (streams.pauses[operation].ticks > 0) return false;
+            if (streams.sessions.user_now(visitor)) |user_now| {
+                if (user_now != user) return false;
+            }
+            const places = streams.room(visitor, replaced);
+            return places.free != null and places.visitor_free;
+        }
+
+        const Room = struct {
+            /// The first free place, if any.
+            free: ?u8,
+            /// Whether the visitor holds fewer open streams than it may.
+            visitor_free: bool,
+        };
+
+        /// The places as an open would find them, with `closing`, when
+        /// given, counted as closed first: its place free unless a render
+        /// of it runs on, and not its visitor's either way.
+        fn room(streams: *const Streams, visitor: u128, closing: ?u8) Room {
+            var taken: u32 = 0;
+            var taken_visitor: u32 = 0;
+            var free: ?u8 = null;
+            for (&streams.entries, 0..) |*entry, index| {
+                const closed = closing != null and closing.? == index;
+                const entry_free_after = entry.state == .free or (closed and !entry.rendering);
+                if (entry_free_after) {
+                    if (free == null) free = @intCast(index);
+                    continue;
+                }
+                taken += 1;
+                // An ending stream's render runs on for no connection:
+                // not the visitor's any more, so that a stream replaced
+                // by a request of its key never meets the limit.
+                if (closed) continue;
+                if (entry.state == .open and entry.visitor == visitor) taken_visitor += 1;
+            }
+            assert((free == null) == (taken == streams_max));
+            assert(taken_visitor <= constants.live_streams_per_visitor_max);
+            return .{
+                .free = free,
+                .visitor_free = taken_visitor < constants.live_streams_per_visitor_max,
+            };
         }
 
         /// The retry told a stream request that took a place and could not

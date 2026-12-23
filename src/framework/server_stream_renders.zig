@@ -472,7 +472,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 html.len,
                 http_response.stream_page_max,
             });
-            return if (html.len > http_response.answer_page_max) .violation else .failed;
+            // Pair: the SDK's `page_max` was held where the answer was
+            // read (`sidecar_answer.zig`, `items_read`).
+            assert(html.len <= http_response.answer_page_max);
+            return .failed;
         }
     };
 }

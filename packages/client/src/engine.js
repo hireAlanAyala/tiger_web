@@ -35,7 +35,8 @@ import { development, routes, handlers, texts, attrs, scripts, codes } from './p
 // a second press of a write that was applied.
 const replyBeginMs = 30000
 // A stream that ends is opened again after the wait the server gave in
-// `retry:`, or this (section 5).
+// `retry:` (a refusal's), or this (section 5): the server gives none at a
+// stream's opening.
 const streamRetryMs = 1000
 // The order of dispatch is a u32 in the CALL; 0 is no page. A page that has
 // made this many calls makes no more.
@@ -714,7 +715,7 @@ function streamOpen(key, request, { sum = null, ownsDocument = false, pending = 
     }
   }
   const stream = {
-    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: streamRetryMs,
+    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: null,
     timer: null,
     controller: null, stopped: false, paused: false, pending,
   }
@@ -810,7 +811,7 @@ function streamRetry(key, stream) {
       state.outOfDate) return
     stream.instance = streamOpened(key, {})
     streamConnect(key, stream)
-  }, stream.retryMs)
+  }, stream.retryMs ?? options.streamRetryMs)
 }
 
 function callLive(name, call, request) {
@@ -942,7 +943,7 @@ function policyViolation(event) {
 }
 
 // Tests shorten the waiting policy, in development only.
-const options = { replyBeginMs }
+const options = { replyBeginMs, streamRetryMs }
 
 if (!second) {
   // Hidden until the first fill (client-light-state.md, "The first load").

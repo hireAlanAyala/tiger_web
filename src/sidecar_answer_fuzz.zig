@@ -149,17 +149,78 @@ fn buffer_size(buffer: Buffer) u32 {
     };
 }
 
-/// The forms of a request: a navigation, a Datastar request, or a call
-/// of the browser's engine.
+/// The clients a request can be: a navigation, a Datastar request, or a
+/// call of the browser's engine. Never drawn: the model derives it from
+/// the headers the request carries (`client_model`).
 const RequestForm = enum { page, datastar, engine };
+
+/// The headers that say which client a request is, each drawn on its
+/// own (`headers_draw`), so that every combination is sent, the
+/// contradictory ones too.
+const Headers = struct {
+    /// `Datastar-Request: true`.
+    datastar: bool,
+    /// `Kissly-Request: <page> <order>`: its order may be 0 (a page's
+    /// stream, or its reopening: not a call).
+    kissly: ?struct { page: u128, order: u32 },
+    build: BuildMode,
+    /// `Kissly-Stream: 1`, sent with or without `Kissly-Request`
+    /// (meaningless without it).
+    stream: bool,
+};
+
+/// `Kissly-Build`: the server's, another (another value, or the
+/// server's in capitals, a shape no build has), or none.
+const BuildMode = enum { right, wrong, absent };
+
+/// Which client the request is, as the server must decide it, written
+/// here from the rule and not with `server_answers.client_of`: with an
+/// engine (every server of this binary has one), a request carrying
+/// `Kissly-Request` is the engine's, whatever else it says, a
+/// `Datastar-Request` beside it ignored; otherwise Datastar's when it
+/// says so; otherwise a navigation.
+fn client_model(headers: Headers) RequestForm {
+    comptime assert(App.engine_build != 0);
+    if (headers.kissly != null) return .engine;
+    if (headers.datastar) return .datastar;
+    return .page;
+}
+
+/// The order of dispatch every CALL of the request must carry: the
+/// page and order `Kissly-Request` states when its order is not 0,
+/// none otherwise.
+fn dispatch_model(headers: Headers) @import("framework/http.zig").Dispatch {
+    const stated = headers.kissly orelse return .none;
+    if (stated.order == 0) return .none;
+    assert(stated.page != 0);
+    return .{ .page = stated.page, .order = stated.order };
+}
 
 /// The forms of an answer, as the server chooses them
 /// (`server_answers.Form`), modelled here: a call's is the engine's
 /// event whatever it is routed to; a navigation's is the engine's
-/// document when its operation's page uses the engine.
-const AnswerForm = enum { page, datastar, engine_event, engine_document };
+/// document when its operation's page uses the engine. A request that
+/// holds a stream's place and is routed to a live operation is answered
+/// with its stream's first event: the engine's or Datastar's, sent from
+/// a connection's own buffer, within a stream's event.
+const AnswerForm = enum {
+    page,
+    datastar,
+    engine_event,
+    engine_document,
+    stream_engine,
+    stream_datastar,
+};
 
-fn answer_form_of(form: RequestForm, operation: App.Operation) AnswerForm {
+fn answer_form_of(form: RequestForm, operation: App.Operation, stream: bool) AnswerForm {
+    if (stream) {
+        assert(App.is_live(operation));
+        return switch (form) {
+            .page => unreachable,
+            .datastar => .stream_datastar,
+            .engine => .stream_engine,
+        };
+    }
     return switch (form) {
         .page => if (App.engine_page(operation)) .engine_document else .page,
         .datastar => .datastar,
@@ -167,9 +228,20 @@ fn answer_form_of(form: RequestForm, operation: App.Operation) AnswerForm {
     };
 }
 
+/// The forms that keep the list whole: the engine's.
 fn answer_form_engine(form: AnswerForm) bool {
-    return form == .engine_event or form == .engine_document;
+    return form == .engine_event or form == .engine_document or form == .stream_engine;
 }
+
+fn answer_form_stream(form: AnswerForm) bool {
+    return form == .stream_engine or form == .stream_datastar;
+}
+
+/// The most bytes of page a Datastar stream's first event carries, of
+/// one line: a connection's buffer (65,536) less a stream's headers and
+/// its chunk's size line (391), its CR LF (2) and the patch event's
+/// framing (48). Checked against the server's in `main`.
+const stream_datastar_page_max = 65_536 - 391 - 2 - 48;
 
 /// The engine's limits, worked out here as `page_max` works out a
 /// page's, and checked against the server's in `engine_budgets_check`:
@@ -194,8 +266,12 @@ fn engine_document_one_overhead(live: bool) u32 {
 /// The most bytes of page an answer in `form` carries in `buffer`, as
 /// one html item of letters for the engine's forms (the limit cases are
 /// built so). A live page's document is held to a stream's event too.
+/// A stream's first event is sent from the connection's own buffer,
+/// whichever `buffer` is asked.
 fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
     return switch (form) {
+        .stream_datastar => stream_datastar_page_max,
+        .stream_engine => engine_stream_event_max - engine_event_one_overhead,
         .page => page_max(buffer, false),
         .datastar => page_max(buffer, true),
         .engine_event => buffer_size(buffer) - engine_event_headers - engine_event_one_overhead,
@@ -210,10 +286,18 @@ fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
     };
 }
 
-/// The SDK's `page_max`: the larger of the two budgets in a large
-/// buffer, Datastar's (the CALL does not say which a request is).
+/// The SDK's `page_max`: the page of one line every form of answer
+/// delivers from a large buffer, the smallest of their budgets (the
+/// CALL does not say which form a request is answered in): a full
+/// page's, Datastar's, the engine's event's, and a live page's document
+/// (the longest script), not held to a stream's event here.
 fn sdk_page_max() u32 {
-    return @max(page_max(.large, false), page_max(.large, true));
+    const document = buffer_size(.large) - engine_document_headers -
+        engine_document_one_overhead(true);
+    return @min(
+        @min(page_max(.large, false), page_max(.large, true)),
+        @min(page_budget(.engine_event, .large, false), document),
+    );
 }
 
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
@@ -324,7 +408,11 @@ const Verdict = enum {
     either,
 };
 
-const RequestKind = enum { one_trip_mutation, one_trip_read, two_trip };
+/// `live_read`: a GET of a collection, routed by the server to a live
+/// operation whose page uses the engine (`live_route_path`) and run in
+/// two trips; with Datastar's header, or the engine's with
+/// `Kissly-Stream`, a stream's request.
+const RequestKind = enum { one_trip_mutation, one_trip_read, two_trip, live_read };
 
 const FlagMode = enum {
     success,
@@ -457,7 +545,11 @@ const RouteField = enum {
 
 const Weights = struct {
     request: PRNG.EnumWeightsType(RequestKind),
-    form: PRNG.EnumWeightsType(RequestForm),
+    /// How often each header is sent (`headers_draw`).
+    datastar: PRNG.Ratio,
+    kissly: PRNG.Ratio,
+    stream: PRNG.Ratio,
+    build: PRNG.EnumWeightsType(BuildMode),
     flag: PRNG.EnumWeightsType(FlagMode),
     answer: PRNG.EnumWeightsType(AnswerMode),
     route: PRNG.EnumWeightsType(RouteMode),
@@ -473,7 +565,10 @@ const Weights = struct {
     fn init(prng: *PRNG) Weights {
         var weights: Weights = .{
             .request = fuzz.random_enum_weights(prng, RequestKind),
-            .form = fuzz.random_enum_weights(prng, RequestForm),
+            .datastar = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .kissly = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .stream = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .build = fuzz.random_enum_weights(prng, BuildMode),
             .flag = fuzz.random_enum_weights(prng, FlagMode),
             .answer = fuzz.random_enum_weights(prng, AnswerMode),
             .route = fuzz.random_enum_weights(prng, RouteMode),
@@ -488,6 +583,11 @@ const Weights = struct {
         // answer taken (seed 12, 2026-12-10).
         weights.answer.valid = @max(weights.answer.valid, 10);
         weights.route.valid = @max(weights.route.valid, 10);
+        // A call of another build is told so before any CALL: kept to
+        // about one in ten, or the engine's answers go unchecked.
+        weights.build.right = @max(weights.build.right, 100);
+        weights.build.wrong = @min(weights.build.wrong, 5);
+        weights.build.absent = @min(weights.build.absent, 5);
         return weights;
     }
 };
@@ -730,11 +830,30 @@ const Expect = enum {
     out_of_date,
 };
 
+/// A response in a stream's form: its headers, then its first chunk,
+/// the first event (`event`), or the retry a refused stream request is
+/// told (`retry`, then for the engine the terminating chunk).
+const StreamResponse = enum { none, event, retry };
+
 /// The request in flight, and what its response must be.
 const Request = struct {
     active: bool = false,
     kind: RequestKind = undefined,
+    /// The client the model says it is (`client_model`).
     form: RequestForm = .page,
+    /// It asks for a stream (`stream_model`): it is answered with a
+    /// stream's first event or told to ask again (`retry`), never with
+    /// the failure page, while it holds its place.
+    stream: bool = false,
+    /// It holds a stream's place, as the model says: from its first
+    /// CALL on, while every route result taken named a live operation.
+    /// Paired with the server's at each CALL (`stream_place_check`).
+    stream_held: bool = false,
+    /// A route result either way named an operation that is not live:
+    /// taken, the place is let go; refused, it is held.
+    stream_ambiguous: bool = false,
+    /// What its response turned out to be, when it is a stream's.
+    stream_response: StreamResponse = .none,
     /// The form of the answer of its last handle_render CALL, and
     /// whether that operation's page is live.
     answer_form: AnswerForm = .page,
@@ -801,6 +920,17 @@ const Stats = struct {
     engine_events: u64 = 0,
     engine_documents: u64 = 0,
     out_of_date: u64 = 0,
+    /// Requests that carried both clients' headers, and those whose
+    /// `Kissly-Request` stated order 0.
+    both_headers: u64 = 0,
+    order_zero: u64 = 0,
+    /// Streams' first events checked (the engine's, Datastar's), and
+    /// stream requests told to ask again.
+    stream_events_engine: u64 = 0,
+    stream_events_datastar: u64 = 0,
+    stream_retries: u64 = 0,
+    /// A stream's re-render CALL, answered with the failure flag.
+    stream_rerenders: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
@@ -920,6 +1050,16 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.runs_stopped,
         env.stats.worker_kills,
     });
+    log.info("sidecar answer fuzz: clients: both_headers={d} order_zero={d} " ++
+        "stream_events_engine={d} stream_events_datastar={d} stream_retries={d} " ++
+        "stream_rerenders={d}", .{
+        env.stats.both_headers,
+        env.stats.order_zero,
+        env.stats.stream_events_engine,
+        env.stats.stream_events_datastar,
+        env.stats.stream_retries,
+        env.stats.stream_rerenders,
+    });
     assert(env.stats.results >= events_max);
     if (events_max >= 500) {
         // The run reached both halves of the property.
@@ -940,6 +1080,7 @@ fn comptime_check_budgets() void {
     assert(engine_event_headers == sse.headers_max);
     assert(engine_document_headers == http_response.header_reserve);
     assert(engine_stream_event_max == http_response.engine_stream_event_max);
+    assert(stream_datastar_page_max == http_response.stream_page_max);
     assert(buffer_size(.connection) == @import("framework/http.zig").send_buf_max);
     assert(buffer_size(.large) == @import("framework/http.zig").response_large_max);
 }
@@ -976,6 +1117,21 @@ fn engine_budgets_check(env: *Env) void {
             }
         }
     }
+    // A stream's first event: one item at its budget fits, one more
+    // byte does not, in this file's model and in the server's.
+    const budget = page_budget(.stream_engine, .connection, true);
+    for ([_]u32{ budget, budget + 1 }) |len| {
+        const items = [_]ModelItem{.{ .kind = .html, .bytes = letters[0..len] }};
+        const kissly_items = [_]kissly.Item{.{ .kind = .html, .bytes = letters[0..len] }};
+        const sizes = engine_sizes(.stream_engine, true, &items);
+        assert(sizes.event == kissly.event_size(&kissly_items));
+        const fits = http_response.engine_stream_event_fits(&kissly_items);
+        assert(fits == (sizes.event <= engine_stream_event_max));
+        assert(fits == (len == budget));
+    }
+    // A Datastar stream's page of one line, by the server's own rule.
+    assert(http_response.stream_page_fits(letters[0..stream_datastar_page_max]));
+    assert(!http_response.stream_page_fits(letters[0 .. stream_datastar_page_max + 1]));
 }
 
 fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
@@ -1276,17 +1432,28 @@ fn request_poll(env: *Env) void {
 
 fn request_start(env: *Env) void {
     const kind = env.prng.enum_weighted(RequestKind, env.weights.request);
-    const form = env.prng.enum_weighted(RequestForm, env.weights.form);
-    env.request = .{ .active = true, .kind = kind, .form = form };
+    const headers = headers_draw(env);
+    const form = client_model(headers);
+    env.request = .{
+        .active = true,
+        .kind = kind,
+        .form = form,
+        .dispatch = dispatch_model(headers),
+    };
+    if (headers.kissly != null and headers.build != .right) {
+        // A call of another build, or of none: told so before any CALL,
+        // whatever else it says.
+        env.request.expect = .out_of_date;
+    }
+    env.request.stream = stream_model(kind, headers, form);
+    if (headers.datastar and headers.kissly != null) env.stats.both_headers += 1;
+    if (headers.kissly) |stated| {
+        if (stated.order == 0) env.stats.order_zero += 1;
+    }
     env.stats.requests += 1;
     cookie_choose(env);
-    var headers_buf: [128]u8 = undefined;
-    const headers: []const u8 = switch (form) {
-        .page => "",
-        // As `SimIO.inject_post_datastar` sends it.
-        .datastar => "Datastar-Request: true\r\nConnection: close\r\n",
-        .engine => engine_headers(env, &headers_buf),
-    };
+    var headers_buf: [256]u8 = undefined;
+    const headers_text = headers_write(headers, &headers_buf);
     switch (kind) {
         .one_trip_mutation => {
             env.post_next += 1;
@@ -1296,40 +1463,120 @@ fn request_start(env: *Env) void {
                 "{{\"id\":\"{x:0>32}\",\"name\":\"Widget\",\"price_cents\":100}}",
                 .{@as(u128, env.post_next)},
             ) catch unreachable;
-            env.io.inject_post_with_headers(http_client, "/products", body, headers);
+            env.io.inject_post_with_headers(http_client, "/products", body, headers_text);
         },
         // `list_collections`: the server runs its query, one trip.
-        .one_trip_read => env.io.inject_get_with_headers(http_client, "/collections", headers),
-        .two_trip => env.io.inject_post_with_headers(http_client, "/orders", "{}", headers),
+        .one_trip_read => env.io.inject_get_with_headers(http_client, "/collections", headers_text),
+        .two_trip => env.io.inject_post_with_headers(http_client, "/orders", "{}", headers_text),
+        .live_read => {
+            var path_buf: [live_route_path.len + 32]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, live_route_path ++ "{x:0>32}", .{
+                env.prng.int(u128) | 1,
+            }) catch unreachable;
+            env.io.inject_get_with_headers(http_client, path, headers_text);
+        },
     }
 }
 
-/// A call's headers: its page and order (`Kissly-Request`), and the
-/// server's build; now and then another build, or none, and then the
-/// call is told it is out of date before any CALL.
-fn engine_headers(env: *Env, buf: *[128]u8) []const u8 {
+/// The path of `live_read` (an id follows): the server routes it to a
+/// live operation whose page uses the engine, a sidecar's, with no
+/// prefetch of the server's, so its first CALL is a route_prefetch.
+const live_route_path = "/collections/";
+
+const live_route_operation: App.Operation = operation: {
+    var found: ?App.Operation = null;
+    for (App.routes) |route| {
+        if (!std.mem.eql(u8, route.pattern, live_route_path ++ ":id")) continue;
+        if (route.method != .get) continue;
+        assert(App.is_live(route.operation));
+        assert(App.engine_page(route.operation));
+        assert(!route.operation.is_mutation());
+        assert(found == null);
+        found = route.operation;
+    }
+    break :operation found.?;
+};
+
+comptime {
+    assert(route_operation(@intFromEnum(live_route_operation)));
+}
+
+/// Each header drawn on its own: Datastar's; the engine's request, with
+/// a random page and an order that may be 0; the build, right, wrong or
+/// absent; `Kissly-Stream`.
+fn headers_draw(env: *Env) Headers {
     const prng = &env.prng;
-    const request = &env.request;
-    request.dispatch = .{
-        .page = prng.int(u128) | 1,
-        .order = prng.range_inclusive(u32, 1, std.math.maxInt(u32)),
+    const weights = &env.weights;
+    return .{
+        .datastar = prng.chance(weights.datastar),
+        .kissly = if (prng.chance(weights.kissly)) .{
+            .page = prng.int(u128) | 1,
+            .order = switch (prng.int_inclusive(u8, 3)) {
+                0 => 0,
+                1 => std.math.maxInt(u32),
+                2, 3 => prng.range_inclusive(u32, 1, std.math.maxInt(u32)),
+                else => unreachable,
+            },
+        } else null,
+        .build = prng.enum_weighted(BuildMode, weights.build),
+        .stream = prng.chance(weights.stream),
     };
-    const stale = prng.chance(PRNG.ratio(1, 32));
-    const build: ?u128 = if (!stale)
-        App.engine_build
-    else if (prng.boolean())
-        App.engine_build ^ (prng.int(u128) | 1)
-    else
-        null;
-    if (stale) request.expect = .out_of_date;
-    const head = std.fmt.bufPrint(buf, "Kissly-Request: {x:0>32} {d}\r\n", .{
-        request.dispatch.page,
-        request.dispatch.order,
-    }) catch unreachable;
-    const value = build orelse return head;
-    const tail = std.fmt.bufPrint(buf[head.len..], "Kissly-Build: {x:0>32}\r\n", .{value}) catch
-        unreachable;
-    return buf[0 .. head.len + tail.len];
+}
+
+/// The headers as a client sends them. Datastar's with `Connection:
+/// close`, as `SimIO.inject_post_datastar` sends it. A wrong build is
+/// another value, or the server's in capitals (no build of that shape).
+fn headers_write(headers: Headers, buf: *[256]u8) []const u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const writer = stream.writer();
+    if (headers.datastar) {
+        writer.writeAll("Datastar-Request: true\r\nConnection: close\r\n") catch unreachable;
+    }
+    if (headers.kissly) |stated| {
+        writer.print("Kissly-Request: {x:0>32} {d}\r\n", .{ stated.page, stated.order }) catch
+            unreachable;
+    }
+    switch (headers.build) {
+        .right => writer.print("Kissly-Build: {x:0>32}\r\n", .{App.engine_build}) catch
+            unreachable,
+        .wrong => if (kissly_page_parity(headers)) {
+            writer.print("Kissly-Build: {X:0>32}\r\n", .{App.engine_build}) catch unreachable;
+        } else {
+            const other = App.engine_build ^ (headers_other_bits(headers) | 1);
+            writer.print("Kissly-Build: {x:0>32}\r\n", .{other}) catch unreachable;
+        },
+        .absent => {},
+    }
+    if (headers.stream) writer.writeAll("Kissly-Stream: 1\r\n") catch unreachable;
+    return stream.getWritten();
+}
+
+/// Which wrong build a request sends, from its page so that it needs no
+/// draw of its own: the capitals need a digit that is a letter.
+fn kissly_page_parity(headers: Headers) bool {
+    comptime {
+        const digits = std.fmt.comptimePrint("{x:0>32}", .{App.engine_build});
+        assert(std.mem.indexOfAny(u8, digits, "abcdef") != null);
+    }
+    const stated = headers.kissly orelse return false;
+    return stated.page & 2 == 0;
+}
+
+fn headers_other_bits(headers: Headers) u128 {
+    const stated = headers.kissly orelse return 0x5a5a;
+    return stated.page;
+}
+
+/// The request asks for a stream, as the server must decide it
+/// (`stream_open`): a GET routed to a live operation, of HTTP/1.1, from
+/// Datastar, or from the engine with `Kissly-Stream: 1` and its build.
+fn stream_model(kind: RequestKind, headers: Headers, form: RequestForm) bool {
+    if (kind != .live_read) return false;
+    return switch (form) {
+        .page => false,
+        .datastar => true,
+        .engine => headers.stream and headers.build == .right,
+    };
 }
 
 /// The cookie the request sends: signed for a visitor, signed in or
@@ -1440,10 +1687,31 @@ fn request_end(env: *Env) void {
     env.request.active = false;
     const client = &env.io.clients[http_client];
     client.recv_len = 0;
+    // A stream, or a refusal the server holds: the client goes.
+    if (env.request.stream_response != .none) stream_client_close(env);
     // Every large buffer is back: the response is sent, and no other
     // response is being sent.
     assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
     if (client.server_closed) client_connect(env);
+}
+
+/// The client closes its stream's connection (or a refusal's the
+/// server holds or is ending), and connects again once the server has
+/// let go of it: the stream's place with it.
+fn stream_client_close(env: *Env) void {
+    assert(!env.request.active);
+    const client = &env.io.clients[http_client];
+    const fd = client.fd;
+    if (client.connected) env.io.disconnect_client(http_client);
+    for (0..request_ticks_max) |_| {
+        if (request_connection(env) == null) break;
+        tick(env);
+        sidecar_ensure(env);
+        worker_ensure(env);
+        calls_answer(env);
+    } else @panic("sidecar answer fuzz: a stream's connection did not close");
+    assert(client.fd == fd);
+    client_connect(env);
 }
 
 /// Finish the request in flight, answering what comes, but with no new
@@ -1498,6 +1766,11 @@ fn pipeline_idle(env: *Env) bool {
 /// with the connection: closed, or waiting for the next request.
 fn response_complete(env: *Env) ?SimIO.HttpResponse {
     const client = &env.io.clients[http_client];
+    const bytes = client.recv_buf[0..client.recv_len];
+    const stream_head = sse.stream_status_and_headers;
+    if (std.mem.startsWith(u8, bytes, stream_head)) return stream_response_read(env);
+    // Not yet told apart from a stream's.
+    if (bytes.len < stream_head.len and std.mem.startsWith(u8, stream_head, bytes)) return null;
     if (client.server_closed) return env.io.read_close_response(http_client);
     const response = env.io.read_response(http_client) orelse return null;
     for (env.server.connections) |*connection| {
@@ -1506,6 +1779,53 @@ fn response_complete(env: *Env) ?SimIO.HttpResponse {
         }
     }
     return null;
+}
+
+/// A stream's response, once its first chunk is whole: the first event,
+/// or a retry (for the engine, with the terminating chunk after it). Its
+/// body is that chunk's bytes. A stream stays open; a Datastar refusal
+/// is held: neither waits for the server to close.
+fn stream_response_read(env: *Env) ?SimIO.HttpResponse {
+    const client = &env.io.clients[http_client];
+    const bytes = client.recv_buf[0..client.recv_len];
+    const header_end = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse return null;
+    const head = bytes[0 .. header_end + 2];
+    // Chunked: no length.
+    assert(std.mem.indexOf(u8, head, "Content-Length") == null);
+    const rest = bytes[header_end + 4 ..];
+    const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse return null;
+    const size = std.fmt.parseInt(u32, rest[0..line_end], 16) catch
+        @panic("sidecar answer fuzz: a stream's chunk size is not hexadecimal");
+    // Never the terminating chunk first.
+    assert(size > 0);
+    const data_at = line_end + 2;
+    if (rest.len < data_at + size + 2) return null;
+    const data = rest[data_at..][0..size];
+    assert(std.mem.eql(u8, rest[data_at + size ..][0..2], "\r\n"));
+    const after = rest[data_at + size + 2 ..];
+    const retry = std.mem.startsWith(u8, data, "retry: ");
+    if (retry and env.request.form == .engine) {
+        // Ended cleanly: the terminating chunk, and nothing after it.
+        if (after.len < sse.stream_end_chunk.len) return null;
+        assert(std.mem.eql(u8, after, sse.stream_end_chunk));
+    }
+    if (retry and env.request.form == .datastar) {
+        // A Datastar stream is never ended with the terminating chunk.
+        assert(!std.mem.startsWith(u8, after, "0\r\n"));
+    }
+    env.request.stream_response = if (retry) .retry else .event;
+    return .{ .status_code = 200, .body = data, .set_cookie = set_cookie_of(head) };
+}
+
+/// The `__Host-tiger_id` value a response's headers set, or null; at
+/// most one.
+fn set_cookie_of(head: []const u8) ?[]const u8 {
+    const marker = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
+    const at = std.mem.indexOf(u8, head, marker) orelse return null;
+    assert(std.mem.lastIndexOf(u8, head, marker).? == at);
+    const start = at + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, head, start, ';').?;
+    return head[start..end];
 }
 
 // =====================================================================
@@ -1748,6 +2068,9 @@ const Answered = struct {
 
 fn call_answer(env: *Env, call: Call) void {
     if (call.kind == .submitted_prefetch) return submitted_prefetch_answer(env, call);
+    if (env.server.pipeline_slots[call.slot].kind == .stream) {
+        return stream_rerender_answer(env, call);
+    }
     if (call.kind == .handle_render) {
         const operation: App.Operation = @enumFromInt(std.mem.readInt(u16, call.args[0..2], .big));
         if (App.is_cron(operation)) return cron_answer(env, call);
@@ -1779,13 +2102,73 @@ fn call_answer(env: *Env, call: Call) void {
             assert(call.context.user == 0);
         }
         env.request.context = call.context;
+        // A stream's request took its place before its first CALL.
+        env.request.stream_held = env.request.stream;
     }
     assert(std.meta.eql(call.context, env.request.context.?));
+    if (call.kind == .handle_render and env.request.stream_ambiguous) {
+        // The route result was taken: it named an operation that is not
+        // live, and the place was let go.
+        const operation: App.Operation =
+            @enumFromInt(std.mem.readInt(u16, call.args[0..2], .big));
+        assert(!App.is_live(operation));
+        env.request.stream_held = false;
+        env.request.stream_ambiguous = false;
+    }
+    if (!env.request.stream_ambiguous) stream_place_check(env);
     switch (call.kind) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
         .submitted_prefetch => unreachable,
     }
+}
+
+const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
+
+/// The server's connection of the HTTP client, while it has one.
+fn request_connection(env: *Env) ?*Connection {
+    const fd = env.io.clients[http_client].fd;
+    for (env.server.connections) |*connection| {
+        if (connection.state != .free and connection.fd == fd) return connection;
+    }
+    return null;
+}
+
+/// Pair: the request holds a stream's place exactly when the model says
+/// so (`stream_open`, `parse_route_prefetch_result_into_slot`).
+fn stream_place_check(env: *Env) void {
+    const conn = request_connection(env).?;
+    const held = switch (env.server.live.place_of(env.server.connections, conn)) {
+        .held => true,
+        .none => false,
+        // Ended by the server (a session change, its lifetime): no
+        // request here changes its visitor's session or lives so long.
+        .ended => unreachable,
+    };
+    assert(held == env.request.stream_held);
+    if (held) assert(env.request.stream);
+}
+
+/// A stream's re-render (a write to a table its page read, before the
+/// client closed it): answered with the failure flag, which applies
+/// nothing and sends nothing; the stream is tried again after its
+/// backoff, or is over when its client goes.
+fn stream_rerender_answer(env: *Env, call: Call) void {
+    const slot = &env.server.pipeline_slots[call.slot];
+    assert(slot.kind == .stream);
+    assert(slot.sidecar.request_id == call.request_id);
+    assert(slot.stream != null);
+    // Asked by no browser: no order of dispatch.
+    assert(std.meta.eql(call.context.dispatch, @import("framework/http.zig").Dispatch.none));
+    env.stats.results += 1;
+    env.stats.stream_rerenders += 1;
+    const before = snapshot(env);
+    result_write(env, call, @intFromEnum(protocol.ResultFlag.failure), "");
+    env.server.poll();
+    const killed = kills_take(env);
+    assert(!killed);
+    const after = snapshot_after(env, before);
+    nothing_changed(before, after, entry_appended(env, before, after));
 }
 
 /// The handle_render CALL's operation, route section and body:
@@ -1823,9 +2206,13 @@ fn handle_render_answer(env: *Env, call: Call) void {
     // any bytes: no request's CALL names one.
     assert(!operation.is_worker());
     // The form of the answer is the operation's, as this CALL names it
-    // (a route result or a reroute may have named another).
-    env.request.answer_form = answer_form_of(env.request.form, operation);
+    // (a route result or a reroute may have named another), and a
+    // stream's first event while the request holds its place, which
+    // only a route to a live operation keeps (`route_checked`).
     env.request.live = App.is_live(operation);
+    if (env.request.stream_held) assert(env.request.live);
+    env.request.answer_form =
+        answer_form_of(env.request.form, operation, env.request.stream_held);
 
     const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
     var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation };
@@ -2076,7 +2463,8 @@ fn cron_checked(
 }
 
 fn request_context(env: *Env, operation: App.Operation) HandleContext {
-    assert(env.request.answer_form == answer_form_of(env.request.form, operation));
+    assert(env.request.answer_form ==
+        answer_form_of(env.request.form, operation, env.request.stream_held));
     return .{
         .mutation = operation.is_mutation(),
         .form = env.request.answer_form,
@@ -2304,6 +2692,9 @@ fn route_checked(
     switch (answered.verdict) {
         .accept => {
             env.stats.routes_accepted += 1;
+            // Routed to an operation that is not live: a stream's
+            // request lets its place go, and is answered once.
+            if (!App.is_live(@enumFromInt(record.operation))) env.request.stream_held = false;
             request_expect(env, .pending);
             env.request.route_follows = true;
             // The route result, to hold the handle_render CALL to.
@@ -2312,6 +2703,11 @@ fn route_checked(
         },
         .refuse, .refuse_kept => request_expect(env, .refused),
         .either => {
+            if (env.request.stream_held) {
+                const live = route_operation(record.operation) and
+                    App.is_live(@enumFromInt(record.operation));
+                if (!live) env.request.stream_ambiguous = true;
+            }
             request_expect(env, .either_route);
             env.request.route_follows = true;
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
@@ -2546,6 +2942,13 @@ fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
 
 fn response_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
+    if (request.stream_response != .none) return stream_response_check(env, response);
+    // A stream's request that holds its place, or that was refused or
+    // failed before any CALL, is told to ask again, or given its first
+    // event; any other response only when no route takes it.
+    if (request.stream and !request.stream_ambiguous) {
+        if (request.context == null or request.stream_held) assert(request.expect == .unmapped);
+    }
     // The session change the response shows: a taken answer's, when its
     // page is sent.
     const session: App.SessionAction = switch (request.expect) {
@@ -2609,6 +3012,70 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
             env.stats.refused += 1;
         },
     }
+}
+
+/// A stream's response: the first event of the answer taken, every
+/// byte; or the retry a request is told when its stream was refused (no
+/// place, its operation paused) or its first page not given (refused,
+/// failed, nothing applied), never the failure page. A stream's answer
+/// changes no session: its cookie is a new visitor's or an ended
+/// session's at most.
+fn stream_response_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    assert(request.stream);
+    assert(response.status_code == 200);
+    cookie_check(env, response, .none);
+    switch (request.stream_response) {
+        .none => unreachable,
+        .event => {
+            assert(request.stream_held);
+            assert(!request.stream_ambiguous);
+            assert(answer_form_stream(request.answer_form));
+            switch (request.expect) {
+                .page => {
+                    assert(request.session == .none);
+                    answer_check(env, response, env.saved[0..request.saved_len]);
+                    env.stats.accepted += 1;
+                },
+                .either_handle => either_handle_check(env, response),
+                else => std.debug.panic("sidecar answer fuzz: a stream's first event " ++
+                    "(expect={s})", .{@tagName(request.expect)}),
+            }
+        },
+        .retry => {
+            assert(request.context == null or request.stream_held or request.stream_ambiguous);
+            retry_check(response.body);
+            switch (request.expect) {
+                .pending => assert(request.context == null),
+                .pending_or_nothing_applied,
+                .refused,
+                .nothing_applied,
+                .failed,
+                .either_route,
+                => {},
+                .either_handle => {
+                    assert(request.either_entry_len == 0);
+                    assert(request.either_rows_delta == 0);
+                },
+                .page, .unmapped, .out_of_date => std.debug.panic("sidecar answer fuzz: a " ++
+                    "stream's retry (expect={s})", .{@tagName(request.expect)}),
+            }
+            env.stats.stream_retries += 1;
+            env.stats.refused += 1;
+        },
+    }
+}
+
+/// A stream's retry: one SSE `retry` field, a whole number of
+/// milliseconds over zero, and the blank line.
+fn retry_check(body: []const u8) void {
+    const prefix = "retry: ";
+    assert(std.mem.startsWith(u8, body, prefix));
+    assert(std.mem.endsWith(u8, body, "\n\n"));
+    const digits = body[prefix.len .. body.len - 2];
+    const retry_ms = std.fmt.parseInt(u32, digits, 10) catch
+        @panic("sidecar answer fuzz: a stream's retry is not a number");
+    assert(retry_ms > 0);
 }
 
 /// The response's cookie: none for a request answered as unmapped;
@@ -2704,6 +3171,12 @@ fn failure_check(
 ) void {
     assert(response.status_code == 200);
     assert(response.failure() == outcome);
+    // A stream's request is told to ask again while it holds its place
+    // (`request_failure_respond`), and never before its first CALL.
+    if (env.request.stream and !env.request.stream_ambiguous) {
+        assert(env.request.context != null);
+        assert(!env.request.stream_held);
+    }
     const event = "event: datastar-patch-elements\n";
     const datastar = env.request.form == .datastar;
     assert(std.mem.startsWith(u8, response.body, event) == datastar);
@@ -2737,6 +3210,21 @@ fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void 
             const page_len = items_page(list, env.page_buf).?;
             if (env.request.answer_form == .page) assert(response.body.len == page_len);
             page_check(env, response.body, env.page_buf[0..page_len]);
+        },
+        .stream_datastar => {
+            // The first event of a Datastar stream: the page in one patch
+            // event, an empty page too.
+            const page_len = items_page(list, env.page_buf).?;
+            datastar_event_check(env, response.body, env.page_buf[0..page_len]);
+            env.stats.stream_events_datastar += 1;
+        },
+        .stream_engine => {
+            var items_buf: [protocol.items_max]ModelItem = undefined;
+            const items = items_parse(list, &items_buf).?;
+            var out: ModelOut = .{ .buf = env.expected_buf };
+            engine_event_model(&out, checksum(list), items);
+            assert(std.mem.eql(u8, response.body, env.expected_buf[0..out.len]));
+            env.stats.stream_events_engine += 1;
         },
         .engine_event, .engine_document => {
             var items_buf: [protocol.items_max]ModelItem = undefined;
@@ -2777,6 +3265,12 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
         assert(body.len == 0);
         return;
     }
+    datastar_event_check(env, body, page);
+}
+
+/// One Datastar patch event holding `page`, every byte: a data line for
+/// each of its lines.
+fn datastar_event_check(env: *Env, body: []const u8, page: []const u8) void {
     const head = datastar_event_head;
     const tail = datastar_event_tail;
     if (std.mem.indexOfAny(u8, page, "\r\n") == null) {
@@ -3066,7 +3560,8 @@ fn engine_sizes(form: AnswerForm, live: bool, items: []const ModelItem) struct {
             engine_document_model(&document, 0, live, items);
             return .{ .size = engine_document_headers + document.len, .event = event.len };
         },
-        .page, .datastar => unreachable,
+        .stream_engine => return .{ .size = event.len, .event = event.len },
+        .page, .datastar, .stream_datastar => unreachable,
     }
 }
 
@@ -3146,7 +3641,7 @@ fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
     // Now and then with a page in a large buffer, which the failure
     // must give back.
     if (context.form) |form| {
-        if (env.prng.boolean()) {
+        if (env.prng.boolean() and !answer_form_stream(form)) {
             shape.page_len = env.prng.range_inclusive(
                 u32,
                 page_budget(form, .connection, context.live) + 1,
@@ -3167,6 +3662,17 @@ fn page_len_random(env: *Env, context: HandleContext) u32 {
     const form = context.form orelse return 0;
     const connection_max = page_budget(form, .connection, context.live);
     const large_max = page_budget(form, .large, context.live);
+    // A stream's first event has one budget, a connection's buffer's.
+    assert((connection_max == large_max) == answer_form_stream(form));
+    if (connection_max == large_max) {
+        return switch (prng.int_inclusive(u8, 7)) {
+            0 => 0,
+            1...5 => prng.int_inclusive(u32, 300),
+            6 => connection_max,
+            7 => prng.range_inclusive(u32, connection_max - 16, connection_max + 16),
+            else => unreachable,
+        };
+    }
     return switch (prng.int_inclusive(u8, 9)) {
         0 => 0,
         1...5 => prng.int_inclusive(u32, 300),
@@ -3322,6 +3828,9 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
         .script_json,
         => return .refuse,
     }
+    // The page, its html items together, over the SDK's `page_max`,
+    // whatever form the request is answered in: read with the list.
+    if (list.page_len > sdk_page_max()) return .refuse;
     const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
     if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
         return .refuse_kept;
@@ -3334,15 +3843,26 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
     // but to the engine's forms, which keep the list whole.
     const engine = if (context.form) |form| answer_form_engine(form) else false;
     if (shape.items_fault == .script_valid and !engine) return .refuse_kept;
+    const stream = if (context.form) |form| answer_form_stream(form) else false;
+    // A live operation's answer that opens a stream changes no session:
+    // a violation (`stream_page_refused`). A revoke from a read is
+    // refused above.
+    if (stream and (shape.session == .sign_in or shape.session == .sign_out)) return .refuse;
     const page_len = list.page_len;
+    assert(page_len <= sdk_page_max());
     if (context.form) |form| {
-        // Over its budget, as the SDK refuses it, a violation; within
-        // the SDK's and over the request's, the render's failure.
+        // Within the SDK's `page_max` (above) and over what the request's
+        // form fits: the render's failure.
         if (engine) {
-            if (!list.engine_fits) return if (page_len > sdk_page_max()) .refuse else .refuse_kept;
+            if (!list.engine_fits) return .refuse_kept;
         } else {
-            if (page_len > sdk_page_max()) return .refuse;
-            if (page_len > page_max(.large, form == .datastar)) return .refuse_kept;
+            // Letters: one line, its event's size its page's and the
+            // framing.
+            const fits = if (form == .stream_datastar)
+                page_len <= stream_datastar_page_max
+            else
+                page_len <= page_max(.large, form == .datastar);
+            if (!fits) return .refuse_kept;
         }
     } else if (list.count > 0) {
         // A submitted operation's or a cron's: no browser, no render,
@@ -3350,8 +3870,10 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
         return .refuse;
     }
     if (shape.dispatches > context.dispatch_room) return .nothing_applied;
-    if (context.form) |form| {
-        // Over a connection's own buffer: a large one, or none free.
+    // Over a connection's own buffer: a large one, or none free. A
+    // stream's event is sent from the connection's own.
+    if (context.form != null and !stream) {
+        const form = context.form.?;
         const large = if (engine)
             list.engine_size > buffer_size(.connection)
         else
@@ -3424,6 +3946,12 @@ fn engine_measure(list: *List, bytes: []const u8, form: AnswerForm, live: bool) 
         return;
     };
     const sizes = engine_sizes(form, live, items);
+    if (form == .stream_engine) {
+        // A stream's first event, in the connection's own buffer.
+        list.engine_size = sizes.event;
+        list.engine_fits = sizes.event <= engine_stream_event_max;
+        return;
+    }
     list.engine_size = sizes.size;
     const fits_buffer = sizes.size <= buffer_size(.large);
     const fits_stream = form != .engine_document or !live or
@@ -4158,8 +4686,17 @@ fn route_shape_valid(env: *Env) RouteShape {
         engine_page_operations
     else
         route_operations;
+    var operation = operations[prng.index(operations)];
+    // A collection's GET, mostly to the live operation its route names,
+    // so that a stream's request keeps its place; now and then to
+    // another, live or not, and it lets it go.
+    if (env.request.active and env.request.kind == .live_read and
+        prng.chance(PRNG.ratio(3, 4)))
+    {
+        operation = live_route_operation;
+    }
     return .{
-        .operation = @intFromEnum(operations[prng.index(operations)]),
+        .operation = @intFromEnum(operation),
         .body_len = if (prng.chance(PRNG.ratio(1, 8)))
             prng.int_inclusive(u32, App.body_max)
         else
@@ -4381,6 +4918,8 @@ fn route_field_mutate(
                 else => unreachable,
             };
             std.mem.writeInt(u16, buf[0..2], value, .big);
+            // The operation the route result names now (`route_checked`).
+            record.operation = value;
             const operation = std.meta.intToEnum(App.Operation, value) catch return .refuse;
             if (operation == .root) return .refuse;
             // No request runs a worker's function, nor a cron's

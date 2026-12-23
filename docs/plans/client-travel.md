@@ -486,7 +486,9 @@ step 6 removes it.
      (Open 4).
    - A server with no engine answers `Kissly-Request` as any request:
      the header gives only the order of dispatch. With an engine, an
-     engine's request wins over `Datastar-Request` beside it.
+     engine's request wins over `Datastar-Request` beside it, decided
+     in one place (`Answers.client_of`) for the dispatch and its pair
+     assertions alike.
    - Another build, or a call that states none: the out-of-date
      notice, after the cross-site check and the visitor, before the
      route ("This page is out of date." / "Nothing was changed. Reload
@@ -502,11 +504,19 @@ step 6 removes it.
      one whose send is overdue is cut without it.
    - A replaced stream's place stops counting toward its visitor's
      limit when it is replaced, before its connection is gone.
+   - A request of a stream's key replaces it only when its open will
+     be taken (`live.zig`, `open_admits`: not paused, the session the
+     same, a place with the old one's given up); refused, the old
+     stream is kept and the request is told why.
    - A live page's document is also held to a stream event's size, so
      that a page that loads is a page whose updates fit.
-   - The engine's answer too large is a protocol violation only when
-     its html is over `page_max` (what the SDK refuses); otherwise the
-     render's failure, the sidecar kept.
+   - `page_max` is one number for every form, the least of their
+     budgets for a page of one line (130,320, the live document's),
+     generated into the SDK's constants. A page over it is a protocol
+     violation where the answer is read, whatever the form; within it,
+     an answer that does not fit its form is the render's failure, the
+     sidecar kept. It was 130,672 (Datastar's budget), and the header
+     reserve grew from 384 to 512 for the policy.
    - `request_deadline_ms` is checked once a tick over the connections
      waiting for a slot or a handshake, those waiting for the mutation
      turn, and the slots waiting for it after their route; past it the
