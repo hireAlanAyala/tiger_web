@@ -184,6 +184,89 @@ page. The swap is the copy's. For a signal:
 A form control follows the copy: what a person typed is kept unless
 the server's value for it changed between the two pages.
 
+## Pages as strings: how the build and the engine meet (the session's design, being tested)
+
+The owner leans to pages staying strings in the handler's language,
+and asked the session to work out what that leaves open. This
+section is that; a third experiment tests it on real render
+functions. Where it differs from the sections above, it is marked.
+
+**The build only reads. Nothing in the developer's source is
+rewritten.** It finds, in the string literals of the project's
+files, three things: a signals script, an `on<event>="..."`
+attribute, a `{{...}}`. It compiles each and writes one file,
+`/kissly.js`: the engine and a table from each piece's exact text to
+its compiled function. An adapter for another language needs only
+what it needs for SQL already, finding the string literals.
+
+**The engine ties text to code in the browser.** At load, and in the
+one step when a page arrives, it reads each signals script for its
+first values, takes each `on<event>` attribute off its element and
+listens with the compiled function of that text, and fills each
+`{{ }}` with the compiled function of that text. A text the build
+never saw has no function: it does nothing, and in development the
+page says so. So only code the build read ever runs.
+
+**That rests on the server's strict content security policy**, sent
+on every page by the framework: before the engine has taken a
+handler's attribute off, the browser itself refuses to run it. With
+no such policy `onclick="open = !open"` would run natively against
+`window`.
+
+What follows:
+
+1. **Unbroken at the smallest grain, not the page.** Each signals
+   script opens and closes in one literal; each handler's value and
+   each `{{ }}` lies in one literal with no hole in it. A page may be
+   glued from as many pieces, conditions and helpers as the developer
+   likes. Refused: a script not closed in its literal; a hole inside
+   a handler, a `{{ }}` or a script's code ("a server value in client
+   code: put it in a `sig` or in a `data-` attribute and read
+   `this.dataset`").
+2. **A hole is allowed in one place: a `sig`'s first value**, and
+   there it must be a call of the framework's encoder for a script
+   (the build reads the hole's expression and refuses any other).
+   (Differs from above: the build cannot encode by itself when it
+   rewrites nothing.)
+3. **The signals script is inert in the browser.** A plain `<script>`
+   holding `sig` would be refused by the policy with an error in the
+   console at every load. So it carries a type the browser does not
+   run. Spelling the owner's: `<script type="kissly">` here.
+   Its `sig` declarations come first, each `sig name = <literal or
+   the encoder's hole>;`, so the engine reads the first values with a
+   few lines and no parser; functions follow, compiled by the build.
+4. **Names: per file in the build, flat per page in the browser.** A
+   signal is known in the file that declares it. In the browser a
+   page has one set of signals by name; a second declaration of a
+   name on one page is refused at load in development. No element
+   needs an id for it, and nesting means nothing. (Differs from
+   above: identity was the declaring element's id and the name.) A
+   signal lives while a script that declares it is on the page.
+5. **The same text compiled two ways is refused.** `{{message}}` in
+   two files is one function when `message` is a signal in both. If a
+   name is a signal in one file and an ordinary name in another
+   within the same text, the build refuses and says which two.
+6. **`esc` also escapes `{`**, so the server's data never makes a
+   `{{ }}`. Even unescaped, a `{{ }}` from data could only match a
+   function the build already compiled.
+7. **A control that mirrors a signal has one owner.** With
+   `value="{{body}}"` the attribute's text is the same on every
+   page, so the copied swap never touches the control; the engine
+   alone writes the control's value from the signal, after the rule
+   for signals. (Simpler than above: the swap's comparison is not
+   involved.)
+8. **The first paint.** `/kissly.js` is loaded by an ordinary script
+   element in the head, written by the developer as Datastar's is
+   today; it runs before the body is read, hides the page until the
+   first fill, and shows an error if that fails. (Differs from above:
+   the whole page, not each declaring element; the build marks
+   nothing.) In development the server says when a page holds client
+   pieces and does not load it.
+9. **JavaScript inside another language's string.** In TypeScript the
+   page's client code sits in a backtick string: a backtick or `${`
+   of its own ends the string or makes a hole, which rules 1 and 2
+   then refuse by name. Client code in strings uses `+`, or escapes.
+
 ## Left to the developer, and said in the guide
 
 - The page after a write, and any message about it.
