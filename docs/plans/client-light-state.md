@@ -267,6 +267,75 @@ What follows:
    of its own ends the string or makes a hole, which rules 1 and 2
    then refuse by name. Client code in strings uses `+`, or escapes.
 
+## What writing 33 features found (2026-12-22, syntax only, nothing run)
+
+Three Opus agents each wrote the features of one kind of app (a shop's
+admin, a live team tool, a forms site) with this document as their only
+manual. 14 came out clean, 18 awkward, 1 impossible. Code nobody ran:
+this finds where the primitive and this document run out, not bugs.
+
+Found by more than one of them, most serious first:
+
+1. **What happens to a write's page is not said** (all three). The
+   guide says a write's `render` tells what happened; `operation`
+   gives back only the status, so each message is written again in
+   the browser, and a counter cannot learn its new number from its own
+   write. Asked for: the write's page is put in place by id, as a
+   read's is, and the promise still gives the status.
+2. **`"busy"` refuses and the whole page shares it** (all three). A
+   write nobody sees (a typing ping, a read marker, a draft saved by
+   itself) makes the person's Send or Submit fail; each wrote a queue
+   or a retry loop by hand, about twenty lines. Asked for: the page's
+   writes wait in order, or a call may be marked as replaceable.
+3. **A write cannot be tied to the page that includes it** (two). A
+   count that should feel instant counts twice or dips back; a dropped
+   card cannot stay where it was let go. Asked for: the promise gives
+   the commit number too, or resolves once a page at or past that
+   commit is in place.
+4. **Nothing runs when a page is put in place** (two). Scrolling to
+   the newest message, focus after a redraw and marking a room read
+   were written as functions with effects inside a hidden `{{ }}`,
+   which also carries an `operation` call past refusal 6. Asked for:
+   one event on `document` after each page, with its commit number.
+5. **A read's answer overwrites what is being typed** (one, the
+   filter box). A `sig` whose first value is the server's echo of the
+   box is replaced by the answer to an earlier read; two reads'
+   answers are applied in the order they arrive. Asked for: only the
+   answer to the page's latest read is applied.
+6. **A file cannot be sent** (the one impossible feature): a body is
+   at most 64 KiB, `data` is JSON, a call has no progress.
+7. **A backslash in client code inside a backtick string** is eaten
+   by the server's language in silence: `\S` becomes `S`, a regular
+   expression that is valid and wrong. Point 9 of "Pages as strings"
+   names only the backtick and `${`. The build can see and refuse it.
+
+Left to the developer by each agent's own advice, to be said in the
+guide: no list in the browser (a repeating group is the server's rows;
+dependent options are all rendered and hidden, and Safari does not hide
+an `<option>`); a draft lost when its record is deleted or changed by
+another (a tombstone; the version taken at the first keystroke, not at
+the save); presence needs a table and a cron; a live page's 65,095
+bytes beside the pattern of every row's details rendered hidden.
+
+Where this document is silent, by all three: the encoder's name; how
+a live page's stream is opened; whether the signals script may hold
+`let` and statements, and when they run; whether `event` is there in a
+handler; when the redraw happens; whether the query string is part of
+a page's address (if it is, every filter, sort and page is a navigation
+that ends every signal); how long until `"unknown"`; the id of an
+operation with no record. Where it contradicts itself: the sections
+before "Pages as strings" still name signals by their element's id
+(refusal 3), and hide each declaring element at the first paint where
+point 8 hides the page.
+
+Each refusal of the build fired on first drafts, 37 times in all, most
+often a `${ }` in a handler (11) and an input without its
+`value="{{ }}"` (5); every one was a real mistake. None caught the
+bugs above.
+
+The write-ups, with the code of every feature, are not in the
+repository.
+
 ## Left to the developer, and said in the guide
 
 - The page after a write, and any message about it.
