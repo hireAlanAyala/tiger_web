@@ -75,8 +75,8 @@ All of 2026-12-22 unless dated.
 ## What a developer writes in the browser
 
 A note's page, rendered by a read operation in TypeScript. `esc` is the
-markup encoder the example has today; `scriptValue` stands for the
-encoder for a script, whose name is open.
+markup encoder the example has today; `value` is the encoder for a
+script.
 
 ```ts
 // [render] .get_note
@@ -84,8 +84,8 @@ export function render(ctx: RenderContext): string {
   const note = ctx.prefetched.note;
   return `<div id="note">
   <script type="kissly">
-    sig noteId = ${scriptValue(note.id)};
-    sig body = ${scriptValue(note.body)};
+    sig noteId = ${value(note.id)};
+    sig body = ${value(note.body)};
     sig message = "";
     sig sending = false;
     function left() { return 500 - body.length; }
@@ -183,8 +183,7 @@ export function render(ctx: RenderContext) {
 The code of `js` is text fixed in the source, read and compiled by
 the build as a handler's is: under the policy the browser runs nothing
 else. So a server value never goes into the code; it goes beside it,
-in `values`. How the code names its values is open; here it is a bare
-name.
+in `values`, whose keys are bare names in the code.
 
 ## How the server changes a signal
 
@@ -337,9 +336,10 @@ that the operation succeeded; the page says whether it did.
   framework's failure page, applied like any answer, and the promise
   resolves. Where the notice goes: one place on the page, replaced,
   never appended again (advisers agree; not ruled).
-- **No answer came.** The promise rejects. What the page shows then is
-  the developer's code in the browser ("a page or toast"); its
-  spelling is open. When to give up is open, below.
+- **No answer came.** The promise rejects with an `Error` named
+  `"NoReply"`. What the page shows then is the developer's code in the
+  browser ("a page or toast"): a `catch`, or one `unhandledrejection`
+  listener. When to give up is open, below.
 
 ## Markup, the policy and the server's pass
 
@@ -387,8 +387,7 @@ on every page: no inline script, no code made at run time. Before the
 engine binds a handler, the browser itself refuses to run it.
 
 **The signals script is inert in the browser**, by a type the browser
-does not run (`<script type="kissly">` here; the spelling is the
-owner's). Its `sig` declarations come first, each `sig name = <literal
+does not run (`<script type="kissly">`). Its `sig` declarations come first, each `sig name = <literal
 or the encoder's hole>;`, so the engine reads the first values with a
 few lines and no parser; functions follow, compiled by the build.
 
@@ -545,60 +544,78 @@ Writing 33 features of three kinds of app against the design (syntax
 only, nothing run): each refusal fired on first drafts, 37 times in
 all, every one a real mistake.
 
+## Chosen (2026-12-22)
+
+The owner: "I think redirects can be plain js sent to the client.
+Unless there's good reason for a new primitive. Choose the rest of the
+decisions and start this work". So, chosen by the session, the
+owner's to change:
+
+- **Redirects** are `js("location.assign(url)", { url })` from a
+  render. No primitive.
+- **A render's methods** are `html`, `js` and `signals`. A render
+  returns a string or a list of what they return.
+- **The signals script** is `<script type="kissly">`.
+- **The encoder for a script** is `value`: `sig body =
+  ${value(note.body)};`. The markup encoder stays `esc`.
+- **`js(code, values)`**: the keys of `values` are bare names in the
+  code. The object is written in place with literal keys, so the
+  build knows the names it compiles the code with.
+- **The order of dispatch** is `ctx.dispatch`: `{ page, order }`, or
+  null when no page dispatched the operation.
+- **No reply** is the promise's rejection, with an `Error` whose
+  `name` is `"NoReply"`. The page's own feature is JavaScript's:
+  `try`/`catch` around a call, or one `unhandledrejection` listener
+  for the page. Nothing of ours.
+- **An operation with no record** is called with `null` for its id:
+  `operation.search_products(null, { q })`. One shape for every call.
+- **Where the advisers agreed and nothing was ruled**, their answer is
+  taken: the first load folds the list into the document; one whole
+  answer, applied whole; older judged per element; the later of two
+  reads applied; an identical answer skipped; a redraw at once; the
+  order of dispatch in the CALL; the failure notice in one place,
+  replaced; a route that declines stays as it is.
+
 ## Open
 
-Marked **owner** for a spelling or a developer-facing choice,
-**design** otherwise.
-
-1. **owner**: the names of a render's methods (`html`, `js`,
-   `signals`) and of its return type.
-2. **owner**: the signals script's type (`<script type="kissly">`).
-3. **owner**: the name of the encoder for a script.
-4. **owner**: how the code of `js(code, values)` names its values.
-5. **owner**: how a handler reads the order of dispatch
-   (`ctx.dispatch`).
-6. **owner**: the spelling of the page's own features for no reply.
-7. **owner**: the id given to an operation with no record.
-8. **owner**: redirects, deferred by the teapot decision until the
-   client side is built.
-9. **design**: a deadline on a whole request. Today only a CALL has
+1. **design**: a deadline on a whole request. Today only a CALL has
    one (5 s). Without it the browser gives up while the server
    commits, and a second press makes a second record. When the
    promise rejects follows from it (the chat: 30 s, provisional; the
    other advisers: derived from the server's bounds).
-10. **design**: the build's fingerprint on the page and on each call,
+2. **design**: the build's fingerprint on the page and on each call,
     a mismatch answered with a reload. Today an open page after a
     deploy calls with the old shape and is declined in silence.
-11. **design**: a live stream re-renders the request it was opened
+3. **design**: a live stream re-renders the request it was opened
     with, so a filter applied by `operation` on a live page is undone
     at the next commit. And how a live page's stream is opened.
-12. **design**: what a re-render may know of the page it renders for
+4. **design**: what a re-render may know of the page it renders for
     (it carries no order of dispatch).
-13. **design**: the pass's strict subset and the html5lib tokenizer
+5. **design**: the pass's strict subset and the html5lib tokenizer
     tests; the fuzzer against a browser's parse, ported with the pass
     to Zig.
-14. **design**: Firefox, Safari, SSE; select, radio, `<details>`.
-15. **design**: the example's `create_collection` refuses an empty
+6. **design**: Firefox, Safari, SSE; select, radio, `<details>`.
+7. **design**: the example's `create_collection` refuses an empty
     name in its route, to be fixed. Advisers agree (not ruled) that a
     route that declines stays as it is, and that validation that needs
     a message is `handle`'s, with a status.
-16. **design**: the order in which one answer's `html`, `js` and
+8. **design**: the order in which one answer's `html`, `js` and
     `signals` are applied.
-17. **design**: an answer of another session. The first rule made it a
+9. **design**: an answer of another session. The first rule made it a
     navigation ending every signal; the engine now does no navigation.
-18. **design**: which literals the build reads: every literal of a
+10. **design**: which literals the build reads: every literal of a
     handler file takes a `{{` in an e-mail's text for ours; the
     arguments of a render's methods would not.
-19. **design**: whether the signals script may hold `let` and
+11. **design**: whether the signals script may hold `let` and
     statements, and when they run; whether `event` is there in a
     handler.
-20. **design**: the same top-level function name in two scripts glued
+12. **design**: the same top-level function name in two scripts glued
     onto one page (the build sees files, not pages).
-21. **design**: the policy refuses the inline `<style>` and `<script>`
+13. **design**: the policy refuses the inline `<style>` and `<script>`
     the example's pages have today.
-22. **design**: the cost of working out every `{{ }}` again on a large
+14. **design**: the cost of working out every `{{ }}` again on a large
     page, measured on one page only.
-23. **design**: tree-sitter in the tool: its generated parser is
+15. **design**: tree-sitter in the tool: its generated parser is
     fetched by hash; a syntax error has a place and no message.
 
 ## Next
