@@ -1,7 +1,9 @@
 //! The build's tests of a sidecar `[handle]` read as statements
 //! (`annotation_handle_checks.zig`): which returns are the handle's own,
-//! that each returns a literal status, and that none refuses after a
-//! write unless it keeps the writes. In a file of their own
+//! that each returns a literal status, that none refuses after a
+//! write unless it keeps the writes, that a write that can miss says its
+//! rows, and that a prefetch's and a handle's SQL is written out where
+//! it is run. In a file of their own
 //! because the scanner's tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -445,5 +447,123 @@ test "rows: unsaid, refused at the call; a count not written out, at the count" 
         .{ .kind = .write_rows_unstated, .line = 8, .column = 47 },
         .{ .kind = .write_rows_unstated, .line = 9, .column = 47 },
         .{ .kind = .write_rows_unstated, .line = 10, .column = 3 },
+    });
+}
+
+/// The prefetch and the handle in `content`, their SQL checked, are
+/// refused exactly as `expected` says, each under its annotation of `.t`.
+fn test_sql_refused(content: []const u8, expected: []const TestRefusal) !void {
+    var annotations = std.ArrayList(Annotation).init(std.testing.allocator);
+    defer {
+        for (annotations.items) |ann| {
+            std.testing.allocator.free(ann.operation);
+            std.testing.allocator.free(ann.file);
+        }
+        annotations.deinit();
+    }
+
+    var diagnostics: Diagnostics = .{};
+    const files = [1]File{.{ .path = test_path, .content = content }};
+    _ = try scanner.scan_file_content(
+        std.testing.allocator,
+        &diagnostics,
+        0,
+        content,
+        "//",
+        test_path,
+        &annotations,
+    );
+    try expect_errors(&files, &diagnostics, &.{});
+    var checked: u32 = 0;
+    for (annotations.items) |ann| {
+        if (ann.phase != .prefetch and ann.phase != .execute) continue;
+        handle_checks.sql_literal_check(&diagnostics, ann, content, "//");
+        checked += 1;
+    }
+    assert(checked > 0);
+    var wanted: [12]Expected = undefined;
+    assert(expected.len <= wanted.len);
+    for (expected, 0..) |refusal, index| {
+        wanted[index] = .{
+            .kind = refusal.kind,
+            .path = test_path,
+            .line = refusal.line,
+            .column = refusal.column,
+            .operation = "t",
+        };
+    }
+    try expect_errors(&files, &diagnostics, wanted[0..expected.len]);
+}
+
+test "sql: written out where it is run, as a string or a template with no ${}" {
+    try test_sql_refused(
+        \\// [prefetch] .t
+        \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+        \\  const q = String(ctx.data.q ?? "");
+        \\  return {
+        \\    one: db.query("SELECT id FROM t WHERE id = ?1", ctx.id),
+        \\    all: db.queryAll('SELECT id FROM t WHERE name LIKE ?1 LIMIT 5', `%${q}%`),
+        \\    over_lines: db.queryAll(
+        \\      // A comment before it, and after.
+        \\      `SELECT id
+        \\       FROM t
+        \\       LIMIT 5` /* the end */,
+        \\      ctx.id,
+        \\    ),
+        \\  };
+        \\}
+        \\
+        \\// [handle] .t
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id);
+        \\  ctx.write([ "INSERT INTO t (id) VALUES (?1)", ctx.id ]);
+        \\  db.execute(`UPDATE t SET n = 1 WHERE id = ?1`, ctx.id).expectRows(1);
+        \\  // db.execute(sql) in a comment, and in a string:
+        \\  const note = "db.execute(sql)";
+        \\  // Another's `db`, and a name that is not the SDK's.
+        \\  ctx.other.db.query(sql);
+        \\  mydb.execute(sql);
+        \\  db.executeLater(sql);
+        \\  return "ok";
+        \\}
+        \\
+    , &.{});
+}
+
+test "sql: a constant, a join, a template with ${}, a tag or a call is refused at it" {
+    try test_sql_refused(
+        \\// [prefetch] .t
+        \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
+        \\  return {
+        \\    a: db.query(SQL_ONE, ctx.id),
+        \\    b: db.queryAll("SELECT id FROM t " + "LIMIT 5"),
+        \\    c: db.queryAll(`SELECT id FROM t WHERE id IN (${list}) LIMIT 5`),
+        \\    d: db.query(sql`SELECT 1`),
+        \\    e: db.query(),
+        \\  };
+        \\}
+        \\
+        \\// [handle] .t
+        \\export function handle(ctx: HandleContext, db: WriteDb): string {
+        \\  db.execute(statements.paid, ctx.id);
+        \\  db.execute(build("orders"), ctx.id);
+        \\  ctx.write(declaration);
+        \\  ctx.write([sql, ctx.id]);
+        \\  db.execute("UPDATE t SET a = 1 WHERE id = ?1"
+        \\    + " AND b = 2", ctx.id).expectRows(1);
+        \\  return "ok";
+        \\}
+        \\
+    , &.{
+        .{ .kind = .sql_not_literal, .line = 4, .column = 17 },
+        .{ .kind = .sql_not_literal, .line = 5, .column = 20 },
+        .{ .kind = .sql_not_literal, .line = 6, .column = 20 },
+        .{ .kind = .sql_not_literal, .line = 7, .column = 17 },
+        .{ .kind = .sql_not_literal, .line = 8, .column = 16 },
+        .{ .kind = .sql_not_literal, .line = 14, .column = 14 },
+        .{ .kind = .sql_not_literal, .line = 15, .column = 14 },
+        .{ .kind = .sql_not_literal, .line = 16, .column = 13 },
+        .{ .kind = .sql_not_literal, .line = 17, .column = 14 },
+        .{ .kind = .sql_not_literal, .line = 18, .column = 14 },
     });
 }

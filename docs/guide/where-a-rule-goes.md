@@ -157,6 +157,12 @@ updates counts its row): a difference fails the operation, nothing of it
 saved, and the failure's record names the write, the count it said and
 the count it found.
 
+The SQL of a write, as of a query, is written out at the call: one
+string, or one template with no `${...}`, its values in parameters
+(`?1`). A constant, strings joined with `+` or a template with `${...}`
+is refused (`sql_not_literal`). SQL in double quotes is also checked
+against the schema.
+
 Use a status, not an assertion, for anything a user can cause: an
 assertion gives them the failure page, which says trying again will not
 help.

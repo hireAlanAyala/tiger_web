@@ -115,9 +115,11 @@ const find_item_source =
     \\// [prefetch] .find_item
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const like = `%${String(ctx.data.query || "")}%`;
-    \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
     \\  return {
-    \\    found: db.queryAll(sql, like),
+    \\    found: db.queryAll(
+    \\      "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10",
+    \\      like,
+    \\    ),
     \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
     \\  };
     \\}
@@ -195,10 +197,12 @@ const count_named_source =
     \\// [prefetch] .count_named
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const like = `%${String(ctx.data.by)}%`;
-    \\  const one = "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name";
     \\  return {
-    \\    lowest: db.query(one + " LIMIT 1", like),
-    \\    names: db.queryAll(one + " LIMIT 50", like),
+    \\    lowest: db.query("SELECT name FROM items WHERE name LIKE ?1 ORDER BY name LIMIT 1", like),
+    \\    names: db.queryAll(
+    \\      "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name LIMIT 50",
+    \\      like,
+    \\    ),
     \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
     \\  };
     \\}
@@ -399,9 +403,10 @@ const stamp_item_source =
     \\// [handle] .item_stamped
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  if (ctx.data.types) {
-    \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
-    \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\    db.execute(sql, 2.5, true, ctx.data.name, ctx.id);
+    \\    db.execute(
+    \\      "UPDATE items SET name = 'types:' || ?1 || ':' || ?2 || ':' || ?3 WHERE id = ?4",
+    \\      2.5, true, ctx.data.name, ctx.id,
+    \\    ).expectRows(1);
     \\    return "ok";
     \\  }
     \\  const seen = `done:${JSON.stringify(ctx.data)}`;
@@ -718,6 +723,16 @@ const tick_items_rows_refused_source = tick_items_rows_refused: {
     const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
     break :tick_items_rows_refused tick_items_source[0..at] ++
         "db.execute(\"UPDATE items SET name = ?2 WHERE id = ?1\", id, name);" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's write with its SQL joined from two strings: not written
+/// out at the call, so the build refuses it at the SQL.
+const tick_items_sql_refused_source = tick_items_sql_refused: {
+    const accepted = "db.execute(\"INSERT INTO items (id, name) VALUES (?1, ?2)\", id, name);";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_sql_refused tick_items_source[0..at] ++
+        "db.execute(\"INSERT INTO items (id, name) \" + \"VALUES (?1, ?2)\", id, name);" ++
         tick_items_source[at + accepted.len ..];
 };
 
@@ -1908,6 +1923,10 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try build_refused(shell, project, tick_path, tick_items_rows_refused_source, .{
         .kind = "write_rows_unstated",
         .place = tick_path ++ ":16:3",
+    });
+    try build_refused(shell, project, tick_path, tick_items_sql_refused_source, .{
+        .kind = "sql_not_literal",
+        .place = tick_path ++ ":16:14",
     });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});

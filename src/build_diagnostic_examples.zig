@@ -945,10 +945,10 @@ fn example_code_b(kind: Kind) ?Example {
             .at = "SELECT * FROM tiger_web_log",
             .in = "[prefetch] .get_order",
         },
-        .sql_not_written_out => .{
+        .sql_not_literal => .{
             .path = ts,
             .source = handle ++ "  db.execute(statements.paid, ctx.id);\n",
-            .at = "db.execute(",
+            .at = "statements.paid",
             .in = "[handle] .place_order",
         },
         else => null,

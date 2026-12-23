@@ -15,7 +15,7 @@ export function route(req: RouteRequest): RouteResult | null {
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   const q = String(ctx.data.query || "");
   return {
-    results: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 AND name LIKE ?1 ORDER BY id LIMIT 50", `%${q}%`),
+    results: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 AND name LIKE '%' || ?1 || '%' ORDER BY id LIMIT 50", q),
   };
 }
 

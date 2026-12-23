@@ -720,7 +720,7 @@ pub const Kind = enum(u8) {
     render_sql_not_select,
     handle_sql_not_write,
     sql_names_reserved_table,
-    sql_not_written_out,
+    sql_not_literal,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -1754,17 +1754,16 @@ const texts_sql = .{
             "framework's, and the server refuses a handler's SQL that names one",
         "give the table another name",
     ),
-    .sql_not_written_out = Text{
-        .severity = .warning,
-        .title = "a phase runs SQL that is not written out",
-        .label = "runs SQL the build cannot read",
-        .related = "",
-        .why = "the build checks a phase's SQL by reading its string literals, and finds none " ++
-            "here, so this SQL is run unchecked",
-        .help = "write the SQL as a string literal where it is run: " ++
-            "`db.query(\"SELECT ... WHERE id = ?1\", ctx.id)`, " ++
-            "`db.execute(\"UPDATE ... WHERE id = ?1\", ctx.id)`",
-    },
+    .sql_not_literal = error_text(
+        "SQL is not written out where it is run",
+        "not written out here",
+        "the build checks a phase's SQL against the schema, and the server runs a " ++
+            "prefetch's queries itself, only by reading the SQL at the call; a constant, " ++
+            "strings joined with `+` or a template with `${}` hide it from both",
+        "write the SQL at the call, as one string, in backticks when it spans lines; " ++
+            "a value is a parameter: " ++
+            "`db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id)`",
+    ),
 };
 
 // =====================================================================
@@ -2030,8 +2029,9 @@ test "list: the 65th error is counted, not kept, and the summary says so" {
             .annotation = null,
         }));
     }
-    list.add(make(.sql_not_written_out, 0, .{ .start = 0, .end = 1 }, .{
+    list.add(make(.route_shared, 0, .{ .start = 0, .end = 1 }, .{
         .annotation = null,
+        .name = "list_products",
     }));
     try std.testing.expectEqual(@as(u32, errors_max), list.errors_count);
     try std.testing.expectEqual(@as(u32, errors_max + 1), list.errors_total);
@@ -2041,7 +2041,7 @@ test "list: the 65th error is counted, not kept, and the summary says so" {
     defer output.deinit();
 
     try write(output.writer(), &files, &list, 0);
-    try std.testing.expect(std.mem.startsWith(u8, output.items, "warning[sql_not_written_out]"));
+    try std.testing.expect(std.mem.startsWith(u8, output.items, "warning[route_shared]"));
     try std.testing.expect(std.mem.endsWith(
         u8,
         output.items,

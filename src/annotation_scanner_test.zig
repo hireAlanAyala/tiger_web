@@ -41,7 +41,6 @@ const worker_uses_check = body_checks.worker_uses_check;
 const handle_may_write = body_checks.handle_may_write;
 const sql_starts_with_select = scanner.sql_starts_with_select;
 const sql_starts_with_write = scanner.sql_starts_with_write;
-const body_references_sql = scanner.body_references_sql;
 const RouteTrace = scanner.RouteTrace;
 const server_queries = scanner.server_queries;
 const route_trace_ts = scanner.route_trace_ts;
@@ -1862,15 +1861,6 @@ test "sql: sql_starts_with_write" {
     try std.testing.expect(!sql_starts_with_write(""));
 }
 
-test "sql: body_references_sql detects execute calls" {
-    try std.testing.expect(body_references_sql("db.execute(sql, params)", .execute));
-    // not db.execute
-    try std.testing.expect(!body_references_sql("self.execute(callback)", .execute));
-    try std.testing.expect(!body_references_sql("return \"ok\"", .execute));
-    try std.testing.expect(body_references_sql("{ sql: variable }", .prefetch));
-    try std.testing.expect(!body_references_sql("return {}", .prefetch));
-}
-
 test "sql: braces inside strings don't break body scoping" {
     const content =
         \\export function prefetch(ctx) {
@@ -1898,11 +1888,9 @@ test "sql: Zig handle with comptime SQL constant" {
         \\}
     ;
     var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
-    // No SQL string literals found.
+    // No SQL string literals found, and none needed: a Zig handler's
+    // SQL is its project's constants.
     try std.testing.expect(iter.next() == null);
-    // But body references execute.
-    const body = test_function(content, 1).body.text(content);
-    try std.testing.expect(body_references_sql(body, .execute));
 }
 
 // --- Operation registry ---

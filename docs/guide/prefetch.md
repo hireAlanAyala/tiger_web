@@ -175,20 +175,28 @@ The log line:
 
 ## One round trip or two
 
+A query's SQL is written out where it is run: the first argument of
+`db.query` and `db.queryAll` is one string, or one template with no
+`${...}`. A constant, strings joined with `+` or a template with
+`${...}` are refused by the build (`sql_not_literal`); a value goes in
+a parameter (`?1`).
+
 When the build can read a query's SQL and tell where its parameters
 come from (the id, a field of the data, a number), the server runs it
 before your code is called at all: one exchange per request. When it
-cannot (SQL or a parameter built in the function), your `prefetch` is
-run to learn them: two exchanges. The build counts the operations of
-one trip and lists each of two, with why:
+cannot (a parameter built in the function), your `prefetch` is run to
+learn them: two exchanges. The build reads SQL in double quotes: a
+query in single quotes or in a template is run, but takes two
+exchanges and is not checked against the schema. The build counts the
+operations of one trip and lists each of two, with why:
 
 ```
 One round trip: 12 operation(s).
 Two round trips: 1 operation(s), whose queries the server cannot run ahead of the sidecar:
-  .find_item  SQL built at run time: a query's SQL is not one SELECT string literal (src/find_item.ts:14)
+  .find_item  a parameter that is not ctx.id, ctx.data.<field>, ctx.now, ctx.visitor, ctx.user or a number, as it is (src/find_item.ts:14)
 ```
 
-The reasons are: a `for` loop; SQL built at run time; more than four
+The reasons are: a `for` loop; SQL not in double quotes; more than four
 queries; a parameter that is not `ctx.id`, `ctx.data.<field>`,
 `ctx.now`, `ctx.visitor`, `ctx.user` or a number, as it is; a returned
 object the build cannot read; a parameter `route` makes in a way the

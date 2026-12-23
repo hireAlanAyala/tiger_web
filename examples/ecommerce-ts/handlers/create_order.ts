@@ -41,18 +41,20 @@ export function route(req: RouteRequest): RouteResult | null {
 
 // The products of an order are one query with a list of ids, not one
 // query per item: a prefetch declares the same queries on every
-// request. The SQL is built here, so the server cannot read it from
-// the source and this prefetch is run to learn it (two round trips).
+// request. The ids are one parameter, a JSON array that SQLite reads
+// as a table (`json_each`); each is still looked up by the key's
+// index. The parameter is made here from the route's data, so the
+// server cannot make it itself and this prefetch is run to learn it
+// (two round trips).
 
 // [prefetch] .create_order
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
-  const ids = items.map(it => it.product_id);
-  const placeholders = ids.map((_, i) => `?${i + 1}`).join(", ");
+  const ids = JSON.stringify(items.map(it => it.product_id));
   return {
     products: db.queryAll(
-      `SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id IN (${placeholders})`,
-      ...ids,
+      "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id IN (SELECT value FROM json_each(?1))",
+      ids,
     ),
   };
 }

@@ -2136,19 +2136,19 @@ error[sql_names_reserved_table]: SQL names a table whose name begins with `tiger
   = help: give the table another name
 ```
 
-## `sql_not_written_out`
+## `sql_not_literal`
 
-A warning: a phase runs SQL that is not written out.
+SQL is not written out where it is run.
 
 ```
-warning[sql_not_written_out]: a phase runs SQL that is not written out
- --> src/orders.ts:3:3
+error[sql_not_literal]: SQL is not written out where it is run
+ --> src/orders.ts:3:14
   |
 2 | export function handle(ctx, db) {
 3 |   db.execute(statements.paid, ctx.id);
-  |   ^^^^^^^^^^^ runs SQL the build cannot read
+  |              ^^^^^^^^^^^^^^^ not written out here
   |
   = in: [handle] .place_order
-  = why: the build checks a phase's SQL by reading its string literals, and finds none here, so this SQL is run unchecked
-  = help: write the SQL as a string literal where it is run: `db.query("SELECT ... WHERE id = ?1", ctx.id)`, `db.execute("UPDATE ... WHERE id = ?1", ctx.id)`
+  = why: the build checks a phase's SQL against the schema, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
+  = help: write the SQL at the call, as one string, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
 ```

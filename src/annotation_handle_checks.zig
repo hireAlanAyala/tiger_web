@@ -1061,3 +1061,143 @@ fn word_at(sql: []const u8, index: usize, word: []const u8) bool {
     const after = index + word.len;
     return after == sql.len or !is_identifier_char(sql[after]);
 }
+
+// =====================================================================
+// SQL written out where it is run
+//
+// The first argument of a sidecar's `db.query`, `db.queryAll` and
+// `db.execute`, and the first element of `ctx.write([...])`, is one
+// string literal, or one template literal with no `${}`: the build
+// checks the SQL against the schema by reading it there, and the server
+// runs a prefetch's queries itself only when the build has read them. A
+// constant, strings joined with `+`, a tagged template and a call are
+// refused (`sql_not_literal`). A Zig handler's SQL is its project's
+// constants, which its compiler checks: not read here.
+// =====================================================================
+
+/// Each call of a sidecar's prefetch or handle that runs SQL not
+/// written out, refused at its first argument. Every call is read:
+/// those in a nested function or in a template's `${}` run SQL as well.
+pub fn sql_literal_check(
+    diagnostics: *Diagnostics,
+    ann: Annotation,
+    content: []const u8,
+    line_comment: []const u8,
+) void {
+    assert(ann.phase == .prefetch or ann.phase == .execute);
+    assert(line_comment.len > 0);
+    const body = ann.binding.function.body;
+    var tokens = body_checks.CodeTokenIterator{
+        .body = content[0..body.end],
+        .pos = body.start,
+        .line_comment = line_comment,
+        .template_parts = true,
+    };
+    while (tokens.next()) |token| {
+        if (token.member) continue;
+        const open = sql_call_open(content, token.start, token.end, body.end) orelse continue;
+        const argument = sql_argument(content, open, body.end, line_comment);
+        if (sql_written_out(content, argument, line_comment)) continue;
+        diagnostics.add(diagnostic.make(.sql_not_literal, ann.file_index, argument.shown, .{
+            .annotation = ann.span,
+        }));
+    }
+}
+
+/// For the word at `start`, `db` or `ctx`: where the SQL of the call it
+/// begins starts, past `db.query(`, `db.queryAll(`, `db.execute(` or
+/// `ctx.write(` (and its `[`, when there is one). Null for any other
+/// word or member.
+fn sql_call_open(content: []const u8, start: usize, word_end: usize, end: usize) ?usize {
+    assert(start < word_end);
+    assert(word_end <= end);
+    const word = content[start..word_end];
+    const db = std.mem.eql(u8, word, "db");
+    if (!db and !std.mem.eql(u8, word, "ctx")) return null;
+    if (word_end == end or content[word_end] != '.') return null;
+    var name_end = word_end + 1;
+    while (name_end < end and is_identifier_char(content[name_end])) name_end += 1;
+    const name = content[word_end + 1 .. name_end];
+    const runs_sql = if (db)
+        std.mem.eql(u8, name, "query") or std.mem.eql(u8, name, "queryAll") or
+            std.mem.eql(u8, name, "execute")
+    else
+        std.mem.eql(u8, name, "write");
+    if (!runs_sql) return null;
+    var after = name_end;
+    while (after < end and (content[after] == ' ' or content[after] == '\t')) after += 1;
+    if (after == end or content[after] != '(') return null;
+    after += 1;
+    if (db) return after;
+    // `ctx.write([sql, ...params])`; `ctx.write(declaration)` is read
+    // as its argument whole, which is not written out.
+    var bracket = after;
+    while (bracket < end and std.ascii.isWhitespace(content[bracket])) bracket += 1;
+    if (bracket < end and content[bracket] == '[') return bracket + 1;
+    return after;
+}
+
+/// A call's first argument, from `from` (past the call's opening
+/// bracket) to the `,`, `)` or `]` that ends it outside brackets,
+/// strings and comments (`stop`): where its code starts, and the part of
+/// it shown under the caret, its first line, or the opening bracket
+/// when it is empty.
+const Argument = struct { start: usize, stop: usize, shown: Span };
+
+fn sql_argument(content: []const u8, from: usize, end: usize, line_comment: []const u8) Argument {
+    assert(from > 0);
+    assert(from <= end);
+    const start = space_skip(content, from, end, line_comment);
+    var depth: u32 = 0;
+    var pos = start;
+    var code_end = start;
+    while (pos < end) {
+        if (code_skip(content, pos, end, line_comment)) |skipped| {
+            pos = skipped;
+            continue;
+        }
+        const char = content[pos];
+        if (char == '"' or char == '\'' or char == '`') {
+            pos = @min(skip_string_literal(content, pos), end);
+            code_end = pos;
+            continue;
+        }
+        if (depth == 0 and (char == ',' or char == ')' or char == ']')) break;
+        if (char == '(' or char == '[' or char == '{') depth += 1;
+        if (depth > 0 and (char == ')' or char == ']' or char == '}')) depth -= 1;
+        pos += 1;
+        if (!std.ascii.isWhitespace(char)) code_end = pos;
+    }
+    assert(start <= code_end);
+    assert(code_end <= pos);
+    if (start == code_end) {
+        return .{ .start = start, .stop = pos, .shown = .{
+            .start = @intCast(from - 1),
+            .end = @intCast(from),
+        } };
+    }
+    const line_end = std.mem.indexOfScalarPos(u8, content[0..code_end], start, '\n') orelse
+        code_end;
+    const first_line = std.mem.trimRight(u8, content[start..line_end], " \t\r");
+    assert(first_line.len > 0);
+    return .{ .start = start, .stop = pos, .shown = .{
+        .start = @intCast(start),
+        .end = @intCast(start + first_line.len),
+    } };
+}
+
+/// Whether an argument is one string literal, closed, or one template
+/// literal with no `${}`, with only white space and comments after it.
+fn sql_written_out(content: []const u8, argument: Argument, line_comment: []const u8) bool {
+    assert(argument.start <= argument.stop);
+    if (argument.stop - argument.start < 2) return false;
+    const quote = content[argument.start];
+    if (quote != '"' and quote != '\'' and quote != '`') return false;
+    const literal_end = skip_string_literal(content[0..argument.stop], argument.start);
+    // An unclosed string runs to the end of its line.
+    if (literal_end - argument.start < 2 or content[literal_end - 1] != quote) return false;
+    const after = space_skip(content, literal_end, argument.stop, line_comment);
+    if (after != argument.stop) return false;
+    const text = content[argument.start + 1 .. literal_end - 1];
+    return quote != '`' or std.mem.indexOf(u8, text, "${") == null;
+}

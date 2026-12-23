@@ -2299,7 +2299,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     found_sql = true;
                     sql_check(&diagnostics, ann, content, sql);
                 }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
+                // A Zig prefetch's SQL is its project's constants
+                // (`sql.zig`), which its compiler checks are there.
+                if (adapter.runtime == .sidecar) {
+                    handle_checks.sql_literal_check(
+                        &diagnostics,
+                        ann,
+                        content,
+                        adapter.comment_prefix,
+                    );
+                }
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
@@ -2359,21 +2368,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             },
             .execute => {
                 var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
+                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                if (adapter.runtime == .sidecar) {
+                    handle_checks.sql_literal_check(
+                        &diagnostics,
+                        ann,
+                        content,
+                        adapter.comment_prefix,
+                    );
                 }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
             },
             .render => {
                 var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
-                }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
+                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
             },
             .translate, .worker, .cron => {}, // Route/worker/cron have no SQL.
         }
@@ -2670,47 +2677,6 @@ pub fn sql_starts_with_write(sql: []const u8) bool {
     return std.ascii.eqlIgnoreCase(kw, "INSERT") or
         std.ascii.eqlIgnoreCase(kw, "UPDATE") or
         std.ascii.eqlIgnoreCase(kw, "DELETE");
-}
-
-/// Check if a function body references SQL execution without a string literal.
-/// Used to warn when SQL is constructed dynamically (scanner can't validate).
-pub fn body_references_sql(body: []const u8, phase: Phase) bool {
-    return sql_reference(body, phase) != null;
-}
-
-/// Where `body` first runs SQL in a way `body_references_sql` reads,
-/// and how long the words that say so are.
-pub fn sql_reference(body: []const u8, phase: Phase) ?struct { pos: usize, len: usize } {
-    const words: []const []const u8 = switch (phase) {
-        .execute => &.{"db.execute("},
-        .prefetch => &.{ "sql:", "sql =", "query(", "query_raw(" },
-        .render => &.{ "sql:", "query(", "query_raw(" },
-        .translate, .worker, .cron => return null,
-    };
-    var first: ?usize = null;
-    var first_len: usize = 0;
-    for (words) |word| {
-        const pos = std.mem.indexOf(u8, body, word) orelse continue;
-        if (first == null or pos < first.?) {
-            first = pos;
-            first_len = word.len;
-        }
-    }
-    const pos = first orelse return null;
-    return .{ .pos = pos, .len = first_len };
-}
-
-/// A phase that runs SQL the build cannot read: a warning at the words
-/// that run it.
-fn sql_unread_warn(diagnostics: *Diagnostics, ann: Annotation, content: []const u8) void {
-    const body = ann.binding.function.body.text(content);
-    const found = sql_reference(body, ann.phase) orelse return;
-    diagnostics.add(diagnostic.make(
-        .sql_not_written_out,
-        ann.file_index,
-        Span.of(content, body[found.pos..][0..found.len]),
-        .{ .annotation = ann.span },
-    ));
 }
 
 /// Whether the SQL names something whose name begins with
@@ -3321,8 +3287,11 @@ const PrefetchPlan = union(enum) {
 pub const TwoTrips = enum {
     /// A `for` loop: how many queries it makes is known when it runs.
     loop,
-    /// A query whose SQL is not one SELECT string literal, its first
-    /// argument: a template, or SQL built up in a variable.
+    /// A query whose SQL is not one SELECT in double quotes, its first
+    /// argument: in a sidecar, a template or a string in single quotes,
+    /// which `sql_literal_check` lets through and this does not read
+    /// (SQL built up in a variable is refused there); in a Zig handler,
+    /// its project's constant.
     sql_built,
     /// More queries than the server runs ahead of a handler.
     queries_many,
@@ -3342,7 +3311,8 @@ pub const TwoTrips = enum {
     pub fn reason(two_trips: TwoTrips) []const u8 {
         return switch (two_trips) {
             .loop => "a loop (`for`): how many queries it makes is known only when it runs",
-            .sql_built => "SQL built at run time: a query's SQL is not one SELECT string literal",
+            .sql_built => "a query's SQL is not one SELECT in double quotes, the SQL the " ++
+                "build reads",
             .queries_many => std.fmt.comptimePrint(
                 "more than {d} queries, the most the server runs ahead of a handler",
                 .{max_prefetch_queries},
