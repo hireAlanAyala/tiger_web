@@ -1,5 +1,5 @@
 {
-  "build_digest": "2a96b87ac37d4f06552dd0cecee14778",
+  "build_digest": "27a366c4b25bf7cdd3075b25b83d5f67",
   "body_max": 8192,
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/members" }, "live": false },
@@ -64,7 +64,7 @@
     { "phase": "execute", "operation": "list_orders", "file": "handlers/list_orders.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["ok"] },
     { "phase": "render", "operation": "list_orders", "file": "handlers/list_orders.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
     { "phase": "translate", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "get", "pattern": "/products", "query_params": ["q"] }, "live": false },
-    { "phase": "prefetch", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "queries": [{ "params": [{ "source": "literal_int", "value": 50 }] }], "keys": [{ "key": "products", "mode": "queryAll" }] },
+    { "phase": "prefetch", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "keys": [{ "key": "products", "mode": "queryAll" }] },
     { "phase": "execute", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["ok"] },
     { "phase": "render", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
     { "phase": "translate", "operation": "logout", "file": "handlers/logout.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/logout" }, "live": false },
@@ -109,10 +109,6 @@
     { "phase": "prefetch", "operation": "retry_payment", "file": "handlers/retry_payment.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "queries": [{ "params": [{ "source": "id" }, { "source": "visitor" }, { "source": "user" }] }], "keys": [{ "key": "order", "mode": "query" }] },
     { "phase": "execute", "operation": "retry_payment", "file": "handlers/retry_payment.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["not_found", "not_retryable", "ok"] },
     { "phase": "render", "operation": "retry_payment", "file": "handlers/retry_payment.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
-    { "phase": "translate", "operation": "search_products", "file": "handlers/search_products.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "get", "pattern": "/products", "query_params": ["q"] }, "live": false },
-    { "phase": "prefetch", "operation": "search_products", "file": "handlers/search_products.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "keys": [{ "key": "results", "mode": "queryAll" }] },
-    { "phase": "execute", "operation": "search_products", "file": "handlers/search_products.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["ok"] },
-    { "phase": "render", "operation": "search_products", "file": "handlers/search_products.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
     { "phase": "worker", "operation": "send_order_email", "file": "handlers/send_order_email.ts", "runtime": "sidecar", "has_body": true, "function": "send_order_email", "timeout_ms": 30000, "failed": "order_email_failed", "operations": ["order_email_sent"] },
     { "phase": "translate", "operation": "transfer_inventory", "file": "handlers/transfer_inventory.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/products/:id/transfer-inventory/:sub_id" }, "live": false },
     { "phase": "prefetch", "operation": "transfer_inventory", "file": "handlers/transfer_inventory.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "queries": [{ "params": [{ "source": "id" }] }, { "params": [{ "source": "body_field", "field": "target_id" }] }], "keys": [{ "key": "source", "mode": "query" }, { "key": "target", "mode": "query" }] },

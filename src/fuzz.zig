@@ -120,8 +120,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
         op_weights.delete_product > 0 or
         op_weights.update_product > 0 or
         op_weights.get_product_inventory > 0 or
-        op_weights.transfer_inventory > 0 or
-        op_weights.search_products > 0)
+        op_weights.transfer_inventory > 0)
     {
         op_weights.create_product = @max(op_weights.create_product, 1);
     }
@@ -383,6 +382,8 @@ pub const FeatureCoverage = struct {
     list_with_price_filter: bool = false,
     list_with_active_filter: bool = false,
     list_with_cursor: bool = false,
+    /// A search: `list_products` with `?q=` (`query_len` > 0).
+    list_products_with_query: bool = false,
     utf8_multibyte_name: bool = false,
 
     pub fn record_message(self: *FeatureCoverage, msg: message.Message, resp: anytype) void {
@@ -393,6 +394,9 @@ pub const FeatureCoverage = struct {
                 if (lp.price_min > 0 or lp.price_max > 0) self.list_with_price_filter = true;
                 if (lp.active_filter != .any) self.list_with_active_filter = true;
                 if (lp.cursor != 0) self.list_with_cursor = true;
+                if (msg.operation == .list_products and lp.query_len > 0) {
+                    self.list_products_with_query = true;
+                }
             },
             .create_product => {
                 const p = msg.body_as(message.Product);
@@ -431,6 +435,13 @@ pub const FeatureCoverage = struct {
                 @panic("feature list_with_active_filter was never exercised");
             }
             if (!self.list_with_cursor) @panic("feature list_with_cursor was never exercised");
+        }
+        // Half of list_products' messages are searches: 20 of them all
+        // listings is a chance of one in a million, not a blind spot.
+        if (op_counts.counts.get(.list_products) >= 20) {
+            if (!self.list_products_with_query) {
+                @panic("feature list_products_with_query was never exercised");
+            }
         }
         if (has_creates) {
             if (!self.utf8_multibyte_name) {

@@ -21,8 +21,8 @@ so, once for each mistake, sorted by file and place:
 - `= help:` what to write instead.
 
 The last line says how many errors there are, in how many files. The
-build shows the first 64 and counts the rest. A warning does not stop
-the build.
+build shows the first 64 and counts the rest. Every kind is an error:
+the build has no warnings.
 
 Each section below is one kind, with an example as the build prints it.
 
@@ -441,10 +441,10 @@ error[route_parameter_name_invalid]: a route parameter's name has a character th
 
 ## `route_shared`
 
-A warning: two routes match the same method and path.
+two operations match the same method and path.
 
 ```
-warning[route_shared]: two routes match the same method and path
+error[route_shared]: two operations match the same method and path
  --> src/search.ts:2:1
   |
 1 | // [route] .search_orders
@@ -457,8 +457,8 @@ warning[route_shared]: two routes match the same method and path
   | ^^^^^^^^^^^^^^^^^^^^ the other route
   |
   = in: [route] .search_orders
-  = why: the server tries routes in turn, so each route's [route] must turn down the requests that are the other's
-  = help: make each [route] return null for the other's requests (by a query parameter or the body), or give one of them another path
+  = why: a method and a path are one operation: which of two a request is for would be decided by the order their routes are tried in
+  = help: make them one operation whose [route] reads the difference (a query parameter or the body), or give one of them another path
 ```
 
 ## `query_before_match`

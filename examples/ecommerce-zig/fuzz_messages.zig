@@ -84,10 +84,6 @@ pub const fuzz_hooks = struct {
         pub const gen = @import("handlers/cancel_order.zig").gen_fuzz_message;
         pub const input_valid = @import("handlers/cancel_order.zig").input_valid;
     };
-    pub const search_products = struct {
-        pub const gen = @import("handlers/search_products.zig").gen_fuzz_message;
-        pub const input_valid = @import("handlers/search_products.zig").input_valid;
-    };
     pub const page_load_dashboard = struct {
         pub const gen = @import("handlers/page_load_dashboard.zig").gen_fuzz_message;
     };
@@ -149,10 +145,12 @@ pub fn pick_or_random_id(prng: *PRNG, pool: []const u128) u128 {
     return prng.int(u128) | 1;
 }
 
-pub fn gen_search_query(prng: *PRNG) message.SearchQuery {
-    var sq = std.mem.zeroes(message.SearchQuery);
-    sq.query_len = @intCast(gen_utf8_text(prng, &sq.query, 1, message.search_query_max));
-    return sq;
+/// A search of `list_products` (`?q=`), as its route makes one: the
+/// query, nothing else.
+pub fn gen_search_params(prng: *PRNG) message.ListParams {
+    var params = std.mem.zeroes(message.ListParams);
+    params.query_len = @intCast(gen_utf8_text(prng, &params.query, 1, message.search_query_max));
+    return params;
 }
 
 pub fn gen_product(prng: *PRNG) message.Product {
@@ -267,12 +265,6 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             prng.fill(&comp.payment_ref);
             break :blk comp;
         }),
-        .search => M.init(operation, id, blk: {
-            var sq = std.mem.zeroes(message.SearchQuery);
-            sq.query_len = prng.int(u8);
-            prng.fill(&sq.query);
-            break :blk sq;
-        }),
         .member_id => M.init(operation, id, prng.int(u128)),
         .list => M.init(operation, id, blk: {
             var lp = std.mem.zeroes(message.ListParams);
@@ -281,6 +273,8 @@ pub fn gen_random_message(prng: *PRNG, operation: message.Operation) message.Mes
             lp.price_max = prng.int(u32);
             lp.name_prefix_len = prng.int(u8);
             prng.fill(&lp.name_prefix);
+            lp.query_len = prng.int(u8);
+            prng.fill(&lp.query);
             break :blk lp;
         }),
         .login_request => M.init(operation, id, gen_login_code_request(prng)),

@@ -99,7 +99,6 @@ const Kind = build_diagnostic.Kind;
 const DirectiveContext = scanner.DirectiveContext;
 const Span = build_diagnostic.Span;
 const expect_errors = build_diagnostic.expect_errors;
-const expect_warnings = build_diagnostic.expect_warnings;
 
 test "parse_annotation valid" {
     const result = parse_annotation("// [handle] .create_product", "//");
@@ -1742,8 +1741,8 @@ test "integration: extracted handle statuses match declared Status enum" {
         checked += 1;
     }
 
-    // Must have checked all 24 handlers.
-    try std.testing.expectEqual(@as(u32, 24), checked);
+    // Must have checked all 23 handlers.
+    try std.testing.expectEqual(@as(u32, 23), checked);
 }
 
 test "render: Zig multi-status with other switches" {
@@ -2299,7 +2298,6 @@ test "handlers table: what the scanner writes is the fixture's table" {
         try std.testing.expectEqual(@as(u32, 0), errors);
     }
     try expect_errors(&files, &diagnostics, &.{});
-    try expect_warnings(&files, &diagnostics, &.{});
     try std.testing.expectEqual(@as(usize, 12), annotations.items.len);
 
     // As `prelude.zig`'s `Operation`: `root` runs in the sidecar.
@@ -5256,4 +5254,45 @@ test "emit_manifest_function: the bound name after has_body, nothing for a skipp
     skipped.binding = .skipped;
     try emit_manifest_function(stream.writer(), skipped);
     try std.testing.expectEqualStrings("", stream.getWritten());
+}
+
+/// An operation of `name` on `match`, its four phases: thirteen lines.
+fn test_route_operation(comptime name: []const u8, comptime match: []const u8) []const u8 {
+    return "// [route] ." ++ name ++ "\n// match " ++ match ++ "\n" ++
+        "export function route_" ++ name ++ "() { return {}; }\n\n" ++
+        "// [prefetch] ." ++ name ++ "\nexport function prefetch_" ++ name ++
+        "() { return {}; }\n\n" ++
+        "// [handle] ." ++ name ++ "\nexport function handle_" ++ name ++
+        "() { return \"ok\"; }\n\n" ++
+        "// [render] ." ++ name ++ "\nexport function render_" ++ name ++
+        "() { return \"\"; }\n\n";
+}
+
+test "routes: two operations on one method and path are an error, at the second's match" {
+    try test_scan_one_error(
+        comptime test_route_operation("list_items", "GET /items") ++
+            test_route_operation("search_items", "GET /items"),
+        .{ .kind = .route_shared, .line = 15, .column = 1 },
+        "search_items",
+    );
+}
+
+test "routes: another method, another path, or two patterns that differ are not refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const content = comptime test_route_operation("list_items", "GET /items") ++
+        test_route_operation("create_item", "POST /items") ++
+        test_route_operation("get_item", "GET /items/:id") ++
+        test_route_operation("new_item", "GET /items/new");
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
+
+    _ = try operations_check(
+        arena.allocator(),
+        &result.diagnostics,
+        result.annotations.items,
+        &result.files,
+    );
+    try expect_errors(&result.files, &result.diagnostics, &.{});
 }

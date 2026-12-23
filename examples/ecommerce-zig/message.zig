@@ -279,88 +279,33 @@ pub const OrderSummaryList = extern struct {
     }
 };
 
+/// The longest search query `list_products` takes (`?q=`): `query_len`
+/// is a u8, and a query is a cell value of the row format.
 pub const search_query_max = 128;
 
-/// Full-text search query for products.
-pub const SearchQuery = extern struct {
-    query: [search_query_max]u8,
-    query_len: u8,
-    reserved: [15]u8,
-
-    comptime {
-        assert(stdx.no_padding(SearchQuery));
-        assert(@sizeOf(SearchQuery) == 144);
-        assert(search_query_max > 0);
-        assert(search_query_max <= std.math.maxInt(u8));
-    }
-
-    pub fn query_slice(self: *const SearchQuery) []const u8 {
-        return self.query[0..self.query_len];
-    }
-
-    /// Search spec: tokenize query into words (split on whitespace), product
-    /// matches if ALL words appear as case-insensitive ASCII substrings in
-    /// either name or description. Defined here so both storage backends
-    /// use identical semantics.
-    pub fn matches(self: *const SearchQuery, product: *const Product) bool {
-        const q = self.query[0..self.query_len];
-        const name = product.name[0..product.name_len];
-        const desc = product.description[0..product.description_len];
-
-        var pos: usize = 0;
-        var found_word = false;
-        while (pos < q.len) {
-            // Skip whitespace.
-            if (q[pos] == ' ') {
-                pos += 1;
-                continue;
-            }
-            // Find end of word.
-            const start = pos;
-            while (pos < q.len and q[pos] != ' ') : (pos += 1) {}
-            const word = q[start..pos];
-            found_word = true;
-            // Every word must appear in name or description.
-            if (!contains_substr(name, word) and !contains_substr(desc, word)) return false;
-        }
-        return found_word;
-    }
-
-    fn contains_substr(haystack: []const u8, needle: []const u8) bool {
-        if (needle.len == 0) return true;
-        if (needle.len > haystack.len) return false;
-        var i: usize = 0;
-        while (i + needle.len <= haystack.len) : (i += 1) {
-            var match = true;
-            for (0..needle.len) |j| {
-                if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
-        }
-        return false;
-    }
-
-    fn ascii_lower(ch: u8) u8 {
-        return if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
-    }
-};
+comptime {
+    assert(search_query_max > 0);
+    assert(search_query_max <= std.math.maxInt(u8));
+}
 
 /// Parameters for list operations — pagination and filtering.
+/// `query` is `list_products`' search (`?q=`; `query_len` 0 when
+/// absent): one operation serves both a listing and a search of
+/// `GET /products`. The other lists leave it zero.
 pub const ListParams = extern struct {
     cursor: u128,
     name_prefix: [product_name_max]u8,
+    query: [search_query_max]u8,
     price_min: u32,
     price_max: u32,
     name_prefix_len: u8,
     active_filter: ActiveFilter,
-    reserved: [6]u8,
+    query_len: u8,
+    reserved: [5]u8,
 
     comptime {
         assert(stdx.no_padding(ListParams));
-        assert(@sizeOf(ListParams) == 160);
+        assert(@sizeOf(ListParams) == 288);
     }
 
     pub const ActiveFilter = enum(u8) {
@@ -371,6 +316,10 @@ pub const ListParams = extern struct {
 
     pub fn name_prefix_slice(self: *const ListParams) []const u8 {
         return self.name_prefix[0..self.name_prefix_len];
+    }
+
+    pub fn query_slice(self: *const ListParams) []const u8 {
+        return self.query[0..self.query_len];
     }
 };
 
@@ -424,7 +373,6 @@ pub const EventTag = enum {
     transfer,
     order,
     completion,
-    search,
     list,
     login_request,
     login_verify,
@@ -439,7 +387,6 @@ pub const EventTag = enum {
             InventoryTransfer => .transfer,
             OrderRequest => .order,
             OrderCompletion => .completion,
-            SearchQuery => .search,
             ListParams => .list,
             LoginCodeRequest => .login_request,
             LoginVerification => .login_verify,
@@ -459,7 +406,6 @@ comptime {
     assert(@sizeOf(InventoryTransfer) <= body_max);
     assert(@sizeOf(OrderRequest) <= body_max);
     assert(@sizeOf(OrderCompletion) <= body_max);
-    assert(@sizeOf(SearchQuery) <= body_max);
     assert(@sizeOf(ListParams) <= body_max);
     assert(@sizeOf(LoginCodeRequest) <= body_max);
     assert(@sizeOf(LoginVerification) <= body_max);
@@ -763,11 +709,11 @@ test "Operation is_mutation: derived by the scanner from each [handle]" {
     // their Zig handlers are stubs that write nothing. They become
     // writes, with no edit here beyond moving them, when implemented.
     const reads = [_]Operation{
-        .root,               .page_load_dashboard,   .page_load_login,
-        .logout,             .list_products,         .list_collections,
-        .list_orders,        .get_product,           .get_collection,
-        .get_order,          .get_product_inventory, .search_products,
-        .request_login_code, .verify_login_code,
+        .root,              .page_load_dashboard,   .page_load_login,
+        .logout,            .list_products,         .list_collections,
+        .list_orders,       .get_product,           .get_collection,
+        .get_order,         .get_product_inventory, .request_login_code,
+        .verify_login_code,
     };
 
     var reads_seen: u32 = 0;

@@ -1042,10 +1042,11 @@ fn request_start(env: *Env) void {
                 env.io.inject_post(http_client, "/products", body);
             }
         },
+        // `list_collections`: the server runs its query, one trip.
         .one_trip_read => if (datastar) {
-            env.io.inject_get_datastar(http_client, "/products");
+            env.io.inject_get_datastar(http_client, "/collections");
         } else {
-            env.io.inject_get(http_client, "/products");
+            env.io.inject_get(http_client, "/collections");
         },
         .two_trip => if (datastar) {
             env.io.inject_post_datastar(http_client, "/orders", "{}");

@@ -1740,8 +1740,8 @@ pub fn duplicate_check(diagnostics: *Diagnostics, annotations: []const Annotatio
 
 /// What the walk's annotations may not be, across files and
 /// operations, once every file is read: a phase written twice, an
-/// operation in two languages, a route two operations share (a
-/// warning), each operation's phases against its kind, what each worker
+/// operation in two languages, a method and path two operations share,
+/// each operation's phases against its kind, what each worker
 /// names, and the crons. Returns what the workers name (`targets`).
 /// Each refused is added to `diagnostics`.
 pub fn operations_check(
@@ -1781,11 +1781,13 @@ pub fn operations_check(
         }
     }
 
-    // Check for shared route patterns — two operations claiming the same URL.
-    // This is valid when handlers disambiguate by query params or body content
-    // (e.g., GET /products: list_products vs search_products based on ?q=).
-    // Runtime assertion in translate() catches true duplicates (two handlers
-    // both claiming the same request). Warn here so developers are aware.
+    // Two operations on one method and path: refused. One method and
+    // path is one operation, whose `route` reads what tells requests
+    // apart (a query parameter, the body). Two patterns that differ can
+    // still both match a request (`/products/new`, `/products/:id`):
+    // the server's guess, the sidecar's reroute and, in a Zig project,
+    // `handler_route`'s assertion under `constants.verify` stay for
+    // those.
     for (annotations, 0..) |a, i| {
         const a_match = a.route_match orelse continue;
         for (annotations[i + 1 ..]) |b| {
@@ -2481,7 +2483,7 @@ fn diagnostics_report(
     plain: u32,
 ) !void {
     const errors = diagnostics.errors_total;
-    const said = errors + diagnostics.warnings_total + plain;
+    const said = errors + plain;
     if (said > 0) try diagnostic.write(writer, files, diagnostics, plain);
     // Each written once: a second report says only what is new.
     diagnostics.* = .{};

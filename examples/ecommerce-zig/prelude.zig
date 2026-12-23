@@ -34,7 +34,6 @@ pub const OrderCompletion = message.OrderCompletion;
 pub const OrderSummary = message.OrderSummary;
 pub const InventoryTransfer = message.InventoryTransfer;
 pub const ListParams = message.ListParams;
-pub const SearchQuery = message.SearchQuery;
 pub const LoginCodeRequest = message.LoginCodeRequest;
 pub const LoginVerification = message.LoginVerification;
 pub const Membership = message.Membership;

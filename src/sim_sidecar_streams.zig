@@ -49,6 +49,7 @@ comptime {
     assert(App.is_live(project.live_operation));
     assert(App.is_live(project.live_operation_two_trips));
     assert(!App.is_live(.list_products));
+    assert(!App.is_live(.list_collections));
     assert(SimIO.max_clients - client_first > constants.live_streams_max);
 }
 
@@ -219,11 +220,12 @@ test "streams: the reads of requests run beside a stream's are not its" {
 
     h.connect_sidecar();
     // Another read, of another table, dispatched in the same tick as
-    // the stream's request, on the server's own queries.
+    // the stream's request, on the server's own queries (list_collections
+    // is one trip).
     try client_connect(&h, client_first);
     try client_connect(&h, client_first + 1);
     h.io.inject_get_datastar(client_first, order_path);
-    h.io.inject_get(client_first + 1, "/products");
+    h.io.inject_get(client_first + 1, "/collections");
     for (0..ticks_max) |_| {
         h.tick_all();
         if (stream_settled(&h, client_first)) break;
@@ -1126,7 +1128,7 @@ fn rerender_waits(due_ticks: u32) !Taken {
     var held: [2]u32 = undefined;
     for (0..2) |index| {
         try client_connect(&h, client_first + 1 + index);
-        h.io.inject_get(client_first + 1 + index, "/products");
+        h.io.inject_get(client_first + 1 + index, "/collections");
         for (0..ticks_max) |_| {
             h.tick_server();
             if (sidecar_harness.slots_in_stage(&h, .handle_pending) == index + 1) break;
@@ -1157,7 +1159,7 @@ fn rerender_waits(due_ticks: u32) !Taken {
 /// A new read on `client`, waiting for a slot.
 fn read_waiting(h: *TestHarness, client: usize) !void {
     try client_connect(h, client);
-    h.io.inject_get(client, "/products");
+    h.io.inject_get(client, "/collections");
     for (0..ticks_max) |_| {
         if (h.server.suspended_head != null) return;
         h.tick_server();

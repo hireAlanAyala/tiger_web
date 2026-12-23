@@ -141,18 +141,14 @@ const find_item_source =
 ;
 
 /// Two queries the server reads from the source and runs itself (one
-/// round trip), each held in a name before it is returned. Its `route`
-/// declines a request that says `by`: `count_named` has the same
-/// pattern and takes those.
+/// round trip), each held in a name before it is returned.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_items
     \\// match GET /count
-    \\// query by
-    \\export function route(req: RouteRequest): RouteResult | null {
-    \\  if (req.params.by) return null;
+    \\export function route(_req: RouteRequest): RouteResult | null {
     \\  return {};
     \\}
     \\
@@ -186,7 +182,7 @@ const count_named_source =
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_named
-    \\// match GET /count
+    \\// match GET /count/named
     \\// query by
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const by = req.params.by || "";
@@ -1794,16 +1790,15 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     try all.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, all.body, "all first=apple count=6<") != null);
 
-    // The same pattern with `by`: the first operation's `route`
-    // declines, the sidecar names the other and declares its three
-    // queries, and the server runs them (two trips). One row, many
-    // rows, one row: each under its own name.
-    const named = try dev.request(.GET, "/count?by=ap", null);
+    // By name: the sidecar runs the operation's `route` and declares
+    // its three queries, and the server runs them (two trips). One row,
+    // many rows, one row: each under its own name.
+    const named = try dev.request(.GET, "/count/named?by=ap", null);
     try named.expect_ok();
     try std.testing.expect(
         std.mem.indexOf(u8, named.body, "named lowest=apple names=apple,apricot n=2<") != null,
     );
-    const none = try dev.request(.GET, "/count?by=zzz", null);
+    const none = try dev.request(.GET, "/count/named?by=zzz", null);
     try std.testing.expect(std.mem.indexOf(u8, none.body, "named lowest=none names= n=0<") != null);
 
     // At once, on every pipeline slot: each request is answered from
@@ -2271,7 +2266,11 @@ fn prefetch_requests_run(port: u16, name: []const u8, failures: *std.atomic.Valu
     const found = std.fmt.allocPrint(allocator, "found={s} total=1<", .{name}) catch unreachable;
     const requests = [_]struct { path: []const u8, expected: []const u8 }{
         .{
-            .path = std.fmt.allocPrint(allocator, "/count?by={s}", .{name}) catch unreachable,
+            .path = std.fmt.allocPrint(
+                allocator,
+                "/count/named?by={s}",
+                .{name},
+            ) catch unreachable,
             .expected = named,
         },
         .{

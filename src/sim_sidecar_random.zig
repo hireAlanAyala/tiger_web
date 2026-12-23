@@ -75,12 +75,15 @@ test "random: the CALLs of one operation carry one seed; two operations, two" {
 
     // One trip that turns into two: the CALL that carried the request is
     // answered with another operation's route, and the second
-    // handle_render carries the seed the first did.
+    // handle_render carries the seed the first did. GET /collections
+    // is one trip (list_collections), rerouted to list_products.
     h.sidecar.route_decline = .reroute;
-    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const rerouted = h.wait_response() orelse return error.TestUnexpectedResult;
     try rerouted.expect_ok();
     try std.testing.expectEqual(@as(u32, 5), h.sidecar.call_times_count);
+    try std.testing.expect(h.sidecar.call_times[3].function == .handle_render);
+    try std.testing.expect(h.sidecar.call_times[4].function == .handle_render);
     try std.testing.expect(seeds_equal(call_seed(&h, 3), call_seed(&h, 4)));
     try std.testing.expect(!seeds_equal(call_seed(&h, 2), call_seed(&h, 3)));
 }

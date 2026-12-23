@@ -1018,11 +1018,7 @@ pub fn guide_write(writer: anytype) !void {
     try writer.writeAll(guide_head);
     for (std.enums.values(Kind)) |kind| {
         const text = diagnostic.text_of(kind);
-        try writer.print("\n## `{s}`\n\n{s}{s}.\n\n```\n", .{
-            @tagName(kind),
-            if (text.severity == .warning) "A warning: " else "",
-            text.title,
-        });
+        try writer.print("\n## `{s}`\n\n{s}.\n\n```\n", .{ @tagName(kind), text.title });
         try example_write(writer, kind);
         try writer.writeAll("```\n");
     }
@@ -1052,8 +1048,8 @@ const guide_head =
     \\- `= help:` what to write instead.
     \\
     \\The last line says how many errors there are, in how many files. The
-    \\build shows the first 64 and counts the rest. A warning does not stop
-    \\the build.
+    \\build shows the first 64 and counts the rest. Every kind is an error:
+    \\the build has no warnings.
     \\
     \\Each section below is one kind, with an example as the build prints it.
     \\

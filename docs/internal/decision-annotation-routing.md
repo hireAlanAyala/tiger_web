@@ -37,12 +37,14 @@ query string:
 ```zig
 // match GET /products
 // query q
+// query cursor
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
-    const q = params.get("q") orelse return null;
+    if (params.get("q")) |q| {
 ```
 
-This solves shared-pattern disambiguation (GET /products: list vs
-search) without URL hacks (/products/search) or path param shims.
+One operation reads its optional parameters (GET /products: a listing,
+or with `?q=` a search) without URL hacks (/products/search) or path
+param shims.
 
 ## Generated routes table
 

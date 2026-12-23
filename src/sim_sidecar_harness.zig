@@ -275,7 +275,7 @@ pub const SimSidecar = struct {
     route_declarations: ?[]const u8,
 
     /// When set, a route result for `GET /products?q=...` is the
-    /// TypeScript example's search: `search_products`, the body its
+    /// TypeScript example's search: `list_products`, the body its
     /// `route` returns, and the one query its `prefetch` declares.
     route_search: bool,
 
@@ -1208,11 +1208,12 @@ pub const SimSidecar = struct {
         return 4;
     }
 
-    /// The TypeScript example's search (`handlers/search_products.ts`):
+    /// The TypeScript example's list and search (`handlers/list_products.ts`):
     /// its prefetch's one query and the name it is returned under.
     const search_sql = "SELECT id, name, description, price_cents, inventory, version, " ++
-        "active FROM products WHERE active = 1 AND name LIKE ?1 ORDER BY id LIMIT 50";
-    const search_key = "results";
+        "active FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') " ++
+        "ORDER BY id LIMIT 50";
+    const search_key = "products";
 
     /// Build route RESULT data matching parse_route_prefetch_result:
     ///   [operation: u16 BE][id: 16 bytes LE][body_len: u16 BE][body]
@@ -1266,16 +1267,16 @@ pub const SimSidecar = struct {
         return pos;
     }
 
-    /// What the TypeScript example's search answers for `q` (taken as
+    /// What the TypeScript example's list answers for `q` (taken as
     /// given, no percent-decoding): its `route` returns the zero id and
     /// the body {"query":q}, and its `prefetch` declares one query of
-    /// all rows, with `%q%`, returned as "results".
+    /// all rows, with `q`, returned as "products".
     fn build_search_result(buf: []u8, q: []const u8) usize {
         var pos: usize = 0;
         std.mem.writeInt(
             protocol.OperationValue,
             buf[pos..][0..2],
-            @intFromEnum(App.Operation.search_products),
+            @intFromEnum(App.Operation.list_products),
             .big,
         );
         pos += 2;
@@ -1298,12 +1299,10 @@ pub const SimSidecar = struct {
         pos += search_sql.len;
         buf[pos] = 1; // param_count
         buf[pos + 1] = @intFromEnum(protocol.TypeTag.text);
-        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intCast(q.len + 2), .big);
+        std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intCast(q.len), .big);
         pos += 4;
-        for ([_][]const u8{ "%", q, "%" }) |part| {
-            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
-            pos += part.len;
-        }
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..q.len], q);
+        pos += q.len;
         buf[pos] = 1; // key_count
         buf[pos + 1] = search_key.len;
         pos += 2;
