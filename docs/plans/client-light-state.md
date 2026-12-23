@@ -188,10 +188,22 @@ says otherwise. The rule for typed input above ("only where the person
 changed it", the conflict mark) and the refusal of a missing id are
 what this design would want, not what is built first; each is a
 change to the copy and waits. What is ours from the start is only
-what sits outside the copy: signals, handlers, sending. Which source
-is copied (Datastar's file or Idiomorph itself) is not chosen; it
-goes by which needs the fewest changes. The swap works on the real
-DOM, so it is outside the pure core of section 6.
+what sits outside the copy: signals, handlers, sending. The swap
+works on the real DOM, so it is outside the pure core of section 6.
+
+**The source is Datastar 1.0.5's** (`patchElements.ts`, its morph
+part, 536 lines, MIT), chosen by the owner on 2026-12-22 after both
+were read. As it is, it keeps a control the person changed unless the
+server's value for it changed (it compares the old page's attribute
+with the new page's, not the live value), for inputs, textareas,
+checkboxes and options: close to the rule above, without the conflict
+mark. To stand alone it needs seven small imports from the rest of
+Datastar replaced and two features of Datastar's own cut. It has no
+hook for a removal; the engine ends a signal by finding, after a
+swap, that its element is no longer in the page. Idiomorph 0.8.0
+(1,462 lines, 0BSD, seven callbacks, about 223 tests that need a
+browser) overwrites typed text unless hook code is written round it.
+Datastar's copy has no public tests: the swap's tests are ours.
 
 The chat would add an explicit marker for what the client keeps; the
 review holds the id and the "changed by the person" rule are enough,
