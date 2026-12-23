@@ -1522,9 +1522,8 @@ test "engine: a navigation whose markup is a whole document is sent unwrapped" {
 
 // =====================================================================
 // Bytes after an engine stream's request, read with it: a stream's
-// client sends nothing more, so the stream, or its refusal, ends before
-// anything is sent (`Connection.stream_open_encoded`,
-// `stream_answer_send`).
+// client sends nothing more, so the connection is closed, unanswered,
+// before a place is taken or a handler runs (`StreamRenders.stream_open`).
 // =====================================================================
 
 test "engine stream: bytes after its request end it before anything is sent" {
@@ -1573,7 +1572,7 @@ test "engine stream: bytes after a refused request end it before anything is sen
     try client_connect(&h, refused);
     h.io.inject_get_with_headers(refused, collection_path, stream_headers(page_hex));
     h.io.inject_bytes(refused, "G");
-    const mark = marks.check("refusal: bytes after its request");
+    const mark = marks.check("stream: bytes after its request");
     try wait_closed(&h, refused);
     try mark.expect_hit();
     try std.testing.expectEqual(@as(usize, 0), received(&h, refused).len);

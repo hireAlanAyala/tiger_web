@@ -531,7 +531,6 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             const connection_index = server_streams.connection_of(stream);
             const conn = &connections[connection_index];
             const place = &server_streams.places[connection_index];
-            // Before the connection is told: its close may run within.
             server_streams.streams.close(stream, tick);
             switch (conn.state) {
                 .streaming => {
@@ -565,7 +564,8 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 return;
             }
             conn.stream_finish();
-            // The chunk may be sent, and the connection ended, at once.
+            // The chunk may be sent, and the connection ended (its
+            // socket shut down, `.closing`), within the call.
             if (conn.state == .ending) server_streams.ending_hold(connections, conn, tick);
         }
 
@@ -650,7 +650,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 // (`invariants`).
                 assert(conn.state == .streaming);
                 server_streams.streams.heartbeat_start(stream, tick_now);
-                conn.stream_heartbeat();
+                if (conn.stream_heartbeat() == .sent) {
+                    server_streams.sent(connections, conn, tick_now);
+                }
             } else unreachable;
             // The refusals held their time, oldest first: every hold is
             // as long, so the first not over ends the pass.

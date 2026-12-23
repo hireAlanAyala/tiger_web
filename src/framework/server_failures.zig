@@ -322,9 +322,8 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             else
                 failure_page.write(&conn.send_buf, .failed, conn.is_datastar_request, null, null);
             assert(len > 0);
-            // Before set_response, which may send at once and reads it.
             conn.keep_alive = false;
-            conn.set_response(0, len);
+            server.respond(conn, 0, len);
         }
 
         /// A CALL was sent for the slot: its number in the operation,

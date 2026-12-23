@@ -865,23 +865,54 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Callback: connection has a complete HTTP request, read by a
-        /// receive or found behind the one whose answer was just sent.
-        /// It is admitted here, once (`request_admit`), then dispatched,
-        /// or, when it was found inside a dispatch (an answer sent at
-        /// once), it waits for a slot: the drain after that dispatch
-        /// takes it. A callback only changes state.
+        /// Callback: a receive, or the completion of a send, left the
+        /// connection with a complete HTTP request. Never from inside a
+        /// call of the server's (`Connection.Responded`): it is admitted,
+        /// once (`request_admit`), and dispatched.
         fn on_connection_ready(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             assert(conn.state == .ready);
+            assert(!server.commit_dispatch_entered);
             if (server.request_admit(conn) == .answered) return;
-            if (server.commit_dispatch_entered) {
-                log.mark.debug("connection: a request written with the one before waits " ++
-                    "for its slot fd={d}", .{conn.fd});
-                server.suspend_connection(conn);
-                return;
-            }
             server.try_dispatch(conn);
+        }
+
+        /// Start the send of the answer written in the connection's
+        /// buffer, and do what its end asks when it ended within the
+        /// call: nothing calls the server back from inside this.
+        pub fn respond(server: *Server, conn: *Connection, offset: u32, len: u32) void {
+            server.responded(conn, conn.set_response(offset, len));
+        }
+
+        /// What a response sent within the call that started it left
+        /// the server to do: the connection closed, as `on_close_fn`
+        /// says of one closed later; or the request written behind the
+        /// one answered is read, and is admitted here as `on_ready_fn`'s
+        /// is. It is not dispatched from here: only a page's answer
+        /// keeps its connection, a page is answered inside a dispatch,
+        /// and the request waits for the drain after it.
+        fn responded(server: *Server, conn: *Connection, result: Connection.Responded) void {
+            switch (result) {
+                .pending, .receiving => {},
+                .closed => server.connection_closed(conn),
+                .ready => {
+                    assert(server.commit_dispatch_entered);
+                    if (server.request_admit(conn) == .answered) return;
+                    log.mark.debug("connection: a request written with the one before waits " ++
+                        "for its slot fd={d}", .{conn.fd});
+                    server.suspend_connection(conn);
+                },
+            }
+        }
+
+        /// A stream's part was sent within the call that started it:
+        /// what `on_stream_sent_fn` says of one sent later.
+        pub fn stream_sent(server: *Server, conn: *Connection) void {
+            switch (conn.state) {
+                .streaming => server.live.sent(server.connections, conn, server.tick_count),
+                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
+                .free, .receiving, .ready, .sending, .ending, .closing => unreachable,
+            }
         }
 
         /// Admit the request `conn` has read, once, where it is read,
@@ -2061,17 +2092,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Also a refusal's answer sent: its hold begins.
         fn on_connection_stream_sent(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
-            switch (conn.state) {
-                .streaming => server.live.sent(server.connections, conn, server.tick_count),
-                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .ending, .closing => unreachable,
-            }
+            server.stream_sent(conn);
         }
 
         /// Callback: connection closed. Free resources and handle
         /// pipeline cleanup.
         fn on_connection_close(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
+            server.connection_closed(conn);
+        }
+
+        /// `conn` is free: told by `on_close_fn`, or by the result of
+        /// the call that sent its last answer (`responded`).
+        pub fn connection_closed(server: *Server, conn: *Connection) void {
+            assert(conn.state == .free);
             // Pre: close never runs for a connection we never accepted.
             assert(server.connections_used > 0);
             server.connections_used -= 1;
@@ -3182,7 +3216,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.commit_dispatch_completed = true;
                 server.pipeline_reset(slot);
                 conn.keep_alive = response.keep_alive;
-                conn.set_response(response.offset, response.len);
+                server.respond(conn, response.offset, response.len);
                 return;
             }
             const commit_result = App.encode_response(
@@ -3214,7 +3248,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // found) finds no slot that names the connection.
             server.pipeline_reset(slot);
             conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
+            server.respond(conn, commit_result.response.offset, commit_result.response.len);
         }
 
         /// Null when the handle answer is accepted; otherwise what its
@@ -4048,9 +4082,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.pipeline_reset(slot);
             conn.keep_alive = response.keep_alive;
             if (buffer) |large| {
-                conn.set_response_large(large, response.offset, response.len);
+                const result = conn.set_response_large(large, response.offset, response.len);
+                server.responded(conn, result);
             } else {
-                conn.set_response(response.offset, response.len);
+                server.respond(conn, response.offset, response.len);
             }
             return false;
         }
@@ -4595,11 +4630,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// and close: the engine's notice "This could not be done" to the
         /// engine's call (`server_answers.zig`); to anything else the
         /// plain answer.
-        fn unmapped_respond(server: *const Server, conn: *Connection) void {
+        fn unmapped_respond(server: *Server, conn: *Connection) void {
             if (conn.engine != null) return Answers.notice_respond(server, conn, .not_done);
             const resp = unmapped_response(conn);
             conn.keep_alive = false;
-            conn.set_response(resp.offset, resp.len);
+            server.respond(conn, resp.offset, resp.len);
         }
 
         /// Write a short error response for requests that parsed as valid HTTP
@@ -4630,7 +4665,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The page carries the request's `reference` when it held a
         /// slot; one answered before it did has none.
         pub fn failure_respond(
-            server: *const Server,
+            server: *Server,
             conn: *Connection,
             outcome: failure_page.Outcome,
             session: App.SessionAction,
@@ -4658,9 +4693,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 reference,
             );
             assert(len > 0);
-            // Before set_response, which may send at once and reads it.
             conn.keep_alive = false;
-            conn.set_response(0, len);
+            server.respond(conn, 0, len);
         }
 
         /// The session change a slot's handle answered, for the page

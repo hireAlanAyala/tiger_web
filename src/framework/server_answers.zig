@@ -307,7 +307,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
         /// Answer the engine's call on `conn` with one of its notices
         /// (`failure_page.write_engine`), the connection closed after it.
         pub fn notice_respond(
-            server: *const Server,
+            server: *Server,
             conn: *Connection,
             notice: failure_page.Notice,
         ) void {
@@ -328,7 +328,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
                 null,
             );
             conn.keep_alive = false;
-            conn.set_response(0, len);
+            server.respond(conn, 0, len);
         }
     };
 }

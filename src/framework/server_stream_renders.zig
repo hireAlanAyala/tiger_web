@@ -52,6 +52,19 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             const engine_stream = if (conn.engine) |engine| engine.stream else false;
             if (!conn.is_datastar_request and !engine_stream) return .none;
             if (http_1_0) return .none;
+            // A stream's client sends nothing after its request: one that
+            // did is no stream's client, and is closed here, unanswered,
+            // before a place is taken or a handler runs. The check is
+            // whole: nothing more is received while the request waits
+            // (`.ready` has no receive in flight), so no stream's answer
+            // ever finds bytes behind its request.
+            if (conn.recv_pos > conn.request_consumed) {
+                log.mark.debug("stream: bytes after its request fd={d}", .{conn.fd});
+                server.tracer.count(.streams_refused, 1);
+                conn.close_unanswered();
+                server.connection_closed(conn);
+                return .refused;
+            }
             const random = server.state_machine.prng.int(u64);
             const opened = server.live.open(
                 server.connections,
@@ -185,10 +198,16 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 server.state_machine.secret_key,
             );
             const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-            conn.stream_refuse(retry_ms, cookie);
-            // The engine's ends cleanly once sent, held until it is.
-            if (conn.state == .ending) {
-                server.live.ending_hold(server.connections, conn, server.tick_count);
+            const sent = conn.stream_refuse(retry_ms, cookie);
+            switch (conn.state) {
+                // Sent within the call: its hold begins.
+                .refusing => if (sent == .sent) server.stream_sent(conn),
+                // The engine's ends cleanly once sent, held until it is.
+                .ending => server.live.ending_hold(server.connections, conn, server.tick_count),
+                // The engine's, sent whole within the call: ended, and
+                // freed when the kernel gives its receive back.
+                .closing => assert(conn.engine != null),
+                .free, .receiving, .ready, .sending, .streaming => unreachable,
             }
         }
 
@@ -381,16 +400,11 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             switch (ended) {
                 .send => {
                     const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                    // Its first page goes out now: the stream of its key it
-                    // replaces ends, before this send can end anything. Not
-                    // when bytes came after the request: the open ends it
-                    // unsent (`Connection.stream_open_encoded`), and the
-                    // old one, its pair let go when this connection
-                    // closes, keeps drawing.
-                    if (conn.recv_pos == conn.request_consumed) {
-                        server.live.replaced_end(server.connections, stream, server.tick_count);
-                    }
-                    conn.stream_open_written(event_len, cookie);
+                    // Its first page goes out now: the stream of its key
+                    // it replaces ends.
+                    server.live.replaced_end(server.connections, stream, server.tick_count);
+                    const sent = conn.stream_open_written(event_len, cookie);
+                    if (sent == .sent) server.stream_sent(conn);
                 },
                 .closed => {
                     server.tracer.count(
@@ -439,7 +453,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             switch (ended) {
                 .send => {
                     server.tracer.count(.stream_rerenders_sent, 1);
-                    conn.stream_event_written(event_len);
+                    if (conn.stream_event_written(event_len) == .sent) server.stream_sent(conn);
                 },
                 .unchanged => server.tracer.count(.stream_rerenders_unchanged, 1),
                 .closed => {},
