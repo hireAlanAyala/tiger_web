@@ -1972,6 +1972,82 @@ fn worker_socket_broken(how: TestHarness.SocketBreak) !void {
     try std.testing.expectEqual(@as(usize, 1), h.kills().len);
 }
 
+test "worker: every sidecar process restarted: each given up on and killed; nothing runs again" {
+    // The admin socket's `sidecars-restart` (`tiger-web dev`, after a
+    // handler changed): the server gives up on every connection at
+    // once, so that no CALL reaches the code being replaced, and asks
+    // each process's kill, once. A request waiting on the sidecar is
+    // answered the failure page, nothing applied; a worker's run that
+    // is out ends `no_answer`, and its failure operation commits once,
+    // in the process started in the sidecar's place. The worker is not
+    // run again.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const op_dispatched = (try h.dispatch_worker()) - 1;
+    const index = h.worker_in_flight_index().?;
+    const id = h.server.worker_dispatch.entries[index].dispatch_id();
+
+    // A request the sidecar has not answered yet.
+    h.prepare_next_request();
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+
+    var connected: u8 = 0;
+    for (&h.server.sidecar_bus.connections) |*connection| {
+        if (connection.state == .connected) connected += 1;
+    }
+    // The sidecar and every worker process.
+    try std.testing.expectEqual(@as(u8, 1 + h.workers.len), connected);
+    const handled_before = h.sidecar.submitted_handle_calls;
+
+    const asked = marks.check("restart asked");
+    const Processes = sidecar_harness.Server.Processes;
+    try std.testing.expectEqual(connected, Processes.sidecars_restart(&h.server));
+    try asked.expect_hit();
+    for (&h.server.sidecar_channels) |*channel| try std.testing.expect(!channel.ready);
+    var kills_asked: u8 = 0;
+    for (h.server.sidecar_kills) |kill| {
+        if (kill != null) kills_asked += 1;
+    }
+    try std.testing.expectEqual(connected, kills_asked);
+    // No worker's run is sent while a kill waits to be taken.
+    try std.testing.expect(h.server.sidecar_kill_waits());
+
+    // Taken, as main.zig takes them: each worker process ends, and the
+    // sidecar the test ends; each is started again.
+    h.kills_take();
+    try std.testing.expectEqual(@as(usize, connected), h.kills().len);
+    h.sidecar_replace_closed();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_failure(.nothing_applied);
+
+    h.run_until(submitted_settled);
+    try expect_failure_operation_committed(&h, worker_operation, .no_answer, op_dispatched);
+    const cause = @intFromEnum(failure_record.Cause.worker_process_ended);
+    try std.testing.expectEqual(cause, h.failure_newest().?.cause);
+    h.connect_workers();
+    try std.testing.expect(h.worker_lifecycle_settles());
+
+    // Once: nothing more is submitted for it, it is not run again, and
+    // no process is killed twice.
+    for (0..50) |_| h.tick_all();
+    try std.testing.expectEqual(handled_before + 1, h.sidecar.submitted_handle_calls);
+    try std.testing.expectEqual(@as(u8, 1), h.worker_calls_of(id));
+    try std.testing.expectEqual(@as(usize, connected), h.kills().len);
+
+    // The new processes serve.
+    h.prepare_next_request();
+    h.inject_post();
+    const served = h.wait_response() orelse return error.TestUnexpectedResult;
+    try served.expect_ok();
+}
+
 test "worker: a worker process whose pid the kernel does not give is refused" {
     // A run that does not stop is stopped by killing its process, named
     // by the pid the kernel gave for its connection. A process with

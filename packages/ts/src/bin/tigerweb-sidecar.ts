@@ -8,7 +8,7 @@
 // and SOCK, so the start line is the same for both: TIGERWEB_ROLE=requests
 // runs the request sidecar, TIGERWEB_ROLE=worker the worker host
 // (worker_host.ts), which runs one worker's run at a time. The server
-// always sets it (supervisor.zig, `tiger-web dev`), so unset is an
+// always sets it (supervisor.zig, under `tiger-web dev` too), so unset is an
 // error: a start wrapper that dropped the environment would otherwise
 // make every worker process a request process the server refuses, and
 // its runs would wait without a word. The name is the framework's own,

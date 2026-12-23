@@ -38,7 +38,8 @@ const CallText = call_text.CallTextType(call_text.ProjectType(App));
 
 const Server = ServerType(App, IO, App.Storage);
 const supervisor = @import("framework/supervisor.zig");
-const Supervisor = supervisor.Supervisor;
+const Supervisor = supervisor.SupervisorType(supervisor.OS);
+const admin = @import("framework/admin.zig");
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
 
@@ -253,6 +254,9 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         null;
     if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
 
+    // The system's process calls, which the supervisor and the kills
+    // of the sidecars the server gave up on make.
+    var os: supervisor.OS = .{};
     if (opts.sidecar_argv) |argv| {
         var env_requests = try sidecar_env_init(allocator, &server, sidecar_path.?, .requests);
         defer env_requests.deinit();
@@ -262,20 +266,24 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
 
         var sup = try Supervisor.init(
             allocator,
+            &os,
             argv,
             &env_requests,
             &env_workers,
             App.sidecar_count,
             worker_processes_count(opts),
         );
+        // Before the first child: from then on a stop takes them too.
+        stop_signals_install();
         try sup.spawn_all();
         var state = RunState{
             .server = &server,
             .io = &io,
             .time = time_real.time(),
+            .os = &os,
             .supervisor = sup,
             .tracer = &tracer,
-            .admin = AdminSocket.init(actual_port),
+            .admin = admin.Socket.init(actual_port),
             .startup_trace_writer = null,
         };
         defer state.admin.deinit();
@@ -288,9 +296,10 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .server = &server,
             .io = &io,
             .time = time_real.time(),
+            .os = &os,
             .supervisor = null,
             .tracer = &tracer,
-            .admin = AdminSocket.init(actual_port),
+            .admin = admin.Socket.init(actual_port),
             .startup_trace_writer = null,
         };
         defer state.admin.deinit();
@@ -342,18 +351,15 @@ fn cmd_trace(cli: TraceArgs) void {
         log.err("invalid target '{s}' — expected :port (e.g. :3000)", .{cli.target});
         std.process.exit(1);
     }
-    const port = std.fmt.parseInt(u16, cli.target[1..], 10) catch {
+    const port = std.fmt.parseInt(u16, cli.target[1..], 10) catch 0;
+    if (port == 0) {
         log.err("invalid port in '{s}'", .{cli.target});
         std.process.exit(1);
-    };
+    }
 
     // Connect to admin socket.
-    var path_buf: [64]u8 = undefined;
-    const admin_path = std.fmt.bufPrint(
-        &path_buf,
-        "/tmp/tiger_web_admin_{d}.sock",
-        .{port},
-    ) catch unreachable;
+    var path_buf: admin.PathBuffer = undefined;
+    const admin_path = admin.path_format(&path_buf, port);
 
     const stdout = std.io.getStdOut().writer();
     stdout.print("connecting to server at :{d}...\n", .{port}) catch {};
@@ -1205,122 +1211,6 @@ fn emit_readiness_signal(actual_port: u16) void {
     std.io.getStdOut().writer().print("{d}\n", .{actual_port}) catch {};
 }
 
-// --- Admin socket — local-only trace control ---
-
-const AdminSocket = struct {
-    listen_fd: IO.fd_t,
-    client_fd: IO.fd_t,
-    path_buf: [64]u8,
-    path_len: usize,
-
-    fn init(port: u16) AdminSocket {
-        var self: AdminSocket = .{
-            .listen_fd = -1,
-            .client_fd = -1,
-            .path_buf = undefined,
-            .path_len = 0,
-        };
-        const path = std.fmt.bufPrint(
-            &self.path_buf,
-            "/tmp/tiger_web_admin_{d}.sock",
-            .{port},
-        ) catch unreachable;
-        self.path_len = path.len;
-
-        // Remove stale socket file.
-        std.posix.unlink(self.path_buf[0..self.path_len :0]) catch {};
-
-        var addr: std.posix.sockaddr.un = .{ .family = std.posix.AF.UNIX, .path = undefined };
-        @memset(&addr.path, 0);
-        stdx.copy_disjoint(.exact, u8, addr.path[0..self.path_len], path);
-
-        const fd = std.posix.socket(
-            std.posix.AF.UNIX,
-            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
-            0,
-        ) catch |err| {
-            log.warn("admin socket failed: {}", .{err});
-            return self;
-        };
-        std.posix.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.un)) catch |err| {
-            log.warn("admin socket bind failed: {}", .{err});
-            std.posix.close(fd);
-            return self;
-        };
-        std.posix.listen(fd, 1) catch |err| {
-            log.warn("admin socket listen failed: {}", .{err});
-            std.posix.close(fd);
-            return self;
-        };
-        self.listen_fd = fd;
-        log.info("admin socket: {s}", .{path});
-        return self;
-    }
-
-    fn deinit(self: *AdminSocket) void {
-        if (self.client_fd >= 0) std.posix.close(self.client_fd);
-        if (self.listen_fd >= 0) {
-            std.posix.close(self.listen_fd);
-            std.posix.unlink(self.path_buf[0..self.path_len :0]) catch {};
-        }
-    }
-
-    const AdminCommand = union(enum) {
-        start_trace: u64, // max bytes
-        stop_trace,
-        unknown,
-    };
-
-    /// Poll for admin commands. Non-blocking — returns null if nothing pending.
-    fn poll(self: *AdminSocket) ?AdminCommand {
-        if (self.listen_fd < 0) return null;
-
-        // Accept new client if none connected.
-        if (self.client_fd < 0) {
-            const fd = std.posix.accept(
-                self.listen_fd,
-                null,
-                null,
-                std.posix.SOCK.NONBLOCK,
-            ) catch return null;
-            self.client_fd = fd;
-        }
-
-        // Try to read a command. Non-blocking — EAGAIN means
-        // no data yet (client still connected, waiting).
-        var buf: [48]u8 = undefined;
-        const n = std.posix.recv(self.client_fd, &buf, 0) catch |err| switch (err) {
-            error.WouldBlock => return null, // no data yet, keep connection
-            else => {
-                // Real error — close.
-                std.posix.close(self.client_fd);
-                self.client_fd = -1;
-                return null;
-            },
-        };
-        if (n == 0) {
-            // Client closed.
-            std.posix.close(self.client_fd);
-            self.client_fd = -1;
-            return null;
-        }
-
-        const cmd = std.mem.trimRight(u8, buf[0..n], "\n");
-        if (std.mem.startsWith(u8, cmd, "start_trace ")) {
-            const size_str = cmd["start_trace ".len..];
-            const max_bytes = std.fmt.parseInt(u64, size_str, 10) catch return .unknown;
-            return .{ .start_trace = max_bytes };
-        }
-        if (std.mem.eql(u8, cmd, "stop_trace")) return .stop_trace;
-        return .unknown;
-    }
-
-    fn respond(self: *AdminSocket, msg: []const u8) void {
-        if (self.client_fd < 0) return;
-        _ = std.posix.sendto(self.client_fd, msg, 0, null, 0) catch {};
-    }
-};
-
 // --- Main event loop ---
 
 /// All mutable state for the event loop. No module-level vars.
@@ -1331,9 +1221,10 @@ const RunState = struct {
     /// Paces the ticks. Monotonic: a wall-clock step must not stretch
     /// or skip one.
     time: Time,
+    os: *supervisor.OS,
     supervisor: ?Supervisor,
     tracer: *Trace.Tracer,
-    admin: AdminSocket,
+    admin: admin.Socket,
 
     // Startup trace (--trace flag). Owned by cmd_start's stack.
     startup_trace_writer: ?*TraceWriter,
@@ -1341,9 +1232,17 @@ const RunState = struct {
     // Runtime trace (admin socket toggle). Owned by RunState.
     runtime_trace_file: ?std.fs.File = null,
     runtime_trace_writer: ?TraceWriter = null,
+    /// The admin client that started the runtime trace: told when it
+    /// fills.
+    runtime_trace_client: ?admin.Client = null,
 
-    was_sidecar_connected: bool = false,
+    /// The sidecar process each connection had ready when last looked
+    /// at, by its id (0 for none): a process newly paired is told to the
+    /// supervisor (`sidecars_paired_notify`).
+    sidecars_paired: [sidecar_connections_max]u64 = .{0} ** sidecar_connections_max,
     trace_limit_logged: bool = false,
+
+    const sidecar_connections_max = @typeInfo(@FieldType(Server, "sidecar_channels")).array.len;
 
     fn active_writer(self: *RunState) ?*TraceWriter {
         if (self.runtime_trace_writer != null) return &self.runtime_trace_writer.?;
@@ -1353,6 +1252,7 @@ const RunState = struct {
 
     fn close_runtime_trace(self: *RunState) void {
         self.runtime_trace_writer = null;
+        self.runtime_trace_client = null;
         if (self.runtime_trace_file) |*f| {
             f.close();
             self.runtime_trace_file = null;
@@ -1362,6 +1262,7 @@ const RunState = struct {
 
 fn run_loop(state: *RunState) void {
     while (true) {
+        if (state.supervisor != null) stop_signal_check(state);
         const tick_start = state.time.monotonic();
         state.server.tick();
         // Before the supervisor's tick, which reaps what was killed.
@@ -1376,72 +1277,18 @@ fn run_loop(state: *RunState) void {
                 );
                 state.tracer.options.writer = null;
                 state.trace_limit_logged = true;
-                state.admin.respond("stopped: limit reached\n");
+                if (state.runtime_trace_client) |client| {
+                    state.admin.respond(client, "stopped: limit reached\n");
+                }
                 state.close_runtime_trace();
             }
         }
 
-        // Admin socket — trace toggle.
-        if (state.admin.poll()) |cmd| switch (cmd) {
-            .start_trace => |max_bytes| {
-                if (state.tracer.options.writer != null) {
-                    state.admin.respond("error: tracing already active\n");
-                } else {
-                    const path = generate_trace_path();
-                    state.runtime_trace_file = std.fs.cwd().createFile(&path, .{}) catch |err| {
-                        var resp_buf: [64]u8 = undefined;
-                        const resp = std.fmt.bufPrint(
-                            &resp_buf,
-                            "error: {}\n",
-                            .{err},
-                        ) catch "error\n";
-                        state.admin.respond(resp);
-                        break;
-                    };
-                    state.runtime_trace_writer = TraceWriter.init(
-                        state.runtime_trace_file.?,
-                        max_bytes,
-                    );
-                    const writer = state.runtime_trace_writer.?.any();
-                    writer.writeAll("[\n") catch {};
-                    state.tracer.options.writer = writer;
-                    state.trace_limit_logged = false;
-                    log.info("runtime tracing started: {s}", .{@as([]const u8, &path)});
-                    var resp_buf: [80]u8 = undefined;
-                    const resp = std.fmt.bufPrint(
-                        &resp_buf,
-                        "started: {s}\n",
-                        .{@as([]const u8, &path)},
-                    ) catch "started\n";
-                    state.admin.respond(resp);
-                }
-            },
-            .stop_trace => {
-                if (state.runtime_trace_writer) |*tw| {
-                    log.info("runtime tracing stopped ({d} bytes)", .{tw.bytes_written});
-                    state.tracer.options.writer = null;
-                    var resp_buf: [80]u8 = undefined;
-                    const resp = std.fmt.bufPrint(
-                        &resp_buf,
-                        "stopped: {d} bytes\n",
-                        .{tw.bytes_written},
-                    ) catch "stopped\n";
-                    state.admin.respond(resp);
-                    state.close_runtime_trace();
-                } else {
-                    state.admin.respond("error: tracing not active\n");
-                }
-            },
-            .unknown => state.admin.respond("error: unknown command\n"),
-        };
+        if (state.admin.poll()) |received| admin_command_run(state, received);
 
         // Composition root wiring: server ↔ supervisor.
         if (state.supervisor) |*sup| {
-            const connected = state.server.sidecar_any_ready();
-            if (!state.was_sidecar_connected and connected) {
-                sup.notify_connected();
-            }
-            state.was_sidecar_connected = connected;
+            sidecars_paired_notify(state);
             sup.tick(state.server.tick_count);
         }
 
@@ -1464,6 +1311,114 @@ fn run_loop(state: *RunState) void {
     }
 }
 
+/// Carry out a command from the admin socket (`framework/admin.zig`),
+/// and answer the client that sent it.
+fn admin_command_run(state: *RunState, received: admin.Received) void {
+    const client = received.client;
+    switch (received.command) {
+        .start_trace => |max_bytes| runtime_trace_start(state, client, max_bytes),
+        .stop_trace => {
+            if (state.runtime_trace_writer) |*tw| {
+                log.info("runtime tracing stopped ({d} bytes)", .{tw.bytes_written});
+                state.tracer.options.writer = null;
+                var resp_buf: [80]u8 = undefined;
+                const resp = std.fmt.bufPrint(
+                    &resp_buf,
+                    "stopped: {d} bytes\n",
+                    .{tw.bytes_written},
+                ) catch "stopped\n";
+                state.admin.respond(client, resp);
+                state.close_runtime_trace();
+            } else {
+                state.admin.respond(client, "error: tracing not active\n");
+            }
+        },
+        .sidecars_restart => sidecars_restart(state, client),
+        .unknown => state.admin.respond(client, "error: unknown command\n"),
+    }
+}
+
+fn runtime_trace_start(state: *RunState, client: admin.Client, max_bytes: u64) void {
+    if (state.tracer.options.writer != null) {
+        state.admin.respond(client, "error: tracing already active\n");
+        return;
+    }
+    const path = generate_trace_path();
+    state.runtime_trace_file = std.fs.cwd().createFile(&path, .{}) catch |err| {
+        var resp_buf: [64]u8 = undefined;
+        const resp = std.fmt.bufPrint(&resp_buf, "error: {}\n", .{err}) catch "error\n";
+        state.admin.respond(client, resp);
+        return;
+    };
+    state.runtime_trace_writer = TraceWriter.init(state.runtime_trace_file.?, max_bytes);
+    state.runtime_trace_client = client;
+    const writer = state.runtime_trace_writer.?.any();
+    writer.writeAll("[\n") catch {};
+    state.tracer.options.writer = writer;
+    state.trace_limit_logged = false;
+    log.info("runtime tracing started: {s}", .{@as([]const u8, &path)});
+    var resp_buf: [80]u8 = undefined;
+    const resp = std.fmt.bufPrint(
+        &resp_buf,
+        "started: {s}\n",
+        .{@as([]const u8, &path)},
+    ) catch "started\n";
+    state.admin.respond(client, resp);
+}
+
+/// `sidecars-restart`: every sidecar process this server started is
+/// replaced by one started now, from the command as it is on the disk
+/// (`tiger-web dev`, after a handler changed). The server gives up on
+/// every connection, as it gives up on one for cause, and asks each
+/// process's kill (`Server.Processes.sidecars_restart`, which says what
+/// becomes of the work they held); the kills are carried out at once,
+/// before the server runs again, and the supervisor kills what has no
+/// connection yet and starts each again after its reap, with no backoff
+/// (`Supervisor.restart`). Refused by a server that started no process
+/// (`--sidecar` without `--`): whoever started its sidecars restarts
+/// them.
+fn sidecars_restart(state: *RunState, client: admin.Client) void {
+    const sup = if (state.supervisor) |*sup| sup else {
+        state.admin.respond(client, "error: this server started no sidecar process " ++
+            "(start ... -- <command>): whoever started its sidecars restarts them\n");
+        return;
+    };
+    const connections = Server.Processes.sidecars_restart(state.server);
+    // Before the server runs again, as every kill it asks for.
+    while (state.server.sidecar_kill_take()) |pid| {
+        Supervisor.kill_sidecar(state.os, sup, pid, .restart);
+    }
+    sup.restart(state.server.tick_count);
+    log.info("sidecars-restart: {d} connections given up on, {d} processes started again", .{
+        connections,
+        sup.processes.len,
+    });
+    var answer_buffer: [64]u8 = undefined;
+    const answer = std.fmt.bufPrint(
+        &answer_buffer,
+        admin.sidecars_restart_answer ++ "{d} processes\n",
+        .{sup.processes.len},
+    ) catch unreachable;
+    state.admin.respond(client, answer);
+}
+
+/// Tell the supervisor of each sidecar process the server paired since
+/// the last look (`Supervisor.notify_paired`): it started, and its
+/// backoff is reset. Its pid is the kernel's, for its connection; one
+/// with none is told nothing, and its next exit counts as a start that
+/// failed.
+fn sidecars_paired_notify(state: *RunState) void {
+    const sup = &state.supervisor.?;
+    for (&state.server.sidecar_channels, &state.sidecars_paired, 0..) |*channel, *seen, index| {
+        const process: u64 = if (channel.ready) channel.process else 0;
+        if (process == seen.*) continue;
+        seen.* = process;
+        if (process == 0) continue;
+        const pid = state.server.sidecar_bus.connections[index].peer_pid orelse continue;
+        sup.notify_paired(pid);
+    }
+}
+
 /// Kill the sidecar processes the server gave up on (a response
 /// timeout, a protocol violation, a worker process whose run the server
 /// ended and that did not stop in the grace after it) or replaces (a
@@ -1471,10 +1426,57 @@ fn run_loop(state: *RunState) void {
 /// pid, and kills none itself (`Server.sidecar_kills`). Called after
 /// every call into the server, so that each kill follows its request in
 /// the same turn of the loop, while the pid still names that process
-/// (why that matters: `supervisor.kill_sidecar`); `tick` asserts all
-/// were taken. Who is killed, and why SIGKILL: `supervisor.kill_sidecar`.
+/// (why that matters: `Supervisor.kill_sidecar`); `tick` asserts all
+/// were taken. Who is killed, and why SIGKILL: `Supervisor.kill_sidecar`.
 fn sidecar_kills_carry_out(state: *RunState) void {
     while (state.server.sidecar_kill_take()) |pid| {
-        supervisor.kill_sidecar(if (state.supervisor) |*sup| sup else null, pid);
+        const supervising = if (state.supervisor) |*sup| sup else null;
+        Supervisor.kill_sidecar(state.os, supervising, pid, .server_asked);
     }
+}
+
+/// The signal that asked a server that runs its sidecars to stop
+/// (SIGTERM, SIGINT), 0 for none: set by the handler, read by the loop
+/// (`stop_signal_check`). The handler only stores it: nothing else is
+/// safe in a signal handler.
+var stop_signal = std.atomic.Value(u8).init(0);
+
+fn stop_signal_store(signal: c_int) callconv(.C) void {
+    stop_signal.store(@intCast(signal), .release);
+}
+
+/// A server that starts its sidecars stops them as it stops: each
+/// process group killed and its leader reaped (`Supervisor.shutdown`).
+/// Left to see their sockets close, as a sidecar does, one stuck in a
+/// handler's loop would see nothing and run on with no server, and
+/// under `tiger-web dev` every reload of the server would leave one.
+/// The server has no shutdown procedure of its own: after its sidecars
+/// it dies by the signal that came, as it did with none caught.
+fn stop_signals_install() void {
+    const action = std.posix.Sigaction{
+        .handler = .{ .handler = stop_signal_store },
+        .mask = std.posix.empty_sigset,
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &action, null);
+    std.posix.sigaction(std.posix.SIG.INT, &action, null);
+}
+
+fn stop_signal_check(state: *RunState) void {
+    assert(state.supervisor != null);
+    const signal: u6 = @intCast(stop_signal.load(.acquire));
+    if (signal == 0) return;
+    assert(signal == std.posix.SIG.TERM or signal == std.posix.SIG.INT);
+    log.info("signal {d}: the sidecar processes are killed, then the server", .{signal});
+    state.supervisor.?.shutdown();
+    state.admin.deinit();
+    const default = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.empty_sigset,
+        .flags = 0,
+    };
+    std.posix.sigaction(signal, &default, null);
+    std.posix.raise(signal) catch {};
+    // A signal blocked, or ignored since: still stopped, as asked.
+    std.process.exit(128 + @as(u8, signal));
 }

@@ -35,7 +35,7 @@
 // holds it (the server withdraws a slot when it reads a RESULT), a
 // stopped run at once (the server decided its end when it stopped it).
 // The server sees the control connection close, and whoever started the
-// process starts a fresh one (supervisor.zig, `tiger-web dev`), as it
+// process starts a fresh one (supervisor.zig, under `tiger-web dev` too), as it
 // does for a process the server killed.
 
 import {
