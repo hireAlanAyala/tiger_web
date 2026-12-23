@@ -200,13 +200,14 @@ it. It is now killed as well (below).
   makes no kill syscall: the simulation has no processes, and the
   pipeline only updates state. main.zig takes the record after every
   call into the server (`sidecar_kill_take`) and kills.
-- **Who kills what.** With a supervisor (`start ... -- <command>`):
+- **Who kills what.** With a supervisor (`start ... -- <command>`,
+  and `tiger-web dev`, which starts the server so since 2026-12-23):
   the process group the sidecar runs in, when the supervisor started
   that group (`kill(-pgid, SIGKILL)`); the supervisor reaps it and
-  starts another after its backoff. With no supervisor (`tiger-web
-  dev`, or `--sidecar` with a sidecar started by someone else): the
-  pid itself; under `dev` the CLI sees its sidecar exit and starts
-  another. SIGKILL, because a process in a loop handles no signal.
+  starts another after its backoff. With no supervisor (`--sidecar`
+  with a sidecar started by someone else): the pid itself, and whoever
+  started it notices. SIGKILL, because a process in a loop handles no
+  signal.
 - **Not killed:** a refused READY (healthy, exits on the close), and
   a connection that closed from the sidecar's side or broke (EOF, a
   socket error): that process is gone or going.
@@ -234,6 +235,48 @@ it. It is now killed as well (below).
 Held by the sidecar simulation (`sim_sidecar_lifecycle.zig`) and end
 to end, with a handler in a loop, by `zig build test-project`.
 
+## Restarting every sidecar process (2026-12-23)
+
+`tiger-web dev` used to start the sidecar and the worker processes
+itself, and restart them after a handler's edit by killing them and
+starting new ones. The server then knew of each death only when it read
+the connection's close, and the CLI slept twice (the bus deadline) so
+that a worker's failure operation would not go to a sidecar about to
+die. Now `dev` starts the server as production does, and asks it on
+its admin socket (`sidecars-restart`, `src/framework/admin.zig`) to
+replace them all:
+
+- **The server gives up on every connection at once**
+  (`Server.Processes.sidecars_restart`), as on one for cause: not ready
+  from that moment, so no CALL reaches the code being replaced, and
+  each process's kill asked, once. main.zig carries the kills out
+  before the server runs again, and the supervisor kills each process
+  it started that has no connection yet (still starting), and starts
+  each again at the tick after its reap, with no backoff
+  (`Supervisor.restart`). The answer is `restarting: <n> processes`; a
+  server that started none refuses.
+- **What the processes held** comes to what it comes to at any
+  process's end (the tables above, and `lifecycles.md`): a request
+  waiting on the sidecar is answered the failure page, nothing
+  applied; a worker's run ends `no_answer` and its failure operation is
+  submitted to a request process started in the sidecar's place; an
+  operation a run submitted is sent again and counted
+  (`submitted_lost_max`). Nothing is run again. No order of kills or
+  sleep is needed: the losses are the server's to count, and none
+  reaches a process that is going.
+- **A start that fails is backed off.** A process that exits before it
+  paired with the server, and that nobody killed, did not start (a
+  start command that does not run, handlers that do not load): the
+  next start waits 1, 2, 4 ... ticks, up to 5 s, as long as `dev`
+  waited. Its pairing, which main.zig tells the supervisor
+  (`Supervisor.notify_paired`, by the kernel's pid for the
+  connection), resets the wait; so does a restart.
+- **The server stops its processes as it stops.** At SIGTERM or SIGINT
+  a server that started them kills each group and reaps it, then dies
+  by the signal (main.zig, `stop_signal_check`). A process stuck in a
+  handler's loop would not see its socket close, and `dev` stops a
+  server at every rebuild.
+
 ## Responsibility boundaries
 
 | Component | Responsibility |
@@ -243,9 +286,9 @@ to end, with a handler in a loop, by `zig build test-project`.
 | SidecarClient | Protocol state machine (CALL/RESULT, request_id) |
 | SidecarHandlers | Pipeline dispatch, prefetch phase sequencing |
 | Server | Binary state, failure page, render fallback, which process to kill, handshake |
-| main.zig | Kills the processes the server names (`supervisor.kill_sidecar`) |
+| main.zig | Kills the processes the server names (`supervisor.kill_sidecar`); the admin socket (`sidecars-restart`); stops the processes at SIGTERM and SIGINT |
 | Sidecar process | READY handshake, handler execution, returns data |
-| Hypervisor | Restarts sidecar after SIGKILL |
+| Hypervisor (the supervisor) | Restarts sidecar after SIGKILL; replaces every process on `sidecars-restart` |
 
 ## Single sidecar is acceptable
 

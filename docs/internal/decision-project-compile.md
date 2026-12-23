@@ -207,7 +207,8 @@ under `dev`):
 
 - **The server starts and supervises its sidecar.** What follows `--` is
   the sidecar's command; the server gives it two environment variables,
-  `SHM` and `SOCK`, the same two `dev` gives the `.tigerweb` start hook.
+  `SHM` and `SOCK`, which the `.tigerweb` start hook is given under
+  `dev` too (`dev` starts the server so, with the hook after `--`).
 - **Shared memory is named by port** (`tiger-<port>`,
   `tiger-<port>-workers`), not by process id. One pair per port, and the
   next server on the port replaces it, so a killed server leaves nothing

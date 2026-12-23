@@ -9,8 +9,10 @@
 //! Neither knows the other exists. main.zig (composition root) wires
 //! them by reading public state from both:
 //!
-//!   server.sidecar_any_ready() becomes true → supervisor.notify_connected()
+//!   a channel of the server's becomes ready → supervisor.notify_paired(pid)
 //!   server.sidecar_kill_take() gives a pid  → kill_sidecar(supervisor, pid)
+//!   the admin socket's sidecars-restart     → supervisor.restart()
+//!   SIGTERM or SIGINT                       → supervisor.shutdown()
 //!
 //! A sidecar exits by itself when its control connection closes. One
 //! the server gave up on (no answer in time, an answer that breaks the
@@ -21,6 +23,14 @@
 //! deadline and its grace: the run's process is killed, and nothing else.
 //! It is also how it replaces a worker process whose run did not end
 //! cleanly (`Server.Processes.worker_process_replace`): killed, and started fresh.
+//!
+//! Every process is replaced at once on `restart` (`tiger-web dev`,
+//! after a handler changed: the admin socket's `sidecars-restart`), and
+//! killed with its group on `shutdown`, as the server stops. A process
+//! that exits before it ever paired with the server, unasked, failed to
+//! start (a start hook that does not run, handlers that do not load): it
+//! is started again after a backoff that doubles, up to 5 s, so that a
+//! start that fails at once does not spin.
 //!
 //! TB pattern (Vortex LoggedProcess): std.process.Child for spawn,
 //! waitpid(WNOHANG) for non-blocking reap, no signal handlers.
@@ -39,6 +49,7 @@ const assert = std.debug.assert;
 const posix = std.posix;
 
 const protocol = @import("protocol.zig");
+const constants = @import("constants.zig");
 const ProcessRole = protocol.ProcessRole;
 
 const log = std.log.scoped(.supervisor);
@@ -202,13 +213,40 @@ pub fn SupervisorType(comptime OSType: type) type {
             };
         }
 
-        /// Reset backoff for all processes. Called by main.zig when
-        /// a sidecar completes the READY handshake.
-        pub fn notify_connected(self: *Supervisor) void {
-            for (self.processes) |*p| p.notify_connected();
+        /// The sidecar process `pid` (the kernel's, for its connection)
+        /// has paired with the server: the process of this supervisor's
+        /// whose group it runs in started, and its backoff is reset.
+        /// Nothing for a pid in no group of its, or gone already: its
+        /// exit is reaped as any. Called by main.zig once for each READY
+        /// the server pairs.
+        pub fn notify_paired(self: *Supervisor, pid: posix.pid_t) void {
+            assert(pid > 0);
+            switch (self.os.group_of(pid)) {
+                .group => |group| {
+                    const process = self.process_of_group(group) orelse return;
+                    process.paired_notify();
+                },
+                .errno => |errno| log.debug("sidecar pid={d}: paired, and its group cannot " ++
+                    "be read ({s})", .{ pid, @tagName(errno) }),
+            }
         }
 
-        /// Graceful shutdown of all processes.
+        /// Replace every process with one started now, from the command
+        /// as it is on the disk: the admin socket's `sidecars-restart`
+        /// (`tiger-web dev`, after a handler changed). The server has
+        /// given up on every connection first, and the kills it asked
+        /// for were carried out (`Server.Processes.sidecars_restart`):
+        /// what is left is each running process not killed yet (one
+        /// still starting, with no connection), killed here, and each
+        /// that exited and waits out its backoff. Each starts again at
+        /// the first tick after its reap, with no backoff: what failed
+        /// to start may start now.
+        pub fn restart(self: *Supervisor, tick_count: u64) void {
+            for (self.processes) |*p| p.restart(self.os, tick_count);
+        }
+
+        /// Stop every process, and wait for each: the server is
+        /// stopping (main.zig, at SIGTERM or SIGINT).
         pub fn shutdown(self: *Supervisor) void {
             for (self.processes) |*p| p.shutdown(self.os);
         }
@@ -233,9 +271,9 @@ pub fn SupervisorType(comptime OSType: type) type {
         /// Kill the sidecar process `pid`, which the server gave up on or
         /// replaces (`Server.sidecar_kill_take`). With a supervisor that started it:
         /// its whole process group, which the supervisor then reaps and
-        /// starts again. Otherwise (no supervisor, as under `tiger-web dev`,
-        /// or a sidecar this one did not start): `pid` itself, and whoever
-        /// started it notices the exit.
+        /// starts again. Otherwise (no supervisor: `--sidecar` without
+        /// `--`, or a sidecar this one did not start): `pid` itself, and
+        /// whoever started it notices the exit.
         ///
         /// SIGKILL, not SIGTERM: a process stuck in a loop handles no signal,
         /// and a sidecar holds no state of its own to save.
@@ -252,14 +290,21 @@ pub fn SupervisorType(comptime OSType: type) type {
         /// close, could have its pid reused in between, and the kill would
         /// reach whatever took it. Through the supervisor that is narrowed to a
         /// process in a group the supervisor started.
-        pub fn kill_sidecar(os: *OSType, supervisor: ?*Supervisor, pid: posix.pid_t) void {
+        pub fn kill_sidecar(
+            os: *OSType,
+            supervisor: ?*Supervisor,
+            pid: posix.pid_t,
+            reason: Process.KillReason,
+        ) void {
             assert(pid > 0);
+            // Every process is replaced only by a supervisor of its own.
+            if (reason == .restart) assert(supervisor != null);
             if (supervisor) |sup| {
                 assert(sup.os == os);
                 switch (os.group_of(pid)) {
                     .group => |group| {
                         if (sup.process_of_group(group)) |process| {
-                            process.kill_group(os);
+                            process.kill_group(os, reason);
                             return;
                         }
                     },
@@ -293,8 +338,17 @@ pub fn SupervisorType(comptime OSType: type) type {
             /// (`pgid = 0` at spawn). 0 before the first. Kept after the child
             /// exits: what it started may still run in the group.
             group: posix.pid_t,
+            /// The child last started has paired with the server
+            /// (`notify_paired`): it started. False from its spawn.
+            paired: bool,
+            /// The group of the child last started was killed
+            /// (`kill_group`), so its exit was asked for. False from its
+            /// spawn.
+            kill_sent: bool,
 
-            // Restart backoff.
+            // Restart backoff: the starts that failed in a row
+            // (`restart_count`: a spawn that failed, an exit before
+            // pairing that no one asked for).
             restart_at: u64,
             restart_count: u32,
 
@@ -305,7 +359,14 @@ pub fn SupervisorType(comptime OSType: type) type {
                 stopped,
             };
 
-            const max_backoff_ticks: u64 = 100;
+            /// 5 s, in the server's ticks: as long as `tiger-web dev`
+            /// waited before it started a sidecar again, when it ran
+            /// them.
+            pub const max_backoff_ticks: u64 = 5_000 / constants.tick_ms;
+
+            comptime {
+                assert(max_backoff_ticks * constants.tick_ms == 5_000);
+            }
 
             pub fn init(role: ProcessRole) Process {
                 return .{
@@ -313,6 +374,8 @@ pub fn SupervisorType(comptime OSType: type) type {
                     .state = .idle,
                     .role = role,
                     .group = 0,
+                    .paired = false,
+                    .kill_sent = false,
                     .restart_at = 0,
                     .restart_count = 0,
                 };
@@ -337,6 +400,8 @@ pub fn SupervisorType(comptime OSType: type) type {
                 self.group = pid;
                 self.child = pid;
                 self.state = .running;
+                self.paired = false;
+                self.kill_sent = false;
             }
 
             /// One tick. Bridges IO with the pure state machine (step).
@@ -380,6 +445,16 @@ pub fn SupervisorType(comptime OSType: type) type {
                             });
                             self.state = .exited;
                             self.restart_at = tick_count + self.backoff_ticks();
+                            // Never paired, and not killed: it did not
+                            // start, and the next waits longer.
+                            if (!self.paired and !self.kill_sent) {
+                                self.restart_count +|= 1;
+                                log.warn("sidecar (role={s}) exited before it paired with the " ++
+                                    "server: started again in {d} ms", .{
+                                    @tagName(self.role),
+                                    (self.restart_at - tick_count) * constants.tick_ms,
+                                });
+                            }
                             return .none;
                         }
                     },
@@ -393,16 +468,32 @@ pub fn SupervisorType(comptime OSType: type) type {
                 return .none;
             }
 
-            pub fn notify_connected(self: *Process) void {
+            /// The child last started paired with the server: it
+            /// started, and the starts that failed before it are
+            /// forgotten.
+            pub fn paired_notify(self: *Process) void {
+                assert(self.state == .running or self.state == .exited);
+                self.paired = true;
                 self.restart_count = 0;
             }
+
+            /// Why a group is killed: the server gave up on its process,
+            /// or replaces it (`kill_sidecar`), or every process is
+            /// replaced (`restart`; the server asks those of the processes
+            /// on its connections first, which `kill_sidecar` carries out
+            /// with this reason too). Only the first is logged as a
+            /// warning.
+            pub const KillReason = enum { server_asked, restart };
 
             /// Kill the process group this process started (SIGKILL; why, at
             /// `kill_sidecar`). Its exit is reaped by `tick` and the process is
             /// started again after its backoff, as for any exit.
-            pub fn kill_group(self: *Process, os: *OSType) void {
+            pub fn kill_group(self: *Process, os: *OSType, reason: KillReason) void {
                 assert(self.group > 0);
                 assert(self.state == .running or self.state == .exited);
+                // Asked for, whatever comes of the signal: the exit that
+                // follows is no failed start.
+                if (self.state == .running) self.kill_sent = true;
                 os.kill(-self.group, posix.SIG.KILL) catch |err| switch (err) {
                     error.ProcessNotFound => {
                         return log.debug("sidecar group={d}: already gone", .{self.group});
@@ -412,9 +503,34 @@ pub fn SupervisorType(comptime OSType: type) type {
                         err,
                     }),
                 };
-                log.warn("sidecar group={d}: killed (SIGKILL), as the server asked", .{self.group});
+                switch (reason) {
+                    .server_asked => log.warn("sidecar group={d}: killed (SIGKILL), as the " ++
+                        "server asked", .{self.group}),
+                    .restart => log.info("sidecar group={d}: killed (SIGKILL), to be " ++
+                        "started again", .{self.group}),
+                }
             }
 
+            /// Replaced now (`Supervisor.restart`): killed, unless it was
+            /// already, and started again at the first tick after its
+            /// exit; with no backoff, whatever failed before.
+            pub fn restart(self: *Process, os: *OSType, tick_count: u64) void {
+                assert(self.state == .running or self.state == .exited);
+                self.restart_count = 0;
+                switch (self.state) {
+                    .running => if (!self.kill_sent) self.kill_group(os, .restart),
+                    .exited => self.restart_at = tick_count,
+                    .idle, .stopped => unreachable,
+                }
+                if (self.state == .running) assert(self.kill_sent);
+            }
+
+            /// Kill the process group and wait for the child: SIGKILL, as
+            /// TigerBeetle's Vortex stops a process (`LoggedProcess.terminate`),
+            /// since a sidecar holds no state of its own to save, and a process
+            /// in a loop, or one that ignores SIGTERM, would be waited for
+            /// forever. The group, not the child alone: npx starts node,
+            /// which starts what runs the handlers.
             pub fn shutdown(self: *Process, os: *OSType) void {
                 if (self.state != .running) {
                     self.state = .stopped;
@@ -422,11 +538,8 @@ pub fn SupervisorType(comptime OSType: type) type {
                 }
                 if (self.child) |pid| {
                     log.info("shutting down sidecar pid={d}", .{pid});
-                    // Kill the entire process group — not just the direct child.
-                    // npx spawns node → tsx → handler. Killing only the direct
-                    // child (npx) leaves grandchildren orphaned.
-                    // Negate PID to kill process group (POSIX: kill(-pgid, sig))
-                    _ = os.kill(-pid, posix.SIG.TERM) catch {};
+                    assert(pid == self.group);
+                    _ = os.kill(-pid, posix.SIG.KILL) catch {};
                     os.wait(pid);
                 }
                 self.child = null;
@@ -436,7 +549,10 @@ pub fn SupervisorType(comptime OSType: type) type {
             // --- Private ---
 
             fn backoff_ticks(self: *const Process) u64 {
-                const shift: u6 = @intCast(@min(self.restart_count, 7));
+                // 2^9 = 512, the first power past the most.
+                comptime assert(max_backoff_ticks < 1 << 9);
+                comptime assert(max_backoff_ticks > 1 << 8);
+                const shift: u6 = @intCast(@min(self.restart_count, 9));
                 return @min(@as(u64, 1) << shift, max_backoff_ticks);
             }
 
@@ -481,19 +597,20 @@ const SupervisorOS = SupervisorType(OS);
 
 test "backoff: exponential growth capped at max" {
     var p = SupervisorOS.Process.init_running();
-    const expected = [_]u64{ 1, 2, 4, 8, 16, 32, 64, 100, 100 };
+    const expected = [_]u64{ 1, 2, 4, 8, 16, 32, 64, 128, 256, 500, 500 };
     for (expected) |exp| {
         try std.testing.expectEqual(exp, p.backoff_ticks());
         p.restart_count += 1;
     }
 }
 
-test "notify_connected resets backoff" {
+test "paired_notify resets backoff" {
     var p = SupervisorOS.Process.init_running();
     p.restart_count = 5;
-    p.notify_connected();
+    p.paired_notify();
     try std.testing.expectEqual(@as(u32, 0), p.restart_count);
     try std.testing.expectEqual(@as(u64, 1), p.backoff_ticks());
+    try std.testing.expect(p.paired);
 }
 
 test "step: child exited → state .exited, schedule restart" {
@@ -549,23 +666,44 @@ test "full cycle: running → exited → backoff → spawn" {
     try std.testing.expectEqual(SupervisorOS.Process.Action.do_spawn, a3);
 }
 
-test "backoff increases across consecutive crashes" {
+test "backoff increases across starts that fail: exits before pairing, unasked" {
+    // A start hook that does not run, or handlers that do not load: the
+    // process exits before it pairs, and nobody killed it. Each such
+    // exit doubles the wait before the next start.
     var p = SupervisorOS.Process.init_running();
 
     _ = p.step(0, true);
     try std.testing.expectEqual(@as(u64, 1), p.restart_at);
+    try std.testing.expectEqual(@as(u32, 1), p.restart_count);
 
     p.state = .running;
-    p.restart_count += 1;
-
     _ = p.step(10, true);
     try std.testing.expectEqual(@as(u64, 12), p.restart_at);
 
     p.state = .running;
-    p.restart_count += 1;
-
     _ = p.step(20, true);
     try std.testing.expectEqual(@as(u64, 24), p.restart_at);
+    try std.testing.expectEqual(@as(u32, 3), p.restart_count);
+}
+
+test "backoff: an exit after pairing, or one asked for, is no failed start" {
+    var p = SupervisorOS.Process.init_running();
+    p.restart_count = 4;
+
+    // It paired: it started; its exit later is restarted at once.
+    p.paired_notify();
+    _ = p.step(100, true);
+    try std.testing.expectEqual(@as(u64, 101), p.restart_at);
+    try std.testing.expectEqual(@as(u32, 0), p.restart_count);
+
+    // Killed before it paired (the server gave up on it, or every
+    // process is replaced): its exit was asked for.
+    p.state = .running;
+    p.paired = false;
+    p.kill_sent = true;
+    _ = p.step(200, true);
+    try std.testing.expectEqual(@as(u64, 201), p.restart_at);
+    try std.testing.expectEqual(@as(u32, 0), p.restart_count);
 }
 
 test "process_of_group: the process that started the group, and only it" {
@@ -697,11 +835,11 @@ test "a killed worker process is started again, as a worker" {
     try std.testing.expectEqual(ProcessRole.worker, p.role);
 }
 
-test "notify_connected resets backoff after recovery" {
+test "paired_notify resets backoff after recovery" {
     var p = SupervisorOS.Process.init_running();
     p.restart_count = 5;
 
-    p.notify_connected();
+    p.paired_notify();
     try std.testing.expectEqual(@as(u32, 0), p.restart_count);
 
     _ = p.step(100, true);
@@ -839,7 +977,7 @@ test "kill_sidecar: a pid in a group the supervisor started: that group, reaped 
     // The process on the socket is what the worker started (`npx` starts
     // `node`): in its group, not the group's leader.
     os.add(150, 101);
-    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 150);
+    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 150, .server_asked);
     try std.testing.expectEqual(@as(u8, 1), os.signals_count);
     try std.testing.expectEqual(@as(posix.pid_t, -101), os.signals[0].pid);
     try std.testing.expectEqual(posix.SIG.KILL, os.signals[0].signal);
@@ -869,25 +1007,25 @@ test "kill_sidecar: a pid in no group of the supervisor's, or with no supervisor
 
     // A sidecar the supervisor did not start (`--sidecar` without `--`).
     os.add(300, 300);
-    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 300);
+    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 300, .server_asked);
     try std.testing.expectEqual(@as(u8, 1), os.signals_count);
     try std.testing.expectEqual(@as(posix.pid_t, 300), os.signals[0].pid);
 
     os.add(301, 301);
-    SupervisorType(OSTest).kill_sidecar(&os, null, 301);
+    SupervisorType(OSTest).kill_sidecar(&os, null, 301, .server_asked);
     try std.testing.expectEqual(@as(u8, 2), os.signals_count);
     try std.testing.expectEqual(@as(posix.pid_t, 301), os.signals[1].pid);
 
     // Gone already: no group to read, nothing is signalled.
-    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 999);
-    SupervisorType(OSTest).kill_sidecar(&os, null, 999);
+    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 999, .server_asked);
+    SupervisorType(OSTest).kill_sidecar(&os, null, 999, .server_asked);
     try std.testing.expectEqual(@as(u8, 2), os.signals_count);
     for (supervisor.processes) |*process| {
         try std.testing.expect(!os.entry(process.child.?).?.exited);
     }
 }
 
-test "shutdown: each group asked to stop, and each child waited for" {
+test "shutdown: each group killed, and each child waited for" {
     var env_requests = std.process.EnvMap.init(std.testing.allocator);
     defer env_requests.deinit();
 
@@ -903,10 +1041,113 @@ test "shutdown: each group asked to stop, and each child waited for" {
     for (os.signals[0..3], 0..) |signal, index| {
         const group: posix.pid_t = 100 + @as(posix.pid_t, @intCast(index));
         try std.testing.expectEqual(-group, signal.pid);
-        try std.testing.expectEqual(posix.SIG.TERM, signal.signal);
+        try std.testing.expectEqual(posix.SIG.KILL, signal.signal);
     }
     for (supervisor.processes) |*process| {
         try std.testing.expectEqual(SupervisorType(OSTest).Process.State.stopped, process.state);
         try std.testing.expectEqual(@as(?posix.pid_t, null), process.child);
     }
+}
+
+test "notify_paired: the process whose group the pid runs in, and only it" {
+    var env_requests = std.process.EnvMap.init(std.testing.allocator);
+    defer env_requests.deinit();
+
+    var env_workers = std.process.EnvMap.init(std.testing.allocator);
+    defer env_workers.deinit();
+
+    var os: OSTest = .{};
+    var supervisor = try supervisor_test_init(&os, &env_requests, &env_workers);
+    defer supervisor.deinit();
+
+    for (supervisor.processes) |*process| process.restart_count = 3;
+    // The process on the socket is what the worker started.
+    os.add(150, 101);
+    supervisor.notify_paired(150);
+    try std.testing.expect(supervisor.processes[1].paired);
+    try std.testing.expectEqual(@as(u32, 0), supervisor.processes[1].restart_count);
+    for ([_]usize{ 0, 2 }) |index| {
+        try std.testing.expect(!supervisor.processes[index].paired);
+        try std.testing.expectEqual(@as(u32, 3), supervisor.processes[index].restart_count);
+    }
+    // A stranger, and a process gone: nothing.
+    os.add(300, 300);
+    supervisor.notify_paired(300);
+    supervisor.notify_paired(999);
+    try std.testing.expect(!supervisor.processes[0].paired);
+    try std.testing.expect(!supervisor.processes[2].paired);
+    try std.testing.expectEqual(@as(u8, 0), os.signals_count);
+
+    // A new child of the process has not paired yet.
+    const process = &supervisor.processes[1];
+    process.kill_group(&os, .server_asked);
+    supervisor.tick(1);
+    supervisor.tick(process.restart_at);
+    try std.testing.expectEqual(SupervisorType(OSTest).Process.State.running, process.state);
+    try std.testing.expect(!process.paired);
+    try std.testing.expect(!process.kill_sent);
+}
+
+test "restart: each process replaced once, at once, whatever failed before" {
+    var env_requests = std.process.EnvMap.init(std.testing.allocator);
+    defer env_requests.deinit();
+
+    var env_workers = std.process.EnvMap.init(std.testing.allocator);
+    defer env_workers.deinit();
+
+    var os: OSTest = .{};
+    var supervisor = try supervisor_test_init(&os, &env_requests, &env_workers);
+    defer supervisor.deinit();
+
+    const Process = SupervisorType(OSTest).Process;
+
+    // Process 0 paired, and the server gave up on it (its kill carried
+    // out before the restart: `Server.Processes.sidecars_restart`).
+    // Process 1 is still starting: no connection, no kill. Process 2
+    // failed to start, again and again, and waits out its backoff.
+    const failing = &supervisor.processes[2];
+    os.entry(failing.child.?).?.exited = true;
+    supervisor.tick(10);
+    try std.testing.expectEqual(Process.State.exited, failing.state);
+    try std.testing.expectEqual(@as(u32, 1), failing.restart_count);
+    failing.restart_count = 8;
+    failing.restart_at = 10 + 256;
+    os.add(150, 100);
+    supervisor.notify_paired(150);
+    SupervisorType(OSTest).kill_sidecar(&os, &supervisor, 150, .server_asked);
+    try std.testing.expectEqual(@as(u8, 1), os.signals_count);
+    try std.testing.expectEqual(@as(posix.pid_t, -100), os.signals[0].pid);
+
+    supervisor.restart(20);
+    // Killed: the one still starting. Not again: the one the server's
+    // kill reached. The exited one is signalled nothing.
+    try std.testing.expectEqual(@as(u8, 2), os.signals_count);
+    try std.testing.expectEqual(@as(posix.pid_t, -101), os.signals[1].pid);
+    try std.testing.expectEqual(posix.SIG.KILL, os.signals[1].signal);
+    for (supervisor.processes) |*process| {
+        try std.testing.expectEqual(@as(u32, 0), process.restart_count);
+    }
+    try std.testing.expectEqual(@as(u64, 20), failing.restart_at);
+
+    // Reaped, then started again: the killed ones one tick after their
+    // reap, with no failed start counted, and the one that waited at
+    // once.
+    supervisor.tick(20);
+    for (supervisor.processes[0..2]) |*process| {
+        try std.testing.expectEqual(Process.State.exited, process.state);
+        try std.testing.expectEqual(@as(u32, 0), process.restart_count);
+        try std.testing.expectEqual(@as(u64, 21), process.restart_at);
+    }
+    try std.testing.expectEqual(Process.State.running, failing.state);
+    supervisor.tick(21);
+    for (supervisor.processes, 0..) |*process, index| {
+        try std.testing.expectEqual(Process.State.running, process.state);
+        try std.testing.expect(!process.paired);
+        try std.testing.expect(!process.kill_sent);
+        try std.testing.expectEqual(
+            if (index < 1) ProcessRole.requests else ProcessRole.worker,
+            process.role,
+        );
+    }
+    try std.testing.expectEqual(@as(u8, 2), os.signals_count);
 }
