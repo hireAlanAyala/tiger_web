@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const diagnostic = @import("build_diagnostic.zig");
 const Kind = diagnostic.Kind;
 const Span = diagnostic.Span;
+const client = @import("build_diagnostic_examples_client.zig");
 
 /// A file the example is in. Each place is named by its text: the first
 /// time `at` appears, after the first `after` when one is given.
@@ -79,6 +80,10 @@ const example_groups = .{
     example_sdk_b,
     example_code_a,
     example_code_b,
+    client.example_place,
+    client.example_piece,
+    client.example_script,
+    client.example_code,
 };
 
 fn example_annotation_a(kind: Kind) ?Example {
@@ -975,7 +980,7 @@ fn example_code_b(kind: Kind) ?Example {
 // Rendering
 // =====================================================================
 
-fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
+pub fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
     assert(at.len > 0);
     const from = if (after.len == 0)
         0

@@ -1127,6 +1127,18 @@ fn build_unit_tests(
     add_module_tests(b, steps.unit_test, options, .pure, &.{
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
+        "src/build_diagnostic.zig",
+        "src/build_diagnostic_examples.zig",
+        "src/client_html.zig",
+        "src/client_literals.zig",
+        "src/client_markup.zig",
+        "src/framework/supervisor.zig",
+    });
+
+    // The build's reading of the page's JavaScript: tree-sitter, in C.
+    // The scan runs the client's checks (`annotation_client.zig`), so
+    // every file that reaches the scanner links it.
+    add_module_tests(b, steps.unit_test, options, .tree_sitter, &.{
         "src/annotation_scanner.zig",
         "src/annotation_scanner_test.zig",
         "src/annotation_scanner_worker_test.zig",
@@ -1136,14 +1148,12 @@ fn build_unit_tests(
         "src/annotation_sql.zig",
         "src/annotation_binding.zig",
         "src/annotation_binding_test.zig",
-        "src/build_diagnostic.zig",
-        "src/build_diagnostic_examples.zig",
-        "src/framework/supervisor.zig",
-    });
-
-    // The build's reading of the page's JavaScript: tree-sitter, in C.
-    add_module_tests(b, steps.unit_test, options, .tree_sitter, &.{
+        "src/annotation_client.zig",
         "src/tree_sitter.zig",
+        "src/client_js.zig",
+        "src/client_build.zig",
+        "src/client_build_test.zig",
+        "src/client_build_cases_test.zig",
     });
 
     // Framework modules — no sqlite, no libc.
