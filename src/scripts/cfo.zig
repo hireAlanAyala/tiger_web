@@ -103,6 +103,7 @@ const Fuzzer = enum {
     failure_record,
     call_text,
     json_validate,
+    json_check,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -113,7 +114,7 @@ const Fuzzer = enum {
 
     comptime {
         // Two nested loops over every fuzzer, twice.
-        @setEvalBranchQuota(4_000);
+        @setEvalBranchQuota(10_000);
         // Cross-check against fuzzers.zig. Drift in either direction
         // breaks the build instead of silently dropping coverage.
         outer1: for (names_all) |name| {
@@ -168,6 +169,11 @@ const Fuzzer = enum {
         // A render's js and signals items' JSON against `std.json`: cheap
         // per event, and the one test of the check against any bytes.
         .json_validate = 1,
+        // A worker's data and a dispatched body checked as JSON against
+        // the standard library's parser: cheap per event, and the one
+        // test of the boundary that keeps a failure operation's body
+        // parseable.
+        .json_check = 1,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

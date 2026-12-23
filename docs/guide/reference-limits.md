@@ -38,6 +38,9 @@ whole reasoning is written beside it.
   one answer (status, writes, dispatches and page):** 262,144 bytes (256 KiB).
   The query whose rows do not fit fails, and the request with it; an answer
   over it is refused whole. `frame_max`
+- **An operation's name:** 255 bytes. The build refuses a longer one, and a
+  worker's failure operation is sized to carry the longest.
+  `operation_name_max`
 
 ## Pages
 
@@ -82,9 +85,9 @@ whole reasoning is written beside it.
 - **The data a worker gives the operation it names:** 4,096 bytes (4 KiB). It
   arrives as that operation's body, so the project's `body_max` must hold it.
   `worker_result_max`
-- **The body of a worker's failure operation:** 4,208 bytes. The build refuses
-  a project with a worker whose `body_max` is under it.
-  `worker_failure_body_max`
+- **The body of a worker's failure operation:** 8,616 bytes. The framework
+  makes room for it whatever the project's `body_max`, so no setting changes
+  for it. `worker_failure_body_max`
 - **Queries one worker's run makes:** 64. A worker that asks for one more has
   failed. `worker_queries_max`
 - **The least a worker's `// timeout` may be:** 1 second. The smallest the
@@ -98,6 +101,15 @@ whole reasoning is written beside it.
 - **Dispatches held at once: waiting, running, or waiting for the operation of
   their end:** 16. A handle whose dispatches do not fit is refused, nothing
   applied. `in_flight_workers_max`
+- **Dispatches held past those in flight: their failure operation was refused,
+  or lost twice, and they wait for new handler code or a restart:** 16. One
+  worker's broken failure operation cannot take the places every other worker
+  needs; past these, held dispatches take places of those in flight.
+  `held_max`
+- **Times an operation submitted for a dispatch may be lost (its process
+  closed, its time ran out) before the loss is taken for its own doing:** 2.
+  One loss can be an accident of a process many operations share; a second for
+  the same dispatch is not. `submitted_lost_max`
 - **Worker processes, when `--workers` is not given:** 4. A project's workers
   mostly wait on an outside service, so a few cover ordinary traffic.
   `worker_processes_default`

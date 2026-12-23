@@ -20,6 +20,13 @@ const fuzz = @import("fuzz_lib.zig");
 
 const log = std.log.scoped(.fuzz);
 
+/// The storage's test behaviour is this binary's too: its fuzzers have
+/// the server die at a COMMIT (`Storage.test_die_at_commit`), and the
+/// storage of an executable does that only when asked
+/// (`storage.test_hooks`). Until it asked, the worker lifecycle fuzzer
+/// armed deaths that never came.
+pub const storage_test_hooks = true;
+
 /// Per-scope filtering — silence framework infrastructure, keep fuzzer
 /// output. Declarative `log_scope_levels` matches TB's pattern in
 /// `tigerbeetle/src/fuzz_tests.zig:24-32` (no custom `logFn`).
@@ -69,6 +76,7 @@ const Fuzzers = if (sidecar) .{
     .failure_record = @import("failure_record_fuzz.zig"),
     .call_text = @import("call_text_fuzz.zig"),
     .json_validate = @import("json_validate_fuzz.zig"),
+    .json_check = @import("json_check_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself
     .canary = {},
     // Quickly run all fuzzers as a smoke test
@@ -90,6 +98,7 @@ const smoke_events_max = .{
     .failure_record = 200, // 1.4 s: each run writes, damages and reads a file.
     .call_text = 2_000,
     .json_validate = 10_000,
+    .json_check = 10_000,
     .sidecar_answer = 5_000,
     .mutation_turn = 5_000, // About 1.3 s: a request through the whole server.
     .streams = 2_000, // 0.6 s to 3.6 s by seed: up to 120 tabs through the whole server.

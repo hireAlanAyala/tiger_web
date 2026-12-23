@@ -93,37 +93,71 @@ renders nothing. A run that returns having named none runs nothing.
 If it threw, ran past its `// timeout` or lost its process, the
 operation its `// failed` line names runs instead, given
 `{ worker, ended, data }`: the worker's name, how the run ended, and
-the data that was dispatched.
+the data that was dispatched; and, when the run named an operation
+that did not commit, `named`: that operation, its id and its data.
 
 ```
 handle commits -> pending -> running -> ended -> submitted operation -> resolved
+                                          ended(failed) -> held -> ended(failed)
 ```
 
 - **Pending**: the dispatch is in the handle's log entry and in the
-  pending index (16 places), waiting for an idle worker process.
+  pending index (16 places, and 16 more for held dispatches), waiting
+  for an idle worker process.
 - **Running**: one worker process runs it, until its `// timeout`
   counted from when it was sent.
 - **Ended**, exactly one of: it named an operation; it named none; or
   it failed, with `ended` one of `"threw"`, `"no_answer"` (its
   timeout passed or its process ended) and `"operation_failed"` (the
-  operation it named did not commit).
-- **Resolved** by exactly one log entry, of one of four kinds: the
-  named operation committed (1); neither the named nor the failure
-  operation committed (2); the run named none (3); the failure
+  operation it named did not commit). A named or failed end is
+  written in the log when it is set (entry 5), so a restart submits
+  what the run came to and not `"no_answer"`.
+- **Held**: its failure operation was answered and refused (it threw,
+  a query or a write failed, its answer broke a limit or the
+  protocol), or was lost twice. Nothing more is sent for it until a
+  request process with other code pairs (a deploy, or a `dev` edit)
+  or the server restarts; then it is ended (failed) again and its
+  failure operation sent. It is logged as an error and counted at
+  every metrics interval.
+- **Resolved** by exactly one log entry, of one of three kinds: the
+  named operation committed (1); the run named none (3); the failure
   operation committed (4). Entries 1 and 4 are written in the
-  transaction of the operation's writes.
+  transaction of the operation's writes. Entry 2 (the dispatch ended
+  with nothing recorded) is read in logs of format 4 and is no longer
+  written.
 
-If the named operation does not commit (its handle threw, its answer
-was refused, a query or a write failed, its sidecar died), the failure
-operation is submitted with `ended: "operation_failed"`. If the
-failure operation does not commit either, the dispatch is resolved by
-entry 2, a failure record is written, an error is logged, and nothing
-more runs. So a worker's function runs at most once for a dispatch, at
-most two operations are submitted for it, and at most one of them
-commits.
+What becomes of an operation submitted for a dispatch that does not
+commit depends on why (the cause its slot was let go with, and its
+kind, `failure_record.kind_of`):
 
-A dispatch the log holds unresolved at start was cut off by the server
-stopping. It ends `"no_answer"` and its failure operation runs; the
+| Why | The failure operation | The named operation |
+|---|---|---|
+| not its doing (its request process closed, the time limit, a CALL not sent, the marker not written) | sent again; the second loss holds it | sent again; the second loss ends the run `operation_failed`, with `named` kept |
+| no room in the pending index for what it dispatches | waits for a place to free, then sent again, not counted | the same |
+| no log to record it in | waits for the restart, not counted | the same |
+| answered and refused | held | the run ends `operation_failed`, with `named` kept |
+
+While the log takes no writes, no run starts and nothing is submitted
+or resolved: a worker entry that cannot be written (an operation's
+entry 1 or 4, a dispatching handle's, an entry 3) does not take
+effect, its transaction rolled back, and a run that ends then has its
+end in memory only, so it is `"no_answer"` after the restart. Runs
+that named none are resolved before any operation is sent, so none
+waits behind one.
+
+So a worker's function runs at most once for a dispatch, and nothing
+the server does runs it again; what is sent again is the operation
+that records its end, a database change through prefetch and handle,
+until it commits; and exactly one of the operations submitted for a
+dispatch commits, exactly once, across deaths of the request process
+and of the server, and while the log takes no writes (worker work then
+waits for the restart). A machine that loses power can lose the log's
+end while the database keeps its write: then the failure can be
+recorded twice (`decision-wal-dispatch-crash.md`).
+
+A dispatch the log holds unresolved at start ends as the log says: as
+its entry 5 has it, or `"no_answer"` when its run had none (it was cut
+off by the server stopping), and what it came to is submitted; the
 worker is not run again.
 
 Why:
@@ -165,6 +199,13 @@ Why:
   `"operation_failed"` means it did and only the recording failed. A
   `// timeout` is required because it is the one limit a developer
   sets, and it had a silent default (audit, piece 10, ruling 1).
+- **Nothing is retried by itself; the failure is recorded exactly
+  once** (the owner, 2026-12-23: held, not dead; a named operation
+  never answered is sent again). A worker's own work is never run
+  again. Only the operation that records its end is sent again, and
+  only when it was lost (its process died, the server restarted) or
+  is released (new code, a restart): dropping it would lose the one
+  record of what happened outside.
 - **No automatic retries.** The owner's note of 2026-03-19: "one
   consistent place that owns retries"; and 2026-12-13: "We favor manual
   retries", and "We will remove the automatic retries." The failure is
@@ -204,7 +245,7 @@ Why:
   note's "Server should probably own the cleanup in case the client
   never retries", done by an ordinary operation that writes and may
   dispatch.
-- **The log says which road an entry came by** (four kinds), because
+- **The log says which road an entry came by** (its kinds), because
   one operation can be a request, a named result and a failure
   operation, and the log is the one record of who caused what.
 

@@ -614,7 +614,6 @@ pub const Kind = enum(u8) {
     worker_failed_repeated,
     worker_failed_names_nothing,
     worker_failed_not_one_name,
-    body_max_too_small,
     // A cron's directive.
     cron_every_missing,
     cron_every_repeated,
@@ -1237,15 +1236,6 @@ const texts_worker = .{
         "not one name",
         "a worker has one operation that runs when it fails",
         "write one name with its dot and nothing after it: `// failed .payment_failed`",
-    ),
-    .body_max_too_small = error_text(
-        "the project's body limit is smaller than a worker's failure operation is given",
-        "a worker, and a body limit of {name}",
-        "a worker's failure operation is given the data the worker was dispatched with, " ++
-            "its name and how it ended, as its `data`",
-        std.fmt.comptimePrint("set `body_max = {d}` or more in `.tigerweb`", .{
-            protocol.worker_failure_body_max,
-        }),
     ),
 };
 

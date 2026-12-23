@@ -270,9 +270,12 @@ goes and that case is told `"threw"` (`protocol.WorkerEnded`, the
 type in `types.ts`, a row of the guide).
 
 If the failure operation does not commit either, the dispatch is
-resolved by a log entry of its own (`dead_dispatch`), a failure record
-and an error in the log, and nothing more runs
-(`worker-operations.md`, decision 2).
+held: a failure record and an error in the log, and the failure
+operation is sent again only when a request process with other code
+pairs, or the server restarts (since 2026-12-23, `lifecycles.md`).
+Until then the dispatch was resolved by a log entry of its own
+(`dead_dispatch`), and nothing more ran (`worker-operations.md`,
+decision 2).
 
 What the failure operation may conclude:
 
