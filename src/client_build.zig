@@ -103,8 +103,11 @@ pub fn engine_file(arena: std.mem.Allocator, table: []const u8) !?[]const u8 {
     return null;
 }
 
-/// What a handler is wrapped in to be read as JavaScript.
-const handler_prefix = "(function (event) {\n";
+/// What a handler is wrapped in to be read as JavaScript: the function
+/// the table holds, so that what the build reads declares what the
+/// browser's does. A handler is async: it may `await` an operation's
+/// promise (client-light-state.md, "What a developer writes").
+const handler_prefix = "(async function ($ks, $kf, operation, event) {\n";
 const handler_suffix = "\n})";
 
 const Errors = error{ Refused, OutOfMemory };
@@ -879,7 +882,7 @@ const FileBuild = struct {
         const body = applied[handler_prefix.len .. applied.len - handler_suffix.len];
         const compiled = try std.fmt.allocPrint(
             arena,
-            "function ($ks, $kf, operation, event) {{\n{s}\n}}",
+            "async function ($ks, $kf, operation, event) {{\n{s}\n}}",
             .{body},
         );
         try file.function_check(
@@ -956,7 +959,8 @@ const FileBuild = struct {
         const tag = tokens.tags[attribute.tag];
         for (tree.nodes, 0..) |node, index| {
             if (node.kind != .assignment_expression) continue;
-            const left = tree.field_child(@intCast(index), .left) orelse continue;
+            const target = tree.field_child(@intCast(index), .left) orelse continue;
+            const left = js.unparenthesized(tree, target);
             const right = tree.field_child(@intCast(index), .right) orelse continue;
             if (tree.node(left).kind != .identifier) continue;
             if (!std.mem.eql(u8, operator_of(tree, @intCast(index)), "=")) continue;
@@ -1088,6 +1092,39 @@ const FileBuild = struct {
                 },
                 else => {},
             }
+        }
+        try file.early_check(tree, position, where);
+    }
+
+    /// What a browser refuses in the client file before it runs any of
+    /// it and tree-sitter reads without a word (`js.early_error`).
+    fn early_check(
+        file: *FileBuild,
+        tree: *const js.Tree,
+        position: Position,
+        where: Where,
+    ) Errors!void {
+        // A signals script's code is the body of the table's
+        // `function ($ks, $kf, operation)`; a handler's and the code of
+        // `js` are parsed inside their function, and a `{{ }}` declares
+        // nothing outside a function of its own.
+        const parameters: []const []const u8 = switch (where) {
+            .script => &.{ "$ks", "$kf", "operation" },
+            .handler, .binding => &.{},
+        };
+        const found = try js.early_error(file.project.arena, tree, parameters) orelse return;
+        const node = tree.node(found.node);
+        switch (found.kind) {
+            .declared_twice => return file.refuse(
+                .client_declared_twice,
+                position.span_of(node.start, node.end),
+                tree.text(found.node),
+            ),
+            .await_not_async => return file.refuse(
+                .client_await_not_async,
+                position.span_of(node.start, node.start + "await".len),
+                "",
+            ),
         }
     }
 
@@ -1401,12 +1438,14 @@ const FileBuild = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         var wrapped: std.ArrayListUnmanaged(u8) = .{};
-        try wrapped.appendSlice(arena, "(function (");
+        // The function the table holds (`table_write_of`), so that what
+        // the build reads declares what the browser's does.
+        try wrapped.appendSlice(arena, "(function ({ ");
         for (keys, 0..) |key, key_index| {
             if (key_index > 0) try wrapped.appendSlice(arena, ", ");
             try wrapped.appendSlice(arena, key);
         }
-        try wrapped.appendSlice(arena, ") {\n");
+        try wrapped.appendSlice(arena, " }) {\n");
         const skip = wrapped.items.len;
         try wrapped.appendSlice(arena, literal.text);
         try wrapped.appendSlice(arena, "\n})");
@@ -1989,12 +2028,12 @@ fn table_write_of(project: *Project) ![]const u8 {
         try place_write(project, writer, entry.file, entry.offset);
         try writer.writeAll("  ");
         try std.json.stringify(code, .{}, writer);
-        try writer.writeAll(": function (values) { const { ");
+        try writer.writeAll(": function ({ ");
         for (entry.keys, 0..) |key, index| {
             if (index > 0) try writer.writeAll(", ");
             try writer.writeAll(key);
         }
-        try writer.print(" }} = values;\n{s}\n}},\n", .{code});
+        try writer.print(" }}) {{\n{s}\n}},\n", .{code});
     }
     try writer.writeAll("}\nexport const handlers = {\n");
     try entries_write(project, writer, &project.handlers, false);
@@ -2076,7 +2115,43 @@ pub fn test_build(files: []const File, operations: []const Operation) !*TestBuil
         .renders = &.{},
         .development = true,
     });
+    if (result.output.active) try table_check(result.output.table);
     return result;
+}
+
+/// The client file parsed as a browser parses it, by node in module
+/// mode (`node --check` of a `.mjs`): the build reads code with
+/// tree-sitter, which does not report JavaScript's early errors (a name
+/// declared twice, `await` outside an async function), and one such
+/// error in the one module stops every page. Every table a test builds
+/// is checked, whether or not the build refused some piece.
+pub fn table_check(table: []const u8) !void {
+    assert(table.len > 0);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "project.generated.mjs", .data = table });
+    const path = try tmp.dir.realpathAlloc(testing.allocator, "project.generated.mjs");
+    defer testing.allocator.free(path);
+
+    const run = try std.process.Child.run(.{
+        .allocator = testing.allocator,
+        .argv = &.{ "node", "--check", path },
+    });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+
+    const parsed = switch (run.term) {
+        .Exited => |code| code == 0,
+        else => false,
+    };
+    if (!parsed) {
+        std.debug.print("node refused the client file:\n{s}\n--- the file:\n{s}\n", .{
+            run.stderr,
+            table,
+        });
+        return error.TestClientFileNotJavaScript;
+    }
 }
 
 test "client_build: a page's pieces compiled and its literal rewritten on its lines" {
@@ -2121,4 +2196,111 @@ test "client_build: a project without the client's syntax is left as it is" {
     try testing.expect(!result.output.active);
     try testing.expectEqual(@as(u32, 0), result.list.errors_total);
     try testing.expectEqualStrings(source, result.output.copies[0]);
+}
+
+test "client_build: a handler awaits an operation; a signal in parentheses is written" {
+    const source =
+        \\export function render() {
+        \\  return `<html><head></head><body>
+        \\<script type="kissly">sig n = 1;
+        \\async function save() { await operation.save_note(null, {}); }</script>
+        \\<button onclick="await operation.save_note(null, {}); (n)++; (n) = 2; (n) += 1">x</button>
+        \\<p>{{n}}</p>
+        \\</body></html>`;
+        \\}
+    ;
+    const operations = [_]Operation{.{
+        .name = "save_note",
+        .method = "POST",
+        .path = "/notes",
+        .params = &.{},
+        .live = false,
+        .read = false,
+    }};
+    const result = try test_build(
+        &.{.{ .path = "handlers/page.ts", .content = source }},
+        &operations,
+    );
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    const table = result.output.table;
+    const handler = "async function ($ks, $kf, operation, event) {\n" ++
+        "await operation.save_note(null, {}); ($ks.n)++; ($ks.n) = 2; ($ks.n) += 1\n}";
+    try testing.expect(std.mem.indexOf(u8, table, handler) != null);
+    try testing.expect(std.mem.indexOf(u8, table, "async function save()") != null);
+}
+
+test "client_build: what a module refuses before it runs, refused at its place" {
+    const Case = struct { source: []const u8, kind: Kind, at: []const u8, name: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "const a = `<script type=\"kissly\">sig n = 1;\nawait go();</script>`;",
+            .kind = .client_await_not_async,
+            .at = "await go",
+            .name = "",
+        },
+        .{
+            .source = "const a = `<p></p><button onclick=\"xs.forEach(function (x) " ++
+                "{ await go(x); })\">x</button>`;",
+            .kind = .client_await_not_async,
+            .at = "await go",
+            .name = "",
+        },
+        .{
+            .source = "const a = `<p></p><button onclick=\"let operation = 1\">x</button>`;",
+            .kind = .client_declared_twice,
+            .at = "operation = 1",
+            .name = "operation",
+        },
+        .{
+            .source = "const a = `<script type=\"kissly\">sig n = 1;\n" ++
+                "const $kf = 1;</script>`;",
+            .kind = .client_declared_twice,
+            .at = "$kf = 1",
+            .name = "$kf",
+        },
+        .{
+            .source = "export const go = js(\"var url = 1; let url = 2;\", { url });\n",
+            .kind = .client_declared_twice,
+            .at = "url = 2",
+            .name = "url",
+        },
+        .{
+            .source = "export const go = js(\"let url = 2;\", { url });\n",
+            .kind = .client_declared_twice,
+            .at = "url = 2",
+            .name = "url",
+        },
+        .{
+            .source = "export const go = js(\"await go(url)\", { url });\n",
+            .kind = .client_await_not_async,
+            .at = "await",
+            .name = "",
+        },
+    };
+    for (cases) |case| {
+        const file: File = .{ .path = "handlers/page.ts", .content = case.source };
+        const result = try test_build(&.{file}, &.{});
+        defer {
+            result.deinit();
+            testing.allocator.destroy(result);
+        }
+
+        const at: u32 = @intCast(std.mem.indexOf(u8, case.source, case.at).?);
+        const found = for (result.list.errors_slice()) |found| {
+            if (found.kind == case.kind and found.span.start == at) break found;
+        } else {
+            std.debug.print("not refused as {s} at {d}: {s}\n", .{
+                @tagName(case.kind),
+                at,
+                case.source,
+            });
+            return error.TestNotRefused;
+        };
+        try testing.expectEqualStrings(case.name, found.name.slice());
+    }
 }

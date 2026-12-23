@@ -103,6 +103,7 @@ const Fuzzer = enum {
     failure_record,
     call_text,
     json_validate,
+    client_markup,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -168,6 +169,11 @@ const Fuzzer = enum {
         // A render's js and signals items' JSON against `std.json`: cheap
         // per event, and the one test of the check against any bytes.
         .json_validate = 1,
+        // A page cut into literals, glued and nested, through the
+        // client's build: a millisecond or two per event, and the one
+        // test of where the build reads a server value against where
+        // the browser does.
+        .client_markup = 2,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

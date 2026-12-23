@@ -81,13 +81,15 @@ fn example_check(kind: Kind) !void {
     for (sources, 0..) |*source, index| source.* = @intCast(index);
     var renders_buffer: [1]client_build.Render = undefined;
     var list: diagnostic.List = .{};
-    _ = try client_build.build(arena.allocator(), &list, .{
+    const output = try client_build.build(arena.allocator(), &list, .{
         .files = files,
         .sources = sources,
         .operations = &operations,
         .renders = renders_of(example.source, example_file, &renders_buffer),
         .development = true,
     });
+    // What the build compiled beside the refusal is still one module.
+    if (output.active) try client_build.table_check(output.table);
 
     const span = examples.span_find(example.source, example.at, example.after);
     for (list.errors_slice()) |found| {
@@ -152,6 +154,7 @@ test "client_build: the file an example is built beside is refused nothing" {
     });
     try testing.expect(output.active);
     try testing.expectEqual(@as(u32, 0), list.errors_total);
+    try client_build.table_check(output.table);
 }
 
 test "client_build: the engine's address is the digest of what it serves, in every page" {
@@ -171,6 +174,7 @@ test "client_build: the engine's address is the digest of what it serves, in eve
             .development = false,
         });
         try testing.expectEqual(@as(u32, 0), list.errors_total);
+        try client_build.table_check(output.table);
         // Until the engine is joined (`engine_file`), what is served
         // is the table: the digest is its.
         try testing.expect(output.engine == null);

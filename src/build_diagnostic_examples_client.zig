@@ -55,6 +55,18 @@ pub fn example_place(kind: Kind) ?Example {
             .after = "\"save\"",
             .name = "between attributes",
         },
+        .client_literal_ends_open => .{
+            .path = ts,
+            .source = "const open = '<p title=\"' + esc(title) + '\">x</p>';\n",
+            .at = "\"' +",
+            .name = "in a \"...\" value",
+        },
+        .client_text_lt_starts_tag => .{
+            .path = ts,
+            .source = "const less = \"a <\";\nexport const shown = `${less} b`;\n",
+            .at = "<\";",
+            .name = "ends right after `<`",
+        },
         .client_nested_literal_changes_context => .{
             .path = ts,
             .source = page("<p>${ok ? `<b title=\"` : \"\"}x</p>"),
@@ -460,6 +472,19 @@ pub fn example_code(kind: Kind) ?Example {
             .at = "go(a)",
             .after = "const b",
             .related = .{ .at = "go(a)" },
+        },
+        .client_declared_twice => .{
+            .path = ts,
+            .source = page("<button onclick=\"let total = 1; let total = 2; go(total)\">" ++
+                "x</button>"),
+            .at = "total",
+            .after = "= 1; let ",
+            .name = "total",
+        },
+        .client_await_not_async => .{
+            .path = ts,
+            .source = page("<p>{{await count()}}</p>"),
+            .at = "await",
         },
         else => null,
     };

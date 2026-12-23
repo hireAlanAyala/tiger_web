@@ -769,6 +769,9 @@ fn build_fuzz(
     fuzz_exe.root_module.addOptions("build_options", options.build_options);
     fuzz_exe.root_module.addOptions("fuzz_options", fuzz_options_for(b, false));
     link_sqlite(fuzz_exe);
+    // The client's build (`client_markup` fuzzer) reads JavaScript with
+    // tree-sitter.
+    tree_sitter_link(b, fuzz_exe);
     steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
 
     const fuzz_sidecar_exe = b.addExecutable(.{

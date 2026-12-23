@@ -69,6 +69,7 @@ const Fuzzers = if (sidecar) .{
     .failure_record = @import("failure_record_fuzz.zig"),
     .call_text = @import("call_text_fuzz.zig"),
     .json_validate = @import("json_validate_fuzz.zig"),
+    .client_markup = @import("client_markup_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself
     .canary = {},
     // Quickly run all fuzzers as a smoke test
@@ -90,6 +91,7 @@ const smoke_events_max = .{
     .failure_record = 200, // 1.4 s: each run writes, damages and reads a file.
     .call_text = 2_000,
     .json_validate = 10_000,
+    .client_markup = 500,
     .sidecar_answer = 5_000,
     .mutation_turn = 5_000, // About 1.3 s: a request through the whole server.
     .streams = 2_000, // 0.6 s to 3.6 s by seed: up to 120 tabs through the whole server.

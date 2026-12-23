@@ -75,6 +75,31 @@ pub const texts_place = .{
         "end the literal after the tag's `>` and write the tag whole; put a server value " ++
             "in a quoted attribute with `${}`",
     ),
+    .client_literal_ends_open = error_text(
+        "a literal ends inside a value or an element it leaves open",
+        "ends {name}",
+        "the build reads every literal that is not inside another's `${}` as starting in " ++
+            "text; what follows this one (glued on with `+` or by a function) is read by " ++
+            "the browser where this one ends, so a server value glued on there, or a hole " ++
+            "of the next literal, lands where the build did not check it: past the value's " ++
+            "quote, or as markup where the build reads text",
+        "write the value, the element or the svg whole in one literal, and put the " ++
+            "server's value in it with a `${}` hole",
+    ),
+    .client_text_lt_starts_tag = error_text(
+        "a `<` in a string the build cannot tell is not part of a page",
+        "{name}",
+        "the build reads every string as a piece of a page unless the code shows it is " ++
+            "not (compared with `===`, a `case`, searched or split by): glued before more " ++
+            "text (with `+`, by a function, in an array that is joined), a `<` here is the " ++
+            "start of a tag to the browser, and the letters, spaces and `=` after it, a " ++
+            "server value's among them, which the markup encoder leaves as they are, are " ++
+            "its name and attributes",
+        "if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or " ++
+            "search with it where you write it (`c === \"<\"`, `s.split(\"<\")`) or " ++
+            "write the character as `\"\\x3c\"`; a server value never goes right after " ++
+            "a `<`: put it in text or a quoted attribute",
+    ),
     .client_nested_literal_changes_context = error_text(
         "a literal in a `${}` leaves the outer literal in another state",
         "ends {name}",
@@ -560,5 +585,25 @@ pub const texts_code = .{
         "the engine finds a code's function by its text, and its values' names are its " ++
             "parameters",
         "give both the same names, or write the two codes apart",
+    ),
+    .client_declared_twice = error_text(
+        "a name is declared twice in one scope",
+        "`{name}` again",
+        "the client file is one JavaScript module, and a browser refuses a module that " ++
+            "declares a name twice with `let`, `const`, `class` or a block's function, or " ++
+            "twice as a parameter: no page would run any of its code",
+        "rename one of the two, or assign the first (`{name} = ...`) instead of declaring " ++
+            "it again; a handler's code is the body of a function of `$ks`, `$kf`, " ++
+            "`operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`",
+    ),
+    .client_await_not_async = error_text(
+        "`await` outside an async function",
+        "not in an async function",
+        "the client file is one JavaScript module, where `await` is only an operator of " ++
+            "an async function and a browser refuses the module otherwise: no page would " ++
+            "run any of its code. A handler is an async function; a `{{ }}`, the top of a " ++
+            "signals script and the code of `js` are not: they run to their end at once",
+        "await in a handler, or in an `async function` of the signals script that a " ++
+            "handler calls: `async function save() { await operation.save_note(id, data); }`",
     ),
 };

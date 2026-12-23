@@ -69,6 +69,14 @@ pub const Literal = struct {
     tagged: bool,
     /// The first argument of `js(code, values)`.
     js_code: bool,
+    /// In the arguments of `db.query`, `db.queryAll`, `db.execute` or
+    /// `ctx.write`: SQL or the values bound to it, never markup. The
+    /// calls are `annotation_sql.zig`'s (`call_open`), read here as the
+    /// literals are: a member call of the name `db` or `ctx`, up to the
+    /// `)` that closes it. Set by `code` once the literal is read; a
+    /// literal in a hole of one is SQL too, which the markup pass
+    /// follows from the parent.
+    sql: bool = false,
     parent: ?Parent,
 
     /// The offset in the file of the value's byte at `index`, or of the
@@ -196,6 +204,14 @@ const Reader = struct {
         // Just past `js(` or `signals(`: the call the next literal is
         // the first argument of.
         var call_open: ?u32 = null;
+        // The name before the last `.` (`db` of `db.query`), and the
+        // object of the last name when it is a member's.
+        var member_object: ?Span = null;
+        var object: ?Span = null;
+        // `(` and `[` open; and, inside the arguments of a call that
+        // runs SQL, how many were open at their start.
+        var brackets: u32 = 0;
+        var sql_depth: ?u32 = null;
         while (pos < content.len) {
             const char = content[pos];
             const rest = content[pos..];
@@ -224,14 +240,18 @@ const Reader = struct {
             const js_code = call != null and reader.calls.items[call.?].name == .js and
                 (char == '"' or char == '\'' or char == '`');
             if (char == '"' or char == '\'') {
+                const index = reader.literals.items.len;
                 pos = try reader.string(pos, parent, js_code);
+                reader.literals.items[index].sql = sql_depth != null;
                 previous = .value;
                 dot = false;
                 continue;
             }
             if (char == '`') {
                 const tagged = previous == .value;
+                const index = reader.literals.items.len;
                 pos = try reader.template(pos, parent, depth, tagged, js_code);
+                reader.literals.items[index].sql = sql_depth != null;
                 previous = .value;
                 dot = false;
                 continue;
@@ -249,8 +269,27 @@ const Reader = struct {
                 previous = if (!std.ascii.isDigit(char) and keyword(text)) .keyword else .value;
                 name = .{ .start = @intCast(start), .end = @intCast(pos) };
                 name_member = dot;
+                object = if (dot) member_object else null;
                 dot = false;
                 continue;
+            }
+            // After a value, `!` is TypeScript's non-null assertion
+            // (`total!`) and `++`/`--` the postfix update (`i++`): what
+            // follows is still after a value, so a `/` there divides. A
+            // `!=` goes on to its `=`, an operator. Before an operand
+            // `++` is never followed by a `/` in code that parses.
+            if (previous == .value) {
+                const postfix: usize = if (char == '!')
+                    1
+                else if (std.mem.startsWith(u8, rest, "++") or std.mem.startsWith(u8, rest, "--"))
+                    2
+                else
+                    0;
+                if (postfix > 0) {
+                    dot = false;
+                    pos += postfix;
+                    continue;
+                }
             }
             switch (char) {
                 '{' => braces += 1,
@@ -261,9 +300,24 @@ const Reader = struct {
                         return pos;
                     }
                 },
-                '(' => call_open = try reader.call_add(previous, name, name_member, pos),
+                '(' => {
+                    call_open = try reader.call_add(previous, name, name_member, pos);
+                    brackets += 1;
+                    const runs_sql = previous == .value and name_member and
+                        name.?.end == pos_before_space(content, pos) and
+                        sql_call(content, object, name.?);
+                    if (runs_sql and sql_depth == null) sql_depth = brackets;
+                },
+                '[' => brackets += 1,
+                ')', ']' => {
+                    brackets -|= 1;
+                    if (sql_depth) |at| {
+                        if (brackets < at) sql_depth = null;
+                    }
+                },
                 else => {},
             }
+            member_object = if (char == '.' and previous == .value) name else null;
             previous = if (char == ')' or char == ']') .value else .operator;
             dot = char == '.';
             pos += 1;
@@ -444,6 +498,20 @@ const Reader = struct {
 };
 
 /// The end of the code before `pos`, past white space.
+/// `db.query`, `db.queryAll`, `db.execute` or `ctx.write`: a call whose
+/// arguments are SQL and the values bound to it (`annotation_sql.zig`'s
+/// `call_open`).
+fn sql_call(content: []const u8, object: ?Span, name: Span) bool {
+    const of = object orelse return false;
+    const word = of.text(content);
+    const method = name.text(content);
+    if (std.mem.eql(u8, word, "db")) {
+        return std.mem.eql(u8, method, "query") or std.mem.eql(u8, method, "queryAll") or
+            std.mem.eql(u8, method, "execute");
+    }
+    return std.mem.eql(u8, word, "ctx") and std.mem.eql(u8, method, "write");
+}
+
 fn pos_before_space(content: []const u8, pos: usize) usize {
     var at = pos;
     while (at > 0 and std.ascii.isWhitespace(content[at - 1])) at -= 1;
@@ -528,6 +596,25 @@ test "client_literals: strings and templates, their values and offsets, in order
     try testing.expectEqual(content[page.end_offset], '`');
 }
 
+test "client_literals: the first argument of a call that runs SQL" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const content = "db.query(\"a <\" + `b ${c ? \"d\" : \"e\"}`, \"f\"); " ++
+        "ctx.write([\"g\", \"h\"]); x.query(\"i\"); db.execute((\"j\"), k(\"l\"));";
+    const literals = try read(arena.allocator(), content, "//");
+    const expected = [_]struct { []const u8, bool }{
+        .{ "a <", true }, .{ "b __kh0__", true }, .{ "d", false }, .{ "e", false },
+        .{ "f", true },   .{ "g", true },         .{ "h", true },  .{ "i", false },
+        .{ "j", true },   .{ "l", true },
+    };
+    try testing.expectEqual(expected.len, literals.items.len);
+    for (expected, literals.items) |want, literal| {
+        try testing.expectEqualStrings(want[0], literal.text);
+        try testing.expectEqual(want[1], literal.sql);
+    }
+}
+
 test "client_literals: a regular expression, a division, a tagged template, js(code)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -540,6 +627,37 @@ test "client_literals: a regular expression, a division, a tagged template, js(c
     try testing.expect(!literals.items[0].js_code);
     try testing.expect(literals.items[1].js_code);
     try testing.expectEqualStrings("run()", literals.items[1].text);
+}
+
+test "client_literals: a division after a non-null assertion or a postfix update" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    // Each `/` divides: read as a regular expression, the first would
+    // run to the second and take the string `'x'` into it.
+    const divisions = [_][]const u8{
+        "const half = total! / count + 'x' + 1 / 2;",
+        "const h = a[0]! / 2 + 'x' + f()! / 3;",
+        "i++ / 2 + 'x' + j-- / 3;",
+        "a !== b / 2 + 'x' + 1 / 2;",
+    };
+    for (divisions) |content| {
+        const literals = try read(arena.allocator(), content, "//");
+        try testing.expect(literals.failure == null);
+        try testing.expectEqual(@as(usize, 1), literals.items.len);
+        try testing.expectEqualStrings("x", literals.items[0].text);
+    }
+    // After an operator, `!` is a not and a `/` begins a regular expression.
+    const expressions = [_][]const u8{
+        "ok = !/'/.test(s);",
+        "ok = a != /'/.source;",
+        "return !/'/.test(s);",
+    };
+    for (expressions) |content| {
+        const literals = try read(arena.allocator(), content, "//");
+        try testing.expect(literals.failure == null);
+        try testing.expectEqual(@as(usize, 0), literals.items.len);
+    }
 }
 
 test "client_literals: CR LF is LF; nesting past the bound and an unclosed literal stop" {

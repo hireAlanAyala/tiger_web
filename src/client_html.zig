@@ -13,7 +13,11 @@
 //! it found it, and refuses every state where that assumption fails for
 //! text that went through the markup encoder (`client_build.zig`,
 //! `hole_check`). A literal nested in a hole of another starts in the
-//! state at that hole (`Start`).
+//! reading state at that hole (`Start`): the tokenizer's state, the raw
+//! text element open, the tag and attribute open, and the foreign
+//! content (svg, math) around it. It starts only in a state it can
+//! resume (`State.startable`); the build reads no literal in a hole of
+//! any other state, and refuses that hole.
 //!
 //! Not followed, each said where it matters: foreign content (svg and
 //! math, where `<style>` is markup; `client_build.zig` follows it as far
@@ -84,6 +88,29 @@ pub const State = enum(u8) {
             .after_attribute_value,
             .self_closing,
             => .tag,
+        };
+    }
+
+    /// The states a literal can begin in (`tokenize`'s `start`), and a
+    /// hole be read in (`Place.resumable` adds raw text's one condition):
+    /// text,
+    /// raw text, a quoted value and between attributes. In each of them
+    /// the tokenizer holds all it reads by (the raw text element's name
+    /// and the tag and attribute open, given by `Start`). The others are
+    /// in the middle of a token (`<`, `</`, `<!`, a name, an unquoted
+    /// value, a comment): resuming one needs offsets in a text the
+    /// literal does not hold, and a hole there is refused anyway.
+    pub fn startable(state: State) bool {
+        return state == .data or state.raw() or state.between_attributes() or
+            state == .value_double_quoted or state == .value_single_quoted;
+    }
+
+    /// Raw text, RCDATA, script data and plaintext: an element's content
+    /// that is not markup.
+    pub fn raw(state: State) bool {
+        return switch (state) {
+            .rcdata, .rawtext, .script, .plaintext => true,
+            else => false,
         };
     }
 
@@ -239,16 +266,50 @@ pub const Place = struct {
     state: State,
     tag: ?u32,
     attribute: ?u32,
+    /// The raw text, RCDATA or script element open (lowercase), in those
+    /// states; empty in any other.
+    raw_name: []const u8,
+    /// In those states, the text before the place ends with what could
+    /// begin the element's end tag: `<`, `</` or `</` and the start of
+    /// its name, in any case. What follows can end the element (`</sty`
+    /// and then `le>`): the browser's tokenizer is between states there
+    /// (its "end tag open" and "end tag name" of raw text), which this
+    /// one reads by looking ahead (`raw_end_at`), so neither a literal
+    /// nor a hole can begin there.
+    raw_end_open: bool,
+    /// The foreign content around the place: the innermost `svg` or
+    /// `math` it is read in, empty outside foreign content or in an
+    /// HTML integration point; and the innermost `svg` or `math` open at
+    /// all, even with an integration point between, empty when none is.
+    /// The tokenizer does not follow foreign content:
+    /// `client_markup.zig` (`foreign_read`) fills these two after the
+    /// literal is read.
+    foreign: []const u8 = "",
+    foreign_open: []const u8 = "",
 };
 
-/// Where a literal begins, when it is not text: the state at the hole
-/// of the literal it is nested in, and the names open there.
+/// Whether a literal can begin at `place`: in a state the tokenizer can
+/// begin in, and not where what follows could end raw text.
+pub fn resumable(place: Place) bool {
+    return place.state.startable() and !place.raw_end_open;
+}
+
+/// Where a literal begins, when it is not text: the reading state at
+/// the hole of the literal it is nested in (`Place`), with the names
+/// open there.
 pub const Start = struct {
     state: State,
     tag_name: []const u8 = "",
     tag_raw_name: []const u8 = "",
     attribute_name: []const u8 = "",
     attribute_raw_name: []const u8 = "",
+    /// The raw text element open, in `rcdata`, `rawtext` and `script`.
+    raw_name: []const u8 = "",
+    /// As `Place.foreign` and `Place.foreign_open`: the tokenizer reads
+    /// them nowhere, `client_markup.zig` begins its foreign reading of
+    /// the literal from them.
+    foreign: []const u8 = "",
+    foreign_open: []const u8 = "",
 };
 
 pub const Tokens = struct {
@@ -307,7 +368,13 @@ const Tokenizer = struct {
     raw_tag: ?u32 = null,
     /// A tag's name grows by bytes; kept apart so that its lowercase
     /// copy is made once, at its end.
-    name_start: u32 = 0,
+    name_start: u32 = none,
+    /// The `<` of the tag, end tag, comment or declaration being opened
+    /// (`tag_open`, `end_tag_open`, `markup_declaration`): where its
+    /// token starts. Ours, not the experiment's, which counted back from
+    /// the byte read (`at - 1`), wrong past a hole and below zero in a
+    /// literal that would begin there.
+    open_at: u32 = none,
 
     fn tag_new(t: *Tokenizer, start: u32, closing: bool) !void {
         try t.tags.append(t.arena, .{
@@ -345,6 +412,10 @@ const Tokenizer = struct {
 
     fn attribute_name_end(t: *Tokenizer, at: u32) !void {
         const attribute = &t.attributes.items[t.attribute.?];
+        // A name is read only from its first byte: never a synthetic
+        // attribute's (`State.startable` has no `attribute_name`).
+        assert(attribute.name_start != none);
+        assert(attribute.name_start <= at);
         attribute.name_end = at;
         attribute.raw_name = t.text[attribute.name_start..at];
         attribute.name = try std.ascii.allocLowerString(t.arena, attribute.raw_name);
@@ -352,6 +423,9 @@ const Tokenizer = struct {
 
     fn tag_name_end(t: *Tokenizer, at: u32) !void {
         const tag = &t.tags.items[t.tag.?];
+        assert(!tag.synthetic);
+        assert(t.name_start != none);
+        assert(t.name_start <= at);
         tag.raw_name = t.text[t.name_start..at];
         tag.name = try std.ascii.allocLowerString(t.arena, tag.raw_name);
     }
@@ -412,11 +486,40 @@ const Tokenizer = struct {
         const text = t.text;
         if (at + 1 >= text.len or text[at] != '<' or text[at + 1] != '/') return false;
         const name = t.raw_name;
+        assert(name.len > 0);
         const after = at + 2 + name.len;
         if (after >= text.len) return false;
         if (!std.ascii.eqlIgnoreCase(text[at + 2 .. after], name)) return false;
         const char = text[after];
         return whitespace(char) or char == '/' or char == '>';
+    }
+
+    /// The place before the byte at `at`.
+    fn place(t: *const Tokenizer, at: u32) Place {
+        const raw_text = t.state == .rcdata or t.state == .rawtext or t.state == .script;
+        assert(raw_text == (t.raw_name.len > 0));
+        return .{
+            .state = t.state,
+            .tag = t.tag,
+            .attribute = t.attribute,
+            .raw_name = t.raw_name,
+            .raw_end_open = raw_text and t.raw_end_open(at),
+        };
+    }
+
+    /// Whether the text before `at` ends with `<`, `</`, or `</` and a
+    /// start of the raw text element's name, in any case.
+    fn raw_end_open(t: *const Tokenizer, at: u32) bool {
+        const name = t.raw_name;
+        assert(name.len > 0);
+        assert(at <= t.text.len);
+        const window = t.text[at -| (name.len + 2)..at];
+        const lt = std.mem.lastIndexOfScalar(u8, window, '<') orelse return false;
+        const tail = window[lt..];
+        if (tail.len == 1) return true;
+        if (tail[1] != '/') return false;
+        assert(tail.len - 2 <= name.len);
+        return std.ascii.eqlIgnoreCase(tail[2..], name[0 .. tail.len - 2]);
     }
 
     fn mark(t: *Tokenizer, at: u32) void {
@@ -434,15 +537,18 @@ const Tokenizer = struct {
             .data => {
                 if (char == '<') {
                     t.state = .tag_open;
+                    t.open_at = at;
                     t.coarse[at] = .tag;
                 }
                 return at + 1;
             },
             .tag_open => {
+                // Entered from `data` at a `<` of this text.
+                assert(t.open_at < at);
                 if (char == '!') {
                     t.state = .markup_declaration;
                     t.coarse[at] = .comment;
-                    t.coarse[at - 1] = .comment;
+                    t.coarse[t.open_at] = .comment;
                     return at + 1;
                 }
                 if (char == '/') {
@@ -450,24 +556,25 @@ const Tokenizer = struct {
                     return at + 1;
                 }
                 if (std.ascii.isAlphabetic(char)) {
-                    try t.tag_new(at - 1, false);
+                    try t.tag_new(t.open_at, false);
                     t.name_start = at;
                     t.state = .tag_name;
                     return at;
                 }
                 if (char == '?') {
-                    try t.comment_new(at - 1, at, .bogus);
+                    try t.comment_new(t.open_at, at, .bogus);
                     t.state = .bogus_comment;
-                    t.coarse[at - 1] = .comment;
+                    t.coarse[t.open_at] = .comment;
                     return at;
                 }
                 t.state = .data;
-                t.coarse[at - 1] = .text;
+                t.coarse[t.open_at] = .text;
                 return at;
             },
             .end_tag_open => {
+                assert(t.open_at < at);
                 if (std.ascii.isAlphabetic(char)) {
-                    try t.tag_new(at - 2, true);
+                    try t.tag_new(t.open_at, true);
                     t.name_start = at;
                     t.state = .tag_name;
                     return at;
@@ -476,7 +583,7 @@ const Tokenizer = struct {
                     t.state = .data;
                     return at + 1;
                 }
-                try t.comment_new(at - 2, at, .bogus);
+                try t.comment_new(t.open_at, at, .bogus);
                 t.state = .bogus_comment;
                 return at;
             },
@@ -600,19 +707,20 @@ const Tokenizer = struct {
                 return at;
             },
             .markup_declaration => {
+                assert(t.open_at < at);
                 if (std.mem.startsWith(u8, text[at..], "--")) {
                     t.coarse[at] = .comment;
                     t.coarse[at + 1] = .comment;
-                    try t.comment_new(at - 2, at + 2, .comment);
+                    try t.comment_new(t.open_at, at + 2, .comment);
                     t.state = .comment_start;
                     return at + 2;
                 }
                 if (text.len - at >= 7 and std.ascii.eqlIgnoreCase(text[at..][0..7], "doctype")) {
-                    try t.comment_new(at - 2, at, .doctype);
+                    try t.comment_new(t.open_at, at, .doctype);
                     t.state = .doctype;
                     return at;
                 }
-                try t.comment_new(at - 2, at, .bogus);
+                try t.comment_new(t.open_at, at, .bogus);
                 t.state = .bogus_comment;
                 return at;
             },
@@ -697,8 +805,9 @@ const Tokenizer = struct {
     }
 
     /// The literal begins inside something: the synthetic tag,
-    /// attribute or comment it begins inside.
+    /// attribute or raw text element it begins inside.
     fn start_set(t: *Tokenizer, start: Start) !void {
+        assert(start.state.startable());
         t.state = start.state;
         if (start.state.inside_tag()) {
             try t.tags.append(t.arena, .{
@@ -715,47 +824,42 @@ const Tokenizer = struct {
                 .synthetic = true,
             });
             t.tag = 0;
+            // In a value, or after a name an `=` may give a value to:
+            // the attribute open there.
             const in_attribute = switch (start.state) {
-                .value_double_quoted,
-                .value_single_quoted,
-                .value_unquoted,
-                .attribute_name,
-                .before_attribute_value,
-                => true,
+                .value_double_quoted, .value_single_quoted, .after_attribute_name => true,
                 else => false,
             };
             if (in_attribute) {
-                const valued = start.state != .attribute_name and
-                    start.state != .before_attribute_value;
+                const quote: Quote = switch (start.state) {
+                    .value_double_quoted => .double,
+                    .value_single_quoted => .single,
+                    else => .none,
+                };
                 try t.attributes.append(t.arena, .{
                     .name = start.attribute_name,
                     .raw_name = start.attribute_raw_name,
                     .name_start = none,
                     .name_end = none,
-                    .value_start = if (valued) 0 else none,
+                    .value_start = if (quote == .none) none else 0,
                     .value_end = none,
-                    .quote = switch (start.state) {
-                        .value_double_quoted => .double,
-                        .value_single_quoted => .single,
-                        .value_unquoted => .unquoted,
-                        else => .none,
-                    },
+                    .quote = quote,
                     .tag = 0,
                     .synthetic = true,
                 });
                 t.attribute = 0;
                 t.tags.items[0].attributes_end = 1;
             }
-            // A tag's name the literal begins inside is the outer
-            // literal's: this one adds to it nothing the build reads.
-            t.name_start = 0;
         } else if (start.state == .rcdata or start.state == .rawtext or
             start.state == .script)
         {
-            t.raw_name = start.tag_name;
+            // The element's name ends its content: without it the
+            // literal would read past its end tag.
+            assert(start.raw_name.len > 0);
+            t.raw_name = start.raw_name;
             t.raw_tag = null;
-        } else if (start.state.comment_like()) {
-            try t.comment_new(none, 0, if (start.state == .bogus_comment) .bogus else .comment);
+        } else {
+            assert(start.state == .data or start.state == .plaintext);
         }
     }
 };
@@ -770,6 +874,7 @@ pub fn tokenize(
     holes: []const Hole,
 ) !Tokens {
     assert(text.len < none);
+    if (start) |begin| assert(begin.state.startable());
     var t: Tokenizer = .{
         .arena = arena,
         .text = text,
@@ -783,7 +888,7 @@ pub fn tokenize(
         if (hole_next < holes.len and holes[hole_next].start == at) {
             const hole = holes[hole_next];
             assert(hole.end > hole.start);
-            places[hole_next] = .{ .state = t.state, .tag = t.tag, .attribute = t.attribute };
+            places[hole_next] = t.place(at);
             @memset(t.coarse[hole.start..hole.end], t.state.coarse());
             hole_next += 1;
             at = hole.end;
@@ -803,7 +908,7 @@ pub fn tokenize(
         .attributes = t.attributes.items,
         .comments = t.comments.items,
         .holes = places,
-        .end = .{ .state = t.state, .tag = t.tag, .attribute = t.attribute },
+        .end = t.place(@intCast(text.len)),
     };
 }
 

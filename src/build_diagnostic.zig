@@ -695,6 +695,8 @@ pub const Kind = enum(u8) {
     client_handler_outside_markup,
     client_literal_starts_in_tag,
     client_literal_ends_in_tag,
+    client_literal_ends_open,
+    client_text_lt_starts_tag,
     client_nested_literal_changes_context,
     client_hole_in_script_attribute,
     client_hole_unquoted,
@@ -766,6 +768,8 @@ pub const Kind = enum(u8) {
     client_js_values_not_object,
     client_js_code_syntax,
     client_js_code_two_ways,
+    client_declared_twice,
+    client_await_not_async,
 };
 
 pub fn text_of(kind: Kind) Text {
