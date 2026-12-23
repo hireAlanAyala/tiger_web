@@ -436,6 +436,20 @@ The owner, 2026-12-22, after the question of drag and drop on phones
 came back unsettled: "I think we need to revisit the native controls
 with a light sig declaration. Let the user figure all else out".
 
+And then, asked whether the build still touches handler text and
+whether the display attributes stay: "Yeah I think basically no new
+extra client syntax. Just a light signal api. We try to help with the
+hard part of reactive signals and sse. But leave most client side foot
+guns unsaneerrd" (unanswered).
+
+So, ruled: no syntax of ours in the client. No `sig` keyword for the
+build to rewrite, no subset of JavaScript, no compiled handlers. A
+small signal API in plain JavaScript; the framework's help is the hard
+part, signals that react and that live through the server's pages
+(live updates over SSE and the swap). What a developer does beyond
+that in the browser is the developer's. The API's shape is not yet
+ruled.
+
 This puts in question the parts of this document that go past that:
 the closed subset of section 2 and its list of what a handler may
 read, a handler held to be pure, the bounds, and anything built for a
