@@ -46,9 +46,15 @@
 # Install the hook once (git runs it; the file in .git/hooks is not tracked):
 #   printf '#!/bin/sh\nexec bash src/scripts/pre-commit.sh\n' > .git/hooks/pre-commit
 #   chmod +x .git/hooks/pre-commit
+#
+# In a worktree (`git worktree add`) the state is that worktree's own,
+# in its directory under the repository's .git/worktrees/: two
+# worktrees do not accept each other's runs.
 set -u
 cd "$(git rev-parse --show-toplevel)"
-state=.git/tiger-gates
+# .git here, a worktree's own directory there (where .git is a file).
+git_dir=$(git rev-parse --git-dir)
+state=$git_dir/tiger-gates
 mkdir -p "$state/failures" "$state/logs"
 
 mode=all
@@ -57,7 +63,7 @@ mode=all
 # The index of the working tree as it is: .git/index with everything
 # added. Written to the file named by $1.
 index_of_worktree() {
-    cp .git/index "$1"
+    cp "$git_dir/index" "$1"
     GIT_INDEX_FILE=$1 git add -A >/dev/null 2>&1
 }
 
