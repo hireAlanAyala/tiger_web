@@ -511,6 +511,74 @@ pages have today; the commit number, address and session have to be
 written onto the page by the framework. Not run: Firefox, Safari, SSE,
 select, radio, `<details>`.
 
+## The advisers' fourth round (2026-12-22): how a render's answer travels
+
+Ten questions, options and no recommendation, to the architecture
+chat and to two Opus agents taking TigerBeetle's and the Zig founder's
+points of view (simulated). Where all three agree:
+
+- **A page's one commit number cannot be what discards an answer.**
+  A write's answer and the live re-render of the same commit come over
+  two connections in either order, and a newer page throws away the
+  write's `js` and `signals`, which are instructions, not a picture.
+  A read of one table is thrown away for a write to another. And the
+  server's counter (`Commits`, in memory) starts at zero at each
+  start, so after a deploy an open page discards everything until the
+  new count passes the old. Asked for: compare per swapped element,
+  with the server's start beside the number; never drop a call's `js`
+  and `signals` for a commit number.
+- **The promise rejects when the server answers that it failed**, not
+  only when it cannot reply: `await operation.save(...); box.value =
+  ""` otherwise runs after a failed save and erases what was typed.
+  The reason and the failure's reference go with the rejection; no
+  notice is appended to the page (today each failure appends another).
+  This would change the owner's ruling of this morning; his to rule.
+- **The first load folds the list into the one document** (signals as
+  first values, `js` as inert data the engine runs once loaded). A
+  live page's first event then repeats it: the engine skips an answer
+  whose checksum is the last one it applied, which also stops `js`
+  running again at each reconnect.
+- **One whole answer, applied whole**, the same format for a call and
+  a live event; "unchanged" is the whole encoded list.
+- **A route that declines stays as it is**; validation that needs a
+  message is `handle`'s, with a status. The example's
+  `create_collection` refuses an empty name in its route and is wrong
+  by this.
+- **Of two reads of one operation from a page, only the later one's
+  answer is applied.**
+- **The order of dispatch is in the CALL** (`ctx.dispatch`, null for a
+  worker, a cron, a re-render), so the failure record holds it and
+  replay stays exact; a visitor's claim, never authority; it orders
+  one tab only, so a draft across tabs needs a row's version.
+- **A signal's assignment redraws at once**, the bindings that read it.
+- **The server's pass over rendered markup is sound only as a real
+  HTML tokenizer over a strict subset that refuses the rest**, checked
+  against the html5lib tokenizer tests and by a fuzzer that compares a
+  browser's parse before and after. No simpler way for every language
+  was found by any of them.
+
+Where they split:
+
+- **Typing while a save is in flight.** The chat: the developer's.
+  The Zig view: no render may send a signal the browser assigns.
+  TigerBeetle's: the engine keeps, per signal, the dispatch counter at
+  its last assignment by the browser, and an answer to an earlier call
+  does not overwrite it.
+- **The handler's spelling.** The Zig view: `data-on-click` in the
+  source; the native `onclick` under a policy that forbids it is what
+  the pass is rescuing. The others kept the native spelling.
+- **"No reply".** The chat: 30 s, provisional. The other two: derived
+  from the server's own bounds, which first needs a deadline on a whole
+  request (today only a CALL has one, 5 s), or the browser gives up
+  while the server commits and a second press makes a second record.
+
+Found on the way, in the server: a live stream re-renders the request
+it was opened with, so a filter applied by `operation` on a live page
+is undone at the next commit; an open page after a deploy calls with
+the old shape and is declined in silence (asked for: the build's
+fingerprint on the page and on each call, a mismatch answered with a
+reload).
+
 ## Left to the developer, and said in the guide
 
 - The page after a write, and any message about it.
