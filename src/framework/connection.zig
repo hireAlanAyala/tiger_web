@@ -32,6 +32,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
     return struct {
         const Connection = @This();
 
+        pub const Waiting = enum { none, slot, mutation_turn };
+
         pub const State = enum {
             /// Slot is not in use.
             free,
@@ -77,9 +79,16 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         fd: IO.fd_t,
         io: *IO,
 
-        /// Intrusive singly-linked list for suspended connection queue.
-        /// Connections with a complete request that couldn't dispatch
-        /// (no free pipeline slot) are queued for retry.
+        /// What the connection's request, admitted, waits for before it
+        /// is dispatched: nothing, a pipeline slot (or a sidecar's
+        /// handshake), or the mutation turn. The server's
+        /// (`Server.suspend_connection`, `mutation_wait`): a connection
+        /// is in the queue of what it waits for exactly while this says
+        /// so, in `.ready`, and nothing closes it meanwhile (it has no
+        /// receive and no send in flight).
+        waiting: Waiting = .none,
+        /// The next in the queue `waiting` names; null at its end, and
+        /// when it waits for nothing.
         active_next: ?*Connection = null,
 
         /// Server callback: dispatched when a complete HTTP request
@@ -238,6 +247,13 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
 
         /// Cross-check internal state consistency.
         pub fn invariants(conn: *const Connection) void {
+            // Waiting is a ready, admitted request's.
+            if (conn.waiting != .none) {
+                assert(conn.state == .ready);
+                assert(conn.identity != null);
+            } else {
+                assert(conn.active_next == null);
+            }
             // A borrowed buffer is held while its response is sent, and
             // by no connection in any other state.
             if (conn.state != .sending) assert(conn.send_buf_large == null);
@@ -955,6 +971,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.state != .free);
             assert(conn.recv_completion.operation == .none);
             assert(conn.send_completion.operation == .none);
+            // A waiting connection is in a queue of the server's, and
+            // is never closed there: the server takes it out, then
+            // answers it.
+            assert(conn.waiting == .none);
+            assert(conn.active_next == null);
             conn.send_buffer_release();
             if (conn.fd > 0) {
                 log.debug("closing connection fd={d}", .{conn.fd});
@@ -974,7 +995,6 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.engine = null;
             conn.ending_chunk_pending = false;
             conn.identity = null;
-            conn.active_next = null;
             conn.on_close_fn(conn.context, conn);
         }
     };

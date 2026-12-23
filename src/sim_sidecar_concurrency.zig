@@ -683,6 +683,8 @@ fn answers_count(h: *TestHarness, client: usize) u32 {
 /// answer to each.
 fn requests_together(h: *TestHarness, request: []const u8, count: u32) !void {
     h.io.clients[TestHarness.http_slot].recv_len = 0;
+    // One receive reads them all: else they are not written together.
+    h.io.recv_whole = true;
     for (0..count) |_| h.io.inject_bytes(TestHarness.http_slot, request);
     for (0..TestHarness.max_wait_ticks) |_| {
         if (answers_count(h, TestHarness.http_slot) == count and h.pipeline_idle()) break;
@@ -747,5 +749,63 @@ test "requests together: two calls of the engine, the first answered and the con
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), answers_count(&h, TestHarness.http_slot));
     try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+test "requests together: three to a Zig operation, among requests that wait for the sidecar" {
+    // Two requests wait for the sidecar's handshake. A third connection
+    // writes three requests at once to the operation with a Zig handler,
+    // which needs no sidecar: each is answered as soon as it is read,
+    // the next found while the one before is still in its dispatch. A
+    // request found there has been admitted (its visitor resolved, its
+    // deadline begun) like any other that waits, so the deadline check
+    // reads it as one of them.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer sidecar_harness.native_script.reset();
+    sidecar_harness.native_script.dispatch_count = 0;
+
+    // Accepted, and no READY yet.
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+
+    h.connect_http();
+    h.connect_http_b();
+    const third: usize = 4;
+    h.io.connect_client(third, TestHarness.http_listen_fd);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.clients[third].accepted) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+
+    h.io.inject_bytes(TestHarness.http_slot, "GET /products HTTP/1.1\r\n\r\n");
+    h.io.inject_bytes(TestHarness.http_slot_b, "GET /products HTTP/1.1\r\n\r\n");
+    for (0..TestHarness.max_wait_ticks) |_| {
+        const head = h.server.suspended_head;
+        if (head != null and head.?.active_next != null) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+
+    const native = "POST " ++ sidecar_harness.native_path ++
+        " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    // One receive reads the three: else the test is of nothing.
+    h.io.recv_whole = true;
+    for (0..3) |_| h.io.inject_bytes(third, native);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, third) == 3) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    const bytes = h.io.clients[third].recv_buf[0..h.io.clients[third].recv_len];
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "<div>cancelled</div>"));
+    // The two still wait, each answered once the sidecar is ready.
+    try std.testing.expectEqual(@as(u32, 0), answers_count(&h, TestHarness.http_slot));
+    try std.testing.expectEqual(@as(u32, 0), answers_count(&h, TestHarness.http_slot_b));
+    h.sidecar.inject_ready();
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, TestHarness.http_slot) == 1 and
+            answers_count(&h, TestHarness.http_slot_b) == 1 and h.pipeline_idle()) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
     try std.testing.expect(h.server.suspended_head == null);
 }
