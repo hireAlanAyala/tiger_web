@@ -2763,7 +2763,10 @@ pub const RouteTrace = struct {
 
     const Body = union(enum) {
         unknown,
-        /// `route` returned no `data`: the handler sees the request's body.
+        /// The handler sees the request's body: a handler language the
+        /// scanner does not follow, whose server reads the body itself
+        /// (`request_shaped`). A followed `route` that returns no
+        /// `data` gives `{}`: no fields.
         request,
         /// `route` built its `data`, field by field.
         fields: []const Field,
@@ -2884,7 +2887,9 @@ pub fn route_trace_ts(
     };
     const object = follow.returned_object() orelse return RouteTrace.unknown;
 
-    var trace: RouteTrace = .{ .id = .zero_id, .body = .request };
+    // No `data` returned: the handlers' `ctx.data` is `{}`, never the
+    // request's body, so no field of it comes from the request.
+    var trace: RouteTrace = .{ .id = .zero_id, .body = .{ .fields = &.{} } };
     var entries = JsEntryIterator{ .text = object };
     while (entries.next()) |entry| {
         const property = js_property(entry) orelse return RouteTrace.unknown;

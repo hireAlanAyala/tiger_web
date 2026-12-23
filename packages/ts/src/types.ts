@@ -112,6 +112,9 @@ export interface RouteRequest {
  *  id is optional — reads without an entity ID omit it (defaults to zero). */
 export interface RouteResult {
   id?: string;
+  /** What the later phases are given as `ctx.data`: a plain object.
+   *  Left out, `ctx.data` is `{}`, never the request's body. Any other
+   *  key, and data that is not an object, fails the request. */
   data?: Record<string, unknown>;
 }
 
@@ -197,15 +200,15 @@ export interface HandleContext<P = any> {
 // within its timeout, or whose named operation does not commit has its
 // `// failed` operation run instead, given a `WorkerFailure`.
 
-/** The type of `worker` (worker.ts): `worker.<name>(id, body)` asks for
+/** The type of `worker` (worker.ts): `worker.<name>(id, data)` asks for
  *  the worker `<name>` to run after the calling handle's writes are
  *  committed. It records the request and returns nothing: the worker
  *  runs later, in a process of its own. `id` is the 32 hex characters
  *  of the entity the work is about. At most 4 calls per handle, and
- *  4080 bytes of body as JSON; past either the call throws. Only a
+ *  4080 bytes of data as JSON; past either the call throws. Only a
  *  `[handle]` can call it. */
 export type Workers = {
-  readonly [name: string]: (id: string, body?: Record<string, unknown>) => void;
+  readonly [name: string]: (id: string, data?: Record<string, unknown>) => void;
 };
 
 /** The type of `operation` (operation.ts): `operation.<name>(id, data)`
@@ -221,7 +224,7 @@ export type Operations = {
 };
 
 /** What a `[worker]` function is given: the id and the data of the
- *  `worker.<name>(id, body)` call that asked for it, and the signal of
+ *  `worker.<name>(id, data)` call that asked for it, and the signal of
  *  its run. No `now` and no `random`: a worker runs outside any
  *  operation, and may read the real clock and use the platform's
  *  randomness. */

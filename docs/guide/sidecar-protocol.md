@@ -385,8 +385,8 @@ The route section says whether the handler's `route` still has to run.
   prefetch queries itself; it has not run `route`. `body` is the
   request body as received. The adapter runs the operation's `route`
   on `method`, `path` and `body`. If it accepts, `handle` and `render`
-  see the id and data that `route` returned (`ctx.data`: the request
-  body when it returned none), exactly as they would after `route_prefetch`.
+  see the id and data that `route` returned (`ctx.data`: `{}` when it
+  returned none, never the request body), exactly as they would after `route_prefetch`.
 
   The rows that follow were fetched before `route` ran, with
   parameters the server took from the request itself: the path's
@@ -668,7 +668,7 @@ detect QUERY_RESULT arrivals.
 [args: remaining bytes]       — as dispatched: [id: 16 bytes LE][body: JSON]
 ```
 
-The worker function is given the id and the parsed body (`ctx.id`,
+The worker function is given the id and the parsed data (`ctx.id`,
 `ctx.data`) and the run's `AbortSignal` (`ctx.signal`). No time: a
 worker runs outside any operation, and its CALL is not one.
 
@@ -697,7 +697,7 @@ frames and their meaning for testing an implementation.
 
 ### Dispatch serialization (in handle_render RESULT)
 
-When a handler calls `worker.xxx(id, body)`, the dispatch is
+When a handler calls `worker.xxx(id, data)`, the dispatch is
 serialized in the handle_render RESULT's dispatch section:
 
 ```

@@ -3225,19 +3225,19 @@ test "route trace: the shapes the example app's routes take" {
     const expectEqualStrings = std.testing.expectEqualStrings;
     const expect = std.testing.expect;
 
-    // The id is the path's; no body returned.
+    // The id is the path's; no data returned.
     const by_path = test_route_trace(arena,
         \\  return { id: req.params.id };
     , "/products/:id");
     try expectEqualStrings("id", by_path.id.path_param);
-    try expect(by_path.body == .request);
+    try expect(by_path.body.fields.len == 0);
 
-    // Nothing returned: the zero id, the request's own body.
+    // Nothing returned: the zero id, and no data: `ctx.data` is `{}`,
+    // never the request's body, so no field of it is the request's.
     const nothing = test_route_trace(arena, "  return {};", "/products");
     try expect(nothing.id == .zero_id);
-    try expect(nothing.body == .request);
-    try expectEqualStrings("name", nothing.field("name").body_field.field);
-    try expect(nothing.field("name").body_field.absent == .null_value);
+    try expect(nothing.body.fields.len == 0);
+    try expect(nothing.field("name") == .unknown);
 
     // The id is in the body, zero when absent; a guard returns null.
     const by_body = test_route_trace(arena,
@@ -3274,8 +3274,8 @@ test "route trace: the shapes the example app's routes take" {
     const old_key = test_route_trace(arena,
         \\  return { id: req.params.id, body: { target_id: req.params.id } };
     , "/products/:id");
-    try expect(old_key.body == .request);
-    try expect(old_key.field("target_id").body_field.absent == .null_value);
+    try expect(old_key.body.fields.len == 0);
+    try expect(old_key.field("target_id") == .unknown);
 }
 
 test "route trace: a shape that is not followed is unknown, never guessed" {

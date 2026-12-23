@@ -113,6 +113,22 @@ export function runRoute(
   return outcome;
 }
 
+/** A route's `data` is a plain object (`{ ... }`), or left out: what
+ *  the later phases read as `ctx.data`, written as a JSON object. Not
+ *  null, an array, a primitive or an object of a class (a `Date` writes
+ *  as a string): refused, naming the operation. */
+function dataCheck(operation: string, data: unknown): void {
+  if (data === undefined) return;
+  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
+    const prototype = Object.getPrototypeOf(data);
+    if (prototype === Object.prototype || prototype === null) return;
+  }
+  let shown: string;
+  try { shown = String(JSON.stringify(data)); } catch { shown = `a ${typeof data}`; }
+  throw new Error(`[route] .${operation}: route returned \`data\` that is not an object ` +
+    `(\`{ ... }\`): ${shown}; leave it out for none`);
+}
+
 /** The keys of a route's result the framework reads: the id, the data
  *  the later phases are given, and `params`, spread into a two-trip
  *  prefetch's `ctx` (docs/plans/audit-build-1.md section 2 plans its
@@ -126,7 +142,11 @@ const outcomeKeys = ["id", "data", "params"] as const;
 function outcomeKeysCheck(operation: string, outcome: object): void {
   for (const key in outcome) {
     if (!Object.prototype.hasOwnProperty.call(outcome, key)) continue;
-    if (key === "id" || key === "data" || key === "params") continue;
+    if (key === "data") {
+      dataCheck(operation, (outcome as RouteOutcome).data);
+      continue;
+    }
+    if (key === "id" || key === "params") continue;
     if (key === "body") {
       throw new Error(`[route] .${operation}: route returned \`body\`: a route returns ` +
         `the operation's data as \`data\` (\`req.body\` is the request's own)`);
@@ -175,12 +195,16 @@ export function routedId(outcome: RouteOutcome): string {
 
 /**
  * The data a handler sees, as JSON text: the `data` `route` returned,
- * or the request's own body when it returned none. Text, because on
+ * and `{}` when it returned none. Never the request's body: `ctx.data`
+ * is what `route` made of the request, nothing else. Text, because on
  * 2-RT the data crosses to the server and back; `routedBody` parses it.
+ * Only for an outcome `runRoute` accepted, whose data is an object.
  */
-export function routedBodyJson(outcome: RouteOutcome, requestBody: string): string {
-  if (outcome.data) return JSON.stringify(outcome.data);
-  return requestBody.length > 0 ? JSON.stringify(JSON.parse(requestBody)) : "{}";
+export function routedBodyJson(outcome: RouteOutcome): string {
+  if (outcome.data === undefined) return "{}";
+  const json = JSON.stringify(outcome.data);
+  assert(json.startsWith("{"), "data runRoute accepted is an object");
+  return json;
 }
 
 /**
@@ -189,8 +213,8 @@ export function routedBodyJson(outcome: RouteOutcome, requestBody: string): stri
  * (undefined, NaN, Date) look the same on 1-RT as after the 2-RT
  * crossing.
  */
-export function routedBody(outcome: RouteOutcome, requestBody: string): unknown {
-  return JSON.parse(routedBodyJson(outcome, requestBody));
+export function routedBody(outcome: RouteOutcome): unknown {
+  return JSON.parse(routedBodyJson(outcome));
 }
 
 // --- The server's own prefetch, checked against `route`'s result ---

@@ -628,7 +628,7 @@ function routePrefetch(
   }
 
   if (!routeResult) return buildResult(requestId, FLAG_ROUTE_DECLINED, new Uint8Array(0));
-  return prefetchResult(requestId, context, matchedOp, routeResult, body, acceptedFlag);
+  return prefetchResult(requestId, context, matchedOp, routeResult, acceptedFlag);
 }
 
 // Answer with a route result: the operation whose `route` accepted, the
@@ -636,7 +636,7 @@ function routePrefetch(
 // them. The server runs the queries and sends the rows in a second CALL.
 function prefetchResult(
   requestId: bigint, context: RequestContext, matchedOp: string, routeResult: RouteOutcome,
-  body: string, acceptedFlag: number,
+  acceptedFlag: number,
 ): Uint8Array {
   // What `prefetch` declares for this id and data. A prefetch that
   // breaks its contract throws, and the request fails with the reason
@@ -645,7 +645,7 @@ function prefetchResult(
   const prefetch = phases[matchedOp].prefetch;
   assert(typeof prefetch === "function", `${matchedOp} has a prefetch`);
   const idHex = routedId(routeResult);
-  const bodyJsonText = routedBodyJson(routeResult, body);
+  const bodyJsonText = routedBodyJson(routeResult);
   const prefetchCtx = {
     operation: matchedOp,
     id: idHex,
@@ -818,7 +818,7 @@ function dispatchHandleRender(
     id = routedId(outcome);
     // The same limit as on two trips (`routeAnswerEncode`), though this
     // body never reaches the server.
-    const bodyJsonText = routedBodyJson(outcome, bodyStr);
+    const bodyJsonText = routedBodyJson(outcome);
     routeBodyCheck(opName, Buffer.byteLength(bodyJsonText, "utf8"), bodyMax);
     body = JSON.parse(bodyJsonText);
     // The rows that follow are for the server's parameters. If `route`
@@ -830,7 +830,7 @@ function dispatchHandleRender(
       !prefetchParamsMatch(
         queries, { id, data: body, ...context }, serverParams, _paramsScratch)) {
       warnPrefetchRefused(opName);
-      return prefetchResult(requestId, context, opName, outcome, bodyStr, FLAG_REROUTED);
+      return prefetchResult(requestId, context, opName, outcome, FLAG_REROUTED);
     }
   } else if (bodyLen > 0) {
     try {

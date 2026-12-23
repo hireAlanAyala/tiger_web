@@ -163,7 +163,8 @@ tiger-web failures app.db 3f9a0c51
 You get every field the server knows (`call took` among them), what
 your handler threw, and,
 when the record kept them, the request your handler was given (its
-operation, id, time, visitor, user, body, and the rows of each query)
+operation, id, time, visitor, user, the request's body or the
+operation's data, and the rows of each query)
 and the size of what came back. The kept request holds the operation's
 random seed too, so it gives back every value `ctx.random` drew: keep
 these files as you would those values.
@@ -516,7 +517,8 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 | `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and an operation a worker submitted have neither. One operation can be both a request and a submitted one: the visitor tells which |
 | `context.seed` | The seed of the handlers' `random`, 64 hex digits |
 | `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip), for a cron, or for an operation a worker submitted. Not in a `submitted_prefetch` |
-| `body`, `body_text`, `body_hex` | The body, exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
+| `body`, `body_text`, `body_hex` | When the CALL carries the request (`route` is not `null`): the request's own body, what `route` reads as `req.body`. Exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
+| `data`, `data_text`, `data_hex` | When it does not (the second trip, a cron's run, an operation a worker submitted): the operation's data, what `prefetch` and `handle` read as `ctx.data`. Exactly one of them, as for `body`. The other name is not a field of such a CALL, and is refused |
 | `rows` | In a `handle_render`: one row set per query of the operation's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
 
 A cell is an integer, a string (text), `null`, `{"real": 2.5}`,

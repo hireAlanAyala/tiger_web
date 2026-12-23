@@ -81,13 +81,13 @@ function crossing(outcome: RouteOutcome, requestBody: string): { id: string; dat
   for (let i = 0; i < 16; i++) bytes[i] = parseInt(idHex.substr((15 - i) * 2, 2), 16);
   let id = "";
   for (let i = 15; i >= 0; i--) id += bytes[i].toString(16).padStart(2, "0");
-  const text = new TextDecoder().decode(new TextEncoder().encode(routedBodyJson(outcome, requestBody)));
+  const text = new TextDecoder().decode(new TextEncoder().encode((routedBodyJson as any)(outcome, requestBody)));
   return { id, data: JSON.parse(text) };
 }
 
 /** What 1-RT hands to `handle`. */
 function direct(outcome: RouteOutcome, requestBody: string): { id: string; data: unknown } {
-  return { id: routedId(outcome), data: routedBody(outcome, requestBody) };
+  return { id: routedId(outcome), data: (routedBody as any)(outcome, requestBody) };
 }
 
 // An operation's time, as a CALL gives it: milliseconds since the epoch.
@@ -177,9 +177,10 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
 }
 
 // --- routedBody ---------------------------------------------------------
-assertEq(routedBody({}, ""), {}, "no route data, no request body → {}");
-assertEq(routedBody({}, "{\"a\":1}"), { a: 1 }, "no route data → request body");
-assertEq(routedBody({ data: { b: 2 } }, "{\"a\":1}"), { b: 2 }, "route data wins");
+// `ctx.data` is what `route` returned, and nothing else: no data is
+// `{}`, never the request's body.
+assertEq(routedBody({}), {}, "no route data → {}");
+assertEq(routedBody({ data: { b: 2 } }), { b: 2 }, "route data");
 {
   // What JSON cannot carry looks the same on both paths.
   const outcome: RouteOutcome = { data: { kept: 1, dropped: undefined, when: new Date(0) } };
@@ -215,6 +216,17 @@ assertEq(routedBody({ data: { b: 2 } }, "{\"a\":1}"), { b: 2 }, "route data wins
   assertEq(refusal({ id: uuid_a, Data: { a: 1 } }),
     "[route] .get_thing: route returned `Data`, which nothing reads: a route returns " +
     "`id`, `data`, `params`", "Data refused, naming the keys read");
+  // `data` is an object, or left out: anything else is refused.
+  assertEq(refusal({ data: undefined }), "", "data left out as undefined");
+  assertEq(refusal({ data: Object.create(null) }), "", "data with no prototype");
+  for (const [what, data] of [
+    ["null", null], ["an array", [1]], ["a string", "x"], ["a number", 0],
+    ["false", false], ["a Date", new Date(0)],
+  ] as Array<[string, unknown]>) {
+    const said = refusal({ data });
+    assert(said.startsWith("[route] .get_thing: route returned `data` that is not an object"),
+      `data ${what} refused: ${said}`);
+  }
   // A key it inherits is not its own: not refused.
   assertEq(refusal(Object.create({ inherited: 1 })), "", "an inherited key is not the route's");
 }
@@ -233,6 +245,16 @@ function sameOnBothPaths(
   assertEq(direct(outcome!, body), expected, `${name}: handler input`);
   assertEq(direct(outcome!, body), crossing(outcome!, body), `${name}: 1-RT equals 2-RT`);
 }
+
+// A route that returns no `data`: `ctx.data` is `{}`, not the request's
+// body (the request body is passed on to the helpers, so a fallback to
+// it, put back, fails here).
+sameOnBothPaths(
+  "no data, a body sent", { method: "post", pattern: "/things/:id", operation: "touch",
+    query_params: [] },
+  ((req) => ({ id: req.params.id })) as RouteFunction,
+  "post", `/things/${uuid_a}`, "{\"name\":\"sent\"}", { id: uuid_a, data: {} },
+);
 
 // create_product takes its id from the request's body, not the path.
 sameOnBothPaths(
