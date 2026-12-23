@@ -1555,7 +1555,7 @@ pub fn tick(env: *Env) void {
 /// threw, or was stopped), which replaces it (`worker_ensure` starts
 /// another); or of a worker process whose connection closed with no
 /// word of the server's, which the fuzzer closed itself, at its end:
-/// gone already (`Server.sidecar_worker_closed`).
+/// gone already (`Server.Processes.sidecar_worker_closed`).
 /// True when the request process's was one.
 pub fn kills_take(env: *Env) bool {
     var killed = false;

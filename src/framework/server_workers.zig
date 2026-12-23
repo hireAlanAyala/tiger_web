@@ -469,7 +469,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// one's end goes into its pending dispatch, its failure, if it
         /// failed, into the record, and its entry is released. The
         /// process of one that failed is replaced before it runs again
-        /// (`Server.worker_process_replace`).
+        /// (`Server.Processes.worker_process_replace`).
         fn runs_answered_take(server: *Server) void {
             // Bounded: each pass releases one entry.
             while (server.worker_dispatch.take_completed()) |entry| {
@@ -517,7 +517,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 const failed = server.pending_index.find(id).?.end == .failed;
                 const process = entry.owner;
                 server.worker_dispatch.release(entry);
-                if (failed) server.worker_process_replace(process);
+                if (failed) Server.Processes.worker_process_replace(server, process);
             }
         }
 
@@ -551,7 +551,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 assert(entry.state == .stopping);
                 const process = entry.owner;
                 server.worker_dispatch.release(entry);
-                server.worker_process_replace(process);
+                Server.Processes.worker_process_replace(server, process);
             }
         }
 
@@ -725,7 +725,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     entry.owner,
                     @as(u64, constants.worker_stop_grace_ticks) * constants.tick_ms,
                 });
-                server.sidecar_kill_ask(entry.owner);
+                Server.Processes.sidecar_kill_ask(server, entry.owner);
             }
         }
 
