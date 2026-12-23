@@ -454,7 +454,7 @@ test "engine stream: its first event and a re-render are kissly events; the same
     h.connect_sidecar();
     h.connect_http();
     try engine_stream_open(&h, client_first, page_hex);
-    try std.testing.expect(connection_of(&h, client_first).?.engine != null);
+    try std.testing.expect(connection_of(&h, client_first).?.client() == .engine_stream);
 
     streams_tests.table_write(&h, "DELETE FROM collections");
     _ = try streams_tests.run_until_counted(&h, .stream_rerenders_unchanged, 1);
@@ -638,7 +638,7 @@ test "engine stream: a stream's request with Datastar's header too is the engine
         h.tick_all();
         if (stream_settled(&h, client_first)) break;
     } else return error.TestUnexpectedResult;
-    try std.testing.expect(connection_of(&h, client_first).?.engine != null);
+    try std.testing.expect(connection_of(&h, client_first).?.client() == .engine_stream);
     var buf: [8 * 1024]u8 = undefined;
     const chunks = try chunks_of(received(&h, client_first), &buf);
     var expected_buf: [4 * 1024]u8 = undefined;

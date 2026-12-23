@@ -203,6 +203,93 @@ pub const ParseResult = union(enum) {
     },
 };
 
+/// What `parse_request` read of a complete request.
+pub const Parsed = @FieldType(ParseResult, "complete");
+
+/// Which client sent a request, by what it asks to be answered with:
+/// exactly one. Decided once, where the request is parsed
+/// (`Client.of`), from its headers and from whether the project's
+/// pages use the browser's engine.
+pub const Client = union(enum) {
+    /// A browser's navigation, or anything that names no client: a
+    /// whole document.
+    navigation,
+    /// `Datastar-Request: true`: a Datastar event, or a stream of them.
+    datastar,
+    /// The engine's call (`Kissly-Request`, no `Kissly-Stream`): one
+    /// `kissly` event.
+    engine_call: EngineRequest,
+    /// The engine asks for a live operation's stream (`Kissly-Stream`):
+    /// a stream of `kissly` events where one can be given, else a
+    /// call's answer.
+    engine_stream: EngineRequest,
+
+    /// With an engine, a request that carries `Kissly-Request` is the
+    /// engine's, and a `Datastar-Request` beside it is ignored; without
+    /// one, `Kissly-Request` gives only the order of dispatch
+    /// (`Request.dispatch`), and the request is Datastar's or a
+    /// navigation as its other headers say.
+    pub fn of(parsed: *const Parsed, comptime engine_built: bool) Client {
+        if (engine_built) {
+            if (parsed.engine) |request| {
+                return if (request.stream)
+                    .{ .engine_stream = request }
+                else
+                    .{ .engine_call = request };
+            }
+        }
+        return if (parsed.is_datastar_request) .datastar else .navigation;
+    }
+
+    /// The engine's request, or null for a client that is not the
+    /// engine.
+    pub fn engine(client: Client) ?EngineRequest {
+        return switch (client) {
+            .navigation, .datastar => null,
+            .engine_call, .engine_stream => |request| request,
+        };
+    }
+};
+
+/// A complete request as its connection holds it, from the moment it is
+/// read until its answer is sent (a stream's: for the stream's life).
+/// Parsed once (`Request.of`); nothing reads the receive buffer for it
+/// again. Its slices point into the connection's receive buffer, which
+/// does not move while the request is held.
+pub const Request = struct {
+    method: Method,
+    path: []const u8,
+    body: []const u8,
+    /// HTTP/1.0: no chunked response, so no stream.
+    http_1_0: bool,
+    /// What the request asks of its connection after the answer: closed
+    /// (`Connection: close`, or HTTP/1.0 without `Connection:
+    /// keep-alive`) or kept. The connection decides, with the
+    /// response's own wish (`ConnectionType.set_response`).
+    close: bool,
+    identity_cookie: ?[]const u8,
+    cross_site: CrossSiteHeaders,
+    /// The order of dispatch its `Kissly-Request` states, with or
+    /// without an engine; `Dispatch.none` without the header.
+    dispatch: Dispatch,
+    client: Client,
+
+    pub fn of(parsed: *const Parsed, comptime engine_built: bool) Request {
+        assert(parsed.total_len > 0);
+        return .{
+            .method = parsed.method,
+            .path = parsed.path,
+            .body = parsed.body,
+            .http_1_0 = parsed.http_1_0,
+            .close = !parsed.keep_alive,
+            .identity_cookie = parsed.identity_cookie,
+            .cross_site = parsed.cross_site,
+            .dispatch = parsed.dispatch,
+            .client = Client.of(parsed, engine_built),
+        };
+    }
+};
+
 /// A header the server reads for one decision and that a request may
 /// not send twice: absent, sent once (its value, spaces and tabs around
 /// it trimmed, pointing into the buffer), or sent more than once (no
@@ -1147,4 +1234,69 @@ test "the shortest request is read whole, and nothing shorter is" {
     }
     try std.testing.expect(parse_request("GE / HTTP/1.1\r\n\r\n", body_max) != .complete);
     try std.testing.expect(parse_request("GET  HTTP/1.1\r\n\r\n", body_max) != .complete);
+}
+
+test "Request.of: which client a request is, with an engine and without" {
+    const page = "0123456789abcdef0123456789abcdef";
+    const head = "GET /x HTTP/1.1\r\n";
+    const Case = struct { request: []const u8, built: Client, plain: Client, order: u32 };
+    const cases = [_]Case{
+        .{ .request = head ++ "\r\n", .built = .navigation, .plain = .navigation, .order = 0 },
+        .{
+            .request = head ++ "Datastar-Request: true\r\n\r\n",
+            .built = .datastar,
+            .plain = .datastar,
+            .order = 0,
+        },
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n\r\n",
+            .built = .{ .engine_call = undefined },
+            .plain = .navigation,
+            .order = 3,
+        },
+        // The engine's wins over a Datastar header beside it; without
+        // an engine the Datastar header is all that names a client.
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n" ++
+                "Datastar-Request: true\r\n\r\n",
+            .built = .{ .engine_call = undefined },
+            .plain = .datastar,
+            .order = 3,
+        },
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 0\r\n" ++
+                stream_header_name ++ ": 1\r\n\r\n",
+            .built = .{ .engine_stream = undefined },
+            .plain = .navigation,
+            .order = 0,
+        },
+    };
+    for (cases) |case| {
+        const parsed = parse_request(case.request, body_max).complete;
+        const built = Request.of(&parsed, true);
+        const plain = Request.of(&parsed, false);
+        const Tag = std.meta.Tag(Client);
+        try std.testing.expectEqual(@as(Tag, case.built), @as(Tag, built.client));
+        try std.testing.expectEqual(@as(Tag, case.plain), @as(Tag, plain.client));
+        // The order of dispatch is the header's, with or without an engine.
+        try std.testing.expectEqual(case.order, built.dispatch.order);
+        try std.testing.expectEqual(case.order, plain.dispatch.order);
+        try std.testing.expect(plain.client.engine() == null);
+        if (built.client.engine()) |engine| {
+            try std.testing.expectEqual(case.order, engine.order);
+            try std.testing.expectEqual(built.client == .engine_stream, engine.stream);
+        }
+        try std.testing.expect(!built.close);
+    }
+    // What a request asks of its connection: the parser's reading.
+    const closes = [_]struct { request: []const u8, close: bool }{
+        .{ .request = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", .close = true },
+        .{ .request = "GET / HTTP/1.0\r\n\r\n", .close = true },
+        .{ .request = "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", .close = false },
+        .{ .request = "GET / HTTP/1.1\r\n\r\n", .close = false },
+    };
+    for (closes) |case| {
+        const parsed = parse_request(case.request, body_max).complete;
+        try std.testing.expectEqual(case.close, Request.of(&parsed, false).close);
+    }
 }

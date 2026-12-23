@@ -45,13 +45,15 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             server: *Server,
             conn: *Connection,
             operation: App.Operation,
-            http_1_0: bool,
         ) enum { none, stream, refused } {
             assert(conn.state == .ready);
             if (!App.is_live(operation)) return .none;
-            const engine_stream = if (conn.engine) |engine| engine.stream else false;
-            if (!conn.is_datastar_request and !engine_stream) return .none;
-            if (http_1_0) return .none;
+            const request = &conn.request.?;
+            switch (request.client) {
+                .datastar, .engine_stream => {},
+                .navigation, .engine_call => return .none,
+            }
+            if (request.http_1_0) return .none;
             // A stream's client sends nothing after its request: one that
             // did is no stream's client, and is closed here, unanswered,
             // before a place is taken or a handler runs. The check is
@@ -122,16 +124,17 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             reference: ?u128,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request != (conn.engine != null));
             // A live operation is a read: nothing saved and not shown.
             assert(outcome != .saved_not_shown);
             server.tracer.count(.streams_first_render_failed, 1);
             server.live.place_release_unrendered(server.connections, conn, server.tick_count);
-            if (conn.engine) |engine| {
-                if (engine.order != 0) {
+            switch (conn.request.?.client) {
+                .engine_stream => |engine| if (engine.order != 0) {
                     stream_call_failed_respond(server, conn, outcome, reference);
                     return;
-                }
+                },
+                .datastar => {},
+                .navigation, .engine_call => unreachable,
             }
             const random = server.state_machine.prng.int(u64);
             const retry_ms = server.live.streams.retry_now(server.tick_count, random);
@@ -162,7 +165,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             reference: ?u128,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.engine.?.order != 0);
+            assert(conn.request.?.client.engine_stream.order != 0);
             log.mark.debug("stream: a live call's first page not given, its notice sent fd={d}", .{
                 conn.fd,
             });
@@ -206,7 +209,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 .ending => server.live.ending_hold(server.connections, conn, server.tick_count),
                 // The engine's, sent whole within the call: ended, and
                 // freed when the kernel gives its receive back.
-                .closing => assert(conn.engine != null),
+                .closing => assert(conn.stream_client() == .engine),
                 .free, .receiving, .ready, .sending, .streaming => unreachable,
             }
         }
@@ -423,7 +426,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         /// `stream_open_written` or `stream_event_written`: the engine's
         /// `kissly` event, or a Datastar patch event. Its length.
         fn stream_event_write(slot: *const PipelineSlot, conn: *Connection) usize {
-            if (conn.engine != null) return Server.Answers.stream_event_write(slot, conn);
+            switch (conn.stream_client()) {
+                .engine => return Server.Answers.stream_event_write(slot, conn),
+                .datastar => {},
+            }
             return sse.encode_patch_event(
                 conn.send_buf[sse.stream_event_offset..],
                 slot.sidecar.html(),
@@ -490,13 +496,9 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             // Pair: `next` names no stream whose send is in progress.
             assert(conn.state == .streaming);
             assert(!conn.stream_sending());
-            const request = conn.recv_buf[0..conn.recv_pos];
-            const parsed = switch (http.parse_request(request, App.request_body_max)) {
-                .complete => |parsed| parsed,
-                .incomplete, .invalid => unreachable,
-            };
+            const request = &conn.request.?;
             // Pair: the stream was opened for a route to a live operation.
-            const route = Server.native_route(parsed.method, parsed.path).?;
+            const route = Server.native_route(request.method, request.path).?;
             assert(App.is_live(route.operation));
             assert(!route.operation.is_mutation());
             slot.kind = .stream;
@@ -506,7 +508,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             slot.pending_since = server.tick_count;
             slot.now_ms = server.state_machine.now_ms;
             Server.Failures.slot_reference_take(server, slot);
-            switch (server.dispatch_sidecar_slot(slot, &route, &parsed)) {
+            switch (server.dispatch_sidecar_slot(slot, &route, request)) {
                 .sent => stream_render_start(server, slot, conn),
                 .mutation_turn_taken => unreachable,
                 // A CALL is not sent only when the shared memory is not

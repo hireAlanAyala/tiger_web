@@ -239,24 +239,24 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             server: *const Server,
             buffer: []u8,
             outcome: failure_page.Outcome,
-            is_datastar_request: bool,
-            engine: bool,
+            client: http.Client,
             set_cookie: ?[]const u8,
             reference: ?u128,
         ) u32 {
-            // The engine's call: its notice, the record in it in
-            // development (`failure_page.write_engine`).
-            if (engine) {
-                assert(!is_datastar_request);
-                return failure_page.write_engine(
+            const is_datastar_request = switch (client) {
+                // The engine's call: its notice, the record in it in
+                // development (`failure_page.write_engine`).
+                .engine_call, .engine_stream => return failure_page.write_engine(
                     buffer,
                     failure_page.Notice.of(outcome),
                     App.engine_build,
                     set_cookie,
                     reference,
                     server.failure_development,
-                );
-            }
+                ),
+                .navigation => false,
+                .datastar => true,
+            };
             const development = server.failure_development orelse
                 return failure_page.write(
                     buffer,
@@ -303,24 +303,26 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
             // The engine's call: its notice, the page's outcome; the
             // cause is in the log line above.
-            const len = if (conn.engine != null)
-                failure_page.write_engine(
+            const client = conn.client();
+            const len = switch (client) {
+                .engine_call, .engine_stream => failure_page.write_engine(
                     &conn.send_buf,
                     .failed,
                     App.engine_build,
                     null,
                     null,
                     null,
-                )
-            else if (server.failure_development != null)
-                failure_page.write_refused_development(
-                    &conn.send_buf,
-                    conn.is_datastar_request,
-                    @tagName(decision),
-                    headers,
-                )
-            else
-                failure_page.write(&conn.send_buf, .failed, conn.is_datastar_request, null, null);
+                ),
+                .navigation, .datastar => if (server.failure_development != null)
+                    failure_page.write_refused_development(
+                        &conn.send_buf,
+                        client == .datastar,
+                        @tagName(decision),
+                        headers,
+                    )
+                else
+                    failure_page.write(&conn.send_buf, .failed, client == .datastar, null, null),
+            };
             assert(len > 0);
             conn.keep_alive = false;
             server.respond(conn, 0, len);

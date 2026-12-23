@@ -28,9 +28,19 @@ const log = marks.wrap_log(std.log.scoped(.connection));
 /// `request_body_max` is the project's request body limit (the
 /// binding's): the parser refuses a longer body, and the receive buffer
 /// holds a request's headers and a body of that size whole.
-pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
+///
+/// `engine_built`: whether the project's pages use the browser's engine,
+/// which decides which client a request is (`http.Client.of`).
+pub fn ConnectionType(
+    comptime IO: type,
+    comptime request_body_max: u32,
+    comptime engine_built: bool,
+) type {
     return struct {
         const Connection = @This();
+
+        /// The two clients a stream is given to.
+        pub const StreamClient = enum { datastar, engine };
 
         pub const Waiting = enum { none, slot, mutation_turn };
 
@@ -181,20 +191,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         // Whether the client wants keep-alive (HTTP/1.1 default) or close (HTTP/1.0 default).
         keep_alive: bool,
 
-        // Whether the client sent the Datastar-Request header.
-        // The render layer uses this to decide full-page HTML vs SSE fragments.
-        is_datastar_request: bool,
-
-        /// The order of dispatch its `Kissly-Request` header states
-        /// (`http.Dispatch`), set with `is_datastar_request` from the
-        /// request, none between requests. The slot copies it.
-        dispatch: http.Dispatch,
-
-        /// The browser engine's request (`http.EngineRequest`), set with
-        /// `is_datastar_request` by the server when its project's pages
-        /// use the engine (`Server.try_dispatch`), and kept, as the
-        /// request is, for a stream's whole life. Null between requests.
-        engine: ?http.EngineRequest,
+        /// The request read, parsed once (`try_parse_request`): which
+        /// client it is, what it asks, its order of dispatch. Held from
+        /// `.ready` until its answer is sent, for a stream's whole life;
+        /// null between requests. Everything that answers the request
+        /// reads it here: nothing parses the receive buffer again.
+        request: ?http.Request,
 
         /// `.ending` with a send of the stream in progress: the
         /// terminating chunk is sent when it ends.
@@ -242,9 +244,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .send_completion = .{},
                 .request_consumed = 0,
                 .keep_alive = true,
-                .is_datastar_request = false,
-                .dispatch = http.Dispatch.none,
-                .engine = null,
+                .request = null,
                 .ending_chunk_pending = false,
                 .identity = null,
                 .dispatched_tick = 0,
@@ -298,19 +298,20 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.fd == 0);
                     assert(conn.recv_completion.operation == .none);
                     assert(conn.send_completion.operation == .none);
-                    assert(!conn.is_datastar_request);
-                    assert(conn.engine == null);
+                    assert(conn.request == null);
                     assert(!conn.ending_chunk_pending);
                     assert(conn.identity == null);
                 },
                 .receiving => {
                     assert(conn.fd > 0);
+                    assert(conn.request == null);
                     assert(conn.identity == null);
                     assert(conn.recv_pos <= conn.recv_buf.len);
                     assert(conn.send_completion.operation == .none);
                 },
                 .ready => {
                     assert(conn.fd > 0);
+                    assert(conn.request != null);
                     assert(conn.request_consumed > 0);
                     assert(conn.request_consumed <= conn.recv_pos);
                     assert(conn.recv_completion.operation == .none);
@@ -318,6 +319,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 },
                 .sending => {
                     assert(conn.fd > 0);
+                    assert(conn.request != null);
                     assert(conn.send_len > 0);
                     assert(conn.send_start + conn.send_len <= conn.send_buffer().len);
                     assert(conn.send_pos <= conn.send_len);
@@ -339,9 +341,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.state == .streaming or conn.state == .refusing or
                 conn.state == .ending);
             assert(conn.fd > 0);
-            // A Datastar request's, or the engine's, never both.
-            assert(conn.is_datastar_request != (conn.engine != null));
-            if (conn.state == .ending) assert(conn.engine != null);
+            // A Datastar request's, or the engine's stream request's.
+            const stream_client_now = conn.stream_client();
+            if (conn.state == .ending) assert(stream_client_now == .engine);
             if (conn.ending_chunk_pending) {
                 assert(conn.state == .ending);
                 assert(conn.send_len > 0);
@@ -445,6 +447,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .complete => |parsed| {
                     assert(parsed.total_len > 0);
                     assert(parsed.total_len <= conn.recv_pos);
+                    assert(conn.request == null);
+                    conn.request = http.Request.of(&parsed, engine_built);
                     conn.request_consumed = parsed.total_len;
                     conn.keep_alive = parsed.keep_alive;
                     conn.state = .ready;
@@ -455,6 +459,21 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     conn.close(told);
                 },
             }
+        }
+
+        /// Which client the request held is.
+        pub fn client(conn: *const Connection) http.Client {
+            return conn.request.?.client;
+        }
+
+        /// Which of a stream's two clients the request held is: the
+        /// request of a stream, of its refusal or of its failed call.
+        pub fn stream_client(conn: *const Connection) StreamClient {
+            return switch (conn.request.?.client) {
+                .datastar => .datastar,
+                .engine_stream => .engine,
+                .navigation, .engine_call => unreachable,
+            };
         }
 
         /// Place an encoded HTTP response and send immediately.
@@ -606,9 +625,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.recv_pos = @intCast(remaining);
             assert(conn.recv_pos <= conn.recv_buf.len);
             conn.request_consumed = 0;
-            conn.is_datastar_request = false;
-            conn.dispatch = http.Dispatch.none;
-            conn.engine = null;
+            conn.request = null;
             conn.identity = null;
             conn.state = .receiving;
 
@@ -708,7 +725,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             set_cookie_header: ?[]const u8,
         ) Sent {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request);
+            assert(conn.stream_client() == .datastar);
             stream_page_check(page);
             const encoded = sse.encode_stream_open(&conn.send_buf, set_cookie_header, page);
             return conn.stream_open_encoded(encoded);
@@ -735,7 +752,6 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
 
         fn stream_open_encoded(conn: *Connection, encoded: sse.StreamBytes) Sent {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request != (conn.engine != null));
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
@@ -763,7 +779,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// Send `page` as the stream's next event.
         pub fn stream_event(conn: *Connection, page: []const u8) Sent {
             assert(conn.state == .streaming);
-            assert(conn.is_datastar_request);
+            assert(conn.stream_client() == .datastar);
             assert(!conn.stream_sending());
             stream_page_check(page);
             return conn.stream_send(sse.encode_stream_event(&conn.send_buf, page));
@@ -805,7 +821,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// (`ServerStreams.ending_hold`, `ending_cut`).
         pub fn stream_finish(conn: *Connection) void {
             assert(conn.state == .streaming);
-            assert(conn.engine != null);
+            assert(conn.stream_client() == .engine);
             assert(!conn.ending_chunk_pending);
             log.debug("stream: ending with its terminating chunk fd={d}", .{conn.fd});
             conn.state = .ending;
@@ -845,19 +861,21 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             set_cookie_header: ?[]const u8,
         ) Sent {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request != (conn.engine != null));
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
             assert(retry_ms > 0);
             const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
-            if (conn.engine != null) {
+            switch (conn.stream_client()) {
                 // The engine's: ended cleanly once its retry is sent, as
                 // the engine opens a stream again after a clean end too,
                 // after the wait it read. `.ending`, held by the server.
-                conn.stream_answer_ending(encoded);
-                return .pending;
+                .engine => {
+                    conn.stream_answer_ending(encoded);
+                    return .pending;
+                },
+                .datastar => {},
             }
             conn.keep_alive = false;
             conn.state = .refusing;
@@ -878,8 +896,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             set_cookie_header: ?[]const u8,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.engine.?.order != 0);
-            assert(!conn.is_datastar_request);
+            assert(conn.request.?.client.engine_stream.order != 0);
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
@@ -893,7 +910,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         /// (headers and one chunk), with the terminating chunk after it:
         /// `.ending` until it is sent.
         fn stream_answer_ending(conn: *Connection, encoded_answer: sse.StreamBytes) void {
-            assert(conn.engine != null);
+            assert(conn.stream_client() == .engine);
             var encoded = encoded_answer;
             const chunk = sse.stream_end_chunk;
             const end = encoded.offset + encoded.len;
@@ -1059,9 +1076,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.send_completion = .{};
             conn.request_consumed = 0;
             conn.keep_alive = true;
-            conn.is_datastar_request = false;
-            conn.dispatch = http.Dispatch.none;
-            conn.engine = null;
+            conn.request = null;
             conn.ending_chunk_pending = false;
             conn.identity = null;
             if (told == .callback) conn.on_close_fn(conn.context, conn);

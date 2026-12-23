@@ -47,34 +47,22 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
         const PipelineSlot = Server.PipelineSlot;
         const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
 
-        /// Which client a request is, from its parsed headers: the one
-        /// place that decides it. With an engine, a request that carries
-        /// `Kissly-Request` is the engine's, and a `Datastar-Request`
-        /// beside it is ignored; without one, `Kissly-Request` gives only
-        /// the order of dispatch, and the request is Datastar's or a
-        /// navigation as its other headers say. Never both.
-        pub const Client = struct { datastar: bool, engine: ?http.EngineRequest };
-
-        pub fn client_of(parsed: anytype) Client {
-            const engine: ?http.EngineRequest = if (App.engine_build != 0) parsed.engine else null;
-            const datastar = parsed.is_datastar_request and engine == null;
-            if (datastar) assert(engine == null);
-            if (engine != null) assert(!datastar);
-            return .{ .datastar = datastar, .engine = engine };
-        }
-
         /// The form of the answer to the request on `conn`, routed to
-        /// `operation`. `Server.try_dispatch` set `conn.engine` only
-        /// for a server with an engine.
+        /// `operation`. A request is the engine's only on a server with
+        /// an engine (`http.Client.of`).
         pub fn form(conn: *const Connection, operation: App.Operation) Form {
-            if (conn.engine != null) {
-                assert(App.engine_build != 0);
-                assert(!conn.is_datastar_request);
-                return .engine_event;
+            switch (conn.client()) {
+                .engine_call, .engine_stream => {
+                    comptime assert(@TypeOf(App.engine_build) == u128);
+                    assert(App.engine_build != 0);
+                    return .engine_event;
+                },
+                .datastar => return .datastar,
+                .navigation => {
+                    if (App.engine_page(operation)) return .engine_document;
+                    return .page;
+                },
             }
-            if (conn.is_datastar_request) return .datastar;
-            if (App.engine_page(operation)) return .engine_document;
-            return .page;
         }
 
         /// Whether the answer read into `slot` keeps its list whole
@@ -250,7 +238,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
         /// of `conn.send_buf`, for `stream_open_written` or
         /// `stream_event_written`: its length.
         pub fn stream_event_write(slot: *const PipelineSlot, conn: *Connection) usize {
-            assert(conn.engine != null);
+            assert(conn.client().engine() != null);
             var out: [protocol.items_max]kissly.Item = undefined;
             const list = items(slot, &out);
             // Pair: `stream_refused` refused an event that does not fit.
@@ -291,7 +279,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             html: []const u8,
             set_cookie: ?[]const u8,
         ) http_response.Response {
-            assert(conn.engine != null);
+            assert(conn.client().engine() != null);
             // A walk of the page: `native_fits` said so at the caller.
             if (constants.verify) assert(native_fits(html));
             const list = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
@@ -312,7 +300,7 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             notice: failure_page.Notice,
         ) void {
             assert(conn.state == .ready);
-            assert(conn.engine != null);
+            assert(conn.client().engine() != null);
             assert(notice == .out_of_date or notice == .not_done);
             const cookie_header = http_response.format_cookie_header(
                 &conn.identity.?,

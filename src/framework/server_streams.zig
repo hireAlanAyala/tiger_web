@@ -149,7 +149,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             tick: u32,
         ) void {
             assert(conn.state == .ending);
-            assert(conn.engine != null);
+            assert(conn.stream_client() == .engine);
             server_streams.hold_begin(connections, conn, tick);
         }
 
@@ -215,7 +215,6 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             random: u64,
         ) Streams.Open {
             assert(conn.state == .ready);
-            assert(conn.is_datastar_request != (conn.engine != null));
             const place = &server_streams.places[index(connections, conn)];
             assert(place.* == .none);
             const identity = conn.identity.?;
@@ -298,14 +297,23 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
             conn: *const Connection,
             operation: u16,
         ) ?u8 {
-            const engine = conn.engine orelse return null;
+            const engine = switch (conn.request.?.client) {
+                .engine_stream => |request| request,
+                .datastar => return null,
+                .navigation, .engine_call => unreachable,
+            };
             const visitor = conn.identity.?.visitor;
             for (server_streams.places, connections) |place, *other| {
                 const stream = switch (place) {
                     .held => |held| held,
                     .none, .ended => continue,
                 };
-                const other_engine = other.engine orelse continue;
+                // A held place's connection holds its stream's request.
+                const other_engine = switch (other.request.?.client) {
+                    .engine_stream => |request| request,
+                    .datastar => continue,
+                    .navigation, .engine_call => unreachable,
+                };
                 if (other_engine.page != engine.page) continue;
                 const entry = &server_streams.streams.entries[stream];
                 if (entry.visitor != visitor) continue;
@@ -559,11 +567,10 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
         ) void {
             assert(conn.state == .streaming);
             assert(server_streams.places[index(connections, conn)] == .none);
-            if (conn.engine == null) {
-                conn.stream_end();
-                return;
+            switch (conn.stream_client()) {
+                .datastar => return conn.stream_end(),
+                .engine => conn.stream_finish(),
             }
-            conn.stream_finish();
             // The chunk may be sent, and the connection ended (its
             // socket shut down, `.closing`), within the call.
             if (conn.state == .ending) server_streams.ending_hold(connections, conn, tick);

@@ -22,7 +22,7 @@ const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
 
-const Connection = ConnectionType(SimIO, App.request_body_max);
+const Connection = ConnectionType(SimIO, App.request_body_max, false);
 
 const client = 0;
 const listen_fd: SimIO.fd_t = 1;
@@ -119,7 +119,8 @@ const Harness = struct {
             if (h.ready > ready_before) break;
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqual(.ready, h.conn.state);
-        h.conn.is_datastar_request = true;
+        // Which client it is the connection read from the request.
+        try std.testing.expect(h.conn.client() == .datastar);
         h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
     }
 
@@ -235,7 +236,7 @@ test "stream: opened, then three events, each one chunk of one event, sent in or
     const request = h.conn.recv_buf[0..h.conn.recv_pos];
     try std.testing.expect(std.mem.startsWith(u8, request, "GET /live "));
     try std.testing.expectEqual(h.conn.request_consumed, h.conn.recv_pos);
-    try std.testing.expect(h.conn.is_datastar_request);
+    try std.testing.expect(h.conn.client() == .datastar);
     try std.testing.expect(h.conn.identity != null);
     try std.testing.expect(!h.io.clients[client].server_closed);
 
@@ -533,7 +534,7 @@ test "stream: a connection is used again after a stream, and no completion of it
         h.tick();
         if (h.ready > ready_before) break;
     } else return error.TestUnexpectedResult;
-    try std.testing.expect(!h.conn.is_datastar_request);
+    try std.testing.expect(h.conn.client() == .navigation);
 }
 
 /// What a random stream does next.
