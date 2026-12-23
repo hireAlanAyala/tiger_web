@@ -56,6 +56,22 @@ export interface Random {
   bytes(name: string, n: number): Uint8Array;
 }
 
+/** The order of dispatch: which call of which page this operation is,
+ *  as the browser's engine stated it when it called. `page` is the id of
+ *  the page that called, 32 lowercase hex digits, a new one each time a
+ *  page loads; `order` counts that page's calls from 1, in the order it
+ *  made them.
+ *
+ *  `ctx.dispatch` is null for every operation no such call started: a
+ *  navigation, a form, a request of any other client, the page's own
+ *  stream (order 0, not a call), a cron's run, an
+ *  operation a worker submitted, and a live page rendered again. It is
+ *  the same in every phase of one operation, and in its recorded CALL. */
+export interface DispatchOrder {
+  readonly page: string;
+  readonly order: number;
+}
+
 // --- Who is asking (`visitor`, `user`) ---
 //
 // Who is asking, given to every phase of a request beside `now`:
@@ -105,6 +121,8 @@ export interface RouteRequest {
   user: string | null;
   /** The operation's randomness (`Random`). */
   random: Random;
+  /** The order of dispatch (`DispatchOrder`), or null. */
+  dispatch: DispatchOrder | null;
 }
 
 /** Route result — what the route function returns. null = no match.
@@ -132,6 +150,8 @@ export interface PrefetchContext {
   /** The operation's randomness (`Random`). A value drawn from it and
    *  passed to a query makes the operation take two round trips. */
   random: Random;
+  /** The order of dispatch (`DispatchOrder`), or null. */
+  dispatch: DispatchOrder | null;
 }
 
 /** A query a prefetch has declared. It holds no rows: return it under
@@ -169,6 +189,8 @@ export interface HandleContext<P = any> {
   user: string | null;
   /** The operation's randomness (`Random`): a cron's run has its own. */
   random: Random;
+  /** The order of dispatch (`DispatchOrder`), or null. */
+  dispatch: DispatchOrder | null;
   prefetched: P;
   data: Record<string, any>;
 }
@@ -307,6 +329,8 @@ export interface RenderContext<P = any> {
   /** The operation's randomness (`Random`): the same values `handle`
    *  drew. A live page rendered again is a new operation, with new ones. */
   random: Random;
+  /** The order of dispatch (`DispatchOrder`), or null. */
+  dispatch: DispatchOrder | null;
   status: string;
   prefetched: P;
   data: Record<string, any>;

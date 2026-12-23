@@ -1,6 +1,7 @@
 //! Reads what a sidecar answered, out of the bytes of its RESULT, into
 //! the slot's sidecar state: the handle answer (status, session action,
-//! writes, dispatches, page) and the route result of a two-trip
+//! writes, dispatches, the render's list of items, whose html items are
+//! the page) and the route result of a two-trip
 //! prefetch (operation, id, body, declarations). An answer is refused
 //! whole, with a warning, and nothing of it is applied. Stage
 //! transitions, and every check that needs the server (room in the
@@ -10,6 +11,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const constants = @import("constants.zig");
+const checksum = @import("checksum.zig").checksum;
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.sidecar_answer));
 
@@ -142,6 +144,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// of `protocol.rows_expectation_size`, before the writes.
             handle_rows_offset: u32 = 0,
             handle_dispatch_count: u8 = 0,
+            /// The items of the render's list (protocol 19), at most
+            /// `protocol.items_max`; 0 for a render that was not run.
+            handle_item_count: u8 = 0,
+            /// How many of them are js or signals items, which the
+            /// server cannot deliver yet (`items_undeliverable`).
+            handle_item_scripts: u8 = 0,
+            /// The checksum of the list as the sidecar encoded it, from
+            /// its count to its last byte: what a stream compares to
+            /// tell an unchanged page (`stream_page` in `server.zig`),
+            /// taken before the html items are joined in place.
+            handle_items_checksum: u128 = 0,
+            /// The list holds a js or signals item, which the server
+            /// cannot deliver yet: the answer was refused, its cause
+            /// `items_undeliverable` (`Failures.refused_cause`).
+            handle_items_undeliverable: bool = false,
             body_len: u16 = 0,
 
             /// Slice-via-offset fields. Compute slice on demand against
@@ -152,6 +169,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             handle_writes_len: u32 = 0,
             handle_dispatches_offset: u32 = 0,
             handle_dispatches_len: u32 = 0,
+            /// The page: the list's html items joined in order, in place
+            /// over the list (`items_read`), so a slice of `handle_buf`
+            /// as the page was before protocol 19.
             html_offset: u32 = 0,
             html_len: u32 = 0,
 
@@ -390,7 +410,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
         }
 
         /// Read a handle answer into the slot: copied whole into
-        /// `handle_buf`, then its header, writes, dispatches and page.
+        /// `handle_buf`, then its header, writes, dispatches and the
+        /// render's list (`items_read`), whose html items are joined
+        /// into the page.
         /// Null when it is read; otherwise, with a warning, why it is
         /// refused. Nothing of a refused answer is applied.
         /// `reference` is the operation's, for the log (`failure_record.zig`).
@@ -431,8 +453,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 error.NoSuchWorker => .failed,
             };
             assert(dispatches_end <= answer.len);
-            slot.html_offset = dispatches_end;
-            slot.html_len = @intCast(answer.len - dispatches_end);
+            if (!items_read(slot, answer, dispatches_end, reference)) return .violation;
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
@@ -457,7 +478,173 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return .failed;
                 }
             }
-            return refusal_unkept(slot, reference);
+            if (refusal_unkept(slot, reference)) |refusal| return refusal;
+            return items_undeliverable(slot, reference);
+        }
+
+        /// The server delivers a page today, on the Datastar path, and
+        /// nothing else: an answer whose list holds a js or signals
+        /// item fails, nothing of it applied, its cause
+        /// `items_undeliverable`. A tracked follow-up, not a
+        /// placeholder: it ends with the server's answers that carry
+        /// the whole list (`docs/plans/client-travel.md`, "What changes
+        /// in the code", step 4), when this refusal is deleted. Not a
+        /// violation: the SDK encodes what the render returned.
+        fn items_undeliverable(slot: *Slot, reference: u128) ?Refusal {
+            assert(!slot.handle_items_undeliverable);
+            assert(!slot.handle_refused_unkept);
+            assert(slot.handle_item_scripts <= slot.handle_item_count);
+            if (slot.handle_item_scripts == 0) return null;
+            log.mark.warn("ref={x:0>32}: sidecar: .{s} answered {d} js or signals items; " ++
+                "the server cannot deliver js or signals items yet. Failed, nothing applied.", .{
+                reference,
+                @tagName(slot.operation),
+                slot.handle_item_scripts,
+            });
+            slot.handle_items_undeliverable = true;
+            return .failed;
+        }
+
+        /// The render's list, from `start`: `[item_count]` then per item
+        /// `[kind][len: u32 BE][bytes]`, nothing after the last. Each
+        /// item checked (`item_check`); false, with a warning, when the
+        /// list is refused, a violation, as no correct SDK sends it.
+        /// When it is read: its checksum taken, and its html items
+        /// joined in order over it, in place, as the page
+        /// (`html_offset`, `html_len`).
+        fn items_read(slot: *Slot, answer: []u8, start: u32, reference: u128) bool {
+            const proto = @import("protocol.zig");
+            assert(start <= answer.len);
+            const operation = @tagName(slot.operation);
+            if (start == answer.len) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the answer of .{s} " ++
+                    "ends before its item count", .{ reference, operation });
+                return false;
+            }
+            const count = answer[start];
+            if (count > proto.items_max) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} returned {d} " ++
+                    "items, the limit is {d}", .{ reference, operation, count, proto.items_max });
+                return false;
+            }
+            var pos: u32 = start + 1;
+            var scripts: u8 = 0;
+            for (0..count) |index| {
+                if (answer.len - pos < proto.item_header_size) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} of " ++
+                        "{d} from .{s} is cut short", .{ reference, index + 1, count, operation });
+                    return false;
+                }
+                const kind = std.meta.intToEnum(proto.ItemKind, answer[pos]) catch {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} of " ++
+                        "{d} from .{s} is of kind {d}", .{
+                        reference, index + 1, count, operation, answer[pos],
+                    });
+                    return false;
+                };
+                const len = std.mem.readInt(u32, answer[pos + 1 ..][0..4], .big);
+                pos += proto.item_header_size;
+                if (answer.len - pos < len) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} of " ++
+                        "{d} from .{s} is cut short", .{ reference, index + 1, count, operation });
+                    return false;
+                }
+                if (!item_check(kind, answer[pos..][0..len], reference, operation, index)) {
+                    return false;
+                }
+                if (kind != .html) scripts += 1;
+                pos += len;
+            }
+            assert(pos <= answer.len);
+            if (pos != answer.len) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: {d} bytes after " ++
+                    "the items of .{s}", .{ reference, answer.len - pos, operation });
+                return false;
+            }
+            assert(scripts <= count);
+            slot.handle_item_count = count;
+            slot.handle_item_scripts = scripts;
+            slot.handle_items_checksum = checksum(answer[start..]);
+            slot.html_offset = start;
+            slot.html_len = 0;
+            // A list with a js or signals item is refused
+            // (`items_undeliverable`): it has no page to join.
+            if (scripts == 0) items_join(slot, answer, start);
+            return true;
+        }
+
+        /// The html items of a checked list of html items alone, joined
+        /// in order at the list's start, over its count and headers:
+        /// each moves toward the start, never past bytes not yet moved,
+        /// so the copy is forwards.
+        fn items_join(slot: *Slot, answer: []u8, start: u32) void {
+            const proto = @import("protocol.zig");
+            assert(slot.handle_item_scripts == 0);
+            var source: u32 = start + 1;
+            var target: u32 = start;
+            for (0..slot.handle_item_count) |_| {
+                assert(answer[source] == @intFromEnum(proto.ItemKind.html));
+                const len = std.mem.readInt(u32, answer[source + 1 ..][0..4], .big);
+                source += proto.item_header_size;
+                assert(target < source);
+                stdx.copy_left(.exact, u8, answer[target..][0..len], answer[source..][0..len]);
+                target += len;
+                source += len;
+            }
+            assert(source == answer.len);
+            assert(target <= source);
+            slot.html_offset = start;
+            slot.html_len = target - start;
+        }
+
+        /// One item of a render's list: valid UTF-8; markup with no
+        /// control byte but TAB, LF and CR; a js or signals item with
+        /// no control byte at all and no `<`, valid JSON of its shape
+        /// (`json_validate.zig`). False, with a warning, when not.
+        fn item_check(
+            kind: @import("protocol.zig").ItemKind,
+            bytes: []const u8,
+            reference: u128,
+            operation: []const u8,
+            index: usize,
+        ) bool {
+            const json_validate = @import("json_validate.zig");
+            if (!std.unicode.utf8ValidateSlice(bytes)) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} " ++
+                    "({s}) from .{s} is not valid UTF-8", .{
+                    reference, index + 1, @tagName(kind), operation,
+                });
+                return false;
+            }
+            for (bytes, 0..) |byte, at| {
+                const control = byte < 0x20 or byte == 0x7f;
+                const allowed = switch (kind) {
+                    .html => !control or byte == '\t' or byte == '\n' or byte == '\r',
+                    .js, .signals => !control and byte != '<',
+                };
+                if (allowed) continue;
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} " ++
+                    "({s}) from .{s} holds byte 0x{x:0>2} at {d}", .{
+                    reference, index + 1, @tagName(kind), operation, byte, at,
+                });
+                return false;
+            }
+            const shape: json_validate.Shape = switch (kind) {
+                .html => return true,
+                .js => .js,
+                .signals => .signals,
+            };
+            const refusal = json_validate.validate(bytes, shape) orelse return true;
+            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} ({s}) " ++
+                "from .{s} is not JSON of its shape: {s} at byte {d}", .{
+                reference,
+                index + 1,
+                @tagName(kind),
+                operation,
+                @tagName(refusal.reason),
+                refusal.offset,
+            });
+            return false;
         }
 
         /// A status that is not `ok` is a refusal, and a refusal changes

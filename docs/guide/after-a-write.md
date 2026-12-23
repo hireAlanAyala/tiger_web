@@ -163,6 +163,43 @@ export function handle(ctx, db) {
 }
 ```
 
+## What a render returns: a page, or a list of items
+
+A `render` returns its page as a string, or a list of items made by
+three functions from `tigerweb-node`:
+
+```ts
+import { html, js, signals } from "tigerweb-node";
+
+// [render] .complete_order
+export function render(ctx) {
+  return [
+    html(`<div id="order-status">Completed</div>`),
+    signals({ draft: "", count: 0 }),
+    js("document.getElementById(id).scrollIntoView()", { id: "order-status" }),
+  ];
+}
+```
+
+- `html(markup)` is markup, put in place by its elements' ids. A
+  string returned alone is the same as one `html` item.
+- `js(code, values)` is code the browser runs when the answer is
+  applied. Keep `code` fixed text in your source; anything from the
+  server goes in `values`, and the code reads it by name.
+- `signals(values)` sets signals by name, each to a boolean, a finite
+  number or a string.
+
+A list holds at most 16 items. A whole document (markup beginning with
+`<!doctype` or `<html>`) is the only `html` item of its list. Values
+nest at most 16 deep. Each item is checked where you make it, and a
+mistake fails the request in your render's name with nothing applied.
+
+**Not yet delivered.** Until the framework's own browser engine lands,
+the server delivers `html` items only. A request whose render returns a
+`js` or `signals` item fails, nothing of it applied, with the cause
+`items_undeliverable` in its failure record. Return strings or `html`
+items for now.
+
 ## In short
 
 | You want | Do |

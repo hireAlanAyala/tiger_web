@@ -126,7 +126,7 @@ fn expect_second_write_fails(
     answer.write(Answer.insert_sql, &.{ row_email(&email_buf, 0), "code" });
     answer.write(sql, texts);
     answer.int(u8, 0); // dispatch_count
-    answer.bytes("<div>sim</div>");
+    answer.page_bytes("<div>sim</div>");
 
     const rows_before = rows_count(h);
     h.sidecar.handle_result_data = answer.data();
@@ -289,7 +289,7 @@ test "values: one of 65,535 bytes a handle answer wrote reaches a two-trip prefe
     defer answer.deinit();
 
     answer.int(u8, 0); // dispatch_count
-    answer.bytes("<div>sim</div>");
+    answer.page_bytes("<div>sim</div>");
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const written = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -330,7 +330,7 @@ test "values: a value read over the limit fails a two-trip prefetch; the next is
     defer answer.deinit();
 
     answer.int(u8, 0); // dispatch_count
-    answer.bytes("<div>sim</div>");
+    answer.page_bytes("<div>sim</div>");
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
     const written = h.wait_response() orelse return error.TestUnexpectedResult;

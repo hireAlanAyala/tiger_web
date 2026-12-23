@@ -1,6 +1,6 @@
 // What the sidecar answers a CALL with, built from what a handler's
 // code produced: the route result and queries of a two-trip prefetch,
-// and the status, writes, dispatches and page of a handle. Also what a
+// and the status, writes, dispatches and render's items of a handle. Also what a
 // CALL carries for the handler: the operation's context (its time and
 // who is asking), and the rows a handle_render CALL carries, read for
 // `handle` and `render`.
@@ -18,14 +18,20 @@
 import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
   queries_max, declarations_max, cell_value_max, page_max, operation_context_size,
+  items_max, ItemKind,
 } from "./protocol_generated.ts";
+import type { RenderItem } from "./items.ts";
 import { readRowSet, writeParams, writeText16 } from "./serde.ts";
-import { assert } from "./types.ts";
+import { assert, type DispatchOrder } from "./types.ts";
 import { random_seed_size } from "./random.ts";
 import type { Dispatch } from "./worker.ts";
 import type { CapturedQuery } from "./prefetch_capture.ts";
 
 const encoder = new TextEncoder();
+
+/// The bytes before an item's own: its kind and its length (protocol.zig,
+/// `item_header_size`).
+const item_header_size = 1 + 4;
 
 /// Parameters of one statement: a write, a prefetch query, a worker's
 /// query. The wire carries their count in one byte (the server reads
@@ -258,14 +264,16 @@ export function keepRead(
 /// Write a handle's answer at `start` in `buf`:
 ///   [status_len:2 BE][status][session:1][user:16, but for none and sign out]
 ///   [keep:1][write_count:1][rows: write_count x (kind:1, rows:4 BE)][writes...]
-///   [dispatch_count:1][dispatches...][page]
-/// and return where it ends. Throws, failing the request, when the
-/// page is over what a response carries (`page_max`), or the page or
-/// the whole answer does not fit `buf`.
+///   [dispatch_count:1][dispatches...]
+///   [item_count:1] then per item [kind:1][len:4 BE][bytes] (protocol 19)
+/// and return where it ends. `items` is the render's list (items.ts,
+/// `renderItems`), none for a render that is not run. Throws, failing
+/// the request, when the page (the html items' bytes together) is over
+/// what a response carries (`page_max`), or the answer does not fit `buf`.
 export function handleAnswerEncode(
   buf: Uint8Array, dv: DataView, start: number, operation: string,
   status: string, session: SessionAnswer, keep: boolean, writes: Write[], dispatches: Dispatch[],
-  page: string,
+  items: readonly RenderItem[],
 ): number {
   assert(buf.length <= frame_max, "an answer is built in a buffer the slot can hold");
   assert(dv.buffer === buf.buffer, "dv is a view of buf");
@@ -274,6 +282,8 @@ export function handleAnswerEncode(
   assert(writes.length <= writes_max, "writes are counted where they are made");
   assert(dispatches.length <= dispatches_per_handle_max, "dispatches are counted where made");
   assert(!keep || status !== "ok", "keep is never beside ok (keepRead)");
+  // Checked where the render returned them (renderItems).
+  assert(items.length <= items_max, "items are counted where the render returns them");
   let pos = start;
   try {
     pos = writeText16(dv, pos, status, "status");
@@ -306,26 +316,49 @@ export function handleAnswerEncode(
       buf.set(dispatch.id, pos); pos += dispatch.id.length;
       buf.set(dispatch.body, pos); pos += dispatch.body.length;
     }
+    dv.setUint8(pos, items.length); pos += 1;
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
     throw new Error(
       `[handle] .${operation}: its writes and dispatches are more than the ` +
       `${buf.length - start} bytes an answer has room for`);
   }
+  return itemsEncode(buf, dv, pos, operation, items);
+}
 
-  // The page, encoded where it goes. `read` short of the page's length
-  // is a page that did not fit what is left.
-  const room = buf.length - pos;
-  const { read, written } = encoder.encodeInto(page, buf.subarray(pos));
-  if (read < page.length) {
-    const bytes = Buffer.byteLength(page, "utf8");
-    if (bytes > page_max) throw pageOverLimit(operation, bytes);
-    throw new Error(
-      `[render] .${operation}: the page is ${bytes} bytes, and ` +
-      `the answer has room for ${room} after its writes and dispatches`);
+/// The render's items, each `[kind:1][len:4 BE][bytes]`, encoded where
+/// they go, from `start`, just past their count. Returns where they
+/// end. The html items together are the page, held to `page_max`.
+function itemsEncode(
+  buf: Uint8Array, dv: DataView, start: number, operation: string,
+  items: readonly RenderItem[],
+): number {
+  const room = buf.length - start;
+  let pos = start;
+  let pageBytes = 0;
+  for (const entry of items) {
+    // `read` short of the text's length is an item that did not fit
+    // what is left; so is a header that does not.
+    const header = pos;
+    pos += item_header_size;
+    const { read, written } = pos <= buf.length
+      ? encoder.encodeInto(entry.text, buf.subarray(pos))
+      : { read: 0, written: 0 };
+    if (entry.kind === "html") pageBytes += read < entry.text.length
+      ? Buffer.byteLength(entry.text, "utf8") : written;
+    if (pageBytes > page_max) throw pageOverLimit(operation, pageBytes);
+    if (pos > buf.length || read < entry.text.length) {
+      let needed = 0;
+      for (const each of items) needed += item_header_size + Buffer.byteLength(each.text, "utf8");
+      throw new Error(
+        `[render] .${operation}: its items are ${needed} bytes, and the answer has room for ` +
+        `${room} after its writes and dispatches`);
+    }
+    dv.setUint8(header, ItemKind[entry.kind]);
+    dv.setUint32(header + 1, written, false);
+    pos += written;
   }
-  if (written > page_max) throw pageOverLimit(operation, written);
-  return pos + written;
+  return pos;
 }
 
 /// A page over what one response carries: `page_max`, a full page's
@@ -450,7 +483,8 @@ function statementEncode(
 /// The operation's context, which the args of every CALL of an
 /// operation begin with (src/framework/protocol.zig,
 /// `operation_context_size`): [now_ms: u64 BE][visitor: 16 LE]
-/// [user: 16 LE][seed: 32], the same in every CALL of one operation.
+/// [user: 16 LE][seed: 32][dispatch page: 16 LE][dispatch order: u32 BE],
+/// the same in every CALL of one operation.
 ///
 /// `now`: milliseconds since the Unix epoch, what `Date.now()` returns,
 /// given to each phase as `now`. `visitor` and `user`: who is asking,
@@ -461,22 +495,31 @@ function statementEncode(
 /// `seed`: the operation's randomness, 32 bytes, from which `random`
 /// draws (random.ts); a view of the args, to be copied before they are
 /// reused.
+/// `dispatch`: the order of dispatch a call from the browser's engine
+/// stated (protocol 20): the page that called, as 32 lowercase hex
+/// characters, and the call's place among its calls, from 1; null when
+/// there is none (a navigation, a form, a cron's run, a submitted
+/// operation, a live page rendered again).
 ///
 /// Throws, failing the CALL, when the args are too short to hold it,
 /// the time is zero or past what a number holds exactly (2^53 ms, the
-/// year 287,396), a user comes with no visitor, or the seed is all
-/// zeros: the server sends none of them, and a context read wrongly is
+/// year 287,396), a user comes with no visitor, the seed is all zeros,
+/// a page of dispatch comes without an order or an order without a
+/// page, or an order of dispatch with no visitor: the server sends none of them, and a context read wrongly is
 /// worse than none.
 export interface OperationContext {
   now: number;
   visitor: string | null;
   user: string | null;
   seed: Uint8Array;
+  dispatch: DispatchOrder | null;
 }
 
-// The seed ends the context: time (8), visitor and user (16 each), seed.
-assert(8 + 16 + 16 + random_seed_size === operation_context_size,
-  "the operation's context is its time, visitor, user and seed");
+// Time (8), visitor and user (16 each), seed, then the order of
+// dispatch: its page (16) and order (4).
+assert(8 + 16 + 16 + random_seed_size + 16 + 4 === operation_context_size,
+  "the operation's context is its time, visitor, user, seed and order of dispatch");
+const contextDispatchAt = 8 + 16 + 16 + random_seed_size;
 
 export function operationContextRead(args: Uint8Array): OperationContext {
   if (args.length < operation_context_size) {
@@ -497,7 +540,16 @@ export function operationContextRead(args: Uint8Array): OperationContext {
   if (seed.every((byte) => byte === 0)) {
     throw new Error("a CALL's seed is all zeros: no operation's");
   }
-  return { now: Number(nowMs), visitor, user, seed };
+  const page = idRead(args, contextDispatchAt);
+  const order = dv.getUint32(contextDispatchAt + 16, false);
+  if ((page === null) !== (order === 0)) {
+    throw new Error(`a CALL's order of dispatch is page ${page} and order ${order}: both or neither`);
+  }
+  if (page !== null && visitor === null) {
+    throw new Error("a CALL states an order of dispatch with no visitor");
+  }
+  const dispatch = page === null ? null : Object.freeze({ page, order });
+  return { now: Number(nowMs), visitor, user, seed, dispatch };
 }
 
 const hexDigits: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));

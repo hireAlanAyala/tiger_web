@@ -138,6 +138,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         // The render layer uses this to decide full-page HTML vs SSE fragments.
         is_datastar_request: bool,
 
+        /// The order of dispatch its `Kissly-Request` header states
+        /// (`http.Dispatch`), set with `is_datastar_request` from the
+        /// request, none between requests. The slot copies it.
+        dispatch: http.Dispatch,
+
         /// Who is asking, from the request's cookie: resolved once, when
         /// the request is first dispatched (`Server.try_dispatch`), and
         /// kept while it waits (for a slot, a sidecar or the mutation
@@ -176,6 +181,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                 .request_consumed = 0,
                 .keep_alive = true,
                 .is_datastar_request = false,
+                .dispatch = http.Dispatch.none,
                 .identity = null,
             };
         }
@@ -488,6 +494,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             assert(conn.recv_pos <= conn.recv_buf.len);
             conn.request_consumed = 0;
             conn.is_datastar_request = false;
+            conn.dispatch = http.Dispatch.none;
             conn.identity = null;
             conn.state = .receiving;
 
@@ -780,6 +787,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.request_consumed = 0;
             conn.keep_alive = true;
             conn.is_datastar_request = false;
+            conn.dispatch = http.Dispatch.none;
             conn.identity = null;
             conn.active_next = null;
             conn.on_close_fn(conn.context, conn);

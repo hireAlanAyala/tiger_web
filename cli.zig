@@ -1231,6 +1231,7 @@ const package_files = .{
         @embedFile("packages/ts/src/synchronous.ts"),
     },
     .{ "node_modules/tigerweb-node/src/answer.ts", @embedFile("packages/ts/src/answer.ts") },
+    .{ "node_modules/tigerweb-node/src/items.ts", @embedFile("packages/ts/src/items.ts") },
     .{ "node_modules/tigerweb-node/src/random.ts", @embedFile("packages/ts/src/random.ts") },
     .{ "node_modules/tigerweb-node/src/ambient.ts", @embedFile("packages/ts/src/ambient.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },

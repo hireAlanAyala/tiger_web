@@ -443,7 +443,7 @@ pub fn call_function(call: []const u8) []const u8 {
 
 /// An answer to a CALL of `function`, decoded: its flag, and by the
 /// flag, the failure's text, the handle's answer (status, session,
-/// writes, dispatches, page) or the route's (operation, id, body,
+/// writes, dispatches, the render's items) or the route's (operation, id, body,
 /// queries, the names they are read under). Anything cut short is said
 /// as a field, not trusted. Allocates from `arena`.
 pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []const u8) !Decoded {
@@ -490,7 +490,7 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
         else => |e| return e,
     };
     const failure = flag == @intFromEnum(protocol.ResultFlag.failure);
-    if (reader.pos < reader.bytes.len and page == null and !failure) {
+    if (reader.pos < reader.bytes.len and !failure) {
         try fields.append(.{ .label = "trailing", .value = try std.fmt.allocPrint(
             arena,
             "{d} bytes after the answer",
@@ -500,9 +500,9 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
     return .{ .fields = fields.items, .page = page };
 }
 
-/// `[status_len][status][session][user, when it names one][write_count]
-/// [writes][dispatch_count][dispatches][page]` (`answer.ts`,
-/// `handleAnswerEncode`).
+/// `[status_len][status][session][user, when it names one][keep]
+/// [write_count][rows][writes][dispatch_count][dispatches][items]`
+/// (`answer.ts`, `handleAnswerEncode`).
 fn handle_answer_decode(
     arena: std.mem.Allocator,
     fields: *std.ArrayList(Field),
@@ -574,13 +574,48 @@ fn handle_answer_decode(
             }),
         });
     }
-    const html = reader.bytes[reader.pos..];
-    reader.pos = reader.bytes.len;
-    page.* = html;
+    try items_decode(arena, fields, reader, page);
+}
+
+/// The render's list (protocol 19): `[item_count]` then per item
+/// `[kind][len: u32 BE][bytes]`. Each item a field: an html item by its
+/// size, a js or signals item as its JSON, which is one line. The page,
+/// for a comparison line by line, is the html items joined, as the
+/// server sends them.
+fn items_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+    page: *?[]const u8,
+) !void {
+    const item_count = (try reader.take(1))[0];
     try fields.append(.{
-        .label = "page",
-        .value = try std.fmt.allocPrint(arena, "{d} bytes", .{html.len}),
+        .label = "items",
+        .value = try std.fmt.allocPrint(arena, "{d}", .{item_count}),
     });
+    var joined = std.ArrayList(u8).init(arena);
+    for (0..item_count) |index| {
+        const kind_byte = (try reader.take(1))[0];
+        const bytes = try reader.take(try reader.int(u32, .big));
+        const label = try std.fmt.allocPrint(arena, "item {d}", .{index + 1});
+        const kind = std.meta.intToEnum(protocol.ItemKind, kind_byte) catch {
+            try fields.append(.{ .label = label, .value = try std.fmt.allocPrint(
+                arena,
+                "(kind {d}) {d} bytes",
+                .{ kind_byte, bytes.len },
+            ) });
+            continue;
+        };
+        try fields.append(.{ .label = label, .value = switch (kind) {
+            .html => try std.fmt.allocPrint(arena, "html {d} bytes", .{bytes.len}),
+            .js, .signals => try std.fmt.allocPrint(arena, "{s} {s}", .{
+                @tagName(kind),
+                try bytes_text(arena, bytes),
+            }),
+        } });
+        if (kind == .html) try joined.appendSlice(bytes);
+    }
+    page.* = joined.items;
 }
 
 /// `[operation][id][body_len][body][query_count][queries][key_count]
@@ -777,6 +812,14 @@ pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !
         context.visitor,
         context.user,
     });
+    if (context.dispatch.page == 0) {
+        try out.writeAll("call dispatch     none\n");
+    } else {
+        try out.print("call dispatch     page {x:0>32} order {d}\n", .{
+            context.dispatch.page,
+            context.dispatch.order,
+        });
+    }
     var reader = Reader{ .bytes = args, .pos = protocol.operation_context_size };
     const decoded = if (std.mem.eql(u8, function, "handle_render"))
         handle_render_write(out, &reader, names, registry)
@@ -1073,6 +1116,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
             .visitor = 0xabc,
             .user = 0,
             .seed = @splat(0x5e),
+            .dispatch = .{ .page = 0xd15, .order = 3 },
         },
         .operation = 7,
         .id = 0xfeed,
@@ -1087,6 +1131,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
     try call_write(output.writer(), frame[0..len], test_names, test_registry);
     try expect_has(output.items, "call function     handle_render");
     try expect_has(output.items, "call operation    7 .create_thing");
+    try expect_has(output.items, "call dispatch     page " ++ "0" ** 29 ++ "d15 order 3\n");
     try expect_has(output.items, "call body         " ++ body);
     try expect_has(output.items, "call row sets     0");
 
@@ -1190,7 +1235,7 @@ test "failures command: call records are listed with --calls, and shown by their
 
 /// A handle's answer frame, as `answer.ts` (`handleAnswerEncode`)
 /// builds one: a status, no session, one write of two parameters, no
-/// dispatch, and a page.
+/// dispatch, and a page: a list of one html item.
 fn test_handle_answer(buffer: []u8, status: []const u8, page: []const u8) []const u8 {
     var stream = std.io.fixedBufferStream(buffer);
     const writer = stream.writer();
@@ -1214,6 +1259,9 @@ fn test_handle_answer(buffer: []u8, status: []const u8, page: []const u8) []cons
     writer.writeByte(@intFromEnum(protocol.TypeTag.integer)) catch unreachable;
     writer.writeInt(i64, -3, .little) catch unreachable;
     writer.writeByte(0) catch unreachable;
+    writer.writeByte(1) catch unreachable; // One item: the page.
+    writer.writeByte(@intFromEnum(protocol.ItemKind.html)) catch unreachable;
+    writer.writeInt(u32, @intCast(page.len), .big) catch unreachable;
     writer.writeAll(page) catch unreachable;
     return stream.getWritten();
 }
@@ -1240,7 +1288,8 @@ test "failures command: an answer is decoded, and two are compared by what they 
     try expect_has(output.items, "write 1=\"INSERT INTO things (id, n) VALUES (?1, ?2)\" " ++
         "(\"pear\", -3)  .expectRows(1)\n");
     try expect_has(output.items, "dispatches=0\n");
-    try expect_has(output.items, "page=22 bytes\n");
+    try expect_has(output.items, "items=1\n");
+    try expect_has(output.items, "item 1=html 22 bytes\n");
 
     // The same answer: nothing differs.
     output.clearRetainingCapacity();

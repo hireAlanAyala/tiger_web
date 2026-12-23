@@ -223,6 +223,12 @@ pub const Cause = enum(u8) {
     /// of them applied. The build refuses the handle that can answer
     /// it (`write_before_refusal`).
     refusal_unkept = 20,
+    /// A sidecar handle's answer whose render's list holds a js or
+    /// signals item, which the server cannot deliver yet (protocol 19):
+    /// none of its writes applied. A tracked follow-up: it ends when
+    /// the server's answers carry the whole list
+    /// (`docs/plans/client-travel.md`, step 4).
+    items_undeliverable = 21,
 };
 
 /// Every cause's kind, in one place.
@@ -240,6 +246,7 @@ pub fn kind_of(cause: Cause) Kind {
         .worker_result_too_large,
         .worker_queries_too_many,
         .worker_deadline,
+        .items_undeliverable,
         => .limit,
         .answer_violation => .protocol,
         .commit_failed,

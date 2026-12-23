@@ -2,7 +2,8 @@
 //! through the real server.
 //!
 //! The server reads two answers from bytes a sidecar controls: the
-//! handle answer (status, session change, writes, dispatches, page;
+//! handle answer (status, session change, writes, dispatches, the
+//! render's list of items whose html is joined into the page;
 //! `parse_handle_answer` in `framework/sidecar_answer.zig`) and a
 //! two-trip prefetch's route result (operation, id, body, declarations;
 //! `parse_route_result`). Both are reached only through the server,
@@ -124,6 +125,7 @@ fn page_max(buffer: enum { connection, large }, datastar: bool) u32 {
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
 const datastar_event_tail = "\n\n";
 const sse = @import("framework/sse.zig");
+const json_validate = @import("framework/json_validate.zig");
 const unmapped_body = "invalid request\n";
 
 /// The write every built answer makes: one row of `login_codes`, whose
@@ -270,6 +272,31 @@ const HandleLimit = enum {
     rows_kind_unknown,
     /// A write that expects 2 rows and changes 1: it fails, rolled back.
     rows_mismatch,
+    /// Exactly `protocol.items_max` html items: taken, their join the
+    /// page (protocol 19).
+    items_at,
+    /// One item past `protocol.items_max`: a violation.
+    items_over,
+    /// An item of a kind none of `ItemKind`: a violation.
+    item_kind_unknown,
+    /// An item cut short (no header, part of one, or bytes past the
+    /// end): a violation.
+    item_cut_short,
+    /// Bytes after the last item: a violation.
+    items_trailing,
+    /// An html item holding a control byte but TAB, LF and CR: a
+    /// violation.
+    item_html_control,
+    /// An html item that is not valid UTF-8: a violation.
+    item_utf8_invalid,
+    /// A js or signals item holding `<` or a control byte: a violation.
+    item_script_byte,
+    /// A js or signals item that is not JSON of its shape: a violation.
+    item_script_json,
+    /// A valid js or signals item beside the html items: failed, the
+    /// sidecar kept, nothing applied (the server cannot deliver one
+    /// yet, `items_undeliverable`).
+    item_script_valid,
 };
 
 const RouteLimit = enum {
@@ -301,6 +328,12 @@ const HandleField = enum {
     args_len,
     count_dropped,
     byte_inserted,
+    /// The render's list: its count, an item's kind or length, or any
+    /// byte of it.
+    item_count,
+    item_kind,
+    item_len,
+    item_byte,
 };
 
 const RouteField = enum {
@@ -423,7 +456,43 @@ const HandleShape = struct {
     rows_wrong_index: ?u8 = null,
     /// The first write's rows of a kind past the kinds: a violation.
     rows_kind: u8 = 0,
+    /// The html items the page is split into (protocol 19): their join,
+    /// in order, is the page. Past `protocol.items_max`, a violation.
+    items: u8 = 0,
+    /// What is wrong with the list, when something is.
+    items_fault: ItemsFault = .none,
 };
+
+/// What is wrong with a built render's list (`HandleLimit`'s cases of
+/// items). Each but `script_valid` is a violation.
+const ItemsFault = enum {
+    none,
+    kind_unknown,
+    cut_short,
+    trailing,
+    html_control,
+    utf8_invalid,
+    /// A js or signals item added beside the html items: one with `<` or
+    /// a control byte, one that is not JSON of its shape, or a valid one.
+    script_byte,
+    script_json,
+    script_valid,
+
+    fn script(fault: ItemsFault) bool {
+        return fault == .script_byte or fault == .script_json or fault == .script_valid;
+    }
+};
+
+/// The most items a built list holds: one past the limit.
+const items_built_max = protocol.items_max + 1;
+
+/// The room a list with a fault is kept beside its page: a script item
+/// and its header, or the bytes a fault appends.
+const items_fault_room = 256;
+
+/// A built list as the server must count it: the count byte it carries
+/// and the length of its html items joined.
+const List = struct { count: u8, page_len: u32 };
 
 /// The session part of a built handle answer: none, a sign-in (as a
 /// user not zero), a sign-out, a revoke of a user of the pool, or a
@@ -462,17 +531,19 @@ const HandleRecord = struct {
     /// The dispatch count's byte: where the writes end.
     dispatch_count_at: u32,
     dispatch_count: u8,
-    page_start: u32,
+    /// The render's list: its count byte, after the dispatches, to the
+    /// end; each item's header; the items written, and the length of
+    /// the page their html joins into.
+    items_at: u32,
+    item_count: u8 = 0,
+    item_at: [items_built_max]u32 = undefined,
+    page_len: u32 = 0,
     rows: [writes_built_max]Row = undefined,
     /// The session change it carries, when it is one the server takes.
     session: App.SessionAction = .none,
     /// Each write's SQL length, and each dispatch's name length.
     write_at: [writes_built_max]u32 = undefined,
     dispatch_at: [dispatches_built_max]u32 = undefined,
-
-    fn page_len(record: *const HandleRecord) u32 {
-        return record.len - record.page_start;
-    }
 };
 
 /// Where the sections of a built route result are.
@@ -647,6 +718,8 @@ const Env = struct {
     /// browser gets it (`page_check`): each the size of a response.
     read_buf: []u8,
     expected_buf: []u8,
+    /// The page an `either` answer taken gives: its html items joined.
+    page_buf: []u8,
     request: Request,
     /// The model of `tiger_web_revoked` for the pool's users (zero for
     /// none), from the log entries the revokes made, and the newest
@@ -664,6 +737,7 @@ const Env = struct {
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     comptime_check_budgets();
+    scripts_check();
     const events_max = args.events_max orelse 2_000;
 
     const env = try allocator.create(Env);
@@ -759,6 +833,8 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     errdefer allocator.free(env.read_buf);
     env.expected_buf = try allocator.alloc(u8, 131_072);
     errdefer allocator.free(env.expected_buf);
+    env.page_buf = try allocator.alloc(u8, answer_max);
+    errdefer allocator.free(env.page_buf);
 
     const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_sidecar_answer_fuzz.{d}.{x}", .{
         std.os.linux.getpid(),
@@ -812,6 +888,7 @@ fn env_deinit(env: *Env) void {
     env.wal.deinit();
     env.storage.deinit();
     std.fs.cwd().deleteTree(env.dir_buf[0..env.dir_len]) catch {};
+    env.allocator.free(env.page_buf);
     env.allocator.free(env.expected_buf);
     env.allocator.free(env.read_buf);
     env.allocator.free(env.entry);
@@ -2065,12 +2142,14 @@ fn handle_checked(
             entry_check(env, answered, record, entry, false);
             rows_check(env, record, before, after);
             assert(after.pending == before.pending + record.dispatch_count);
-            const page = env.answer[record.page_start..record.len];
-            stdx.copy_disjoint(.exact, u8, env.saved[0..page.len], page);
-            env.request.saved_len = @intCast(page.len);
+            // The page is the list's html items joined, in order.
+            const list = env.answer[record.items_at..record.len];
+            const page_len = items_page(list, env.saved).?;
+            assert(page_len == record.page_len);
+            env.request.saved_len = page_len;
             env.request.session = record.session;
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
-            if (page.len > page_max(.connection, env.request.datastar)) {
+            if (page_len > page_max(.connection, env.request.datastar)) {
                 env.stats.pages_large += 1;
             }
             request_expect(env, .page);
@@ -2171,7 +2250,7 @@ fn entry_check(
 /// A taken answer whose sections the construction does not tell: its
 /// log entry must be its own bytes. The answer is
 ///   [status_len][status][session][user?][keep][write_count] writes
-///   [dispatch_count] dispatches page
+///   [dispatch_count] dispatches [item_count] items
 /// and the entry's body is the writes and the dispatches; where the
 /// writes end is read from the entry, which the log can always read.
 fn entry_account(answered: Answered, answer: []const u8, entry: []const u8) void {
@@ -2242,7 +2321,7 @@ fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
         assert(body.len + revocations.record_size + @sizeOf(wal_mod.EntryHeader) == entry.len);
     }
     const writes = env.answer[record.writes_start..record.dispatch_count_at];
-    const dispatches = env.answer[record.dispatch_count_at + 1 .. record.page_start];
+    const dispatches = env.answer[record.dispatch_count_at + 1 .. record.items_at];
     assert(body.len == writes.len + dispatches.len);
     assert(std.mem.eql(u8, body[0..writes.len], writes));
     assert(std.mem.eql(u8, body[writes.len..], dispatches));
@@ -2431,10 +2510,11 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
 }
 
 /// An answer the server could take or not: refused, nothing changed;
-/// taken, the page sent is the answer's last bytes, and what comes
-/// before it is the header, the writes and dispatches the log entry
-/// holds (`entry_account`, checked when it was taken), and the
-/// dispatch count; none of it cut.
+/// taken, the answer's last bytes are a list of html items alone, and
+/// the page sent is their join; what comes before the list is the
+/// header, the writes and dispatches the log entry holds
+/// (`entry_account`, checked when it was taken), and the dispatch
+/// count; none of it cut.
 fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
     const answer = env.saved[0..request.saved_len];
@@ -2456,22 +2536,59 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
         }
         return;
     }
-    // What is not page: the header, then the log entry's body
-    // and the dispatch count between its two sections. The page is
-    // what is left: its size in a Datastar response depends on its
-    // line breaks, so it is not read off the response.
+    // What is not the list: the header, then the log entry's body
+    // and the dispatch count between its two sections. The list is
+    // what is left, and it gives the page: its size in a Datastar
+    // response depends on its line breaks, so it is not read off the
+    // response.
     const header_len = answer_header_len(answer);
     const body_len = if (request.either_entry_len == 0)
         0
     else
         request.either_entry_len - @sizeOf(wal_mod.EntryHeader);
     assert(header_len + body_len + 1 <= answer.len);
-    const page_len = answer.len - header_len - body_len - 1;
+    const list = answer[header_len + body_len + 1 ..];
+    const page_len = items_page(list, env.page_buf).?;
     if (!request.datastar) assert(page_len == response.body.len);
-    const page = answer[answer.len - page_len ..];
-    page_check(env, response.body, page);
+    page_check(env, response.body, env.page_buf[0..page_len]);
     env.stats.either_accepted += 1;
     env.stats.accepted += 1;
+}
+
+/// The page a render's list gives the client, its html items joined in
+/// order into `page`, as the server must read the list (`items_read` in
+/// `sidecar_answer.zig`): the count, then each item's kind, length and
+/// bytes, nothing after the last. Null when the server must not deliver
+/// the list: one it refuses as a violation (over `items_max`, cut short,
+/// bytes after it, a kind none of `ItemKind`, html that is not UTF-8 or
+/// holds a control byte but TAB, LF and CR), or one holding a js or
+/// signals item, which fails whether or not it is valid.
+fn items_page(list: []const u8, page: []u8) ?u32 {
+    assert(page.len >= list.len);
+    if (list.len == 0) return null;
+    const count = list[0];
+    if (count > protocol.items_max) return null;
+    var pos: usize = 1;
+    var page_len: u32 = 0;
+    for (0..count) |_| {
+        if (list.len - pos < protocol.item_header_size) return null;
+        if (list[pos] != @intFromEnum(protocol.ItemKind.html)) return null;
+        const len = std.mem.readInt(u32, list[pos + 1 ..][0..4], .big);
+        pos += protocol.item_header_size;
+        if (list.len - pos < len) return null;
+        const bytes = list[pos..][0..len];
+        if (!std.unicode.utf8ValidateSlice(bytes)) return null;
+        for (bytes) |byte| {
+            const control = byte < 0x20 or byte == 0x7f;
+            if (control and byte != '\t' and byte != '\n' and byte != '\r') return null;
+        }
+        stdx.copy_disjoint(.exact, u8, page[page_len..][0..len], bytes);
+        page_len += len;
+        pos += len;
+    }
+    if (pos != list.len) return null;
+    assert(page_len + 1 + @as(usize, count) * protocol.item_header_size == list.len);
+    return page_len;
 }
 
 // =====================================================================
@@ -2525,7 +2642,22 @@ fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
         shape.status_unknown = true;
         if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
     }
+    items_settle(prng, &shape, context.datastar != null);
     return shape;
+}
+
+/// The html items a page is split into, unless the shape named them: one
+/// to four for a page; for none, none at all (a submitted operation or a
+/// cron has no render) or, for a request, up to two empty ones.
+fn items_settle(prng: *PRNG, shape: *HandleShape, browser: bool) void {
+    if (shape.items > 0) return;
+    if (shape.page_len > 0) {
+        shape.items = prng.range_inclusive(u8, 1, 4);
+    } else if (browser) {
+        shape.items = prng.int_inclusive(u8, 2);
+    }
+    assert(shape.items <= 4);
+    if (shape.page_len > 0) assert(shape.items > 0);
 }
 
 fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
@@ -2543,6 +2675,7 @@ fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
             );
         }
     }
+    items_settle(&env.prng, &shape, context.datastar != null);
     return shape;
 }
 
@@ -2613,7 +2746,10 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
             else => unreachable,
         },
         .session_revoke_read => shape.session = .revoke,
-        .page_no_browser => shape.page_len = prng.range_inclusive(u32, 1, 64),
+        .page_no_browser => {
+            shape.page_len = prng.range_inclusive(u32, 1, 64);
+            shape.items = 1;
+        },
         .keep_byte_unknown => {
             shape.status_unknown = prng.boolean();
             shape.keep = prng.range_inclusive(u8, 2, 255);
@@ -2642,13 +2778,37 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
             else
                 answer_max;
         },
+        else => handle_shape_limit_items(prng, &shape, limit),
     }
+    items_settle(prng, &shape, context.datastar != null);
+    if (shape.items_fault == .kind_unknown) shape.items = @max(shape.items, 1);
     return shape;
 }
 
-/// What the server must do with an answer built from `shape`, with a
-/// page of `page_len`: the limits, then what the request can take.
-fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Verdict {
+/// The limits of the render's list (protocol 19).
+fn handle_shape_limit_items(prng: *PRNG, shape: *HandleShape, limit: HandleLimit) void {
+    switch (limit) {
+        .items_at => shape.items = protocol.items_max,
+        .items_over => shape.items = protocol.items_max + 1,
+        .item_kind_unknown => shape.items_fault = .kind_unknown,
+        .item_cut_short => shape.items_fault = .cut_short,
+        .items_trailing => shape.items_fault = .trailing,
+        .item_html_control, .item_utf8_invalid => {
+            // A byte of the page is the fault: a page of one at least.
+            shape.page_len = prng.range_inclusive(u32, 1, 64);
+            shape.items_fault = if (limit == .item_html_control) .html_control else .utf8_invalid;
+        },
+        .item_script_byte => shape.items_fault = .script_byte,
+        .item_script_json => shape.items_fault = .script_json,
+        .item_script_valid => shape.items_fault = .script_valid,
+        else => unreachable,
+    }
+}
+
+/// What the server must do with an answer built from `shape`, with the
+/// list `list`: the limits, in the order the server reads them, then
+/// what the request can take.
+fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdict {
     switch (shape.session) {
         .none, .revoke => {},
         .sign_in, .sign_out, .revoke_sign_in => if (context.datastar == null) return .refuse,
@@ -2662,6 +2822,19 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
     }
     if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
+    // The list is read with the answer, before what it asks is weighed.
+    if (list.count > protocol.items_max) return .refuse;
+    switch (shape.items_fault) {
+        .none, .script_valid => {},
+        .kind_unknown,
+        .cut_short,
+        .trailing,
+        .html_control,
+        .utf8_invalid,
+        .script_byte,
+        .script_json,
+        => return .refuse,
+    }
     const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
     if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
         return .refuse_kept;
@@ -2670,11 +2843,15 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
     if (shape.status_unknown and shape.keep == 0 and (shape.writes > 0 or shape.dispatches > 0)) {
         return .refuse_kept;
     }
+    // A js or signals item: failed, the sidecar kept, whatever the page.
+    if (shape.items_fault == .script_valid) return .refuse_kept;
+    const page_len = list.page_len;
     if (context.datastar) |datastar| {
         if (page_len > page_max(.large, false)) return .refuse;
         if (page_len > page_max(.large, datastar)) return .refuse_kept;
-    } else if (page_len > 0) {
-        // A submitted operation's or a cron's: no browser, no render.
+    } else if (list.count > 0) {
+        // A submitted operation's or a cron's: no browser, no render,
+        // and so no item, empty or not.
         return .refuse;
     }
     if (shape.dispatches > context.dispatch_room) return .nothing_applied;
@@ -2713,7 +2890,7 @@ fn handle_build(
         .write_count = shape.writes,
         .dispatch_count_at = 0,
         .dispatch_count = shape.dispatches,
-        .page_start = 0,
+        .items_at = 0,
         .session = session,
     };
     for (0..shape.writes) |index| {
@@ -2726,13 +2903,244 @@ fn handle_build(
         record.dispatch_at[index] = encoder.len;
         dispatch_build(env, encoder);
     }
-    record.page_start = encoder.len;
-    const page_len = @min(shape.page_len, encoder.room());
-    encoder.letters(prng, page_len);
+    const list = items_build(env, encoder, shape, &record);
     if (shape.frame_full) assert(encoder.len == answer_max);
     record.len = encoder.len;
-    record.verdict = handle_verdict(context, shape, page_len);
+    record.verdict = handle_verdict(context, shape, list);
     return record;
+}
+
+/// The render's list (protocol 19): `shape.items` html items of letters
+/// whose join is the page, `shape.page_len` bytes (less what the frame
+/// has no room for), split at random; a script item among them for a
+/// script fault; then the shape's fault made.
+fn items_build(env: *Env, encoder: *Encoder, shape: HandleShape, record: *HandleRecord) List {
+    const prng = &env.prng;
+    const html_count = shape.items;
+    const script = shape.items_fault.script();
+    const count: u8 = html_count + @intFromBool(script);
+    assert(count <= items_built_max);
+    if (shape.page_len > 0) assert(html_count > 0);
+    record.items_at = encoder.len;
+    encoder.int(u8, count);
+    const headers = @as(u32, html_count) * protocol.item_header_size;
+    const reserve: u32 = if (shape.items_fault == .none) 0 else items_fault_room;
+    assert(encoder.room() >= headers + reserve);
+    const page_len = @min(shape.page_len, encoder.room() - headers - reserve);
+    if (shape.items_fault != .none) assert(page_len == shape.page_len);
+
+    const script_index: ?u8 = if (script) prng.int_inclusive(u8, html_count) else null;
+    var left = page_len;
+    var html_index: u8 = 0;
+    for (0..count) |index| {
+        record.item_at[index] = encoder.len;
+        if (script_index != null and script_index.? == index) {
+            item_script_build(prng, encoder, shape.items_fault);
+            continue;
+        }
+        const len = if (html_index + 1 == html_count)
+            left
+        else if (prng.boolean())
+            prng.int_inclusive(u32, left)
+        else
+            left / (html_count - html_index);
+        encoder.int(u8, @intFromEnum(protocol.ItemKind.html));
+        encoder.int(u32, len);
+        encoder.letters(prng, len);
+        left -= len;
+        html_index += 1;
+    }
+    assert(left == 0);
+    assert(html_index == html_count);
+    record.item_count = count;
+    record.page_len = page_len;
+    items_fault_make(prng, encoder, shape.items_fault, record);
+    return .{ .count = encoder.buf[record.items_at], .page_len = page_len };
+}
+
+/// A list's fault, made on the list written: an item's kind, one item
+/// more than there are (with none of it or part of its header) or the
+/// last item's length past the end, bytes after the last item, or a
+/// byte of an html item that is a control byte or not UTF-8.
+fn items_fault_make(
+    prng: *PRNG,
+    encoder: *Encoder,
+    fault: ItemsFault,
+    record: *const HandleRecord,
+) void {
+    const buf = encoder.buf;
+    switch (fault) {
+        .none, .script_byte, .script_json, .script_valid => {},
+        .kind_unknown => {
+            const at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)];
+            buf[at] = if (prng.boolean()) 0 else prng.range_inclusive(u8, 4, 255);
+        },
+        .cut_short => switch (prng.int_inclusive(u8, 2)) {
+            0 => buf[record.items_at] += 1,
+            1 => {
+                buf[record.items_at] += 1;
+                const part = prng.range_inclusive(u32, 1, protocol.item_header_size - 1);
+                prng.fill(buf[encoder.len..][0..part]);
+                encoder.len += part;
+            },
+            2 => if (record.item_count == 0) {
+                buf[record.items_at] += 1;
+            } else {
+                const len_at = record.item_at[record.item_count - 1] + 1;
+                const len = std.mem.readInt(u32, buf[len_at..][0..4], .big);
+                const over = prng.range_inclusive(u32, 1, 8);
+                std.mem.writeInt(u32, buf[len_at..][0..4], len + over, .big);
+            },
+            else => unreachable,
+        },
+        .trailing => {
+            const extra = prng.range_inclusive(u32, 1, 8);
+            prng.fill(buf[encoder.len..][0..extra]);
+            encoder.len += extra;
+        },
+        .html_control, .utf8_invalid => {
+            // An html item with bytes: the page has one at least.
+            assert(record.page_len > 0);
+            const first = prng.int_inclusive(u8, record.item_count - 1);
+            for (0..record.item_count) |offset| {
+                const at = record.item_at[(first + offset) % record.item_count];
+                assert(buf[at] == @intFromEnum(protocol.ItemKind.html));
+                const len = std.mem.readInt(u32, buf[at + 1 ..][0..4], .big);
+                if (len == 0) continue;
+                const byte_at = at + protocol.item_header_size + prng.int_inclusive(u32, len - 1);
+                buf[byte_at] = if (fault == .html_control)
+                    control_forbidden(prng)
+                else if (prng.boolean())
+                    // A continuation byte after a letter, or first.
+                    prng.range_inclusive(u8, 0x80, 0xbf)
+                else
+                    // Never in UTF-8.
+                    prng.range_inclusive(u8, 0xf8, 0xff);
+                return;
+            } else unreachable;
+        },
+    }
+}
+
+/// A control byte an html item may not hold: below 0x20 but TAB, LF
+/// and CR, or DEL.
+fn control_forbidden(prng: *PRNG) u8 {
+    const byte = prng.int_inclusive(u8, 0x20);
+    const forbidden = switch (byte) {
+        '\t', '\n', '\r' => 0x00,
+        0x20 => 0x7f,
+        else => byte,
+    };
+    assert(forbidden < 0x20 or forbidden == 0x7f);
+    assert(forbidden != '\t' and forbidden != '\n' and forbidden != '\r');
+    return forbidden;
+}
+
+const ScriptItem = struct { kind: protocol.ItemKind, json: []const u8 };
+
+/// A js item's values nested `depth` deep in all, the outermost object
+/// counted: at `json_validate.depth_max` valid, one more refused. The
+/// outer object is one, so `values` is `depth - 1` objects.
+fn script_nested(comptime depth: u32) []const u8 {
+    comptime {
+        assert(depth >= 2);
+        var values: []const u8 = "1";
+        for (1..depth) |_| values = "{\"a\":" ++ values ++ "}";
+        return "{\"code\":\"f(a)\",\"values\":" ++ values ++ "}";
+    }
+}
+
+/// js and signals items the server must find valid: JSON of their shape,
+/// no control byte and no `<` (written `\u003c`, as every SDK does).
+const scripts_valid = [_]ScriptItem{
+    .{ .kind = .js, .json = "{\"code\":\"x()\",\"values\":{}}" },
+    .{ .kind = .js, .json = "{\"values\":{\"n\":[1,2.5,\"s\",null]},\"code\":\"f(n)\"}" },
+    .{ .kind = .js, .json = " { \"code\" : \"a \\u003c b\" , \"values\" : { } } " },
+    .{ .kind = .js, .json = script_nested(json_validate.depth_max) },
+    .{ .kind = .signals, .json = "{\"a\":1}" },
+    .{ .kind = .signals, .json = "{}" },
+    .{ .kind = .signals, .json = "{\"a\":true,\"b\":\"\\u003cs\",\"c\":-1.5e3,\"a\":false}" },
+};
+
+/// js and signals items that are not JSON of their shape, with no
+/// control byte and no `<`.
+const scripts_invalid = [_]ScriptItem{
+    .{ .kind = .js, .json = "{\"code\":\"x()\"}" },
+    .{ .kind = .js, .json = "{\"code\":1,\"values\":{}}" },
+    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":[]}" },
+    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{},\"z\":1}" },
+    .{ .kind = .js, .json = "{\"code\":\"x\",\"code\":\"y\",\"values\":{}}" },
+    .{ .kind = .js, .json = "{\"c\\u006fde\":\"x\",\"values\":{}}" },
+    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{}" },
+    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{}} x" },
+    .{ .kind = .js, .json = script_nested(json_validate.depth_max + 1) },
+    .{ .kind = .js, .json = "" },
+    .{ .kind = .signals, .json = "{\"a\":null}" },
+    .{ .kind = .signals, .json = "{\"a\":{}}" },
+    .{ .kind = .signals, .json = "{\"a\":[1]}" },
+    .{ .kind = .signals, .json = "[1]" },
+    .{ .kind = .signals, .json = "{\"a\":1,}" },
+    .{ .kind = .signals, .json = "\"a\"" },
+    .{ .kind = .signals, .json = "{a:1}" },
+    .{ .kind = .signals, .json = "{\"a\":01}" },
+    .{ .kind = .signals, .json = "{\"a\":\"\\x\"}" },
+    .{ .kind = .signals, .json = "{\"a\":\"\\udc00\"}" },
+};
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    for (scripts_valid ++ scripts_invalid) |item| {
+        assert(item.json.len < items_fault_room - protocol.item_header_size - 1);
+        for (item.json) |byte| assert(byte >= 0x20 and byte != 0x7f and byte != '<');
+    }
+}
+
+/// The tables above against the validator the server runs, at every
+/// start: a table that says "invalid" of an item the server finds valid
+/// makes the model expect a refusal the server never gives (seed 92,
+/// a depth one short of its doc).
+fn scripts_check() void {
+    for (scripts_valid) |item| {
+        assert(json_validate.validate(item.json, script_shape(item.kind)) == null);
+    }
+    for (scripts_invalid) |item| {
+        assert(json_validate.validate(item.json, script_shape(item.kind)) != null);
+    }
+}
+
+fn script_shape(kind: protocol.ItemKind) json_validate.Shape {
+    return switch (kind) {
+        .html => unreachable,
+        .js => .js,
+        .signals => .signals,
+    };
+}
+
+/// A js or signals item, with its header: a valid one, one that is not
+/// JSON of its shape, or a valid one with `<` or a control byte put in
+/// at random (in a string, between tokens, or anywhere: refused for the
+/// byte, whether or not it leaves the JSON valid).
+fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) void {
+    const item = switch (fault) {
+        .script_valid, .script_byte => scripts_valid[prng.index(&scripts_valid)],
+        .script_json => scripts_invalid[prng.index(&scripts_invalid)],
+        else => unreachable,
+    };
+    encoder.int(u8, @intFromEnum(item.kind));
+    if (fault != .script_byte) {
+        encoder.int(u32, @intCast(item.json.len));
+        encoder.bytes(item.json);
+        return;
+    }
+    const at = prng.int_inclusive(usize, item.json.len);
+    const byte: u8 = if (prng.boolean()) '<' else switch (prng.int_inclusive(u8, 0x20)) {
+        0x20 => 0x7f,
+        else => |control| control,
+    };
+    encoder.int(u32, @intCast(item.json.len + 1));
+    encoder.bytes(item.json[0..at]);
+    encoder.int(u8, byte);
+    encoder.bytes(item.json[at..]);
 }
 
 /// The session part, `[byte]` or `[byte][user 16 LE]`; returns the
@@ -2855,13 +3263,15 @@ fn write_build(env: *Env, encoder: *Encoder, shape: HandleShape, index: u8) Row 
 }
 
 /// The code of the last write of a full frame: what is left once the
-/// dispatch count and the page are kept room for.
+/// dispatch count and the list are kept room for.
 fn frame_full_code_len(encoder: *const Encoder, shape: HandleShape, index: u8) u32 {
     _ = index;
     // Written so far of this write: SQL length, SQL, parameter count,
     // the email's tag, length and bytes; to come: the code's tag and
-    // length, then the dispatch count and the page.
-    const after = 1 + 2 + 1 + shape.page_len;
+    // length, then the dispatch count and the list: its count, each
+    // item's header, and the page.
+    const headers = @as(u32, shape.items) * protocol.item_header_size;
+    const after = 1 + 2 + 1 + 1 + headers + shape.page_len;
     assert(encoder.room() >= after);
     return encoder.room() - after;
 }
@@ -2899,6 +3309,14 @@ fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
         encoder.buf[2 + status_len] = 0;
         encoder.buf[3 + status_len] = prng.int_inclusive(u8, 1);
         encoder.buf[4 + status_len] = prng.int_inclusive(u8, 3);
+        // Now and then no writes, no dispatches, and a list that fills
+        // the rest: one the server may take.
+        const dispatch_count_at = 5 + @as(u32, status_len);
+        if (dispatch_count_at < len and prng.boolean()) {
+            encoder.buf[4 + status_len] = 0;
+            encoder.buf[dispatch_count_at] = 0;
+            items_random(prng, encoder.buf[dispatch_count_at + 1 .. len]);
+        }
     }
     encoder.len = len;
     return .{
@@ -2909,13 +3327,48 @@ fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
         .write_count = 0,
         .dispatch_count_at = 0,
         .dispatch_count = 0,
-        .page_start = len,
+        .items_at = len,
     };
 }
 
-/// A valid answer cut at one byte: before its page, refused (a header,
-/// write or dispatch cut short, or no dispatch count); in its page, the
-/// shorter page taken.
+/// A list of items that fills `list` exactly, when it can: up to four,
+/// their lengths at random, mostly html, of letters and the bytes a
+/// page may hold (TAB, LF, CR, `<`), now and then random bytes or a
+/// random kind.
+fn items_random(prng: *PRNG, list: []u8) void {
+    if (list.len == 0) return;
+    const header = protocol.item_header_size;
+    const count: u8 = @intCast(@min(prng.int_inclusive(u8, 4), (list.len - 1) / header));
+    list[0] = count;
+    var pos: usize = 1;
+    for (0..count) |index| {
+        const after = (count - index - 1) * header;
+        const room = list.len - pos - header - after;
+        const len = if (index + 1 == count) room else prng.int_inclusive(usize, room);
+        list[pos] = if (prng.chance(PRNG.ratio(1, 8)))
+            prng.int(u8)
+        else
+            @intFromEnum(protocol.ItemKind.html);
+        std.mem.writeInt(u32, list[pos + 1 ..][0..4], @intCast(len), .big);
+        pos += header;
+        // Random bytes, as the buffer holds them, now and then.
+        if (!prng.chance(PRNG.ratio(1, 4))) {
+            for (list[pos..][0..len]) |*byte| {
+                byte.* = if (prng.chance(PRNG.ratio(1, 16)))
+                    "\t\n\r<"[prng.int_inclusive(u8, 3)]
+                else
+                    'a' + prng.int_inclusive(u8, 25);
+            }
+        }
+        pos += len;
+    }
+    // A count of none leaves the rest: bytes after the list.
+    if (count > 0) assert(pos == list.len);
+}
+
+/// A valid answer cut at one byte: refused wherever it is cut (a header,
+/// write or dispatch cut short, no dispatch count or item count, or an
+/// item cut short: the list runs to the answer's end).
 fn handle_truncate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRecord {
     const prng = &env.prng;
     const shape = handle_shape_valid(env, context);
@@ -2928,18 +3381,17 @@ fn handle_truncate(env: *Env, encoder: *Encoder, context: HandleContext) HandleR
         record.write_count_at + 1,
         record.writes_start,
         record.dispatch_count_at,
-        record.page_start,
+        record.items_at,
+        record.items_at + 1,
+        if (record.item_count > 0) record.item_at[record.item_count - 1] else record.items_at,
     };
     const cut = if (prng.boolean())
         prng.int_inclusive(u32, record.len - 1)
     else
         @min(record.len - 1, edges[prng.index(&edges)] +| prng.int_inclusive(u32, 2) -| 1);
+    assert(cut < record.len);
     record.len = cut;
-    if (cut < record.page_start) {
-        record.verdict = .refuse;
-    } else {
-        record.verdict = handle_verdict(context, shape, cut - record.page_start);
-    }
+    record.verdict = .refuse;
     return record;
 }
 
@@ -2959,6 +3411,8 @@ fn handle_mutate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRec
     if (writes_fields and record.write_count == 0) field = .write_count;
     const dispatch_fields = field == .name_len or field == .args_len;
     if (dispatch_fields and record.dispatch_count == 0) field = .dispatch_count;
+    const item_fields = field == .item_kind or field == .item_len;
+    if (item_fields and record.item_count == 0) field = .item_count;
     record.verdict = handle_field_mutate(env, encoder, context, &record, field);
     record.len = encoder.len;
     return record;
@@ -3021,7 +3475,56 @@ fn handle_field_mutate(
             std.mem.writeInt(u16, buf[len_at..][0..2], value, .big);
             return if (value == actual) record.verdict else .either;
         },
+        .item_count, .item_kind, .item_len, .item_byte => {
+            return handle_items_mutate(env, encoder, record, field);
+        },
         else => return handle_dispatch_mutate(env, encoder, context, record, field),
+    }
+}
+
+/// The render's list of a valid answer, html items of letters, changed.
+/// Its count changed, the list is refused: fewer items leave bytes after
+/// the last, more are cut short. An item's kind changed to any other is
+/// refused: none of `ItemKind`, or js or signals that are letters, not
+/// JSON. Its length or any byte changed: the server's to choose.
+fn handle_items_mutate(
+    env: *Env,
+    encoder: *Encoder,
+    record: *HandleRecord,
+    field: HandleField,
+) Verdict {
+    const prng = &env.prng;
+    const buf = encoder.buf;
+    const len = record.len;
+    assert(record.items_at < len);
+    switch (field) {
+        .item_count => {
+            const actual = buf[record.items_at];
+            assert(actual == record.item_count);
+            buf[record.items_at] = value_mutate(prng, actual, u8, 255);
+            return if (buf[record.items_at] == actual) record.verdict else .refuse;
+        },
+        .item_kind => {
+            const at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)];
+            assert(buf[at] == @intFromEnum(protocol.ItemKind.html));
+            buf[at] = prng.int(u8);
+            if (buf[at] == @intFromEnum(protocol.ItemKind.html)) return record.verdict;
+            return .refuse;
+        },
+        .item_len => {
+            const len_at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)] + 1;
+            const actual = std.mem.readInt(u32, buf[len_at..][0..4], .big);
+            const value = value_mutate(prng, actual, u32, len - len_at);
+            std.mem.writeInt(u32, buf[len_at..][0..4], value, .big);
+            return if (value == actual) record.verdict else .either;
+        },
+        .item_byte => {
+            const at = prng.range_inclusive(u32, record.items_at, len - 1);
+            const actual = buf[at];
+            buf[at] = prng.int(u8);
+            return if (buf[at] == actual) record.verdict else .either;
+        },
+        else => unreachable,
     }
 }
 
@@ -3077,7 +3580,8 @@ fn handle_dispatch_mutate(
                 record.write_count_at + 1,
                 record.writes_start,
                 record.dispatch_count_at,
-                record.page_start,
+                record.items_at,
+                record.items_at + 1,
             };
             const at = edges[prng.index(&edges)];
             stdx.copy_right(.inexact, u8, buf[at + 1 .. len + 1], buf[at..len]);

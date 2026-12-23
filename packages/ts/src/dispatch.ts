@@ -31,6 +31,7 @@ import {
   type SessionAnswer, Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
+import { renderItems, type RenderItem } from "./items.ts";
 import {
   ResultFlag, failure_text_max, frame_max, body_max_default, operation_context_size,
 } from "./protocol_generated.ts";
@@ -477,15 +478,20 @@ const _emptyParams: Record<string, string> = {};
 // each CALL's seed before any phase runs (random.ts).
 const _random = new HandlerRandom();
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, data: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
   write: ctxWrite,
 };
 const _writeDb = { execute: dbExecute };
 
+// A render that is not run has no items.
+const _noItems: readonly RenderItem[] = Object.freeze([]);
+
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, status: "", data: {},
+  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  status: "", data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
 };
@@ -512,6 +518,7 @@ function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uin
     _random.seedSet(read.seed);
     const context: RequestContext = {
       now: read.now, visitor: read.visitor, user: read.user, random: _random,
+      dispatch: read.dispatch,
     };
     const rest = args.subarray(operation_context_size);
     switch (funcIndex) {
@@ -656,6 +663,7 @@ function prefetchResult(
     visitor: context.visitor,
     user: context.user,
     random: context.random,
+    dispatch: context.dispatch,
   };
   let captured: PrefetchCapture;
   try {
@@ -847,7 +855,7 @@ function dispatchHandleRender(
 
   const ctx = _handleCtx;
   ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.data = body;
-  ctx.visitor = context.visitor; ctx.user = context.user;
+  ctx.visitor = context.visitor; ctx.user = context.user; ctx.dispatch = context.dispatch;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run and a submitted operation have no visitor: no page.
   return handleRender(requestId, opName, entry, ctx, browser, startTime, t0);
@@ -916,7 +924,7 @@ function dispatchSubmittedPrefetch(
   assert(typeof prefetch === "function", `${opName} has a prefetch`);
   const prefetchCtx = {
     operation: opName, id, data: body,
-    now: context.now, visitor: null, user: null, random: context.random,
+    now: context.now, visitor: null, user: null, random: context.random, dispatch: null,
   };
   let captured: PrefetchCapture;
   try {
@@ -992,41 +1000,43 @@ function handleRender(
   }
   const t2 = _budgetProfileEnabled ? performance.now() : 0;
 
-  // Render phase — reuse pre-allocated ctx.
-  let html = "";
+  // Render phase — reuse pre-allocated ctx. A render that is not run
+  // (a cron's, a submitted operation's) has no items.
+  let items: readonly RenderItem[] = _noItems;
   if (render) {
     // A request's: it has a render (`registryCheck`).
     const renderFn = entry.render;
     assert(typeof renderFn === "function", `${opName} has a render`);
     const rc = _renderCtx;
     rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
-    rc.visitor = ctx.visitor; rc.user = ctx.user;
+    rc.visitor = ctx.visitor; rc.user = ctx.user; rc.dispatch = ctx.dispatch;
     rc.data = body; rc.prefetched = prefetched;
-    let page: unknown;
+    let returned: unknown;
     try {
-      page = phaseRun("render", renderFn, rc);
+      returned = phaseRun("render", renderFn, rc);
     } catch (e: any) {
       throw phaseError("render", opName, e);
     }
-    if (thenable(page)) {
-      settleIgnored(page);
+    if (thenable(returned)) {
+      settleIgnored(returned);
       throw phaseError("render", opName, `render returned a promise; ${notAsync}`);
     }
-    // A page is text. Anything else would be made into some: an object
-    // as "[object Object]", undefined as an empty page. Refused as a
-    // promise is: the request fails, nothing it wrote is sent.
-    if (typeof page !== "string") {
-      throw phaseError("render", opName,
-        `render returned ${page === null ? "null" : typeof page}; a render returns the page, a string`);
+    // The page, a string, or a list of html, js and signals (items.ts).
+    // Anything else would be made into some: an object as "[object
+    // Object]", undefined as an empty page. Refused as a promise is:
+    // the request fails, nothing it wrote is sent.
+    try {
+      items = renderItems(returned);
+    } catch (e: any) {
+      throw phaseError("render", opName, e);
     }
-    html = page;
   }
   const t3 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Build RESULT directly into pre-allocated buffer.
   // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1]
   //   [user:16, sign in only][keep:1][write_count:1][writes...][dispatch_count:1]
-  //   [dispatches...][html]
+  //   [dispatches...][item_count:1][items: kind:1, len:4 BE, bytes]
   // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
   // A page that does not fit what the writes and dispatches leave
   // throws: the request fails, and none of its writes is applied.
@@ -1035,7 +1045,7 @@ function handleRender(
   _resultBuf[9] = 0x00; // success flag
   const rpos = handleAnswerEncode(
     _resultBuf, _resultDv, 10, opName, status, session, keep, _writes, scope.dispatches,
-    html,
+    items,
   );
 
   // Handler timing warning — alerts developer to slow handlers that

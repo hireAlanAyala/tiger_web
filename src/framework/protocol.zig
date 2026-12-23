@@ -31,6 +31,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const handler_random = @import("handler_random.zig");
+const http = @import("http.zig");
 
 // =====================================================================
 // Constants
@@ -568,7 +569,15 @@ pub const CallTag = enum(u8) {
 /// write's `RowsKind` and count (`rows_expectation_size`), which the
 /// server compares with SQLite's count of the rows the statement
 /// changed (`.expectRows`).
-pub const protocol_version: u16 = 18;
+/// Version 19 is a render's list: after the dispatches, the items a
+/// render returned (`ItemKind`: html, js, signals), each with its kind
+/// and length, at most `items_max`, nothing after the last; no longer
+/// "every remaining byte is the page" (`sidecar_answer.zig`, `items_read`).
+/// Version 20 is the order of dispatch: the operation's context ends
+/// with the page and order a call's `Kissly-Request` header states
+/// (`http.Dispatch`), 20 bytes, zero when there is none
+/// (`operation_context_size`, 92).
+pub const protocol_version: u16 = 20;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -1049,7 +1058,8 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// whether it takes one round trip or two and however long it waits
 /// for the mutation turn:
 ///
-///   [now_ms: u64 BE][visitor: u128 LE][user: u128 LE]
+///   [now_ms: u64 BE][visitor: u128 LE][user: u128 LE][seed: 32]
+///   [dispatch_page: u128 LE][dispatch_order: u32 BE]
 ///
 /// `now_ms`, the operation's time: what the handler's phases are given
 /// as `now`, milliseconds since the Unix epoch, as `Date.now()` returns
@@ -1083,8 +1093,20 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// is. A recorded CALL holds it, so a kept input reproduces the values
 /// drawn from it.
 ///
-/// Why 72 bytes and fixed: every CALL of an operation carries the same
-/// four values, so one writer and one reader serve them all, and the
+/// `dispatch`, the order of dispatch (protocol 20): the page and order a
+/// call from the browser's engine states in its `Kissly-Request` header
+/// (`http.Dispatch`), the page 16 bytes little-endian as an id, the
+/// order 4 bytes big-endian as a length. Zero both for a request
+/// without the header (a navigation, a form), for a submitted operation
+/// and a cron's run, which have no browser, and for a live page
+/// rendered again, which no call asked for (`Server.operation_context`).
+/// Both zero or neither; with no visitor, both zero. Otherwise the CALL
+/// is refused, as a time of zero is. The SDK gives it as `ctx.dispatch`,
+/// null when zero. It is in the CALL, so a recorded CALL replays with
+/// it; it is not in the log.
+///
+/// Why 92 bytes and fixed (72 before protocol 20): every CALL of an operation carries the same
+/// values, so one writer and one reader serve them all, and the
 /// rest of each CALL's args starts at the same offset. The ids are
 /// sent whole and not as the cookie: the sidecar never sees the
 /// cookie's bytes or its signature, only who it names. 64 bytes more
@@ -1094,7 +1116,7 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// A worker's own CALL (the worker region) does not carry it: a worker
 /// function is not a phase of an operation, and reads the real clock
 /// and the platform's randomness.
-pub const operation_context_size = 8 + 16 + 16 + handler_random.seed_size;
+pub const operation_context_size = 8 + 16 + 16 + handler_random.seed_size + 16 + 4;
 
 /// What the operation's context says. Named fields: the two ids are
 /// integers a caller could swap.
@@ -1103,10 +1125,12 @@ pub const OperationContext = struct {
     visitor: u128,
     user: u128,
     seed: handler_random.Seed,
+    dispatch: http.Dispatch,
 };
 
 comptime {
-    assert(operation_context_size == 72);
+    assert(operation_context_size == 92);
+    assert(handler_random.seed_size == 32);
 }
 
 /// Write the operation's context at the start of a CALL's args.
@@ -1116,17 +1140,24 @@ pub fn operation_context_write(buf: []u8, context: *const OperationContext) usiz
     assert(buf.len >= operation_context_size);
     // A user only with a visitor: who is signed in is on some browser.
     if (context.visitor == 0) assert(context.user == 0);
+    assert(context.dispatch.valid());
+    // An order of dispatch only with a browser: a call is a page's.
+    if (context.visitor == 0) assert(context.dispatch.page == 0);
     std.mem.writeInt(u64, buf[0..8], @intCast(context.now_ms), .big);
     std.mem.writeInt(u128, buf[8..24], context.visitor, .little);
     std.mem.writeInt(u128, buf[24..40], context.user, .little);
     buf[40..72].* = context.seed;
+    std.mem.writeInt(u128, buf[72..88], context.dispatch.page, .little);
+    std.mem.writeInt(u32, buf[88..92], context.dispatch.order, .big);
     return operation_context_size;
 }
 
 /// The operation's context at the start of a CALL's args, or null when
 /// the args are too short to hold one or it is not one
 /// `operation_context_write` writes: a time of zero or past
-/// `maxInt(i64)`, a user with no visitor, or a seed of zeros.
+/// `maxInt(i64)`, a user with no visitor, a seed of zeros, a page of
+/// dispatch with no order or an order with no page, or an order of
+/// dispatch with no visitor.
 pub fn operation_context_read(args: []const u8) ?OperationContext {
     if (args.len < operation_context_size) return null;
     const now_ms = std.mem.readInt(u64, args[0..8], .big);
@@ -1137,9 +1168,15 @@ pub fn operation_context_read(args: []const u8) ?OperationContext {
         .visitor = std.mem.readInt(u128, args[8..24], .little),
         .user = std.mem.readInt(u128, args[24..40], .little),
         .seed = args[40..72].*,
+        .dispatch = .{
+            .page = std.mem.readInt(u128, args[72..88], .little),
+            .order = std.mem.readInt(u32, args[88..92], .big),
+        },
     };
     if (context.visitor == 0 and context.user != 0) return null;
     if (std.mem.allEqual(u8, &context.seed, 0)) return null;
+    if (!context.dispatch.valid()) return null;
+    if (context.visitor == 0 and context.dispatch.page != 0) return null;
     return context;
 }
 
@@ -1152,13 +1189,20 @@ test "operation context: written and read back; what is not one is refused" {
             .visitor = 9,
             .user = 0,
             .seed = seed,
+            .dispatch = .{ .page = 0xabc, .order = std.math.maxInt(u32) },
         };
-        try std.testing.expectEqual(@as(usize, 72), operation_context_write(&buf, &context));
+        try std.testing.expectEqual(@as(usize, 92), operation_context_write(&buf, &context));
         try std.testing.expectEqual(@as(?OperationContext, context), operation_context_read(&buf));
     }
     // A submitted operation or a cron's run: no visitor, no user, and
     // a seed of its own.
-    const none: OperationContext = .{ .now_ms = 5, .visitor = 0, .user = 0, .seed = seed };
+    const none: OperationContext = .{
+        .now_ms = 5,
+        .visitor = 0,
+        .user = 0,
+        .seed = seed,
+        .dispatch = http.Dispatch.none,
+    };
     _ = operation_context_write(&buf, &none);
     try std.testing.expectEqual(@as(?OperationContext, none), operation_context_read(&buf));
 
@@ -1171,13 +1215,31 @@ test "operation context: written and read back; what is not one is refused" {
         .visitor = 0x11,
         .user = 0x22,
         .seed = seed_counting,
+        .dispatch = .{ .page = 0x33, .order = 0x0102_0304 },
     });
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, buf[0..8]);
     try std.testing.expectEqualSlices(u8, &(.{0x11} ++ .{0} ** 15), buf[8..24]);
     try std.testing.expectEqualSlices(u8, &(.{0x22} ++ .{0} ** 15), buf[24..40]);
     try std.testing.expectEqualSlices(u8, &seed_counting, buf[40..72]);
+    try std.testing.expectEqualSlices(u8, &(.{0x33} ++ .{0} ** 15), buf[72..88]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, buf[88..92]);
 
-    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(buf[0..71]));
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(buf[0..91]));
+    // A page of dispatch with no order, and an order with no page.
+    var half = buf;
+    @memset(half[88..92], 0);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&half));
+    half = buf;
+    @memset(half[72..88], 0);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&half));
+    @memset(half[88..92], 0);
+    try std.testing.expect(operation_context_read(&half) != null);
+    // An order of dispatch with no visitor: no browser called.
+    var no_browser = buf;
+    @memset(no_browser[8..40], 0);
+    try std.testing.expectEqual(@as(?OperationContext, null), operation_context_read(&no_browser));
+    @memset(no_browser[72..92], 0);
+    try std.testing.expect(operation_context_read(&no_browser) != null);
     // A seed of zeros: no operation's.
     var unseeded = buf;
     @memset(unseeded[40..72], 0);
@@ -1732,6 +1794,18 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     }
     w.writeAll("},\n") catch unreachable;
 
+    // The kind of an item of a render's list (protocol 19).
+    w.writeAll("  \"item_kinds\": {") catch unreachable;
+    {
+        var first = true;
+        inline for (@typeInfo(ItemKind).@"enum".fields) |f| {
+            if (!first) w.writeAll(",") catch unreachable;
+            first = false;
+            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
+        }
+    }
+    w.writeAll("},\n") catch unreachable;
+
     // Constants.
     w.writeAll("  \"constants\": {") catch unreachable;
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
@@ -1756,7 +1830,10 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"operation_context_size\":{d}," ++
         // The most worker processes, and the most bytes of the body a
         // failure operation is given (`{worker, ended, data}`).
-        "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}", .{
+        "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}," ++
+        // The most items of a render's list, and how deep the JSON of a
+        // js or signals item may nest.
+        "\"items_max\":{d},\"json_depth_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1778,6 +1855,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         operation_context_size,
         worker_processes_max,
         worker_failure_body_max,
+        items_max,
+        @import("json_validate.zig").depth_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
@@ -2108,12 +2187,16 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         // The seed: bytes 0x41..0x60.
         var seed: handler_random.Seed = undefined;
         for (&seed, 0..) |*byte, i| byte.* = @intCast(i + 0x41);
+        // The order of dispatch: page LE bytes 0x61..0x70, order 0x71727374.
+        var page: u128 = 0;
+        for (0..16) |i| page |= @as(u128, i + 0x61) << @intCast(8 * i);
         const len = HandleRender.build_frame(buf, 2, &.{
             .context = .{
                 .now_ms = 1_765_000_000_123,
                 .visitor = visitor,
                 .user = user,
                 .seed = seed,
+                .dispatch = .{ .page = page, .order = 0x7172_7374 },
             },
             .operation = 0x0114,
             .id = id,
@@ -2269,7 +2352,13 @@ test "submitted_prefetch args: the layout, the context read back, the most" {
     var buffer: [sidecar_dispatch.submitted_prefetch_args_max(body_max)]u8 = undefined;
     const body = "{\"worker\":\"charge\",\"ended\":\"threw\",\"data\":{}}";
     const args_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
-        .context = .{ .now_ms = 1_765_000_000_123, .visitor = 0, .user = 0, .seed = seed },
+        .context = .{
+            .now_ms = 1_765_000_000_123,
+            .visitor = 0,
+            .user = 0,
+            .seed = seed,
+            .dispatch = http.Dispatch.none,
+        },
         .operation = 0x0114,
         .id = 0x0102,
         .body = body,
@@ -2300,7 +2389,13 @@ test "submitted_prefetch args: the layout, the context read back, the most" {
     // The longest body fills the args to their most.
     const body_longest: [body_max]u8 = .{'a'} ** body_max;
     const longest_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
-        .context = .{ .now_ms = 1, .visitor = 0, .user = 0, .seed = seed },
+        .context = .{
+            .now_ms = 1,
+            .visitor = 0,
+            .user = 0,
+            .seed = seed,
+            .dispatch = http.Dispatch.none,
+        },
         .operation = 1,
         .id = 0,
         .body = &body_longest,
@@ -2405,6 +2500,48 @@ pub const SessionByte = enum(u8) {
 
 pub const session_user_size = 16;
 
+/// What one item of a render's list is (protocol 19), its first byte
+/// on the wire. The values start at 1 so that a zeroed byte is none.
+/// - `html`: markup, as the render wrote it; valid UTF-8 with no control
+///   byte but TAB, LF and CR.
+/// - `js`: one line of JSON, `{"code":"...","values":{...}}`: the code
+///   the developer wrote and the values beside it.
+/// - `signals`: one line of JSON, an object of names to a boolean, a
+///   number or a string.
+/// A `js` or `signals` item holds no control byte at all and no `<`:
+/// a line break would end its line in an event, a `<` the inert script
+/// it is folded into in a document. Every SDK writes `<` as `\u003c`.
+/// Their JSON is checked by `json_validate.zig`, nested at most
+/// `json_validate.depth_max` deep.
+pub const ItemKind = enum(u8) {
+    html = 1,
+    js = 2,
+    signals = 3,
+};
+
+/// The most items of a render's list (`ItemKind`), the count byte
+/// after a handle answer's dispatches.
+///
+/// What it bounds: the server's loops over a list (`items_read` in
+/// `sidecar_answer.zig`) and, later, the browser engine's.
+/// Why 16: a render sends a picture, an instruction or two and a few
+/// values; the 33 features written against the design never needed
+/// more than three (`docs/plans/client-travel.md`, section 1).
+/// What an excess gets: the SDK refuses the list where it is encoded,
+/// naming the render (`answer.ts`, `itemsEncode`), failing the request;
+/// the server refuses an answer with more whole, as a violation,
+/// nothing of it applied.
+/// Who checks: the SDK at the render, the server when it reads the RESULT.
+pub const items_max = 16;
+
+/// The bytes before an item's own: its kind and its length (u32 BE).
+pub const item_header_size = 1 + 4;
+
+comptime {
+    assert(items_max <= std.math.maxInt(u8));
+    assert(item_header_size == 5);
+}
+
 /// What a write of a handle answer says of the rows it changes
 /// (`.expectRows`), checked against SQLite's count of the rows the
 /// statement changed, in the transaction (`storage.zig`,
@@ -2426,15 +2563,33 @@ pub const rows_expectation_size = 1 + 4;
 //   [user: 16 LE, when the session byte names one (`names_user`)]
 //   [keep: u8, 0 or 1][write_count: u8]
 //   [rows: write_count x (kind: u8 `RowsKind`, rows: u32 BE)][writes...]
+//   [dispatch_count: u8][dispatches...]
+//   [item_count: u8, 0 .. items_max] then per item
+//   [kind: u8 `ItemKind`][len: u32 BE][bytes]; nothing after the last.
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
 // status_len(2) + session(1) + keep(1) + write_count(1) +
-// dispatch_count(1) minimum (empty status, no session change).
-pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1;
+// dispatch_count(1) + item_count(1) minimum (empty status, no session
+// change, no items).
+pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1 + 1;
 
 comptime {
-    assert(handle_result_min_size == 6);
+    assert(handle_result_min_size == 7);
+}
+
+/// Write a render's list of one html item, `page`, at the start of
+/// `buf`: `[item_count: 1][kind: html][len: u32 BE][page]`; for tests
+/// and simulations that answer as a sidecar whose render returned a
+/// string. Returns the bytes written.
+pub fn items_write_page(buf: []u8, page: []const u8) usize {
+    assert(page.len <= std.math.maxInt(u32));
+    assert(buf.len >= 1 + item_header_size + page.len);
+    buf[0] = 1;
+    buf[1] = @intFromEnum(ItemKind.html);
+    std.mem.writeInt(u32, buf[2..6], @intCast(page.len), .big);
+    stdx.copy_disjoint(.exact, u8, buf[6..][0..page.len], page);
+    return 1 + item_header_size + page.len;
 }
 
 // =====================================================================

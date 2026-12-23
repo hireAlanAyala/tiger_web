@@ -159,6 +159,7 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
             .visitor = visitor,
             .user = if (prng.boolean()) 0 else prng.range_inclusive(u128, 1, std.math.maxInt(u128)),
             .seed = seed,
+            .dispatch = dispatch_random(prng),
         },
         .operation = null,
         .id = 0,
@@ -201,6 +202,7 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
             if (browserless) {
                 call.context.visitor = 0;
                 call.context.user = 0;
+                call.context.dispatch = http.Dispatch.none;
                 call.body = try body_random(arena, prng, Project.body_max);
             } else if (prng.boolean()) {
                 const params = try arena.alloc([]const protocol.Value, keys.len);
@@ -233,10 +235,21 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
             call.id = prng.int(u128);
             call.context.visitor = 0;
             call.context.user = 0;
+            call.context.dispatch = http.Dispatch.none;
             call.body = try body_random(arena, prng, Project.body_max);
         },
     }
     return call;
+}
+
+/// A request's order of dispatch: none half the time, else a page and
+/// an order, now and then at their ends.
+fn dispatch_random(prng: *PRNG) http.Dispatch {
+    if (prng.boolean()) return http.Dispatch.none;
+    return .{
+        .page = if (prng.boolean()) 1 else prng.range_inclusive(u128, 1, std.math.maxInt(u128)),
+        .order = if (prng.boolean()) std.math.maxInt(u32) else prng.range_inclusive(u32, 1, 9),
+    };
 }
 
 fn method_random(prng: *PRNG) http.Method {

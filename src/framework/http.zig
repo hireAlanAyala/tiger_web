@@ -20,6 +20,48 @@ pub const body_max = 4096;
 pub const body_max_floor = 1024;
 pub const body_max_ceiling = std.math.maxInt(u16);
 
+/// The order of dispatch a call from the browser's engine states, in
+/// its `Kissly-Request` header (protocol 20): the page that called (a
+/// random id the engine gives each page it loads, never zero) and the
+/// call's place among that page's calls, counted from 1. Both zero
+/// when there is none: a navigation, a form, a request of any other
+/// client, and a request whose header states order 0 (the engine's own
+/// stream of a page and each reopening of it: not calls,
+/// `docs/plans/client-travel.md` section 5); and for what no browser
+/// asked, a worker's submitted operation, a cron's run and a live page
+/// rendered again (`Server.operation_context`).
+///
+/// The server only carries it: every CALL of the operation gives it to
+/// the handlers as `ctx.dispatch` (`protocol.OperationContext`), and it
+/// is not logged. What the engine does with it is
+/// `docs/plans/client-travel.md`'s.
+pub const Dispatch = struct {
+    page: u128,
+    order: u32,
+
+    pub const none: Dispatch = .{ .page = 0, .order = 0 };
+
+    /// Zero both or neither.
+    pub fn valid(dispatch: Dispatch) bool {
+        return (dispatch.page == 0) == (dispatch.order == 0);
+    }
+};
+
+/// The header that carries a call's `Dispatch`: `<page> <order>`, the
+/// page as 32 lowercase hexadecimal digits, never all zeros, the order
+/// in decimal from 1 to `maxInt(u32)` with no leading zero, one space
+/// between. The order `0`, that one digit alone, is the engine's
+/// request that is not a call (its page's stream, a reopening of it):
+/// accepted, and `Dispatch.none`. Anything else, and the header sent
+/// twice, makes the request invalid HTTP: the engine writes it one way,
+/// so another is no request of the engine's.
+pub const dispatch_header_name = "Kissly-Request";
+
+comptime {
+    // Read beside Content-Length and Sec-Fetch-Site (`parse_request`).
+    assert(dispatch_header_name.len == 14);
+}
+
 /// A connection's receive buffer: a request's headers and its body, held
 /// whole at once.
 pub fn recv_buf_size(comptime request_body_max: u32) u32 {
@@ -96,6 +138,9 @@ pub const ParseResult = union(enum) {
         identity_cookie: ?[]const u8,
         /// Whether the client sent Datastar-Request: true.
         is_datastar_request: bool,
+        /// The order of dispatch its `Kissly-Request` header states, or
+        /// `Dispatch.none` without one (`dispatch_parse`).
+        dispatch: Dispatch,
         /// The headers that say where a request comes from, for the
         /// cross-site refusal (`cross_site.zig`).
         cross_site: CrossSiteHeaders,
@@ -191,6 +236,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     var content_length_value: ?[]const u8 = null;
     var identity_cookie_found: HeaderValue = .absent;
     var datastar_value: ?[]const u8 = null;
+    var dispatch_value: HeaderValue = .absent;
     var cross_site: CrossSiteHeaders = .{
         .sec_fetch_site = .absent,
         .origin = .absent,
@@ -237,6 +283,8 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                         content_length_value = val;
                     } else if (ascii_eql_ignore_case(hdr_name, "Sec-Fetch-Site")) {
                         cross_site.sec_fetch_site.add(std.mem.trim(u8, val, " \t"));
+                    } else if (ascii_eql_ignore_case(hdr_name, dispatch_header_name)) {
+                        dispatch_value.add(std.mem.trim(u8, val, " \t"));
                     }
                 },
                 16 => {
@@ -247,6 +295,13 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
             }
         }
     }
+
+    const dispatch: Dispatch = switch (dispatch_value) {
+        .absent => Dispatch.none,
+        .one => |value| dispatch_parse(value) orelse return .invalid,
+        .repeated => return .invalid,
+    };
+    assert(dispatch.valid());
 
     // Determine keep_alive based on HTTP version and Connection header.
     const keep_alive = blk: {
@@ -307,8 +362,48 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .http_1_0 = is_http10,
         .identity_cookie = identity_cookie,
         .is_datastar_request = is_datastar_request,
+        .dispatch = dispatch,
         .cross_site = cross_site,
     } };
+}
+
+/// The `Kissly-Request` header's value, its spaces and tabs around it
+/// trimmed, as a `Dispatch`; null when it is not exactly
+/// `<32 lowercase hex digits> <order>` (`dispatch_header_name`), the
+/// page zero, or the order past `maxInt(u32)` or written with a
+/// leading zero. The order `0` alone is a request that is not a call:
+/// `Dispatch.none`, whatever its page. Bounded by the value's length,
+/// at most a header's.
+pub fn dispatch_parse(value: []const u8) ?Dispatch {
+    const page_digits = 32;
+    // The page, a space, and an order of 1 to 10 digits.
+    if (value.len < page_digits + 2) return null;
+    if (value.len > page_digits + 1 + 10) return null;
+    if (value[page_digits] != ' ') return null;
+    var page: u128 = 0;
+    for (value[0..page_digits]) |digit| {
+        const nibble: u128 = switch (digit) {
+            '0'...'9' => digit - '0',
+            'a'...'f' => digit - 'a' + 10,
+            else => return null,
+        };
+        page = (page << 4) | nibble;
+    }
+    if (page == 0) return null;
+    const order_digits = value[page_digits + 1 ..];
+    assert(order_digits.len >= 1);
+    assert(order_digits.len <= 10);
+    // The engine's stream and its reopenings: not calls.
+    if (std.mem.eql(u8, order_digits, "0")) return Dispatch.none;
+    if (order_digits[0] == '0') return null;
+    var order: u64 = 0;
+    for (order_digits) |digit| {
+        if (digit < '0' or digit > '9') return null;
+        order = order * 10 + (digit - '0');
+    }
+    if (order > std.math.maxInt(u32)) return null;
+    assert(order > 0);
+    return .{ .page = page, .order = @intCast(order) };
 }
 
 /// Read one Cookie header's pairs (`name=value; name=value`) into
@@ -559,6 +654,63 @@ test "Connection header case-insensitive" {
     const result = parse_request(req, body_max);
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == false);
+}
+
+test "Kissly-Request: the order of dispatch, or the request is invalid" {
+    const page_hex = "0123456789abcdef0123456789abcdef";
+    const page: u128 = 0x0123456789abcdef0123456789abcdef;
+    const accepted = [_]struct { value: []const u8, order: u32 }{
+        .{ .value = page_hex ++ " 1", .order = 1 },
+        .{ .value = page_hex ++ " 4294967295", .order = std.math.maxInt(u32) },
+        .{ .value = page_hex ++ " 1234567890", .order = 1_234_567_890 },
+    };
+    inline for (accepted) |case| {
+        const request = "POST /a HTTP/1.1\r\nKissly-Request: " ++ case.value ++ " \t\r\n\r\n";
+        const parsed = parse_request(request, body_max).complete;
+        try std.testing.expectEqual(page, parsed.dispatch.page);
+        try std.testing.expectEqual(case.order, parsed.dispatch.order);
+    }
+    const lowest = "00000000000000000000000000000001 7";
+    try std.testing.expectEqual(@as(u128, 1), dispatch_parse(lowest).?.page);
+    // Order 0, the one digit: the engine's stream, not a call. None.
+    try std.testing.expectEqual(Dispatch.none, dispatch_parse(page_hex ++ " 0").?);
+    const stream = "GET /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 0\r\n\r\n";
+    try std.testing.expectEqual(Dispatch.none, parse_request(stream, body_max).complete.dispatch);
+
+    const refused = [_][]const u8{
+        "",
+        page_hex,
+        page_hex ++ " ",
+        page_hex ++ " 00",
+        page_hex ++ " 01",
+        page_hex ++ " 4294967296",
+        page_hex ++ " 99999999999",
+        page_hex ++ " +1",
+        page_hex ++ " -1",
+        page_hex ++ " 1 2",
+        page_hex ++ "  1",
+        page_hex ++ "\t1",
+        page_hex ++ " 1a",
+        "00000000000000000000000000000000 1",
+        "00000000000000000000000000000000 0",
+        "0123456789ABCDEF0123456789abcdef 1",
+        "0123456789abcdef0123456789abcde 1",
+        "0123456789abcdef0123456789abcdef0 1",
+        "0x23456789abcdef0123456789abcdef 1",
+        "0123456789abcdef-0123456789abcde 1",
+    };
+    for (refused) |value| {
+        try std.testing.expectEqual(@as(?Dispatch, null), dispatch_parse(value));
+    }
+    // In a request: invalid, as is the header sent twice.
+    const malformed = "GET / HTTP/1.1\r\nkissly-request: " ++ page_hex ++ " 00\r\n\r\n";
+    try std.testing.expect(parse_request(malformed, body_max) == .invalid);
+    const twice = "GET / HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 1\r\n" ++
+        "Kissly-Request: " ++ page_hex ++ " 1\r\n\r\n";
+    try std.testing.expect(parse_request(twice, body_max) == .invalid);
+    // Absent: none.
+    const absent = parse_request("GET / HTTP/1.1\r\n\r\n", body_max).complete;
+    try std.testing.expectEqual(Dispatch.none, absent.dispatch);
 }
 
 test "Datastar-Request header parsed" {

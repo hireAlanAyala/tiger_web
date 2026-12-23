@@ -204,6 +204,9 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     // The seed, as it is: bytes 0x41..0x60.
     assertEq(context.seed.length, 32, "handle_render: the seed's size");
     for (let i = 0; i < 32; i++) assertEq(context.seed[i], 0x41 + i, `handle_render: seed byte ${i}`);
+    // The order of dispatch (protocol 20): page LE bytes 0x61..0x70, order 0x71727374.
+    assertEq(context.dispatch?.page, "706f6e6d6c6b6a696867666564636261", "handle_render: the page");
+    assertEq(context.dispatch?.order, 0x71727374, "handle_render: the order");
     const rest = args.subarray(operation_context_size);
     const rdv = new DataView(rest.buffer, rest.byteOffset, rest.byteLength);
     assertEq(rdv.getUint16(0, false), 0x0114, "handle_render: operation");
@@ -217,6 +220,41 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
     passed++;
     console.log("  handle_render CALL frame: OK");
   }
+}
+
+// The order of dispatch (protocol 20): null when zero; both or neither;
+// none with no visitor.
+{
+  function context(visitor: number, page: number, order: number): Uint8Array {
+    const args = new Uint8Array(operation_context_size);
+    const dv = new DataView(args.buffer);
+    dv.setBigUint64(0, 1n, false);
+    args[8] = visitor;
+    args.fill(0x5e, 40, 72);
+    args[72] = page;
+    dv.setUint32(88, order, false);
+    return args;
+  }
+  function throwsWith(args: Uint8Array, words: string, msg: string): void {
+    try {
+      operationContextRead(args);
+    } catch (e: any) {
+      assert(String(e?.message).includes(words), `${msg}: ${e?.message}`);
+      return;
+    }
+    assert(false, `${msg}: it did not throw`);
+  }
+  assertEq(operationContextRead(context(1, 0, 0)).dispatch, null, "dispatch: none is null");
+  const stated = operationContextRead(context(1, 0xab, 0xffffffff)).dispatch;
+  assertEq(stated?.page, "000000000000000000000000000000ab", "dispatch: its page");
+  assertEq(stated?.order, 0xffffffff, "dispatch: its order");
+  assert(Object.isFrozen(stated), "dispatch: frozen");
+  assertEq(operationContextRead(context(0, 0, 0)).dispatch, null, "dispatch: no browser, none");
+  throwsWith(context(1, 0xab, 0), "both or neither", "dispatch: a page with no order");
+  throwsWith(context(1, 0, 1), "both or neither", "dispatch: an order with no page");
+  throwsWith(context(0, 0xab, 1), "with no visitor", "dispatch: with no visitor");
+  passed++;
+  console.log("  the order of dispatch in the context: OK");
 }
 
 // =====================================================================

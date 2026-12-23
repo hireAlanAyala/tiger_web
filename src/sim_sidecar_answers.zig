@@ -222,7 +222,7 @@ test "handle answer: writes of more than 64 KiB commit whole" {
 
     try std.testing.expect(answer.len - Answer.header_len(20) > std.math.maxInt(u16));
     answer.int(u8, 0); // dispatch_count
-    answer.bytes("<div>sim</div>");
+    answer.page_bytes("<div>sim</div>");
 
     h.sidecar.handle_result_data = answer.data();
     h.inject_post();
@@ -245,6 +245,8 @@ test "handle answer: more writes than the limit are refused, the limit is applie
     defer answer_over.deinit();
 
     answer_over.int(u8, 0);
+
+    answer_over.page_bytes("");
     try expect_answer_refused(
         &h,
         answer_over.data(),
@@ -257,6 +259,8 @@ test "handle answer: more writes than the limit are refused, the limit is applie
     defer answer_at.deinit();
 
     answer_at.int(u8, 0);
+
+    answer_at.page_bytes("");
     h.sidecar.handle_result_data = answer_at.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -316,6 +320,7 @@ test "handle answer: SQL over the limit is refused; SQL at the limit is applied"
 
     answer_over.write(sql_buf[0 .. protocol.sql_max + 1], &.{ email, "code" });
     answer_over.int(u8, 0);
+    answer_over.page_bytes("");
     try expect_answer_refused(
         &h,
         answer_over.data(),
@@ -328,6 +333,7 @@ test "handle answer: SQL over the limit is refused; SQL at the limit is applied"
 
     answer_at.write(sql_buf[0..protocol.sql_max], &.{ email, "code" });
     answer_at.int(u8, 0);
+    answer_at.page_bytes("");
     h.sidecar.handle_result_data = answer_at.data();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -1074,7 +1080,8 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     // Nearly all writes: four rows whose codes fill the frame but for a
     // page of 1,000 bytes. Taken, and every byte stored.
     const page_len = 1_000;
-    const writes_len = Server.handle_answer_max - Answer.header_len(4) - 1 - page_len;
+    const writes_len = Server.handle_answer_max - Answer.header_len(4) - 1 - Answer.items_size -
+        page_len;
     const per_write = writes_len / 4;
     const code_len = per_write - Answer.insert_size(4, 0);
     const last_len = writes_len - 3 * per_write - Answer.insert_size(4, 0);
@@ -1102,7 +1109,7 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     defer page.deinit();
 
     page.int(u8, 0);
-    page.page(Server.handle_answer_max - page.len);
+    page.page(Server.handle_answer_max - page.len - Answer.items_size);
     try std.testing.expectEqual(@as(usize, Server.handle_answer_max), page.len);
     try expect_answer_refused(&h, page.data(), "the page of .{s} is {d} bytes", .violation);
 }
@@ -1142,7 +1149,7 @@ test "sidecar: a cron's run that answers a page is refused as a failure of the r
     h.connect_sidecar_unsettled();
     h.sidecar.cron_operation = .purge_login_codes;
     h.sidecar.cron_page = "<p>";
-    const mark = marks.check("bytes, and has no browser");
+    const mark = marks.check("items, and has no browser");
     h.run_until(TestHarness.sidecar_disconnected);
     try mark.expect_hit();
     const purge_index = for (App.crons, 0..) |operation, index| {
