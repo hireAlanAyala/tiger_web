@@ -341,6 +341,28 @@ one), which only its author knows. Open: how a handler reads it. For
 the guide: a draft that saves by itself does not send the next until
 the last is answered.
 
+**On finding 6, the owner's earlier design (recovered 2026-12-22 from
+the architecture chat's history of 2026-04-26; written nowhere in this
+repository until now).** A claim check: data too large for an
+operation is put in storage the framework manages, and the operation
+carries a reference. As the chat recovered the owner's decisions
+(paraphrased there, not his words): no upload API and no publish API
+of its own; `pack(value)` exists, and any operation call carries
+packed data (`api.image_upload({ image })` with `image =
+api.pack(file)`, in today's spelling `operation.image_upload(id, {
+image: pack(file) })`); messages handled in a tick stay bounded; the
+handle does not read the bytes, it dispatches a worker and the render
+says "loading"; a worker reads or streams them; the browser owns a
+retry by hand. An earlier spelling, `api.publish().toLink()` and
+`ctx.payload.read()` in a worker, was replaced by `pack`. The chat's
+own suggestions at the time, not known to be approved: packing does no
+I/O and the call uploads; the bytes are durable in the store before
+the operation is acknowledged; unattached bytes end by a TTL. Not
+recovered, so open: what the reference holds, whether the browser
+sends the bytes to the store or the server takes them, the server's
+disk or an outside store, how a file is served back and who may read
+it, the failure record and replay, every limit.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
