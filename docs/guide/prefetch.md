@@ -35,9 +35,20 @@ they were given, and says what to use instead:
 | `await`, `.then(...)`, `new Promise`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask` | a [worker](workers.md) |
 
 ```
-error: src/get_order.ts:14: [render] .get_order uses `Date.now()`, which
-reads the machine's clock: use `ctx.now`, the operation's time
+error[clock_read]: a handler reads the machine's clock
+  --> src/get_order.ts:14:19
+   |
+13 |       const order = ctx.prefetched.order;
+14 |       const age = Date.now() - order.created_at;
+   |                   ^^^^^^^^^^ `Date.now()` reads the clock
+   |
+   = in: [render] .get_order
+   = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
+   = help: use the operation's time: `req.now` in a [route], `msg.now` in a [prefetch], `ctx.now` in a [handle] or [render]
 ```
+
+Every error the build can give, with an example, is in
+[What the build says when it refuses a project](build-errors.md).
 
 The build reads code: the words in a comment, a string, SQL or a
 template's text are not refused, and a template's `${...}` parts are
@@ -142,9 +153,16 @@ Nothing to read is `return {};`.
 The build refuses what it can read from the source:
 
 ```
-error: src/get_order.ts:10: [prefetch] .get_order must not be async and
-returns no promise. It declares what to read (`return { order:
-db.query(...) }`) and the server reads it: remove `async`
+error[prefetch_async]: a [prefetch] is async
+ --> src/get_order.ts:8:8
+  |
+7 | // [prefetch] .get_order
+8 | export async function prefetch(msg, db) {
+  |        ^^^^^ async
+  |
+  = in: [prefetch] .get_order
+  = why: a prefetch declares what to read and the server reads it: it runs no query itself
+  = help: remove `async` and return the queries: `return { order: db.query(...) };`
 ```
 
 What it cannot read (a helper that returns a promise, a query made on

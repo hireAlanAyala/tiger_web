@@ -60,7 +60,11 @@ tiger-web build src/
 ```
 
 Scans the handlers, writes the generated files, and compiles the server
-you ship to `tigerweb/bin/tiger-web` (optimized, assertions on).
+you ship to `tigerweb/bin/tiger-web` (optimized, assertions on). When a
+handler breaks one of the framework's rules, the build stops before it
+compiles anything and says where, why and what to write instead, once
+for each mistake: [What the build says when it refuses a
+project](build-errors.md).
 
 In `tigerweb/`:
 
