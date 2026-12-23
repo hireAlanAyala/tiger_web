@@ -394,6 +394,18 @@ pub const SimSidecar = struct {
     /// When set, the dispatch a submitted operation's handle makes
     /// (`submitted_dispatch_name`) carries these args.
     submitted_dispatch_args: ?[]const u8,
+    /// Every submitted operation's handle RESULT dispatches this many
+    /// workers (0 to 2: `worker_name`, then `worker_name_second`), each
+    /// with data of its own (`post` from `submitted_fan_out_post`, `i`
+    /// its place): a chain of workers, or a fan-out. Unlike
+    /// `submitted_dispatch_name`, kept when used: what the handle of a
+    /// project's named operation does every time it runs.
+    submitted_fan_out: u8,
+    submitted_fan_out_post: u64,
+    submitted_fan_out_args: [2][128]u8,
+    /// The answers sent under `submitted_fan_out` with two dispatches:
+    /// a count its reader takes and zeroes.
+    submitted_fan_outs: u64,
     /// When set, the handle of a worker's failure operation writes its
     /// body into `worker_failures_seen` (first of its writes, in its
     /// transaction): the failure, recorded as an application records
@@ -500,6 +512,11 @@ pub const SimSidecar = struct {
 
     const handlers_fingerprint_first: u128 = 0xf1f2_0000_0000_0000_0000_0000_0000_5100;
 
+    /// The first `post` of a fan-out's data (`submitted_fan_out`): past
+    /// any a test or fuzzer counts from 1, so that no two dispatches
+    /// name the same data.
+    pub const submitted_fan_out_post_first: u64 = 1 << 40;
+
     const RouteDecline = enum {
         never,
         /// Every CALL that asks for `route`: route_prefetch, and a
@@ -598,6 +615,10 @@ pub const SimSidecar = struct {
             .dispatch_args_override = null,
             .dispatch_args_second_override = null,
             .submitted_dispatch_args = null,
+            .submitted_fan_out = 0,
+            .submitted_fan_out_post = submitted_fan_out_post_first,
+            .submitted_fan_out_args = undefined,
+            .submitted_fan_outs = 0,
             .submitted_failure_rows = false,
             .submitted_prefetch_calls = 0,
             .submitted_prefetch_last = null,
@@ -1113,9 +1134,19 @@ pub const SimSidecar = struct {
                 self.submitted_handle_last = submitted_handle_parse(args);
                 self.submitted_handle_calls += 1;
                 if (self.submitted_silent) return;
-                const dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
+                var dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
                 self.submitted_dispatch_name = null;
-                const dispatch_args = self.submitted_dispatch_args orelse worker_dispatch_args;
+                var dispatch_args = [2][]const u8{
+                    self.submitted_dispatch_args orelse worker_dispatch_args,
+                    self.submitted_dispatch_args orelse worker_dispatch_args,
+                };
+                // A one-time dispatch (`submitted_dispatch_name`) comes
+                // first.
+                const fan_out = self.submitted_fan_out > 0 and dispatch_names[0] == null;
+                if (fan_out) self.submitted_fan_out_build(
+                    &dispatch_names,
+                    &dispatch_args,
+                );
                 var row_buf: [protocol.sql_max]u8 = undefined;
                 const failure = failure_operation_is(self.submitted_handle_last.?.operation);
                 const writes = if (self.submitted_failure_rows and failure) writes: {
@@ -1127,7 +1158,7 @@ pub const SimSidecar = struct {
                     &data_buf,
                     self.submitted_session,
                     dispatch_names,
-                    .{ dispatch_args, dispatch_args },
+                    dispatch_args,
                     writes[0],
                     writes[1],
                 );
@@ -1146,6 +1177,36 @@ pub const SimSidecar = struct {
         self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
         self.answer_last_len = response_len;
         self.calls_processed += 1;
+    }
+
+    /// The dispatches of a submitted operation's handle under
+    /// `submitted_fan_out`: each names its own data, `post` counted
+    /// from `submitted_fan_out_post_first` and `i` its place, in the
+    /// shape `worker_lifecycle_fuzz.zig` reads (`dispatch_args`).
+    fn submitted_fan_out_build(
+        self: *SimSidecar,
+        names: *[2]?[]const u8,
+        args: *[2][]const u8,
+    ) void {
+        assert(self.submitted_fan_out >= 1);
+        assert(self.submitted_fan_out <= 2);
+        assert(names[0] == null);
+        const names_fan_out = [2][]const u8{ worker_name, worker_name_second };
+        const post = self.submitted_fan_out_post;
+        self.submitted_fan_out_post += 1;
+        self.submitted_fan_outs += @intFromBool(self.submitted_fan_out == 2);
+        for (0..self.submitted_fan_out) |index| {
+            const buf = &self.submitted_fan_out_args[index];
+            const id_bytes = worker_dispatch_args[0..pd.dispatch_args_id_size];
+            stdx.copy_disjoint(.exact, u8, buf[0..id_bytes.len], id_bytes);
+            const data = std.fmt.bufPrint(
+                buf[id_bytes.len..],
+                "{{\"amount\":1299,\"post\":{d},\"i\":{d}}}",
+                .{ post, index },
+            ) catch unreachable;
+            names[index] = names_fan_out[index];
+            args[index] = buf[0 .. id_bytes.len + data.len];
+        }
     }
 
     /// submitted_prefetch args, after the context:
@@ -2414,6 +2475,24 @@ pub const TestHarness = struct {
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
         if (h.tick_observer) |observe| observe(h);
+    }
+
+    /// Keep, of the worker CALLs recorded (`worker_calls_take`), only
+    /// those of runs not over, of this server: for a fuzzer or a test
+    /// that runs more than `worker_calls_max` and counts runs itself.
+    /// The record then no longer shows I2 across a restart.
+    pub fn worker_calls_forget(h: *TestHarness) void {
+        var kept: u32 = 0;
+        for (h.worker_calls[0..h.worker_calls_count]) |call| {
+            if (call.server_generation != h.server_generation) continue;
+            const live = for (&h.server.worker_dispatch.entries) |*entry| {
+                if (entry.state != .free and entry.request_id == call.request_id) break true;
+            } else false;
+            if (!live) continue;
+            h.worker_calls[kept] = call;
+            kept += 1;
+        }
+        h.worker_calls_count = kept;
     }
 
     /// Record the worker CALLs the server sent since the last look:

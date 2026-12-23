@@ -674,7 +674,7 @@ fn observe(h: *TestHarness) void {
     // K2 has seen each. And of the worker CALLs: only those of runs not
     // over are kept.
     h.killed_count = 0;
-    worker_calls_forget(h);
+    h.worker_calls_forget();
     places_look(env);
     slots_check(env);
     pairs_check(env);
@@ -743,23 +743,6 @@ fn orphans_check(env: *const Env) void {
                 "leader it was started under was reaped", .{ process.pid, process.instance });
         }
     }
-}
-
-/// The harness records every worker CALL for its tests (I2 across their
-/// restarts), in a bounded record: only those of runs not over are kept,
-/// as `worker_lifecycle_fuzz.zig` keeps them.
-fn worker_calls_forget(h: *TestHarness) void {
-    var kept: u32 = 0;
-    for (h.worker_calls[0..h.worker_calls_count]) |call| {
-        if (call.server_generation != h.server_generation) continue;
-        const live = for (&h.server.worker_dispatch.entries) |*entry| {
-            if (entry.state != .free and entry.request_id == call.request_id) break true;
-        } else false;
-        if (!live) continue;
-        h.worker_calls[kept] = call;
-        kept += 1;
-    }
-    h.worker_calls_count = kept;
 }
 
 fn stats_print(env: *const Env) void {

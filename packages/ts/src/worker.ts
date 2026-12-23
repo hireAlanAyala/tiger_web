@@ -25,7 +25,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  dispatches_per_handle_max, worker_name_max, worker_args_max,
+  dispatches_per_handle_max, submitted_dispatches_max, worker_name_max, worker_args_max,
 } from "./protocol_generated.ts";
 import type { Workers } from "./types.ts";
 
@@ -41,12 +41,18 @@ export interface Dispatch {
 /** The dispatches of one run of one handle. */
 export class DispatchScope {
   readonly operation: string;
+  /** The handle is an operation's that a worker's run submitted (the
+   *  one it named, or its failure operation): it takes that run's
+   *  place on the server, and dispatches at most
+   *  `submitted_dispatches_max`. */
+  readonly submitted: boolean;
   readonly dispatches: Dispatch[] = [];
   /** False once the handle has returned or thrown. */
   open = true;
 
-  constructor(operation: string) {
+  constructor(operation: string, submitted = false) {
     this.operation = operation;
+    this.submitted = submitted;
   }
 }
 
@@ -149,6 +155,15 @@ function dispatch(name: string, id: unknown, data: unknown): void {
   }
   // The limits are the server's (protocol_generated.ts): a dispatch
   // past them would be refused there, with the whole request.
+  if (scope.submitted && scope.dispatches.length >= submitted_dispatches_max) {
+    // The server resolves the worker's dispatch in this handle's
+    // transaction, and gives the one this handle dispatches its place:
+    // a second would need a place only another worker's end can free.
+    throw new Error(
+      `worker.${name}: .${scope.operation} runs for a worker's run, and dispatches at most ` +
+      `${submitted_dispatches_max} worker, in that run's place. Dispatch more from a ` +
+      `request or a cron.`);
+  }
   if (scope.dispatches.length >= dispatches_per_handle_max) {
     throw new Error(
       `worker.${name}: a handle dispatches at most ${dispatches_per_handle_max} workers`);

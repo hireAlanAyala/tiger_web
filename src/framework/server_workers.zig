@@ -87,7 +87,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             if (!dispatches_have_log(server, reference, operation, dispatches.count)) {
                 return .no_log;
             }
-            if (pending_has_room(server, dispatches.count, 0)) return null;
+            // A Zig handle resolves no dispatch: a submitted operation
+            // is a sidecar's (`submitted_send`).
+            if (pending_has_room(server, dispatches.count)) return null;
             log.mark.warn("ref={x:0>32}: handle refused: no room: .{s} dispatches {d} " ++
                 "workers and {d} are waiting already. The limit is {d}", .{
                 reference,
@@ -106,25 +108,58 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// dropped, it would be lost until the next start and come back
         /// then. Nothing adds to the index between this check and the
         /// commit: adding is a mutation's, and this slot has the turn.
+        ///
+        /// An operation submitted for a dispatch is never refused: it
+        /// resolves that dispatch in the transaction that records its
+        /// own, at most one (`submitted_dispatches_max`, a violation
+        /// when its answer was parsed), so its own takes the place the
+        /// resolved one gives up, in the order the commit and recovery
+        /// apply the entry. The liveness of the workers rests on it:
+        /// were it refused, its dispatch would wait for a place only
+        /// another dispatch's end can free, and every unresolved
+        /// dispatch could come to wait so, none ever resolving.
         pub fn dispatches_have_room(server: *const Server, slot: *const PipelineSlot) bool {
             assert(slot.stage == .handle_pending);
             const count = slot.sidecar.handle_dispatch_count;
             assert(count <= constants.dispatches_per_handle_max);
             if (count == 0) return true;
             assert(slot.sidecar.is_mutation);
-            // A submitted operation frees the place of the dispatch it
-            // resolves before its own are added, as recovery does.
-            const completes: u8 = @intFromBool(slot.sidecar.worker_completes_op != 0);
-            if (pending_has_room(server, count, completes)) return true;
+            if (slot.sidecar.worker_completes_op != 0) {
+                submitted_room_check(server, slot, count);
+                return true;
+            }
+            if (pending_has_room(server, count)) return true;
             log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} dispatches " ++
                 "{d} workers and {d} are waiting already. The limit is {d}", .{
                 slot.reference,
                 @tagName(slot.sidecar.operation),
                 count,
-                server.pending_index.len - completes,
+                server.pending_index.len,
                 server.pending_index.entries.len,
             });
             return false;
+        }
+
+        /// The room of a submitted operation's dispatches: the place of
+        /// the dispatch it resolves, which the index holds, ended and
+        /// served by this slot alone (I4). The index does not grow.
+        fn submitted_room_check(server: *const Server, slot: *const PipelineSlot, count: u8) void {
+            assert(slot.kind == .submitted);
+            assert(count >= 1);
+            // Pair: an answer with more was refused when it was parsed
+            // (`parse_dispatches_section_into_slot`).
+            assert(count <= constants.submitted_dispatches_max);
+            const index = &server.pending_index;
+            const resolved = index.find(.{
+                .op = slot.sidecar.worker_completes_op,
+                .index = slot.sidecar.worker_completes_index,
+            }).?;
+            assert(resolved.state == .ended);
+            assert(resolved.in_slot);
+            assert(!resolved.held);
+            assert(index.len >= 1);
+            assert(index.len - 1 + count <= index.len);
+            assert(index.len <= index.entries.len);
         }
 
         /// Whether the server can record the `count` workers a handle
@@ -177,25 +212,28 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             return false;
         }
 
-        /// Whether the pending index has room for `count` more, once
-        /// `completes` of those waiting have ended. For a handle of
-        /// either runtime. Held dispatches have places of their own, up
-        /// to `constants.held_max`; past it they count against the
-        /// `in_flight_workers_max` the others share, so that the index
-        /// never holds more than its places.
-        fn pending_has_room(server: *const Server, count: u8, completes: u8) bool {
+        /// Whether the pending index has room for `count` more
+        /// dispatches of a handle that resolves none: a request's or a
+        /// cron's, of either runtime. The one way the index grows (an
+        /// operation submitted for a dispatch takes the place it
+        /// resolves: `dispatches_have_room`). Held dispatches have
+        /// places of their own, up to `constants.held_max`; the others,
+        /// with the held past it, count against `in_flight_workers_max`,
+        /// so that the index never holds more than its places. Held
+        /// dispatches released (`held_release`) can take that count
+        /// past `in_flight_workers_max`: such a handle is then refused
+        /// until enough resolve, which nothing stops.
+        fn pending_has_room(server: *const Server, count: u8) bool {
             assert(count > 0);
             assert(count <= constants.dispatches_per_handle_max);
-            assert(completes <= 1);
             const index = &server.pending_index;
-            assert(index.len >= completes);
             comptime assert(index.entries.len ==
                 constants.in_flight_workers_max + constants.held_max);
             const held = index.held_count();
-            assert(held <= index.len - completes);
-            const counted = index.len - completes - @min(held, constants.held_max);
+            assert(held <= index.len);
+            const counted = index.len - @min(held, constants.held_max);
             const room = counted + count <= constants.in_flight_workers_max;
-            if (room) assert(index.len - completes + count <= index.entries.len);
+            if (room) assert(index.len + count <= index.entries.len);
             return room;
         }
 
@@ -286,16 +324,15 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             });
         }
 
-        /// At every metrics interval, the dispatches held and those
-        /// that wait for room: work that is stopped, which no request's
-        /// answer shows.
+        /// At every metrics interval, the dispatches held: work that
+        /// is stopped, which no request's answer shows.
         pub fn held_report(server: *const Server) void {
             const held = server.pending_index.held_count();
-            const waits_room = server.pending_index.waits_room_count();
-            if (held == 0 and waits_room == 0) return;
+            if (held == 0) return;
             log.mark.warn("{d} worker dispatches held (their failure operations were " ++
-                "refused: deploy a fix, or restart the server, and they are sent again); " ++
-                "{d} wait for a place in the pending index", .{ held, waits_room });
+                "refused: deploy a fix, or restart the server, and they are sent again)", .{
+                held,
+            });
         }
 
         /// At start, once the log is recovered: every dispatch it left
@@ -454,8 +491,11 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             if (log_off(server)) return;
             const index = &server.pending_index;
             assert(index.len <= index.entries.len);
-            for (index.entries[0..index.len]) |*dispatch| {
-                if (dispatch.state != .pending) continue;
+            // Bounded: each pass starts one run, and the last finds no
+            // dispatch pending or no process idle.
+            for (0..index.entries.len + 1) |_| {
+                const dispatch = pending_next(server) orelse return;
+                assert(dispatch.state == .pending);
                 // A worker's function is started at most once per
                 // dispatch (I2): nothing sets `running` back to
                 // `pending`, and a dispatch read from the log at start
@@ -485,7 +525,29 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 entry.reference = Server.Failures.reference_take(server);
                 dispatch.reference = entry.reference;
                 assert(!server.worker_dispatch.idle(channel.process));
+            } else unreachable;
+        }
+
+        /// The oldest dispatch whose run has not started (its id:
+        /// `DispatchId.older`), or null. Not the index's order, which a
+        /// resolve changes (`PendingIndex.resolve` moves the last entry
+        /// into the place freed): in that order, a chain of workers,
+        /// each dispatched into the place its predecessor's resolve
+        /// gave up, took the front of the index again and again, and a
+        /// dispatch behind it never ran while worker processes were
+        /// fewer than the chains. Oldest first, as the operations of
+        /// ended runs are submitted (`submitted_next`).
+        fn pending_next(server: *Server) ?*pd.PendingDispatch {
+            const index = &server.pending_index;
+            var oldest: ?*pd.PendingDispatch = null;
+            for (index.entries[0..index.len]) |*dispatch| {
+                if (dispatch.state != .pending) continue;
+                if (oldest) |other| {
+                    if (!dispatch.id.older(other.id)) continue;
+                }
+                oldest = dispatch;
             }
+            return oldest;
         }
 
         /// Take what the worker slots hold for the server since
@@ -855,8 +917,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         }
 
         /// Submit the operations of ended runs: for each dispatch that
-        /// is owed (`PendingDispatch.owed`: ended, in no slot, not held,
-        /// not waiting for room), oldest dispatched first, by its id
+        /// is owed (`PendingDispatch.owed`: ended, in no slot, not
+        /// held), oldest dispatched first, by its id
         /// (the op of the log entry that dispatched it, then its place
         /// there: `submitted_next`), not by the index's order. Runs
         /// that named none first: each is resolved by entry 3, and
@@ -911,10 +973,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 if (!dispatch.owed()) continue;
                 if ((dispatch.end == .none) != (kind == .none)) continue;
                 if (oldest) |other| {
-                    assert(!other.id.eql(dispatch.id));
-                    const older = dispatch.id.op < other.id.op or
-                        (dispatch.id.op == other.id.op and dispatch.id.index < other.id.index);
-                    if (!older) continue;
+                    if (!dispatch.id.older(other.id)) continue;
                 }
                 oldest = dispatch;
             }
@@ -1135,14 +1194,16 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// |-------------------------|----------------------|--------------------------|
         /// | not its doing (infra.)  | lost: sent again; at | lost: sent again; at the |
         /// |                         | the most, held       | most, `end_fail_named`   |
-        /// | `no_room`               | waits for room       | waits for room           |
         /// | `no_log`                | waits for a restart  | waits for a restart      |
         /// | answered and refused    | held                 | `end_fail_named`         |
         ///
         /// The time limit is not its doing: one request process runs
         /// many CALLs on one thread, and the slot that takes the blame
-        /// need not be the one at fault. Called by `cancel_slot`, before
-        /// the reset (`pipeline_reset` asserts it was).
+        /// need not be the one at fault. Never `no_room`: its operation
+        /// takes the place of the dispatch it resolves
+        /// (`dispatches_have_room`), so no row of the table leaves the
+        /// dispatch waiting for another's end. Called by `cancel_slot`,
+        /// before the reset (`pipeline_reset` asserts it was).
         pub fn submitted_let_go(
             server: *Server,
             slot: *PipelineSlot,
@@ -1161,11 +1222,11 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             // I4: this slot is the one that serves it.
             assert(dispatch.in_slot);
             assert(!dispatch.held);
-            assert(!dispatch.waits_room);
             assert((dispatch.end == .failed) == slot.sidecar.worker_failure);
             dispatch.in_slot = false;
             switch (cause) {
-                .no_room => dispatch.waits_room = true,
+                // Its operation takes the place it resolves.
+                .no_room => unreachable,
                 // Nothing is sent while the log is off: the restart
                 // sends it (`log_off`).
                 .no_log => assert(log_off(server)),
@@ -1241,8 +1302,6 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     assert(slot.sidecar.operation == App.worker_failure(worker));
                     const fingerprint = slot.channel.?.handlers_fingerprint;
                     dispatch.hold(fingerprint);
-                    // A held dispatch has a place of its own.
-                    server.pending_index.room_freed();
                     // An error: a failure that is not recorded yet. Its
                     // worker may have done its work. A test that makes
                     // this happen expects it by its mark (`marks.zig`);

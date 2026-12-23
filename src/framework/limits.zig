@@ -187,6 +187,12 @@ pub const met = [_]Limit{
         .what = "Workers one handle dispatches",
         .why = "A handle whose dispatches do not fit is refused, nothing applied.",
     }),
+    of(.workers, protocol, "submitted_dispatches_max", .count, .{
+        .what = "Workers dispatched by the operation a worker names, or by its failure " ++
+            "operation",
+        .why = "It takes the worker's place, so it never waits for room; more is a " ++
+            "request's or a cron's to dispatch.",
+    }),
     of(.workers, protocol, "worker_name_max", .bytes, .{
         .what = "A worker's name",
         .why = "The SDK refuses a longer one at the call.",
@@ -225,7 +231,8 @@ pub const met = [_]Limit{
     of(.workers, protocol, "in_flight_workers_max", .count, .{
         .what = "Dispatches held at once: waiting, running, or waiting for the operation of " ++
             "their end",
-        .why = "A handle whose dispatches do not fit is refused, nothing applied.",
+        .why = "A request's or a cron's handle whose dispatches do not fit is refused, " ++
+            "nothing applied.",
     }),
     of(.workers, constants, "held_max", .count, .{
         .what = "Dispatches held past those in flight: their failure operation was refused, " ++

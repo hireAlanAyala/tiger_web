@@ -514,7 +514,11 @@ The client gets the framework's failure page: "nothing was changed,
 trying again will not help" for an answer cut short or over a limit;
 "nothing was changed, please try again" when the server lacks room
 now (no room among the dispatches waiting, no large response buffer
-free).
+free). The handle of an operation a worker's run submitted (its
+handle_render CALL has no visitor and is not a cron's) dispatches at
+most `submitted_dispatches_max`: one with more is a violation. It is
+never refused for room: the one it dispatches takes the place of the
+run's dispatch, which its commit resolves.
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
 
@@ -844,6 +848,7 @@ A column has no type of its own: read each value by its own tag.
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |
 | `worker_name_max` | 64 | Max worker function name length |
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
+| `submitted_dispatches_max` | 1 | Max dispatches in the RESULT of an operation a worker's run submitted (the one it named, or its failure operation): it takes that run's place |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
 | `worker_result_max` | 4096 | Max data of the operation a worker names (JSON) |
 | `worker_failure_body_max` | 8616 | Max body of a failure operation: the dispatched JSON, the worker's name, what its run named and the envelopes |

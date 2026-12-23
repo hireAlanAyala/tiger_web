@@ -1508,6 +1508,262 @@ test "worker: an operation a run submitted dispatches: logged with it, in the pl
     );
 }
 
+test "worker: an operation a run named that dispatches two is refused; its failure follows" {
+    // An operation submitted for a dispatch takes that dispatch's place
+    // in the pending index, and has no other: it dispatches at most one
+    // worker (`submitted_dispatches_max`). An answer with two breaks a
+    // limit the SDK refuses at the call: a violation. The named
+    // operation does not commit, and the run ends operation_failed.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const op_dispatched = (try h.dispatch_worker()) - 1;
+    const id: pd.DispatchId = .{ .op = op_dispatched, .index = 0 };
+
+    h.sidecar.submitted_fan_out = 2;
+    const refused = marks.check("submitted for a worker's dispatch, dispatches {d} workers");
+    h.worker_answer(answer_named);
+    h.run_until(TestHarness.primary_closed);
+    try refused.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
+    // Its end named, then failed for good: two entries 5.
+    try std.testing.expectEqual(op_dispatched + 3, h.wal.?.op);
+    const pending = h.server.pending_index.find(id).?;
+    try std.testing.expect(pending.end == .failed);
+    try std.testing.expectEqual(
+        protocol.WorkerEnded.operation_failed,
+        pending.end.failed.ended,
+    );
+    try std.testing.expect(!pending.held);
+
+    // Its failure operation, from a process with a handle that keeps
+    // to the limit, commits once, given what the run named.
+    h.sidecar.submitted_fan_out = 0;
+    h.sidecar_replace_closed();
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try expect_failure_operation_committed(&h, worker_operation, .operation_failed, op_dispatched);
+}
+
+test "worker: sixteen dispatches whose operations each dispatch: none waits for room" {
+    // Liveness. With the sixteen places of those in flight taken, an
+    // operation submitted for one of them that dispatches one takes the
+    // place it frees, and commits; one that dispatches two is refused,
+    // and never waits for a place only another dispatch's end could
+    // free: with every operation submitted for the sixteen dispatching
+    // two, all sixteen waited so forever.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try fill_pending_index(&h);
+    const pending_max = h.server.pending_index.len;
+    try std.testing.expectEqual(constants.in_flight_workers_max, pending_max);
+    const op_full = h.wal.?.op;
+
+    // A chain: each of the sixteen operations commits with the one it
+    // dispatches, in the place its dispatch gave up.
+    h.sidecar.submitted_fan_out = 1;
+    try runs_answer_until(&h, .named, dispatched_after, op_full);
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+
+    // A fan-out: each operation the sixteen name dispatches two, and is
+    // refused; each failure operation dispatches two, and is held. None
+    // waits.
+    h.sidecar.submitted_fan_out = 2;
+    const held = marks.check("dispatch held: worker");
+    try runs_answer_until(&h, .named, all_held, 0);
+    try held.expect_hit();
+    try std.testing.expectEqual(pending_max, h.server.pending_index.len);
+
+    // New code releases them: their failure operations commit.
+    h.sidecar.submitted_fan_out = 0;
+    h.sidecar.handlers_fingerprint +%= 1;
+    request_process_replace(&h);
+    try std.testing.expect(h.worker_lifecycle_settles());
+}
+
+test "worker: held dispatches released past the places in flight: each failure still commits" {
+    // Sixteen held have places of their own; sixteen more in flight
+    // fill the rest. Released, all thirty-two count against the
+    // sixteen. A handle that resolves none is refused for room until
+    // enough resolve; an operation submitted for one of them, which
+    // takes the place it resolves, is never refused for room: each
+    // failure operation, dispatching one, commits.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Sixteen runs that threw, whose failure operations throw: held.
+    h.sidecar.submitted_fails = true;
+    try fill_pending_index(&h);
+    const held = marks.check("dispatch held: worker");
+    try runs_answer_until(&h, .threw, all_held, 0);
+    try held.expect_hit();
+    h.sidecar.submitted_fails = false;
+    try std.testing.expectEqual(constants.held_max, h.server.pending_index.held_count());
+
+    // Sixteen more, in the places of those in flight.
+    try fill_pending_index_more(&h);
+    try std.testing.expectEqual(
+        constants.pending_dispatches_max,
+        h.server.pending_index.len,
+    );
+
+    // New code: the sixteen held are released, and the index holds
+    // thirty-two that are not held. Each failure operation dispatches
+    // one, in its own dispatch's place, and commits, while none of the
+    // sixteen in flight has ended to free a place.
+    var held_ids: [constants.held_max]pd.DispatchId = undefined;
+    var held_count: u8 = 0;
+    for (h.server.pending_index.entries[0..h.server.pending_index.len]) |*pending| {
+        if (!pending.held) continue;
+        held_ids[held_count] = pending.id;
+        held_count += 1;
+    }
+    try std.testing.expectEqual(constants.held_max, held_count);
+    h.sidecar.submitted_fan_out = 1;
+    h.sidecar.handlers_fingerprint +%= 1;
+    const released = marks.check("dispatch released");
+    request_process_replace(&h);
+    try released.expect_hit();
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.held_count());
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(h.server.pending_index.len <= constants.pending_dispatches_max);
+        const resolved = for (held_ids) |id| {
+            if (h.server.pending_index.find(id) != null) break false;
+        } else true;
+        if (resolved) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(
+        constants.pending_dispatches_max,
+        h.server.pending_index.len,
+    );
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.held_count());
+
+    // Past the sixteen: a request that dispatches is refused for room,
+    // nothing applied.
+    h.sidecar.dispatch_worker_name = worker_name;
+    const no_room = marks.check("handle RESULT refused: .{s} dispatches");
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try no_room.expect_hit();
+    try resp.expect_failure(.nothing_applied);
+    h.sidecar.dispatch_worker_name = null;
+    h.prepare_next_request();
+
+    // Every one resolves.
+    h.sidecar.submitted_fan_out = 0;
+    try runs_answer_until(&h, .named, lifecycle_settled, 0);
+}
+
+/// Sixteen dispatches more, on top of those the index holds: the
+/// sixteen places of those in flight when sixteen are held.
+fn fill_pending_index_more(h: *TestHarness) !void {
+    const before = h.server.pending_index.len;
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_worker_name_second = worker_name_second;
+    for (0..constants.in_flight_workers_max / 2) |_| {
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp.expect_ok();
+        h.prepare_next_request();
+    }
+    h.sidecar.dispatch_worker_name = null;
+    h.sidecar.dispatch_worker_name_second = null;
+    try std.testing.expectEqual(
+        before + constants.in_flight_workers_max,
+        h.server.pending_index.len,
+    );
+}
+
+const RunAnswer = enum { named, threw };
+
+/// Each worker run the server gives out is answered as `answer` says
+/// (`named`: the first operation its worker may name), and a request
+/// process whose connection was closed (a violation) is replaced,
+/// until `done(h, context)`.
+fn runs_answer_until(
+    h: *TestHarness,
+    answer: RunAnswer,
+    done: *const fn (*TestHarness, u64) bool,
+    context: u64,
+) !void {
+    const ticks_max = 64 * TestHarness.max_wait_ticks;
+    for (0..ticks_max) |_| {
+        if (done(h, context)) return;
+        try std.testing.expect(h.server.pending_index.len <= constants.pending_dispatches_max);
+        if (!h.server.sidecar_any_ready()) request_process_replace(h);
+        h.connect_workers();
+        // More runs than the harness keeps a record of.
+        h.worker_calls_forget();
+        if (h.worker_unanswered_index()) |index| {
+            const entry = &h.server.worker_dispatch.entries[index];
+            const pending = h.server.pending_index.find(entry.dispatch_id()).?;
+            const worker: App.Operation = @enumFromInt(pending.operation);
+            h.worker_answer(switch (answer) {
+                .named => .{ .named = .{
+                    .operation = App.worker_operations[@intFromEnum(worker)][0],
+                    .id = worker_dispatch_id,
+                    .data = named_data,
+                } },
+                .threw => .{ .threw = "declined" },
+            });
+        }
+        h.tick_all();
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn lifecycle_settled(h: *TestHarness, _: u64) bool {
+    return h.worker_lifecycle_settled();
+}
+
+/// The request process ends, or its connection was closed, and its
+/// supervisor starts another.
+fn request_process_replace(h: *TestHarness) void {
+    if (h.io.clients[h.sidecar.slot].connected) {
+        h.sidecar.disconnect();
+    } else {
+        h.sidecar.enabled = false;
+    }
+    h.run_server_until(request_process_gone);
+    h.sidecar_restart_as_new_process(&h.sidecar);
+    h.connect_sidecar();
+}
+
+fn request_process_gone(h: *TestHarness) bool {
+    if (h.server.sidecar_any_ready()) return false;
+    const fd = h.io.clients[h.sidecar.slot].fd;
+    for (&h.server.sidecar_bus.connections) |*connection| {
+        if (connection.state != .closed and connection.fd == fd) return false;
+    }
+    return true;
+}
+
+/// Every dispatch recorded by the entry `op_last` or before is
+/// resolved. (A chain goes on: a pipeline slot may be busy.)
+fn dispatched_after(h: *TestHarness, op_last: u64) bool {
+    const index = &h.server.pending_index;
+    for (index.entries[0..index.len]) |*pending| {
+        if (pending.id.op <= op_last) return false;
+    }
+    return true;
+}
+
+/// Every unresolved dispatch is held, and no pipeline slot is busy.
+fn all_held(h: *TestHarness, _: u64) bool {
+    const index = &h.server.pending_index;
+    return index.len > 0 and index.held_count() == index.len and h.pipeline_idle();
+}
+
 test "worker: with no worker process idle a dispatch waits; its deadline counts from its send" {
     // One run per process (I7). The two processes run two; a third
     // dispatch stays pending, and its timeout starts when it is sent.
