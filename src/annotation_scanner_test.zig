@@ -85,6 +85,7 @@ const emit_cron_intervals_section = scanner.emit_cron_intervals_section;
 const emit_manifest_cron = scanner.emit_manifest_cron;
 const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
+const route_body_returned_check = scanner.route_body_returned_check;
 const operations_check = scanner.operations_check;
 const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
@@ -4867,6 +4868,39 @@ fn test_live_route(operation: []const u8, comptime method: ?[]const u8) Annotati
         };
     }
     return route;
+}
+
+test "route_body_returned_check: a route's `body` key is refused, at the key" {
+    const content =
+        \\// [route] .a
+        \\// match POST /a
+        \\export function route(req: RouteRequest): RouteResult | null {
+        \\  if (!req.body) return { body: {} };
+        \\  const nested = () => ({ body: 1 }); // not a return
+        \\  return { id: req.params.id, data: { body: req.body }, ...rest };
+        \\}
+        \\
+        \\// [route] .b
+        \\// match POST /b
+        \\export function route_b(req: RouteRequest): RouteResult | null {
+        \\  return { data: {}, params: {} };
+        \\}
+    ;
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
+
+    try std.testing.expectEqual(@as(u32, 0), result.errors);
+
+    route_body_returned_check(&result.diagnostics, result.annotations.items, &result.files);
+    // Only the returned object's own key: not a field of its `data`,
+    // not an arrow's object, and not the other route's.
+    try expect_errors(&result.files, &result.diagnostics, &.{.{
+        .kind = .route_returns_body,
+        .path = "src/t.ts",
+        .line = 4,
+        .column = 27,
+        .operation = "a",
+    }});
 }
 
 test "live_check: a read's GET route with a page, not a worker or a cron" {

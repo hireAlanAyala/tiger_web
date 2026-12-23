@@ -104,12 +104,36 @@ export function runRoute(
     throw new Error(`[route] .${entry.operation}: route returned a promise; ${notAsync}`);
   }
   if (!outcome) return null;
+  outcomeKeysCheck(entry.operation, outcome);
   // An id that is not one names nothing: the client's, most likely (a
   // path or body it wrote). The route does not match, as if `route`
   // had declined, and the request is answered as one no route matches.
   // Never read as another id, and not the sidecar's failure.
   if (idPresent(outcome) && idParse(outcome.id) === null) return null;
   return outcome;
+}
+
+/** The keys of a route's result the framework reads: the id, the data
+ *  the later phases are given, and `params`, spread into a two-trip
+ *  prefetch's `ctx` (docs/plans/audit-build-1.md section 2 plans its
+ *  deletion). Any other key would be dropped without a word: refused. */
+const outcomeKeys = ["id", "data", "params"] as const;
+
+/** Throws, naming the operation and the key, when `route` returned a
+ *  key no phase reads. `body`, the key's name before `data`, is told
+ *  so. A loop over the few keys a route returns, allocating nothing
+ *  unless it throws. */
+function outcomeKeysCheck(operation: string, outcome: object): void {
+  for (const key in outcome) {
+    if (!Object.prototype.hasOwnProperty.call(outcome, key)) continue;
+    if (key === "id" || key === "data" || key === "params") continue;
+    if (key === "body") {
+      throw new Error(`[route] .${operation}: route returned \`body\`: a route returns ` +
+        `the operation's data as \`data\` (\`req.body\` is the request's own)`);
+    }
+    throw new Error(`[route] .${operation}: route returned \`${key}\`, which nothing ` +
+      `reads: a route returns ${outcomeKeys.map((name) => `\`${name}\``).join(", ")}`);
+  }
 }
 
 const idZero = "0".repeat(32);

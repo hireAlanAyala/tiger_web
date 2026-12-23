@@ -188,10 +188,36 @@ assertEq(routedBody({ data: { b: 2 } }, "{\"a\":1}"), { b: 2 }, "route data wins
   assertEq(one.data.when, "1970-01-01T00:00:00.000Z", "Date is text on 1-RT, as after the crossing");
   assertEq(one, crossing(outcome, ""), "non-JSON values: 1-RT equals 2-RT");
 }
-// A route that returns `body`, the key's old name, has returned no
-// data: the request's own body is what the handlers see.
-assertEq(routedBody({ body: { b: 2 } } as unknown as RouteOutcome, "{\"a\":1}"), { a: 1 },
-  "a route's `body` is not read");
+// --- Keys: a route's result holds only the keys a phase reads ----------
+{
+  const entry: RouteEntry = {
+    method: "get", pattern: "/things/:id", operation: "get_thing", query_params: [],
+  };
+  const refusal = (returned: object): string => {
+    try {
+      runRoute(entry, () => returned as RouteOutcome, "get", `/things/${uuid_a}`, "", context);
+    } catch (e: any) {
+      return String(e.message);
+    }
+    return "";
+  };
+  // The three it reads, together and alone.
+  assertEq(refusal({ id: uuid_a, data: { a: 1 }, params: { tab: "x" } }), "", "id, data, params");
+  assertEq(refusal({ id: uuid_a }), "", "id alone");
+  assertEq(refusal({ data: {} }), "", "data alone");
+  assertEq(refusal({ params: {} }), "", "params alone");
+  assertEq(refusal({}), "", "none");
+  // `body`, the key's old name: told that a route returns `data`.
+  assertEq(refusal({ id: uuid_a, body: { a: 1 } }),
+    "[route] .get_thing: route returned `body`: a route returns the operation's data as " +
+    "`data` (`req.body` is the request's own)", "body refused, naming data");
+  // A misspelling: the key, and the keys that are read.
+  assertEq(refusal({ id: uuid_a, Data: { a: 1 } }),
+    "[route] .get_thing: route returned `Data`, which nothing reads: a route returns " +
+    "`id`, `data`, `params`", "Data refused, naming the keys read");
+  // A key it inherits is not its own: not refused.
+  assertEq(refusal(Object.create({ inherited: 1 })), "", "an inherited key is not the route's");
+}
 
 // --- Routes like the example app's: 1-RT input equals 2-RT input ---------
 function sameOnBothPaths(

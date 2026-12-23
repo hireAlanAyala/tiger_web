@@ -1679,6 +1679,23 @@ error[route_async]: a [route] is async
   = help: remove `async`; work that waits belongs in a [worker]
 ```
 
+## `route_returns_body`
+
+a [route] returns `body`.
+
+```
+error[route_returns_body]: a [route] returns `body`
+ --> src/orders.ts:3:31
+  |
+2 | export function route(req) {
+3 |   return { id: req.params.id, body: { tab: req.params.tab } };
+  |                               ^^^^ `data`, not `body`
+  |
+  = in: [route] .get_order
+  = why: the later phases are given what a route returns as `data`, and a key named otherwise is read by nothing
+  = help: return `{ id, data: { ... } }`: `req.body` is the request's own
+```
+
 ## `handle_async`
 
 a [handle] is async.

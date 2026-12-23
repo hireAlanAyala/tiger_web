@@ -692,6 +692,7 @@ pub const Kind = enum(u8) {
     worker_sql_not_select,
     // What a phase may be, and call.
     route_async,
+    route_returns_body,
     handle_async,
     render_async,
     clock_read,
@@ -1545,6 +1546,13 @@ const texts_phase_code = .{
         "async",
         "a route reads the request and returns the id and data at once",
         "remove `async`; work that waits belongs in a [worker]",
+    ),
+    .route_returns_body = error_text(
+        "a [route] returns `body`",
+        "`data`, not `body`",
+        "the later phases are given what a route returns as `data`, and a key " ++
+            "named otherwise is read by nothing",
+        "return `{ id, data: { ... } }`: `req.body` is the request's own",
     ),
     .handle_async = error_text(
         "a [handle] is async",

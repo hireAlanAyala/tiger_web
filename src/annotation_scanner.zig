@@ -2358,6 +2358,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // the queries are extracted, above.
     cron_prefetch_check(&diagnostics, annotations.items);
     live_check(&diagnostics, annotations.items, files.items);
+    route_body_returned_check(&diagnostics, annotations.items, files.items);
     // The body limit the project file is written with, against its
     // workers. A scan that writes no project file is given no limit.
     if (project_zig_path != null) {
@@ -3154,6 +3155,48 @@ fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 }
     const key = std.mem.trim(u8, entry[0..colon], " \t\r\n");
     if (!js_is_identifier(key)) return null;
     return .{ .key = key, .value = entry[colon + 1 ..] };
+}
+
+/// A sidecar route that returns `body`, the key's name before `data`:
+/// refused at the key, in each object literal a `return` of the
+/// function gives (the SDK refuses it, and any key it does not read,
+/// when the route runs). A key in a spread or a built object is the
+/// SDK's to see.
+pub fn route_body_returned_check(
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) void {
+    for (annotations) |ann| {
+        if (ann.phase != .translate) continue;
+        const adapter = find_adapter(ann.file) orelse unreachable;
+        if (adapter.runtime != .sidecar) continue;
+        const function = switch (ann.binding) {
+            .function => |function| function,
+            .none, .skipped, .refused => continue,
+        };
+        const content = files[ann.file_index].content;
+        const body = function.body.text(content);
+        var tokens = CodeTokenIterator{ .body = body, .line_comment = adapter.comment_prefix };
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, body[token.start..token.end], "return")) continue;
+            const rest = std.mem.trimLeft(u8, body[token.end..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "{")) continue;
+            const open = body.len - rest.len;
+            const close = js_bracket_end(body, open) orelse continue;
+            var entries = JsEntryIterator{ .text = body[open + 1 .. close] };
+            while (entries.next()) |entry| {
+                const property = js_property(entry) orelse continue;
+                if (!std.mem.eql(u8, property.key, "body")) continue;
+                diagnostics.add(diagnostic.make(
+                    .route_returns_body,
+                    ann.file_index,
+                    Span.of(content, property.key),
+                    .{ .annotation = ann.span },
+                ));
+            }
+        }
+    }
 }
 
 /// The name a route function gives its request parameter: the first
