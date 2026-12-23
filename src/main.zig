@@ -39,6 +39,7 @@ const CallText = call_text.CallTextType(call_text.ProjectType(App));
 const Server = ServerType(App, IO, App.Storage);
 const supervisor = @import("framework/supervisor.zig");
 const Supervisor = supervisor.SupervisorType(supervisor.OS);
+const Supervision = @import("framework/supervision.zig").SupervisionType(Server, Supervisor);
 const admin = @import("framework/admin.zig");
 const marks = @import("framework/marks.zig");
 const log = marks.wrap_log(std.log.scoped(.main));
@@ -254,8 +255,9 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         null;
     if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
 
-    // The system's process calls, which the supervisor and the kills
-    // of the sidecars the server gave up on make.
+    // The system's process calls, which the supervisor makes: the
+    // starts, the reaps, and the kills of the sidecars the server gave
+    // up on.
     var os: supervisor.OS = .{};
     if (opts.sidecar_argv) |argv| {
         var env_requests = try sidecar_env_init(allocator, &server, sidecar_path.?, .requests);
@@ -264,7 +266,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         var env_workers = try sidecar_env_init(allocator, &server, sidecar_path.?, .worker);
         defer env_workers.deinit();
 
-        var sup = try Supervisor.init(
+        const sup = try Supervisor.init(
             allocator,
             &os,
             argv,
@@ -273,21 +275,22 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             App.sidecar_count,
             worker_processes_count(opts),
         );
-        // Before the first child: from then on a stop takes them too.
-        stop_signals_install();
-        try sup.spawn_all();
         var state = RunState{
             .server = &server,
             .io = &io,
             .time = time_real.time(),
-            .os = &os,
-            .supervisor = sup,
+            // From here the server pairs only the processes it is told
+            // of (`Server.Processes.sidecar_ready_attested`).
+            .supervision = Supervision.init(&server, sup),
             .tracer = &tracer,
             .admin = admin.Socket.init(actual_port),
             .startup_trace_writer = null,
         };
         defer state.admin.deinit();
 
+        // Before the first child: from then on a stop takes them too.
+        stop_signals_install();
+        try state.supervision.?.start(&server);
         log_startup_opts(opts, actual_port);
         emit_readiness_signal(actual_port);
         run_loop(&state);
@@ -296,8 +299,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .server = &server,
             .io = &io,
             .time = time_real.time(),
-            .os = &os,
-            .supervisor = null,
+            .supervision = null,
             .tracer = &tracer,
             .admin = admin.Socket.init(actual_port),
             .startup_trace_writer = null,
@@ -1221,8 +1223,10 @@ const RunState = struct {
     /// Paces the ticks. Monotonic: a wall-clock step must not stretch
     /// or skip one.
     time: Time,
-    os: *supervisor.OS,
-    supervisor: ?Supervisor,
+    /// The server and the supervisor of its sidecar processes, wired
+    /// (`supervision.zig`); null for a server that started none
+    /// (`--sidecar` without `--`, or no sidecar).
+    supervision: ?Supervision,
     tracer: *Trace.Tracer,
     admin: admin.Socket,
 
@@ -1236,13 +1240,7 @@ const RunState = struct {
     /// fills.
     runtime_trace_client: ?admin.Client = null,
 
-    /// The sidecar process each connection had ready when last looked
-    /// at, by its id (0 for none): a process newly paired is told to the
-    /// supervisor (`sidecars_paired_notify`).
-    sidecars_paired: [sidecar_connections_max]u64 = .{0} ** sidecar_connections_max,
     trace_limit_logged: bool = false,
-
-    const sidecar_connections_max = @typeInfo(@FieldType(Server, "sidecar_channels")).array.len;
 
     fn active_writer(self: *RunState) ?*TraceWriter {
         if (self.runtime_trace_writer != null) return &self.runtime_trace_writer.?;
@@ -1262,7 +1260,7 @@ const RunState = struct {
 
 fn run_loop(state: *RunState) void {
     while (true) {
-        if (state.supervisor != null) stop_signal_check(state);
+        if (state.supervision != null) stop_signal_check(state);
         const tick_start = state.time.monotonic();
         state.server.tick();
         // Before the supervisor's tick, which reaps what was killed.
@@ -1287,9 +1285,8 @@ fn run_loop(state: *RunState) void {
         if (state.admin.poll()) |received| admin_command_run(state, received);
 
         // Composition root wiring: server ↔ supervisor.
-        if (state.supervisor) |*sup| {
-            sidecars_paired_notify(state);
-            sup.tick(state.server.tick_count);
+        if (state.supervision) |*supervision| {
+            supervision.tick(state.server, state.server.tick_count);
         }
 
         // Run IO until the next tick is due. Ticks stay `tick_ns`
@@ -1368,70 +1365,45 @@ fn runtime_trace_start(state: *RunState, client: admin.Client, max_bytes: u64) v
 
 /// `sidecars-restart`: every sidecar process this server started is
 /// replaced by one started now, from the command as it is on the disk
-/// (`tiger-web dev`, after a handler changed). The server gives up on
-/// every connection, as it gives up on one for cause, and asks each
-/// process's kill (`Server.Processes.sidecars_restart`, which says what
-/// becomes of the work they held); the kills are carried out at once,
-/// before the server runs again, and the supervisor kills what has no
-/// connection yet and starts each again after its reap, with no backoff
-/// (`Supervisor.restart`). Refused by a server that started no process
-/// (`--sidecar` without `--`): whoever started its sidecars restarts
-/// them.
+/// (`tiger-web dev`, after a handler changed): `Supervision.restart`.
+/// Refused by a server that started no process (`--sidecar` without
+/// `--`): whoever started its sidecars restarts them.
 fn sidecars_restart(state: *RunState, client: admin.Client) void {
-    const sup = if (state.supervisor) |*sup| sup else {
+    const supervision = if (state.supervision) |*supervision| supervision else {
         state.admin.respond(client, "error: this server started no sidecar process " ++
             "(start ... -- <command>): whoever started its sidecars restarts them\n");
         return;
     };
-    const connections = Server.Processes.sidecars_restart(state.server);
-    // Before the server runs again, as every kill it asks for.
-    while (state.server.sidecar_kill_take()) |pid| {
-        Supervisor.kill_sidecar(state.os, sup, pid, .restart);
-    }
-    sup.restart(state.server.tick_count);
+    const connections = supervision.restart(state.server, state.server.tick_count);
+    const processes = supervision.supervisor.processes.len;
     log.info("sidecars-restart: {d} connections given up on, {d} processes started again", .{
         connections,
-        sup.processes.len,
+        processes,
     });
     var answer_buffer: [64]u8 = undefined;
     const answer = std.fmt.bufPrint(
         &answer_buffer,
         admin.sidecars_restart_answer ++ "{d} processes\n",
-        .{sup.processes.len},
+        .{processes},
     ) catch unreachable;
     state.admin.respond(client, answer);
-}
-
-/// Tell the supervisor of each sidecar process the server paired since
-/// the last look (`Supervisor.notify_paired`): it started, and its
-/// backoff is reset. Its pid is the kernel's, for its connection; one
-/// with none is told nothing, and its next exit counts as a start that
-/// failed.
-fn sidecars_paired_notify(state: *RunState) void {
-    const sup = &state.supervisor.?;
-    for (&state.server.sidecar_channels, &state.sidecars_paired, 0..) |*channel, *seen, index| {
-        const process: u64 = if (channel.ready) channel.process else 0;
-        if (process == seen.*) continue;
-        seen.* = process;
-        if (process == 0) continue;
-        const pid = state.server.sidecar_bus.connections[index].peer_pid orelse continue;
-        sup.notify_paired(pid);
-    }
 }
 
 /// Kill the sidecar processes the server gave up on (a response
 /// timeout, a protocol violation, a worker process whose run the server
 /// ended and that did not stop in the grace after it) or replaces (a
-/// worker process whose run did not end cleanly): it names them, by
-/// pid, and kills none itself (`Server.sidecar_kills`). Called after
-/// every call into the server, so that each kill follows its request in
-/// the same turn of the loop, while the pid still names that process
-/// (why that matters: `Supervisor.kill_sidecar`); `tick` asserts all
-/// were taken. Who is killed, and why SIGKILL: `Supervisor.kill_sidecar`.
+/// worker process whose run did not end cleanly): it names them, by the
+/// id each paired with, and kills none itself (`Server.sidecar_kills`).
+/// Called after every call into the server, so that each kill follows
+/// its ask in the same turn of the loop, before the supervisor reaps;
+/// `tick` asserts all were taken. Who is killed, and why SIGKILL:
+/// `Supervisor.kill_process`. A server that started no process asks
+/// none (`Server.Processes.terminate_sidecar_connection`).
 fn sidecar_kills_carry_out(state: *RunState) void {
-    while (state.server.sidecar_kill_take()) |pid| {
-        const supervising = if (state.supervisor) |*sup| sup else null;
-        Supervisor.kill_sidecar(state.os, supervising, pid, .server_asked);
+    if (state.supervision) |*supervision| {
+        _ = supervision.kills_carry_out(state.server, .server_asked);
+    } else {
+        assert(state.server.sidecar_kill_take() == null);
     }
 }
 
@@ -1463,12 +1435,12 @@ fn stop_signals_install() void {
 }
 
 fn stop_signal_check(state: *RunState) void {
-    assert(state.supervisor != null);
+    assert(state.supervision != null);
     const signal: u6 = @intCast(stop_signal.load(.acquire));
     if (signal == 0) return;
     assert(signal == std.posix.SIG.TERM or signal == std.posix.SIG.INT);
     log.info("signal {d}: the sidecar processes are killed, then the server", .{signal});
-    state.supervisor.?.shutdown();
+    state.supervision.?.supervisor.shutdown();
     state.admin.deinit();
     const default = std.posix.Sigaction{
         .handler = .{ .handler = std.posix.SIG.DFL },

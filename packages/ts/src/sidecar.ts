@@ -38,12 +38,28 @@ export { registryCheck, type SidecarRegistry } from "./dispatch.ts";
 /// A process, to the server: a number no other sidecar process has had,
 /// sent in READY. The server names it in the work it gives the process
 /// (worker_slot.ts), so a process that takes another's place is given
-/// nothing that was the other's unless the server says so.
+/// nothing that was the other's unless the server says so, and asks its
+/// kill by it. A server that starts its sidecars gives each its id
+/// (`TIGERWEB_PROCESS`, `processIdFromEnvironment`), and pairs no other
+/// (protocol 22); one started by someone else draws its own here.
 export function processIdDraw(): bigint {
   for (;;) {
     const id = randomBytes(8).readBigUInt64BE();
     if (id !== 0n) return id;
   }
+}
+
+/// The id `TIGERWEB_PROCESS` gives (the server's supervisor started this
+/// process with it, in decimal: supervisor.zig, `env_process_put`); null
+/// when it is unset, an error when it is set and is no id (not decimal,
+/// 0, or past a u64).
+export function processIdFromEnvironment(text: string | undefined): bigint | null {
+  if (text === undefined) return null;
+  if (!/^[1-9][0-9]{0,19}$/.test(text) || BigInt(text) > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`error: TIGERWEB_PROCESS is ${JSON.stringify(text)}; it is the id the ` +
+      "server started this process with, a decimal number from 1 to 2^64 - 1");
+  }
+  return BigInt(text);
 }
 
 /// The READY payload a process of `role` sends:
@@ -114,10 +130,14 @@ export function controlConnect(socketPath: string, payload: Uint8Array): void {
 /** Start the sidecar. Connects to SHM, sends READY, starts polling. */
 export function createSidecar(
   shmName: string, socketPath: string, registry: SidecarRegistry, handlersFingerprint: bigint,
+  processId: bigint,
 ): void {
 
-// This process, to the server (`processIdDraw`).
-const processId = processIdDraw();
+// This process, to the server: the id it was started with, or one drawn
+// (`processIdFromEnvironment`, `processIdDraw`).
+if (processId <= 0n || processId > 0xffff_ffff_ffff_ffffn) {
+  throw new Error(`a process id is from 1 to 2^64 - 1, and this one is ${processId}`);
+}
 
 // The checks a sidecar makes at load, before it opens anything, and
 // what answers each CALL (dispatch.ts). Why a CALL failed goes to the

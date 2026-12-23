@@ -62,9 +62,11 @@ const Trace = @import("../trace.zig");
 pub const SidecarChannel = struct {
     ready: bool = false,
     /// The sidecar process on this connection, by the id it gave in
-    /// READY; 0 while not ready. A worker is given to a process by
-    /// this id, and the id is what tells the server which workers a
-    /// connection that closed took with it.
+    /// READY (the one its supervisor started it with, checked against
+    /// the kernel: `Processes.sidecar_ready_attested`); 0 while not
+    /// ready. A worker is given to a process by this id, the id is what
+    /// tells the server which workers a connection that closed took
+    /// with it, and its kill is asked by it (`sidecar_kills`).
     process: u64 = 0,
     /// The code that process answers with, as its READY said; 0 for
     /// unknown. Copied into each record of a CALL it answered
@@ -76,14 +78,6 @@ pub const SidecarChannel = struct {
     /// time (`Workers.worker_channel_idle`). Never both: killing a
     /// worker process to stop its run must stop nothing else.
     role: @import("protocol.zig").ProcessRole = .requests,
-    /// A worker process's pid, as the kernel gave it for its connection
-    /// (`Connection.peer_pid`), kept from its READY to its close; 0 for
-    /// a request process and before READY. The bus forgets the pid as
-    /// the connection closes, and every close of a worker process's
-    /// connection asks its kill (`sidecar_on_close`): the close frees
-    /// its run's entry, which is right only for a process that is gone
-    /// (I7, I8).
-    worker_pid: std.posix.pid_t = 0,
     /// This connection's process was asked killed (`sidecar_kill_record`),
     /// once, whoever ended the connection: the server, which asks as it
     /// gives up on it (`terminate_sidecar_connection`), or the bus on its
@@ -661,11 +655,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The sidecar processes the server gave up on for cause (no
         /// answer in time, an answer that breaks the protocol, a worker
         /// process that did not stop a run: `sidecar_kill_ask`), by the
-        /// pid the kernel gave at accept, indexed by connection. The
-        /// server only records them (`terminate_sidecar_connection`):
-        /// it makes no syscall to kill, and the simulation has no
-        /// processes. Whoever runs the server takes them
-        /// (`sidecar_kill_take`) and kills (main.zig).
+        /// id each paired with, indexed by connection. The server only
+        /// records them (`terminate_sidecar_connection`): it makes no
+        /// syscall to kill, and names no pid. Whoever runs the server
+        /// takes them (`sidecar_kill_take`), and its supervisor kills
+        /// (main.zig; the simulation's harness, against a simulated OS).
         ///
         /// At most one per connection (`SidecarChannel.kill_asked`): the
         /// server asks as it gives up on one, and a worker process's
@@ -673,8 +667,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// again only in `tick`, which asserts that every kill was
         /// taken since the last. No worker run is sent while one waits
         /// (`Workers.dispatch_pending_workers`).
-        sidecar_kills: [sidecar_connections_max]?std.posix.pid_t =
-            .{@as(?std.posix.pid_t, null)} ** sidecar_connections_max,
+        sidecar_kills: [sidecar_connections_max]?u64 =
+            .{@as(?u64, null)} ** sidecar_connections_max,
+
+        /// The sidecar processes its owner supervises, as it told the
+        /// server (`Processes.supervised_started`): who may pair
+        /// (`Processes.sidecar_ready_attested`).
+        supervised: @import("server_processes.zig").SupervisedTableType(sidecar_connections_max) =
+            .{},
 
         /// Whether any sidecar connection is ready.
         ///
@@ -4462,13 +4462,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .process = ready.process,
                 .handlers_fingerprint = ready.handlers_fingerprint,
                 .role = ready.role,
-                // A worker process has one (`sidecar_worker_unkillable`).
-                .worker_pid = switch (ready.role) {
-                    .requests => 0,
-                    .worker => server.sidecar_bus.connections[connection_index].peer_pid.?,
-                },
             };
             assert(server.sidecar_channels[connection_index].ready);
+            // Pair with `Processes.sidecar_ready_attested`: a process
+            // its supervisor started, from that process's group.
+            if (server.supervised.enabled) {
+                const process = server.supervised.of_id(ready.process).?;
+                const connection = &server.sidecar_bus.connections[connection_index];
+                assert(process.group == connection.peer_group.?);
+            }
             // A worker process is idle until given a run: it holds no
             // entry from a process that had its id before (ids are
             // distinct among the ready, and a close frees its entries).
@@ -4489,8 +4491,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Whether a READY of this protocol version is refused, having said why
         /// in the log: another registry, another build, a process id that is
-        /// none or taken, a worker process the server could not kill, or one
-        /// more process than its role may have.
+        /// none or taken, a process the server did not start or could not
+        /// kill (`Processes.sidecar_ready_attested`), or one more process
+        /// than its role may have.
         fn sidecar_ready_refused(
             server: *const Server,
             connection_index: u8,
@@ -4546,11 +4549,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
                 return true;
             }
-            if (ready.role == .worker and
-                Processes.sidecar_worker_unkillable(server, connection_index))
-            {
-                return true;
-            }
+            if (!Processes.sidecar_ready_attested(server, connection_index, ready)) return true;
             // Each role has its own connections: a process past its
             // role's most would take one the other role is owed.
             const role_max: u8 = switch (ready.role) {
@@ -4697,12 +4696,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// sends no worker run until every kill is taken
         /// (`Workers.dispatch_pending_workers`), and `tick` asserts that
         /// all were taken before it runs again.
-        pub fn sidecar_kill_take(server: *Server) ?std.posix.pid_t {
+        pub fn sidecar_kill_take(server: *Server) ?u64 {
             for (&server.sidecar_kills) |*kill| {
-                const pid = kill.* orelse continue;
-                assert(pid > 0);
+                const process = kill.* orelse continue;
+                assert(process != 0);
+                assert(server.supervised.enabled);
                 kill.* = null;
-                return pid;
+                return process;
             }
             return null;
         }
@@ -5001,13 +5001,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn invariants_workers(server: *const Server) void {
             server.pending_index.invariants();
             server.worker_dispatch.invariants();
+            server.supervised.invariants();
             for (&server.sidecar_channels) |*channel| {
                 // A process given up on is not given work.
                 if (channel.kill_asked) assert(!channel.ready);
-                // A worker process's pid is kept from its READY to its
-                // close, and only a worker process's.
-                const worker = channel.role == .worker and channel.process != 0;
-                assert(worker == (channel.worker_pid > 0));
+                // A worker process is paired only by a server that
+                // supervises it (`Processes.sidecar_ready_attested`).
+                if (channel.role == .worker and channel.process != 0) {
+                    assert(server.supervised.enabled);
+                }
+                if (channel.kill_asked) assert(server.supervised.enabled);
             }
             for (server.pending_index.entries[0..server.pending_index.len]) |*dispatch| {
                 // I4: at most one slot serves a dispatch, and exactly

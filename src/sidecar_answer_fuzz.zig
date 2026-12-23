@@ -883,7 +883,36 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.server.wire_connections();
     try env.server.wire_sidecar_test(allocator);
     env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    // The fuzzer is the server's owner: it tells the server of each
+    // process it starts (`supervised_tell`), and the server pairs no
+    // other, and asks each kill by its id.
+    Server.Processes.supervised_enable(&env.server);
     client_connect(env);
+}
+
+/// The places of the fuzzer's two processes among those it tells the
+/// server of, as a supervisor's.
+const place_requests: u8 = 0;
+const place_worker: u8 = 1;
+
+/// Tell the server that the process `process` of `role` was started in
+/// `place`, the one before it there reaped, its group the one the
+/// kernel gives for `client`'s connection (`SimIO.client_peer_group`).
+fn supervised_tell(
+    env: *Env,
+    place: u8,
+    process: u64,
+    role: protocol.ProcessRole,
+    client: usize,
+) void {
+    if (env.server.supervised.places[place] != null) {
+        Server.Processes.supervised_reaped(&env.server, place);
+    }
+    Server.Processes.supervised_started(&env.server, place, .{
+        .id = process,
+        .role = role,
+        .group = env.io.client_peer_group(client),
+    });
 }
 
 fn env_deinit(env: *Env) void {
@@ -922,7 +951,7 @@ fn tick(env: *Env) void {
 }
 
 /// Take the kills the server asked for, as main.zig does after each
-/// call into the server, by the pid each connection was accepted with:
+/// call into the server, by the id of each process:
 /// of the request process, for an answer that broke the protocol; or
 /// of the worker process, for a stopped run it did not say it was free
 /// of within the grace, or after a run that did not end cleanly (it
@@ -934,16 +963,16 @@ fn tick(env: *Env) void {
 fn kills_take(env: *Env) bool {
     var killed = false;
     for (0..2 + 1) |_| {
-        const pid = env.server.sidecar_kill_take() orelse return killed;
+        const process = env.server.sidecar_kill_take() orelse return killed;
         const worker = &env.io.clients[worker_client];
-        if (worker.fd > 0 and pid == env.io.client_peer_pid(worker_client)) {
+        if (process == env.worker_process) {
             if (worker.connected) {
                 env.io.disconnect_client(worker_client);
                 env.stats.worker_kills += 1;
             }
             continue;
         }
-        assert(pid == env.io.client_peer_pid(sidecar_client));
+        assert(process == env.process);
         // One request process: one kill at a time.
         assert(!killed);
         killed = true;
@@ -982,6 +1011,7 @@ fn sidecar_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[sidecar_client].accepted) break;
     } else @panic("sidecar answer fuzz: the sidecar's connection was not accepted");
+    supervised_tell(env, place_requests, env.process, .requests, sidecar_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
@@ -1024,6 +1054,7 @@ fn worker_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[worker_client].accepted) break;
     } else @panic("sidecar answer fuzz: the worker's connection was not accepted");
+    supervised_tell(env, place_worker, env.worker_process, .worker, worker_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(

@@ -117,8 +117,16 @@ arguments.
   your `.tigerweb` start hook is given under `dev`, where the server
   runs the hook with `sh -c`. A third,
   `TIGERWEB_ROLE`, says what the process is: `requests`, or `worker`.
-  The sidecar refuses to start without it, so a wrapper that clears
-  the environment has to pass all three on.
+  A fourth, `TIGERWEB_PROCESS`, is the process's id, which it gives
+  the server when it connects. The sidecar refuses to start without the
+  role (a worker process without its id too), so a wrapper that clears
+  the environment has to pass all four on.
+- Keep what the command starts in its process group: the server pairs
+  only a sidecar that runs in the group of the process it started, so
+  that when it stops one it stops everything that process started. A
+  start hook that daemonizes, or moves a process into a group or
+  session of its own (`setsid`), or runs it in another container, has
+  that process refused.
 - In a project with workers the server also starts worker processes,
   4 unless `--workers=N` (1 to 16) says otherwise, each the same
   command with `TIGERWEB_ROLE=worker`; 2 under `dev`. A worker process runs one
