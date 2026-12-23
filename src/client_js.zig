@@ -72,6 +72,7 @@ pub const Kind = enum(u8) {
     labeled_statement,
     break_statement,
     continue_statement,
+    return_statement,
     with_statement,
     import_statement,
     export_statement,
@@ -904,6 +905,63 @@ fn pattern_identifiers(
             try pattern_identifiers(arena, tree, left, out);
         },
         else => {},
+    }
+}
+
+// =====================================================================
+// What a function's body does itself
+// =====================================================================
+
+/// What the code under `from` does itself, not in a function or a class
+/// nested in it: its first `await` (an `await` expression or a
+/// `for await`), its first `return`, and its first `return false`.
+pub const Own = struct {
+    await_first: ?u32 = null,
+    return_first: ?u32 = null,
+    return_false: ?u32 = null,
+};
+
+pub fn own_of(tree: *const Tree, from: u32) Own {
+    var own: Own = .{};
+    own_walk(tree, from, &own);
+    return own;
+}
+
+fn own_walk(tree: *const Tree, index: u32, own: *Own) void {
+    for (tree.children_of(index)) |child| {
+        const n = tree.node(child);
+        switch (n.kind) {
+            .function_declaration,
+            .generator_function_declaration,
+            .function_expression,
+            .generator_function,
+            .arrow_function,
+            .method_definition,
+            .class_body,
+            => continue,
+            .await_expression => if (own.await_first == null) {
+                own.await_first = child;
+            },
+            // `for await (x of xs)`: the `await` is a token of the loop.
+            .token => if (tree.node(index).kind == .for_in_statement and
+                own.await_first == null and std.mem.eql(u8, tree.text(child), "await"))
+            {
+                own.await_first = child;
+            },
+            .return_statement => {
+                if (own.return_first == null) own.return_first = child;
+                if (own.return_false == null) {
+                    for (tree.children_of(child)) |value| {
+                        if (tree.node(value).kind == .token) continue;
+                        if (tree.node(unparenthesized(tree, value)).kind == .false) {
+                            own.return_false = child;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        own_walk(tree, child, own);
     }
 }
 

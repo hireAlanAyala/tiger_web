@@ -42,20 +42,12 @@ const engine_whole = "the engine works a bound value out whole from what the bui
 /// Where a literal is and what it holds: the refusals of place.
 pub const texts_place = .{
     .client_tagged_template = error_text(
-        "a handler or `{{ }}` in a tagged template",
-        "a tagged template",
-        "the tag function receives the raw text too, so the build cannot rewrite it " ++
-            "without changing what the program sees",
-        "write the page in an untagged template literal",
-    ),
-    .client_handler_outside_markup = error_text(
-        "a handler attribute in a string that holds no tag",
-        "`{name}` outside markup",
-        "the build reads a literal as markup when it holds a tag; this one does not, so " ++
-            "the build cannot tell whether this is an attribute, and it would reach the " ++
-            "browser as written, where the page's policy refuses it",
-        "write `{name}` in the literal that holds its tag; to choose it, choose between " ++
-            "whole literals: `${cond ? ` onclick=\"...\"` : \"\"}`",
+        "a handler, a signals script or `{{ }}` in a tagged template",
+        "a tagged template's markup is not read",
+        "the tag function is given the template's parts and returns what it likes, so " ++
+            "the build cannot compile or rewrite what is in them: it checks only where " ++
+            "the template's server values go",
+        "write the page in an untagged template literal (`String.raw` is read as one)",
     ),
     .client_literal_starts_in_tag = error_text(
         "a literal starts inside a tag the build cannot see",
@@ -223,6 +215,63 @@ pub const texts_place = .{
         "open and close the script in one string or template literal; glue the page " ++
             "around it, not through it",
     ),
+    .client_foreign_end_tag = error_text(
+        "an end tag inside <svg> or <math> that does not close the element open there",
+        "inside <{name}>",
+        "inside svg and math a browser reads the content of <style>, <title>, " ++
+            "<textarea> and the like as markup or as text by which element is open, " ++
+            "and it recovers from an end tag out of place in ways the build does not " ++
+            "follow: a server value after it could be read as markup",
+        "close every element inside <{name}> with its own end tag, in the order they " ++
+            "were opened (a <p> or <li> inside <foreignObject> too)",
+    ),
+    .client_value_outside_sig = error_text(
+        "`value(...)` in an attribute",
+        "the encoder for a script",
+        "`value` writes JSON for a `sig`'s first value: a string's own `\"` ends the " ++
+            "attribute, and the rest of it is read as attributes",
+        "encode an attribute's value with the markup encoder (`esc`); `value` is for " ++
+            "`sig x = ${value(x)};`",
+    ),
+    .client_srcdoc = error_text(
+        "a server value or `{{ }}` in `srcdoc`",
+        "{name} in a page of its own",
+        "`srcdoc` is a whole page of the same origin: the browser decodes the " ++
+            "attribute and reads its text as markup again, so a visitor's text there is " ++
+            "tags and scripts the build never read",
+        "write `srcdoc` as fixed text, or serve the page from a route and name it in `src`",
+    ),
+    .client_script_type_not_exact = error_text(
+        "a signals script whose type is not exactly `kissly`",
+        "not `type=\"kissly\"`",
+        "the engine finds a signals script by its type as written, lower case and " ++
+            "without spaces; this one it would not find, and its signals would not exist",
+        "write `<script type=\"kissly\">`",
+    ),
+    .client_script_in_foreign = error_text(
+        "a signals script inside <svg> or <math>",
+        "inside <{name}>",
+        "a <script> there is an element of svg or math, not HTML's: the engine does " ++
+            "not read it, and its signals would not exist",
+        "write the signals script outside <{name}>",
+    ),
+    .client_script_comment_open = error_text(
+        "`<!--` in a signals script",
+        "a browser reads the script on from here",
+        "after `<!--` in a script a browser takes a later `<script` for part of the " ++
+            "script's text, and then a `</script>` no longer ends it: the script would " ++
+            "run on to the end of the page",
+        "write the two apart: `\"<!\" + \"--\"`",
+    ),
+    .client_import_leaves_project = error_text(
+        "an import that leaves the project's directory",
+        "outside the project",
+        "the handlers that run are a copy under `tigerweb/run/`, where the project's " ++
+            "own files are found by the same relative path; a file outside the " ++
+            "project's directory is not, and the import would fail when the server starts",
+        "import it by a package's name (`node_modules` is found from the copy), or keep " ++
+            "the file inside the project's directory",
+    ),
 };
 
 /// A handler attribute and a `{{ }}`: what each must be to be compiled.
@@ -367,6 +416,34 @@ pub const texts_pieces = .{
             "this control goes on in another literal",
         "write the whole control, with `value=\"{{{name}}}\"`, in one literal",
     ),
+    .client_binding_reads_no_signal = error_text(
+        "a `{{ }}` that reads no signal",
+        "no `sig` or script's function is read here",
+        "a `{{ }}` is worked out again when a signal it reads changes, and the build " ++
+            "replaces it with a marker for the engine: one that reads no signal and no " ++
+            "function of a signals script never changes, and braces meant for another " ++
+            "program (a mail merge, a template shown as text) would be erased",
+        "declare the signal (`sig name = ...;` in a `<script type=\"kissly\">`); to show " ++
+            "braces as text write `&#123;&#123;` and `&#125;&#125;`; or build the text in " ++
+            "the handler",
+    ),
+    .client_binding_text_moved = error_text(
+        "a `{{ }}` in text where a browser keeps no text",
+        "a browser moves text out of <{name}>",
+        "text is not allowed directly inside this element: the browser moves it " ++
+            "elsewhere and leaves the build's markers behind, so the engine would find " ++
+            "no text to change",
+        "put the `{{ }}` in an element that holds text: a cell (`<td>`), an `<option>`, " ++
+            "or after the element",
+    ),
+    .client_handler_async_returns_false = error_text(
+        "`return false` in a handler that awaits",
+        "returned after the event is over",
+        "a handler that uses `await` is an async function: what it returns is a " ++
+            "promise, and by the time it settles the browser has already done the " ++
+            "event's default",
+        "call `event.preventDefault()` before the first `await`",
+    ),
 };
 
 /// A signals script: its `sig`s and its names.
@@ -424,6 +501,21 @@ pub const texts_scripts = .{
         "the engine reads first values with `JSON.parse`: single quotes, a leading `.`, " ++
             "`+`, `_` separators, hex and JavaScript's own escapes are not JSON",
         "write the first value of `{name}` as JSON: `\"text\"`, `12`, `true`",
+    ),
+    .client_sig_not_finite = error_text(
+        "a `sig`'s first value is a number a signal cannot hold",
+        "`{name}` would be Infinity",
+        "a signal holds a boolean, a finite number or a string; this number is past " ++
+            "what JavaScript's numbers hold, and the engine would refuse the page",
+        "write a number below 1.8e308, or a string",
+    ),
+    .client_script_return = error_text(
+        "`return` at the top of a signals script",
+        "ends the script",
+        "a signals script's code is compiled as the body of a function that gives the " ++
+            "engine the script's functions at its end: a `return` before it would leave " ++
+            "the page without them",
+        "write the rest in an `if`, or in a function",
     ),
     .client_sig_reads_signal = error_text(
         "a signal's first value reads a signal",
@@ -601,9 +693,19 @@ pub const texts_code = .{
         "not in an async function",
         "the client file is one JavaScript module, where `await` is only an operator of " ++
             "an async function and a browser refuses the module otherwise: no page would " ++
-            "run any of its code. A handler is an async function; a `{{ }}`, the top of a " ++
+            "run any of its code. A handler may await (it is then an async function); a " ++
+            "`{{ }}`, the top of a " ++
             "signals script and the code of `js` are not: they run to their end at once",
         "await in a handler, or in an `async function` of the signals script that a " ++
             "handler calls: `async function save() { await operation.save_note(id, data); }`",
+    ),
+    .client_code_refused_by_browser = error_text(
+        "client code a browser refuses to load",
+        "{name}",
+        "the client file is one JavaScript module, and a browser that finds one error " ++
+            "of syntax in it runs none of it: no page would have a handler, a signal or " ++
+            "a `{{ }}`. The build reads client code with a parser that lets some of these " ++
+            "errors through, so it gives the whole file to node's, which is a browser's",
+        "fix the code here; the words are the JavaScript parser's own",
     ),
 };

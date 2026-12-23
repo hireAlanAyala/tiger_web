@@ -393,6 +393,7 @@ function routesOf(db) {
     route('get_live_big', 'GET', '/live-big', { live: true, reads: ['big'], prefetch: () => ({ big: db().big }), render: misc.renderLiveBig }),
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
+    route('get_events', 'GET', '/events', { prefetch: () => ({}), render: form.renderEvents }),
   ]
 }
 

@@ -66,7 +66,14 @@ pub const Literal = struct {
     /// The closing delimiter's offset.
     end_offset: u32,
     holes: []const Hole,
+    /// A template after a tag function other than `String.raw`: the
+    /// function is given the parts and returns what it likes, so the
+    /// pieces in it are not compiled and it is not rewritten.
     tagged: bool,
+    /// A `String.raw` template: its value is the text as written, a
+    /// backslash a backslash (`text` is that text). A rewrite cannot pad
+    /// it with `line_break`, which would be part of the value.
+    raw: bool = false,
     /// The first argument of `js(code, values)`.
     js_code: bool,
     /// In the arguments of `db.query`, `db.queryAll`, `db.execute` or
@@ -248,9 +255,14 @@ const Reader = struct {
                 continue;
             }
             if (char == '`') {
-                const tagged = previous == .value;
+                const raw = previous == .value and string_raw_before(content, pos);
+                const tagged = previous == .value and !raw;
                 const index = reader.literals.items.len;
-                pos = try reader.template(pos, parent, depth, tagged, js_code);
+                pos = try reader.template(pos, parent, depth, .{
+                    .tagged = tagged,
+                    .raw = raw,
+                    .js_code = js_code,
+                });
                 reader.literals.items[index].sql = sql_depth != null;
                 previous = .value;
                 dot = false;
@@ -404,9 +416,10 @@ const Reader = struct {
         start: usize,
         parent: ?Parent,
         depth: u32,
-        tagged: bool,
-        js_code: bool,
+        options: struct { tagged: bool, raw: bool, js_code: bool },
     ) Error!usize {
+        const tagged = options.tagged;
+        const js_code = options.js_code;
         if (depth == nesting_max) return reader.stop(.nesting, start);
         const content = reader.content;
         try reader.scratch();
@@ -419,6 +432,7 @@ const Reader = struct {
             .end_offset = 0,
             .holes = &.{},
             .tagged = tagged,
+            .raw = options.raw,
             .js_code = js_code,
             .parent = parent,
         });
@@ -427,7 +441,12 @@ const Reader = struct {
         var holes: std.ArrayListUnmanaged(Hole) = .{};
         var pos = start + 1;
         while (true) {
-            const part = sql.part_decode(
+            const part = if (options.raw) raw_part(
+                content,
+                pos,
+                reader.scratch_bytes,
+                reader.scratch_offsets,
+            ) catch return reader.stop(.unreadable, start) else sql.part_decode(
                 content,
                 pos,
                 content.len,
@@ -447,6 +466,7 @@ const Reader = struct {
                     .end_offset = @intCast(part.stop),
                     .holes = holes.items,
                     .tagged = tagged,
+                    .raw = options.raw,
                     .js_code = js_code,
                     .parent = parent,
                 });
@@ -496,6 +516,53 @@ const Reader = struct {
         return pos;
     }
 };
+
+/// Whether the code before the backtick at `pos` is `String.raw`, the
+/// one tag function whose result the build knows: the text as written.
+fn string_raw_before(content: []const u8, pos: usize) bool {
+    const name = "String.raw";
+    const end = pos_before_space(content, pos);
+    if (end < name.len or !std.mem.eql(u8, content[end - name.len .. end], name)) return false;
+    const before = end - name.len;
+    if (before == 0) return true;
+    const char = content[before - 1];
+    return !identifier_char(char) and char != '.';
+}
+
+/// A part of a `String.raw` template, from `start` to its closing
+/// backtick or a `${`: the text as written, a backslash and the
+/// character after it both kept (so `\`` and `\${` end nothing), CR LF
+/// and CR each a line feed. `sql.part_decode`'s shape.
+fn raw_part(content: []const u8, start: usize, buffer: []u8, offsets: []u32) !sql.Part {
+    assert(buffer.len >= content.len);
+    assert(offsets.len >= content.len);
+    var len: usize = 0;
+    var pos = start;
+    while (pos < content.len) {
+        const char = content[pos];
+        if (char == '`') return .{ .len = len, .stop = pos, .substitution = false };
+        if (char == '$' and pos + 1 < content.len and content[pos + 1] == '{') {
+            return .{ .len = len, .stop = pos, .substitution = true };
+        }
+        if (char == '\\' and pos + 1 < content.len and content[pos + 1] != '\r' and
+            content[pos + 1] != '\n')
+        {
+            buffer[len] = char;
+            offsets[len] = @intCast(pos);
+            buffer[len + 1] = content[pos + 1];
+            offsets[len + 1] = @intCast(pos + 1);
+            len += 2;
+            pos += 2;
+            continue;
+        }
+        const line_feed = char == '\r' or char == '\n';
+        buffer[len] = if (line_feed) '\n' else char;
+        offsets[len] = @intCast(pos);
+        len += 1;
+        pos += if (char == '\r' and pos + 1 < content.len and content[pos + 1] == '\n') 2 else 1;
+    }
+    return error.Unclosed;
+}
 
 /// The end of the code before `pos`, past white space.
 /// `db.query`, `db.queryAll`, `db.execute` or `ctx.write`: a call whose

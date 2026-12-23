@@ -47,9 +47,11 @@ const client = @import("build_diagnostic_client.zig");
 pub const errors_max = 64;
 
 /// The most bytes of a diagnostic's one name (an operation, a status, a
-/// function, a module). Longer is cut and shown with `...`: a name is
-/// there to be recognised, and the caret shows the place in full.
-pub const name_size_max = 64;
+/// function, a module, or what a JavaScript parser said of the client
+/// file: the longest of V8's syntax errors is 126 bytes). Longer is cut
+/// and shown with `...`: a name is there to be recognised, and the caret
+/// shows the place in full.
+pub const name_size_max = 128;
 
 /// The most characters of a source line shown. Longer is cut and shown
 /// with `...`, so that a minified or generated line cannot fill a
@@ -692,7 +694,6 @@ pub const Kind = enum(u8) {
     write_replace,
     // A page's client pieces: where a literal is and what it holds.
     client_tagged_template,
-    client_handler_outside_markup,
     client_literal_starts_in_tag,
     client_literal_ends_in_tag,
     client_literal_ends_open,
@@ -714,6 +715,13 @@ pub const Kind = enum(u8) {
     client_inline_script,
     client_sig_in_plain_script,
     client_script_not_closed,
+    client_foreign_end_tag,
+    client_value_outside_sig,
+    client_srcdoc,
+    client_script_type_not_exact,
+    client_script_in_foreign,
+    client_script_comment_open,
+    client_import_leaves_project,
     // A handler attribute and a `{{ }}`.
     client_attribute_duplicate,
     client_handler_unquoted,
@@ -735,6 +743,9 @@ pub const Kind = enum(u8) {
     client_backslash,
     client_mirror_not_bound,
     client_mirror_unchecked,
+    client_binding_reads_no_signal,
+    client_binding_text_moved,
+    client_handler_async_returns_false,
     // A signals script.
     client_sig_not_first,
     client_sig_not_one_name,
@@ -744,6 +755,8 @@ pub const Kind = enum(u8) {
     client_sig_encoder_required,
     client_sig_not_a_value,
     client_sig_not_json,
+    client_sig_not_finite,
+    client_script_return,
     client_sig_reads_signal,
     client_sig_unreadable,
     client_name_collides,
@@ -770,6 +783,7 @@ pub const Kind = enum(u8) {
     client_js_code_two_ways,
     client_declared_twice,
     client_await_not_async,
+    client_code_refused_by_browser,
 };
 
 pub fn text_of(kind: Kind) Text {

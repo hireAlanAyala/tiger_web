@@ -205,23 +205,65 @@ function declarationsApply() {
 // --- handlers --------------------------------------------------------------
 
 const wired = new WeakMap() // element -> the event types listened to
+// On <body> these are the window's events (HTML, "window-reflecting body
+// element event handler set" and the window's own handlers): the browser's
+// own `<body onload>` is `window.onload`. The engine listens on the window
+// for the ones the body names; the handler's `this` is the window.
+const windowEvents = new Set(['blur', 'error', 'focus', 'load', 'resize', 'scroll',
+  'afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange', 'message',
+  'messageerror', 'offline', 'online', 'pagehide', 'pagereveal', 'pageshow', 'pageswap',
+  'popstate', 'rejectionhandled', 'storage', 'unhandledrejection', 'unload'])
+const windowWired = new Set()
+// An image or a frame may load, or fail to, before the first fill, when no
+// handler can run yet (the signals are not read). Its `load` or `error` is
+// kept and its handler run right after the first fill, the event by then
+// past its dispatch (no `currentTarget`). Other events before the first
+// fill run nothing, as before: the page is hidden until then. Bounded: a
+// page with more such events than this before its first fill loses the rest.
+const earlyTypes = new Set(['load', 'error'])
+const earlyMax = 256
+const early = [] // { holder, self, event }
 
 function listener(event) {
   const element = event.currentTarget
-  const text = element.getAttribute(handlerPrefix + event.type)
+  if (element === document.body && windowEvents.has(event.type)) return
+  handlerRun(element, element, event)
+}
+
+function windowListener(event) {
+  if (document.body !== null) handlerRun(document.body, window, event)
+}
+
+// The handler `holder` names for the event, run with `self` as its `this`.
+// A handler that awaits is an async function: what it throws arrives as a
+// rejected promise, and is reported as a plain handler's throw is.
+function handlerRun(holder, self, event) {
+  const text = holder.getAttribute(handlerPrefix + event.type)
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
-  if (!ready || inStep || text === null) return
+  if (text === null) return
+  if (!ready) {
+    if (earlyTypes.has(event.type) && early.length < earlyMax) early.push({ holder, self, event })
+    return
+  }
+  if (inStep) return
   const id = markerId.exec(text)
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
   }
   let result
   try {
-    result = handlers[id[1]].call(element, signalsByName, functionsByName, operation, event)
+    result = handlers[id[1]].call(self, signalsByName, functionsByName, operation, event)
   } catch (error) { failed('a handler threw', error); return }
   if (result === false) event.preventDefault()
+  else if (result instanceof Promise) result.catch((error) => failed('a handler threw', error))
+}
+
+function earlyRun() {
+  for (const { holder, self, event } of early.splice(0)) {
+    if (holder.isConnected) handlerRun(holder, self, event)
+  }
 }
 
 function wire(element) {
@@ -229,6 +271,12 @@ function wire(element) {
   for (const attribute of element.attributes) {
     if (!attribute.name.startsWith(handlerPrefix)) continue
     const type = attribute.name.slice(handlerPrefix.length)
+    // Only for the events the body names: a listener for `unload` or
+    // `beforeunload` costs a page its place in the back/forward cache.
+    if (element === document.body && windowEvents.has(type)) {
+      if (!windowWired.has(type)) { windowWired.add(type); addEventListener(type, windowListener) }
+      continue
+    }
     let types = wired.get(element)
     if (types === undefined) wired.set(element, (types = new Set()))
     if (types.has(type)) continue
@@ -904,6 +952,7 @@ function init() {
     // The document's js and signals items, once the page is filled.
     if (answer !== null) for (const item of answer.items) effectRun(item)
     redraw()
+    earlyRun()
     remember(record.applyMs, performance.now() - started)
     document.documentElement.style.visibility = ''
     if (development) unmarkedBraces(document.body)

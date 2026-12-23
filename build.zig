@@ -1157,6 +1157,7 @@ fn build_unit_tests(
         "src/client_build.zig",
         "src/client_build_test.zig",
         "src/client_build_cases_test.zig",
+        "src/client_build_review_test.zig",
     });
 
     // Framework modules — no sqlite, no libc.

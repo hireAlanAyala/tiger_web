@@ -39,3 +39,22 @@ export function render() {
 export function renderSave(ctx) {
   return [signals({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })]
 }
+
+// Handlers as the build compiles them: plain ones and one that awaits,
+// the window's events named on <body>, and an image that loads and one
+// that fails before the first fill.
+export function renderEvents() {
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Events</title></head>
+<body data-k-h-load="21" data-k-h-resize="20" data-k-h-hashchange="22">
+<script type="kissly">sig seen = "";</script>
+<img id="ok" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" data-k-h-load="23">
+<img id="bad" alt="" src="data:image/gif;base64,AAAA" data-k-h-error="24">
+<button id="plain" data-k-h-click="25">Plain</button>
+<button id="later" data-k-h-click="26">Later</button>
+<a id="stay" href="/board" data-k-h-click="27">Stay</a>
+<p id="seen"><!--k:20--><!--/k--></p>
+</body>
+</html>`
+}

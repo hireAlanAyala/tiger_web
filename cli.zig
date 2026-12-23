@@ -407,6 +407,10 @@ fn project_generate(
 
     // Step 2: Run the user's build hook (from .tigerweb file).
     try run_cmd(allocator, &.{ "sh", "-c", build_hook });
+
+    // Step 3: the copy of the handlers the scan made, put in place of
+    // the one that ran, now that the module importing it is written.
+    try scanner.client_swap(allocator, .{ .development = options.development });
 }
 
 /// Compile the project's server from the generated project file. The

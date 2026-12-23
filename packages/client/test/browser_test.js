@@ -5,7 +5,7 @@
 //
 //   node packages/client/test/browser_test.js [sections]
 //
-// sections: a comma-separated subset of A to K; all when none is given.
+// sections: a comma-separated subset of A to L; all when none is given.
 //   A  a live operation whose render is a whole document
 //   B  rule 2: what a stream draws, nothing else touches
 //   C  rule 3: calls of one read operation answered out of order
@@ -16,6 +16,8 @@
 //   H  the back/forward cache
 //   J  timings on 1,020 elements
 //   K  a form: a signals script's functions, a submit, bound attributes
+//   L  handlers: plain and awaiting, the window's events on <body>, an
+//      image's load and error before the first fill
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -115,6 +117,7 @@ try {
   if (runs('H')) await sectionH()
   if (runs('J')) await sectionJ()
   if (runs('K')) await sectionK()
+  if (runs('L')) await sectionL()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -529,6 +532,33 @@ async function sectionK() {
   check('the write\'s render sets signals: the message and an empty body; the textarea\'s value follows; after await, sending is false and the empty body disables the button', await page(),
     { body: '', left: '20', disabled: true, href: '/n/n1/view', message: 'Saved: first draft', sending: false })
   check('the server received the body the signal held', ctl.db.notes, ['first draft'])
+}
+
+async function sectionL() {
+  section = 'L'
+  control.reset()
+  await open('/events')
+  const seen = async () => (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
+  await until(`document.getElementById('seen').textContent.includes('load:')`, 'the window\'s load')
+  check('an image\'s load and another\'s error from before the first fill ran their handlers after it, and <body>\'s load ran for the window\'s, `this` the window',
+    await seen(), ['img-error:bad', 'img-load:ok', 'load:true'])
+  await js(`window.dispatchEvent(new Event('resize'))`)
+  await js(`location.hash = 'here'`)
+  await until(`document.getElementById('seen').textContent.includes('hashchange:')`, 'the hash change')
+  check('<body>\'s resize and hashchange are the window\'s', (await seen()).filter((x) => /^(resize|hashchange)/.test(x)), ['hashchange:true', 'resize:true'])
+  check('the body element itself listens for none of them', await js(`(() => { const before = document.getElementById('seen').textContent; document.body.dispatchEvent(new Event('resize')); return document.getElementById('seen').textContent === before })()`), true)
+  const errors0 = await js(`${record}.errors.length`)
+  await js(`document.getElementById('plain').click()`)
+  check('a plain handler that throws is reported once, what it did before stays', [await js(`${record}.errors.slice(${errors0})`), (await seen()).includes('plain')], [['plain threw'], true])
+  await js(`document.getElementById('later').click()`)
+  await until(`${record}.errors.length > ${errors0 + 1}`, 'the awaiting handler\'s failure')
+  check('a handler that awaits and then throws is reported the same way', [await js(`${record}.errors.slice(${errors0 + 1})`), (await seen()).includes('later')], [['later threw'], true])
+  const location0 = await js('location.href')
+  await js(`document.getElementById('stay').click()`)
+  await sleep(100)
+  check('a plain handler\'s `return false` stops the link', [await js('location.href'), (await seen()).includes('stay')], [location0, true])
+  // The two failures above are the test's own.
+  for (let i = logs.length - 1; i >= 0; i--) if (/a handler threw/.test(logs[i])) logs.splice(i, 1)
 }
 
 async function sectionI() {

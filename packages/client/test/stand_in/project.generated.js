@@ -24,6 +24,7 @@ export const routes = {
   gone: {"method":"POST","path":"/gone","params":[],"live":false,"read":false},
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
+  get_events: {"method":"GET","path":"/events","params":[],"live":false,"read":true},
 }
 export const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
@@ -58,6 +59,30 @@ $kf.save()
   11: function ($ks, $kf, operation, event) {
 $ks.body = this.value
 },
+  20: function ($ks, $kf, operation, event) {
+$ks.seen += 'resize:' + (this === window) + ' '
+},
+  21: function ($ks, $kf, operation, event) {
+$ks.seen += 'load:' + (this === window) + ' '
+},
+  22: function ($ks, $kf, operation, event) {
+$ks.seen += 'hashchange:' + (this === window) + ' '
+},
+  23: function ($ks, $kf, operation, event) {
+$ks.seen += 'img-load:' + this.id + ' '
+},
+  24: function ($ks, $kf, operation, event) {
+$ks.seen += 'img-error:' + this.id + ' '
+},
+  25: function ($ks, $kf, operation, event) {
+$ks.seen += 'plain '; throw new Error('plain threw')
+},
+  26: async function ($ks, $kf, operation, event) {
+await null; $ks.seen += 'later '; throw new Error('later threw')
+},
+  27: function ($ks, $kf, operation, event) {
+$ks.seen += 'stay '; return false
+},
 }
 export const texts = {
   0: function ($ks, $kf) { return ($ks.draft) },
@@ -71,6 +96,7 @@ export const texts = {
   12: function ($ks, $kf) { return ($ks.body) },
   13: function ($ks, $kf) { return ($ks.sending || $ks.body.length === 0) },
   14: function ($ks, $kf) { return ($ks.noteId) },
+  20: function ($ks, $kf) { return ($ks.seen) },
 }
 export const attrs = {
   0: {"n":"value","p":[0]},
@@ -92,6 +118,9 @@ return {  }
 },
   "message,resultsFor,q\n\n": function ($ks, $kf, operation) {
 
+return {  }
+},
+  "seen\n": function ($ks, $kf, operation) {
 return {  }
 },
   "noteId,body,message,sending\n\n    function left() { return 20 - body.length; }\n    async function save() {\n      sending = true;\n      try { await operation.save_note(null, { body }); }\n      finally { sending = false; }\n    }\n  ": function ($ks, $kf, operation) {

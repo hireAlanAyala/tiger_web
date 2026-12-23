@@ -12,15 +12,27 @@
 //! above the copy is a link to the project's own, so that an import that
 //! leaves the scanned directory, a `package.json` or a `tsconfig.json`
 //! is found where it is found from the original: a copy differs from its
-//! file only in its literals. The sidecar, `replay` and the handlers'
-//! fingerprint all start from the generated module, so all three run
-//! and hash the copies, the code that answers. A project that does not
-//! write the client's syntax runs its own files, as before, and has no
-//! copy.
+//! file only in its literals. An import that leaves the project's
+//! directory cannot be found so, and is refused by the build
+//! (`client_import_leaves_project`). The sidecar, `replay` and the
+//! handlers' fingerprint all start from the generated module, so all
+//! three run and hash the copies, the code that answers. A project that
+//! does not write the client's syntax runs its own files, as before,
+//! and has no copy.
+//!
+//! The copy is written in two steps, around the project's build hook
+//! (its codegen, which writes the module that imports the copies):
+//! `write` makes it whole beside the one that runs (`tigerweb/run.next`),
+//! from the bytes the scan read, never from the directory read a second
+//! time; `swap`, after the hook succeeded, puts it in the place of the
+//! old one in one step. A build that stops anywhere before leaves the
+//! copy and the module that ran before, which agree.
 //!
 //! Its own file because `annotation_scanner.zig` is near the blob limit.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const stdx = @import("stdx");
 const assert = std.debug.assert;
 
 const scanner = @import("annotation_scanner.zig");
@@ -56,6 +68,7 @@ pub fn check(
     diagnostics: *diagnostic.List,
     annotations: []const Annotation,
     files: []const FileRecord,
+    scan_dir: []const u8,
     options: Options,
 ) !Result {
     var sources = std.ArrayList(u16).init(arena);
@@ -65,15 +78,30 @@ pub fn check(
     }
     const operations = try operations_of(arena, annotations, files);
     const renders = try renders_of(arena, annotations, files);
+    // Where the copy is laid out: known only for a directory that
+    // exists, and one that holds no source is refused by the scan.
+    const scan_path: ?[]const u8 = if (sources.items.len > 0)
+        try scan_path_of(arena, scan_dir)
+    else
+        null;
     const output = try client_build.build(arena, diagnostics, .{
         .files = files,
         .sources = sources.items,
         .operations = operations,
         .renders = renders,
         .development = options.development,
+        .source_dir = if (scan_path) |path| .{
+            .given = scan_dir_trimmed(scan_dir),
+            .project = path,
+        } else null,
     });
     assert(output.copies.len == sources.items.len);
     if (!output.active) assert(output.table.len == 0);
+    // The client file, parsed as a browser parses it: on every build.
+    if (output.active) {
+        const stderr = std.io.getStdErr().writer();
+        try client_build.module_check(arena, diagnostics, &output, stderr);
+    }
     return .{ .output = output, .sources = sources.items };
 }
 
@@ -92,9 +120,12 @@ fn operations_of(
     files: []const FileRecord,
 ) ![]const client_build.Operation {
     var operations = std.ArrayList(client_build.Operation).init(arena);
-    for (annotations) |ann| {
+    // By pointer: `params` is a slice of the annotation's own names,
+    // which a copy of the annotation on the stack would not outlive.
+    for (annotations) |*ann| {
         if (ann.phase != .translate) continue;
-        const match = ann.route_match orelse continue;
+        if (ann.route_match == null) continue;
+        const match = &ann.route_match.?;
         const method = try std.ascii.allocUpperString(arena, @tagName(match.method));
         try operations.append(.{
             .name = ann.operation,
@@ -155,10 +186,14 @@ pub fn manifest_run_add(
 
 pub const WriteError = error{ScanDirectoryRefused};
 
-/// Writes the copy of `scan_dir` under `options.run_dir`, and the client
-/// file, when the project writes the client's syntax; removes both when
-/// it does not. The copy is made whole beside the old one and put in its
-/// place after: a copy that stops half-way is never the one that runs.
+fn next_path_of(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}.next", .{path});
+}
+
+/// Writes the copy of the scanned directory and the client file beside
+/// the ones that run (`<run_dir>.next`, `<table_path>.next`), when the
+/// project writes the client's syntax; leaves neither when it does not.
+/// `swap` puts them in place.
 pub fn write(
     arena: std.mem.Allocator,
     scan_dir: []const u8,
@@ -167,18 +202,11 @@ pub fn write(
     options: Options,
 ) !void {
     const cwd = std.fs.cwd();
-    const next_path = try std.fmt.allocPrint(arena, "{s}.next", .{options.run_dir});
-    const old_path = try std.fmt.allocPrint(arena, "{s}.old", .{options.run_dir});
+    const next_path = try next_path_of(arena, options.run_dir);
+    const table_next_path = try next_path_of(arena, options.table_path);
     try cwd.deleteTree(next_path);
-    try cwd.deleteTree(old_path);
-    if (!result.output.active) {
-        try cwd.deleteTree(options.run_dir);
-        cwd.deleteFile(options.table_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        return;
-    }
+    try cwd.deleteTree(table_next_path);
+    if (!result.output.active) return;
     const scan_path = try scan_path_of(arena, scan_dir);
     try cwd.makePath(next_path);
     var next = try cwd.openDir(next_path, .{});
@@ -186,14 +214,66 @@ pub fn write(
 
     try links_write(arena, next, scan_path, options.run_dir);
     try copy_write(arena, next, scan_dir, scan_path, files, result);
+    try cwd.writeFile(.{ .sub_path = table_next_path, .data = result.output.table });
+}
 
+/// Puts the copy and the client file `write` made in the place of the
+/// ones that ran, or removes those when `write` made none (the project
+/// writes none of the client's syntax). Called once everything that
+/// names the copy is written (the project's build hook has run): the
+/// copy and the module that imports it change together, or not at all.
+/// The copy changes places with the old one in one step where the
+/// system has it (Linux's `renameat2` with `RENAME_EXCHANGE`), so that
+/// `tigerweb/run/` is at no moment absent or half of each; elsewhere
+/// the old one is moved aside first.
+pub fn swap(arena: std.mem.Allocator, options: Options) !void {
+    const cwd = std.fs.cwd();
+    const next_path = try next_path_of(arena, options.run_dir);
+    const table_next_path = try next_path_of(arena, options.table_path);
+    const old_path = try std.fmt.allocPrint(arena, "{s}.old", .{options.run_dir});
+    try cwd.deleteTree(old_path);
+    const made = if (cwd.access(next_path, .{})) |_| true else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+    if (!made) {
+        try cwd.deleteTree(options.run_dir);
+        cwd.deleteFile(options.table_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        return;
+    }
+    try cwd.rename(table_next_path, options.table_path);
+    if (try exchange(arena, next_path, options.run_dir)) {
+        // The old copy is where the new one was made.
+        try cwd.deleteTree(next_path);
+        return;
+    }
     cwd.rename(options.run_dir, old_path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
     try cwd.rename(next_path, options.run_dir);
     try cwd.deleteTree(old_path);
-    try cwd.writeFile(.{ .sub_path = options.table_path, .data = result.output.table });
+}
+
+/// The two paths change places in one step: true when done; false when
+/// `b` does not exist yet or the system cannot (not Linux, a file system
+/// without it), and nothing was changed.
+fn exchange(arena: std.mem.Allocator, a: []const u8, b: []const u8) !bool {
+    if (builtin.os.tag != .linux) return false;
+    const linux = std.os.linux;
+    const a_z = try arena.dupeZ(u8, a);
+    const b_z = try arena.dupeZ(u8, b);
+    // RENAME_EXCHANGE of <linux/fs.h>, which Zig's library does not name.
+    const rename_exchange: u32 = 1 << 1;
+    const result = linux.renameat2(linux.AT.FDCWD, a_z, linux.AT.FDCWD, b_z, rename_exchange);
+    return switch (linux.E.init(result)) {
+        .SUCCESS => true,
+        .NOENT, .INVAL, .NOSYS => false,
+        else => |errno| return stdx.unexpected_errno("renameat2", errno),
+    };
 }
 
 /// The scanned directory as a path from the project's directory, `/`
@@ -263,8 +343,14 @@ fn links_write(
 }
 
 /// Every file of the scanned directory, under the same path in the
-/// copy: a file the client read as the build rewrote it, any other as
-/// it is.
+/// copy. A file the scan read is written from the bytes it read: as
+/// the build rewrote it when the client read it, as it was otherwise.
+/// The directory is then read for what the scan does not read (a
+/// `.json`, a `.sql`), copied as it is now. Between the scan and this
+/// an editor may have saved (by a rename), a branch may have changed:
+/// a file that went is not copied, a source file that came is left for
+/// the next build, which reads it, and a link that leads nowhere (an
+/// editor's lock file) is left out, as the scan leaves it out.
 fn copy_write(
     arena: std.mem.Allocator,
     next: std.fs.Dir,
@@ -273,39 +359,49 @@ fn copy_write(
     files: []const FileRecord,
     result: Result,
 ) !void {
+    const given = scan_dir_trimmed(scan_dir);
+    for (files, 0..) |file, index| {
+        assert(std.mem.startsWith(u8, file.path, given));
+        assert(file.path[given.len] == '/');
+        const destination = try path_join(arena, scan_path, file.path[given.len + 1 ..]);
+        if (std.fs.path.dirname(destination)) |directory| try next.makePath(directory);
+        const copy = copy_of(result, @intCast(index)) orelse file.content;
+        try next.writeFile(.{ .sub_path = destination, .data = copy });
+    }
+
     var source_dir = try std.fs.cwd().openDir(scan_dir, .{ .iterate = true });
     defer source_dir.close();
 
     var walker = try source_dir.walk(arena);
     defer walker.deinit();
 
-    var copied: usize = 0;
     while (try walker.next()) |entry| {
         const destination = try path_join(arena, scan_path, entry.path);
         switch (entry.kind) {
             .directory => try next.makePath(destination),
             .file => {
-                const scanned = try path_join(arena, scan_dir_trimmed(scan_dir), entry.path);
-                if (copy_of(files, result, scanned)) |copy| {
-                    try next.writeFile(.{ .sub_path = destination, .data = copy });
-                    copied += 1;
-                } else {
-                    try source_dir.copyFile(entry.path, next, destination, .{});
-                }
+                // A source file: written above, or new since the scan.
+                if (scanner.find_adapter(entry.basename) != null) continue;
+                if (std.fs.path.dirname(destination)) |directory| try next.makePath(directory);
+                source_dir.copyFile(entry.path, next, destination, .{}) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
             },
             // A link in the handlers' directory is linked to where it
             // leads, from the copy.
             .sym_link => {
                 var buffer: [std.fs.max_path_bytes]u8 = undefined;
-                const real = try source_dir.realpath(entry.path, &buffer);
+                const real = source_dir.realpath(entry.path, &buffer) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                if (std.fs.path.dirname(destination)) |directory| try next.makePath(directory);
                 try next.symLink(real, destination, .{});
             },
             else => {},
         }
     }
-    // Every file the client read was found in the directory and
-    // written: the scan read them from it.
-    assert(copied == result.sources.len);
 }
 
 fn scan_dir_trimmed(scan_dir: []const u8) []const u8 {
@@ -315,10 +411,10 @@ fn scan_dir_trimmed(scan_dir: []const u8) []const u8 {
     return scan_dir;
 }
 
-/// The copy of the file the scan read at `path`, if the client read it.
-fn copy_of(files: []const FileRecord, result: Result, path: []const u8) ?[]const u8 {
+/// The copy of the scan's file `file`, if the client read it.
+fn copy_of(result: Result, file: u16) ?[]const u8 {
     for (result.sources, result.output.copies) |index, copy| {
-        if (std.mem.eql(u8, files[index].path, path)) return copy;
+        if (index == file) return copy;
     }
     return null;
 }
@@ -347,4 +443,131 @@ test "annotation_client: the manifest's run is its first field, and only with a 
         "{\n  \"run\": \"tigerweb/run\",\n  \"annotations\": []\n}\n",
         try manifest_run_add(arena.allocator(), manifest, "tigerweb/run"),
     );
+}
+
+/// The files a scan of `handlers/` read, for `check` and `write`.
+fn test_files(arena: std.mem.Allocator, paths: []const []const u8) ![]const FileRecord {
+    const files = try arena.alloc(FileRecord, paths.len);
+    for (paths, files) |path, *file| {
+        const content = try std.fs.cwd().readFileAlloc(arena, path, 1 << 20);
+        file.* = .{ .path = path, .content = content };
+    }
+    return files;
+}
+
+test "annotation_client: the copy is what the scan read, and changes places after the hook" {
+    var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The functions name paths from the project's directory, as the
+    // build does: the test's directory is the project's while it runs.
+    var before = try std.fs.cwd().openDir(".", .{});
+    defer before.close();
+
+    try tmp.dir.setAsCwd();
+    defer before.setAsCwd() catch unreachable;
+
+    const cwd = std.fs.cwd();
+    const options: Options = .{ .development = false };
+    const page_v1 = "export const page = " ++
+        "`<script type=\"kissly\">sig n = 1;</script><p>{{n}}</p>`;\n";
+    const page_v2 = "export const page = " ++
+        "`<script type=\"kissly\">sig n = 2;</script><p>{{n}}</p>`;\n";
+    try cwd.makePath("handlers/deep");
+    try cwd.writeFile(.{ .sub_path = "handlers/page.ts", .data = page_v1 });
+    try cwd.writeFile(.{ .sub_path = "handlers/deep/gone.ts", .data = "export const gone = 1;\n" });
+    try cwd.writeFile(.{ .sub_path = "handlers/data.json", .data = "{}\n" });
+    try cwd.writeFile(.{ .sub_path = "package.json", .data = "{}\n" });
+
+    // The first build.
+    var list: diagnostic.List = .{};
+    const paths = [_][]const u8{ "handlers/page.ts", "handlers/deep/gone.ts" };
+    const files = try test_files(arena, &paths);
+    const first = try check(arena, &list, &.{}, files, "handlers/", options);
+    try testing.expectEqual(@as(u32, 0), list.errors_total);
+    try testing.expect(first.output.active);
+
+    // Between the scan and the copy: a file the scan read is saved
+    // again and another goes, a source file comes, an editor leaves a
+    // link that leads nowhere, and a data file goes.
+    try cwd.writeFile(.{ .sub_path = "handlers/page.ts", .data = "not what was checked" });
+    try cwd.deleteFile("handlers/deep/gone.ts");
+    try cwd.writeFile(.{ .sub_path = "handlers/new.ts", .data = "export const late = 1;\n" });
+    try cwd.symLink("walker@host.1234", "handlers/.#page.ts", .{});
+    try write(arena, "handlers/", files, first, options);
+
+    // Nothing runs from it yet.
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run", .{}));
+    try testing.expectError(error.FileNotFound, cwd.access(table_path_default, .{}));
+    try swap(arena, options);
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run.next", .{}));
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run.old", .{}));
+
+    const copied = try cwd.readFileAlloc(arena, "tigerweb/run/handlers/page.ts", 1 << 20);
+    try testing.expectEqualStrings(first.output.copies[0], copied);
+    try testing.expect(std.mem.indexOf(u8, copied, "<!--k:0-->") != null);
+    const gone = try cwd.readFileAlloc(arena, "tigerweb/run/handlers/deep/gone.ts", 1 << 20);
+    try testing.expectEqualStrings("export const gone = 1;\n", gone);
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run/handlers/new.ts", .{}));
+    var link_buffer: [64]u8 = undefined;
+    try testing.expectError(
+        error.FileNotFound,
+        cwd.readLink("tigerweb/run/handlers/.#page.ts", &link_buffer),
+    );
+    const data = try cwd.readFileAlloc(arena, "tigerweb/run/handlers/data.json", 1 << 20);
+    try testing.expectEqualStrings("{}\n", data);
+    // What is beside the handlers' directory is reached through a link.
+    const linked = try cwd.readFileAlloc(arena, "tigerweb/run/package.json", 1 << 20);
+    try testing.expectEqualStrings("{}\n", linked);
+    const table_v1 = try cwd.readFileAlloc(arena, table_path_default, 1 << 20);
+    try testing.expectEqualStrings(first.output.table, table_v1);
+
+    // A second build that stops before the hook is done (no `swap`)
+    // leaves the copy and the client file that ran.
+    try cwd.writeFile(.{ .sub_path = "handlers/page.ts", .data = page_v2 });
+    const files_second = try test_files(arena, &.{"handlers/page.ts"});
+    const second = try check(arena, &list, &.{}, files_second, "handlers", options);
+    try testing.expectEqual(@as(u32, 0), list.errors_total);
+    try write(arena, "handlers", files_second, second, options);
+    const still = try cwd.readFileAlloc(arena, "tigerweb/run/handlers/page.ts", 1 << 20);
+    try testing.expectEqualStrings(copied, still);
+    try testing.expectEqualStrings(
+        table_v1,
+        try cwd.readFileAlloc(arena, table_path_default, 1 << 20),
+    );
+
+    // With `swap` the new ones are in place, whole.
+    try swap(arena, options);
+    try testing.expectEqualStrings(
+        second.output.copies[0],
+        try cwd.readFileAlloc(arena, "tigerweb/run/handlers/page.ts", 1 << 20),
+    );
+    try testing.expectError(
+        error.FileNotFound,
+        cwd.access("tigerweb/run/handlers/deep/gone.ts", .{}),
+    );
+    try testing.expectEqualStrings(
+        second.output.table,
+        try cwd.readFileAlloc(arena, table_path_default, 1 << 20),
+    );
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run.next", .{}));
+
+    // A project that no longer writes the client's syntax has no copy.
+    const page_plain = "export const page = `<p>x</p>`;\n";
+    try cwd.writeFile(.{ .sub_path = "handlers/page.ts", .data = page_plain });
+    const files_third = try test_files(arena, &.{"handlers/page.ts"});
+    const third = try check(arena, &list, &.{}, files_third, "handlers", options);
+    try testing.expect(!third.output.active);
+    try write(arena, "handlers", files_third, third, options);
+    try testing.expectEqualStrings(
+        second.output.table,
+        try cwd.readFileAlloc(arena, table_path_default, 1 << 20),
+    );
+    try swap(arena, options);
+    try testing.expectError(error.FileNotFound, cwd.access("tigerweb/run", .{}));
+    try testing.expectError(error.FileNotFound, cwd.access(table_path_default, .{}));
 }

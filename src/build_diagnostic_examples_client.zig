@@ -16,7 +16,8 @@ const ts = "src/notes.ts";
 /// of its own: a page that writes the client, so that the project does.
 pub const beside: diagnostic.File = .{
     .path = "src/page.ts",
-    .content = "export const shown = `<p>{{1}}</p>`;\n",
+    .content = "export const shown = `<script type=\"kissly\">sig shown = 1;</script>" ++
+        "<p>{{shown}}</p>`;\n",
 };
 
 /// The operations the examples' pages may call.
@@ -35,13 +36,46 @@ pub fn example_place(kind: Kind) ?Example {
         .client_tagged_template => .{
             .path = ts,
             .source = "export const page = html`<button onclick=\"save()\">Save</button>`;\n",
-            .at = "<button",
+            .at = "onclick",
         },
-        .client_handler_outside_markup => .{
+        .client_foreign_end_tag => .{
             .path = ts,
-            .source = "const extra = ' onclick=\"save()\"';\n",
-            .at = "onclick=\"",
-            .name = "onclick",
+            .source = page("<svg><foreignObject><div></svg></div></foreignObject>" ++
+                "<style>.a { fill: red }</style></svg>"),
+            .at = "</svg>",
+            .name = "svg",
+        },
+        .client_value_outside_sig => .{
+            .path = ts,
+            .source = page("<p title=\"${value(title)}\">x</p>"),
+            .at = "${value(title)}",
+        },
+        .client_srcdoc => .{
+            .path = ts,
+            .source = page("<iframe srcdoc=\"${esc(preview)}\"></iframe>"),
+            .at = "${esc(preview)}",
+            .name = "a server value",
+        },
+        .client_script_type_not_exact => .{
+            .path = ts,
+            .source = page("<script type=\"Kissly\">sig n = 1;</script>"),
+            .at = "Kissly",
+        },
+        .client_script_in_foreign => .{
+            .path = ts,
+            .source = page("<svg><script type=\"kissly\">sig n = 1;</script></svg>"),
+            .at = "<script",
+            .name = "svg",
+        },
+        .client_script_comment_open => .{
+            .path = ts,
+            .source = script("sig note = \"<!--<script>\";"),
+            .at = "<!--",
+        },
+        .client_import_leaves_project => .{
+            .path = ts,
+            .source = "import { layout } from \"../../shared/layout.ts\";\n",
+            .at = "\"../../shared",
         },
         .client_literal_starts_in_tag => .{
             .path = ts,
@@ -163,6 +197,24 @@ pub fn example_place(kind: Kind) ?Example {
 
 pub fn example_piece(kind: Kind) ?Example {
     return switch (kind) {
+        .client_binding_reads_no_signal => .{
+            .path = ts,
+            .source = page("<p>Hello {{first_name}}</p>"),
+            .at = "{{first_name}}",
+        },
+        .client_binding_text_moved => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig total = 0;</script>" ++
+                "<table>{{total}}<tr><td>x</td></tr></table>"),
+            .at = "{{total}}",
+            .name = "table",
+        },
+        .client_handler_async_returns_false => .{
+            .path = ts,
+            .source = page("<form onsubmit=\"await operation.save_note(null, {}); " ++
+                "return false\">x</form>"),
+            .at = "return false",
+        },
         .client_attribute_duplicate => .{
             .path = ts,
             .source = page("<button onclick=\"a()\" onclick=\"b()\">x</button>"),
@@ -281,6 +333,18 @@ pub fn example_piece(kind: Kind) ?Example {
 
 pub fn example_script(kind: Kind) ?Example {
     return switch (kind) {
+        .client_sig_not_finite => .{
+            .path = ts,
+            .source = script("sig big = 1e999;"),
+            .at = "1e999",
+            .name = "big",
+        },
+        .client_script_return => .{
+            .path = ts,
+            .source = script("sig n = 1;\nif (n > 1) return;\nfunction add() { n++; }"),
+            .at = "return",
+            .after = "n > 1) ",
+        },
         .client_sig_not_first => .{
             .path = ts,
             .source = script("function f() {}\nsig n = 1;"),
@@ -398,6 +462,12 @@ pub fn example_script(kind: Kind) ?Example {
 
 pub fn example_code(kind: Kind) ?Example {
     return switch (kind) {
+        .client_code_refused_by_browser => .{
+            .path = ts,
+            .source = page("<button onclick=\"x = a ?? b || c\">x</button>"),
+            .at = "x = a",
+            .name = "Unexpected token '||'",
+        },
         .client_operation_computed => .{
             .path = ts,
             .source = page("<button onclick=\"operation[name](null, {})\">x</button>"),

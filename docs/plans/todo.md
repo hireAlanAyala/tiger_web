@@ -618,6 +618,47 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
 
 ---
 
+## The client's build: found by its second review (2026-12-23)
+
+Fixed in that round: `src/client_build_review_test.zig`. Left:
+
+- **Literals in helper files outside the handlers' directory are not
+  read.** A page's markup in `lib/layout.ts` is neither checked nor
+  rewritten: its handlers stay `on<event>` attributes, which the
+  policy refuses in the browser, and its server values are held to no
+  rule of place. A helper outside that imports a handler file back
+  gets the source, while the handlers get the copy. The build refuses
+  only an import that leaves the project's directory
+  (`client_import_leaves_project`). Wanted: the build reads every
+  file the handlers import, or refuses markup it finds it cannot read.
+- **A nested literal may end in another tag of the same state.**
+  `${c ? `a"><p title="b` : ``}` inside a quoted value begins and
+  ends in a double-quoted value, so it passes
+  `client_nested_literal_changes_context`, and the build reads what
+  follows as the first tag's (the review's finding 14). Wanted: a
+  nested literal ends in the tag and attribute it began in.
+- **The fuzzer has no browser in its loop**, and does not check where
+  the markers land. `client_markup_fuzz.zig` holds the generator's
+  word against the tokenizer's and the build's; all three could share
+  a misreading of HTML. Wanted: a slower run that loads built pages
+  in Chromium and reads back where each hole and marker is.
+- **The markers are not authenticated.** Markup that reaches a page
+  with `data-k-` attributes or `<!--k:N-->` comments kept (a
+  sanitiser that keeps `data-` attributes, text written without the
+  encoder) fires the page's own compiled handlers and texts, never
+  other code. Said in `client-light-state.md`, "Left to the developer";
+  the guide for the client must say it when it is written. Wanted, to
+  be costed: a per-build or per-answer token in the markers.
+- **A `{{ }}` names a signal by the file it is in.** The rule that a
+  `{{ }}` reads a signal looks at every signals script of the
+  project, and the compile at the file's own: `{{shown}}` in a file
+  that does not declare `shown` passes the rule and reads a global.
+  Two files with the same text are refused
+  (`client_same_text_two_ways`); one file alone is not.
+- **A call of any function named `js(` makes a project the client's.**
+  Harmless where the SDK's `js` is meant; a project with its own
+  `js` helper and no client syntax gets the copy and the engine.
+
 ## Review of the month's decisions (2026-12-11)
 
 Two reviews of everything decided from 2026-12-04 to 2026-12-10: the

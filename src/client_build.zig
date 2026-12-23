@@ -68,7 +68,14 @@ pub const Input = struct {
     operations: []const Operation,
     renders: []const Render,
     development: bool,
+    /// The scanned directory as the files' paths begin with it, and as a
+    /// path from the project's directory, where the copy that runs is
+    /// laid out by (`annotation_client.zig`). Null: the files' paths are
+    /// from the project's directory already.
+    source_dir: ?SourceDir = null,
 };
+
+pub const SourceDir = struct { given: []const u8, project: []const u8 };
 
 pub const Output = struct {
     /// The project writes the client's syntax.
@@ -84,7 +91,16 @@ pub const Output = struct {
     /// One per source, in `Input.sources`' order: the source as the
     /// copy that runs holds it.
     copies: []const []const u8,
+    /// Where each compiled piece is in `table`, and in the project: how
+    /// a place a JavaScript parser names in the client file is a place
+    /// in a handler file (`module_check`). In the table's order.
+    pieces: []const TablePiece = &.{},
 };
+
+/// A compiled piece in the client file: `table[start..end]`, its
+/// `// path:line:column` line included, and where its text begins in
+/// its file.
+pub const TablePiece = struct { start: u32, end: u32, file: u16, offset: u32 };
 
 /// The engine's script element, written after every page's `<head>`.
 pub fn engine_tag(arena: std.mem.Allocator, digest: [32]u8) ![]const u8 {
@@ -105,8 +121,11 @@ pub fn engine_file(arena: std.mem.Allocator, table: []const u8) !?[]const u8 {
 
 /// What a handler is wrapped in to be read as JavaScript: the function
 /// the table holds, so that what the build reads declares what the
-/// browser's does. A handler is async: it may `await` an operation's
-/// promise (client-light-state.md, "What a developer writes").
+/// browser's does. Read as async, since it may `await` an operation's
+/// promise (client-light-state.md, "What a developer writes"); compiled
+/// async only when its own code awaits (`handler_compile`): a plain
+/// handler stays a plain function, whose `return false` the engine
+/// takes as an inline handler's and whose throw it catches.
 const handler_prefix = "(async function ($ks, $kf, operation, event) {\n";
 const handler_suffix = "\n})";
 
@@ -149,6 +168,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
         };
     }
     for (files) |*file| try file.pass_one_report();
+    for (files) |*file| try file.imports_check();
     for (files) |*file| try file.scripts_read();
     for (files) |*file| try file.compile();
     for (files) |*file| try file.codes_read();
@@ -166,6 +186,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
         .engine = engine,
         .digest = digest,
         .copies = copies,
+        .pieces = project.pieces.items,
     };
 }
 
@@ -212,6 +233,12 @@ const Project = struct {
     attribute_next: u32 = 0,
     /// The signals the browser's code assigns, in any file.
     assigned: std.StringHashMapUnmanaged(void) = .{},
+    /// Every name a signals script of the project declares for the
+    /// page: its `sig`s and its functions. A `{{ }}` that reads none of
+    /// them reads no signal (`binding_compile`).
+    declared: std.StringHashMapUnmanaged(void) = .{},
+    /// The compiled pieces as the table holds them (`table_write_of`).
+    pieces: std.ArrayListUnmanaged(TablePiece) = .{},
 
     fn refuse(project: *Project, kind: Kind, file: u16, span: Span, options: struct {
         name: []const u8 = "",
@@ -392,25 +419,59 @@ const FileBuild = struct {
         }
     }
 
+    /// `text` in place of the literal's value from `a` to `b`, the
+    /// span's line breaks kept after it so that every line stays where
+    /// it was. Nothing pads a `String.raw` literal, where a backslash
+    /// and a line break are both part of the value: its line breaks are
+    /// returned, for the caller to write where markup ignores them
+    /// (`lines_keep`).
     fn replace(
         file: *FileBuild,
         literal: *const Literal,
         a: usize,
         b: usize,
         text: []const u8,
-    ) !void {
+    ) !u32 {
         assert(rewrite_safe(text));
         const start = literal.offset_of(a);
         const end = literal.offset_of(b);
         assert(start <= end);
-        const lines = std.mem.count(u8, file.content[start..end], "\n");
+        const lines: u32 = @intCast(std.mem.count(u8, file.content[start..end], "\n"));
         var padded: std.ArrayListUnmanaged(u8) = .{};
         try padded.appendSlice(file.project.arena, text);
-        for (0..lines) |_| try padded.appendSlice(file.project.arena, literals_reader.line_break);
+        if (!literal.raw) {
+            for (0..lines) |_| {
+                try padded.appendSlice(file.project.arena, literals_reader.line_break);
+            }
+        }
         try file.edits.append(
             file.project.arena,
             .{ .start = start, .end = end, .text = padded.items },
         );
+        return if (literal.raw) lines else 0;
+    }
+
+    /// `lines` line breaks at `at`, where markup ignores them: between a
+    /// tag's attributes, or in a comment of their own in text.
+    fn lines_keep(
+        file: *FileBuild,
+        literal: *const Literal,
+        at: usize,
+        lines: u32,
+        where: enum { tag, text },
+    ) !void {
+        if (lines == 0) return;
+        assert(literal.raw);
+        var text: std.ArrayListUnmanaged(u8) = .{};
+        if (where == .text) try text.appendSlice(file.project.arena, "<!--");
+        try text.appendNTimes(file.project.arena, '\n', lines);
+        if (where == .text) try text.appendSlice(file.project.arena, "-->");
+        const offset = literal.offset_of(at);
+        try file.edits.append(file.project.arena, .{
+            .start = offset,
+            .end = offset,
+            .text = text.items,
+        });
     }
 
     fn insert(
@@ -435,6 +496,43 @@ const FileBuild = struct {
         own: ?*const std.StringHashMapUnmanaged(void),
     ) FileResolver {
         return .{ .file = file, .own = own };
+    }
+
+    /// The file's path from the project's directory.
+    fn project_path(file: *const FileBuild) ![]const u8 {
+        const path = file.project.input.files[file.file].path;
+        const dir = file.project.input.source_dir orelse return path;
+        assert(std.mem.startsWith(u8, path, dir.given));
+        return std.mem.concat(file.project.arena, u8, &.{ dir.project, path[dir.given.len..] });
+    }
+
+    /// An import by a relative path that leaves the project's directory:
+    /// from the copy that runs (`tigerweb/run/`, laid out as the project
+    /// is) the same path leads somewhere else, and the server would not
+    /// start. Type-only imports are not in what runs.
+    fn imports_check(file: *FileBuild) !void {
+        const path = try file.project_path();
+        var depth_file: i32 = 0;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, ".")) continue;
+            depth_file += 1;
+        }
+        // The file's own name is no directory.
+        depth_file -= 1;
+        for (file.literals) |*literal| {
+            if (literal.holes.len > 0 or literal.parent != null) continue;
+            if (!std.mem.startsWith(u8, literal.text, "../")) continue;
+            if (!import_specifier(file.content, literal.span.start)) continue;
+            var depth = depth_file;
+            var segments = std.mem.splitScalar(u8, literal.text, '/');
+            const leaves = while (segments.next()) |segment| {
+                if (segment.len == 0 or std.mem.eql(u8, segment, ".")) continue;
+                depth += if (std.mem.eql(u8, segment, "..")) -1 else 1;
+                if (depth < 0) break true;
+            } else false;
+            if (leaves) file.refuse(.client_import_leaves_project, literal.span, "") catch {};
+        }
     }
 
     // -----------------------------------------------------------------
@@ -620,6 +718,7 @@ const FileBuild = struct {
             return file.refuse(.client_sig_without_value, name_span, name);
         const entry = try file.signals.getOrPut(file.project.arena, name);
         if (!entry.found_existing) entry.value_ptr.* = name_span.start;
+        try file.project.declared.put(file.project.arena, name, {});
         return .{ .name = name, .name_node = name_node.?, .value = value };
     }
 
@@ -668,6 +767,17 @@ const FileBuild = struct {
                 if (tree.node(child).kind == .template_substitution) return null;
             }
         }
+        if (json_number(text)) {
+            const number = std.fmt.parseFloat(f64, text) catch unreachable;
+            // `1e999`: JSON as written, Infinity as the engine reads it.
+            if (!std.math.isFinite(number)) {
+                return file.refuse(
+                    .client_sig_not_finite,
+                    span_of(literal, base + value.start, base + value.end),
+                    sig.name,
+                );
+            }
+        }
         return try json_value(file.project.arena, text) orelse
             file.refuse(
                 .client_sig_not_json,
@@ -687,6 +797,16 @@ const FileBuild = struct {
         }
         try file.backslash_check(literal, base + read.code_start, base + read.content.len);
         read.tree = try file.parse(literal, base + read.code_start, code, .client_script_syntax);
+        // The script is compiled as a function's body that returns the
+        // script's functions at its end.
+        if (js.own_of(&read.tree, read.tree.root).return_first) |found| {
+            const at = base + read.code_start + read.tree.node(found).start;
+            return file.refuse(
+                .client_script_return,
+                span_of(literal, at, at + "return".len),
+                "",
+            );
+        }
         // The engine reads the `sig`s with a few lines and no parser:
         // what it reads must be what the build read.
         const engine = try engine_signals_read(arena, read.content, literal.holes);
@@ -727,6 +847,7 @@ const FileBuild = struct {
             } else false;
             if (function) {
                 try file.functions.put(arena, name.*, {});
+                try file.project.declared.put(arena, name.*, {});
             } else {
                 try file.others.put(arena, name.*, {});
             }
@@ -878,12 +999,27 @@ const FileBuild = struct {
         const edits = try js.signal_edits(arena, &tree, tree.root, resolve);
         try file.checks(&tree, edits.references, position, .handler);
         try file.mirror_check(handler, &tree, edits.references);
+        // Async only when its own code awaits: an async function's
+        // `return false` and its throw reach the browser as a promise,
+        // after the event is over.
+        const own = js.own_of(&tree, wrapped_body(&tree));
+        const awaits = own.await_first != null;
+        if (awaits) {
+            if (own.return_false) |found| {
+                const node = tree.node(found);
+                return file.refuse(
+                    .client_handler_async_returns_false,
+                    position.span_of(node.start, node.end),
+                    "",
+                );
+            }
+        }
         const applied = try js.edits_apply(arena, code, edits.edits);
         const body = applied[handler_prefix.len .. applied.len - handler_suffix.len];
         const compiled = try std.fmt.allocPrint(
             arena,
-            "async function ($ks, $kf, operation, event) {{\n{s}\n}}",
-            .{body},
+            "{s}function ($ks, $kf, operation, event) {{\n{s}\n}}",
+            .{ if (awaits) "async " else "", body },
         );
         try file.function_check(
             literal,
@@ -902,9 +1038,16 @@ const FileBuild = struct {
             try named_of(arena, edits.references),
         );
         const marker = try std.fmt.allocPrint(arena, "data-k-h-{s}", .{attribute.name[2..]});
-        try file.replace(literal, attribute.name_start, attribute.name_end, marker);
+        const name_lines = try file.replace(
+            literal,
+            attribute.name_start,
+            attribute.name_end,
+            marker,
+        );
+        assert(name_lines == 0);
         const id = try std.fmt.allocPrint(arena, "{d}", .{entry.id});
-        try file.replace(literal, attribute.value_start, attribute.value_end, id);
+        const lines = try file.replace(literal, attribute.value_start, attribute.value_end, id);
+        try file.lines_keep(literal, attribute.value_end + 1, lines, .tag);
     }
 
     const Decoded = struct { text: []const u8, offsets: []const u32 };
@@ -1210,6 +1353,20 @@ const FileBuild = struct {
         const resolve = file.resolver(null);
         const edits = try js.signal_edits(arena, &tree, tree.root, resolve);
         try file.checks(&tree, edits.references, position, .binding);
+        // A `{{ }}` that reads no signal and no function of a signals
+        // script of the project: it would never be worked out again,
+        // and it is more often braces meant for another program, which
+        // the marker would erase.
+        const reads = try js.signal_edits(arena, &tree, tree.root, ProjectResolver{
+            .project = file.project,
+        });
+        if (reads.references.len == 0) {
+            return file.refuse(
+                .client_binding_reads_no_signal,
+                span_of(literal, binding.start, binding.end),
+                "",
+            );
+        }
         const applied = try js.edits_apply(arena, code, edits.edits);
         const compiled = try std.fmt.allocPrint(
             arena,
@@ -1232,7 +1389,8 @@ const FileBuild = struct {
             const marker = try std.fmt.allocPrint(arena, "<!--k:{d}-->{s}<!--/k-->", .{
                 entry.id, try fallback_text(arena, shown),
             });
-            try file.replace(literal, binding.start, binding.end, marker);
+            const lines = try file.replace(literal, binding.start, binding.end, marker);
+            try file.lines_keep(literal, binding.end, lines, .text);
         }
         return entry.id;
     }
@@ -1365,12 +1523,13 @@ const FileBuild = struct {
                 try std.mem.concat(arena, u8, &.{ " ", marker }),
                 false,
             );
-            try file.replace(
+            const lines = try file.replace(
                 literal,
                 tag.content.?.start,
                 tag.content.?.end,
                 try fallback_text(arena, shown),
             );
+            try file.lines_keep(literal, tag.gt, lines, .tag);
             return;
         }
         const attribute = tokens.attributes[first.target];
@@ -1386,15 +1545,17 @@ const FileBuild = struct {
                 try std.mem.concat(arena, u8, &.{ marker, " ", attribute.raw_name, glued })
             else
                 try std.mem.concat(arena, u8, &.{ marker, glued });
-            try file.replace(literal, attribute.name_start, after, kept);
+            const lines = try file.replace(literal, attribute.name_start, after, kept);
+            try file.lines_keep(literal, after, lines, .tag);
             return;
         }
-        try file.replace(
+        const lines = try file.replace(
             literal,
             attribute.value_start,
             attribute.value_end,
             try fallback_text(arena, shown),
         );
+        try file.lines_keep(literal, after, lines, .tag);
         try file.insert(
             literal,
             after,
@@ -1587,6 +1748,15 @@ const FileResolver = struct {
     }
 };
 
+/// A name some signals script of the project declares, in any file.
+const ProjectResolver = struct {
+    project: *const Project,
+
+    pub fn resolve(resolver: ProjectResolver, name: []const u8) ?Resolution {
+        return if (resolver.project.declared.contains(name)) .signal else null;
+    }
+};
+
 /// Signals only: what a `sig`'s first value may not read.
 const SignalsOnly = struct {
     inner: FileResolver,
@@ -1623,6 +1793,40 @@ fn operator_of(tree: *const js.Tree, index: u32) []const u8 {
     return std.mem.trim(u8, tree.source[tree.node(left).end..tree.node(right).start], " \t\r\n");
 }
 
+/// Whether the literal that begins at `at` is what a module is loaded
+/// by when the file runs: after `from` (not of an `import type` or an
+/// `export type`), after `import` alone, or the argument of `import(`
+/// or `require(`.
+fn import_specifier(content: []const u8, at: u32) bool {
+    const head = std.mem.trimRight(u8, content[0..at], " \t\r\n");
+    if (word_ends(head, "import")) return true;
+    if (std.mem.endsWith(u8, head, "(")) {
+        const callee = std.mem.trimRight(u8, head[0 .. head.len - 1], " \t\r\n");
+        return word_ends(callee, "import") or word_ends(callee, "require");
+    }
+    if (!word_ends(head, "from")) return false;
+    // The statement's `import` or `export`: the last before the `from`.
+    const import_at = std.mem.lastIndexOf(u8, head, "import");
+    const export_at = std.mem.lastIndexOf(u8, head, "export");
+    const keyword_at = @max(import_at orelse 0, export_at orelse 0);
+    if (import_at == null and export_at == null) return true;
+    const after = std.mem.trimLeft(u8, head[keyword_at + "import".len ..], " \t\r\n");
+    if (!std.mem.startsWith(u8, after, "type")) return true;
+    if (identifier_char(after["type".len])) return true;
+    // `import type from "x"` and `import type, { a } from "x"` import a
+    // value of the name `type`.
+    const next = std.mem.trimLeft(u8, after["type".len..], " \t\r\n");
+    return std.mem.eql(u8, next, "from") or std.mem.startsWith(u8, next, ",");
+}
+
+/// `text` ends with `word`, as a word of its own.
+fn word_ends(text: []const u8, word: []const u8) bool {
+    if (!std.mem.endsWith(u8, text, word)) return false;
+    if (text.len == word.len) return true;
+    const before = text[text.len - word.len - 1];
+    return !identifier_char(before) and before != '.';
+}
+
 /// The program is `(function ... { ... })` and nothing else, spanning
 /// `length` bytes.
 fn wrapped_function(tree: *const js.Tree, length: usize) bool {
@@ -1636,6 +1840,14 @@ fn wrapped_function(tree: *const js.Tree, length: usize) bool {
     const node = tree.node(parenthesized);
     _ = function;
     return node.start == 0 and node.end == length;
+}
+
+/// The body of the function a program of `wrapped_function` is.
+fn wrapped_body(tree: *const js.Tree) u32 {
+    const statement = only_child(tree, tree.root, .expression_statement).?;
+    const parenthesized = only_child(tree, statement, .parenthesized_expression).?;
+    const function = only_child(tree, parenthesized, .function_expression).?;
+    return tree.field_child(function, .body).?;
 }
 
 /// The program is one parenthesized expression spanning `length` bytes.
@@ -2025,6 +2237,7 @@ fn table_write_of(project: *Project) ![]const u8 {
     }
     try writer.writeAll("}\nexport const codes = {\n");
     for (project.codes.keys(), project.codes.values()) |code, entry| {
+        const piece_start: u32 = @intCast(out.items.len);
         try place_write(project, writer, entry.file, entry.offset);
         try writer.writeAll("  ");
         try std.json.stringify(code, .{}, writer);
@@ -2034,11 +2247,17 @@ fn table_write_of(project: *Project) ![]const u8 {
             try writer.writeAll(key);
         }
         try writer.print(" }}) {{\n{s}\n}},\n", .{code});
+        try project.pieces.append(arena, .{
+            .start = piece_start,
+            .end = @intCast(out.items.len),
+            .file = entry.file,
+            .offset = entry.offset,
+        });
     }
     try writer.writeAll("}\nexport const handlers = {\n");
-    try entries_write(project, writer, &project.handlers, false);
+    try entries_write(project, &out, &project.handlers, false);
     try writer.writeAll("}\nexport const texts = {\n");
-    try entries_write(project, writer, &project.texts, false);
+    try entries_write(project, &out, &project.texts, false);
     try writer.writeAll("}\nexport const attrs = {\n");
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
@@ -2048,13 +2267,20 @@ fn table_write_of(project: *Project) ![]const u8 {
         );
     }
     try writer.writeAll("}\nexport const scripts = {\n");
-    try entries_write(project, writer, &project.scripts, true);
+    try entries_write(project, &out, &project.scripts, true);
     try writer.writeAll("}\n");
     return out.items;
 }
 
-fn entries_write(project: *Project, writer: anytype, map: *const Map, keyed: bool) !void {
+fn entries_write(
+    project: *Project,
+    out: *std.ArrayListUnmanaged(u8),
+    map: *const Map,
+    keyed: bool,
+) !void {
+    const writer = out.writer(project.arena);
     for (map.keys(), map.values()) |key, entry| {
+        const start: u32 = @intCast(out.items.len);
         try place_write(project, writer, entry.file, entry.offset);
         if (keyed) {
             try writer.writeAll("  ");
@@ -2063,6 +2289,12 @@ fn entries_write(project: *Project, writer: anytype, map: *const Map, keyed: boo
         } else {
             try writer.print("  {d}: {s},\n", .{ entry.id, entry.code });
         }
+        try project.pieces.append(project.arena, .{
+            .start = start,
+            .end = @intCast(out.items.len),
+            .file = entry.file,
+            .offset = entry.offset,
+        });
     }
 }
 
@@ -2078,6 +2310,165 @@ const table_header =
     \\// piece's id and its compiled function (docs/plans/client-travel.md).
     \\
 ;
+
+// =====================================================================
+// The client file, parsed as a browser parses it
+// =====================================================================
+
+pub const ModuleCheckError = error{ ClientFileNotChecked, OutOfMemory };
+
+/// The client file given to a JavaScript parser that is a browser's:
+/// node's, in module mode (`node --input-type=module --check`, the file
+/// on its input). The build reads client code with tree-sitter, which
+/// reads without a word much that a browser refuses before it runs
+/// anything (`a ?? b || c`, `delete x`, a reserved word as a name, a
+/// regular expression that does not compile, `break` outside a loop...),
+/// and one such error in the one module stops every page. So every
+/// build of a project that writes the client's syntax parses the whole
+/// file, and what the parser refuses is refused at the piece it is in,
+/// in the parser's own words. A project in TypeScript has node: the
+/// build's own codegen runs on it.
+///
+/// Never skipped: when node cannot be run, or says something this does
+/// not read, the build stops (`error.ClientFileNotChecked`, said on
+/// `stderr`).
+pub fn module_check(
+    arena: std.mem.Allocator,
+    list: *diagnostic.List,
+    output: *const Output,
+    stderr: anytype,
+) !void {
+    assert(output.active);
+    assert(output.table.len > 0);
+    const said = node_check(arena, output.table) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("error: the client file could not be checked: `node` could " ++
+                "not be run ({s}). The build gives the page's compiled code to node's " ++
+                "parser before a browser gets it; install node, or put it on the PATH.\n", .{
+                @errorName(err),
+            });
+            return error.ClientFileNotChecked;
+        },
+    };
+    const refused = switch (said) {
+        .parsed => return,
+        .refused => |refused| refused,
+        .unread => |text| {
+            try stderr.print("error: the client file could not be checked: node said " ++
+                "something the build does not read:\n{s}\n", .{text});
+            return error.ClientFileNotChecked;
+        },
+    };
+    const at = table_offset(output.table, refused.line, refused.column);
+    const piece = for (output.pieces) |piece| {
+        if (at >= piece.start and at < piece.end) break piece;
+    } else {
+        // Outside every piece: the build's own lines of the file.
+        try stderr.print("error: the client file the build wrote does not parse, at " ++
+            "line {d}, outside any piece of the project: {s}\n", .{
+            refused.line, refused.message,
+        });
+        return error.ClientFileNotChecked;
+    };
+    list.add(diagnostic.make(
+        .client_code_refused_by_browser,
+        piece.file,
+        .{ .start = piece.offset, .end = piece.offset + 1 },
+        .{ .annotation = null, .name = refused.message, .related = null },
+    ));
+}
+
+const NodeSaid = union(enum) {
+    parsed,
+    refused: struct { line: u32, column: u32, message: []const u8 },
+    unread: []const u8,
+};
+
+/// The most node writes of a syntax error that is read: the line it is
+/// in is written whole, and a table's line is a piece's code.
+const node_output_max = 4 * 1024 * 1024;
+
+fn node_check(arena: std.mem.Allocator, table: []const u8) !NodeSaid {
+    var child = std.process.Child.init(
+        &.{ "node", "--input-type=module", "--check" },
+        arena,
+    );
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Pipe;
+    try child.spawn();
+    // Node reads its whole input before it says anything.
+    child.stdin.?.writeAll(table) catch |err| switch (err) {
+        error.BrokenPipe => {},
+        else => {
+            _ = child.kill() catch {};
+            return err;
+        },
+    };
+    child.stdin.?.close();
+    child.stdin = null;
+    const said = child.stderr.?.readToEndAlloc(arena, node_output_max) catch |err| {
+        _ = child.kill() catch {};
+        return err;
+    };
+    const term = try child.wait();
+    const code = switch (term) {
+        .Exited => |code| code,
+        else => return .{ .unread = said },
+    };
+    if (code == 0) return .parsed;
+    return node_said_read(said) orelse .{ .unread = said };
+}
+
+/// Node's report of a syntax error in its input:
+///
+///     [stdin]:3
+///       let package = 1
+///       ^^^
+///
+///     SyntaxError: Unexpected strict mode reserved word
+///
+/// The line, the column of the first caret (the line is written as it
+/// is), and the message.
+fn node_said_read(said: []const u8) ?NodeSaid {
+    const prefix = "[stdin]:";
+    if (!std.mem.startsWith(u8, said, prefix)) return null;
+    var lines = std.mem.splitScalar(u8, said, '\n');
+    const first = lines.next().?;
+    const line = std.fmt.parseInt(u32, first[prefix.len..], 10) catch return null;
+    if (line == 0) return null;
+    var column: u32 = 0;
+    var message: ?[]const u8 = null;
+    while (lines.next()) |text| {
+        const error_prefix = "SyntaxError: ";
+        if (std.mem.startsWith(u8, text, error_prefix)) {
+            message = text[error_prefix.len..];
+            break;
+        }
+        const carets = std.mem.trimLeft(u8, text, " ");
+        if (carets.len > 0 and std.mem.trim(u8, carets, "^").len == 0) {
+            column = @intCast(text.len - carets.len);
+        }
+    }
+    const reason = message orelse return null;
+    return .{ .refused = .{ .line = line, .column = column, .message = reason } };
+}
+
+/// The offset in `table` of `column` in its line `line` (from 1), or of
+/// the line's end when the line is shorter.
+fn table_offset(table: []const u8, line: u32, column: u32) u32 {
+    assert(line > 0);
+    var start: usize = 0;
+    for (1..line) |_| {
+        const line_end = std.mem.indexOfScalarPos(u8, table, start, '\n') orelse {
+            return @intCast(table.len);
+        };
+        start = line_end + 1;
+    }
+    const end = std.mem.indexOfScalarPos(u8, table, start, '\n') orelse table.len;
+    return @intCast(@min(start + column, end));
+}
 
 // =====================================================================
 // Tests
@@ -2115,43 +2506,12 @@ pub fn test_build(files: []const File, operations: []const Operation) !*TestBuil
         .renders = &.{},
         .development = true,
     });
-    if (result.output.active) try table_check(result.output.table);
-    return result;
-}
-
-/// The client file parsed as a browser parses it, by node in module
-/// mode (`node --check` of a `.mjs`): the build reads code with
-/// tree-sitter, which does not report JavaScript's early errors (a name
-/// declared twice, `await` outside an async function), and one such
-/// error in the one module stops every page. Every table a test builds
-/// is checked, whether or not the build refused some piece.
-pub fn table_check(table: []const u8) !void {
-    assert(table.len > 0);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(.{ .sub_path = "project.generated.mjs", .data = table });
-    const path = try tmp.dir.realpathAlloc(testing.allocator, "project.generated.mjs");
-    defer testing.allocator.free(path);
-
-    const run = try std.process.Child.run(.{
-        .allocator = testing.allocator,
-        .argv = &.{ "node", "--check", path },
-    });
-    defer testing.allocator.free(run.stdout);
-    defer testing.allocator.free(run.stderr);
-
-    const parsed = switch (run.term) {
-        .Exited => |code| code == 0,
-        else => false,
-    };
-    if (!parsed) {
-        std.debug.print("node refused the client file:\n{s}\n--- the file:\n{s}\n", .{
-            run.stderr,
-            table,
-        });
-        return error.TestClientFileNotJavaScript;
+    // Every table a test builds is parsed as the build parses it,
+    // whether or not the build refused some piece.
+    if (result.output.active) {
+        try module_check(arena, &result.list, &result.output, std.io.getStdErr().writer());
     }
+    return result;
 }
 
 test "client_build: a page's pieces compiled and its literal rewritten on its lines" {

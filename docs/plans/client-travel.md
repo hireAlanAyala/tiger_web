@@ -106,7 +106,16 @@ handlers that run are the rewritten copy:
 
 - A literal is markup when it holds a tag, a comment or a doctype,
   or sits in a hole of one that does, and is not one the build
-  already knows as SQL. An e-mail's text with a `{{` is left alone.
+  already knows as SQL. A project is the client's when a literal that
+  is markup holds a signals script or a handler attribute; `{{` alone
+  does not make it one, and a string with no tag is never read for
+  either. In a project that is the client's, a `{{ }}` that reads no
+  signal of it is refused (a mail's merge tag is written
+  `&#123;&#123;`).
+- The copy is written from the bytes the build read, beside the one
+  that runs, and changes places with it only after the project's
+  codegen succeeded: a build that stops leaves the copy and the
+  client file that ran, which agree.
 - The markers: `{{x}}` in text becomes `<!--k:N-->first value<!--/k-->`,
   on an attribute `data-k-a-N`, a handler `data-k-h-<event>="N"`. A
   visitor's text through `esc` can write neither a comment nor an

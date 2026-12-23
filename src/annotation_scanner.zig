@@ -1884,6 +1884,12 @@ pub const ScanOptions = struct {
     client: ?annotation_client.Options = null,
 };
 
+/// After a scan given `client`, once the project's build hook has
+/// written what imports the copy of the handlers: the copy and the
+/// client file the scan made are put in place
+/// (`annotation_client.swap`).
+pub const client_swap = annotation_client.swap;
+
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -2395,13 +2401,18 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         body_max_check(&diagnostics, annotations.items, opts.body_max);
     }
     const client: ?annotation_client.Result = if (opts.client) |client_options|
-        try annotation_client.check(
+        annotation_client.check(
             allocator,
             &diagnostics,
             annotations.items,
             files.items,
+            scan_dir,
             client_options,
-        )
+        ) catch |err| switch (err) {
+            // Said on `stderr` by the check.
+            error.ScanDirectoryRefused, error.ClientFileNotChecked => std.process.exit(1),
+            else => return err,
+        }
     else
         null;
 
@@ -2464,7 +2475,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         try diagnostics_report(stderr, files.items, &diagnostics, 0);
 
-        // The copy first: the manifest names it only once it is there.
+        // The copy, beside the one that runs: the caller puts it in
+        // place (`client_swap`) once the module that imports it is
+        // written too.
         var run_dir: ?[]const u8 = null;
         if (client) |result| {
             const client_options = opts.client.?;

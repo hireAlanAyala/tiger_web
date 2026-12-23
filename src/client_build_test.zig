@@ -88,8 +88,17 @@ fn example_check(kind: Kind) !void {
         .renders = renders_of(example.source, example_file, &renders_buffer),
         .development = true,
     });
-    // What the build compiled beside the refusal is still one module.
-    if (output.active) try client_build.table_check(output.table);
+    // The client file parsed as every build parses it: what the build
+    // compiled beside a refusal is still one module, and what node's
+    // parser refuses is a refusal of the build's.
+    if (output.active) {
+        try client_build.module_check(
+            arena.allocator(),
+            &list,
+            &output,
+            std.io.getStdErr().writer(),
+        );
+    }
 
     const span = examples.span_find(example.source, example.at, example.after);
     for (list.errors_slice()) |found| {
@@ -153,13 +162,17 @@ test "client_build: the file an example is built beside is refused nothing" {
         .development = true,
     });
     try testing.expect(output.active);
+    const stderr = std.io.getStdErr().writer();
+    try client_build.module_check(arena.allocator(), &list, &output, stderr);
     try testing.expectEqual(@as(u32, 0), list.errors_total);
-    try client_build.table_check(output.table);
 }
 
 test "client_build: the engine's address is the digest of what it serves, in every page" {
-    const source_a = "export const page = `<html><head></head><p>{{1}}</p></html>`;\n";
-    const source_b = "export const page = `<html><head></head><p>{{2}}</p></html>`;\n";
+    const signals = "<script type=\"kissly\">sig n = 1;</script>";
+    const source_a = "export const page = `<html><head></head>" ++ signals ++
+        "<p>{{n + 1}}</p></html>`;\n";
+    const source_b = "export const page = `<html><head></head>" ++ signals ++
+        "<p>{{n + 2}}</p></html>`;\n";
     var digests: [3][32]u8 = undefined;
     for ([_][]const u8{ source_a, source_b, source_a }, &digests) |source, *digest| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -173,8 +186,9 @@ test "client_build: the engine's address is the digest of what it serves, in eve
             .renders = &.{},
             .development = false,
         });
+        const stderr = std.io.getStdErr().writer();
+        try client_build.module_check(arena.allocator(), &list, &output, stderr);
         try testing.expectEqual(@as(u32, 0), list.errors_total);
-        try client_build.table_check(output.table);
         // Until the engine is joined (`engine_file`), what is served
         // is the table: the digest is its.
         try testing.expect(output.engine == null);

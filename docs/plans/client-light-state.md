@@ -123,6 +123,26 @@ export function render(ctx: RenderContext) {
   is a literal or the server's value through the encoder for a script.
 - **Read and assigned by its name**, in the script and in native
   `on<event>` handlers.
+- **A handler is the function the browser would have made of it.** It
+  is an async function only when its own code uses `await` (not a
+  function written inside it). A plain handler's `return false` stops
+  the event's default, as it does natively; in a handler that awaits
+  it would return a promise and stop nothing, so the build refuses it
+  and says to call `event.preventDefault()` before the first `await`.
+  What a handler throws, at once or after an `await`, is reported the
+  same way.
+- **On `<body>`, the window's events are the window's**, as natively:
+  `onload`, `onresize`, `onhashchange`, `onpopstate` and the rest of
+  HTML's set for the body element are listened for on the window, and
+  `this` in them is the window. The handler is given the event
+  (`window.onerror`'s five arguments are not), and `beforeunload`
+  asks to stay by `event.preventDefault()`.
+- **An image's or a frame's `onload` and `onerror` always run.** One
+  that fires before the page's first fill, when no handler can run
+  yet, is kept and run right after it (at most 256 are kept); the
+  event is by then past its dispatch, so `event.currentTarget` is
+  null and `this` is the element. Every other event before the first
+  fill runs nothing: the page is hidden until then.
 - **`{{expr}}`** in text and in an attribute's value, worked out again
   whenever a signal it reads changes. `this` in it is the element the
   expression is on (for text, the element that holds it), as in a
@@ -445,6 +465,38 @@ In the build's format (`build_diagnostic.zig`).
 11. **In client code**: `document.write`, `document.currentScript`,
     `with`.
 
+12. **A `{{ }}` that reads no signal and no function of any signals
+    script in the project.** It would show nothing, and it is most
+    often braces meant for another program (a mail's merge tag, a
+    template shown as an example). Help: declare the signal, write the
+    braces as `&#123;&#123;` and `&#125;&#125;`, or build the text in
+    the handler. A `{{ }}` alone does not make a project the client's:
+    only a signals script or a handler attribute in markup does, and a
+    string with no tag in it (SQL, a command) is never either.
+13. **A tagged template that holds a piece.** Its tag function may do
+    anything with its parts, so the build compiles nothing in it; its
+    server values are still held to every rule of place.
+    `String.raw` is read as the template it is.
+14. **In svg and math**: an end tag that does not close the element
+    open there (the browser and the build would disagree on what
+    follows), and a signals script.
+15. **`value(...)` outside a `sig`**, and **anything in `srcdoc`** (a
+    server value or a `{{ }}`: its value is a document of its own).
+16. **A text `{{ }}` directly inside `table`, `tbody`, `thead`,
+    `tfoot`, `tr`, `colgroup`, `select` or `head`**: a browser moves
+    text out of them, and the marker with it. Help: put it in a cell.
+17. **In a signals script**: `<!--` (the browser reads the script's
+    text another way after it), a `sig` whose number is not finite
+    (`1e999`), a `return` outside a function, a type that is not
+    exactly `kissly`.
+18. **`return false` in a handler that awaits** (above).
+19. **An import that leaves the project's directory** from a handler
+    file: the copy that runs cannot follow it.
+20. **Code a browser refuses.** The client file is parsed by node as
+    a module on every build, and a refusal is reported at its piece in
+    the parser's words. A build that cannot run node stops and says
+    so.
+
 Refused at load, in development: a name declared as a signal twice on
 one page. Not checked: a bare name that nothing declares (it needs the
 scopes tree-sitter does not give).
@@ -522,6 +574,12 @@ of its own, after the engine.
   `reset()`).
 - The server works out again anything it commits; a value the browser
   worked out is never trusted.
+- The markers are not secrets. Markup that reaches a page with its
+  `data-` attributes or comments kept (a sanitiser that lets them
+  through, a visitor's text written without the encoder) can name one
+  of the page's own compiled handlers or texts, never code of its
+  own. A sanitiser for visitors' markup drops `data-k-` attributes
+  and comments.
 - Everything a handler does beyond signals and `operation`.
 
 ## Measured

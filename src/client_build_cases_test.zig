@@ -86,6 +86,9 @@ const TestBuild = client_build.TestBuild;
 
 /// The line rewrite.test.js prepends to every file.
 const head_rewrite = "import { esc, value, html, js, signals } from \"../sdk.ts\";\n";
+/// A signals script that declares `n`: what makes a project of one
+/// file the client's, where the file's own page only reads `n`.
+const signals_n = "export const signals = `<script type=\"kissly\">sig n = 0;</script>`;\n";
 /// The line build.test.js prepends to every file.
 const head_build = "import { esc, script } from \"../sdk.ts\";\n";
 
@@ -501,10 +504,21 @@ test "client_build cases: [tagged] a handler in a tagged template" {
     try refused("handlers/x.ts", source, .client_tagged_template);
 }
 
-test "client_build cases: [5 not markup] a handler in a string with no tag" {
+// The experiment refused this (handler-outside-markup). This build does
+// not: a string that holds no tag is no markup, and one glued into a
+// tag is refused where it is glued (`client_literal_ends_in_tag`,
+// `client_hole_in_tag`). The owner's ruling after the second review:
+// `"UPDATE presence SET online='1'"` is such a string too.
+test "client_build cases: [5 not markup] a handler in a string with no tag is left alone" {
     const source = head_rewrite ++
         "export const attrs = 'onclick=\"save()\"';";
-    try refused("handlers/x.ts", source, .client_handler_outside_markup);
+    const result = try built(&.{
+        .{ .path = "handlers/x.ts", .content = source },
+        examples_client.beside,
+    }, &.{});
+    defer build_done(result);
+
+    try testing.expectEqualStrings(source, result.output.copies[0]);
 }
 
 // The experiment's name: [5 not markup] a SQL string whose < touches a letter (a < b with no
@@ -970,7 +984,7 @@ test "client_build cases: positions: the same file without the hole" {
     // value.
     const handler = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "n = n + 1\""),
-        "  #: async function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n}",
+        "  #: function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n}",
     });
     try expect_pattern(table_section(table, "handlers"), handler);
 }
@@ -1263,7 +1277,7 @@ test "client_build cases: [edge] a literal in a hole inside <svg>" {
 }
 
 test "client_build cases: [edge] SQL with `<` in a project that writes the client: built" {
-    const source = "export function render(ctx, db) {\n" ++
+    const source = signals_n ++ "export function render(ctx, db) {\n" ++
         "  const a = db.query(\"SELECT * FROM t WHERE a <\" + \" ?1\", ctx.n);\n" ++
         "  const b = db.queryAll(`SELECT * FROM t WHERE a <${ctx.limit} AND b<c`);\n" ++
         "  db.execute(\"DELETE FROM t WHERE price<max\", \"<\");\n" ++
@@ -1277,7 +1291,7 @@ test "client_build cases: [edge] SQL with `<` in a project that writes the clien
 }
 
 test "client_build cases: [edge] a `<` compared, searched or written as an escape: built" {
-    const source = "export function render(ctx) {\n" ++
+    const source = signals_n ++ "export function render(ctx) {\n" ++
         "  if (ctx.c === \"<\" || \"</\" !== ctx.d) return `<p>{{n}}</p>`;\n" ++
         "  const parts = ctx.s.split(\"<\");\n" ++
         "  if (ctx.s.startsWith(`</`, 1)) return `<p>{{n}}</p>`;\n" ++
@@ -1319,7 +1333,7 @@ test "client_build cases: [edge] a `<` the build cannot tell is not part of a pa
 }
 
 test "client_build cases: [edge] literals in holes that end where they began: built" {
-    const source = "export function render(ctx) {\n" ++
+    const source = signals_n ++ "export function render(ctx) {\n" ++
         "  return `<p>{{n}}</p><svg>${ctx.c ? `<circle r=\"1\"/>` : ``}</svg>" ++
         "<style>${ctx.d ? `p { color: red }` : ``}</style>" ++
         "<p title=\"${ctx.e ? `a ${esc(ctx.v)}` : ``}\">x</p>`;\n" ++
@@ -1585,7 +1599,7 @@ test "client_build cases: [3 helper] the helper's handler has one id in both pag
     const entry = try std.mem.concat(result.arena.allocator(), u8, &.{
         "\n  ",
         copy[start..end],
-        ": async function ($ks, $kf, operation, event) {\nwindow.__rows = ",
+        ": function ($ks, $kf, operation, event) {\nwindow.__rows = ",
     });
     try testing.expect(std.mem.indexOf(u8, handlers, entry) != null);
 }
