@@ -38,13 +38,6 @@ pub fn example_place(kind: Kind) ?Example {
             .source = "export const page = html`<button onclick=\"save()\">Save</button>`;\n",
             .at = "onclick",
         },
-        .client_foreign_end_tag => .{
-            .path = ts,
-            .source = page("<svg><foreignObject><div></svg></div></foreignObject>" ++
-                "<style>.a { fill: red }</style></svg>"),
-            .at = "</svg>",
-            .name = "svg",
-        },
         .client_value_outside_sig => .{
             .path = ts,
             .source = page("<p title=\"${value(title)}\">x</p>"),
@@ -61,16 +54,10 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<script type=\"Kissly\">sig n = 1;</script>"),
             .at = "Kissly",
         },
-        .client_script_in_foreign => .{
+        .client_script_markup_open => .{
             .path = ts,
-            .source = page("<svg><script type=\"kissly\">sig n = 1;</script></svg>"),
-            .at = "<script",
-            .name = "svg",
-        },
-        .client_script_comment_open => .{
-            .path = ts,
-            .source = script("sig note = \"<!--<script>\";"),
-            .at = "<!--",
+            .source = script("sig n = 1;\nfunction more(a) { return n<a; }"),
+            .at = "<a",
         },
         .client_import_leaves_project => .{
             .path = ts,
@@ -134,21 +121,27 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<p><!--k:1-->x</p>"),
             .at = "<!--k:",
         },
-        .client_raw_text_in_foreign => .{
+        .client_markup_declaration => .{
             .path = ts,
-            .source = page("<svg><style><b onclick=\"go()\">x</b></style></svg>"),
-            .at = "<style>",
-            .name = "svg",
+            .source = page("<svg><![CDATA[ a < b ]]></svg>"),
+            .at = "<![CDATA[",
+            .name = "a CDATA section",
+        },
+        .client_plaintext => .{
+            .path = ts,
+            .source = page("<p>The log:</p><plaintext>"),
+            .at = "<plaintext",
+        },
+        .client_raw_text_read_two_ways => .{
+            .path = ts,
+            .source = page("<select><xmp><option title=\"</xmp>${esc(name)}</option></select>"),
+            .at = "<xmp>",
+            .name = "xmp",
         },
         .client_live_in_noscript => .{
             .path = ts,
             .source = page("<noscript><button onclick=\"go()\">x</button></noscript>"),
             .at = "<button",
-        },
-        .client_noscript_read_two_ways => .{
-            .path = ts,
-            .source = page("<noscript><p title=\"x</noscript>"),
-            .at = "<p title",
         },
         .client_framework_attribute => .{
             .path = ts,

@@ -134,14 +134,36 @@ pub const texts_place = .{
         "`<!--k:...-->` and `<!--/k-->` are the markers the build writes for `{{ }}`",
         "write the comment another way",
     ),
-    .client_raw_text_in_foreign = error_text(
+    .client_markup_declaration = error_text(
+        "a `<!...>`, `<?...>` or `</...>` that is neither a comment, the doctype nor a tag",
+        "{name}",
+        "a browser reads `<![CDATA[` as a section that runs to `]]>` inside <svg> and " ++
+            "<math> and as a comment that ends at the first `>` everywhere else, so what " ++
+            "follows it, a server value among it, is markup in one reading and text in " ++
+            "the other; the other forms are comments to today's browsers and may be " ++
+            "more to the next. The build does not guess which reading a browser takes",
+        "write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`",
+    ),
+    .client_plaintext = error_text(
+        "a <plaintext> element",
+        "nothing after it is markup",
+        "after <plaintext> a browser reads the rest of the page as text, or as markup " ++
+            "inside <svg> and <math>: the build cannot place anything that follows it",
+        "show text in a <pre>, with `<` written `&lt;`",
+    ),
+    .client_raw_text_read_two_ways = error_text(
         "an element whose content is read two ways",
-        "inside <{name}>",
-        "inside <svg> and <math> the browser reads the content of <style>, <textarea>, " ++
-            "<title> and the like as markup, where the build reads it as text: a handler, " ++
-            "`{{ }}`, script or marker there would be neither rewritten nor refused",
-        "keep handlers, `{{ }}`, scripts and markers out of it and close every tag, " ++
-            "comment and quote in it, or close the <{name}> first",
+        "the content of <{name}>",
+        "a browser reads the content of <style>, <script>, <textarea>, <title>, <xmp>, " ++
+            "<iframe>, <noembed>, <noframes> and <noscript> as text in most places and as " ++
+            "markup in others (inside <svg> and <math>, in a <select>, a <noscript> read " ++
+            "without scripts). The build does not guess where this one stands: its " ++
+            "content must be safe read both ways, and read as markup this one holds a " ++
+            "handler, a script or a marker, does not end where its text ends, or puts a " ++
+            "server value where markup's rules do not allow one",
+        "keep handlers, scripts and markers out of it, close every tag, comment and " ++
+            "quote in it, put server values in its text or in quoted values, and write a " ++
+            "`<` that is text as `&lt;` (in <textarea> and <title>) or leave it out",
     ),
     .client_live_in_noscript = error_text(
         "a handler, `{{ }}`, script or marker inside <noscript>",
@@ -149,14 +171,6 @@ pub const texts_place = .{
         "its content shows only where no script runs, and the engine reads it as markup " ++
             "in an arriving page but the browser as text in the document",
         "put the live part outside the <noscript>",
-    ),
-    .client_noscript_read_two_ways = error_text(
-        "the content of <noscript> is not plain markup",
-        "read two ways",
-        "read as markup (as the engine reads an arriving page) it does not end where its " ++
-            "text ends, or it puts a server value inside a tag or comment",
-        "close every tag, comment and quote inside the <noscript>, and put server " ++
-            "values in text or quoted values",
     ),
     .client_framework_attribute = error_text(
         "an attribute in the framework's names",
@@ -215,16 +229,6 @@ pub const texts_place = .{
         "open and close the script in one string or template literal; glue the page " ++
             "around it, not through it",
     ),
-    .client_foreign_end_tag = error_text(
-        "an end tag inside <svg> or <math> that does not close the element open there",
-        "inside <{name}>",
-        "inside svg and math a browser reads the content of <style>, <title>, " ++
-            "<textarea> and the like as markup or as text by which element is open, " ++
-            "and it recovers from an end tag out of place in ways the build does not " ++
-            "follow: a server value after it could be read as markup",
-        "close every element inside <{name}> with its own end tag, in the order they " ++
-            "were opened (a <p> or <li> inside <foreignObject> too)",
-    ),
     .client_value_outside_sig = error_text(
         "`value(...)` in an attribute",
         "the encoder for a script",
@@ -248,20 +252,15 @@ pub const texts_place = .{
             "without spaces; this one it would not find, and its signals would not exist",
         "write `<script type=\"kissly\">`",
     ),
-    .client_script_in_foreign = error_text(
-        "a signals script inside <svg> or <math>",
-        "inside <{name}>",
-        "a <script> there is an element of svg or math, not HTML's: the engine does " ++
-            "not read it, and its signals would not exist",
-        "write the signals script outside <{name}>",
-    ),
-    .client_script_comment_open = error_text(
-        "`<!--` in a signals script",
-        "a browser reads the script on from here",
-        "after `<!--` in a script a browser takes a later `<script` for part of the " ++
-            "script's text, and then a `</script>` no longer ends it: the script would " ++
-            "run on to the end of the page",
-        "write the two apart: `\"<!\" + \"--\"`",
+    .client_script_markup_open = error_text(
+        "a `<` that begins a tag or a comment in a signals script",
+        "read as markup where a script is not text",
+        "a browser reads a script's content as markup inside <svg> and <math>, and " ++
+            "after `<!--` it takes a later `<script` for part of the script's text: the " ++
+            "engine would find another script than the build compiled. A `<` before a " ++
+            "letter, `/`, `!` or `?` is where the two readings part",
+        "put a space after the `<` (`a < b`); in a string, write the `<` apart " ++
+            "(`\"<\" + \"b\"`), or take the text from the server (`sig t = ${value(t)};`)",
     ),
     .client_import_leaves_project = error_text(
         "an import that leaves the project's directory",

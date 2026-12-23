@@ -631,12 +631,6 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   only an import that leaves the project's directory
   (`client_import_leaves_project`). Wanted: the build reads every
   file the handlers import, or refuses markup it finds it cannot read.
-- **A nested literal may end in another tag of the same state.**
-  `${c ? `a"><p title="b` : ``}` inside a quoted value begins and
-  ends in a double-quoted value, so it passes
-  `client_nested_literal_changes_context`, and the build reads what
-  follows as the first tag's (the review's finding 14). Wanted: a
-  nested literal ends in the tag and attribute it began in.
 - **The fuzzer has no browser in its loop**, and does not check where
   the markers land. `client_markup_fuzz.zig` holds the generator's
   word against the tokenizer's and the build's; all three could share

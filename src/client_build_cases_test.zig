@@ -573,7 +573,7 @@ test "client_build cases: [6 contexts] <noscript> whose markup reading ends else
         "export function render() {\n" ++
         "  return `<p><noscript><!-- </noscript><b>x</b> --></noscript></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_noscript_read_two_ways);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [6 contexts] a server value between attributes inside <noscript>" {
@@ -581,7 +581,7 @@ test "client_build cases: [6 contexts] a server value between attributes inside 
         "export function render(ctx) {\n" ++
         "  return `<p><noscript><b ${esc(ctx.a)}>n</b></noscript></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_noscript_read_two_ways);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [framework names] a bogus comment in the marker's form (<!k:0>)" {
@@ -589,7 +589,7 @@ test "client_build cases: [framework names] a bogus comment in the marker's form
         "export function render() {\n" ++
         "  return `<p><!k:0>x</p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_marker_comment);
+    try refused("handlers/x.ts", source, .client_markup_declaration);
 }
 
 // The experiment's name: [9 svg] a handler inside <svg><style> (raw text to the build, markup to
@@ -600,7 +600,7 @@ test "client_build cases: [9 svg] a handler inside <svg><style>" {
         "  return `<p><svg><style><b id=\"sb\" onclick=\"window.__svgstyle = " ++
         "1\">x</b></style></svg></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [9 svg] a marker comment inside <svg><iframe>" {
@@ -608,7 +608,12 @@ test "client_build cases: [9 svg] a marker comment inside <svg><iframe>" {
         "export function render() {\n" ++
         "  return `<p><svg><iframe><!k:0>x</iframe></svg></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", source, .client_markup_declaration);
+    const comment = head_rewrite ++
+        "export function render() {\n" ++
+        "  return `<p><iframe><!--k:0-->x</iframe></p>`;\n" ++
+        "}";
+    try refused("handlers/x.ts", comment, .client_raw_text_read_two_ways);
 }
 // =====================================================================
 // build.test.js: the refusals (each by its kind and its place)
@@ -1210,13 +1215,15 @@ test "client_build cases: [edge] a hole before a literal's first `>`" {
     try refused_at("handlers/x.ts", source, .client_literal_starts_in_tag, "${esc", 1);
 }
 
-test "client_build cases: [edge] a literal ends inside <style>, <textarea>, <svg>" {
+test "client_build cases: [edge] a literal ends inside <style>, <textarea>; an svg spans literals" {
     const style = "export const p = `<p>{{n}}</p><style>p { color: red }` + `</style>`;\n";
     try refused_at("handlers/x.ts", style, .client_literal_ends_open, "}` +", 1);
     const textarea = "export const p = `<p>{{n}}</p><textarea>` + v + `</textarea>`;\n";
     try refused_at("handlers/x.ts", textarea, .client_literal_ends_open, ">` +", 1);
-    const svg = "export const p = `<p>{{n}}</p><svg><g>` + v + `</g></svg>`;\n";
-    try refused_at("handlers/x.ts", svg, .client_literal_ends_open, ">` +", 1);
+    // An svg is markup like any other: it may be glued from pieces.
+    const svg = signals_n ++ "export const p = `<p>{{n}}</p><svg><g>` + v + `</g></svg>`;\n";
+    const spans = try built(&.{.{ .path = "handlers/x.ts", .content = svg }}, &.{});
+    build_done(spans);
     // Text that ends right after `<`: what follows is read as a tag.
     const lt = "export const p = `<p>{{n}}</p>`;\nconst q = 'a <' + v;\n";
     try refused_at("handlers/x.ts", lt, .client_text_lt_starts_tag, "<' +", 1);
@@ -1247,33 +1254,42 @@ test "client_build cases: [edge] a literal in a hole inside <svg>" {
         "  return `<i>{{n}}</i><svg>${ctx.c ? `<style><p title=\"a\" ${esc(ctx.v)}></style>` " ++
         ": ``}</svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", nested, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", nested, .client_raw_text_read_two_ways);
     // A literal in a hole of svg's <style>: read as raw text, markup to
     // the browser.
     const in_style = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><style>${ctx.c ? `<p title=\"a\" ${esc(ctx.v)}>` " ++
         ": ``}</style></svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", in_style, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", in_style, .client_raw_text_read_two_ways);
     // One with no tag but a quote: the browser reads the value it is in
     // end there.
     const quote = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><style><g title=\"${ctx.c ? `\" x=${esc(ctx.v)}` " ++
         ": ``}\"></g></style></svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", quote, .client_raw_text_in_foreign);
-    // A literal that closes the HTML element of svg it is in, back into svg.
+    try refused("handlers/x.ts", quote, .client_raw_text_read_two_ways);
+    // A literal that closes the element of svg it is in and opens it
+    // again: its `<style>` is refused where it stands.
     const escaped = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><foreignObject>${ctx.c ? `</foreignObject><style>" ++
         "<p title=\"a\" ${esc(ctx.v)}></style><foreignObject>` : ``}</foreignObject>" ++
         "</svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", escaped, .client_nested_literal_changes_context);
-    // A breakout tag leaves svg: the literal ends outside it.
-    const breakout = "export function render(ctx) {\n" ++
-        "  return `<i>{{n}}</i><svg>${ctx.c ? `<p>x` : ``}<style>a</style></svg>`;\n" ++
+    try refused("handlers/x.ts", escaped, .client_raw_text_read_two_ways);
+    // A literal in a hole of raw text with a `<` in it is a tag to the
+    // markup reading; with a quote where that reading has a value open,
+    // the value's end. Without either it is text both ways.
+    const lt = "export function render(ctx) {\n" ++
+        "  return `<i>{{n}}</i><style>${ctx.c ? `a <b` : ``}</style>`;\n" ++
         "}";
-    try refused("handlers/x.ts", breakout, .client_nested_literal_changes_context);
+    try refused("handlers/x.ts", lt, .client_raw_text_read_two_ways);
+    const fine = signals_n ++ "export function render(ctx) {\n" ++
+        "  return `<i>{{n}}</i><title>${ctx.c ? `${esc(ctx.v)}'s \"notes\" > all` : `Notes`}" ++
+        "</title><svg>${ctx.c ? `<p>x` : ``}<style>a</style></svg>`;\n" ++
+        "}";
+    const result = try built(&.{.{ .path = "handlers/x.ts", .content = fine }}, &.{});
+    build_done(result);
 }
 
 test "client_build cases: [edge] SQL with `<` in a project that writes the client: built" {
@@ -1410,11 +1426,11 @@ const c_text =
 const c_ctx =
     head_rewrite ++
     "export function render() {\n" ++
-    "  return `<!DOCTYPE html><html><head><style>/* <b onclick=\"window.__no = " ++
-    "1\"> */</style></head><body>\n" ++
+    "  return `<!DOCTYPE html><html><head><style>/* onclick=\"window.__no = " ++
+    "1\" */</style></head><body>\n" ++
     "<!-- <b onclick=\"window.__no = 2\">c</b> -->\n" ++
-    "<script type=\"kissly\">sig k1 = \"<b onclick='x()'>\";</script>\n" ++
-    "<textarea id=\"ta\"><b onclick=\"window.__no = 3\">t</b></textarea>\n" ++
+    "<script type=\"kissly\">sig k1 = \"onclick='x()'\";</script>\n" ++
+    "<textarea id=\"ta\">&lt;b onclick=\"window.__no = 3\"&gt;t&lt;/b&gt;</textarea>\n" ++
     "<noscript><p id=\"ns\">Turn on JavaScript, ${esc(\"you\")}.</p></noscript>\n" ++
     "<p id=\"tt\" title=\"use onclick=&quot;x()&quot; here\">x</p><p id=\"t2\" " ++
     "title='onclick=\"x()\"'>y</p>\n" ++
@@ -1634,6 +1650,23 @@ test "client_build cases: 6 onclick in a comment, script, textarea, style, value
     defer build_done(result);
 
     try expect_copy_tagged(result, c_ctx, copy_of(result, "c_ctx"), "<head>");
+}
+
+// The experiment built a tag with a handler written inside a style's
+// comment, a `sig`'s string and a textarea, where HTML's tokenizer reads
+// text. A browser reads each as markup where the element is not raw
+// text to it (inside svg, in a select), and the build no longer guesses
+// where an element stands: each is refused, and written as text.
+test "client_build cases: 6 a tag with onclick in a style, a signals script, a textarea: refused" {
+    const style = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+        "<style>/* <b onclick=\"window.__no = 1\"> */</style>`;\n";
+    try refused("handlers/x.ts", style, .client_raw_text_read_two_ways);
+    const textarea = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+        "<textarea><b onclick=\"window.__no = 3\">t</b></textarea>`;\n";
+    try refused("handlers/x.ts", textarea, .client_raw_text_read_two_ways);
+    const script = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+        "<script type=\"kissly\">sig k1 = \"<b onclick='x()'>\";</script>`;\n";
+    try refused("handlers/x.ts", script, .client_script_markup_open);
 }
 
 test "client_build cases: a bound value glued to the next attribute (title=\"{{x}}\"onclick=...)" {

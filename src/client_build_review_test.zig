@@ -354,55 +354,56 @@ test "review 5: a tagged template's pieces are refused, `String.raw`'s are compi
 // 6. svg and math
 // ---------------------------------------------------------------------
 
-test "review 6: an end tag out of place inside svg or math is refused" {
+test "review 6: raw text read as markup is refused wherever it stands; svg is plain markup" {
+    // The review's input: the build no longer follows which element is
+    // open inside svg, so the `<style>` whose content is unsafe read as
+    // markup is refused where it stands, whatever came before it.
     try refused(
         page("<svg><foreignObject><div></svg></div></foreignObject>" ++
             "<style><a title=${esc(ctx.v)}></a></style></svg>"),
-        .client_foreign_end_tag,
-        "</svg>",
+        .client_raw_text_read_two_ways,
+        "<style>",
     );
-    try refused(page("<svg><g><circle r=\"1\"></g></svg>"), .client_foreign_end_tag, "</g>");
-    try refused(
+    // With no raw text in it, svg and math are markup like any other,
+    // their end tags in any order a browser recovers from.
+    for ([_][]const u8{
+        page("<svg><g><circle r=\"1\"></g></svg>"),
         page("<svg><foreignObject><p>x</foreignObject></svg>"),
-        .client_foreign_end_tag,
-        "</foreignObject>",
-    );
-    const nested = try built(page("<svg><g><circle r=\"1\"/><text>a</text></g>" ++
-        "<foreignObject><div><p>x</p><br></div></foreignObject></svg>" ++
-        "<math><mrow><mi>x</mi></mrow></math><p>${esc(ctx.v)}</p>"));
-    build_done(nested);
+        page("<svg><g><circle r=\"1\"/><text>a</text></g>" ++
+            "<foreignObject><div><p>x</p><br></div></foreignObject></svg>" ++
+            "<math><mrow><mi>x</mi></mrow></math><p>${esc(ctx.v)}</p>"),
+    }) |source| {
+        const result = try built(source);
+        build_done(result);
+    }
 }
 
-test "review 6: annotation-xml holds HTML only with an HTML encoding" {
-    const content = "<style><a title=${esc(ctx.v)}></a></style></annotation-xml></math>";
-    try refused(
-        page("<math><annotation-xml encoding=\"MathML-Content\">" ++ content),
-        .client_raw_text_in_foreign,
-        "<style>",
-    );
-    try refused(
-        page("<math><annotation-xml encoding=\"${esc(ctx.e)}\">" ++ content),
-        .client_raw_text_in_foreign,
-        "<style>",
-    );
-    try refused(
-        page("<svg><annotation-xml encoding=\"text/html\">" ++
-            "<style><a title=${esc(ctx.v)}></a></style></annotation-xml></svg>"),
-        .client_raw_text_in_foreign,
-        "<style>",
-    );
-    for ([_][]const u8{ "text/html", "TEXT/HTML", "application/xhtml+xml", "text/&#104;tml" }) |
-        encoding,
-    | {
-        const source = try std.fmt.allocPrint(
+test "review 6: annotation-xml's encoding decides nothing for the build" {
+    // Whether annotation-xml holds HTML (and its `<style>` raw text) is
+    // the tree builder's to say: the content is refused under every
+    // encoding when it is unsafe read as markup, and built under every
+    // one when it is safe both ways.
+    for ([_][]const u8{
+        "MathML-Content", "${esc(ctx.e)}", "text/html", "TEXT/HTML", "text/&#104;tml",
+    }) |encoding| {
+        const unsafe = try std.fmt.allocPrint(
             testing.allocator,
             "export const a = (ctx) => `<math><annotation-xml encoding=\"{s}\">" ++
                 "<style><a title=${{esc(ctx.v)}}></a></style></annotation-xml></math>`;\n",
             .{encoding},
         );
-        defer testing.allocator.free(source);
+        defer testing.allocator.free(unsafe);
 
-        const result = try built(source);
+        try refused(unsafe, .client_raw_text_read_two_ways, "<style>");
+        const safe = try std.fmt.allocPrint(
+            testing.allocator,
+            "export const a = (ctx) => `<math><annotation-xml encoding=\"{s}\">" ++
+                "<style>a {{ color: ${{esc(ctx.v)}} }}</style></annotation-xml></math>`;\n",
+            .{encoding},
+        );
+        defer testing.allocator.free(safe);
+
+        const result = try built(safe);
         build_done(result);
     }
 }
@@ -437,7 +438,7 @@ test "review 7: `value(...)` in an attribute, and anything in srcdoc" {
 test "review 9: what a signals script may not hold or be" {
     try refused(
         page("<script type=\"kissly\">sig a = \"<!--<script>\";</script>"),
-        .client_script_comment_open,
+        .client_script_markup_open,
         "<!--",
     );
     try refused(
@@ -465,15 +466,24 @@ test "review 9: what a signals script may not hold or be" {
         .client_script_type_not_exact,
         "KISSLY",
     );
+    // A `<` that a markup reading (a script inside svg) begins a tag
+    // with: the engine would read another text than the build compiled.
     try refused(
-        page("<svg><script type=\"kissly\">sig n = 0;</script></svg>"),
-        .client_script_in_foreign,
-        "<script",
+        page("<script type=\"kissly\">sig n = 0;\nfunction f(a) { return n<a; }</script>"),
+        .client_script_markup_open,
+        "<a",
     );
-    // A `return` in a function of the script, and a script in an
-    // integration point's HTML, are fine.
+    try refused(
+        page("<script type=\"kissly\">sig n = 0;\nconst t = \"</b>\";</script>"),
+        .client_script_markup_open,
+        "</b",
+    );
+    // A `return` in a function of the script, a `<` before a space or a
+    // digit, and a script wherever it stands (in svg the engine reads
+    // the same text, since no reading makes a tag of any of it).
     const fine = try built(page("<svg><foreignObject><script type=\"kissly\">sig k = 0;\n" ++
-        "function f() { return k; }</script></foreignObject></svg>"));
+        "function f(a) { return k < a || k <1 || a <= k; }</script></foreignObject>" ++
+        "<script type=\"kissly\">sig j = 0;</script></svg>"));
     build_done(fine);
 }
 

@@ -477,18 +477,30 @@ In the build's format (`build_diagnostic.zig`).
     anything with its parts, so the build compiles nothing in it; its
     server values are still held to every rule of place.
     `String.raw` is read as the template it is.
-14. **In svg and math**: an end tag that does not close the element
-    open there (the browser and the build would disagree on what
-    follows), and a signals script.
+14. **What a browser's tree builder reads two ways** (2026-12-23). The
+    standard lets the tree builder change the tokenizer in two ways: an
+    element's content is raw text or it is markup (`<style>`,
+    `<script>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`,
+    `<noembed>`, `<noframes>`, `<noscript>`: text in most places,
+    markup inside svg and math, in a select, where no script runs), and
+    `<![CDATA[` opens a section or a comment. The build models no tree
+    to guess which: the content of every such element must be safe
+    read both ways, wherever it stands (no handler, script or marker
+    in it; every tag, comment and quote closed in it; a server value
+    in its text or a quoted value), and `<![CDATA[`, every other
+    `<!...>` or `<?...>` that is neither a comment nor the doctype, and
+    `<plaintext>` are refused outright. An svg is otherwise markup
+    like any other, and may be glued from pieces.
 15. **`value(...)` outside a `sig`**, and **anything in `srcdoc`** (a
     server value or a `{{ }}`: its value is a document of its own).
 16. **A text `{{ }}` directly inside `table`, `tbody`, `thead`,
     `tfoot`, `tr`, `colgroup`, `select` or `head`**: a browser moves
     text out of them, and the marker with it. Help: put it in a cell.
-17. **In a signals script**: `<!--` (the browser reads the script's
-    text another way after it), a `sig` whose number is not finite
-    (`1e999`), a `return` outside a function, a type that is not
-    exactly `kissly`.
+17. **In a signals script**: a `<` before a letter, `/`, `!` or `?`
+    (read as markup it begins a tag or a comment, and after `<!--` the
+    browser reads the script's text another way; help: a space after
+    the `<`), a `sig` whose number is not finite (`1e999`), a `return`
+    outside a function, a type that is not exactly `kissly`.
 18. **`return false` in a handler that awaits** (above).
 19. **An import that leaves the project's directory** from a handler
     file: the copy that runs cannot follow it.

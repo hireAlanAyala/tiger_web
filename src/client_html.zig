@@ -14,17 +14,24 @@
 //! text that went through the markup encoder (`client_build.zig`,
 //! `hole_check`). A literal nested in a hole of another starts in the
 //! reading state at that hole (`Start`): the tokenizer's state, the raw
-//! text element open, the tag and attribute open, and the foreign
-//! content (svg, math) around it. It starts only in a state it can
-//! resume (`State.startable`); the build reads no literal in a hole of
-//! any other state, and refuses that hole.
+//! text element open, and the tag and attribute open. It starts only in
+//! a state it can resume (`State.startable`); the build reads no literal
+//! in a hole of any other state, and refuses that hole.
 //!
-//! Not followed, each said where it matters: foreign content (svg and
-//! math, where `<style>` is markup; `client_build.zig` follows it as far
-//! as its check needs), CDATA sections, the script data escape states
-//! (`<!--<script>` inside a script) and the tree builder. Each makes the
-//! build mark less than the browser parses, or mark what the browser
-//! reads as text, never the reverse for a visitor's text.
+//! This is the tokenizer alone, a function of the literal's bytes. The
+//! standard lets the tree builder change it in two ways, and this file
+//! follows neither: whether an element's content is raw text (here
+//! always, by the element's name; a browser reads markup instead inside
+//! svg and math, in a select, in a `<noscript>` read without scripts),
+//! and whether `<![CDATA[` opens a section that runs to `]]>` (here
+//! never: a bogus comment to the first `>`; a browser reads the section
+//! inside svg and math, and a visitor's text after it as markup). The
+//! build does not model the tree to guess which reading a browser will
+//! take: `client_markup.zig` refuses every literal that the two readings
+//! would read differently (`raw_contents_check`, `comments_check`), so
+//! what is read here is what every browser reads. Nor followed: the
+//! script data escape states (`<!--<script>` inside a script), refused
+//! there by the same check.
 //!
 //! Text is UTF-8: every state change is on an ASCII byte, so a byte of
 //! a longer character is "anything else" in every state, as its
@@ -203,6 +210,11 @@ pub const Quote = enum(u8) {
     }
 };
 
+/// The synthetic tag and attribute a literal begins inside (`Start`):
+/// their indexes in `Tokens.tags` and `Tokens.attributes`.
+pub const synthetic_tag: u32 = 0;
+pub const synthetic_attribute: u32 = 0;
+
 /// Absent, for an offset: a synthetic tag's start, an end not reached.
 pub const none: u32 = std.math.maxInt(u32);
 
@@ -247,7 +259,7 @@ pub const Attribute = struct {
 };
 
 pub const Comment = struct {
-    /// `none` for one the literal begins inside.
+    /// Its `<`: a literal never begins inside one (`State.startable`).
     start: u32,
     /// Past its `>`, or `none`.
     end: u32,
@@ -277,15 +289,6 @@ pub const Place = struct {
     /// one reads by looking ahead (`raw_end_at`), so neither a literal
     /// nor a hole can begin there.
     raw_end_open: bool,
-    /// The foreign content around the place: the innermost `svg` or
-    /// `math` it is read in, empty outside foreign content or in an
-    /// HTML integration point; and the innermost `svg` or `math` open at
-    /// all, even with an integration point between, empty when none is.
-    /// The tokenizer does not follow foreign content:
-    /// `client_markup.zig` (`foreign_read`) fills these two after the
-    /// literal is read.
-    foreign: []const u8 = "",
-    foreign_open: []const u8 = "",
 };
 
 /// Whether a literal can begin at `place`: in a state the tokenizer can
@@ -305,11 +308,6 @@ pub const Start = struct {
     attribute_raw_name: []const u8 = "",
     /// The raw text element open, in `rcdata`, `rawtext` and `script`.
     raw_name: []const u8 = "",
-    /// As `Place.foreign` and `Place.foreign_open`: the tokenizer reads
-    /// them nowhere, `client_markup.zig` begins its foreign reading of
-    /// the literal from them.
-    foreign: []const u8 = "",
-    foreign_open: []const u8 = "",
 };
 
 pub const Tokens = struct {
@@ -823,7 +821,7 @@ const Tokenizer = struct {
                 .content = null,
                 .synthetic = true,
             });
-            t.tag = 0;
+            t.tag = synthetic_tag;
             // In a value, or after a name an `=` may give a value to:
             // the attribute open there.
             const in_attribute = switch (start.state) {
@@ -847,7 +845,7 @@ const Tokenizer = struct {
                     .tag = 0,
                     .synthetic = true,
                 });
-                t.attribute = 0;
+                t.attribute = synthetic_attribute;
                 t.tags.items[0].attributes_end = 1;
             }
         } else if (start.state == .rcdata or start.state == .rawtext or

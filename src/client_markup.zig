@@ -2,31 +2,42 @@
 //! markup, the pieces in them (signals scripts, handler attributes,
 //! `{{ }}`), and the refusals of place, where the build cannot know
 //! what the browser will read. Ported from the sixth experiment's
-//! `build/build.js` (`findPieces`, `choiceOfLiterals`, `foreignTags`).
+//! `build/build.js` (`findPieces`, `choiceOfLiterals`).
+//!
+//! The invariant (2026-12-23). The markup is read by HTML's tokenizer
+//! (`client_html.zig`), a function of the bytes, and the standard lets
+//! a browser's tree builder change that reading in exactly two ways:
+//! an element's content is raw text or it is markup, and `<![CDATA[`
+//! opens a section or it does not. The build models no tree to guess
+//! which: every raw text element's content must read safely both ways
+//! wherever it stands (`raw_contents_check`), `<plaintext>` and every
+//! `<!...>` or `<?...>` that is neither a comment nor the doctype are
+//! refused (`comments_check`), so a visitor's text is where the build
+//! read it under every reading a browser may take.
 //!
 //! A literal is markup when it holds a tag, a comment or a doctype, or
 //! sits in a hole of one that does. A literal nested in a hole of
 //! another begins in the reading state at that hole (`html.Start`: the
 //! tokenizer's state, the raw text element open, the tag and attribute
-//! open, the svg or math around it) and must end in the same one, as
-//! the outer literal goes on after the hole as if nothing had changed
-//! (`ends_check`). A literal in a hole whose state the tokenizer cannot
-//! resume (`html.State.startable`) is not read: that hole is refused.
-//! The browser's reading of a hole's text is assumed to leave the state
-//! as it found it, and every state where that fails for text the markup
-//! encoder wrote is refused (the hole-position rule).
+//! open) and must end in the same one, in the tag and the attribute it
+//! began in, as the outer literal goes on after the hole as if nothing
+//! had changed (`ends_check`). A literal in a hole whose state the
+//! tokenizer cannot resume (`html.State.startable`) is not read: that
+//! hole is refused. The browser's reading of a hole's text is assumed
+//! to leave the state as it found it, and every state where that fails
+//! for text the markup encoder wrote is refused (the hole-position
+//! rule).
 //!
-//! The invariant every top-level literal (one in no hole of a markup
-//! literal) is read by: it begins in text, outside raw text and outside
-//! svg and math. The build cannot see what is glued before it (with
-//! `+`, by a function, in another file), so the invariant holds
+//! Every top-level literal (one in no hole of a markup literal) is read
+//! from text, outside raw text. The build cannot see what is glued
+//! before it (with `+`, by a function, in another file), so that holds
 //! because every literal that could leave the reading anywhere else is
 //! refused at its end: one that ends in a tag, a comment or right after
 //! `<` (`client_literal_ends_in_tag`), and one that ends in a quoted
-//! value, inside a raw text, RCDATA or script element, or inside svg or
-//! math (`client_literal_ends_open`). What it shows of a tag glued on
-//! before it (a `>` before any `<`) is refused where a piece or a hole
-//! stands before that `>` (`client_literal_starts_in_tag`).
+//! value or inside a raw text, RCDATA or script element
+//! (`client_literal_ends_open`). What it shows of a tag glued on before
+//! it (a `>` before any `<`) is refused where a piece or a hole stands
+//! before that `>` (`client_literal_starts_in_tag`).
 //!
 //! The second pass, which reads the signals scripts and compiles every
 //! piece, is `client_build.zig`'s.
@@ -76,10 +87,6 @@ pub const Pieces = struct {
     /// script's code), or in a literal that is not read. Such a literal
     /// is neither markup nor the client's syntax.
     unread: []bool,
-    /// One per literal that is markup, one per tag of it: the root
-    /// (`svg` or `math`) of a tag opened in foreign content
-    /// (`Foreign.roots`).
-    foreign_roots: []?[]const ?[]const u8,
     scripts: std.ArrayListUnmanaged(Script) = .{},
     handlers: std.ArrayListUnmanaged(Handler) = .{},
     bindings: std.ArrayListUnmanaged(Binding) = .{},
@@ -159,10 +166,8 @@ pub fn pass_run(arena: std.mem.Allocator, content: []const u8, literals: []const
         .pieces = .{
             .tokens = try arena.alloc(?html.Tokens, literals.len),
             .unread = try arena.alloc(bool, literals.len),
-            .foreign_roots = try arena.alloc(?[]const ?[]const u8, literals.len),
         },
     };
-    @memset(pass.pieces.foreign_roots, null);
     @memset(pass.pieces.tokens, null);
     @memset(pass.pieces.unread, false);
     for (literals, 0..) |*literal, index| {
@@ -222,8 +227,6 @@ fn start_of(pass: *const Pass, literal: *const Literal) ?html.Start {
     var start: html.Start = .{
         .state = place.state,
         .raw_name = place.raw_name,
-        .foreign = place.foreign,
-        .foreign_open = place.foreign_open,
     };
     if (place.tag) |tag| {
         start.tag_name = tokens.tags[tag].name;
@@ -264,29 +267,23 @@ fn pieces_find(pass: *Pass, index: u32) Pass.Error!void {
     }
     const start = start_of(pass, literal);
     const holes = try holes_of(pass.arena, literal);
-    var tokens = try html.tokenize(pass.arena, literal.text, start, holes);
+    const tokens = try html.tokenize(pass.arena, literal.text, start, holes);
     var real = false;
     for (tokens.tags) |tag| real = real or !tag.synthetic;
-    for (tokens.comments) |comment| real = real or comment.start != none;
+    real = real or tokens.comments.len > 0;
     const markup = start != null or real;
     if (!markup) return text_lt_check(pass, literal, &tokens);
-    const foreign = try foreign_read(pass.arena, literal, &tokens, start);
     pass.pieces.tokens[index] = tokens;
-    pass.pieces.foreign_roots[index] = foreign.roots;
     syntax_seen(pass, literal, &tokens);
     // A tagged template: the tag function may do anything with its
     // parts, so its server values are held to every rule of place a
     // plain template's are, and its pieces are not read.
     if (literal.tagged) try tagged_check(pass, literal, &tokens);
-    if (foreign.mismatch) |tag_index| {
-        const tag = &tokens.tags[tag_index];
-        try pass.note(.client_foreign_end_tag, tag_span(literal, tag), foreign.mismatch_root);
-    }
-    try ends_check(pass, literal, &tokens, start, &foreign);
+    try ends_check(pass, literal, &tokens, start);
     try holes_check(pass, index, &tokens);
-    try comments_check(pass, literal, &tokens);
-    try foreign_check(pass, index, &tokens, &foreign);
+    try comments_check(pass, literal, &tokens, 0);
     try noscript_check(pass, index, &tokens);
+    try raw_contents_check(pass, index, &tokens);
     if (literal.tagged) return;
     try tags_check(pass, index, &tokens);
     try bindings_find(pass, index, &tokens);
@@ -441,13 +438,12 @@ fn ends_check(
     literal: *const Literal,
     tokens: *const html.Tokens,
     start: ?html.Start,
-    foreign: *const Foreign,
 ) Pass.Error!void {
     const text = literal.text;
     if (start) |begin| {
         // A nested literal ends in the reading state it began in: what
         // follows the hole in the outer literal was read in that state.
-        if (try edge_changed(pass, literal, begin, tokens.end, foreign)) |name| {
+        if (try edge_changed(pass, literal, begin, tokens.end)) |name| {
             return pass.refuse(
                 .client_nested_literal_changes_context,
                 span_of(literal, 0, text.len),
@@ -463,8 +459,8 @@ fn ends_check(
     if (std.mem.indexOfScalar(u8, text, '>')) |gt| {
         if (lt == null or gt < lt.?) try starts_in_tag_check(pass, literal, gt);
     }
-    // A literal that ends anywhere but in text, outside raw text and
-    // outside svg and math, leaves what follows it (glued on with `+`,
+    // A literal that ends anywhere but in text, outside raw text,
+    // leaves what follows it (glued on with `+`,
     // by a function, in another file) read where the build cannot see:
     // it would read that from text.
     const end = tokens.end;
@@ -473,7 +469,7 @@ fn ends_check(
         end.state == .value_unquoted)
     {
         try pass.defer_refusal(.client_literal_ends_in_tag, end_span, end.state.describe());
-    } else if (end.state != .data or end.foreign_open.len > 0) {
+    } else if (end.state != .data) {
         try pass.defer_refusal(.client_literal_ends_open, end_span, try edge_describe(
             pass.arena,
             end,
@@ -513,9 +509,8 @@ fn starts_in_tag_check(pass: *Pass, literal: *const Literal, gt: usize) !void {
 fn edge_describe(arena: std.mem.Allocator, place: html.Place) ![]const u8 {
     if (place.state == .plaintext) return "inside <plaintext>";
     if (place.raw_name.len > 0) return std.fmt.allocPrint(arena, "inside <{s}>", .{place.raw_name});
-    if (place.state != .data) return place.state.describe();
-    assert(place.foreign_open.len > 0);
-    return std.fmt.allocPrint(arena, "inside <{s}>", .{place.foreign_open});
+    assert(place.state != .data);
+    return place.state.describe();
 }
 
 /// How the edge a nested literal ends at differs from the one it began
@@ -525,7 +520,6 @@ fn edge_changed(
     literal: *const Literal,
     begin: html.Start,
     end: html.Place,
-    foreign: *const Foreign,
 ) !?[]const u8 {
     const state_same = begin.state == end.state or
         (begin.state.between_attributes() and end.state.between_attributes()) or
@@ -542,26 +536,18 @@ fn edge_changed(
     if (end.raw_end_open) {
         return try std.fmt.allocPrint(pass.arena, "in an end tag of <{s}>", .{end.raw_name});
     }
-    // In svg or math, or outside it: an element the literal closes that
-    // it did not open closes one of the outer literal's.
-    if (begin.foreign_open.len > 0 and foreign.escaped) return "outside the element it began in";
-    const foreign_same = std.mem.eql(u8, begin.foreign, end.foreign) and
-        std.mem.eql(u8, begin.foreign_open, end.foreign_open);
-    if (!foreign_same) {
-        if (std.mem.eql(u8, begin.foreign_open, end.foreign_open)) {
-            if (end.foreign.len > 0) {
-                return try std.fmt.allocPrint(pass.arena, "inside <{s}>", .{end.foreign});
-            }
-            return try std.fmt.allocPrint(
-                pass.arena,
-                "in HTML inside <{s}>",
-                .{end.foreign_open},
-            );
+    // The tag and the attribute it began in: one that closes its tag
+    // and ends in another of the same state (`a"><p title="b` in a
+    // quoted value) leaves the outer literal in a tag the build read
+    // as the first.
+    if (begin.state.inside_tag()) {
+        assert(end.tag != null);
+        if (end.tag.? != html.synthetic_tag) return "in another tag than it began in";
+        const in_value = begin.state == .value_double_quoted or
+            begin.state == .value_single_quoted;
+        if (in_value and end.attribute.? != html.synthetic_attribute) {
+            return "in another attribute than it began in";
         }
-        if (end.foreign_open.len > 0) {
-            return try std.fmt.allocPrint(pass.arena, "inside <{s}>", .{end.foreign_open});
-        }
-        return try std.fmt.allocPrint(pass.arena, "outside <{s}>", .{begin.foreign_open});
     }
     return null;
 }
@@ -699,19 +685,54 @@ fn comments_check(
     pass: *Pass,
     literal: *const Literal,
     tokens: *const html.Tokens,
+    base: u32,
 ) Pass.Error!void {
+    try declarations_check(pass, literal, tokens, base);
     for (tokens.comments) |comment| {
-        // A bogus comment (<!k:...>, <?...>) has comment data too: the
-        // engine finds it as it finds <!--k:...-->. Only a doctype is
-        // not a comment.
-        if (comment.start == none or comment.doctype) continue;
-        if (marker_data(literal.text, comment.data_start)) {
+        if (comment.doctype) continue;
+        if (marker_data(literal.text[base..], comment.data_start)) {
             return pass.refuse(
                 .client_marker_comment,
-                span_of(literal, comment.start, comment.data_start + 2),
+                span_of(literal, base + comment.start, base + comment.data_start + 2),
                 "",
             );
         }
+    }
+}
+
+/// What the tokenizer of one reading reads another way in another, or a
+/// browser may come to: `<![CDATA[` (a section to `]]>` inside svg and
+/// math, a comment to the first `>` elsewhere), every other `<!...>`,
+/// `<?...>` and `</` before what is no name, which HTML reads as
+/// comments today; and `<plaintext>`, after which a browser reads
+/// nothing as markup again, or everything, by where it stands. `tokens`
+/// are of the literal's text from `base`.
+fn declarations_check(
+    pass: *Pass,
+    literal: *const Literal,
+    tokens: *const html.Tokens,
+    base: u32,
+) Pass.Error!void {
+    for (tokens.comments) |comment| {
+        if (!comment.bogus or comment.doctype) continue;
+        const start = base + comment.start;
+        const cdata = std.mem.startsWith(u8, literal.text[start..], "<![CDATA[");
+        const end = if (cdata) start + "<![CDATA[".len else base + comment.data_start + 1;
+        return pass.refuse(
+            .client_markup_declaration,
+            span_of(literal, start, @min(end, literal.text.len)),
+            if (cdata) "a CDATA section" else "not a comment",
+        );
+    }
+    for (tokens.tags) |*tag| {
+        if (tag.closing or tag.synthetic) continue;
+        if (!std.mem.eql(u8, tag.name, "plaintext")) continue;
+        const start = base + tag.start;
+        return pass.refuse(
+            .client_plaintext,
+            span_of(literal, start, start + "<plaintext".len),
+            "",
+        );
     }
 }
 
@@ -750,92 +771,153 @@ fn live_tag(tokens: *const html.Tokens) bool {
     return false;
 }
 
-fn holes_plain(tokens: *const html.Tokens) bool {
-    for (tokens.holes) |place| {
-        switch (place.state) {
-            .data, .value_double_quoted, .value_single_quoted => {},
-            else => return false,
-        }
-    }
-    return true;
-}
+/// The most raw text elements inside one another's content, each read
+/// as markup: `<xmp><noembed><style>` is three. A person writes one;
+/// deeper is refused, never read wrong. Bounds `raw_content_check`'s
+/// recursion.
+const raw_depth_max = 4;
 
-/// A literal's tags read as HTML's tree builder reads svg and math
-/// (`foreign_read`).
-const Foreign = struct {
-    /// One per tag: the root (`svg` or `math`) of a tag opened in
-    /// foreign content, not in an HTML integration point.
-    roots: []?[]const u8,
-    /// A closing tag closed no element the literal opened: one opened
-    /// before it began, outside what the build reads of it.
-    escaped: bool,
-    /// The first closing tag, with svg or math open, that is not the
-    /// tag of the element open there (`foreign_read`), and the svg or
-    /// math it is in.
-    mismatch: ?u32 = null,
-    mismatch_root: []const u8 = "",
-};
-
-/// An element open, as `foreign_read` keeps them: its name, the root
-/// it is (`svg`, `math`), and whether it holds HTML (an integration
-/// point). The elements open where a nested literal begins are one or
-/// two of no name (`html.Start.foreign` and `foreign_open`).
-const Open = struct { name: []const u8, root: ?[]const u8, html: bool };
-
-/// Inside `<svg>` and `<math>` the content of style, iframe, xmp,
-/// textarea, title, script... is markup to the browser, where the
-/// build reads raw text.
-fn foreign_check(
-    pass: *Pass,
-    index: u32,
-    tokens: *const html.Tokens,
-    foreign: *const Foreign,
-) Pass.Error!void {
+/// The content of every raw text, RCDATA and script element of the
+/// literal is safe read both ways: as the text the tokenizer read, and
+/// as markup, which is how a browser reads it where its tree builder
+/// does not switch the tokenizer (inside svg and math, in a select, a
+/// `<noscript>` read without scripts, and wherever the next browser
+/// decides). The build asks nothing of where the element stands.
+fn raw_contents_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!void {
     const literal = &pass.literals[index];
-    for (tokens.tags, 0..) |tag, tag_index| {
-        const root = foreign.roots[tag_index] orelse continue;
+    for (tokens.tags) |*tag| {
         if (tag.synthetic or tag.closing) continue;
         const content = tag.content orelse continue;
         const a = content.start;
         const b = if (content.end == none) @as(u32, @intCast(literal.text.len)) else content.end;
-        const inner = try content_tokens(pass, literal, a, b);
-        var marker = false;
-        for (inner.comments) |comment| {
-            if (comment.start == none or comment.doctype) continue;
-            marker = marker or marker_data(literal.text[a..b], comment.data_start);
+        if (signals_script(literal, tokens, tag)) {
+            try script_markup_check(pass, literal, a, b);
         }
-        const braces = std.mem.indexOf(u8, literal.text[a..b], "{{") != null;
-        // A literal of markup in a hole there is read as raw text, where
-        // the browser reads markup.
-        const bad = live_tag(&inner) or marker or braces or inner.end.state != .data or
-            !holes_plain(&inner) or nested_in(pass, index, a, b);
-        if (bad) {
-            return pass.refuse(
-                .client_raw_text_in_foreign,
-                span_of(literal, tag.start, b),
-                root,
-            );
-        }
+        try raw_content_check(pass, index, .{
+            .name = tag.name,
+            .span = span_of(literal, tag.start, b),
+            .a = a,
+            .b = b,
+        }, 0);
     }
 }
 
-/// Whether a literal nested in a hole of literal `index` between `a`
-/// and `b` (or in a hole of one nested there) holds a byte that means
-/// something in markup (`<`, `>`, a quote, `&`): it is read as raw text,
-/// where the browser reads markup, so its `"` could end the value the
-/// browser has it in. One with none of them reads the same both ways (a
-/// server value's text in `esc("...")`).
-fn nested_in(pass: *const Pass, index: u32, a: u32, b: u32) bool {
+/// A signals script holds no `<` that a markup reading begins a tag, an
+/// end tag, a comment or a declaration with: its text is then the same
+/// text to the engine wherever the script stands, and after `<!--` a
+/// browser's tokenizer reads a script otherwise than this one does (the
+/// script data escaped states: a later `<script` makes the next
+/// `</script>` part of the text).
+fn script_markup_check(pass: *Pass, literal: *const Literal, a: u32, b: u32) Pass.Error!void {
+    const text = literal.text;
+    var at: usize = a;
+    while (std.mem.indexOfScalarPos(u8, text[0..b], at, '<')) |found| : (at = found + 1) {
+        if (found + 1 == b) break;
+        const next = text[found + 1];
+        const opens = std.ascii.isAlphabetic(next) or next == '/' or next == '!' or next == '?';
+        if (!opens) continue;
+        return pass.refuse(
+            .client_script_markup_open,
+            span_of(literal, found, found + 2),
+            "",
+        );
+    }
+}
+
+const RawContent = struct {
+    /// The element's name, and its start tag through its content, in
+    /// the file.
+    name: []const u8,
+    span: Span,
+    /// Its content in the literal's text.
+    a: u32,
+    b: u32,
+};
+
+/// One element's content (`raw_contents_check`), read as markup: no
+/// piece the build would neither compile nor refuse (a handler, a
+/// script, a marker), nothing refused of markup anywhere
+/// (`declarations_check`), ending in text where its raw text ends,
+/// every hole in text or a quoted value, and no literal nested in a
+/// hole of it that could be markup. A raw text element in it is read
+/// both ways in its turn.
+fn raw_content_check(
+    pass: *Pass,
+    index: u32,
+    raw: RawContent,
+    depth: u32,
+) Pass.Error!void {
+    assert(depth < raw_depth_max);
+    const literal = &pass.literals[index];
+    const inner = try content_tokens(pass, literal, raw.a, raw.b);
+    try declarations_check(pass, literal, &inner, raw.a);
+    var marker = false;
+    for (inner.comments) |comment| {
+        if (comment.doctype) continue;
+        marker = marker or marker_data(literal.text[raw.a..raw.b], comment.data_start);
+    }
+    const bad = live_tag(&inner) or marker or inner.end.state != .data or
+        try holes_two_ways(pass, index, &inner, raw.a, raw.b);
+    if (bad) return pass.refuse(.client_raw_text_read_two_ways, raw.span, raw.name);
+    for (inner.tags) |*tag| {
+        if (tag.closing) continue;
+        const content = tag.content orelse continue;
+        // It ended in text: every raw text element in it is closed.
+        assert(content.end != none);
+        if (depth + 1 == raw_depth_max) {
+            return pass.refuse(.client_raw_text_read_two_ways, raw.span, raw.name);
+        }
+        try raw_content_check(pass, index, .{
+            .name = raw.name,
+            .span = raw.span,
+            .a = raw.a + content.start,
+            .b = raw.a + content.end,
+        }, depth + 1);
+    }
+}
+
+/// Whether a hole of literal `index` between `a` and `b`, read as
+/// markup (`inner`, the tokens of that text), is anywhere a visitor's
+/// text may not go under that reading, or holds a literal that the two
+/// readings could read differently: one nested there (at any depth)
+/// with a `<` in it, which is text in raw text and a tag in markup;
+/// or, where the markup reading has the hole in a quoted value, with a
+/// quote or `>`, which could end the value or the tag.
+fn holes_two_ways(
+    pass: *const Pass,
+    index: u32,
+    inner: *const html.Tokens,
+    a: u32,
+    b: u32,
+) !bool {
     const holes = pass.literals[index].holes;
+    var inner_index: usize = 0;
+    for (holes, 0..) |hole, hole_index| {
+        if (hole.start < a or hole.end > b) continue;
+        const state = inner.holes[inner_index].state;
+        inner_index += 1;
+        const forbidden: []const u8 = switch (state) {
+            .data => "<",
+            .value_double_quoted, .value_single_quoted => "<>\"'",
+            else => return true,
+        };
+        if (nested_holds(pass, index, @intCast(hole_index), forbidden)) return true;
+    }
+    assert(inner_index == inner.holes.len);
+    return false;
+}
+
+/// Whether a literal nested in hole `hole_index` of literal `index`, or
+/// in a hole of one nested there, holds one of `bytes`.
+fn nested_holds(pass: *const Pass, index: u32, hole_index: u32, bytes: []const u8) bool {
     for (pass.literals) |*literal| {
-        if (std.mem.indexOfAny(u8, literal.text, "<>\"'&") == null) continue;
+        if (std.mem.indexOfAny(u8, literal.text, bytes) == null) continue;
         var child = literal;
         // Up the literals it is nested in: fewer than there are.
         for (0..pass.literals.len) |_| {
             const parent = child.parent orelse break;
             if (parent.literal == index) {
-                const hole = holes[parent.hole];
-                if (hole.start >= a and hole.end <= b) return true;
+                if (parent.hole == hole_index) return true;
                 break;
             }
             child = &pass.literals[parent.literal];
@@ -845,7 +927,11 @@ fn nested_in(pass: *const Pass, index: u32, a: u32, b: u32) bool {
 }
 
 /// `<noscript>` is raw text in a navigated document (scripts on) and
-/// markup in DOMParser, which is how the engine reads an arriving page.
+/// markup in DOMParser, which is how the engine reads an arriving page:
+/// a `{{ }}` in it would be bound in neither, and a handler, a script
+/// or a marker is said here in `<noscript>`'s own words. The rest of
+/// the two readings is `raw_contents_check`'s, as every raw text
+/// element's.
 fn noscript_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!void {
     const literal = &pass.literals[index];
     for (tokens.tags) |tag| {
@@ -858,191 +944,7 @@ fn noscript_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Erro
         if (live_tag(&inner) or braces) {
             return pass.refuse(.client_live_in_noscript, span_of(literal, a, b), "");
         }
-        // A literal of markup in a hole there is read as raw text, and
-        // as markup by DOMParser.
-        if (inner.end.state != .data or !holes_plain(&inner) or nested_in(pass, index, a, b)) {
-            return pass.refuse(.client_noscript_read_two_ways, span_of(literal, a, b), "");
-        }
     }
-}
-
-/// The root (`svg` or `math`) of each tag opened in foreign content,
-/// not in an HTML integration point, and the foreign content at each
-/// hole and at the end (`html.Place.foreign`, `foreign_open`), from
-/// where the literal begins (`start`). HTML's tree builder, as far as
-/// it decides that: a start tag on the breakout list (or <font> with
-/// color, face or size) leaves foreign content; foreignObject, desc and
-/// title (svg) and mi, mo, mn, ms, mtext and annotation-xml whose
-/// encoding is `text/html` or `application/xhtml+xml` (math) hold HTML.
-///
-/// End tags, while svg or math is open (at any depth, an integration
-/// point's HTML included): each must be the tag of the element open
-/// there. A browser recovers from any other in ways this does not
-/// follow (in an integration point's HTML an end tag that matches
-/// nothing in its scope is dropped, `</svg>` inside a `<div>` there
-/// among them; in foreign content it closes every element up to its
-/// match), and after it the build's reading of what is svg and what is
-/// HTML, so of what is raw text, would not be the browser's:
-/// `Foreign.mismatch`, refused.
-fn foreign_read(
-    arena: std.mem.Allocator,
-    literal: *const Literal,
-    tokens: *html.Tokens,
-    start: ?html.Start,
-) !Foreign {
-    assert(tokens.holes.len == literal.holes.len);
-    const roots = try arena.alloc(?[]const u8, tokens.tags.len);
-    @memset(roots, null);
-    var stack: std.ArrayListUnmanaged(Open) = .{};
-    if (start) |begin| {
-        if (begin.foreign_open.len > 0) {
-            try stack.append(arena, .{ .name = "", .root = begin.foreign_open, .html = false });
-            if (begin.foreign.len == 0) {
-                try stack.append(arena, .{ .name = "", .root = null, .html = true });
-            } else {
-                assert(std.mem.eql(u8, begin.foreign, begin.foreign_open));
-            }
-        } else {
-            assert(begin.foreign.len == 0);
-        }
-    }
-    var escaped = false;
-    var mismatch: ?u32 = null;
-    var mismatch_root: []const u8 = "";
-    var hole_next: usize = 0;
-    for (tokens.tags, 0..) |tag, index| {
-        if (tag.synthetic) continue;
-        while (hole_next < literal.holes.len and literal.holes[hole_next].start < tag.start) {
-            foreign_place(&tokens.holes[hole_next], stack.items);
-            hole_next += 1;
-        }
-        if (tag.closing) {
-            if (open_of(stack.items)) |open_root| {
-                const top = stack.items[stack.items.len - 1];
-                if (top.name.len == 0) {
-                    // An element open where the literal began.
-                    escaped = true;
-                } else if (std.mem.eql(u8, top.name, tag.name)) {
-                    _ = stack.pop();
-                } else if (mismatch == null) {
-                    mismatch = @intCast(index);
-                    mismatch_root = open_root;
-                }
-                continue;
-            }
-            var at = stack.items.len;
-            while (at > 0) : (at -= 1) {
-                if (std.mem.eql(u8, stack.items[at - 1].name, tag.name)) {
-                    stack.shrinkRetainingCapacity(at - 1);
-                    break;
-                }
-            } else escaped = true;
-            continue;
-        }
-        if (root_of(stack.items) != null and breakout(tokens, &tag)) {
-            while (stack.items.len > 0 and root_of(stack.items) != null) _ = stack.pop();
-        }
-        const root = root_of(stack.items);
-        roots[index] = root;
-        const svg_or_math = std.mem.eql(u8, tag.name, "svg") or std.mem.eql(u8, tag.name, "math");
-        if (tag.self_closing and (root != null or svg_or_math)) continue;
-        if (root == null and svg_or_math) {
-            try stack.append(arena, .{ .name = tag.name, .root = tag.name, .html = false });
-        } else if (root) |r| {
-            try stack.append(arena, .{
-                .name = tag.name,
-                .root = null,
-                .html = try integration(arena, literal, tokens, &tag, r),
-            });
-        } else if (!void_element(tag.name)) {
-            try stack.append(arena, .{ .name = tag.name, .root = null, .html = false });
-        }
-    }
-    while (hole_next < literal.holes.len) : (hole_next += 1) {
-        foreign_place(&tokens.holes[hole_next], stack.items);
-    }
-    foreign_place(&tokens.end, stack.items);
-    return .{
-        .roots = roots,
-        .escaped = escaped,
-        .mismatch = mismatch,
-        .mismatch_root = mismatch_root,
-    };
-}
-
-fn foreign_place(place: *html.Place, stack: []const Open) void {
-    place.foreign = root_of(stack) orelse "";
-    place.foreign_open = open_of(stack) orelse "";
-    if (place.foreign.len > 0) assert(place.foreign_open.len > 0);
-}
-
-/// The innermost svg or math open, whether or not an integration point
-/// is between it and the top.
-fn open_of(stack: []const Open) ?[]const u8 {
-    var at = stack.len;
-    while (at > 0) : (at -= 1) {
-        if (stack[at - 1].root) |root| return root;
-    }
-    return null;
-}
-
-fn root_of(stack: anytype) ?[]const u8 {
-    var at = stack.len;
-    while (at > 0) : (at -= 1) {
-        const open = stack[at - 1];
-        if (open.html) return null;
-        if (open.root) |root| return root;
-    }
-    return null;
-}
-
-fn breakout(tokens: *const html.Tokens, tag: *const html.Tag) bool {
-    const names = [_][]const u8{
-        "b",       "big",   "blockquote", "body",   "br",     "center", "code", "dd",
-        "div",     "dl",    "dt",         "em",     "embed",  "h1",     "h2",   "h3",
-        "h4",      "h5",    "h6",         "head",   "hr",     "i",      "img",  "li",
-        "listing", "menu",  "meta",       "nobr",   "ol",     "p",      "pre",  "ruby",
-        "s",       "small", "span",       "strong", "strike", "sub",    "sup",  "table",
-        "tt",      "u",     "ul",         "var",
-    };
-    for (names) |name| if (std.mem.eql(u8, tag.name, name)) return true;
-    if (!std.mem.eql(u8, tag.name, "font")) return false;
-    for (tokens.tag_attributes(tag)) |attribute| {
-        for ([_][]const u8{ "color", "face", "size" }) |name| {
-            if (std.mem.eql(u8, attribute.name, name)) return true;
-        }
-    }
-    return false;
-}
-
-fn integration(
-    arena: std.mem.Allocator,
-    literal: *const Literal,
-    tokens: *const html.Tokens,
-    tag: *const html.Tag,
-    root: []const u8,
-) !bool {
-    const svg = [_][]const u8{ "foreignobject", "desc", "title" };
-    const math = [_][]const u8{ "mi", "mo", "mn", "ms", "mtext" };
-    const names: []const []const u8 = if (std.mem.eql(u8, root, "svg")) &svg else &math;
-    for (names) |name| if (std.mem.eql(u8, tag.name, name)) return true;
-    if (!std.mem.eql(u8, root, "math")) return false;
-    if (!std.mem.eql(u8, tag.name, "annotation-xml")) return false;
-    // The first `encoding` is the attribute; any other value (a MathML
-    // or SVG encoding, a server value) leaves its content foreign.
-    for (tokens.tag_attributes(tag)) |attribute| {
-        if (!std.mem.eql(u8, attribute.name, "encoding")) continue;
-        if (attribute.value_start == none or attribute.value_end == none) return false;
-        const raw = literal.text[attribute.value_start..attribute.value_end];
-        const offsets = literal.offsets[attribute.value_start..attribute.value_end];
-        const value = switch (try html.decode(arena, raw, offsets)) {
-            .text => |decoded| decoded.text,
-            .refused => raw,
-        };
-        return std.ascii.eqlIgnoreCase(value, "text/html") or
-            std.ascii.eqlIgnoreCase(value, "application/xhtml+xml");
-    }
-    return false;
 }
 
 fn void_element(name: []const u8) bool {
@@ -1195,27 +1097,11 @@ fn script_check(
         }
     }
     if (type_value != null and std.mem.eql(u8, type_value.?, "kissly")) {
-        // The engine's selector is `script[type="kissly"]`, and it reads
-        // a script of HTML's only.
+        // The engine's selector is `script[type="kissly"]`.
         if (!type_exact) return pass.refuse(.client_script_type_not_exact, type_span, "");
-        if (pass.pieces.foreign_roots[index].?[tag_index]) |root| {
-            return pass.refuse(.client_script_in_foreign, tag_span(literal, tag), root);
-        }
         const closed = tag.end != none and tag.content != null and tag.content.?.end != none;
         if (!closed) {
             return pass.refuse(.client_script_not_closed, tag_span(literal, tag), "");
-        }
-        // After `<!--` a browser's tokenizer reads a script otherwise
-        // than this one does (the script data escaped states): a later
-        // `<script` makes the next `</script>` part of the text.
-        const content = tag.content.?;
-        if (std.mem.indexOf(u8, literal.text[content.start..content.end], "<!--")) |at| {
-            const start = content.start + @as(u32, @intCast(at));
-            return pass.refuse(
-                .client_script_comment_open,
-                span_of(literal, start, start + 4),
-                "",
-            );
         }
         try pass.pieces.scripts.append(pass.arena, .{ .literal = index, .tag = tag_index });
         return true;

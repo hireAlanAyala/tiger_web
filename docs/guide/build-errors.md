@@ -2389,20 +2389,52 @@ error[client_marker_comment]: a comment in the engine's own form
   = help: write the comment another way
 ```
 
-## `client_raw_text_in_foreign`
+## `client_markup_declaration`
+
+a `<!...>`, `<?...>` or `</...>` that is neither a comment, the doctype nor a tag.
+
+```
+error[client_markup_declaration]: a `<!...>`, `<?...>` or `</...>` that is neither a comment, the doctype nor a tag
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<svg><![CDATA[ a < b ]]></svg>`;
+  |                ^^^^^^^^^ a CDATA section
+  |
+  = why: a browser reads `<![CDATA[` as a section that runs to `]]>` inside <svg> and <math> and as a comment that ends at the first `>` everywhere else, so what follows it, a server value among it, is markup in one reading and text in the other; the other forms are comments to today's browsers and may be more to the next. The build does not guess which reading a browser takes
+  = help: write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`
+```
+
+## `client_plaintext`
+
+a <plaintext> element.
+
+```
+error[client_plaintext]: a <plaintext> element
+ --> src/notes.ts:2:26
+  |
+1 | export function render() {
+2 |   return `<p>The log:</p><plaintext>`;
+  |                          ^^^^^^^^^^ nothing after it is markup
+  |
+  = why: after <plaintext> a browser reads the rest of the page as text, or as markup inside <svg> and <math>: the build cannot place anything that follows it
+  = help: show text in a <pre>, with `<` written `&lt;`
+```
+
+## `client_raw_text_read_two_ways`
 
 an element whose content is read two ways.
 
 ```
-error[client_raw_text_in_foreign]: an element whose content is read two ways
- --> src/notes.ts:2:16
+error[client_raw_text_read_two_ways]: an element whose content is read two ways
+ --> src/notes.ts:2:19
   |
 1 | export function render() {
-2 |   return `<svg><style><b onclick="go()">x</b></style></svg>`;
-  |                ^^^^^^^ inside <svg>
+2 |   return `<select><xmp><option title="</xmp>${esc(name)}</option></select>`;
+  |                   ^^^^^ the content of <xmp>
   |
-  = why: inside <svg> and <math> the browser reads the content of <style>, <textarea>, <title> and the like as markup, where the build reads it as text: a handler, `{{ }}`, script or marker there would be neither rewritten nor refused
-  = help: keep handlers, `{{ }}`, scripts and markers out of it and close every tag, comment and quote in it, or close the <svg> first
+  = why: a browser reads the content of <style>, <script>, <textarea>, <title>, <xmp>, <iframe>, <noembed>, <noframes> and <noscript> as text in most places and as markup in others (inside <svg> and <math>, in a <select>, a <noscript> read without scripts). The build does not guess where this one stands: its content must be safe read both ways, and read as markup this one holds a handler, a script or a marker, does not end where its text ends, or puts a server value where markup's rules do not allow one
+  = help: keep handlers, scripts and markers out of it, close every tag, comment and quote in it, put server values in its text or in quoted values, and write a `<` that is text as `&lt;` (in <textarea> and <title>) or leave it out
 ```
 
 ## `client_live_in_noscript`
@@ -2419,22 +2451,6 @@ error[client_live_in_noscript]: a handler, `{{ }}`, script or marker inside <nos
   |
   = why: its content shows only where no script runs, and the engine reads it as markup in an arriving page but the browser as text in the document
   = help: put the live part outside the <noscript>
-```
-
-## `client_noscript_read_two_ways`
-
-the content of <noscript> is not plain markup.
-
-```
-error[client_noscript_read_two_ways]: the content of <noscript> is not plain markup
- --> src/notes.ts:2:21
-  |
-1 | export function render() {
-2 |   return `<noscript><p title="x</noscript>`;
-  |                     ^^^^^^^^ read two ways
-  |
-  = why: read as markup (as the engine reads an arriving page) it does not end where its text ends, or it puts a server value inside a tag or comment
-  = help: close every tag, comment and quote inside the <noscript>, and put server values in text or quoted values
 ```
 
 ## `client_framework_attribute`
@@ -2565,22 +2581,6 @@ error[client_script_not_closed]: a signals script is not closed in its literal
   = help: open and close the script in one string or template literal; glue the page around it, not through it
 ```
 
-## `client_foreign_end_tag`
-
-an end tag inside <svg> or <math> that does not close the element open there.
-
-```
-error[client_foreign_end_tag]: an end tag inside <svg> or <math> that does not close the element open there
- --> src/notes.ts:2:36
-  |
-1 | export function render() {
-2 |   return `<svg><foreignObject><div></svg></div></foreignObject><style>.a { fill: red }</style></svg>`;
-  |                                    ^^^^^^ inside <svg>
-  |
-  = why: inside svg and math a browser reads the content of <style>, <title>, <textarea> and the like as markup or as text by which element is open, and it recovers from an end tag out of place in ways the build does not follow: a server value after it could be read as markup
-  = help: close every element inside <svg> with its own end tag, in the order they were opened (a <p> or <li> inside <foreignObject> too)
-```
-
 ## `client_value_outside_sig`
 
 `value(...)` in an attribute.
@@ -2629,36 +2629,20 @@ error[client_script_type_not_exact]: a signals script whose type is not exactly 
   = help: write `<script type="kissly">`
 ```
 
-## `client_script_in_foreign`
+## `client_script_markup_open`
 
-a signals script inside <svg> or <math>.
-
-```
-error[client_script_in_foreign]: a signals script inside <svg> or <math>
- --> src/notes.ts:2:16
-  |
-1 | export function render() {
-2 |   return `<svg><script type="kissly">sig n = 1;</script></svg>`;
-  |                ^^^^^^^ inside <svg>
-  |
-  = why: a <script> there is an element of svg or math, not HTML's: the engine does not read it, and its signals would not exist
-  = help: write the signals script outside <svg>
-```
-
-## `client_script_comment_open`
-
-`<!--` in a signals script.
+a `<` that begins a tag or a comment in a signals script.
 
 ```
-error[client_script_comment_open]: `<!--` in a signals script
- --> src/notes.ts:2:45
+error[client_script_markup_open]: a `<` that begins a tag or a comment in a signals script
+ --> src/notes.ts:3:28
   |
-1 | export function render() {
-2 |   return `<script type="kissly">sig note = "<!--<script>";</script>`;
-  |                                             ^^^^ a browser reads the script on from here
+2 |   return `<script type="kissly">sig n = 1;
+3 | function more(a) { return n<a; }</script>`;
+  |                            ^^ read as markup where a script is not text
   |
-  = why: after `<!--` in a script a browser takes a later `<script` for part of the script's text, and then a `</script>` no longer ends it: the script would run on to the end of the page
-  = help: write the two apart: `"<!" + "--"`
+  = why: a browser reads a script's content as markup inside <svg> and <math>, and after `<!--` it takes a later `<script` for part of the script's text: the engine would find another script than the build compiled. A `<` before a letter, `/`, `!` or `?` is where the two readings part
+  = help: put a space after the `<` (`a < b`); in a string, write the `<` apart (`"<" + "b"`), or take the text from the server (`sig t = ${value(t)};`)
 ```
 
 ## `client_import_leaves_project`
