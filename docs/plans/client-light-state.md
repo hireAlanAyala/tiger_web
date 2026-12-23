@@ -309,6 +309,19 @@ Found by more than one of them, most serious first:
    expression that is valid and wrong. Point 9 of "Pages as strings"
    names only the backtick and `${`. The build can see and refuse it.
 
+**The owner's ruling on finding 1 (2026-12-22):** "we don't need to
+rely on save note to give us a value it's more of a dispatcher. The
+operation will sse something back into the client. A new signal or new
+ui". So `operation.<name>(id, data)` dispatches; what the write's
+`render` returns is put on the page as a read's page is (rules 0 to 6:
+its markup by id, a signal's value where the server's changed), and
+"Saved" or "Too long" is the server's, written once. This replaces
+"The page after a write is the developer's to ask for" and "A message
+such as "Saved" is a signal the developer sets" above. Still to
+settle: whether the call gives a status back at all, and where the
+framework's own outcomes (`"failed"`, `"unknown"`, `"busy"`) are
+shown.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
