@@ -20,6 +20,13 @@
 //! `ended` with `no_answer` (its worker is never run again). An ended
 //! dispatch whose failure operation was refused is `held` until new
 //! handler code pairs or the server starts again.
+//!
+//! The index grows only by a request's or a cron's handle, admitted
+//! against the places of those in flight (`pending_has_room` in
+//! `server_workers.zig`). An operation submitted for a dispatch takes
+//! the place of the one it resolves, and dispatches at most one
+//! (`constants.submitted_dispatches_max`): it is never refused for room,
+//! so no dispatch waits for a place only another's end can free.
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -41,6 +48,15 @@ pub const DispatchId = struct {
     pub fn valid(id: DispatchId) bool {
         // Op 0 is the log's root entry, which dispatches nothing.
         return id.op > 0 and id.index < constants.dispatches_per_handle_max;
+    }
+
+    /// Recorded before `b`: by the op of its entry, then its place
+    /// there. The order the server runs and submits in, oldest first.
+    pub fn older(a: DispatchId, b: DispatchId) bool {
+        assert(a.valid());
+        assert(b.valid());
+        assert(!a.eql(b));
+        return a.op < b.op or (a.op == b.op and a.index < b.index);
     }
 };
 
@@ -84,10 +100,6 @@ pub const PendingDispatch = struct {
     /// held it (`SidecarChannel.handlers_fingerprint`; 0 unknown): a
     /// process that pairs with another releases it.
     held_fingerprint: u128 = 0,
-    /// The operation submitted for it was refused for room in the
-    /// pending index (what it dispatches did not fit): not sent again
-    /// until a place frees (`PendingIndex.room_freed`).
-    waits_room: bool = false,
     /// The operations submitted for it by this server, counted from 1:
     /// the failure record's `attempt`.
     submissions: u32 = 0,
@@ -197,7 +209,6 @@ pub const PendingDispatch = struct {
         assert(self.end_data_len == 0);
         assert(self.lost == 0);
         assert(!self.held);
-        assert(!self.waits_room);
         if (self.recovered) {
             assert(self.state == .pending);
             assert(end == .failed);
@@ -277,7 +288,6 @@ pub const PendingDispatch = struct {
         assert(self.end_data_len > 0);
         self.end = .{ .failed = .{ .ended = .operation_failed, .named = self.end.named } };
         self.lost = 0;
-        self.waits_room = false;
     }
 
     /// Hold it: its failure operation is not submitted again until
@@ -289,7 +299,6 @@ pub const PendingDispatch = struct {
         assert(!self.held);
         self.held = true;
         self.held_fingerprint = fingerprint;
-        self.waits_room = false;
     }
 
     /// Its failure operation is owed again, counted from no loss.
@@ -302,9 +311,12 @@ pub const PendingDispatch = struct {
     }
 
     /// Owed: its operation may be submitted now, as far as the
-    /// dispatch is concerned.
+    /// dispatch is concerned. Nothing else keeps an ended dispatch
+    /// that is not held from being submitted: never room, as its
+    /// operation takes the place it resolves
+    /// (`protocol.submitted_dispatches_max`).
     pub fn owed(self: *const PendingDispatch) bool {
-        return self.state == .ended and !self.in_slot and !self.held and !self.waits_room;
+        return self.state == .ended and !self.in_slot and !self.held;
     }
 
     pub fn end_data_slice(self: *const PendingDispatch) []const u8 {
@@ -358,14 +370,12 @@ pub const PendingDispatch = struct {
         if (self.in_slot) {
             assert(self.state == .ended);
             assert(!self.held);
-            assert(!self.waits_room);
         }
         if (self.recovered) assert(self.state != .running);
         if (self.state != .ended) {
             assert(self.end_data_len == 0);
             assert(!self.in_slot);
             assert(!self.held);
-            assert(!self.waits_room);
             assert(self.lost == 0);
             return;
         }
@@ -379,13 +389,11 @@ pub const PendingDispatch = struct {
         }
         if (self.held) {
             assert(self.end == .failed);
-            assert(!self.waits_room);
         } else {
             assert(self.held_fingerprint == 0);
             // A loss at the most holds a failure operation.
             assert(self.lost < constants.submitted_lost_max);
         }
-        if (self.waits_room) assert(self.end != .none);
     }
 };
 
@@ -501,14 +509,6 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             assert(self.entries[index].state == .ended);
             assert(!self.entries[index].held);
             self.remove_at(index);
-            self.room_freed();
-        }
-
-        /// A place in the index freed (a dispatch resolved, or one was
-        /// held, which takes a place of its own): the operations that
-        /// were refused for room may be submitted again.
-        pub fn room_freed(self: *PendingIndex) void {
-            for (self.entries[0..self.len]) |*e| e.waits_room = false;
         }
 
         /// The held dispatches.
@@ -516,14 +516,6 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             assert(self.len <= max_in_flight);
             var n: u8 = 0;
             for (self.entries[0..self.len]) |*e| n += @intFromBool(e.held);
-            return n;
-        }
-
-        /// The dispatches whose operations wait for room.
-        pub fn waits_room_count(self: *const PendingIndex) u8 {
-            assert(self.len <= max_in_flight);
-            var n: u8 = 0;
-            for (self.entries[0..self.len]) |*e| n += @intFromBool(e.waits_room);
             return n;
         }
 

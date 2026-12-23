@@ -99,6 +99,22 @@ pub const parameters_max = std.math.maxInt(u8);
 /// (`WorkerResult`). In the cross-language vectors, so the sidecar
 /// refuses at the call what the server would refuse at the RESULT.
 pub const dispatches_per_handle_max = 4;
+/// The most workers an operation submitted for a dispatch dispatches:
+/// the operation its run named, or its failure operation. It resolves
+/// that dispatch in the transaction that records its own, so the one
+/// it may dispatch takes the place the resolved one gives up, and the
+/// pending index never grows by such an operation: one is never
+/// refused for room (`dispatches_have_room` in `server_workers.zig`),
+/// and a dispatch's end never waits for a place only another
+/// dispatch's end can free. With two, sixteen dispatches whose
+/// operations each dispatch two fill the index and wait for one
+/// another forever: no bounded index can take every fan-out a chain
+/// of them makes. A chain (a worker naming an operation that
+/// dispatches the next) fits; a fan-out is a request's, a cron's, or
+/// rows that a cron dispatches from. In the cross-language vectors: the
+/// SDK refuses the second call in such a handle, where the server
+/// would refuse the answer.
+pub const submitted_dispatches_max = 1;
 pub const worker_name_max = 64;
 pub const worker_args_max = 4096;
 pub const worker_result_max = 4096;
@@ -133,8 +149,11 @@ pub const sidecar_response_timeout_ms = 5_000;
 /// the operation submitted for its end. Each holds a slot of the
 /// workers' shared memory region (its slot count, which a worker
 /// process reads from the region's header) and a place in the pending
-/// index. A handle whose dispatches do not fit is refused, nothing
-/// applied (`pending_has_room` in `server.zig`).
+/// index. A request's or a cron's handle whose dispatches do not fit
+/// is refused, nothing applied (`pending_has_room` in
+/// `server_workers.zig`). An operation submitted for a dispatch is not
+/// held to it: it takes the place of the dispatch it resolves
+/// (`submitted_dispatches_max`).
 pub const in_flight_workers_max = 16;
 
 /// The most worker processes a server pairs with. What it bounds: the
@@ -193,6 +212,9 @@ pub const worker_timeout_min_ms = 1_000;
 pub const worker_timeout_max_ms = 600_000;
 
 comptime {
+    // An operation submitted for a dispatch gives up exactly one place.
+    assert(submitted_dispatches_max == 1);
+    assert(submitted_dispatches_max <= dispatches_per_handle_max);
     assert(worker_timeout_min_ms > 0);
     assert(worker_timeout_min_ms <= worker_timeout_max_ms);
     // Every timeout is a whole number of seconds (the directive's
@@ -1856,7 +1878,8 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
     w.print("\"frame_max\":{d},\"columns_max\":{d},\"column_name_max\":{d}," ++
         "\"cell_value_max\":{d},\"sql_max\":{d},\"writes_max\":{d}," ++
         "\"protocol_version\":{d},\"ready_frame_size\":{d}," ++
-        "\"dispatches_per_handle_max\":{d},\"worker_name_max\":{d}," ++
+        "\"dispatches_per_handle_max\":{d},\"submitted_dispatches_max\":{d}," ++
+        "\"worker_name_max\":{d}," ++
         "\"worker_args_max\":{d},\"worker_result_max\":{d}," ++
         "\"worker_queries_max\":{d},\"failure_text_max\":{d}," ++
         "\"queries_max\":{d},\"declarations_max\":{d}," ++
@@ -1888,6 +1911,7 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         protocol_version,
         ready_frame_size,
         dispatches_per_handle_max,
+        submitted_dispatches_max,
         worker_name_max,
         worker_args_max,
         worker_result_max,

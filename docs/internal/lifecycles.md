@@ -103,7 +103,7 @@ handle commits -> pending -> running -> ended -> submitted operation -> resolved
 
 - **Pending**: the dispatch is in the handle's log entry and in the
   pending index (16 places, and 16 more for held dispatches), waiting
-  for an idle worker process.
+  for an idle worker process. The oldest pending runs first.
 - **Running**: one worker process runs it, until its `// timeout`
   counted from when it was sent.
 - **Ended**, exactly one of: it named an operation; it named none; or
@@ -133,9 +133,20 @@ kind, `failure_record.kind_of`):
 | Why | The failure operation | The named operation |
 |---|---|---|
 | not its doing (its request process closed, the time limit, a CALL not sent, the marker not written) | sent again; the second loss holds it | sent again; the second loss ends the run `operation_failed`, with `named` kept |
-| no room in the pending index for what it dispatches | waits for a place to free, then sent again, not counted | the same |
 | no log to record it in | waits for the restart, not counted | the same |
 | answered and refused | held | the run ends `operation_failed`, with `named` kept |
+
+It is never refused for room in the pending index. It dispatches at
+most one worker (`submitted_dispatches_max`; the SDK refuses a second
+call, and the server an answer with two, as a violation, so the run
+ends `operation_failed` or the failure operation is held), and it
+resolves its dispatch in the transaction that records the one it
+dispatches, which takes the place the resolved one gives up. The index
+grows only by a request's or a cron's handle, admitted against the 16
+places of those in flight (held past the 16 count too, and so do held
+dispatches once released). So no dispatch waits for a place only
+another dispatch's end can free, and every row of the table leads to a
+commit, a hold, or the restart.
 
 While the log takes no writes, no run starts and nothing is submitted
 or resolved: a worker entry that cannot be written (an operation's
@@ -254,6 +265,20 @@ Why:
   note's "Server should probably own the cleanup in case the client
   never retries", done by an ordinary operation that writes and may
   dispatch.
+- **An operation submitted for a dispatch dispatches at most one
+  worker, in its place** (worker gaps PR F). With more, a bounded index
+  is not live: sixteen dispatches whose operations each dispatch two
+  fill the sixteen places, and each waits for a place only another's
+  end can free, forever (`worker_lifecycle_fuzz`, before the rule:
+  every unresolved dispatch waiting for room). No reserve fixes that,
+  since a chain of fan-outs grows past any number; and refusing for
+  room would end a run by the server's load, which a replay could not
+  reproduce. One in the place of one is a chain, which fits ("a job
+  longer than that is several workers, each naming an operation that
+  dispatches the next"); a fan-out is a request's or a cron's, admitted
+  at the door, where a refusal for room asks again later. Runs start
+  oldest first for the same reason: in the index's order a chain kept
+  the front and starved a dispatch behind it.
 - **The log says which road an entry came by** (its kinds), because
   one operation can be a request, a named result and a failure
   operation, and the log is the one record of who caused what.

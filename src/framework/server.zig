@@ -3869,6 +3869,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (slot.sidecar.worker_completes_op != 0) {
                 assert(slot.kind == .submitted);
+                // Pair: refused past it when its answer was parsed. The
+                // one it may dispatch takes the place this entry frees.
+                assert(slot.sidecar.handle_dispatch_count <= constants.submitted_dispatches_max);
                 // A submitted operation's own dispatches are logged with
                 // it: they are as durable as any handler's.
                 wal.prepare_completion(

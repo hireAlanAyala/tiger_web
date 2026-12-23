@@ -37,6 +37,10 @@
 //!   same code or, now and then, other code (a deploy, which releases
 //!   the dispatches held);
 //! - the next submitted operation dispatches a worker of its own;
+//! - for a stretch, every submitted operation dispatches one worker (a
+//!   chain) or two (a fan-out, which the server refuses: it takes its
+//!   dispatch's place, and has room for one); the first stretch fans
+//!   out;
 //! - the server restarts from its log (at a rate drawn per seed), or
 //!   dies at its next COMMIT, or right after a run's end is recorded;
 //! - the log stops taking writes (a failed write), and the server is
@@ -74,9 +78,12 @@
 //! - I4: at most one pipeline slot serves a dispatch at a time, and it
 //!   runs what the dispatch's end calls for: the named operation, or
 //!   the failure operation. A submission let go without its commit
-//!   leaves a cause behind (a counted loss, a hold, a wait for room,
-//!   the end failing, the log off); none follows a commit; a held
-//!   dispatch is never submitted.
+//!   leaves a cause behind (a counted loss, a hold, the end failing,
+//!   the log off), never a wait for room; none follows a commit; a
+//!   held dispatch is never submitted. An entry that resolves a
+//!   dispatch records at most one of its own.
+//! - Liveness: never does every unresolved dispatch that is not held
+//!   wait, ended, for anything but a slot and a request process.
 //! - I5: exactly once in the database: each dispatch resolved by its
 //!   failure operation has exactly one row of its failure, and one
 //!   entry 4; one resolved otherwise has none; and there are no other
@@ -182,6 +189,11 @@ const Action = enum {
 
 const DispatchCount = enum { none, one, two };
 
+/// How many workers every operation submitted for a dispatch
+/// dispatches, while it holds (`SimSidecar.submitted_fan_out`): none,
+/// one (a chain), or two (a fan-out).
+const FanOut = enum(u8) { none = 0, chain = 1, two = 2 };
+
 const QueryCount = enum { zero, few, many, at_most, past_most };
 
 const RunEnd = enum { none, named, named_unlisted, threw, malformed, silent, dies };
@@ -199,6 +211,7 @@ const Weights = struct {
     run_end: PRNG.EnumWeightsType(RunEnd),
     stop_answer: PRNG.EnumWeightsType(StopAnswer),
     mood: PRNG.EnumWeightsType(Mood),
+    fan_out: PRNG.EnumWeightsType(FanOut),
 
     /// Drawn per seed, then bounded so that every seed reaches commits,
     /// stops and kills: a floor under what the coverage needs, a cap on
@@ -220,6 +233,7 @@ const Weights = struct {
             .run_end = fuzz.random_enum_weights(prng, RunEnd),
             .stop_answer = fuzz.random_enum_weights(prng, StopAnswer),
             .mood = fuzz.random_enum_weights(prng, Mood),
+            .fan_out = fuzz.random_enum_weights(prng, FanOut),
         };
         weights.action.request = @max(weights.action.request, 50);
         weights.action.workers_connect = @max(weights.action.workers_connect, 10);
@@ -246,6 +260,12 @@ const Weights = struct {
         weights.mood.handle_throws = @max(weights.mood.handle_throws, 50);
         weights.mood.silent = @min(weights.mood.silent, 5);
         weights.mood.cut_short = @min(weights.mood.cut_short, 10);
+        // Most of the time a submitted operation dispatches nothing of
+        // its own, so that its dispatch resolves; in every seed, now
+        // and then, each dispatches one or two.
+        weights.fan_out.none = @max(weights.fan_out.none, 50);
+        weights.fan_out.chain = @max(weights.fan_out.chain, 20);
+        weights.fan_out.two = @max(weights.fan_out.two, 20);
         return weights;
     }
 };
@@ -351,8 +371,12 @@ const Stats = struct {
     /// Submissions let go without a commit, by what they left behind.
     lost: u64 = 0,
     held: u64 = 0,
-    waits_room: u64 = 0,
     operation_failed: u64 = 0,
+    /// Entries that resolve a dispatch and record one of their own (a
+    /// chain), and answers of a submitted operation that dispatch two,
+    /// which the server refuses (`submitted_dispatches_max`).
+    chained: u64 = 0,
+    fan_outs: u64 = 0,
     /// Failure operations given `named` (I6).
     named_given: u64 = 0,
     deploys: u64 = 0,
@@ -373,6 +397,11 @@ const Env = struct {
     /// How often the server dies at its next COMMIT.
     death_ratio: PRNG.Ratio,
     mood: Mood,
+    fan_out: FanOut,
+    /// The next `post` of a fan-out's data (`submitted_fan_out_post`),
+    /// carried across the harness's restarts, which start its count
+    /// again: no two dispatches name the same data (I5).
+    fan_out_post: u64,
     /// The end: nothing more is asked, and every process answers.
     draining: bool,
 
@@ -405,11 +434,6 @@ const Env = struct {
     log_off_restart_step: ?u64,
     /// The log took no writes as the last tick ended.
     log_was_off: bool,
-    /// A place in the pending index came free since the last look: a
-    /// dispatch was resolved or held (`PendingIndex.room_freed`).
-    room_freed: bool,
-    /// The dispatches held at the last look.
-    held_seen: u8,
     /// The bodies of the dispatches the next request makes, and of the
     /// one the next submitted operation makes: each its own.
     args_first: [128]u8,
@@ -459,6 +483,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.committed_failure > 0);
         assert(env.stats.held > 0);
         assert(env.stats.deploys > 0);
+        // A chain of workers, and a fan-out refused.
+        assert(env.stats.chained > 0);
+        assert(env.stats.fan_outs > 0);
     }
 }
 
@@ -482,6 +509,8 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
         else => unreachable,
     };
     env.mood = .commits;
+    env.fan_out = .two;
+    env.fan_out_post = harness.SimSidecar.submitted_fan_out_post_first;
     env.draining = false;
     env.dispatches_count = 0;
     env.runs = [_]?Run{null} ** harness.sim_worker_processes;
@@ -494,8 +523,6 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.restart_due = false;
     env.log_off_restart_step = null;
     env.log_was_off = false;
-    env.room_freed = false;
-    env.held_seen = 0;
     env.stats = .{};
 
     // A directory of its own: seeds run side by side.
@@ -539,9 +566,7 @@ fn stats_print(env: *const Env) void {
         "request_process_deaths={d} " ++
         "submitted_named={d} submitted_failure={d} committed_named={d} " ++
         "committed_failure={d} named_none={d} restarts={d} kills={d} " ++
-        "runs_ended={d} restarts_after_run_ended={d} lost={d} held={d} waits_room={d} " ++
-        "operation_failed={d} named_given={d} deploys={d} released_unseen={d} " ++
-        "deaths_at_commit={d} log_offs={d}", .{
+        "runs_ended={d} restarts_after_run_ended={d}", .{
         stats.steps,
         stats.requests,
         stats.requests_answered,
@@ -565,10 +590,15 @@ fn stats_print(env: *const Env) void {
         stats.kills,
         stats.runs_ended,
         stats.restarts_after_run_ended,
+    });
+    log.info("worker lifecycle fuzz: lost={d} held={d} operation_failed={d} chained={d} " ++
+        "fan_outs={d} named_given={d} deploys={d} released_unseen={d} " ++
+        "deaths_at_commit={d} log_offs={d}", .{
         stats.lost,
         stats.held,
-        stats.waits_room,
         stats.operation_failed,
+        stats.chained,
+        stats.fan_outs,
         stats.named_given,
         stats.deploys,
         stats.released_unseen,
@@ -603,6 +633,11 @@ fn step(env: *Env) void {
     if (!h.server.sidecar_any_ready()) request_process_replace(env);
     if (env.prng.chance(PRNG.ratio(1, 100))) {
         env.mood = env.prng.enum_weighted(Mood, env.weights.mood);
+    }
+    // The first stretch fans out until an answer with two was sent:
+    // every seed has one refused.
+    if (env.prng.chance(PRNG.ratio(1, 100)) and env.stats.fan_outs > 0) {
+        env.fan_out = env.prng.enum_weighted(FanOut, env.weights.fan_out);
     }
     mood_apply(env);
     if (env.prng.chance(env.restart_ratio)) {
@@ -663,6 +698,7 @@ fn mood_apply(env: *Env) void {
     sidecar.write_sql = if (env.mood == .write_fails) row_taken else null;
     sidecar.submitted_silent = env.mood == .silent;
     sidecar.handle_result_cut_short = env.mood == .cut_short;
+    sidecar.submitted_fan_out = @intFromEnum(env.fan_out);
 }
 
 /// The request process ends (or the server gave up on it), and its
@@ -778,6 +814,7 @@ fn generation_begin(env: *Env) void {
     const h = &env.h;
     // A new simulated request process: it records failures as before.
     h.sidecar.submitted_failure_rows = true;
+    h.sidecar.submitted_fan_out_post = env.fan_out_post;
     const index = &h.server.pending_index;
     assert(index.len == env.dispatches_count);
     for (env.dispatches[0..env.dispatches_count]) |*dispatch| {
@@ -815,8 +852,6 @@ fn generation_begin(env: *Env) void {
     env.request = .{};
     env.log_off_restart_step = null;
     env.log_was_off = false;
-    env.room_freed = false;
-    env.held_seen = 0;
     env.restart_due = false;
 }
 
@@ -1126,6 +1161,7 @@ fn drain(env: *Env) void {
     const h = &env.h;
     env.draining = true;
     env.mood = .commits;
+    env.fan_out = .none;
     env.pace = PRNG.ratio(1, 1);
     h.sidecar.submitted_dispatch_name = null;
     h.storage.test_die_at_commit = false;
@@ -1195,6 +1231,9 @@ fn settled_check(env: *Env) void {
 /// or database (`Storage.test_log_fd`): only what its log holds counts.
 fn observe(h: *TestHarness) void {
     const env: *Env = @alignCast(@fieldParentPtr("h", h));
+    env.fan_out_post = @max(env.fan_out_post, h.sidecar.submitted_fan_out_post);
+    env.stats.fan_outs += h.sidecar.submitted_fan_outs;
+    h.sidecar.submitted_fan_outs = 0;
     if (h.storage.test_died) {
         log_observe(env);
         return;
@@ -1202,13 +1241,12 @@ fn observe(h: *TestHarness) void {
     kills_observe(env);
     log_observe(env);
     runs_observe(env);
-    worker_calls_forget(h);
+    h.worker_calls_forget();
     runs_check(env);
     model_check(env);
     slots_observe(env);
+    liveness_check(env);
     env.log_was_off = h.wal.?.disabled;
-    env.room_freed = false;
-    env.held_seen = h.server.pending_index.held_count();
 }
 
 /// The kills the server asked since the last tick, and the processes
@@ -1239,24 +1277,6 @@ fn kills_observe(env: *Env) void {
         run.* = null;
         env.stats.worker_kills += 1;
     }
-}
-
-/// The harness records every worker CALL for its tests (I2 across their
-/// restarts), in a bounded record: only those of runs not over are kept
-/// (`worker_calls_take` adds each once while its entry is not free).
-/// This fuzzer counts runs itself (`Dispatch.runs`).
-fn worker_calls_forget(h: *TestHarness) void {
-    var kept: u32 = 0;
-    for (h.worker_calls[0..h.worker_calls_count]) |call| {
-        if (call.server_generation != h.server_generation) continue;
-        const live = for (&h.server.worker_dispatch.entries) |*entry| {
-            if (entry.state != .free and entry.request_id == call.request_id) break true;
-        } else false;
-        if (!live) continue;
-        h.worker_calls[kept] = call;
-        kept += 1;
-    }
-    h.worker_calls_count = kept;
 }
 
 // =====================================================================
@@ -1314,7 +1334,13 @@ fn log_observe(env: *Env) void {
         // it: a submitted operation's completion resolves its dispatch,
         // then adds the ones it carries. With the index full, only that
         // order has room for them.
-        if (header.entry_flags != .normal) dispatch_resolved(env, header);
+        if (header.entry_flags != .normal) {
+            dispatch_resolved(env, header);
+            // It records at most the one that takes the place it
+            // resolved (`submitted_dispatches_max`).
+            assert(header.dispatch_count <= constants.submitted_dispatches_max);
+            env.stats.chained += header.dispatch_count;
+        }
         for (0..header.dispatch_count) |index| {
             const id: pd.DispatchId = .{ .op = header.op, .index = @intCast(index) };
             dispatch_recorded(env, id);
@@ -1426,7 +1452,6 @@ fn dispatch_resolved(env: *Env, header: *const EntryHeader) void {
         assert(rows == @intFromBool(header.entry_flags == .completion_failure));
     }
     env.entry_last.?.resolved = dispatch.*;
-    env.room_freed = true;
     env.dispatches[index] = env.dispatches[env.dispatches_count - 1];
     env.dispatches_count -= 1;
 }
@@ -1537,6 +1562,36 @@ fn model_check(env: *Env) void {
     }
 }
 
+/// Liveness: not every unresolved dispatch that is not held waits,
+/// ended and in no slot, for something other than a slot and a request
+/// process (`PendingDispatch.owed`). Such a wait could only end by
+/// another dispatch's end: were they all to wait, none would ever
+/// resolve, until a restart. Before an operation submitted for a
+/// dispatch took the place it resolves (`submitted_dispatches_max`),
+/// one refused for room waited so: 41 of seeds 1 to 300 ended here
+/// (seed 4: all 16 waiting, each operation dispatching two; seed 9: all
+/// 19, held dispatches released past the sixteen).
+fn liveness_check(env: *Env) void {
+    const index = &env.h.server.pending_index;
+    var waiting: u8 = 0;
+    var others: u8 = 0;
+    for (index.entries[0..index.len]) |*pending| {
+        if (pending.held) continue;
+        if (pending.state == .ended and !pending.in_slot and !pending.owed()) {
+            waiting += 1;
+        } else {
+            others += 1;
+        }
+    }
+    if (waiting > 0 and others == 0) {
+        std.debug.panic("worker lifecycle fuzz: all {d} unresolved dispatches that are not " ++
+            "held wait, and none can free a place ({d} held)", .{
+            waiting,
+            index.held_count(),
+        });
+    }
+}
+
 fn end_check(dispatch: *Dispatch, end: pd.PendingDispatch.End) void {
     if (dispatch.end) |seen| {
         if (end_eql(seen, end)) return;
@@ -1627,7 +1682,6 @@ fn submitted_begin(env: *Env, slot_index: usize) void {
     assert(pending.state == .ended);
     assert(pending.in_slot);
     assert(!pending.held);
-    assert(!pending.waits_room);
     assert(sidecar.worker_attempt >= 1);
     assert(sidecar.worker_attempt == pending.submissions);
     const dispatch = model_find(env, id).?;
@@ -1701,9 +1755,10 @@ fn failure_body_check(
 }
 
 /// A submission let go with no commit (I4) leaves its cause behind:
-/// the dispatch is held, its named end failed for good, it waits for
-/// room, a loss was counted, or the log takes no writes (it is owed to
-/// the next start).
+/// the dispatch is held, its named end failed for good, a loss was
+/// counted, or the log takes no writes (it is owed to the next start).
+/// Never a wait for room: its operation takes the place it resolves
+/// (`submitted_dispatches_max`), so each cause leads on to a commit.
 fn submission_ended(env: *Env, dispatch: *Dispatch) void {
     const submission = dispatch.submission.?;
     dispatch.submission = null;
@@ -1718,8 +1773,6 @@ fn submission_ended(env: *Env, dispatch: *Dispatch) void {
     } else if (!submission.failure and pending.end == .failed) {
         assert(pending.end.failed.ended == .operation_failed);
         env.stats.operation_failed += 1;
-    } else if (pending.waits_room) {
-        env.stats.waits_room += 1;
     } else if (pending.lost > submission.lost) {
         assert(pending.lost < constants.submitted_lost_max);
         env.stats.lost += 1;
@@ -1728,14 +1781,6 @@ fn submission_ended(env: *Env, dispatch: *Dispatch) void {
         // with other code, which may have taken it again already.
         env.stats.held += 1;
         env.stats.released_unseen += 1;
-    } else if (pending.in_slot) {
-        // It waited for room, and a place came free in the same tick:
-        // it was taken again.
-        env.stats.waits_room += 1;
-    } else if (env.room_freed or h.server.pending_index.held_count() > env.held_seen) {
-        // It waited for room, and a place came free in the same tick:
-        // it is owed, and taken again when a slot is.
-        env.stats.waits_room += 1;
     } else {
         assert(h.wal.?.disabled);
     }

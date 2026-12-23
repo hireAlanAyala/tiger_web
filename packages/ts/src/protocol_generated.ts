@@ -68,6 +68,7 @@ export const writes_max = 21;
 export const protocol_version = 22;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
+export const submitted_dispatches_max = 1;
 export const worker_name_max = 64;
 export const worker_args_max = 4096;
 export const worker_result_max = 4096;

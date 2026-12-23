@@ -424,6 +424,10 @@ const HandleContext = struct {
     /// or a cron's run, which have no page.
     datastar: ?bool,
     pool_free: u8,
+    /// An operation a worker's run submitted: it dispatches at most
+    /// `submitted_dispatches_max`, in the place of the dispatch it
+    /// resolves, and is never refused for room.
+    submitted: bool,
     /// The dispatches the pending index has room for.
     dispatch_room: u8,
 };
@@ -1854,7 +1858,8 @@ fn submitted_answer(env: *Env, call: Call) void {
             .mutation = true,
             .datastar = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 1),
+            .submitted = true,
+            .dispatch_room = constants.submitted_dispatches_max,
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -1896,7 +1901,8 @@ fn cron_answer(env: *Env, call: Call) void {
             .mutation = operation.is_mutation(),
             .datastar = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 0),
+            .submitted = false,
+            .dispatch_room = dispatch_room(env),
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -1951,18 +1957,18 @@ fn request_context(env: *Env, mutation: bool) HandleContext {
         .mutation = mutation,
         .datastar = env.request.datastar,
         .pool_free = env.server.response_pool.free_count(),
-        .dispatch_room = dispatch_room(env, 0),
+        .submitted = false,
+        .dispatch_room = dispatch_room(env),
     };
 }
 
-/// The dispatches the pending index takes, once `completes` of those
-/// waiting have ended: held dispatches have places of their own, up to
+/// The dispatches the pending index takes from a request's or a cron's
+/// handle: held dispatches have places of their own, up to
 /// `constants.held_max` (`pending_has_room` in `server_workers.zig`).
-fn dispatch_room(env: *Env, completes: u8) u8 {
+fn dispatch_room(env: *Env) u8 {
     const index = &env.server.pending_index;
-    assert(index.len >= completes);
     const held = index.held_count();
-    const counted = index.len - completes - @min(held, constants.held_max);
+    const counted = index.len - @min(held, constants.held_max);
     if (counted >= constants.in_flight_workers_max) return 0;
     return constants.in_flight_workers_max - counted;
 }
@@ -2909,6 +2915,9 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdic
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
     }
     if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
+    if (context.submitted and shape.dispatches > constants.submitted_dispatches_max) {
+        return .refuse;
+    }
     // The list is read with the answer, before what it asks is weighed.
     if (list.count > protocol.items_max) return .refuse;
     switch (shape.items_fault) {

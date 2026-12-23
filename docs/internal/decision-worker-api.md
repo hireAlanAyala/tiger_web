@@ -61,7 +61,11 @@ handler's SQL writes, and runs the worker afterwards.
   handle.
 - **Bounded.** At most `dispatches_per_handle_max` (4) per handle. The
   SDK throws on the fifth, the same way it throws past `writes_max`. A
-  silent drop is a lost payment.
+  silent drop is a lost payment. The handle of an operation a worker's
+  run submitted dispatches at most `submitted_dispatches_max` (1), in
+  the place of the dispatch it resolves (worker gaps PR F,
+  `lifecycles.md`: with more, sixteen such operations each dispatching
+  two waited for one another's places forever).
 
 ## 2. `worker` is an SDK primitive, not an argument of `handle`
 

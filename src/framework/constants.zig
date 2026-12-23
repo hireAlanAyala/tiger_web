@@ -666,10 +666,13 @@ pub const in_flight_workers_max: u8 = protocol.in_flight_workers_max;
 /// places every other worker needs. Why 16: as many as can be in flight,
 /// so that every dispatch in flight can be held and the next sixteen
 /// still dispatched. What going over gets: a held dispatch past these
-/// counts against `in_flight_workers_max`, and handles that dispatch are
-/// refused for room sooner. What it costs: a place each, about 8 KiB,
-/// 132 KiB static. Who checks: admission (`pending_has_room` in
-/// `server_workers.zig`).
+/// counts against `in_flight_workers_max`, and a request's or a cron's
+/// handle that dispatches is refused for room sooner. Released, the
+/// held count against it too, and such a handle is refused until
+/// enough resolve; the operations submitted for them never are, as
+/// each takes the place it resolves (`submitted_dispatches_max`). What
+/// it costs: a place each, about 8 KiB, 132 KiB static. Who checks:
+/// admission (`pending_has_room` in `server_workers.zig`).
 pub const held_max: u8 = 16;
 
 /// The places of the pending index: in flight and held. Recovery reads
@@ -702,6 +705,11 @@ pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
+
+/// The most workers an operation submitted for a dispatch dispatches
+/// (`protocol.zig` says why: it takes the place of the dispatch it
+/// resolves).
+pub const submitted_dispatches_max: u8 = protocol.submitted_dispatches_max;
 
 /// Maximum queries one worker may make.
 pub const worker_queries_max: u8 = protocol.worker_queries_max;
