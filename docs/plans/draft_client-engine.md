@@ -256,3 +256,32 @@ optimistic updates (the note of 2026-03-15 wants them; the owner on
 2026-04-25: "I don't want to explore optimistic ui"); whether signals
 and unsaved input are reset or kept when the server's page arrives;
 an explicit marker for input to keep, against relying on element ids.
+
+## Light state in the client: the owner's answers, 2026-12-22
+
+The design of the client's own state (signals) starts before the
+write reference, which stays parked: the owner, "That's a more mission
+critical to mvp". Six open points were put to the owner; the answers,
+in the owner's words:
+
+1. **What happens to signals when the server's page arrives** (reset
+   or kept): "We should borrow this from datastar they've solved this
+   problem."
+2. **Unsaved input** (an explicit marker, or element ids): "Not sure
+   ask tiger beetle and gpt".
+3. **Derived signals**: "No derived possible".
+4. **How handlers on elements are written and run**: "Ask gpt".
+5. **Signals testable without a browser**: "This would be ideal but
+   not sure how to do it".
+6. **What the server sees of a signal**: "Maybe we shouldn't default
+   to reading native forms but instead trust that js is always enabled
+   and have one primitive for communicating data".
+
+Read with the earlier words that stand (the extract of 2026-12-22):
+the server is the truth and client state is ephemeral; signals are
+primitive values declared in a script element; no optimistic updates;
+pages are GETs and everything else is a POST; a component may be
+opted out of being swapped; React is "the tenant not the landlord".
+
+Answer 6 also answers one of the questions above: pages are not
+required to work without JavaScript.
