@@ -387,9 +387,10 @@ on every page: no inline script, no code made at run time. Before the
 engine binds a handler, the browser itself refuses to run it.
 
 **The signals script is inert in the browser**, by a type the browser
-does not run (`<script type="kissly">`). Its `sig` declarations come first, each `sig name = <literal
-or the encoder's hole>;`, so the engine reads the first values with a
-few lines and no parser; functions follow, compiled by the build.
+does not run (`<script type="kissly">`). Its `sig` declarations come
+first, each `sig name = <literal or the encoder's hole>;`, so the
+engine reads the first values with a few lines and no parser;
+functions follow, compiled by the build.
 
 **What it asks of the developer's markup:** data through the encoder,
 in quoted attribute values; handlers quoted; a signals script before
@@ -439,7 +440,7 @@ scopes tree-sitter does not give).
 
 ## Large data
 
-A body is at most 64 KiB, `data` is JSON, and a call has no progress,
+A body is at most 4 KiB by default and never 64 KiB, `data` is JSON, and a call has no progress,
 so a file cannot be sent today. The design is a claim check, a design
 of its own, after the engine.
 
