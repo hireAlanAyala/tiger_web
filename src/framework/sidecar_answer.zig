@@ -152,7 +152,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             handle_item_scripts: u8 = 0,
             /// The checksum of the list as the sidecar encoded it, from
             /// its count to its last byte: what a stream compares to
-            /// tell an unchanged page (`stream_page` in `server.zig`),
+            /// tell an unchanged page (`stream_page` in `server_stream_renders.zig`),
             /// taken before the html items are joined in place.
             handle_items_checksum: u128 = 0,
             /// The list holds a js or signals item, which the server

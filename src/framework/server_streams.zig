@@ -29,7 +29,7 @@
 //! its request has not been answered yet (it waits for a slot, or its
 //! first render is in flight) leaves the place `ended`: its request is
 //! told to ask again, as a refusal is, never given a stream (nor the
-//! failure page: `stream_first_render_failed` in `server.zig`).
+//! failure page: `stream_first_render_failed` in `server_stream_renders.zig`).
 
 const std = @import("std");
 const assert = std.debug.assert;
