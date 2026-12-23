@@ -257,20 +257,68 @@ error[operation_in_two_languages]: an operation's phases are written in two lang
   = help: write every phase of the operation in one language
 ```
 
-## `operation_name_invalid`
+## `operation_name_uppercase`
 
-an operation's name has letters that are not lowercase.
+an operation's name has an uppercase letter.
 
 ```
-error[operation_name_invalid]: an operation's name has letters that are not lowercase
+error[operation_name_uppercase]: an operation's name has an uppercase letter
  --> src/orders.ts:1:4
   |
 1 | // [route] .PlaceOrder
-  |    ^^^^^^^^^^^^^^^^^^^ `PlaceOrder` is not a-z, 0-9 and _
+  |    ^^^^^^^^^^^^^^^^^^^ `PlaceOrder` has an uppercase letter
   |
   = in: [route] .PlaceOrder
   = why: an operation's name is the same in every language and file the build writes, which take lowercase letters, digits and `_`
   = help: rename the operation in every annotation that names it, in snake_case: `.place_order`
+```
+
+## `operation_name_starts_with_digit`
+
+an operation's name begins with a digit.
+
+```
+error[operation_name_starts_with_digit]: an operation's name begins with a digit
+ --> src/orders.ts:1:4
+  |
+1 | // [route] .1st_order
+  |    ^^^^^^^^^^^^^^^^^^ `1st_order` begins with a digit
+  |
+  = in: [route] .1st_order
+  = why: an operation's name is an identifier in every language the build writes, and an identifier does not begin with a digit
+  = help: rename the operation in every annotation that names it, beginning with a letter: `.first_order`
+```
+
+## `operation_name_too_long`
+
+an operation's name is longer than 255 characters.
+
+```
+error[operation_name_too_long]: an operation's name is longer than 255 characters
+ --> src/orders.ts:1:4
+  |
+1 | // [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_plac...
+  |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `place_order_place_order_place_order_place_order_place_order_plac...` is longer than 255 characters
+  |
+  = in: [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_o...
+  = why: a server checks that its sidecar was built with the same operations by a checksum of their names, which holds each name's length in one byte
+  = help: give the operation a shorter name, in every annotation that names it
+```
+
+## `operation_name_reserved`
+
+an operation is named `__proto__`.
+
+```
+error[operation_name_reserved]: an operation is named `__proto__`
+ --> src/orders.ts:1:4
+  |
+1 | // [route] .__proto__
+  |    ^^^^^^^^^^^^^^^^^^ `__proto__` is JavaScript's name for an object's prototype
+  |
+  = in: [route] .__proto__
+  = why: a TypeScript project keeps its operations in objects by name, and in an object `__proto__` is no name but the object's prototype; an operation's name is kept for good in `operations.json`, so a project in Zig, which may take TypeScript handlers later, is held to it too
+  = help: give the operation another name in every annotation that names it
 ```
 
 ## `match_without_route`
@@ -478,23 +526,6 @@ error[param_malformed]: a `// @param` is not written as the build reads it
   = in: [prefetch] .place_order
   = why: it tells the server which field of the request body a prefetch's query reads
   = help: write the array and the field of its items: `// @param json_array items.product_id`
-```
-
-## `live_outside_route`
-
-a `// live` is not under a [route].
-
-```
-error[live_outside_route]: a `// live` is not under a [route]
- --> src/orders.ts:2:1
-  |
-1 | // [render] .order_page
-2 | // live
-  | ^^^^^^^ only a [route] can be live
-  |
-  = in: [render] .order_page
-  = why: a live page is a GET a browser holds open, which a route matches
-  = help: move `// live` into the [route]'s block, under its `// match GET /path`
 ```
 
 ## `live_repeated`
@@ -844,23 +875,6 @@ error[submitted_handle_without_function]: the [handle] of an operation a worker 
   = help: write an exported function on the first line under the annotation and its directives: `export function name(` or `export const name = (` in TypeScript, `pub fn name(` in Zig
 ```
 
-## `timeout_outside_worker`
-
-a `// timeout` is under an annotation that is not a [worker].
-
-```
-error[timeout_outside_worker]: a `// timeout` is under an annotation that is not a [worker]
- --> src/orders.ts:2:1
-  |
-1 | // [handle] .place_order
-2 | // timeout 30s
-  | ^^^^^^^^^^^^^^ only a [worker] has a timeout
-  |
-  = in: [handle] .place_order
-  = why: a request's handlers have one limit, 5 seconds, and work that takes longer belongs in a worker
-  = help: remove the line, or move the slow work into a `// [worker]` with its own `// timeout 30s`
-```
-
 ## `worker_timeout_missing`
 
 a [worker] has no `// timeout`.
@@ -962,23 +976,6 @@ error[worker_timeout_too_long]: a worker's timeout is over 10 minutes
   = help: split the job into workers that each name an operation that dispatches the next, each from 1s to 10m
 ```
 
-## `failed_outside_worker`
-
-a `// failed` is under an annotation that is not a [worker].
-
-```
-error[failed_outside_worker]: a `// failed` is under an annotation that is not a [worker]
- --> src/orders.ts:2:1
-  |
-1 | // [handle] .place_order
-2 | // failed .order_failed
-  | ^^^^^^^^^^^^^^^^^^^^^^^ only a [worker] has a `// failed`
-  |
-  = in: [handle] .place_order
-  = why: what a request's or a cron's [handle] does when it fails is its own status
-  = help: remove the line, or return a status from the [handle]: `return "failed";`
-```
-
 ## `worker_failed_missing`
 
 a [worker] does not say what runs when it fails.
@@ -1060,23 +1057,6 @@ error[body_max_too_small]: the project's body limit is smaller than a worker's f
   = in: [worker] .charge_payment
   = why: a worker's failure operation is given the data the worker was dispatched with, its name and how it ended, as its body
   = help: set `body_max = 4208` or more in `.tigerweb`
-```
-
-## `every_outside_cron`
-
-an `// every` is under an annotation that is not a [cron].
-
-```
-error[every_outside_cron]: an `// every` is under an annotation that is not a [cron]
- --> src/orders.ts:2:1
-  |
-1 | // [handle] .purge_carts
-2 | // every 1h
-  | ^^^^^^^^^^^ only a [cron] has an interval
-  |
-  = in: [handle] .purge_carts
-  = why: an operation runs on a schedule when it is a cron, declared by its own annotation
-  = help: declare a cron: `// [cron] .purge` then `// every 1m`, above the operation's [prefetch] and [handle]
 ```
 
 ## `cron_every_missing`
@@ -1204,18 +1184,19 @@ error[render_status_missing]: a [render] does not show a status its [handle] ret
 
 ## `status_name_invalid`
 
-a [handle] returns a status whose name is not a-z, 0-9 and _.
+a [handle] returns a status whose name is not snake_case.
 
 ```
-error[status_name_invalid]: a [handle] returns a status whose name is not a-z, 0-9 and _
- --> src/orders.ts:1:4
+error[status_name_invalid]: a [handle] returns a status whose name is not snake_case
+ --> src/orders.ts:3:11
   |
-1 | // [handle] .place_order
-  |    ^^^^^^^^^^^^^^^^^^^^^ `SoldOut` is not a-z, 0-9 and _
+2 | export function handle(ctx, db) {
+3 |   return "SoldOut";
+  |           ^^^^^^^ `SoldOut` is not snake_case (at most 255 characters)
   |
   = in: [handle] .place_order
   = why: a status crosses to every language by its name, which each writes as an identifier
-  = help: rename the status in snake_case: `return "sold_out";`
+  = help: rename the status in snake_case, lowercase letters, digits and `_`, beginning with a letter: `return "sold_out";`
 ```
 
 ## `statuses_too_many`
@@ -1224,10 +1205,11 @@ a project's handlers return more statuses than a project may have.
 
 ```
 error[statuses_too_many]: a project's handlers return more statuses than a project may have
- --> src/orders.ts:1:4
+ --> src/orders.ts:3:11
   |
-1 | // [handle] .place_order
-  |    ^^^^^^^^^^^^^^^^^^^^^ the status that passes the limit
+2 | export function handle(ctx, db) {
+3 |   return "gift_wrap_unavailable";
+  |           ^^^^^^^^^^^^^^^^^^^^^ `gift_wrap_unavailable` is one past the limit
   |
   = in: [handle] .place_order
   = why: the server holds an operation's status in one byte, and keeps two of its values for the framework's own statuses
@@ -1355,19 +1337,24 @@ error[worker_names_zig_operation]: a worker names an operation written in Zig
 
 ## `worker_calls_failure_operation`
 
-a worker calls the operation that runs when a worker fails.
+a worker calls an operation that runs when a worker fails.
 
 ```
-error[worker_calls_failure_operation]: a worker calls the operation that runs when a worker fails
- --> src/orders.ts:3:13
+error[worker_calls_failure_operation]: a worker calls an operation that runs when a worker fails
+ --> src/orders.ts:5:13
   |
-2 | export async function charge(ctx, db) {
-3 |   operation.payment_failed(ctx.id, {});
-  |             ^^^^^^^^^^^^^^ `.payment_failed` is a failure operation
+4 | export async function charge(ctx, db) {
+5 |   operation.refund_failed(ctx.id, {});
+  |             ^^^^^^^^^^^^^ `.refund_failed` runs when a worker fails
+ --> src/refunds.ts:3:11
+  |
+2 | // timeout 30s
+3 | // failed .refund_failed
+  |           ^^^^^^^^^^^^^^ named here, by a worker's `// failed`
   |
   = in: [worker] .charge_payment
-  = why: the framework submits a worker's failure operation itself, when a run fails
-  = help: to fail, throw: the framework then submits `.payment_failed`
+  = why: the framework submits a worker's failure operation itself, when a run of that worker fails
+  = help: to fail, throw: the framework then submits the operation this worker's `// failed` names
 ```
 
 ## `sdk_imported_as_namespace`

@@ -228,6 +228,13 @@ pub const Annotation = struct {
     /// a browser holds open is sent again when what it read changes.
     /// False on every other phase.
     live: bool = false,
+    /// A comment under the annotation was refused: a directive not
+    /// written as the build reads it, or a comment that is none (which
+    /// may be a mistyped one). What the annotation's directives would
+    /// have said is not known, so a check that would refuse it for a
+    /// directive it lacks does not: the refusal is the one error, and
+    /// the build stops on it.
+    directive_refused: bool = false,
 };
 
 /// A worker's timeout: its directive's. A worker that has none is
@@ -599,10 +606,10 @@ pub fn timeout_directive_take(
     directive: TimeoutDirective,
     pending: *PendingTimeout,
 ) void {
-    if (context.phase != .worker) {
-        context.refuse(diagnostics, .timeout_outside_worker, context.comment());
-        return;
-    }
+    // The walk hands a directive only to the take of its phase
+    // (`annotation_binding.phase_directives`): under any other
+    // annotation the comment is refused as one (`comment_under_annotation`).
+    assert(context.phase == .worker);
     if (pending.seen) {
         context.refuse(diagnostics, .worker_timeout_repeated, context.comment());
         return;
@@ -677,10 +684,8 @@ pub fn failed_directive_take(
     directive: FailedDirective,
     pending: *PendingFailed,
 ) void {
-    if (context.phase != .worker) {
-        context.refuse(diagnostics, .failed_outside_worker, context.comment());
-        return;
-    }
+    // Only under a [worker] (`annotation_binding.phase_directives`).
+    assert(context.phase == .worker);
     if (pending.seen) {
         context.refuse(diagnostics, .worker_failed_repeated, context.comment());
         return;
@@ -779,10 +784,8 @@ pub fn every_directive_take(
     directive: EveryDirective,
     pending: *PendingEvery,
 ) void {
-    if (context.phase != .cron) {
-        context.refuse(diagnostics, .every_outside_cron, context.comment());
-        return;
-    }
+    // Only under a [cron] (`annotation_binding.phase_directives`).
+    assert(context.phase == .cron);
     if (pending.seen) {
         context.refuse(diagnostics, .cron_every_repeated, context.comment());
         return;
@@ -830,6 +833,8 @@ pub fn cron_take(
     registered.every_ms = pending.every_ms;
     try annotations.append(registered);
     if (pending.seen) return;
+    // A refused comment may be the `// every`, mistyped.
+    if (cron.directive_refused) return;
     diagnostics.add(annotation_diagnostic(.cron_every_missing, cron, ""));
 }
 
@@ -874,10 +879,8 @@ pub fn live_directive_take(
     directive: LiveDirective,
     pending: *PendingLive,
 ) void {
-    if (context.phase != .translate) {
-        context.refuse(diagnostics, .live_outside_route, context.comment());
-        return;
-    }
+    // Only under a [route] (`annotation_binding.phase_directives`).
+    assert(context.phase == .translate);
     if (pending.seen) {
         context.refuse(diagnostics, .live_repeated, context.comment());
         return;
@@ -917,7 +920,11 @@ pub fn live_check(
             if (worker_declared(annotations, route.operation)) {
                 break :refusal .live_route_is_worker;
             }
-            const match = route.route_match orelse break :refusal .live_route_without_match;
+            const match = route.route_match orelse {
+                // A refused directive may be its `// match`, mistyped.
+                if (route.directive_refused) break :refusal null;
+                break :refusal .live_route_without_match;
+            };
             if (match.method != .get) break :refusal .live_route_not_get;
             const render = for (annotations) |ann| {
                 if (ann.phase == .render and std.mem.eql(u8, ann.operation, route.operation)) {
@@ -1311,6 +1318,8 @@ const Pending = struct {
     failed: PendingFailed = .{},
     every: PendingEvery = .{},
     live: PendingLive = .{},
+    /// `Annotation.directive_refused`.
+    directive_refused: bool = false,
 };
 
 /// The text of the annotation on `line` (a slice of `content`): from its
@@ -1384,8 +1393,8 @@ const Walk = struct {
     }
 
     /// A comment under an annotation is one of its directives, or it is
-    /// refused (and the annotation with it). Anywhere else it is the
-    /// file's own, but for a `// match`, which is a route's.
+    /// refused (the annotation is not). Anywhere else it is the file's
+    /// own, but for a `// match`, which is a route's.
     fn comment_take(walk: *Walk, line: []const u8, offset: usize) !void {
         const prefix = walk.adapter.comment_prefix;
         const pending = if (walk.pending) |*pending| pending else {
@@ -1397,11 +1406,15 @@ const Walk = struct {
         const word = annotation_binding.directive_first_word(line, prefix);
         for (annotation_binding.phase_directives(pending.phase)) |directive| {
             if (!std.mem.eql(u8, word, annotation_binding.directive_word(directive))) continue;
+            const errors_before = walk.diagnostics.errors_total;
             try walk.directive_take(pending, directive, line);
+            if (walk.diagnostics.errors_total > errors_before) pending.directive_refused = true;
             return;
         }
+        // The annotation stays: what follows it is read as if the comment
+        // were not there, so that the one mistake is the one error.
         walk.refuse(.comment_under_annotation, walk.comment_span(line), "");
-        walk.pending_drop();
+        pending.directive_refused = true;
     }
 
     /// A directive of the pending annotation's phase, read strictly:
@@ -1505,9 +1518,9 @@ const Walk = struct {
         match.query_params.add(try walk.allocator.dupe(u8, name));
     }
 
-    /// Code under an annotation is its function, or is refused (and the
-    /// annotation with it). Under a `[cron]`, which annotates none, it
-    /// is the file's own.
+    /// Code under an annotation is its function, or is refused (the
+    /// annotation is registered as refused, `Binding.refused`). Under a
+    /// `[cron]`, which annotates none, it is the file's own.
     fn code_take(walk: *Walk, line_number: u32, start: usize) !void {
         const pending = walk.pending orelse return;
         if (pending.phase == .cron) {
@@ -1532,7 +1545,7 @@ const Walk = struct {
                     walk.adapter,
                 );
                 walk.refuse(annotation_binding.refusal_kind(refusal), place.span, place.name);
-                walk.pending_drop();
+                try walk.register(.refused);
                 return;
             },
         };
@@ -1559,13 +1572,14 @@ const Walk = struct {
                     .file_index = walk.file,
                     .span = pending.span,
                     .binding = .none,
+                    .directive_refused = pending.directive_refused,
                 }, pending.every, walk.annotations);
                 walk.pending = null;
             },
             .execute => try walk.register(.skipped),
             .translate, .prefetch, .render, .worker => {
                 walk.refuse(.annotation_without_function, pending.span, "");
-                walk.pending_drop();
+                try walk.register(.refused);
             },
         }
         assert(walk.pending == null);
@@ -1576,7 +1590,7 @@ const Walk = struct {
         switch (binding) {
             .none => unreachable,
             .skipped => assert(pending.phase == .execute),
-            .function => assert(pending.phase != .cron),
+            .function, .refused => assert(pending.phase != .cron),
         }
         if (pending.phase == .worker) walk.worker_directives_check(pending);
         const failed: ?[]const u8 = if (pending.failed.operation) |operation|
@@ -1599,6 +1613,7 @@ const Walk = struct {
             .failed = failed,
             .failed_span = pending.failed.span,
             .live = pending.live.live,
+            .directive_refused = pending.directive_refused,
         });
         walk.pending = null;
     }
@@ -1612,15 +1627,10 @@ const Walk = struct {
         assert(pending.phase == .worker);
         if (pending.timeout.timeout_ms != null) assert(pending.timeout.seen);
         if (pending.failed.operation != null) assert(pending.failed.seen);
+        // A refused comment may be the directive, mistyped.
+        if (pending.directive_refused) return;
         if (!pending.timeout.seen) walk.refuse(.worker_timeout_missing, pending.span, "");
         if (!pending.failed.seen) walk.refuse(.worker_failed_missing, pending.span, "");
-    }
-
-    /// The pending annotation is refused: what was duped for it is freed.
-    fn pending_drop(walk: *Walk) void {
-        const pending = walk.pending.?;
-        if (pending.match) |match| match.deinit(walk.allocator);
-        walk.pending = null;
     }
 };
 
@@ -1726,6 +1736,91 @@ pub fn duplicate_check(diagnostics: *Diagnostics, annotations: []const Annotatio
             }
         }
     }
+}
+
+/// What the walk's annotations may not be, across files and
+/// operations, once every file is read: a phase written twice, an
+/// operation in two languages, a route two operations share (a
+/// warning), each operation's phases against its kind, what each worker
+/// names, and the crons. Returns what the workers name (`targets`).
+/// Each refused is added to `diagnostics`.
+pub fn operations_check(
+    allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    annotations: []const Annotation,
+    files: []const FileRecord,
+) ![]const WorkerTarget {
+    // Each annotation bound the function under it, by its name, as the
+    // walk read it (`file_scan`): the adapter imports that name,
+    // whichever file the phase is in. Then what annotations may not
+    // share: a phase of an operation.
+    duplicate_check(diagnostics, annotations);
+
+    // Cross-handler runtime consistency: all phases of one operation must
+    // share a runtime. An operation's phases may be in several files
+    // (each annotation binds the function under it, `file_scan`),
+    // and nothing else keeps those files in one language, so this check
+    // is what does: the dispatcher table relies on the invariant.
+    for (annotations, 0..) |a, i| {
+        const a_adapter = find_adapter(a.file) orelse unreachable;
+        for (annotations[i + 1 ..]) |b| {
+            if (!std.mem.eql(u8, a.operation, b.operation)) continue;
+            const b_adapter = find_adapter(b.file) orelse unreachable;
+            if (a_adapter.runtime != b_adapter.runtime) {
+                const language: []const u8 = switch (b_adapter.runtime) {
+                    .native => "Zig",
+                    .sidecar => "TypeScript",
+                };
+                const kind: Kind = .operation_in_two_languages;
+                diagnostics.add(diagnostic.make(kind, b.file_index, b.span, .{
+                    .annotation = b.span,
+                    .name = language,
+                    .related = .{ .file = a.file_index, .span = a.span },
+                }));
+            }
+        }
+    }
+
+    // Check for shared route patterns — two operations claiming the same URL.
+    // This is valid when handlers disambiguate by query params or body content
+    // (e.g., GET /products: list_products vs search_products based on ?q=).
+    // Runtime assertion in translate() catches true duplicates (two handlers
+    // both claiming the same request). Warn here so developers are aware.
+    for (annotations, 0..) |a, i| {
+        const a_match = a.route_match orelse continue;
+        for (annotations[i + 1 ..]) |b| {
+            const b_match = b.route_match orelse continue;
+            const same_method = a_match.method == b_match.method;
+            const same_pattern = std.mem.eql(u8, a_match.pattern, b_match.pattern);
+            if (same_method and same_pattern) {
+                diagnostics.add(diagnostic.make(.route_shared, b.file_index, b_match.span, .{
+                    .annotation = b.span,
+                    .name = a.operation,
+                    .related = .{ .file = a.file_index, .span = a_match.span },
+                }));
+            }
+        }
+    }
+
+    // What the workers name: each one's `// failed`, and each
+    // `operation.<name>(` of its body. An operation a worker names that
+    // has no route is submitted, which is a kind of its own.
+    const targets = try worker_targets(allocator, annotations, files);
+
+    // Check exhaustiveness — four handler patterns:
+    // HTTP operations: [route] + [prefetch] + [handle] + [render]
+    // Workers: [worker]
+    // Cron operations: [cron] + [prefetch] + [handle]
+    // Submitted operations (a worker names them, no route): [prefetch] + [handle]
+    //
+    // The scanner discovers operations from annotations, so the check is
+    // per operation, of what its kind needs (`phases_check`). Where a
+    // cron's phases are written, and how many crons, is `cron_check`'s;
+    // what a worker may name, `worker_targets_check`'s.
+    annotation_binding.phases_check(diagnostics, annotations, targets);
+    annotation_binding.worker_targets_check(diagnostics, annotations, targets);
+    cron_check(diagnostics, annotations);
+    return targets;
 }
 
 /// Refuses a body limit too small for the project's workers, in
@@ -1887,76 +1982,12 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         }
     }
 
-    // Each annotation bound the function under it, by its name, as the
-    // walk read it (`file_scan`): the adapter imports that name,
-    // whichever file the phase is in. Then what annotations may not
-    // share: a phase of an operation.
-    duplicate_check(&diagnostics, annotations.items);
-
-    // Cross-handler runtime consistency: all phases of one operation must
-    // share a runtime. An operation's phases may be in several files
-    // (each annotation binds the function under it, `file_scan`),
-    // and nothing else keeps those files in one language, so this check
-    // is what does: the dispatcher table relies on the invariant.
-    for (annotations.items, 0..) |a, i| {
-        const a_adapter = find_adapter(a.file) orelse unreachable;
-        for (annotations.items[i + 1 ..]) |b| {
-            if (!std.mem.eql(u8, a.operation, b.operation)) continue;
-            const b_adapter = find_adapter(b.file) orelse unreachable;
-            if (a_adapter.runtime != b_adapter.runtime) {
-                const language: []const u8 = switch (b_adapter.runtime) {
-                    .native => "Zig",
-                    .sidecar => "TypeScript",
-                };
-                const kind: Kind = .operation_in_two_languages;
-                diagnostics.add(diagnostic.make(kind, b.file_index, b.span, .{
-                    .annotation = b.span,
-                    .name = language,
-                    .related = .{ .file = a.file_index, .span = a.span },
-                }));
-            }
-        }
-    }
-
-    // Check for shared route patterns — two operations claiming the same URL.
-    // This is valid when handlers disambiguate by query params or body content
-    // (e.g., GET /products: list_products vs search_products based on ?q=).
-    // Runtime assertion in translate() catches true duplicates (two handlers
-    // both claiming the same request). Warn here so developers are aware.
-    for (annotations.items, 0..) |a, i| {
-        const a_match = a.route_match orelse continue;
-        for (annotations.items[i + 1 ..]) |b| {
-            const b_match = b.route_match orelse continue;
-            const same_method = a_match.method == b_match.method;
-            const same_pattern = std.mem.eql(u8, a_match.pattern, b_match.pattern);
-            if (same_method and same_pattern) {
-                diagnostics.add(diagnostic.make(.route_shared, b.file_index, b_match.span, .{
-                    .annotation = b.span,
-                    .name = a.operation,
-                    .related = .{ .file = a.file_index, .span = a_match.span },
-                }));
-            }
-        }
-    }
-
-    // What the workers name: each one's `// failed`, and each
-    // `operation.<name>(` of its body. An operation a worker names that
-    // has no route is submitted, which is a kind of its own.
-    const targets = try worker_targets(allocator, annotations.items, files.items);
-
-    // Check exhaustiveness — four handler patterns:
-    // HTTP operations: [route] + [prefetch] + [handle] + [render]
-    // Workers: [worker]
-    // Cron operations: [cron] + [prefetch] + [handle]
-    // Submitted operations (a worker names them, no route): [prefetch] + [handle]
-    //
-    // The scanner discovers operations from annotations, so the check is
-    // per operation, of what its kind needs (`phases_check`). Where a
-    // cron's phases are written, and how many crons, is `cron_check`'s;
-    // what a worker may name, `worker_targets_check`'s.
-    annotation_binding.phases_check(&diagnostics, annotations.items, targets);
-    annotation_binding.worker_targets_check(&diagnostics, annotations.items, targets);
-    cron_check(&diagnostics, annotations.items);
+    const targets = try operations_check(
+        allocator,
+        &diagnostics,
+        annotations.items,
+        files.items,
+    );
 
     // --- Status exhaustiveness check ---
     //
@@ -1983,6 +2014,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             .function => |function| function,
             // Only a [cron] binds none.
             .none => unreachable,
+            // Said already; the build stops before the statuses are
+            // listed.
+            .refused => continue,
             .skipped => {
                 // Bodyless handle — read-only, only status is ok.
                 var ss = StatusSet{};
@@ -2015,8 +2049,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (r.phase == .render and std.mem.eql(u8, r.operation, ann.operation)) break r;
         } else continue;
 
-        // A render binds its function, or was refused (`file_scan`).
-        const render_function = render_ann.binding.function;
+        // A render binds its function, or was refused (`file_scan`):
+        // a refused one is said already, and has no body to read.
+        const render_function = switch (render_ann.binding) {
+            .function => |render| render,
+            .refused => continue,
+            .none, .skipped => unreachable,
+        };
 
         // Render file content must exist — same scan pass stored all file contents.
         const render_content = for (files.items) |f| {
@@ -2068,7 +2107,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         if (ann.phase != .execute) continue;
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
 
         const content = for (files.items) |f| {
@@ -2097,6 +2136,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // holds to.
     for (annotations.items) |ann| {
         if (ann.phase != .worker) continue;
+        // A refused [worker] has no body to read.
+        if (ann.binding == .refused) continue;
         const content = files.items[ann.file_index].content;
         // find_adapter null is unreachable, as in the SQL validation.
         const adapter = find_adapter(ann.file) orelse unreachable;
@@ -2112,7 +2153,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         switch (ann.phase) {
             .translate, .execute, .render => {},
@@ -2157,7 +2198,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     for (annotations.items) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
 
         const content = for (files.items) |f| {
@@ -2353,6 +2394,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             allocator,
             &diagnostics,
             annotations.items,
+            files.items,
             op_statuses.items,
         );
         defer statuses.deinit();
@@ -2385,17 +2427,11 @@ fn diagnostics_report(
     plain: u32,
 ) !void {
     const errors = diagnostics.errors_total;
-    const said = errors + diagnostics.warnings_total;
-    if (said > 0) try diagnostic.write(writer, files, diagnostics);
+    const said = errors + diagnostics.warnings_total + plain;
+    if (said > 0) try diagnostic.write(writer, files, diagnostics, plain);
     // Each written once: a second report says only what is new.
     diagnostics.* = .{};
     if (errors == 0 and plain == 0) return;
-    if (plain > 0 and errors == 0) {
-        try writer.print("error: the build stopped: {d} {s} could not be read\n", .{
-            plain,
-            if (plain == 1) "file" else "files",
-        });
-    }
     std.process.exit(1);
 }
 
@@ -3143,7 +3179,7 @@ fn route_trace_for(
     if (adapter.runtime != .sidecar) return RouteTrace.request_shaped;
     const function = switch (ann.binding) {
         .function => |function| function,
-        .none, .skipped => return RouteTrace.unknown,
+        .none, .skipped, .refused => return RouteTrace.unknown,
     };
     const match = ann.route_match orelse return RouteTrace.unknown;
 
@@ -3733,13 +3769,44 @@ pub fn registry_parse(
 
 /// A name becomes a Zig enum field and a TypeScript key.
 fn operation_name_valid(name: []const u8) bool {
+    if (!snake_case_valid(name)) return false;
+    return !std.mem.eql(u8, name, operation_name_reserved);
+}
+
+/// Lowercase letters, digits and `_`, not beginning with a digit, and
+/// at most `diagnostic.operation_name_size_max` long: what an
+/// operation's and a status's name is.
+fn snake_case_valid(name: []const u8) bool {
     if (name.len == 0) return false;
-    if (name.len > std.math.maxInt(u8)) return false;
+    if (name.len > diagnostic.operation_name_size_max) return false;
     if (std.ascii.isDigit(name[0])) return false;
     for (name) |char| {
         if (!std.ascii.isLower(char) and !std.ascii.isDigit(char) and char != '_') return false;
     }
     return true;
+}
+
+/// The one name of `snake_case_valid` that cannot be an operation's:
+/// the TypeScript adapter keeps operations in objects by name
+/// (`packages/ts/src/codegen.ts`, `operationNameRefuse`), and in an
+/// object literal `__proto__` sets the prototype.
+const operation_name_reserved = "__proto__";
+
+/// Why an annotation's operation name cannot be an operation's, by
+/// the first rule it breaks, or null when it can be. An annotation's
+/// name is letters, digits and `_` (`parse_annotation`): the only ways
+/// it can fail are these.
+pub fn operation_name_kind(name: []const u8) ?Kind {
+    assert(name.len > 0);
+    for (name) |char| assert(std.ascii.isAlphanumeric(char) or char == '_');
+    if (name.len > diagnostic.operation_name_size_max) return .operation_name_too_long;
+    if (std.ascii.isDigit(name[0])) return .operation_name_starts_with_digit;
+    for (name) |char| {
+        if (std.ascii.isUpper(char)) return .operation_name_uppercase;
+    }
+    if (std.mem.eql(u8, name, operation_name_reserved)) return .operation_name_reserved;
+    assert(operation_name_valid(name));
+    return null;
 }
 
 fn operation_entry_value_less(_: void, a: OperationEntry, b: OperationEntry) bool {
@@ -3791,11 +3858,11 @@ pub fn registry_assign(
     // Sorted by value, so the last entry holds the highest one.
     var value_last: OperationValue = registry.items[registry.items.len - 1].value;
     for (names_new.items) |name| {
-        if (!operation_name_valid(name)) {
+        if (operation_name_kind(name)) |kind| {
             const first = for (annotations) |ann| {
                 if (std.mem.eql(u8, ann.operation, name)) break ann;
             } else unreachable; // `names_new` is read from them.
-            diagnostics.add(annotation_diagnostic(.operation_name_invalid, first, name));
+            diagnostics.add(annotation_diagnostic(kind, first, name));
             return error.RegistryInvalid;
         }
         if (value_last == registry_value_max) {
@@ -3938,6 +4005,10 @@ pub fn operation_may_write(
     const function = switch (handle.binding) {
         .function => |function| function,
         .skipped => return false,
+        // Said already, and the build stops on it before the project's
+        // tables are written: a live route over it is not said to
+        // write too (`live_check`).
+        .refused => return false,
         // Only a [cron] binds none.
         .none => unreachable,
     };
@@ -3968,11 +4039,14 @@ pub const statuses_framework = [_][]const u8{ "ok", "storage_error" };
 /// its name and its number is stored nowhere, so unlike operations the
 /// numbers may change from build to build. A status that cannot be
 /// one, and the status that passes the limit, are added to
-/// `diagnostics`, at the `[handle]` that returns it.
+/// `diagnostics`, where the `[handle]` that returns it names it.
+/// `op_statuses` are read from the bodies of `files`
+/// (`extract_statuses_from_handle`).
 pub fn statuses_collect(
     allocator: std.mem.Allocator,
     diagnostics: *Diagnostics,
     annotations: []const Annotation,
+    files: []const FileRecord,
     op_statuses: []const OperationStatuses,
 ) !std.ArrayList([]const u8) {
     var statuses = std.ArrayList([]const u8).init(allocator);
@@ -3982,10 +4056,11 @@ pub fn statuses_collect(
     const statuses_max = std.math.maxInt(u8);
     for (op_statuses) |operation| {
         for (operation.statuses.slice()) |name| {
-            if (!operation_name_valid(name)) {
+            if (!snake_case_valid(name)) {
                 diagnostics.add(status_diagnostic(
                     .status_name_invalid,
                     annotations,
+                    files,
                     operation.operation,
                     name,
                 ));
@@ -4001,8 +4076,9 @@ pub fn statuses_collect(
                 diagnostics.add(status_diagnostic(
                     .statuses_too_many,
                     annotations,
+                    files,
                     operation.operation,
-                    "",
+                    name,
                 ));
             }
             try statuses.append(name);
@@ -4014,18 +4090,28 @@ pub fn statuses_collect(
     return statuses;
 }
 
-/// A diagnostic about a status `operation`'s `[handle]` returns: where
-/// it is named, or the annotation.
+/// A diagnostic about `status`, which `operation`'s `[handle]` returns:
+/// at where its body names it, under its annotation.
 fn status_diagnostic(
     kind: Kind,
     annotations: []const Annotation,
+    files: []const FileRecord,
     operation: []const u8,
-    name: []const u8,
+    status: []const u8,
 ) Diagnostic {
     const handle = for (annotations) |ann| {
         if (ann.phase == .execute and std.mem.eql(u8, ann.operation, operation)) break ann;
     } else unreachable; // A status is read from a [handle].
-    return annotation_diagnostic(kind, handle, name);
+    // A status the framework's are not is read from a body: a skipped
+    // [handle] returns only `ok`.
+    assert(handle.binding == .function);
+    const content = files[handle.file_index].content;
+    const place = status_returned(handle, content, status) orelse unreachable;
+    assert(place.file == handle.file_index);
+    return diagnostic.make(kind, handle.file_index, place.span, .{
+        .annotation = handle.span,
+        .name = status,
+    });
 }
 
 /// The `Status` enum of the project file.
@@ -4330,6 +4416,8 @@ pub fn emit_manifest_function(w: anytype, ann: Annotation) !void {
             assert(function.line > ann.line);
             try w.print(", \"function\": \"{s}\"", .{function.name});
         },
+        // The build stops on a refusal before it writes the manifest.
+        .refused => unreachable,
     }
 }
 
@@ -4604,8 +4692,9 @@ fn handler_phase_bound(
             assert(phase == .execute);
             return null;
         },
-        // Only a `[cron]` binds none.
-        .none => unreachable,
+        // Only a `[cron]` binds none; the build stops on a refusal
+        // before it writes a table.
+        .none, .refused => unreachable,
     };
     assert(bound.name.len > 0);
 

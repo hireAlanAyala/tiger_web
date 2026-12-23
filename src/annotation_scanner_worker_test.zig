@@ -103,7 +103,7 @@ fn test_failed_take(
     return .{ .path = "src/charge.ts", .content = content };
 }
 
-test "failed directive: once, after a [worker], and the build says what to write" {
+test "failed directive: once, and the build says what to write" {
     var diagnostics: Diagnostics = .{};
     var first_buffer: [128]u8 = undefined;
     var buffer: [128]u8 = undefined;
@@ -155,26 +155,6 @@ test "failed directive: once, after a [worker], and the build says what to write
         }});
         try std.testing.expect(pending.seen);
         try std.testing.expect(pending.operation == null);
-    }
-
-    // After another annotation: at the directive.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render, .cron }) |phase| {
-        pending = .{};
-        const file = test_failed_take(
-            &diagnostics,
-            &buffer,
-            phase,
-            "// failed .charge_failed",
-            &pending,
-        );
-        try build_diagnostic.expect_errors(&.{file}, &diagnostics, &.{.{
-            .kind = .failed_outside_worker,
-            .path = "src/charge.ts",
-            .line = 2,
-            .column = 1,
-            .operation = "charge",
-        }});
-        try std.testing.expect(!pending.seen);
     }
 }
 
@@ -952,9 +932,15 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
     live_route.live = true;
     var page_handle = test_phase(&files, 6, .execute, "page", 8);
     page_handle.binding = .skipped;
+    var charge = test_phase(&files, 0, .worker, "charge", 1);
+    charge.failed = "charge_failed";
+    charge.failed_span = test_failed_site(charge_content, "charge_failed");
+    var refund = test_phase(&files, 1, .worker, "refund", 1);
+    refund.failed = "charge_failed";
+    refund.failed_span = test_failed_site(refund_content, "charge_failed");
     const annotations = [_]Annotation{
-        test_phase(&files, 0, .worker, "charge", 1),
-        test_phase(&files, 1, .worker, "refund", 1),
+        charge,
+        refund,
         // Submitted: no [route].
         test_phase(&files, 2, .prefetch, "charge_failed", 1),
         test_phase(&files, 2, .execute, "charge_failed", 5),
@@ -1103,6 +1089,14 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
     try std.testing.expectEqualStrings(
         "charge_failed",
         diagnostics.errors_slice()[0].name.slice(),
+    );
+    // Its second place is the `// failed` that names it: the refund's,
+    // the first worker that does.
+    const related = diagnostics.errors_slice()[0].related.?;
+    try std.testing.expectEqual(@as(u16, 1), related.file);
+    try std.testing.expectEqualStrings(
+        ".charge_failed",
+        related.span.text(refund_content),
     );
     try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }

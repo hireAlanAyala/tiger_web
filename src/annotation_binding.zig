@@ -69,6 +69,13 @@ pub const Binding = union(enum) {
     /// A request's `[handle]` with no function: nothing to write.
     skipped,
     function: Function,
+    /// What is under the annotation was refused: a declaration the build
+    /// cannot bind, or nothing under a phase that needs a function
+    /// (`file_scan`). The annotation is registered all the same, so that
+    /// its operation is not also said to lack the phase, or to be of
+    /// another kind; nothing reads a body it does not have. The build
+    /// stops on the refusal before it writes anything.
+    refused,
 };
 
 /// Why the declaration under an annotation is not a function the build
@@ -818,6 +825,7 @@ fn operation_phases_check(
     operation: []const u8,
 ) void {
     const kind = operation_kind(annotations, targets, operation);
+    if (kind == .request and failure_unknown_may_name(annotations, operation)) return;
     // What it may not have, in the order it is written.
     for (annotations) |ann| {
         if (!std.mem.eql(u8, ann.operation, operation)) continue;
@@ -838,6 +846,25 @@ fn operation_phases_check(
             diagnostics.add(missing_diagnostic(kind, annotations, operation, phase));
         }
     }
+}
+
+/// Whether `operation`, read as a request, may instead be the failure
+/// operation of a worker whose `// failed` was refused (a directive
+/// refused under it, and no failure operation read): it has neither a
+/// [route] nor a [render], as a submitted operation has none. Its
+/// phases are not checked then; what they lack would follow from the
+/// refusal, which is the one error, and the build stops on it.
+fn failure_unknown_may_name(annotations: []const Annotation, operation: []const u8) bool {
+    assert(operation.len > 0);
+    const failure_unknown = for (annotations) |ann| {
+        if (ann.phase == .worker and ann.failed == null and ann.directive_refused) break true;
+    } else false;
+    if (!failure_unknown) return false;
+    for (annotations) |ann| {
+        if (!std.mem.eql(u8, ann.operation, operation)) continue;
+        if (ann.phase == .translate or ann.phase == .render) return false;
+    }
+    return true;
 }
 
 fn forbidden_diagnostic(kind: OperationKind, ann: Annotation) diagnostic.Diagnostic {
@@ -909,7 +936,8 @@ fn binding_need_check(
             assert(ann.binding != .none);
         },
         .function => switch (ann.binding) {
-            .function => {},
+            // A refused one was said when it was read.
+            .function, .refused => {},
             // Only a [cron] binds none, and its need is its own.
             .none => unreachable,
             .skipped => {
@@ -966,8 +994,24 @@ pub fn worker_targets_check(
         diagnostics.add(diagnostic.make(kind, worker.file_index, target.site, .{
             .annotation = worker.span,
             .name = target.operation,
+            .related = switch (refusal) {
+                .failure_of => |failing| failed_place(annotations, failing),
+                else => null,
+            },
         }));
     }
+}
+
+/// Where worker `worker`'s `// failed` names its operation: the second
+/// place of an error about a call to that operation, which may be
+/// another worker's.
+fn failed_place(annotations: []const Annotation, worker: []const u8) diagnostic.Related {
+    assert(worker.len > 0);
+    const failing = for (annotations) |ann| {
+        if (ann.phase == .worker and std.mem.eql(u8, ann.operation, worker)) break ann;
+    } else unreachable; // `worker_targets` read its `// failed` from it.
+    assert(failing.failed != null);
+    return .{ .file = failing.file_index, .span = failing.failed_span.? };
 }
 
 /// Why the framework cannot submit `target.operation` for a run of

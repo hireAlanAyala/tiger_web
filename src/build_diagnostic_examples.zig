@@ -41,6 +41,11 @@ pub const Place = struct {
 };
 
 const ts = "src/orders.ts";
+/// An operation's name one character past the limit.
+const name_too_long = "place_order_" ** 21 ++ "abcd";
+comptime {
+    assert(name_too_long.len == diagnostic.operation_name_size_max + 1);
+}
 const zig = "handlers/orders.zig";
 
 /// The example of `kind`: each group of kinds has its own function, and
@@ -192,12 +197,33 @@ fn example_annotation_b(kind: Kind) ?Example {
                 .at = "[route] .get_order",
             },
         },
-        .operation_name_invalid => .{
+        .operation_name_uppercase => .{
             .path = ts,
             .source = "// [route] .PlaceOrder\n// match POST /orders\n",
             .at = "[route] .PlaceOrder",
             .in = "[route] .PlaceOrder",
             .name = "PlaceOrder",
+        },
+        .operation_name_starts_with_digit => .{
+            .path = ts,
+            .source = "// [route] .1st_order\n// match POST /orders\n",
+            .at = "[route] .1st_order",
+            .in = "[route] .1st_order",
+            .name = "1st_order",
+        },
+        .operation_name_too_long => .{
+            .path = ts,
+            .source = "// [route] ." ++ name_too_long ++ "\n// match POST /orders\n",
+            .at = "[route] ." ++ name_too_long,
+            .in = "[route] ." ++ name_too_long,
+            .name = name_too_long,
+        },
+        .operation_name_reserved => .{
+            .path = ts,
+            .source = "// [route] .__proto__\n// match POST /orders\n",
+            .at = "[route] .__proto__",
+            .in = "[route] .__proto__",
+            .name = "__proto__",
         },
         else => null,
     };
@@ -296,12 +322,6 @@ fn example_route_b(kind: Kind) ?Example {
 fn example_live(kind: Kind) ?Example {
     const live_route = "// [route] .order_page\n// match GET /orders/:id\n// live\n";
     return switch (kind) {
-        .live_outside_route => .{
-            .path = ts,
-            .source = "// [render] .order_page\n// live\n",
-            .at = "// live",
-            .in = "[render] .order_page",
-        },
         .live_repeated => .{
             .path = ts,
             .source = live_route ++ "// live\n",
@@ -429,12 +449,6 @@ fn example_worker_a(kind: Kind) ?Example {
     const worker = "// [worker] .charge_payment\n";
     const timed = "// [worker] .charge_payment\n// timeout ";
     return switch (kind) {
-        .timeout_outside_worker => .{
-            .path = ts,
-            .source = "// [handle] .place_order\n// timeout 30s\n",
-            .at = "// timeout 30s",
-            .in = "[handle] .place_order",
-        },
         .worker_timeout_missing, .worker_failed_missing => .{
             .path = ts,
             .source = worker ++ "export async function charge(ctx, db) {\n",
@@ -478,12 +492,6 @@ fn example_worker_a(kind: Kind) ?Example {
 fn example_worker_b(kind: Kind) ?Example {
     const worker = "// [worker] .charge_payment\n";
     return switch (kind) {
-        .failed_outside_worker => .{
-            .path = ts,
-            .source = "// [handle] .place_order\n// failed .order_failed\n",
-            .at = "// failed .order_failed",
-            .in = "[handle] .place_order",
-        },
         .worker_failed_repeated => .{
             .path = ts,
             .source = worker ++ "// failed .payment_failed\n// failed .refund\n",
@@ -517,12 +525,6 @@ fn example_cron(kind: Kind) ?Example {
     const cron = "// [cron] .purge_carts\n";
     const every = "// [cron] .purge_carts\n// every ";
     return switch (kind) {
-        .every_outside_cron => .{
-            .path = ts,
-            .source = "// [handle] .purge_carts\n// every 1h\n",
-            .at = "// every 1h",
-            .in = "[handle] .purge_carts",
-        },
         .cron_every_missing => .{
             .path = ts,
             .source = cron ++ "\n// [prefetch] .purge_carts\n",
@@ -579,15 +581,17 @@ fn example_names_a(kind: Kind) ?Example {
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
                 "  return \"SoldOut\";\n",
-            .at = "[handle] .place_order",
+            .at = "SoldOut",
             .in = "[handle] .place_order",
             .name = "SoldOut",
         },
         .statuses_too_many => .{
             .path = ts,
-            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n",
-            .at = "[handle] .place_order",
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  return \"gift_wrap_unavailable\";\n",
+            .at = "gift_wrap_unavailable",
             .in = "[handle] .place_order",
+            .name = "gift_wrap_unavailable",
         },
         .worker_not_declared => .{
             .path = ts,
@@ -649,10 +653,16 @@ fn example_names_b(kind: Kind) ?Example {
         },
         .worker_calls_failure_operation => .{
             .path = ts,
-            .source = "// [worker] .charge_payment\n" ++ call ++ "payment_failed(ctx.id, {});\n",
-            .at = "payment_failed",
+            .source = charge ++ ".charge_failed\n" ++ call ++ "refund_failed(ctx.id, {});\n",
+            .at = "refund_failed",
+            .after = "operation.",
             .in = "[worker] .charge_payment",
-            .name = "payment_failed",
+            .name = "refund_failed",
+            .related = .{
+                .path = "src/refunds.ts",
+                .source = "// [worker] .refund\n// timeout 30s\n// failed .refund_failed\n",
+                .at = ".refund_failed",
+            },
         },
         else => null,
     };
@@ -1020,11 +1030,29 @@ test "every kind's example, rendered, is the golden file" {
 }
 
 test "every kind's example: its place is in its file, and its name fills its words" {
+    var output = std.ArrayList(u8).init(std.testing.allocator);
+    defer output.deinit();
+
     for (std.enums.values(Kind)) |kind| {
         const example = example_of(kind);
-        const span = span_find(example.source, example.at, example.after);
-        assert(span.end <= example.source.len);
         const text = diagnostic.text_of(kind);
+        // `span_find` reaches `unreachable` for a place not in its file.
+        const span = span_find(example.source, example.at, example.after);
+        try std.testing.expect(span.end <= example.source.len);
+        if (example.in.len > 0) {
+            try std.testing.expect(std.mem.indexOf(u8, example.source, example.in) != null);
+        }
         try std.testing.expect(text.related.len > 0 or example.related == null);
+        // A kind whose words take a name has one, and it is written
+        // where `{name}` was; a kind whose words take none has none.
+        try std.testing.expectEqual(diagnostic.text_uses_name(text), example.name.len > 0);
+        output.clearRetainingCapacity();
+        try example_write(output.writer(), kind);
+        try std.testing.expect(std.mem.indexOf(u8, output.items, "{name}") == null);
+        if (example.name.len > 0) {
+            // As the build shows it: cut at `name_size_max`.
+            const shown = diagnostic.Name.from(example.name);
+            try std.testing.expect(std.mem.indexOf(u8, output.items, shown.slice()) != null);
+        }
     }
 }

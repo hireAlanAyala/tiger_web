@@ -85,6 +85,7 @@ const emit_cron_intervals_section = scanner.emit_cron_intervals_section;
 const emit_manifest_cron = scanner.emit_manifest_cron;
 const parse_live_directive = scanner.parse_live_directive;
 const live_check = scanner.live_check;
+const operations_check = scanner.operations_check;
 const emit_live_section = scanner.emit_live_section;
 const emit_prefetch_keys_section = scanner.emit_prefetch_keys_section;
 const function_declared = scanner.function_declared;
@@ -517,9 +518,13 @@ test "scan: route with match at EOF does not leak" {
     );
     defer free_test_scan(&result.annotations);
 
-    // No function body follows — warning, no registration.
-    // The duped pattern must be freed (std.testing.allocator catches leaks).
-    try std.testing.expectEqual(@as(usize, 0), result.annotations.items.len);
+    // No function follows: refused, and registered as refused, so that
+    // the operation is not also said to lack a route. The duped pattern
+    // is the annotation's, freed with it (std.testing.allocator catches
+    // leaks).
+    try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
+    try std.testing.expect(result.annotations.items[0].binding == .refused);
+    try std.testing.expect(result.annotations.items[0].route_match != null);
 }
 
 // --- body_uses_identifier: a name read as code ---
@@ -1169,6 +1174,156 @@ fn free_test_scan(result: *std.ArrayList(Annotation)) void {
     result.deinit();
 }
 
+// --- One mistake, one error ---
+
+/// `content` scanned as `src/t.ts`, then checked as a build checks it
+/// across operations (`operations_check`, `live_check`): the scan
+/// refused exactly `expected`, and nothing follows from it.
+fn test_scan_one_error(content: []const u8, expected: TestScanError, operation: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
+
+    _ = try operations_check(
+        arena.allocator(),
+        &result.diagnostics,
+        result.annotations.items,
+        &result.files,
+    );
+    live_check(&result.diagnostics, result.annotations.items, &result.files);
+    try expect_errors(&result.files, &result.diagnostics, &.{.{
+        .kind = expected.kind,
+        .path = "src/t.ts",
+        .line = expected.line,
+        .column = expected.column,
+        .operation = operation,
+    }});
+    try std.testing.expectEqual(@as(u32, 1), result.diagnostics.errors_total);
+}
+
+const test_item_phases =
+    \\
+    \\// [prefetch] .create_item
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .create_item
+    \\export function handle() { return "ok"; }
+    \\
+    \\// [render] .create_item
+    \\export function render() { return ""; }
+    \\
+;
+
+/// The worker's function, exported: the first line of
+/// `test_failed_phases`, which then has its failure operation's phases.
+const test_charge_exported = "export async function charge(ctx) {}\n";
+comptime {
+    assert(std.mem.startsWith(u8, test_failed_phases, test_charge_exported));
+}
+const test_failed_phases =
+    \\export async function charge(ctx) {}
+    \\
+    \\// [prefetch] .charge_failed
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .charge_failed
+    \\export function handle() { return "ok"; }
+    \\
+;
+
+test "scan: a mistyped directive is one error, its annotation still the operation's phase" {
+    // A mistyped `// match`: the [route] is still the operation's, so
+    // it is not also said to have none.
+    try test_scan_one_error(
+        "// [route] .create_item\n// mtach POST /\nexport function route() { return null; }\n" ++
+            test_item_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A live route whose `// match` is mistyped is not also said to have
+    // none.
+    try test_scan_one_error(
+        "// [route] .create_item\n// mtach GET /items\n// live\n" ++
+            "export function route() { return null; }\n" ++ test_item_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A `// match` the build cannot read, under a live route.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match FETCH /items\n// live\n" ++
+            "export function route() { return null; }\n" ++ test_item_phases,
+        .{ .kind = .match_malformed, .line = 2, .column = 1 },
+        "create_item",
+    );
+    // A mistyped `// timeout`: the worker is not also said to have none.
+    try test_scan_one_error(
+        "// [worker] .charge\n// tiemout 30s\n// failed .charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "charge",
+    );
+    // A `// failed` that names nothing: the operation it meant is not
+    // said to be a request with no route and no render.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// failed charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .worker_failed_names_nothing, .line = 3, .column = 11 },
+        "charge",
+    );
+    // A mistyped `// failed`, the same.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// fialed .charge_failed\n" ++
+            test_failed_phases,
+        .{ .kind = .comment_under_annotation, .line = 3, .column = 1 },
+        "charge",
+    );
+    // A mistyped `// every`: the cron is not also said to have none.
+    try test_scan_one_error(
+        "// [cron] .purge\n// evry 1m\n\n// [prefetch] .purge\n" ++
+            "export function prefetch() { return {}; }\n\n// [handle] .purge\n" ++
+            "export function handle() { return \"ok\"; }\n",
+        .{ .kind = .comment_under_annotation, .line = 2, .column = 1 },
+        "purge",
+    );
+}
+
+test "scan: a refused declaration is one error, its annotation still the operation's phase" {
+    // Not exported: the [route] is still the operation's.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\nfunction route() { return null; }\n" ++
+            test_item_phases,
+        .{ .kind = .function_not_exported, .line = 3, .column = 10 },
+        "create_item",
+    );
+    // Nothing under it but the next annotation.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\n" ++ test_item_phases,
+        .{ .kind = .annotation_without_function, .line = 1, .column = 4 },
+        "create_item",
+    );
+    // A [render] refused: the [handle]'s statuses are not checked
+    // against a body it does not have, and the operation has its render.
+    try test_scan_one_error(
+        "// [route] .create_item\n// match POST /items\n" ++
+            "export function route() { return null; }\n" ++
+            "// [prefetch] .create_item\nexport function prefetch() { return {}; }\n" ++
+            "// [handle] .create_item\nexport function handle() { return \"ok\"; }\n" ++
+            "// [render] .create_item\nexport default function () { return \"\"; }\n",
+        .{ .kind = .declaration_not_a_function, .line = 9, .column = 1 },
+        "create_item",
+    );
+    // A [worker] refused: what it names is still checked by its
+    // `// failed`, so its failure operation is not a request.
+    try test_scan_one_error(
+        "// [worker] .charge\n// timeout 30s\n// failed .charge_failed\n" ++
+            "async function charge(ctx) {}\n" ++ test_failed_phases[test_charge_exported.len..],
+        .{ .kind = .function_not_exported, .line = 4, .column = 16 },
+        "charge",
+    );
+}
+
 test "scan: annotation followed by code" {
     var result = try test_scan("// [route] .create_product\npub fn route() void {}\n");
     defer free_test_scan(&result.annotations);
@@ -1215,7 +1370,8 @@ test "scan: non-handle without body followed by annotation is error" {
     );
     defer free_test_scan(&result.annotations);
 
-    // Route without body is an error, prefetch with body succeeds.
+    // Route without body is an error, registered as refused; prefetch
+    // with body succeeds.
     try result.expect(&.{.{
         .kind = .annotation_without_function,
         .path = "test.zig",
@@ -1223,8 +1379,11 @@ test "scan: non-handle without body followed by annotation is error" {
         .column = 4,
         .operation = "get_product",
     }});
-    try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
-    try std.testing.expectEqual(Phase.prefetch, result.annotations.items[0].phase);
+    try std.testing.expectEqual(@as(usize, 2), result.annotations.items.len);
+    try std.testing.expectEqual(Phase.translate, result.annotations.items[0].phase);
+    try std.testing.expect(result.annotations.items[0].binding == .refused);
+    try std.testing.expectEqual(Phase.prefetch, result.annotations.items[1].phase);
+    try std.testing.expect(result.annotations.items[1].binding == .function);
 }
 
 test "scan: all 4 phases with bodyless handle" {
@@ -1774,6 +1933,7 @@ test "registry: a file that cannot be trusted is an error, never an empty regist
         "{ \"a\": 0, \"root\": 1 }", // 0 is not root
         "{ \"root\": 0, \"Create-Item\": 1 }", // not an operation name
         "{ \"root\": 0, \"\": 1 }",
+        "{ \"root\": 0, \"__proto__\": 1 }", // no key of a JavaScript object
     };
     for (invalid) |content| {
         try std.testing.expectError(error.RegistryInvalid, test_registry_parse(content));
@@ -1904,28 +2064,43 @@ test "registry: an operation past the last number is an error, not a wrapped num
     );
     try std.testing.expectEqual(@as(usize, 2), registry.items.len);
 
-    // A name that is not an operation's is refused at its annotation.
-    const content = "// [handle] .Bad-Name\n";
-    const files = [_]FileRecord{.{ .path = "t.ts", .content = content }};
-    var bad_name = [_]Annotation{test_annotation(.execute, "Bad-Name")};
-    bad_name[0].span = Span.of(content, content[3 .. content.len - 1]);
+    // A name that is not an operation's is refused at its annotation,
+    // by the rule it breaks.
     registry.items[1].value = 1;
-    var diagnostics: Diagnostics = .{};
-    try std.testing.expectError(error.RegistryInvalid, registry_assign(
-        registry.allocator,
-        &diagnostics,
-        &registry,
-        &bad_name,
-        std.io.null_writer,
-        std.io.null_writer,
-    ));
-    try expect_errors(&files, &diagnostics, &.{.{
-        .kind = .operation_name_invalid,
-        .path = "t.ts",
-        .line = 1,
-        .column = 4,
-        .operation = "Bad-Name",
-    }});
+    const long = "a" ** (build_diagnostic.operation_name_size_max + 1);
+    for ([_]struct { name: []const u8, kind: Kind }{
+        .{ .name = "BadName", .kind = .operation_name_uppercase },
+        .{ .name = "1st_order", .kind = .operation_name_starts_with_digit },
+        .{ .name = long, .kind = .operation_name_too_long },
+        .{ .name = "__proto__", .kind = .operation_name_reserved },
+        // Of two rules, the first: its length, then its first digit.
+        .{ .name = "1" ++ long, .kind = .operation_name_too_long },
+        .{ .name = "1St", .kind = .operation_name_starts_with_digit },
+    }) |case| {
+        const content = try std.fmt.allocPrint(arena.allocator(), "// [handle] .{s}\n", .{
+            case.name,
+        });
+        const files = [_]FileRecord{.{ .path = "t.ts", .content = content }};
+        var bad_name = [_]Annotation{test_annotation(.execute, case.name)};
+        bad_name[0].span = Span.of(content, content[3 .. content.len - 1]);
+        var diagnostics: Diagnostics = .{};
+        try std.testing.expectError(error.RegistryInvalid, registry_assign(
+            registry.allocator,
+            &diagnostics,
+            &registry,
+            &bad_name,
+            std.io.null_writer,
+            std.io.null_writer,
+        ));
+        try expect_errors(&files, &diagnostics, &.{.{
+            .kind = case.kind,
+            .path = "t.ts",
+            .line = 1,
+            .column = 4,
+            .operation = case.name,
+        }});
+    }
+    try std.testing.expectEqual(@as(?Kind, null), scanner.operation_name_kind("place_order"));
 }
 
 // --- Which operations write ---
@@ -2217,7 +2392,13 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
         .{ .operation = "archive_item", .statuses = b },
     };
     var diagnostics: Diagnostics = .{};
-    var statuses = try statuses_collect(std.testing.allocator, &diagnostics, &.{}, &op_statuses);
+    var statuses = try statuses_collect(
+        std.testing.allocator,
+        &diagnostics,
+        &.{},
+        &.{},
+        &op_statuses,
+    );
     defer statuses.deinit();
 
     try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
@@ -2229,7 +2410,7 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
     }
 
     // No handlers at all: the framework's statuses still exist.
-    var none = try statuses_collect(std.testing.allocator, &diagnostics, &.{}, &.{});
+    var none = try statuses_collect(std.testing.allocator, &diagnostics, &.{}, &.{}, &.{});
     defer none.deinit();
 
     try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
@@ -2237,30 +2418,105 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
     try std.testing.expectEqual(statuses_framework.len, none.items.len);
 }
 
-test "statuses_collect: a status that cannot be an enum field is an error" {
-    var a = StatusSet{};
-    a.add("Not Found");
-    const op_statuses = [_]OperationStatuses{.{ .operation = "get_item", .statuses = a }};
-    // Refused at the [handle] that returns it.
-    const content = "// [handle] .get_item\n";
+test "statuses_collect: a status that cannot be an enum field is an error, at its name" {
+    const content =
+        \\// [handle] .get_item
+        \\export function handle(ctx, db) {
+        \\  return "1st_try";
+        \\  return "SoldOut";
+        \\}
+        \\
+    ;
     const files = [_]FileRecord{.{ .path = "t.ts", .content = content }};
     var handle = test_annotation(.execute, "get_item");
-    handle.span = Span.of(content, content[3 .. content.len - 1]);
+    handle.span = Span.of(content, content[3..std.mem.indexOfScalar(u8, content, '\n').?]);
+    handle.binding = .{ .function = test_function(content, 2) };
+    const op_statuses = [_]OperationStatuses{.{
+        .operation = "get_item",
+        .statuses = extract_statuses_from_handle(
+            handle.binding.function.body.text(content),
+            ts_status_patterns,
+        ),
+    }};
     var diagnostics: Diagnostics = .{};
     var statuses = try statuses_collect(
         std.testing.allocator,
         &diagnostics,
         &.{handle},
+        &files,
         &op_statuses,
     );
     defer statuses.deinit();
 
-    try expect_errors(&files, &diagnostics, &.{.{
+    // Refused at the status's name in the [handle], under its annotation.
+    try expect_errors(&files, &diagnostics, &.{ .{
         .kind = .status_name_invalid,
         .path = "t.ts",
-        .line = 1,
-        .column = 4,
+        .line = 3,
+        .column = 11,
         .operation = "get_item",
+    }, .{
+        .kind = .status_name_invalid,
+        .path = "t.ts",
+        .line = 4,
+        .column = 11,
+        .operation = "get_item",
+    } });
+}
+
+test "statuses_collect: the status past the limit is an error, at its name" {
+    // Statuses `s0` .. `s253`, each returned by a handle of its own: a
+    // status is a byte numbered from 1, so 253 with the framework's two
+    // is the most, and the 254th passes it.
+    const statuses_max = std.math.maxInt(u8);
+    const count = statuses_max - statuses_framework.len + 1;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const allocator = arena.allocator();
+    var files: [count]FileRecord = undefined;
+    var annotations: [count]Annotation = undefined;
+    var op_statuses: [count]OperationStatuses = undefined;
+    for (0..count) |index| {
+        const operation = try std.fmt.allocPrint(allocator, "op{d}", .{index});
+        const content = try std.fmt.allocPrint(
+            allocator,
+            "// [handle] .{s}\nexport function handle(ctx, db) {{\n  return \"s{d}\";\n}}\n",
+            .{ operation, index },
+        );
+        const path = try std.fmt.allocPrint(allocator, "s{d}.ts", .{index});
+        files[index] = .{ .path = path, .content = content };
+        var handle = test_annotation(.execute, operation);
+        handle.file = files[index].path;
+        handle.file_index = @intCast(index);
+        handle.span = Span.of(content, content[3..std.mem.indexOfScalar(u8, content, '\n').?]);
+        handle.binding = .{ .function = test_function(content, 2) };
+        annotations[index] = handle;
+        op_statuses[index] = .{
+            .operation = operation,
+            .statuses = extract_statuses_from_handle(
+                handle.binding.function.body.text(content),
+                ts_status_patterns,
+            ),
+        };
+    }
+    var diagnostics: Diagnostics = .{};
+    var statuses = try statuses_collect(
+        std.testing.allocator,
+        &diagnostics,
+        &annotations,
+        &files,
+        &op_statuses,
+    );
+    defer statuses.deinit();
+
+    const last = std.fmt.comptimePrint("s{d}.ts", .{count - 1});
+    try expect_errors(&files, &diagnostics, &.{.{
+        .kind = .statuses_too_many,
+        .path = last,
+        .line = 3,
+        .column = 11,
+        .operation = std.fmt.comptimePrint("op{d}", .{count - 1}),
     }});
 }
 
@@ -3749,7 +4005,7 @@ fn test_timeout_expect(content: []const u8, diagnostics: *const Diagnostics, kin
     // A timeout that is not one is refused at its text; a directive
     // that cannot be there, at the whole comment.
     const at_text = switch (refused) {
-        .timeout_outside_worker, .worker_timeout_repeated => false,
+        .worker_timeout_repeated => false,
         else => true,
     };
     try expect_errors(&files, diagnostics, &.{.{
@@ -3804,17 +4060,6 @@ test "timeout directive: the build refuses each, at what is wrong" {
     diagnostics = .{};
     content = test_timeout_take(&buffer, &diagnostics, .worker, "// timeout 2m", &pending);
     try test_timeout_expect(content, &diagnostics, .worker_timeout_repeated);
-
-    // On a request handler: refused, under its annotation.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render }) |phase| {
-        pending = .{};
-        diagnostics = .{};
-        content = test_timeout_take(&buffer, &diagnostics, phase, "// timeout 2m", &pending);
-        try test_timeout_expect(content, &diagnostics, .timeout_outside_worker);
-        try std.testing.expect(!pending.seen);
-    }
-    // The last of them was under the [render].
-    try std.testing.expect(std.mem.startsWith(u8, content, "// [render] .process_image\n"));
 }
 
 test "scan: a worker's timeout is read, once, and only after [worker]" {
@@ -4028,7 +4273,7 @@ fn test_every_expect(content: []const u8, diagnostics: *const Diagnostics, kind:
     // An interval that is not one is refused at its text; a directive
     // that cannot be there, at the whole comment.
     const at_text = switch (refused) {
-        .every_outside_cron, .cron_every_repeated => false,
+        .cron_every_repeated => false,
         else => true,
     };
     try expect_errors(&files, diagnostics, &.{.{
@@ -4067,17 +4312,6 @@ test "every directive: the build refuses each, at what is wrong" {
     content = test_every_take(&buffer, &diagnostics, .cron, "// every 5m", &pending);
     try test_every_expect(content, &diagnostics, .cron_every_repeated);
     try std.testing.expectEqual(@as(?u32, 60_000), pending.every_ms);
-
-    // After any other annotation: refused, under it.
-    for ([_]Phase{ .translate, .prefetch, .execute, .render, .worker }) |phase| {
-        pending = .{};
-        diagnostics = .{};
-        content = test_every_take(&buffer, &diagnostics, phase, "// every 1m", &pending);
-        try test_every_expect(content, &diagnostics, .every_outside_cron);
-        try std.testing.expect(!pending.seen);
-    }
-    // The last of them was under the [worker].
-    try std.testing.expect(std.mem.startsWith(u8, content, "// [worker] .purge\n"));
 }
 
 fn test_scan_ts(content: []const u8) !TestScan {
@@ -4508,11 +4742,13 @@ test "scan: a route's `// live` is read, once, alone, in both languages" {
         // A sentence that begins with "live" after another phase is a
         // comment, which no annotation but a [route] has under it.
         var result = try test_scan_ts("// [render] .a\n// live data is read\n" ++
-            "// [render] .b\nexport function render() {}\n");
+            "export function render() {}\n");
         defer free_test_scan(&result.annotations);
 
         try result.expect_one(.{ .kind = .comment_under_annotation, .line = 2, .column = 1 });
+        // The [render] binds its function all the same.
         try std.testing.expectEqual(@as(usize, 1), result.annotations.items.len);
+        try std.testing.expect(result.annotations.items[0].binding == .function);
     }
     const refused = [_]struct { content: []const u8, error_at: TestScanError }{
         // Twice, at the second; with text after it, at the text.

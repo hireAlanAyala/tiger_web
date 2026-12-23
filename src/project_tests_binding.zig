@@ -312,9 +312,12 @@ const refused_twice_source =
     \\}
     \\
 ;
+/// The second the build read is said: either file, by the order the
+/// directory is walked in.
 const refused_twice_said: Said = .{
     .kind = "phase_repeated",
-    .place = "src/refused_twice_",
+    .place = "src/refused_twice_a.ts:1:4",
+    .place_other = "src/refused_twice_b.ts:1:4",
 };
 
 const refused_files = [_]SourceFile{
@@ -331,8 +334,9 @@ const refused_files = [_]SourceFile{
 };
 
 /// A diagnostic the build says: its kind and where it first points
-/// (the start of `path:line:column`).
-const Said = struct { kind: []const u8, place: []const u8 };
+/// (`path:line:column`), or the other place when there are two it may
+/// point at.
+const Said = struct { kind: []const u8, place: []const u8, place_other: ?[]const u8 = null };
 
 const refused_said = [_]Said{
     refused_name_said,
@@ -426,7 +430,11 @@ fn build_refused_expect(shell: *Shell, project: []const u8, dir: std.fs.Dir) !vo
     try std.testing.expect(build.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
     for (refused_said) |said| {
-        if (!project_tests.build_said(build.stderr, said.kind, said.place)) {
+        const other_said = if (said.place_other) |other|
+            project_tests.build_said(build.stderr, said.kind, other)
+        else
+            false;
+        if (!project_tests.build_said(build.stderr, said.kind, said.place) and !other_said) {
             std.debug.print("not said: {s} at {s}\nstderr: {s}\n", .{
                 said.kind,
                 said.place,

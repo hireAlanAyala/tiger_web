@@ -210,7 +210,7 @@ pub fn make(kind: Kind, file: u16, span: Span, options: struct {
     };
 }
 
-fn text_uses_name(text: Text) bool {
+pub fn text_uses_name(text: Text) bool {
     return std.mem.indexOf(u8, text.label, name_placeholder) != null or
         std.mem.indexOf(u8, text.help, name_placeholder) != null;
 }
@@ -223,7 +223,11 @@ pub const Location = struct {
     /// Counted from 1.
     line: u32,
     /// Counted from 1, in characters: a character of several bytes of
-    /// UTF-8 is one column, as editors and terminals count them.
+    /// UTF-8 is one column, as editors count them. A double-width
+    /// character (most of CJK, many emoji) is counted as one too, though
+    /// a terminal shows it in two: a caret after one on its line is a
+    /// column short. Telling them apart needs Unicode's width table,
+    /// which the build does not carry for a rare line.
     column: u32,
 };
 
@@ -271,7 +275,28 @@ fn character_at(text: []const u8) Character {
         return .{ .size = 1, .printable = false };
     // Controls, the delete character and the C1 controls.
     const control = point < 0x20 or (point >= 0x7f and point < 0xa0);
-    return .{ .size = size, .printable = !control or point == '\t' };
+    if (control) return .{ .size = size, .printable = point == '\t' };
+    return .{ .size = size, .printable = !character_hidden(point) };
+}
+
+/// A character that a terminal does not show as itself, one column
+/// wide: the bidirectional controls, which reorder the text around them
+/// (so that the line shown is not the line the compiler reads), and the
+/// characters of no width, which would put the caret a column off. Each
+/// is written as `?`.
+fn character_hidden(point: u21) bool {
+    return switch (point) {
+        // Zero width space, joiners, the left-to-right and
+        // right-to-left marks.
+        0x200b...0x200f => true,
+        // Embeddings, overrides and the pop of them.
+        0x202a...0x202e => true,
+        // Isolates and the pop of them.
+        0x2066...0x2069 => true,
+        // The byte order mark, a zero width no-break space mid-file.
+        0xfeff => true,
+        else => false,
+    };
 }
 
 fn characters_count(text: []const u8) u32 {
@@ -291,9 +316,11 @@ fn characters_count(text: []const u8) u32 {
 
 /// Sorts the list's diagnostics by path and then by place, and writes
 /// them: the warnings, then the errors, then the line that says the
-/// build stopped, if it did. Nothing else of the build writes a
-/// diagnostic.
-pub fn write(writer: anytype, files: []const File, list: *List) !void {
+/// build stopped, if it did. `unreadable` is how many files the build
+/// could not read (each already said in a plain line): the build stops
+/// for them too, and the last line counts them. Nothing else of the
+/// build writes a diagnostic.
+pub fn write(writer: anytype, files: []const File, list: *List, unreadable: u32) !void {
     assert(files.len <= files_max);
     sort(files, list.warnings[0..list.warnings_count]);
     sort(files, list.errors[0..list.errors_count]);
@@ -311,20 +338,30 @@ pub fn write(writer: anytype, files: []const File, list: *List) !void {
         try diagnostic_write(writer, files, diagnostic);
         try writer.writeAll("\n");
     }
-    if (list.errors_total == 0) return;
+    if (list.errors_total == 0 and unreadable == 0) return;
     const errors_unshown = list.errors_total - list.errors_count;
     if (errors_unshown > 0) {
         try writer.print("error: {d} more {s} not shown: fix these and build again\n", .{
             errors_unshown, plural(errors_unshown, "error", "errors"),
         });
     }
-    const files_count: u32 = @intCast(list.files_with_errors.count());
-    assert(files_count > 0);
-    assert(files_count <= list.errors_total);
-    try writer.print("error: the build stopped: {d} {s} in {d} {s}\n", .{
-        list.errors_total, plural(list.errors_total, "error", "errors"),
-        files_count,       plural(files_count, "file", "files"),
-    });
+    try writer.writeAll("error: the build stopped: ");
+    if (list.errors_total > 0) {
+        const files_count: u32 = @intCast(list.files_with_errors.count());
+        assert(files_count > 0);
+        assert(files_count <= list.errors_total);
+        try writer.print("{d} {s} in {d} {s}", .{
+            list.errors_total, plural(list.errors_total, "error", "errors"),
+            files_count,       plural(files_count, "file", "files"),
+        });
+        if (unreadable > 0) try writer.writeAll(", and ");
+    }
+    if (unreadable > 0) {
+        try writer.print("{d} {s} could not be read", .{
+            unreadable, plural(unreadable, "file", "files"),
+        });
+    }
+    try writer.writeAll("\n");
 }
 
 fn plural(count: u32, one: []const u8, many: []const u8) []const u8 {
@@ -413,7 +450,11 @@ fn place_write(
     const content = file.content;
     const at = location(content, span.start);
     try writer.writeByteNTimes(' ', gutter);
-    try writer.print("--> {s}:{d}:{d}\n", .{ file.path, at.line, at.column });
+    // A path is a name the developer's files give: written as source
+    // text is, so that a control character in it reaches no terminal.
+    try writer.writeAll("--> ");
+    try printable_write(writer, file.path, std.math.maxInt(u32));
+    try writer.print(":{d}:{d}\n", .{ at.line, at.column });
     try gutter_write(writer, gutter);
     try writer.writeAll("\n");
 
@@ -482,10 +523,18 @@ fn source_line_write(
 /// tab as one space, what is not printable as `?`, and no more than
 /// `line_columns_max` characters, then `...`.
 fn source_text_write(writer: anytype, text: []const u8) !void {
+    try printable_write(writer, text, line_columns_max);
+}
+
+/// `text` one column per character, as `source_text_write` says, cut
+/// after `columns_max` characters. Each character is one column
+/// written, as `characters_count` counts it for the caret.
+fn printable_write(writer: anytype, text: []const u8, columns_max: u32) !void {
+    assert(columns_max > 0);
     var pos: usize = 0;
     var columns: u32 = 0;
     while (pos < text.len) {
-        if (columns == line_columns_max) {
+        if (columns == columns_max) {
             try writer.writeAll("...");
             return;
         }
@@ -503,12 +552,18 @@ fn source_text_write(writer: anytype, text: []const u8) !void {
     assert(pos == text.len);
 }
 
+/// The most times a label or a help names `{name}`: checked for every
+/// kind at compile time (`text_check`), so that `filled_write`'s bound
+/// is never reached.
+const filled_names_max = 3;
+
 /// A label or a help with its `{name}` filled. The name is source text:
 /// written as source text is.
 fn filled_write(writer: anytype, words: []const u8, name: Name) !void {
     var rest = words;
-    // A kind's words name the name at most a few times.
-    for (0..4) |_| {
+    // A kind's words name the name at most `filled_names_max` times
+    // (`text_check`): the last pass finds none.
+    for (0..filled_names_max + 1) |_| {
         const at = std.mem.indexOf(u8, rest, name_placeholder) orelse break;
         assert(name.len > 0);
         try writer.writeAll(rest[0..at]);
@@ -542,7 +597,10 @@ pub const Kind = enum(u8) {
     return_type_in_braces,
     phase_repeated,
     operation_in_two_languages,
-    operation_name_invalid,
+    operation_name_uppercase,
+    operation_name_starts_with_digit,
+    operation_name_too_long,
+    operation_name_reserved,
     // A route's directives.
     match_without_route,
     match_malformed,
@@ -557,7 +615,6 @@ pub const Kind = enum(u8) {
     query_too_many,
     param_malformed,
     // A live page.
-    live_outside_route,
     live_repeated,
     live_takes_nothing,
     live_route_is_cron,
@@ -581,21 +638,18 @@ pub const Kind = enum(u8) {
     submitted_phase_missing,
     submitted_handle_without_function,
     // A worker's directives.
-    timeout_outside_worker,
     worker_timeout_missing,
     worker_timeout_repeated,
     worker_timeout_not_a_duration,
     worker_timeout_unit,
     worker_timeout_zero,
     worker_timeout_too_long,
-    failed_outside_worker,
     worker_failed_missing,
     worker_failed_repeated,
     worker_failed_names_nothing,
     worker_failed_not_one_name,
     body_max_too_small,
     // A cron's directive.
-    every_outside_cron,
     cron_every_missing,
     cron_every_repeated,
     cron_every_not_a_duration,
@@ -707,7 +761,11 @@ fn text_check(comptime text: Text) void {
             assert(std.mem.indexOf(u8, words, internal) == null);
         }
     }
-    // The name is filled into the label and the help only.
+    // The name is filled into the label and the help only, at most
+    // `filled_names_max` times in each (`filled_write`).
+    for ([_][]const u8{ text.label, text.help }) |words| {
+        assert(std.mem.count(u8, words, name_placeholder) <= filled_names_max);
+    }
     assert(std.mem.indexOf(u8, text.title, name_placeholder) == null);
     assert(std.mem.indexOf(u8, text.why, name_placeholder) == null);
     assert(std.mem.indexOf(u8, text.related, name_placeholder) == null);
@@ -717,9 +775,6 @@ const seconds = std.time.ms_per_s;
 const minutes = std.time.ms_per_min;
 const hours = std.time.ms_per_hour;
 
-const request_seconds = std.fmt.comptimePrint("{d}", .{
-    protocol.sidecar_response_timeout_ms / seconds,
-});
 const timeout_range = std.fmt.comptimePrint("from {d}s to {d}m", .{
     protocol.worker_timeout_min_ms / seconds,
     protocol.worker_timeout_max_ms / minutes,
@@ -852,13 +907,37 @@ const texts_annotation = .{
             "TypeScript, from its route to its render",
         "write every phase of the operation in one language",
     ),
-    .operation_name_invalid = error_text(
-        "an operation's name has letters that are not lowercase",
-        "`{name}` is not a-z, 0-9 and _",
+    .operation_name_uppercase = error_text(
+        "an operation's name has an uppercase letter",
+        "`{name}` has an uppercase letter",
         "an operation's name is the same in every language and file the build writes, " ++
             "which take lowercase letters, digits and `_`",
         "rename the operation in every annotation that names it, in snake_case: " ++
             "`.place_order`",
+    ),
+    .operation_name_starts_with_digit = error_text(
+        "an operation's name begins with a digit",
+        "`{name}` begins with a digit",
+        "an operation's name is an identifier in every language the build writes, and " ++
+            "an identifier does not begin with a digit",
+        "rename the operation in every annotation that names it, beginning with a " ++
+            "letter: `.first_order`",
+    ),
+    .operation_name_too_long = error_text(
+        "an operation's name is longer than " ++ operation_name_size_text ++ " characters",
+        "`{name}` is longer than " ++ operation_name_size_text ++ " characters",
+        "a server checks that its sidecar was built with the same operations by a " ++
+            "checksum of their names, which holds each name's length in one byte",
+        "give the operation a shorter name, in every annotation that names it",
+    ),
+    .operation_name_reserved = error_text(
+        "an operation is named `__proto__`",
+        "`{name}` is JavaScript's name for an object's prototype",
+        "a TypeScript project keeps its operations in objects by name, and in an object " ++
+            "`__proto__` is no name but the object's prototype; an operation's name is " ++
+            "kept for good in `operations.json`, so a project in Zig, which may take " ++
+            "TypeScript handlers later, is held to it too",
+        "give the operation another name in every annotation that names it",
     ),
 };
 
@@ -947,6 +1026,15 @@ const texts_route = .{
     ),
 };
 
+/// The most characters of an operation's name. What it bounds: the
+/// registry's checksum holds each name's length in one byte
+/// (`protocol.zig`, "Operation registry checksum"), the check that a
+/// server and its sidecar were built with the same operations. Longer is
+/// refused when the operation is first numbered
+/// (`operation_name_too_long`).
+pub const operation_name_size_max = std.math.maxInt(u8);
+const operation_name_size_text = std.fmt.comptimePrint("{d}", .{operation_name_size_max});
+
 /// The most `// query` parameters a route may name. What it bounds: a
 /// route's parameters, path and query together, are held in the fixed
 /// table of `parse.max_route_params` (4) that the server's build checks
@@ -958,12 +1046,6 @@ const live_help_read = "remove `// live`, or make the page a read of its own: a 
     "[route] with `// match GET /path` and a [render]";
 
 const texts_live = .{
-    .live_outside_route = error_text(
-        "a `// live` is not under a [route]",
-        "only a [route] can be live",
-        "a live page is a GET a browser holds open, which a route matches",
-        "move `// live` into the [route]'s block, under its `// match GET /path`",
-    ),
     .live_repeated = error_text(
         "a [route] has a second `// live`",
         "a second `// live`",
@@ -1112,14 +1194,6 @@ const texts_phases = .{
 };
 
 const texts_worker = .{
-    .timeout_outside_worker = error_text(
-        "a `// timeout` is under an annotation that is not a [worker]",
-        "only a [worker] has a timeout",
-        "a request's handlers have one limit, " ++ request_seconds ++ " seconds, and " ++
-            "work that takes longer belongs in a worker",
-        "remove the line, or move the slow work into a `// [worker]` with its own " ++
-            "`// timeout 30s`",
-    ),
     .worker_timeout_missing = error_text(
         "a [worker] has no `// timeout`",
         "no timeout",
@@ -1165,12 +1239,6 @@ const texts_worker = .{
         "split the job into workers that each name an operation that dispatches the " ++
             "next, each " ++ timeout_range,
     ),
-    .failed_outside_worker = error_text(
-        "a `// failed` is under an annotation that is not a [worker]",
-        "only a [worker] has a `// failed`",
-        "what a request's or a cron's [handle] does when it fails is its own status",
-        "remove the line, or return a status from the [handle]: `return \"failed\";`",
-    ),
     .worker_failed_missing = error_text(
         "a [worker] does not say what runs when it fails",
         "no `// failed`",
@@ -1208,13 +1276,6 @@ const texts_worker = .{
 };
 
 const texts_cron = .{
-    .every_outside_cron = error_text(
-        "an `// every` is under an annotation that is not a [cron]",
-        "only a [cron] has an interval",
-        "an operation runs on a schedule when it is a cron, declared by its own annotation",
-        "declare a cron: `// [cron] .purge` then `// every 1m`, above the operation's " ++
-            "[prefetch] and [handle]",
-    ),
     .cron_every_missing = error_text(
         "a [cron] has no `// every`",
         "no interval",
@@ -1268,15 +1329,16 @@ const texts_status = .{
         "add a branch for it: `case \"{name}\":` or `if (ctx.status === \"{name}\")`",
     ),
     .status_name_invalid = error_text(
-        "a [handle] returns a status whose name is not a-z, 0-9 and _",
-        "`{name}` is not a-z, 0-9 and _",
+        "a [handle] returns a status whose name is not snake_case",
+        "`{name}` is not snake_case (at most " ++ operation_name_size_text ++ " characters)",
         "a status crosses to every language by its name, which each writes as an " ++
             "identifier",
-        "rename the status in snake_case: `return \"sold_out\";`",
+        "rename the status in snake_case, lowercase letters, digits and `_`, beginning " ++
+            "with a letter: `return \"sold_out\";`",
     ),
     .statuses_too_many = error_text(
         "a project's handlers return more statuses than a project may have",
-        "the status that passes the limit",
+        "`{name}` is one past the limit",
         "the server holds an operation's status in one byte, and keeps two of its " ++
             "values for the framework's own statuses",
         "let operations share statuses (`not_found`, `invalid`) rather than each its own",
@@ -1333,11 +1395,14 @@ const texts_names = .{
             "are not built yet",
         "write `.{name}` in a `.ts` file",
     ),
-    .worker_calls_failure_operation = error_text(
-        "a worker calls the operation that runs when a worker fails",
-        "`.{name}` is a failure operation",
-        "the framework submits a worker's failure operation itself, when a run fails",
-        "to fail, throw: the framework then submits `.{name}`",
+    .worker_calls_failure_operation = related_text(
+        "a worker calls an operation that runs when a worker fails",
+        "`.{name}` runs when a worker fails",
+        "named here, by a worker's `// failed`",
+        "the framework submits a worker's failure operation itself, when a run of that " ++
+            "worker fails",
+        "to fail, throw: the framework then submits the operation this worker's " ++
+            "`// failed` names",
     ),
 };
 
@@ -1901,7 +1966,7 @@ test "list: the 65th error is counted, not kept, and the summary says so" {
     var output = std.ArrayList(u8).init(std.testing.allocator);
     defer output.deinit();
 
-    try write(output.writer(), &files, &list);
+    try write(output.writer(), &files, &list, 0);
     try std.testing.expect(std.mem.startsWith(u8, output.items, "warning[sql_not_written_out]"));
     try std.testing.expect(std.mem.endsWith(
         u8,
@@ -1930,7 +1995,7 @@ test "list: sorted by path, then by place" {
     var output = std.ArrayList(u8).init(std.testing.allocator);
     defer output.deinit();
 
-    try write(output.writer(), &files, &list);
+    try write(output.writer(), &files, &list, 0);
     const sorted = list.errors_slice();
     try std.testing.expectEqual(@as(u16, 1), sorted[0].file);
     try std.testing.expectEqual(@as(u32, 0), sorted[0].span.start);
@@ -1942,4 +2007,55 @@ test "list: sorted by path, then by place" {
         output.items,
         "error: the build stopped: 4 errors in 2 files\n",
     ));
+}
+
+test "list: files that could not be read are counted in the summary with the errors" {
+    const files = [_]File{.{ .path = "src/a.ts", .content = "xxxx" }};
+    var list: List = .{};
+    list.add(make(.templates_too_deep, 0, .{ .start = 0, .end = 1 }, .{ .annotation = null }));
+    var output = std.ArrayList(u8).init(std.testing.allocator);
+    defer output.deinit();
+
+    try write(output.writer(), &files, &list, 2);
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        output.items,
+        "error: the build stopped: 1 error in 1 file, and 2 files could not be read\n",
+    ));
+
+    // Only files that could not be read: the summary alone.
+    var empty: List = .{};
+    output.clearRetainingCapacity();
+    try write(output.writer(), &files, &empty, 1);
+    try std.testing.expectEqualStrings(
+        "error: the build stopped: 1 file could not be read\n",
+        output.items,
+    );
+
+    // Neither: nothing.
+    output.clearRetainingCapacity();
+    try write(output.writer(), &files, &empty, 0);
+    try std.testing.expectEqualStrings("", output.items);
+}
+
+test "write: a bidirectional control or a character of no width is ?, in a line and a path" {
+    // U+202E (right-to-left override) and U+200B (zero width space): a
+    // terminal would reorder the line, or show no column for it.
+    const content = "a\u{202e}b\u{200b} = x;\n";
+    const files = [_]File{.{ .path = "src/\u{2066}a\x1b.ts", .content = content }};
+    const at: u32 = @intCast(std.mem.indexOf(u8, content, "x;").?);
+    try std.testing.expectEqual(@as(u32, 8), location(content, at).column);
+    try test_render(&files, make(.templates_too_deep, 0, .{ .start = at, .end = at + 1 }, .{
+        .annotation = null,
+    }),
+        \\error[templates_too_deep]: template literals are nested deeper than the build reads
+        \\ --> src/?a?.ts:1:8
+        \\  |
+        \\1 | a?b? = x;
+        \\  |        ^ nested too deep
+        \\  |
+        \\  = why: the build reads the code inside template literals, to a fixed depth
+        \\  = help: nest them less: build the inner part in a variable first
+        \\
+    );
 }

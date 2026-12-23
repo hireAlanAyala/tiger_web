@@ -765,7 +765,7 @@ fn in_phase_body(file: FileRecord, annotations: []const Annotation, phase: Phase
         if (ann.phase != phase) continue;
         const body = switch (ann.binding) {
             .function => |function| function.body,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         assert(body.end <= file.content.len);
@@ -798,7 +798,7 @@ fn annotation_around(file: FileRecord, annotations: []const Annotation, at: usiz
     for (annotations) |ann| {
         const declaration = switch (ann.binding) {
             .function => |function| function.declaration,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         assert(declaration.end <= file.content.len);
@@ -1206,7 +1206,7 @@ pub fn nondeterminism_check(
     for (annotations) |ann| {
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => continue,
+            .none, .skipped, .refused => continue,
         };
         if (!std.mem.eql(u8, ann.file, file.path)) continue;
         switch (ann.phase) {
@@ -1712,9 +1712,12 @@ pub fn worker_targets(
                 .site = ann.failed_span.?,
             });
         }
-        // A [worker] binds its function, or was refused (`file_scan`).
+        // A [worker] binds its function, or was refused (`file_scan`):
+        // a refused one has no body to read, and names only its failure
+        // operation.
         const function = switch (ann.binding) {
             .function => |function| function,
+            .refused => continue,
             .none, .skipped => unreachable,
         };
         const content = for (files) |file| {

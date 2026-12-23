@@ -349,7 +349,28 @@ fn test_walk_refused(
     try build_diagnostic.expect_warnings(&result.files, &result.diagnostics, &.{});
     try std.testing.expectEqual(@as(u32, 1), result.errors);
     try std.testing.expectEqualStrings(name, result.diagnostics.errors_slice()[0].name.slice());
+    // A refused annotation is registered all the same, so that its
+    // operation is not also said to lack the phase.
     try std.testing.expectEqual(registered, result.annotations.items.len);
+    const refused_declaration = switch (expected.kind) {
+        .annotation_without_function,
+        .declaration_not_a_function,
+        .function_not_exported,
+        .function_type_parameters,
+        .function_without_body,
+        .constant_not_a_function,
+        .arrow_without_semicolon,
+        .arrow_returns_function,
+        .return_type_in_braces,
+        => true,
+        else => false,
+    };
+    // A comment refused under the annotation: what its directives say
+    // is not known (`Annotation.directive_refused`).
+    const refused_comment = !refused_declaration and expected.kind != .annotation_inside_function;
+    const first = result.annotations.items[0];
+    try std.testing.expectEqual(refused_declaration, first.binding == .refused);
+    try std.testing.expectEqual(refused_comment, first.directive_refused);
 }
 
 const TestBound = struct { phase: Phase, line: u32, function_line: u32, name: []const u8 };
@@ -365,7 +386,7 @@ fn test_bound_expect(annotations: []const Annotation, expected: []const TestBoun
         }
         const function = switch (ann.binding) {
             .function => |function| function,
-            .none, .skipped => return error.TestUnexpectedResult,
+            .none, .skipped, .refused => return error.TestUnexpectedResult,
         };
         try std.testing.expectEqual(bound.function_line, function.line);
         try std.testing.expectEqualStrings(bound.name, function.name);
@@ -555,7 +576,7 @@ test "walk: each refusal of a declaration, at the name it declares, under its an
             .line = 2,
             .column = case.column,
             .operation = "save",
-        }, case.name, 0);
+        }, case.name, 1);
     }
 
     try test_walk_refused(
@@ -569,7 +590,7 @@ test "walk: each refusal of a declaration, at the name it declares, under its an
             .operation = "get_note",
         },
         "route",
-        0,
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\npub fn route(ctx: Context) error{Bad}!void {\n}\n",
@@ -582,7 +603,7 @@ test "walk: each refusal of a declaration, at the name it declares, under its an
             .operation = "get_note",
         },
         "route",
-        0,
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\nfn route(ctx: Context) void {}\n",
@@ -595,7 +616,7 @@ test "walk: each refusal of a declaration, at the name it declares, under its an
             .operation = "get_note",
         },
         "route",
-        0,
+        1,
     );
     try test_walk_refused(
         "// [route] .get_note\nexport function route() {}\n",
@@ -608,7 +629,7 @@ test "walk: each refusal of a declaration, at the name it declares, under its an
             .operation = "get_note",
         },
         "",
-        0,
+        1,
     );
 }
 
@@ -664,7 +685,7 @@ test "walk: a comment between an annotation and its function is refused, at its 
             .line = case.line,
             .column = 1,
             .operation = case.operation,
-        }, "", 0);
+        }, "", 1);
     }
 
     // A comment under a handle with nothing to write: the render after
@@ -681,7 +702,7 @@ test "walk: a comment between an annotation and its function is refused, at its 
             .operation = "list",
         },
         "",
-        1,
+        2,
     );
 }
 
@@ -753,15 +774,21 @@ test "walk: an annotation with no function is refused, but a [handle] or a [cron
     };
     var buffer: [256]u8 = undefined;
     for ([_][]const u8{ "route", "prefetch", "render", "worker" }) |phase| {
+        // A worker with the directives it must have: the one error is
+        // its function's.
+        const directives = if (std.mem.eql(u8, phase, "worker"))
+            "// timeout 1s\n// failed .f\n"
+        else
+            "";
         // Followed by the next annotation, and by the end of the file.
         const next = try std.fmt.bufPrint(
             &buffer,
-            "// [{s}] .a\n// [handle] .a\nexport function handle() {{}}\n",
-            .{phase},
+            "// [{s}] .a\n{s}// [handle] .a\nexport function handle() {{}}\n",
+            .{ phase, directives },
         );
-        try test_walk_refused(next, "t.ts", said, "", 1);
-        const end = try std.fmt.bufPrint(&buffer, "// [{s}] .a\n", .{phase});
-        try test_walk_refused(end, "t.ts", said, "", 0);
+        try test_walk_refused(next, "t.ts", said, "", 2);
+        const end = try std.fmt.bufPrint(&buffer, "// [{s}] .a\n{s}", .{ phase, directives });
+        try test_walk_refused(end, "t.ts", said, "", 1);
     }
 
     for ([_][]const u8{

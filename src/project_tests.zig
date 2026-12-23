@@ -1940,7 +1940,7 @@ fn build_refused(
 }
 
 /// The build's output has an error or warning of `kind` whose first
-/// place (`--> path:line:column`) begins with `place`: the diagnostic
+/// place (`--> path:line:column`) is `place`, exactly: the diagnostic
 /// as the build writes it, by its kind and where it points.
 pub fn build_said(stderr: []const u8, kind: []const u8, place: []const u8) bool {
     assert(kind.len > 0);
@@ -1950,7 +1950,7 @@ pub fn build_said(stderr: []const u8, kind: []const u8, place: []const u8) bool 
     while (lines.next()) |line| {
         if (header) {
             const arrow = std.mem.indexOf(u8, line, "--> ") orelse return false;
-            if (std.mem.startsWith(u8, line[arrow + "--> ".len ..], place)) return true;
+            if (std.mem.eql(u8, line[arrow + "--> ".len ..], place)) return true;
         }
         header = false;
         for ([_][]const u8{ "error[", "warning[" }) |severity| {
@@ -1961,6 +1961,21 @@ pub fn build_said(stderr: []const u8, kind: []const u8, place: []const u8) bool 
         }
     }
     return false;
+}
+
+test "build_said: the kind and the place are matched exactly" {
+    const stderr =
+        \\error[worker_timeout_zero]: a worker's timeout is zero
+        \\ --> src/a.ts:5:120
+        \\  |
+        \\
+    ;
+    try std.testing.expect(build_said(stderr, "worker_timeout_zero", "src/a.ts:5:120"));
+    // A place that the said one begins with is another place.
+    try std.testing.expect(!build_said(stderr, "worker_timeout_zero", "src/a.ts:5:12"));
+    try std.testing.expect(!build_said(stderr, "worker_timeout_zero", "src/a.ts:5:1200"));
+    // A kind that the said one begins with is another kind.
+    try std.testing.expect(!build_said(stderr, "worker_timeout", "src/a.ts:5:120"));
 }
 
 /// The times of the cron's runs in the list page, in its order: each
