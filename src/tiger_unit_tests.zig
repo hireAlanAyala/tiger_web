@@ -212,6 +212,9 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_sql_values.zig",
     "src/sim_sidecar_streams.zig",
     "src/sim_sidecar_workers.zig",
+    // The sidecar simulation's OS: its test runs with the simulation
+    // (`sim_sidecar.zig` imports it), whose project it is compiled with.
+    "src/sim_os.zig",
     "src/sim_io.zig",
     "src/sim_connection_streams.zig",
     // Benchmark files — compiled as separate binaries by build.zig.

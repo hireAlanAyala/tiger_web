@@ -12,10 +12,11 @@
 // error: a start wrapper that dropped the environment would otherwise
 // make every worker process a request process the server refuses, and
 // its runs would wait without a word. The name is the framework's own,
-// not one a developer's wrapper uses for something else.
+// not one a developer's wrapper uses for something else. Beside it,
+// TIGERWEB_PROCESS, the id the server started the process with.
 
 import { resolve } from "path";
-import { createSidecar } from "../sidecar.ts";
+import { createSidecar, processIdDraw, processIdFromEnvironment } from "../sidecar.ts";
 import { createWorkerHost } from "../worker_host.ts";
 import { generatedLoad } from "../dispatch.ts";
 import { ambientInstall } from "../ambient.ts";
@@ -41,6 +42,27 @@ if (role !== "requests" && role !== "worker") {
   process.exit(1);
 }
 
+// The id the server started this process with (TIGERWEB_PROCESS), which
+// READY says: a server that starts its sidecars pairs no process it did
+// not start, and asks a kill by this id (protocol 18). A worker process
+// is started only so: a server pairs one only if it can kill it. A
+// request process started by someone else (`--sidecar` without `--`)
+// draws its own.
+let processId: bigint;
+try {
+  processId = processIdFromEnvironment(process.env.TIGERWEB_PROCESS) ?? (() => {
+    if (role === "worker") {
+      throw new Error("error: TIGERWEB_PROCESS is not set; the server sets it when it starts " +
+        "a worker process, and pairs no worker process it did not start. A start hook that " +
+        "clears the environment must pass it on, as it passes on SHM and SOCK.");
+    }
+    return processIdDraw();
+  })();
+} catch (e: any) {
+  console.error(String(e?.message ?? e));
+  process.exit(1);
+}
+
 // Load the user's generated handler registry.
 const genPath = resolve(process.cwd(), "tigerweb/handlers.generated.ts");
 
@@ -60,8 +82,8 @@ try {
   // What is wrong with the generated module, if anything, is said by
   // `generatedLoad` in the line it throws.
   const registry = await generatedLoad(genPath);
-  if (role === "worker") createWorkerHost(shmName, sockPath, registry, fingerprint);
-  else createSidecar(shmName, sockPath, registry, fingerprint);
+  if (role === "worker") createWorkerHost(shmName, sockPath, registry, fingerprint, processId);
+  else createSidecar(shmName, sockPath, registry, fingerprint, processId);
 } catch (e: any) {
   const message = String(e?.message ?? e);
   console.error(message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);

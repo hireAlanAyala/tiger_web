@@ -501,7 +501,7 @@ test "calls: a record names the handlers' code of the process that answered it" 
     h.run_server_until(TestHarness.standby_closed);
     h.sidecar.disconnect();
     h.run_server_until(TestHarness.sidecar_disconnected);
-    h.sidecar.restart_as_new_process();
+    h.sidecar_restart_as_new_process(&h.sidecar);
     h.sidecar.handlers_fingerprint = fingerprint_old + 1;
     h.connect_sidecar();
     h.io.clear_response(TestHarness.http_slot);

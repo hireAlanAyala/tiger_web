@@ -381,8 +381,9 @@ const Env = struct {
     dispatches_count: u8,
     /// The run each worker process of the harness may be in, by index.
     runs: [harness.sim_worker_processes]?Run,
-    /// Each process's id when last seen: another means the server had
-    /// it killed (`TestHarness.worker_killed`).
+    /// Each process's id when last seen: another means it ended (the
+    /// server had it killed, or it died) and its supervisor started its
+    /// place again (`TestHarness.actors_follow`).
     processes: [harness.sim_worker_processes]u64,
     /// The newest worker CALL seen of this server (request ids are a
     /// server's own and only grow).
@@ -656,7 +657,7 @@ fn request_process_replace(env: *Env) void {
         h.sidecar.enabled = false;
     }
     if (!request_process_closed(h)) h.run_server_until(request_process_closed);
-    h.sidecar.restart_as_new_process();
+    h.sidecar_restart_as_new_process(&h.sidecar);
     const mood = env.mood;
     env.mood = .commits;
     mood_apply(env);
@@ -914,7 +915,7 @@ fn worker_die(env: *Env, index: usize) void {
 /// read. The bus closes the connection with no word of the server's,
 /// and the process, which wrote it, runs on, in its run if it is in
 /// one: the server, seeing the close, asks its kill before it frees the
-/// run's entry, and the kill ends it (`TestHarness.worker_killed`), in
+/// run's entry, and the kill ends it (`TestHarness.actors_follow`), in
 /// the tick that read the close. Until then the process keeps its run's
 /// entry (`runs_check`, after every tick); after, the run ended with it
 /// (`kills_observe`).

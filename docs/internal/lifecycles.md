@@ -230,6 +230,15 @@ Why:
   process also means `operation` can never be bound to another live
   run. The cost is a Node runtime's memory per process, and that a run
   waits when every worker process is busy.
+- **The kill reaches the run's process and nothing else** (worker gap
+  3). Only the process's parent, the server's supervisor, signals it,
+  and only while it has not reaped it: the server asks by the id the
+  supervisor started the process with, never by a pid, and pairs a
+  worker process only if the kernel puts its connection in that
+  process's group. A slot freed at a worker process's close is freed
+  after its kill, so no run is given a slot a live function still
+  holds (`decision-sidecar-fault-model.md`, "Killing a sidecar: only its
+  parent signals it").
 - **A process runs a second run only after a first that ended
   cleanly** (review of PR #19, follow-up). A run that threw or was
   stopped may leave timers, listeners and rejections behind that would

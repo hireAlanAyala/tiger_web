@@ -15,5 +15,5 @@
   "query_modes": {"query":0,"query_all":1},
   "worker_ended": {"threw":1,"no_answer":2,"operation_failed":3},
   "process_roles": {"requests":1,"worker":2},
-  "constants": {"frame_max":262144,"columns_max":32,"column_name_max":128,"cell_value_max":65535,"sql_max":4096,"writes_max":21,"protocol_version":17,"ready_frame_size":48,"dispatches_per_handle_max":4,"worker_name_max":64,"worker_args_max":4096,"worker_result_max":4096,"worker_queries_max":64,"failure_text_max":1024,"queries_max":16,"declarations_max":131072,"body_max_default":4096,"page_max":130688,"operation_context_size":72,"worker_processes_max":16,"worker_failure_body_max":8616}
+  "constants": {"frame_max":262144,"columns_max":32,"column_name_max":128,"cell_value_max":65535,"sql_max":4096,"writes_max":21,"protocol_version":18,"ready_frame_size":48,"dispatches_per_handle_max":4,"worker_name_max":64,"worker_args_max":4096,"worker_result_max":4096,"worker_queries_max":64,"failure_text_max":1024,"queries_max":16,"declarations_max":131072,"body_max_default":4096,"page_max":130688,"operation_context_size":72,"worker_processes_max":16,"worker_failure_body_max":8616}
 }

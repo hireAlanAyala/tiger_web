@@ -510,10 +510,13 @@ pub const CallTag = enum(u8) {
 // gives it in the environment (`TIGERWEB_ROLE`); the server pairs a channel
 // with the work of its role only, and refuses a byte that is neither.
 //
-// No pid — the supervisor owns the process and already has the pid
-// from std.process.Child.id. The server owns the connection, not
-// the process. Stage 2 (multi-sidecar) adds a sidecar_index field
-// for correlating which process connected to which bus.
+// process: the id the process's supervisor started it with
+// (`TIGERWEB_PROCESS` in its environment, protocol 18), never 0. A
+// server that started its sidecars pairs only a process it started and
+// has not reaped, and only from a connection whose peer the kernel puts
+// in that process's group; it asks a kill by this id, never by a pid
+// (`server_processes.zig`, `supervisor.zig`). One started by someone
+// else (`--sidecar` without `--`) draws its own.
 // =====================================================================
 
 /// Version 2 added `registry_checksum` to READY.
@@ -567,7 +570,12 @@ pub const CallTag = enum(u8) {
 /// sizes a project's message for it: `app.zig`); a worker's named data
 /// and a handle's dispatched body that are not JSON are refused as
 /// violations (`json_check.zig`).
-pub const protocol_version: u16 = 17;
+/// Version 18 is the issued process id: READY's `process` is the id the
+/// supervisor started the process with (`TIGERWEB_PROCESS`), not one it
+/// drew itself; the server pairs a process only if it started it and the
+/// kernel puts the connection's peer in its process group, and kills by
+/// that id alone. The layout is 17's.
+pub const protocol_version: u16 = 18;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -590,9 +598,11 @@ pub const ProcessRole = enum(u8) {
 pub const ReadyPayload = struct {
     version: u16,
     registry_checksum: u32,
-    /// The id the sidecar process chose for itself when it started: a
-    /// number no other process has had. The server names it in the
-    /// work it gives that process and no other. 0 is no process.
+    /// The id the sidecar process was started with (`TIGERWEB_PROCESS`,
+    /// from its supervisor), or, started by someone else, one it drew:
+    /// a number no other process has had. The server names it in the
+    /// work it gives that process and no other, and asks its kill by
+    /// it. 0 is no process.
     process: u64,
     /// The code the process answers with, as it hashed it when it
     /// started; 0 when it does not say. Never refused: copied into the
