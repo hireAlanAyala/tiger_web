@@ -391,6 +391,16 @@ that carries it, and, with pages as strings, that its text is one the
 build compiled, as a handler's is. To pin beside it: a signal's
 assignment has redrawn the page before the next line runs.
 
+The shape, the owner, same day: "We would use something closer to
+datastar. A server method for sending the html and a server method for
+sending the js separately". So a render's answer is not one string
+with a script in it: the markup is sent by one method and JavaScript
+to run by another, as Datastar's patch-elements and execute-script
+events are. The methods' names, whether a signal's value has a third,
+and what a render that returns a plain string means are open. It
+helps the build: the argument of each method is the text to read, so
+it no longer has to take every string of a handler file for a page.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
