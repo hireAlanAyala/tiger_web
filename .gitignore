@@ -18,6 +18,9 @@ examples/*/tigerweb/bin/
 examples/*/tigerweb/dev/
 # generated/ is committed — scanner outputs are checked for freshness in CI.
 # TB pattern: generate, commit, CI verifies `git diff --exit-code`.
+# kissly.dev as built by `python3 site/build.py`; site.yml builds and
+# deploys it. A committed copy went stale unnoticed.
+site/out/
 node_modules/
 **/node_modules/
 __pycache__/
