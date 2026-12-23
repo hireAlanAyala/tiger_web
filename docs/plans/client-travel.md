@@ -263,8 +263,13 @@ an image). Each is embedded when the project's server is compiled and
 served at an address that holds the digest of its bytes, with
 `Cache-Control: public, max-age=31536000, immutable`, straight from
 the binary. No file is read at run time and no path is taken from a
-request. How a project lists its files and names them in markup is
-the owner's (Open 1). A file is at most 1 MiB: it is sent from memory
+request. A project's files are those of its `assets/` directory, and
+markup names one by its plain path, `/assets/app.css`: the build
+rewrites the path, in a literal and in a stylesheet's `url()`, to the
+address with the digest, and refuses a path whose file is not there,
+where it is named. A path put together at run time is not rewritten;
+it is found in development, not by the build. A file is at most
+4 MiB and a project's files 16 MiB in all: they are sent from memory
 the binary already holds, so the bound is on what a page should make
 a browser fetch, and a build that passes it is refused by name.
 
@@ -461,11 +466,14 @@ step 6 removes it.
   `kissly-failure`.
 - A call of a page's live operation replaces its stream.
 - A page of another build is told so and reloads nothing by itself.
+- A project's own files: the `assets/` directory and the plain path,
+  rewritten by the build (section 4). The advisers split three ways
+  (`client-light-state-history.md`, the sixth round); the owner:
+  "Use your own judgment".
 
 ## Open
 
-1. **owner**: how a project lists its own files and names them in
-   markup.
+1. (Chosen: a project's own files, above.)
 2. The server sends no compressed response; the engine is about 17 KB
    as written. Left to a proxy.
 3. The rewrite's refusals found by the sixth experiment, to be named
