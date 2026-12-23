@@ -541,19 +541,6 @@ pub fn example_code(kind: Kind) ?Example {
             .after = "const b",
             .related = .{ .at = "go(a)" },
         },
-        .client_declared_twice => .{
-            .path = ts,
-            .source = page("<button onclick=\"let total = 1; let total = 2; go(total)\">" ++
-                "x</button>"),
-            .at = "total",
-            .after = "= 1; let ",
-            .name = "total",
-        },
-        .client_await_not_async => .{
-            .path = ts,
-            .source = page("<p>{{await count()}}</p>"),
-            .at = "await",
-        },
         else => null,
     };
 }

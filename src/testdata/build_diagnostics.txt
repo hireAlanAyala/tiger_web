@@ -1870,7 +1870,7 @@ error[client_binding_reads_no_signal]: a `{{ }}` that reads no signal
   |                    ^^^^^^^^^^^^^^ no `sig` or script's function is read here
   |
   = why: a `{{ }}` is worked out again when a signal it reads changes, and the build replaces it with a marker for the engine: one that reads no signal and no function of a signals script never changes, and braces meant for another program (a mail merge, a template shown as text) would be erased
-  = help: declare the signal (`sig name = ...;` in a `<script type="kissly">`); to show braces as text write `&#123;&#123;` and `&#125;&#125;`; or build the text in the handler
+  = help: declare the signal (`sig name = ...;` in a `<script type="kissly">`). For braces a browser is to show as text, write `&#123;&#123;` and `&#125;&#125;`. Braces another program must find as they are (a mail's merge tag) cannot be written that way: keep them in a string of their own with no tag in it, which the build leaves as it is, and join it to the markup (`${merge}` where `const merge = "{{first_name}}"`)
 
 error[client_binding_text_moved]: a `{{ }}` in text where a browser keeps no text
  --> src/notes.ts:2:63
@@ -2237,26 +2237,6 @@ error[client_js_code_two_ways]: the same code of `js` with other values
   = why: the engine finds a code's function by its text, and its values' names are its parameters
   = help: give both the same names, or write the two codes apart
 
-error[client_declared_twice]: a name is declared twice in one scope
- --> src/notes.ts:2:47
-  |
-1 | export function render() {
-2 |   return `<button onclick="let total = 1; let total = 2; go(total)">x</button>`;
-  |                                               ^^^^^ `total` again
-  |
-  = why: the client file is one JavaScript module, and a browser refuses a module that declares a name twice with `let`, `const`, `class` or a block's function, or twice as a parameter: no page would run any of its code
-  = help: rename one of the two, or assign the first (`total = ...`) instead of declaring it again; a handler's code is the body of a function of `$ks`, `$kf`, `operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`
-
-error[client_await_not_async]: `await` outside an async function
- --> src/notes.ts:2:16
-  |
-1 | export function render() {
-2 |   return `<p>{{await count()}}</p>`;
-  |                ^^^^^ not in an async function
-  |
-  = why: the client file is one JavaScript module, where `await` is only an operator of an async function and a browser refuses the module otherwise: no page would run any of its code. A handler may await (it is then an async function); a `{{ }}`, the top of a signals script and the code of `js` are not: they run to their end at once
-  = help: await in a handler, or in an `async function` of the signals script that a handler calls: `async function save() { await operation.save_note(id, data); }`
-
 error[client_code_refused_by_browser]: client code a browser refuses to load
  --> src/notes.ts:2:28
   |
@@ -2264,5 +2244,5 @@ error[client_code_refused_by_browser]: client code a browser refuses to load
 2 |   return `<button onclick="x = a ?? b || c">x</button>`;
   |                            ^^^^^ Unexpected token '||'
   |
-  = why: the client file is one JavaScript module, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets some of these errors through, so it gives the whole file to node's, which is a browser's
+  = why: the client file is one JavaScript module, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets many such errors through (a name declared twice, `await` outside an async function, an octal literal), so it gives the whole file to node's, which is a browser's
   = help: fix the code here; the words are the JavaScript parser's own

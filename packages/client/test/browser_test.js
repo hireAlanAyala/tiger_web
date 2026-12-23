@@ -118,6 +118,7 @@ try {
   if (runs('J')) await sectionJ()
   if (runs('K')) await sectionK()
   if (runs('L')) await sectionL()
+  if (runs('M')) await sectionM()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -546,6 +547,10 @@ async function sectionL() {
   await js(`location.hash = 'here'`)
   await until(`document.getElementById('seen').textContent.includes('hashchange:')`, 'the hash change')
   check('<body>\'s resize and hashchange are the window\'s', (await seen()).filter((x) => /^(resize|hashchange)/.test(x)), ['hashchange:true', 'resize:true'])
+  const windows = await js('kissly.debug.windowEvents()')
+  const named = ['afterprint', 'beforeprint', 'beforeunload', 'blur', 'error', 'focus', 'hashchange', 'languagechange', 'load', 'message', 'offline', 'online', 'pagehide', 'pageshow', 'popstate', 'resize', 'scroll', 'storage', 'unhandledrejection', 'unload']
+  check('which events of <body> are the window\'s is asked of the browser: every one HTML names that this browser has, and no event of an element', [named.filter((x) => !windows.includes(x)), ['click', 'input', 'keydown', 'submit', 'change'].filter((x) => windows.includes(x))], [[], []])
+  check('asking left no handler on the window', await js(`(() => { const set = []; for (const name in window) if (name.startsWith('on') && window[name] !== null) set.push(name); return set })()`), [])
   check('the body element itself listens for none of them', await js(`(() => { const before = document.getElementById('seen').textContent; document.body.dispatchEvent(new Event('resize')); return document.getElementById('seen').textContent === before })()`), true)
   const errors0 = await js(`${record}.errors.length`)
   await js(`document.getElementById('plain').click()`)
@@ -559,6 +564,17 @@ async function sectionL() {
   check('a plain handler\'s `return false` stops the link', [await js('location.href'), (await seen()).includes('stay')], [location0, true])
   // The two failures above are the test's own.
   for (let i = logs.length - 1; i >= 0; i--) if (/a handler threw/.test(logs[i])) logs.splice(i, 1)
+}
+
+async function sectionM() {
+  section = 'M'
+  control.reset()
+  await open('/table')
+  const kept = await js(`({ tbody: document.querySelector('#rows tbody').firstChild.nodeType, before: document.getElementById('rows').previousSibling.data.trim() })`)
+  check('the parser moved the text of a {{ }} written straight in a table\'s body out of the table, and left its markers', kept, { tbody: 8, before: 'first' })
+  const told = (await reports()).filter((r) => r.startsWith('a {{ }} where a browser keeps no text'))
+  check('in development the engine says so, naming the {{ }} and the element, for the table\'s body and the select; not for a cell, an option or a paragraph',
+    told.map((r) => r.slice(r.lastIndexOf(': ') + 2)).sort(), ['{{ }} 20 in <select>', '{{ }} 20 in <tbody>'])
 }
 
 async function sectionI() {

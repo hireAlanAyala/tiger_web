@@ -781,8 +781,6 @@ pub const Kind = enum(u8) {
     client_js_values_not_object,
     client_js_code_syntax,
     client_js_code_two_ways,
-    client_declared_twice,
-    client_await_not_async,
     client_code_refused_by_browser,
 };
 

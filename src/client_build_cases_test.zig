@@ -1679,8 +1679,8 @@ test "client_build cases: a bound value glued to the next attribute (title=\"{{x
     try expect_pattern(copy, "<button id=\"g2\" data-k-a-# data-k-h-click=\"#\">h");
     try testing.expect(std.mem.indexOf(u8, copy, "onclick") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"title\",\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"hidden\",\"p\":[#]}");
+    try expect_pattern(attrs, "{\"n\":\"title\",\"b\":false,\"p\":[#]}");
+    try expect_pattern(attrs, "{\"n\":\"hidden\",\"b\":true,\"p\":[#]}");
 }
 
 test "client_build cases: 7 single-quoted handler and binding; uppercase ONCLICK" {
@@ -1705,8 +1705,8 @@ test "client_build cases: 9 SVG: a handler, bound attributes (viewBox keeps its 
     try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-# cx=");
     try expect_pattern(copy, "<text id=\"t\" x=\"1\" y=\"20\"><!--k:#-->L<!--/k--></text>");
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"viewBox\",\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"r\",\"p\":[#]}");
+    try expect_pattern(attrs, "{\"n\":\"viewBox\",\"b\":false,\"p\":[#]}");
+    try expect_pattern(attrs, "{\"n\":\"r\",\"b\":false,\"p\":[#]}");
 }
 
 // The experiment's name: 3/10 controls and attributes: value, disabled,
@@ -1734,7 +1734,7 @@ test "client_build cases: 3/10 controls and attributes: literal and server first
         "data-k-a-#>");
     try testing.expect(std.mem.indexOf(u8, copy, "{{") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"class\",\"p\":[\"btn \",#,\" x\"]}");
+    try expect_pattern(attrs, "{\"n\":\"class\",\"b\":false,\"p\":[\"btn \",#,\" x\"]}");
 }
 
 test "client_build cases: a document with no <head>: the engine's script after <html>" {

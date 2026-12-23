@@ -53,11 +53,6 @@ const markerId = /^\s*(\d{1,9})\s*$/
 const attributeMarker = /^data-k-a-(\d{1,9})$/
 // A whole document, as the SDK says (packages/ts/src/items.ts).
 const documentStart = /^\s*<(?:!doctype|html)/i
-// HTML's true-or-false attributes: present or absent.
-const booleanAttributes = new Set(['hidden', 'disabled', 'checked', 'selected', 'readonly',
-  'required', 'multiple', 'open', 'inert', 'autofocus', 'novalidate', 'formnovalidate',
-  'allowfullscreen', 'async', 'defer', 'nomodule', 'reversed', 'ismap', 'loop', 'muted',
-  'controls', 'autoplay', 'playsinline', 'default', 'itemscope'])
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 
 // A second copy of the engine on one page (a second head glued into a page)
@@ -205,14 +200,35 @@ function declarationsApply() {
 // --- handlers --------------------------------------------------------------
 
 const wired = new WeakMap() // element -> the event types listened to
-// On <body> these are the window's events (HTML, "window-reflecting body
+// On <body> some events are the window's (HTML, "window-reflecting body
 // element event handler set" and the window's own handlers): the browser's
 // own `<body onload>` is `window.onload`. The engine listens on the window
 // for the ones the body names; the handler's `this` is the window.
-const windowEvents = new Set(['blur', 'error', 'focus', 'load', 'resize', 'scroll',
-  'afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange', 'message',
-  'messageerror', 'offline', 'online', 'pagehide', 'pagereveal', 'pageshow', 'pageswap',
-  'popstate', 'rejectionhandled', 'storage', 'unhandledrejection', 'unload'])
+//
+// Which events they are is the browser's to say, not a list kept here. An
+// `on<event>` property that the body element's own interface declares and
+// the window has too is one (HTML gives the body the window's handlers by
+// that interface; Chromium and WebKit declare the reflecting ones there as
+// well). For the rest the browser is asked: a handler set on a body
+// element through a reflecting property is the window's afterwards. Asked
+// once, of a body element that is in no document; the window's own handler
+// is put back at once.
+function windowEventsFind() {
+  const found = new Set()
+  const probe = document.createElement('body')
+  const mark = () => {}
+  for (const name in window) {
+    if (!name.startsWith('on') || !(name in probe)) continue
+    if (Object.hasOwn(HTMLBodyElement.prototype, name)) { found.add(name.slice(2)); continue }
+    const before = window[name]
+    probe[name] = mark
+    if (window[name] !== mark) continue
+    window[name] = before
+    found.add(name.slice(2))
+  }
+  return found
+}
+const windowEvents = windowEventsFind()
 const windowWired = new Set()
 // An image or a frame may load, or fail to, before the first fill, when no
 // handler can run yet (the signals are not read). Its `load` or `error` is
@@ -305,13 +321,15 @@ function textPart(id) {
 // `_content` is the build's name for a textarea's text, which is its value,
 // and for the text of another element whose text holds no markers (a
 // raw-text element such as <title>).
-function kindOf(element, name) {
+// Whether an attribute is one of HTML's true-or-false ones (present or
+// absent) is the build's word, in the table's entry (`b`).
+function kindOf(element, name, boolean) {
   if (name === '_content') return element instanceof HTMLTextAreaElement ? 'value' : 'text'
   if (name === 'value' && (element instanceof HTMLInputElement ||
     element instanceof HTMLSelectElement ||
     element instanceof HTMLTextAreaElement)) return 'value'
   if (name === 'checked' && element instanceof HTMLInputElement) return 'checked'
-  return booleanAttributes.has(name) ? 'boolean' : 'attribute'
+  return boolean ? 'boolean' : 'attribute'
 }
 
 function attributeParts(element) {
@@ -327,7 +345,7 @@ function attributeParts(element) {
     const parts = entry.p.map((part) => (typeof part === 'number' ? textPart(String(part)) : part))
     if (parts.includes(null)) continue
     byName ??= new Map()
-    byName.set(entry.n, parts)
+    byName.set(entry.n, { parts, boolean: entry.b === true })
   }
   return byName
 }
@@ -342,9 +360,9 @@ function scan(top) {
     else if (node.hasAttributes()) {
       const byName = attributeParts(node)
       if (byName === null) continue
-      for (const [name, parts] of byName) {
+      for (const [name, { parts, boolean }] of byName) {
         attributeBindings.push(
-          { element: node, name, kind: kindOf(node, name.toLowerCase()), parts })
+          { element: node, name, kind: kindOf(node, name.toLowerCase(), boolean), parts })
       }
     }
   }
@@ -366,8 +384,20 @@ function textBindingFind(comment) {
   const end = fill.nextSibling
   if (end === null || end.nodeType !== Node.COMMENT_NODE || end.data !== '/k') return
   const part = textPart(id[1])
-  if (part !== null) textBindings.push({ node: fill, element: comment.parentElement, part })
+  if (part === null) return
+  const parent = comment.parentElement
+  if (development && parent !== null && textless.has(parent.localName)) {
+    report('a {{ }} where a browser keeps no text (its first value was moved out of ' +
+      'the element, or is never shown): write it inside a cell, an option or the body',
+    `{{ }} ${part.id} in <${parent.localName}>`)
+  }
+  textBindings.push({ node: fill, element: parent, part })
 }
+// The elements whose text HTML's parser moves elsewhere (a table and its
+// parts, the head) or a browser never shows (a select). The build refuses
+// a `{{ }}` it sees written straight in one; when the element opens in
+// another literal only the document knows where the `{{ }}` stands.
+const textless = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr', 'colgroup', 'select', 'head'])
 
 function shown(value) {
   return value === null || value === undefined ? '' : String(value)
@@ -1013,6 +1043,7 @@ if (!second) {
       value: (name) => store.get(name)?.value,
       state: () => structuredClone(state),
       build: () => build,
+      windowEvents: () => [...windowEvents].sort(),
     },
   }
 }

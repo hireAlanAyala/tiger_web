@@ -219,6 +219,10 @@ const Attribute = struct {
     file: u16,
     offset: u32,
     name_json: []const u8,
+    /// One of HTML's true-or-false attributes: the engine sets it
+    /// present or absent. The build's word (`html.boolean_attribute`);
+    /// the engine keeps no list of them.
+    boolean: bool,
     parts_json: []const u8,
 };
 
@@ -1246,39 +1250,6 @@ const FileBuild = struct {
                 else => {},
             }
         }
-        try file.early_check(tree, position, where);
-    }
-
-    /// What a browser refuses in the client file before it runs any of
-    /// it and tree-sitter reads without a word (`js.early_error`).
-    fn early_check(
-        file: *FileBuild,
-        tree: *const js.Tree,
-        position: Position,
-        where: Where,
-    ) Errors!void {
-        // A signals script's code is the body of the table's
-        // `function ($ks, $kf, operation)`; a handler's and the code of
-        // `js` are parsed inside their function, and a `{{ }}` declares
-        // nothing outside a function of its own.
-        const parameters: []const []const u8 = switch (where) {
-            .script => &.{ "$ks", "$kf", "operation" },
-            .handler, .binding => &.{},
-        };
-        const found = try js.early_error(file.project.arena, tree, parameters) orelse return;
-        const node = tree.node(found.node);
-        switch (found.kind) {
-            .declared_twice => return file.refuse(
-                .client_declared_twice,
-                position.span_of(node.start, node.end),
-                tree.text(found.node),
-            ),
-            .await_not_async => return file.refuse(
-                .client_await_not_async,
-                position.span_of(node.start, node.start + "await".len),
-                "",
-            ),
-        }
     }
 
     fn member_check(
@@ -1451,6 +1422,7 @@ const FileBuild = struct {
         var value_start: u32 = undefined;
         var value_end: u32 = undefined;
         var name: []const u8 = "_content";
+        var boolean = false;
         if (textarea) {
             const content = tokens.tags[first.target].content.?;
             value_start = content.start;
@@ -1462,6 +1434,7 @@ const FileBuild = struct {
             value_start = attribute.value_start;
             value_end = attribute.value_end;
             name = attribute.raw_name;
+            boolean = html.boolean_attribute(attribute.name);
         }
         var name_json: std.ArrayListUnmanaged(u8) = .{};
         try std.json.stringify(name, .{}, name_json.writer(arena));
@@ -1507,6 +1480,7 @@ const FileBuild = struct {
                 .file = file.file,
                 .offset = literal.offset_of(value_start),
                 .name_json = name_json.items,
+                .boolean = boolean,
                 .parts_json = json.items,
             };
             project.attribute_next += 1;
@@ -2105,8 +2079,8 @@ fn table_write_of(project: *Project) ![]const u8 {
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
         try writer.print(
-            "  {d}: {{\"n\":{s},\"p\":{s}}},\n",
-            .{ entry.id, entry.name_json, entry.parts_json },
+            "  {d}: {{\"n\":{s},\"b\":{},\"p\":{s}}},\n",
+            .{ entry.id, entry.name_json, entry.boolean, entry.parts_json },
         );
     }
     try writer.writeAll("}\nexport const scripts = {\n");
@@ -2437,73 +2411,92 @@ test "client_build: a handler awaits an operation; a signal in parentheses is wr
     try testing.expect(std.mem.indexOf(u8, table, "async function save()") != null);
 }
 
-test "client_build: what a module refuses before it runs, refused at its place" {
-    const Case = struct { source: []const u8, kind: Kind, at: []const u8, name: []const u8 };
+test "client_build: what a module refuses before it runs is refused at its piece" {
+    // A name declared twice and an `await` outside an async function
+    // were once found by a reading of the build's own (`early_error`).
+    // The build gives the whole client file to node's parser
+    // (`module_check`), which refuses these and every other such error:
+    // each input that reading was tested with, here.
+    const Case = struct { source: []const u8, at: []const u8 };
     const cases = [_]Case{
         .{
             .source = "const a = `<script type=\"kissly\">sig n = 1;\nawait go();</script>`;",
-            .kind = .client_await_not_async,
-            .at = "await go",
-            .name = "",
-        },
-        .{
-            .source = "const a = `<p></p><button onclick=\"xs.forEach(function (x) " ++
-                "{ await go(x); })\">x</button>`;",
-            .kind = .client_await_not_async,
-            .at = "await go",
-            .name = "",
-        },
-        .{
-            .source = "const a = `<p></p><button onclick=\"let operation = 1\">x</button>`;",
-            .kind = .client_declared_twice,
-            .at = "operation = 1",
-            .name = "operation",
+            .at = "sig n",
         },
         .{
             .source = "const a = `<script type=\"kissly\">sig n = 1;\n" ++
                 "const $kf = 1;</script>`;",
-            .kind = .client_declared_twice,
-            .at = "$kf = 1",
-            .name = "$kf",
+            .at = "sig n",
         },
         .{
             .source = "export const go = js(\"var url = 1; let url = 2;\", { url });\n",
-            .kind = .client_declared_twice,
-            .at = "url = 2",
-            .name = "url",
+            .at = "var url",
         },
         .{
             .source = "export const go = js(\"let url = 2;\", { url });\n",
-            .kind = .client_declared_twice,
-            .at = "url = 2",
-            .name = "url",
+            .at = "let url",
         },
         .{
             .source = "export const go = js(\"await go(url)\", { url });\n",
-            .kind = .client_await_not_async,
             .at = "await",
-            .name = "",
         },
     };
-    for (cases) |case| {
-        const file: File = .{ .path = "handlers/page.ts", .content = case.source };
-        const result = try test_build(&.{file}, &.{});
-        defer {
-            result.deinit();
-            testing.allocator.destroy(result);
-        }
+    for (cases) |case| try module_refused(case.source, case.at);
 
-        const at: u32 = @intCast(std.mem.indexOf(u8, case.source, case.at).?);
-        const found = for (result.list.errors_slice()) |found| {
-            if (found.kind == case.kind and found.span.start == at) break found;
-        } else {
-            std.debug.print("not refused as {s} at {d}: {s}\n", .{
-                @tagName(case.kind),
-                at,
-                case.source,
-            });
-            return error.TestNotRefused;
-        };
-        try testing.expectEqualStrings(case.name, found.name.slice());
+    const handlers = [_][]const u8{
+        "let a = 1; let a = 2;",
+        "const a = 1; var a;",
+        "var a; let a;",
+        "function a() {} let a;",
+        "class a {} const a = 1;",
+        "{ function f() {} function f() {} }",
+        "{ let a; { var a; } }",
+        "(function (a) { let a; })",
+        "(function (a, a) {})",
+        "((a, { b: a }) => a)",
+        "try {} catch (e) { let e; }",
+        "for (let i = 0; ;) { var i; }",
+        "for (const [k, k] of xs) {}",
+        "switch (x) { case 1: let a; break; case 2: let a; }",
+        "let operation = 1;",
+        "xs.forEach(function (x) { await go(x); })",
+        "(async function () { [1].map((x) => await x); })",
+        "(function () { for await (const x of xs) {} })",
+        "let await = 1;",
+        "(async function () { class A { static { await 1; } } })",
+    };
+    for (handlers) |code| {
+        const source = try std.fmt.allocPrint(
+            testing.allocator,
+            "const a = `<p></p><button onclick=\"{s}\">x</button>`;",
+            .{code},
+        );
+        defer testing.allocator.free(source);
+
+        try module_refused(source, code);
     }
+}
+
+/// The build of `source` alone is refused by node's parser, at the
+/// piece that begins at `at`.
+fn module_refused(source: []const u8, at: []const u8) !void {
+    const file: File = .{ .path = "handlers/page.ts", .content = source };
+    const result = try test_build(&.{file}, &.{});
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    const offset: u32 = @intCast(std.mem.indexOf(u8, source, at).?);
+    for (result.list.errors_slice()) |found| {
+        if (found.kind != .client_code_refused_by_browser) continue;
+        if (found.span.start != offset) continue;
+        try testing.expect(found.name.len > 0);
+        return;
+    }
+    std.debug.print("not refused by the parser at {d}: {s}\n", .{ offset, source });
+    for (result.list.errors_slice()) |found| {
+        std.debug.print("  {s} at {d}\n", .{ @tagName(found.kind), found.span.start });
+    }
+    return error.TestNotRefused;
 }

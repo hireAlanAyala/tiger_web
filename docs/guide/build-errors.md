@@ -24,31 +24,21 @@ The last line says how many errors there are, in how many files. The
 build shows the first 64 and counts the rest. Every kind is an error:
 the build has no warnings.
 
-## What the build does not catch in the browser's JavaScript
+## The browser's JavaScript: what the build catches and what it does not
 
 All of a project's client code (signals scripts, handlers, `{{ }}` and
 the code of `js`) is compiled into one JavaScript module. A browser
-refuses a module with an early error in it as a whole: then no code of
-any page runs. The build reads client code with a parser that accepts
-some of these errors. It refuses the two most often written, a name
-declared twice in one scope (`client_declared_twice`) and `await`
-outside an async function (`client_await_not_async`), but not the
-others, among them:
+refuses a module with an error of syntax in it as a whole: then no code
+of any page runs. So every build gives the whole module to node's
+parser, which is a browser's, and what it refuses is a build error at
+the handler, the `{{ }}`, the signals script or the `js` it is in, in
+the parser's own words (`client_code_refused_by_browser`): a name
+declared twice in one scope, `await` outside an async function, `yield`
+outside a generator, a regular expression that does not compile, what
+strict mode refuses (`delete` of a bare name, an octal literal, a
+reserved name as a variable).
 
-- `yield` outside a generator, `break` or `continue` with nowhere to
-  go, a label inside a label of the same name;
-- a regular expression the browser cannot compile, such as `/(/`;
-- what strict mode refuses: assigning to a call or a literal
-  (`f() = 1`), `delete` of a bare name, an octal literal (`010`), a
-  reserved name as a variable (`let`, `static`, `implements`);
-- `super` outside a method, `new.target` outside a function, two
-  `__proto__` in one object literal, a `#name` its class does not
-  declare.
-
-The browser's console names the error and its line in the client file,
-where a comment above each function gives the handler's file and line.
-
-Nor does the build catch what fails while the code runs: a name that
+The build does not catch what fails while the code runs: a name that
 is not defined, a call of what is not a function, a property of `null`
 or `undefined`, an error thrown, a loop that does not end. Those fail
 in the browser one handler or `{{ }}` at a time, and the console shows
@@ -2990,7 +2980,7 @@ error[client_binding_reads_no_signal]: a `{{ }}` that reads no signal
   |                    ^^^^^^^^^^^^^^ no `sig` or script's function is read here
   |
   = why: a `{{ }}` is worked out again when a signal it reads changes, and the build replaces it with a marker for the engine: one that reads no signal and no function of a signals script never changes, and braces meant for another program (a mail merge, a template shown as text) would be erased
-  = help: declare the signal (`sig name = ...;` in a `<script type="kissly">`); to show braces as text write `&#123;&#123;` and `&#125;&#125;`; or build the text in the handler
+  = help: declare the signal (`sig name = ...;` in a `<script type="kissly">`). For braces a browser is to show as text, write `&#123;&#123;` and `&#125;&#125;`. Braces another program must find as they are (a mail's merge tag) cannot be written that way: keep them in a string of their own with no tag in it, which the build leaves as it is, and join it to the markup (`${merge}` where `const merge = "{{first_name}}"`)
 ```
 
 ## `client_binding_text_moved`
@@ -3574,38 +3564,6 @@ error[client_js_code_two_ways]: the same code of `js` with other values
   = help: give both the same names, or write the two codes apart
 ```
 
-## `client_declared_twice`
-
-a name is declared twice in one scope.
-
-```
-error[client_declared_twice]: a name is declared twice in one scope
- --> src/notes.ts:2:47
-  |
-1 | export function render() {
-2 |   return `<button onclick="let total = 1; let total = 2; go(total)">x</button>`;
-  |                                               ^^^^^ `total` again
-  |
-  = why: the client file is one JavaScript module, and a browser refuses a module that declares a name twice with `let`, `const`, `class` or a block's function, or twice as a parameter: no page would run any of its code
-  = help: rename one of the two, or assign the first (`total = ...`) instead of declaring it again; a handler's code is the body of a function of `$ks`, `$kf`, `operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`
-```
-
-## `client_await_not_async`
-
-`await` outside an async function.
-
-```
-error[client_await_not_async]: `await` outside an async function
- --> src/notes.ts:2:16
-  |
-1 | export function render() {
-2 |   return `<p>{{await count()}}</p>`;
-  |                ^^^^^ not in an async function
-  |
-  = why: the client file is one JavaScript module, where `await` is only an operator of an async function and a browser refuses the module otherwise: no page would run any of its code. A handler may await (it is then an async function); a `{{ }}`, the top of a signals script and the code of `js` are not: they run to their end at once
-  = help: await in a handler, or in an `async function` of the signals script that a handler calls: `async function save() { await operation.save_note(id, data); }`
-```
-
 ## `client_code_refused_by_browser`
 
 client code a browser refuses to load.
@@ -3618,6 +3576,6 @@ error[client_code_refused_by_browser]: client code a browser refuses to load
 2 |   return `<button onclick="x = a ?? b || c">x</button>`;
   |                            ^^^^^ Unexpected token '||'
   |
-  = why: the client file is one JavaScript module, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets some of these errors through, so it gives the whole file to node's, which is a browser's
+  = why: the client file is one JavaScript module, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets many such errors through (a name declared twice, `await` outside an async function, an octal literal), so it gives the whole file to node's, which is a browser's
   = help: fix the code here; the words are the JavaScript parser's own
 ```

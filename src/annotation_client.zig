@@ -120,18 +120,17 @@ fn operations_of(
     files: []const FileRecord,
 ) ![]const client_build.Operation {
     var operations = std.ArrayList(client_build.Operation).init(arena);
-    // By pointer: `params` is a slice of the annotation's own names,
-    // which a copy of the annotation on the stack would not outlive.
-    for (annotations) |*ann| {
+    // `params` is the annotation's own list of names, in the scan's
+    // arena: it outlives any copy of the annotation.
+    for (annotations) |ann| {
         if (ann.phase != .translate) continue;
-        if (ann.route_match == null) continue;
-        const match = &ann.route_match.?;
+        const match = ann.route_match orelse continue;
         const method = try std.ascii.allocUpperString(arena, @tagName(match.method));
         try operations.append(.{
             .name = ann.operation,
             .method = method,
             .path = match.pattern,
-            .params = match.query_params.names[0..match.query_params.len],
+            .params = match.query_params,
             .live = ann.live,
             .read = !scanner.operation_may_write(annotations, files, ann.operation),
         });

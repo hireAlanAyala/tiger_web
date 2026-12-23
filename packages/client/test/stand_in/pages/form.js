@@ -58,3 +58,19 @@ export function renderEvents() {
 </body>
 </html>`
 }
+
+// A `{{ }}` straight in a table's body and in a select, as a page has them
+// when the element opens in one literal and the `{{ }}` is in another: the
+// build marks them, and the parser moves the table's text out.
+export function renderTable() {
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Table</title></head>
+<body>
+<script type="kissly">sig seen = "";</script>
+<table id="rows"><tbody><!--k:20-->first<!--/k--><tr><td>cell <!--k:20--><!--/k--></td></tr></tbody></table>
+<select id="pick"><!--k:20-->second<!--/k--><option>one <!--k:20--><!--/k--></option></select>
+<p id="fine"><!--k:20--><!--/k--></p>
+</body>
+</html>`
+}

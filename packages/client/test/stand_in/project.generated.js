@@ -25,6 +25,7 @@ export const routes = {
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
   get_events: {"method":"GET","path":"/events","params":[],"live":false,"read":true},
+  get_table: {"method":"GET","path":"/table","params":[],"live":false,"read":true},
 }
 export const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
@@ -99,11 +100,11 @@ export const texts = {
   20: function ($ks, $kf) { return ($ks.seen) },
 }
 export const attrs = {
-  0: {"n":"value","p":[0]},
-  1: {"n":"value","p":[4]},
-  10: {"n":"_content","p":[12]},
-  11: {"n":"disabled","p":[13]},
-  12: {"n":"href","p":["/n/",14,"/view"]},
+  0: {"n":"value","b":false,"p":[0]},
+  1: {"n":"value","b":false,"p":[4]},
+  10: {"n":"_content","b":false,"p":[12]},
+  11: {"n":"disabled","b":true,"p":[13]},
+  12: {"n":"href","b":false,"p":["/n/",14,"/view"]},
 }
 export const scripts = {
   "note,draft\n\n": function ($ks, $kf, operation) {

@@ -117,19 +117,24 @@ const RouteMatch = struct {
     pattern: []const u8,
     /// The `// match` comment, in its annotation's file.
     span: Span,
-    query_params: QueryParams = .{},
+    /// The `// query` names, at most `max_query_params`. The list and
+    /// each name are the scan's allocator's (an arena, in the build),
+    /// as `pattern` is: a copy of this struct, or of the annotation it
+    /// is in, holds the same list, and nothing here points into the
+    /// struct itself.
+    query_params: []const []const u8 = &.{},
 
     const max_query_params = diagnostic.query_params_max;
-    const QueryParams = struct {
-        names: [max_query_params][]const u8 = .{&.{}} ** max_query_params,
-        len: u8 = 0,
 
-        fn add(self: *QueryParams, name: []const u8) void {
-            assert(self.len < max_query_params);
-            self.names[self.len] = name;
-            self.len += 1;
-        }
-    };
+    /// One more `// query` name, which the match takes (`deinit`).
+    fn query_add(self: *RouteMatch, allocator: std.mem.Allocator, name: []const u8) !void {
+        assert(self.query_params.len < max_query_params);
+        const names = try allocator.alloc([]const u8, self.query_params.len + 1);
+        for (names[0..self.query_params.len], self.query_params) |*to, from| to.* = from;
+        names[self.query_params.len] = name;
+        allocator.free(self.query_params);
+        self.query_params = names;
+    }
 
     /// HTTP methods recognized in match directives. Superset of
     /// framework's http.Method — the scanner accepts PATCH even though
@@ -140,10 +145,9 @@ const RouteMatch = struct {
     /// Free the duped pattern. Single free site for the single dupe site.
     pub fn deinit(self: RouteMatch, allocator: std.mem.Allocator) void {
         allocator.free(self.pattern);
-        // query param names are duped too
-        for (self.query_params.names[0..self.query_params.len]) |name| {
-            allocator.free(name);
-        }
+        // query param names are duped too, and their list
+        for (self.query_params) |name| allocator.free(name);
+        allocator.free(self.query_params);
     }
 };
 
@@ -963,7 +967,11 @@ pub fn user_phase_name(phase: Phase) []const u8 {
 /// Maximum statuses one handler may return.
 const max_statuses = 16;
 
-/// Fixed-size set of status names, deduplicated.
+/// The status names read from one body, deduplicated: fixed room, on
+/// the reader's stack. Each name is a slice of the file's content. The
+/// set hands out no slice of its own array, which a copy of the set
+/// would not outlive: `get` gives one name, `owned` the list in memory
+/// the caller names.
 pub const StatusSet = struct {
     names: [max_statuses][]const u8 = .{&.{}} ** max_statuses,
     len: u8 = 0,
@@ -978,15 +986,23 @@ pub const StatusSet = struct {
         self.len += 1;
     }
 
-    pub fn slice(self: *const StatusSet) []const []const u8 {
-        return self.names[0..self.len];
+    pub fn get(self: *const StatusSet, index: usize) []const u8 {
+        assert(index < self.len);
+        return self.names[index];
+    }
+
+    /// The names as a list of the caller's, in `allocator`'s memory.
+    pub fn owned(self: *const StatusSet, allocator: std.mem.Allocator) ![]const []const u8 {
+        return allocator.dupe([]const u8, self.names[0..self.len]);
     }
 };
 
-/// Per-operation status extraction result.
+/// Per-operation status extraction result. `statuses` is a list in the
+/// scan's allocator (an arena, in the build), of names that are slices
+/// of the handler file's content, which the file records keep.
 pub const OperationStatuses = struct {
     operation: []const u8,
-    statuses: StatusSet,
+    statuses: []const []const u8,
 };
 
 /// Language-specific pattern for extracting status literals.
@@ -1520,7 +1536,9 @@ const Walk = struct {
             walk.refuse(.query_too_many, walk.comment_span(line), "");
             return;
         }
-        match.query_params.add(try walk.allocator.dupe(u8, name));
+        const owned = try walk.allocator.dupe(u8, name);
+        errdefer walk.allocator.free(owned);
+        try match.query_add(walk.allocator, owned);
     }
 
     /// Code under an annotation is its function, or is refused (the
@@ -2029,7 +2047,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // op_statuses collects handle statuses for the manifest only —
     // the exhaustiveness check uses local variables directly.
     var op_statuses = std.ArrayList(OperationStatuses).init(allocator);
-    defer op_statuses.deinit();
+    defer {
+        for (op_statuses.items) |operation| allocator.free(operation.statuses);
+        op_statuses.deinit();
+    }
 
     for (annotations.items) |ann| {
         if (ann.phase != .execute) continue;
@@ -2052,7 +2073,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // Bodyless handle — read-only, only status is ok.
                 var ss = StatusSet{};
                 ss.add("ok");
-                try op_statuses.append(.{ .operation = ann.operation, .statuses = ss });
+                try op_statuses.append(.{
+                    .operation = ann.operation,
+                    .statuses = try ss.owned(allocator),
+                });
                 continue;
             },
         };
@@ -2090,7 +2114,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
             },
         };
-        try op_statuses.append(.{ .operation = ann.operation, .statuses = handle_statuses });
+        try op_statuses.append(.{
+            .operation = ann.operation,
+            .statuses = try handle_statuses.owned(allocator),
+        });
 
         // Single-status handlers (just ok) don't need a switch in render —
         // there's only one outcome, so the render body handles it implicitly.
@@ -2125,7 +2152,8 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         );
 
         // Check: every handle status must be handled in render.
-        for (handle_statuses.slice()) |status| {
+        for (0..handle_statuses.len) |status_index| {
+            const status = handle_statuses.get(status_index);
             if (has_name(&render_statuses, status)) continue;
             diagnostics.add(diagnostic.make(
                 .render_status_missing,
@@ -3418,7 +3446,7 @@ fn route_trace_for(
         body,
         request_name,
         pattern_path_params(allocator, match.pattern),
-        match.query_params.names[0..match.query_params.len],
+        match.query_params,
     );
 }
 
@@ -3829,7 +3857,7 @@ fn extract_return_keys(
 }
 
 pub fn has_name(ss: *const StatusSet, name: []const u8) bool {
-    for (ss.slice()) |s| {
+    for (ss.names[0..ss.len]) |s| {
         if (std.mem.eql(u8, s, name)) return true;
     }
     return false;
@@ -4263,7 +4291,7 @@ pub fn statuses_collect(
     // Status is an enum(u8) numbered from 1.
     const statuses_max = std.math.maxInt(u8);
     for (op_statuses) |operation| {
-        for (operation.statuses.slice()) |name| {
+        for (operation.statuses) |name| {
             if (!snake_case_valid(name)) {
                 diagnostics.add(status_diagnostic(
                     .status_name_invalid,
@@ -4545,7 +4573,7 @@ pub fn manifest_text(
             });
             if (rm.query_params.len > 0) {
                 try w.writeAll(", \"query_params\": [");
-                for (rm.query_params.names[0..rm.query_params.len], 0..) |name, qi| {
+                for (rm.query_params, 0..) |name, qi| {
                     if (qi > 0) try w.writeAll(", ");
                     try w.print("\"{s}\"", .{name});
                 }
@@ -4594,7 +4622,7 @@ pub fn manifest_text(
             for (op_statuses) |os| {
                 if (std.mem.eql(u8, os.operation, ann.operation)) {
                     try w.writeAll(", \"statuses\": [");
-                    for (os.statuses.slice(), 0..) |s, j| {
+                    for (os.statuses, 0..) |s, j| {
                         if (j > 0) try w.writeAll(", ");
                         try w.print("\"{s}\"", .{s});
                     }
@@ -4737,7 +4765,7 @@ pub fn emit_routes_section(
         operation: []const u8,
         method: []const u8,
         pattern: []const u8,
-        query_params: RouteMatch.QueryParams,
+        query_params: []const []const u8,
     };
     var routes = std.ArrayList(RouteEntry).init(allocator);
     defer routes.deinit();
@@ -4805,7 +4833,7 @@ pub fn emit_routes_section(
         // As `zig fmt` writes a list: spaces inside the braces once
         // there are two elements. The committed file must pass both
         // the format check and the freshness check.
-        const names = route.query_params.names[0..route.query_params.len];
+        const names = route.query_params;
         if (names.len > 1) try w.writeAll(" ");
         for (names, 0..) |name, qi| {
             if (qi > 0) try w.writeAll(", ");

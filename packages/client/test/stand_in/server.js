@@ -394,6 +394,7 @@ function routesOf(db) {
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
     route('get_events', 'GET', '/events', { prefetch: () => ({}), render: form.renderEvents }),
+    route('get_table', 'GET', '/table', { prefetch: () => ({}), render: form.renderTable }),
   ]
 }
 

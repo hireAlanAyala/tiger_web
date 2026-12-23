@@ -134,7 +134,10 @@ export function render(ctx: RenderContext) {
 - **On `<body>`, the window's events are the window's**, as natively:
   `onload`, `onresize`, `onhashchange`, `onpopstate` and the rest of
   HTML's set for the body element are listened for on the window, and
-  `this` in them is the window. The handler is given the event
+  `this` in them is the window. Which events those are is asked of
+  the browser when the engine loads (the body element's `on<event>`
+  properties that set the window's handler), not kept as a list. The
+  handler is given the event
   (`window.onerror`'s five arguments are not), and `beforeunload`
   asks to stay by `event.preventDefault()`.
 - **An image's or a frame's `onload` and `onerror` always run.** One
@@ -276,7 +279,14 @@ from its `sig`.
   page until the first fill, and shows an error if that fails.
 - The browser fills every `{{ }}`; the server never runs the page's
   JavaScript.
-- A true-or-false attribute is present or absent, by HTML's own list.
+- A true-or-false attribute is present or absent, by HTML's own list,
+  which the build holds: it says so in the attribute's entry of the
+  table (`b`), and the engine keeps no list.
+- A `{{ }}` in text where a browser keeps no text (straight in a
+  table, a table's body or row, a select, the head) is refused by the
+  build when the element and the `{{ }}` are in one literal. When the
+  element opens in another literal only the document knows, and in
+  development the engine reports the `{{ }}` and the element.
 - For `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
   carries the signal's server value in the control, and the engine
   writes the property, never the attribute.
@@ -468,9 +478,12 @@ In the build's format (`build_diagnostic.zig`).
 12. **A `{{ }}` that reads no signal and no function of any signals
     script in the project.** It would show nothing, and it is most
     often braces meant for another program (a mail's merge tag, a
-    template shown as an example). Help: declare the signal, write the
-    braces as `&#123;&#123;` and `&#125;&#125;`, or build the text in
-    the handler. A `{{ }}` alone does not make a project the client's:
+    template shown as an example). Help: declare the signal; for braces
+    a browser shows as text, write `&#123;&#123;` and `&#125;&#125;`;
+    for braces another program must find as they are (a mail's merge
+    tag, where a character reference would break the tag), keep them
+    in a string of their own with no tag in it, which the build leaves
+    as it is, and join it to the markup. A `{{ }}` alone does not make a project the client's:
     only a signals script or a handler attribute in markup does, and a
     string with no tag in it (SQL, a command) is never either.
 13. **A tagged template that holds a piece.** Its tag function may do

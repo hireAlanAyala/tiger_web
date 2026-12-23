@@ -1716,7 +1716,8 @@ test "integration: extracted handle statuses match declared Status enum" {
         assert(has_name(&declared, "ok"));
 
         // Every declared status must be in the extracted set.
-        for (declared.slice()) |status| {
+        for (0..declared.len) |status_index| {
+            const status = declared.get(status_index);
             if (!has_name(&extracted, status)) {
                 std.debug.panic(
                     "handler {s}: declared status '{s}' not found by scanner extraction",
@@ -1726,7 +1727,8 @@ test "integration: extracted handle statuses match declared Status enum" {
         }
 
         // Every extracted status must be in the declared set.
-        for (extracted.slice()) |status| {
+        for (0..extracted.len) |status_index| {
+            const status = extracted.get(status_index);
             if (!has_name(&declared, status)) {
                 std.debug.panic(
                     "handler {s}: scanner extracted '{s}' but it's not in declared Status enum",
@@ -2386,16 +2388,12 @@ test "ts handle: a status returned as a bare string is extracted" {
 }
 
 test "statuses_collect: framework statuses first, the rest by name, each once" {
-    var a = StatusSet{};
-    a.add("ok");
-    a.add("not_found");
-    var b = StatusSet{};
-    b.add("archived");
-    b.add("not_found");
-    b.add("storage_error");
     const op_statuses = [_]OperationStatuses{
-        .{ .operation = "get_item", .statuses = a },
-        .{ .operation = "archive_item", .statuses = b },
+        .{ .operation = "get_item", .statuses = &.{ "ok", "not_found" } },
+        .{
+            .operation = "archive_item",
+            .statuses = &.{ "archived", "not_found", "storage_error" },
+        },
     };
     var diagnostics: Diagnostics = .{};
     var statuses = try statuses_collect(
@@ -2437,9 +2435,13 @@ test "statuses_collect: a status that cannot be an enum field is an error, at it
     var handle = test_annotation(.execute, "get_item");
     handle.span = Span.of(content, content[3..std.mem.indexOfScalar(u8, content, '\n').?]);
     handle.binding = .{ .function = test_function(content, 2) };
+    const read = try test_ts_statuses(content);
+    const read_owned = try read.owned(std.testing.allocator);
+    defer std.testing.allocator.free(read_owned);
+
     const op_statuses = [_]OperationStatuses{.{
         .operation = "get_item",
-        .statuses = try test_ts_statuses(content),
+        .statuses = read_owned,
     }};
     var diagnostics: Diagnostics = .{};
     var statuses = try statuses_collect(
@@ -2497,7 +2499,7 @@ test "statuses_collect: the status past the limit is an error, at its name" {
         annotations[index] = handle;
         op_statuses[index] = .{
             .operation = operation,
-            .statuses = try test_ts_statuses(content),
+            .statuses = try (try test_ts_statuses(content)).owned(allocator),
         };
     }
     var diagnostics: Diagnostics = .{};
@@ -2528,7 +2530,7 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
     list_items.route_match = .{
         .method = .get,
         .pattern = "/items",
-        .query_params = .{},
+        .query_params = &.{},
         .span = test_span,
     };
     var get_item = test_annotation(.translate, "get_item");
@@ -2536,7 +2538,7 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
     get_item.route_match = .{
         .method = .get,
         .pattern = "/items/:id",
-        .query_params = .{},
+        .query_params = &.{},
         .span = test_span,
     };
 

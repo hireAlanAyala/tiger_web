@@ -1072,31 +1072,21 @@ const guide_head =
     \\build shows the first 64 and counts the rest. Every kind is an error:
     \\the build has no warnings.
     \\
-    \\## What the build does not catch in the browser's JavaScript
+    \\## The browser's JavaScript: what the build catches and what it does not
     \\
     \\All of a project's client code (signals scripts, handlers, `{{ }}` and
     \\the code of `js`) is compiled into one JavaScript module. A browser
-    \\refuses a module with an early error in it as a whole: then no code of
-    \\any page runs. The build reads client code with a parser that accepts
-    \\some of these errors. It refuses the two most often written, a name
-    \\declared twice in one scope (`client_declared_twice`) and `await`
-    \\outside an async function (`client_await_not_async`), but not the
-    \\others, among them:
+    \\refuses a module with an error of syntax in it as a whole: then no code
+    \\of any page runs. So every build gives the whole module to node's
+    \\parser, which is a browser's, and what it refuses is a build error at
+    \\the handler, the `{{ }}`, the signals script or the `js` it is in, in
+    \\the parser's own words (`client_code_refused_by_browser`): a name
+    \\declared twice in one scope, `await` outside an async function, `yield`
+    \\outside a generator, a regular expression that does not compile, what
+    \\strict mode refuses (`delete` of a bare name, an octal literal, a
+    \\reserved name as a variable).
     \\
-    \\- `yield` outside a generator, `break` or `continue` with nowhere to
-    \\  go, a label inside a label of the same name;
-    \\- a regular expression the browser cannot compile, such as `/(/`;
-    \\- what strict mode refuses: assigning to a call or a literal
-    \\  (`f() = 1`), `delete` of a bare name, an octal literal (`010`), a
-    \\  reserved name as a variable (`let`, `static`, `implements`);
-    \\- `super` outside a method, `new.target` outside a function, two
-    \\  `__proto__` in one object literal, a `#name` its class does not
-    \\  declare.
-    \\
-    \\The browser's console names the error and its line in the client file,
-    \\where a comment above each function gives the handler's file and line.
-    \\
-    \\Nor does the build catch what fails while the code runs: a name that
+    \\The build does not catch what fails while the code runs: a name that
     \\is not defined, a call of what is not a function, a property of `null`
     \\or `undefined`, an error thrown, a loop that does not end. Those fail
     \\in the browser one handler or `{{ }}` at a time, and the console shows

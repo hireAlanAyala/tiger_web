@@ -422,9 +422,12 @@ pub const texts_pieces = .{
             "replaces it with a marker for the engine: one that reads no signal and no " ++
             "function of a signals script never changes, and braces meant for another " ++
             "program (a mail merge, a template shown as text) would be erased",
-        "declare the signal (`sig name = ...;` in a `<script type=\"kissly\">`); to show " ++
-            "braces as text write `&#123;&#123;` and `&#125;&#125;`; or build the text in " ++
-            "the handler",
+        "declare the signal (`sig name = ...;` in a `<script type=\"kissly\">`). For " ++
+            "braces a browser is to show as text, write `&#123;&#123;` and " ++
+            "`&#125;&#125;`. Braces another program must find as they are (a mail's " ++
+            "merge tag) cannot be written that way: keep them in a string of their own " ++
+            "with no tag in it, which the build leaves as it is, and join it to the " ++
+            "markup (`${merge}` where `const merge = \"{{first_name}}\"`)",
     ),
     .client_binding_text_moved = error_text(
         "a `{{ }}` in text where a browser keeps no text",
@@ -686,34 +689,14 @@ pub const texts_code = .{
             "parameters",
         "give both the same names, or write the two codes apart",
     ),
-    .client_declared_twice = error_text(
-        "a name is declared twice in one scope",
-        "`{name}` again",
-        "the client file is one JavaScript module, and a browser refuses a module that " ++
-            "declares a name twice with `let`, `const`, `class` or a block's function, or " ++
-            "twice as a parameter: no page would run any of its code",
-        "rename one of the two, or assign the first (`{name} = ...`) instead of declaring " ++
-            "it again; a handler's code is the body of a function of `$ks`, `$kf`, " ++
-            "`operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`",
-    ),
-    .client_await_not_async = error_text(
-        "`await` outside an async function",
-        "not in an async function",
-        "the client file is one JavaScript module, where `await` is only an operator of " ++
-            "an async function and a browser refuses the module otherwise: no page would " ++
-            "run any of its code. A handler may await (it is then an async function); a " ++
-            "`{{ }}`, the top of a " ++
-            "signals script and the code of `js` are not: they run to their end at once",
-        "await in a handler, or in an `async function` of the signals script that a " ++
-            "handler calls: `async function save() { await operation.save_note(id, data); }`",
-    ),
     .client_code_refused_by_browser = error_text(
         "client code a browser refuses to load",
         "{name}",
         "the client file is one JavaScript module, and a browser that finds one error " ++
             "of syntax in it runs none of it: no page would have a handler, a signal or " ++
-            "a `{{ }}`. The build reads client code with a parser that lets some of these " ++
-            "errors through, so it gives the whole file to node's, which is a browser's",
+            "a `{{ }}`. The build reads client code with a parser that lets many such errors " ++
+            "through (a name declared twice, `await` outside an async function, an octal " ++
+            "literal), so it gives the whole file to node's, which is a browser's",
         "fix the code here; the words are the JavaScript parser's own",
     ),
 };

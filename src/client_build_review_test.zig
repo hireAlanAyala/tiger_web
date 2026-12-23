@@ -232,6 +232,20 @@ test "review 3: a `{{ }}` that reads no signal of the project is refused, not er
 
     const copy = text.output.copies[0];
     try testing.expect(std.mem.indexOf(u8, copy, "&#123;&#123;first_name") != null);
+
+    // Braces for another program, which a character reference would
+    // break: in a string of their own with no tag, joined to the markup
+    // through a hole or with `+`. The build leaves the string as it is.
+    const merge = "export function render() {\n" ++
+        "  const merge = \"{{first_name}}\";\n" ++
+        "  return `" ++ signals ++ "<p>Hello ${merge}</p>` + \"{{last_name}}\";\n" ++
+        "}\n";
+    const merged = try built(merge);
+    defer build_done(merged);
+
+    const kept = merged.output.copies[0];
+    try testing.expect(std.mem.indexOf(u8, kept, "\"{{first_name}}\"") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "\"{{last_name}}\"") != null);
 }
 
 // ---------------------------------------------------------------------
