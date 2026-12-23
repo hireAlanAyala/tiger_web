@@ -401,6 +401,23 @@ and what a render that returns a plain string means are open. It
 helps the build: the argument of each method is the text to read, so
 it no longer has to take every string of a handler file for a page.
 
+**The owner on three open points (2026-12-22).** Whether a read
+called from the browser changes the address bar and what the back
+button does: "Maybe this is business logic?" Whether the query string
+is part of a page's identity: "same". So the engine does no navigation
+of its own: a link is the browser's (a new document, every signal
+anew), a read by `operation` puts its answer in place and touches no
+address, and a developer who wants the address to follow writes
+`history.pushState` in their own code. The address then leaves rule 0:
+a page that arrives is always for the document that asked. On whether
+the build rewrites the markup or only reads it: "Whatever we do needs
+to work for all future languages". That rules out a rewrite of each
+language's source and a tagged template (few languages have one). To
+test: the server, which is one program for every language, rewrites
+the rendered markup on its way out. There the bytes still tell the
+developer's `{{` from a visitor's (the encoder wrote that one as an
+entity), which the browser erases before the engine can look.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
