@@ -137,6 +137,14 @@ kind, `failure_record.kind_of`):
 | no log to record it in | waits for the restart, not counted | the same |
 | answered and refused | held | the run ends `operation_failed`, with `named` kept |
 
+While the log takes no writes, no run starts and nothing is submitted
+or resolved: a worker entry that cannot be written (an operation's
+entry 1 or 4, a dispatching handle's, an entry 3) does not take
+effect, its transaction rolled back, and a run that ends then has its
+end in memory only, so it is `"no_answer"` after the restart. Runs
+that named none are resolved before any operation is sent, so none
+waits behind one.
+
 So a worker's function runs at most once for a dispatch, and nothing
 the server does runs it again; what is sent again is the operation
 that records its end, a database change through prefetch and handle,
