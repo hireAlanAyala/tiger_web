@@ -2,8 +2,9 @@ name: site
 
 # kissly.dev is the folder site/out, which is not in the repository:
 # this workflow builds it from its sources (python3 site/build.py: the
-# home page in site/landing, the chapters in site/docs) and uploads it
-# to the Cloudflare Pages project kissly-docs, whose custom domain is
+# home page in site/landing, the chapters in site/docs, the reference
+# pages in docs/guide that are written from the code) and uploads it to
+# the Cloudflare Pages project kissly-docs, whose custom domain is
 # kissly.dev. The upload is a new deployment of the same project, so
 # the domain never moves and a failed run, in the build or the upload,
 # leaves the last deployment serving.
@@ -14,7 +15,8 @@ name: site
 #
 # The build needs no secret and costs nothing: a free Linux runner, and
 # two Python packages held to exact versions and hashes
-# (site/requirements.txt).
+# (site/requirements.txt). That the reference pages are what the code
+# writes is CI's check, not this workflow's (`ci -- scan`).
 #
 # The deploy needs the repository secret CLOUDFLARE_API_TOKEN (a
 # Cloudflare API token with Account > Cloudflare Pages > Edit) and the
@@ -27,10 +29,12 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'docs/guide/reference-*.md'
       - '.github/workflows/site.yml'
   pull_request:
     paths:
       - 'site/**'
+      - 'docs/guide/reference-*.md'
       - '.github/workflows/site.yml'
   workflow_dispatch:
 

@@ -3,12 +3,14 @@
   site/landing/*              -> out/            the home page, as it is
   site/docs/*.md, essays/,    -> out/docs/index.html, kissly-docs.md (the same
   snippets/, template.html       sections as Markdown) and llms.txt
+  docs/guide/reference-*.md   -> the Reference sections of the same page
 
 Run: python3 site/build.py, with the packages of site/requirements.txt
 (pip install --require-hashes -r site/requirements.txt). The same sources
 give the same bytes: nothing of the date, the machine or the order of a
 directory goes into a file. site/out is not committed; .github/workflows/
-site.yml builds it and deploys it.
+site.yml builds it and deploys it. The reference pages are written from the
+code by `./zig/zig build reference` and committed; CI checks they are fresh.
 A source that is missing (a section, a snippet) stops the build."""
 import html, os, re, shutil
 import markdown
@@ -16,6 +18,7 @@ import markdown
 SITE = os.path.dirname(os.path.abspath(__file__))
 HERE = os.path.join(SITE, "docs")
 LANDING = os.path.join(SITE, "landing")
+GUIDE = os.path.join(os.path.dirname(SITE), "docs", "guide")
 SITE_OUT = os.path.join(SITE, "out")
 OUT = os.path.join(SITE_OUT, "docs")
 
@@ -27,7 +30,9 @@ def write(path, text):
         f.write(text)
 GROUPS = [("Fast track", ['01-why-kissly.md', '02-operations.md', '03-constraints.md', '04-any-language.md', '05-a-bug-played-back.md', '06-fast-and-checked.md', '07-what-kissly-promises.md']),
           ("Deep dive", ['08-software-that-cant-fail.md', '09-testing.md', '10-workers.md', '11-crons.md', '12-limits.md', '13-dev-tools-and-the-cli.md', '14-credits.md']),
-          ("Essays", ['essays/determinism.md'])]
+          ("Essays", ['essays/determinism.md']),
+          # Written from the code, not by hand: see the top of this file.
+          ("Reference", [os.path.join(GUIDE, 'reference-cli.md'), os.path.join(GUIDE, 'reference-limits.md')])]
 SECTIONS = [f for _, fs in GROUPS for f in fs]
 
 mds = [read(os.path.join(HERE, f)).strip() + "\n" for f in SECTIONS]

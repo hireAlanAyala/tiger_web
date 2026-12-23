@@ -321,6 +321,10 @@ pub fn build(b: *std.Build) void {
             "build-errors",
             "Write docs/guide/build-errors.md and the build errors' golden file",
         ),
+        .reference = b.step(
+            "reference",
+            "Write docs/guide/reference-cli.md and reference-limits.md from the code",
+        ),
         .unit_test = b.step("unit-test", "Run unit tests"),
         .unit_test_build = b.step(
             "unit-test-build",
@@ -431,6 +435,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
     });
+
+    build_reference(
+        b,
+        .{ .reference = steps.reference },
+        .{
+            .target = target,
+            .optimize = optimize,
+            .stdx_module = stdx_module,
+            .build_options = main_options,
+        },
+    );
 
     // --- Test pipeline ---
     build_unit_tests(b, .{ .unit_test = steps.unit_test }, .{
@@ -1058,6 +1073,34 @@ fn build_build_errors(
     steps.build_errors.dependOn(&cmd.step);
 }
 
+/// The guide's reference pages, written from the code (`main` of
+/// `src/reference.zig`: the command line from the argument structs and
+/// their help, the limits from the table beside the constants).
+/// `ci -- scan` checks the pages are fresh.
+fn build_reference(
+    b: *std.Build,
+    steps: struct { reference: *std.Build.Step },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+    },
+) void {
+    const exe = b.addExecutable(.{
+        .name = "reference",
+        .root_source_file = b.path("src/reference.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    exe.root_module.addImport("stdx", options.stdx_module);
+    exe.root_module.addOptions("build_options", options.build_options);
+    const cmd = b.addRunArtifact(exe);
+    cmd.setCwd(b.path("."));
+    cmd.has_side_effects = true;
+    steps.reference.dependOn(&cmd.step);
+}
+
 /// Aggregate per-module unit tests, wired into the `unit-test` step.
 /// Three categories: pure (no system deps), libc-only (sockets etc.,
 /// Linux-only), libc+sqlite (storage/state-machine).
@@ -1094,6 +1137,8 @@ fn build_unit_tests(
         "src/annotation_binding_test.zig",
         "src/build_diagnostic.zig",
         "src/build_diagnostic_examples.zig",
+        "src/reference.zig",
+        "src/framework/limits.zig",
         "src/framework/supervisor.zig",
     });
 
@@ -1532,6 +1577,22 @@ fn build_ci(
         build_errors_freshness.setName("freshness check: build errors");
         build_errors_freshness.step.dependOn(&build_errors.step);
         step_ci.dependOn(&build_errors_freshness.step);
+
+        // The guide's reference pages, written from the argument
+        // structs, their help and the limits' table: the same rule.
+        const reference = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "reference" });
+        reference.setName("reference");
+        reference.has_side_effects = true;
+        const reference_freshness = b.addSystemCommand(&.{
+            "git",
+            "diff",
+            "--exit-code",
+            "docs/guide/reference-cli.md",
+            "docs/guide/reference-limits.md",
+        });
+        reference_freshness.setName("freshness check: reference pages");
+        reference_freshness.step.dependOn(&reference.step);
+        step_ci.dependOn(&reference_freshness.step);
     }
 
     if (default or mode == .@"test") {

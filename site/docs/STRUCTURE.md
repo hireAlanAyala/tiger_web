@@ -1,6 +1,6 @@
 # How the Kissly docs are split (internal, not built into the site)
 
-The docs have three families. `site/build.py`'s GROUPS list sets which page goes where.
+The docs have three families written by hand, and a fourth written from the code. `site/build.py`'s GROUPS list sets which page goes where.
 
 ## Fast track
 High level. Hooks the reader and gives them enough value to stay. Short pages, read in order, the why and a gist of the how.
@@ -16,8 +16,12 @@ Later: a page on what goes back to the user (live pages, sessions), under a less
 Beliefs and concepts that don't fit into the docs: the ideas behind Kissly, written out at length. Files live in essays/.
 Pages: Determinism (philosophy, not SDK detail).
 
+## Reference
+Looked up, not read: every command and flag, every limit. Nobody writes these pages. `./zig/zig build reference` writes them into `docs/guide/` from the code (the argument structs and their help, the limits' table beside the constants), CI fails when they are stale, and the site's build includes them.
+Pages: Every command and flag, Every limit.
+
 ## How the site is built
-`python3 site/build.py` builds the whole of `site/out`: the home page from `site/landing/` and the docs page from the chapters here. It needs the two packages of `site/requirements.txt`. `site/out` is not committed: the deploy (`.github/workflows/site.yml`) builds it on every push to main that changes a source, and a pull request builds it without deploying.
+`python3 site/build.py` builds the whole of `site/out`: the home page from `site/landing/`, the docs page from the chapters here, and the reference pages. It needs the two packages of `site/requirements.txt`. `site/out` is not committed: the deploy (`.github/workflows/site.yml`) builds it on every push to main that changes a source, and a pull request builds it without deploying.
 
 The code in the chapters and in `snippets/` is not compiled or run by anything: it shows SDKs that do not exist yet (Rust in the chapters, five languages in `snippets/`), and its TypeScript is not today's SDK either (`PrefetchCtx`, `req.param`). When a chapter shows code of an SDK that exists, take it from a file the tests build.
 

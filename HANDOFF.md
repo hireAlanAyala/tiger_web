@@ -85,7 +85,8 @@ older plans; where they differ from this order, this order holds.
 
 The site is the folder `site/out`, built by `python3 site/build.py` and
 not committed (since 2026-12-23): the deploy builds it. `site/landing/`
-and `site/docs/` hold the sources.
+and `site/docs/` hold the sources, with the reference pages in
+`docs/guide/` that `./zig/zig build reference` writes from the code.
 
 ## What was built (2026-12-12, all on `main`)
 

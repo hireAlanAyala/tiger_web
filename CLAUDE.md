@@ -138,6 +138,13 @@ node packages/client/test/model_test.js 12345 3000  # the arrival model from a s
 # scan — validate handler annotations against the database schema
 ./zig/zig build scan -- examples/ecommerce-ts/handlers/  # validate annotations
 #
+# reference — the guide's reference pages, written from the code
+./zig/zig build reference    # docs/guide/reference-cli.md (the argument structs and their help)
+                             # and reference-limits.md (framework/limits.zig); ci -- scan
+                             # fails when either is stale
+python3 site/build.py        # the whole of site/out (kissly.dev) from its sources; needs
+                             # site/requirements.txt; not committed, site.yml builds and deploys it
+#
 # gates — every gate a commit must pass; records the tree when all pass.
 # The pre-commit hook refuses a commit whose files are not that tree
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
@@ -145,7 +152,7 @@ node packages/client/test/model_test.js 12345 3000  # the arrival model from a s
 # refuses a changed file over tidy's 256 KiB blob limit. A failing
 # gate's output is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
 # check of both projects, tidy, scripts --help), ci -- scan (canonical
-# scan + freshness of generated/),
+# scan + freshness of generated/, of the build errors' page and of the reference pages),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
 # test-integration, test-project, test-client. What CI runs beyond them (npm
 # ci, the example's own build, the seeded fuzz run): the top of
@@ -457,6 +464,7 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
 | `src/framework/constants.zig` | Cross-module constants — pipeline_slots_max, max_connections, frame limits, timeouts (the worker timeouts' range in ms and ticks, from `protocol.zig`), the worker processes (`worker_processes_default`, 4; `worker_processes_max`; `worker_stop_grace_ticks`), and the streams' limits (`live_*`: places, the gap between renders, backoff, lifetime, heartbeat, the refusal's retry), each with its reasoning |
+| `src/framework/limits.zig` | The limits a developer can meet, as one table: each takes its value from its constant and says what it bounds and why in a sentence. The reference page of the limits is this table printed. A public number of `protocol.zig`, `constants.zig` or `http.zig` that is in neither it nor its list of the rest (`not_met`) does not compile |
 | `src/framework/flags.zig` | CLI argument parser — struct-driven `--key=value` parsing, ported from TigerBeetle's stdx/flags.zig |
 | `src/framework/message.zig` | `MessageType(Operation, body_max, handlers)` — the request as the pipeline carries it; a body's type is the one its native handler declares (the `BodyType` of the Context its bound render takes). Also `SessionAction` (none, sign in as a user, sign out), `Identity` (visitor, user, whether the visitor is new), `PipelineResponseType` |
 | `src/framework/handler.zig` | `HandlerContextType` (what a native handler's phases receive: `ctx.fw` holds identity, `now` and `random`), what an entry of the `handlers` table gives (`PrefetchType` from the bound prefetch's return type, `ContextType` from the bound render's first parameter, `handle_skipped`), and `ValidateHandlerType` (comptime check of an entry's four phases, each "the function under [phase] .op", run by dispatch for every native handler) |
@@ -486,6 +494,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | File | Role |
 |---|---|
 | `src/main.zig` | Entry point, GPA for init, CLI subcommands (start/trace/benchmark/schema/failures/replay), RunState event loop, admin socket, runtime log level filtering |
+| `src/server_arguments.zig` | The server's commands and flags: the structs `stdx.flags` parses, and the hand-written `--help`. Apart from `main.zig` so the reference page is written from them |
+| `src/cli_arguments.zig` | The same for the CLI (`cli.zig`): `new`, `build`, `dev`, their help, and the names of the server's commands it passes on |
 | `src/tiger_web.zig` | tiger-web public module root — re-export hub, vsr-style |
 | `src/app.zig` | The binding for any project: derives `Operation`, `Status`, `Message`, `Storage`, the route table, the workers' timeouts (`worker_timeout_ticks`), their failure operations and named operations (`worker_failures`, `worker_operations`, `is_submitted`, `has_workers`; a project with a worker needs `body_max` of at least 4,208), the crons (`crons`, `cron_intervals_ticks`, `is_cron`), the live operations (`is_live`; one with a Zig handler is refused at compile time) and handler dispatch from the project's generated names, and wires them to the framework's comptime interface. Knows no particular project |
 | `examples/ecommerce-zig/project.zig` | The shop: root of the reference app's project. Passes the scanner's generated names on, gives the shop's body limit and schema, and exports what the reference tests name (`message`, `sql`, `fuzz_messages`) |
@@ -601,6 +611,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `build_project.zig` | Builds one project's server. Imported by `build.zig` for every server build, and run as the build file on a user's machine by the CLI |
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
+| `src/reference.zig` | `zig build reference`: writes `docs/guide/reference-cli.md` (every command and flag, from the argument structs and the help as printed) and `docs/guide/reference-limits.md` (`framework/limits.zig`). When compiled it checks every flag is named in its program's help and the help names no flag that is not parsed. `ci -- scan` fails when a page is stale; `site/build.py` includes both in the website |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 
