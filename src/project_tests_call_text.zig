@@ -29,7 +29,8 @@ const replay_expect = project_tests.replay_expect;
 
 /// A handler whose status is decided by its body: `passed` for a score
 /// of 50 or more, `low` under it; told `throw`, its handle throws. It
-/// writes a row, so that a decoded answer shows a write.
+/// writes a row, so that a decoded answer shows a write, and keeps it
+/// (`keep: true`): either status is a refusal.
 const grade_item_source =
     \\import type {
     \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
@@ -49,10 +50,10 @@ const grade_item_source =
     \\// [handle] .grade_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  if (ctx.data.mode === "throw") throw new Error("grade_item: told to throw");
-    \\  const sql = "INSERT OR IGNORE INTO items (id, name) VALUES (?1, ?2)";
-    \\  db.execute(sql, "f".repeat(32), "graded");
-    \\  if (ctx.data.score >= 50) return "passed";
-    \\  return "low";
+    \\  const id = "f".repeat(32);
+    \\  db.execute("INSERT OR IGNORE INTO items (id, name) VALUES (?1, ?2)", id, "graded");
+    \\  if (ctx.data.score >= 50) return { status: "passed", keep: true };
+    \\  return { status: "low", keep: true };
     \\}
     \\
     \\// [render] .grade_item

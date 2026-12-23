@@ -22,7 +22,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute(
     "INSERT INTO collection_members (collection_id, product_id, removed) VALUES (?1, ?2, 0) ON CONFLICT(collection_id, product_id) DO UPDATE SET removed = 0",
     ctx.id, ctx.data.product_id,
-  );
+  ).expectRows(1);
   return "ok";
 }
 

@@ -1301,9 +1301,9 @@ test "sidecar: a violation fails its request, ends the others, the next process 
     h.connect_http();
     h.connect_http_b();
     const pid = h.io.client_peer_pid(h.sidecar.slot);
-    // A read on one trip, and a request on two, both waiting on the
-    // one process.
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    // A read on one trip (`GET /collections`, list_collections), and a
+    // request on two, both waiting on the one process.
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"q\":\"anything\"}");
     h.run_server_until(read_and_two_trips_pending);
 

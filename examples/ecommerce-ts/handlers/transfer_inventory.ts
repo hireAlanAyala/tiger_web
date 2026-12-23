@@ -39,11 +39,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute(
     "UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1",
     ctx.id, qty,
-  );
+  ).expectRows(1);
   db.execute(
     "UPDATE products SET inventory = inventory + ?2, version = version + 1 WHERE id = ?1",
     ctx.data.target_id, qty,
-  );
+  ).expectRows(1);
   return "ok";
 }
 

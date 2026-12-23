@@ -273,7 +273,8 @@ fn build_minimal_result(name: []const u8, _: []const u8) MinimalResult {
     var pos: usize = 0;
 
     if (std.mem.eql(u8, name, "handle_render")) {
-        // [status_len: u16 BE]["ok"][session: u8][write_count: u8][dispatch_count: u8][html]
+        // [status_len: u16 BE]["ok"][session: u8][keep: u8][write_count: u8]
+        // [dispatch_count: u8][html]
         std.mem.writeInt(u16, buf[pos..][0..2], 2, .big);
         pos += 2; // status_len
         buf[pos] = 'o';
@@ -282,6 +283,8 @@ fn build_minimal_result(name: []const u8, _: []const u8) MinimalResult {
         pos += 1;
         buf[pos] = 0;
         pos += 1; // session: none
+        buf[pos] = 0;
+        pos += 1; // keep: none
         buf[pos] = 0;
         pos += 1; // write_count = 0
         buf[pos] = 0;

@@ -1,5 +1,5 @@
 //! What the build says when it refuses a project: one format for every
-//! error and warning of the annotation scanner and its checks
+//! error of the annotation scanner and its checks
 //! (`annotation_scanner.zig`, `annotation_body_checks.zig`,
 //! `annotation_binding.zig`), modelled on Rust's compiler.
 //!
@@ -29,6 +29,9 @@
 //! Errors that are not about the developer's source (a usage mistake, a
 //! file that cannot be read, a damaged registry) are not kinds: the
 //! scanner prints them as one plain line.
+//!
+//! Every kind is an error: the build has no warnings, as Zig has none
+//! (owner, 2026-12-22, `docs/plans/audit-build-1.md`, "No warnings").
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -41,10 +44,6 @@ const protocol = @import("framework/protocol.zig");
 /// that a project with thousands of mistakes costs no more memory than
 /// one with one.
 pub const errors_max = 64;
-
-/// The most warnings a list keeps, in a list of their own so that a
-/// warning never pushes an error out.
-pub const warnings_max = 64;
 
 /// The most bytes of a diagnostic's one name (an operation, a status, a
 /// function, a module). Longer is cut and shown with `...`: a name is
@@ -127,13 +126,10 @@ pub const Diagnostic = struct {
     related: ?Related,
 };
 
-pub const Severity = enum { @"error", warning };
-
 /// What a kind says. `{name}` in the label or the help is the
 /// diagnostic's name. `related` labels the second place; empty for a
 /// kind that has none.
 pub const Text = struct {
-    severity: Severity,
     title: []const u8,
     label: []const u8,
     why: []const u8,
@@ -145,15 +141,12 @@ pub const name_placeholder = "{name}";
 
 const FilesBitSet = std.bit_set.ArrayBitSet(usize, files_max);
 
-/// The errors and warnings of one build, in the order they were found.
+/// The errors of one build, in the order they were found.
 pub const List = struct {
     errors: [errors_max]Diagnostic = undefined,
     errors_count: u32 = 0,
     /// Every error found, kept or not.
     errors_total: u32 = 0,
-    warnings: [warnings_max]Diagnostic = undefined,
-    warnings_count: u32 = 0,
-    warnings_total: u32 = 0,
     /// The files that have an error, kept or not. `stdx.BitSetType`
     /// holds at most 256; a scan holds up to `files_max` files.
     files_with_errors: FilesBitSet = FilesBitSet.initEmpty(),
@@ -164,33 +157,20 @@ pub const List = struct {
         // A kind whose words take a name is given one; any other, none.
         assert(text_uses_name(text) == (diagnostic.name.len > 0));
         if (diagnostic.related != null) assert(text.related.len > 0);
-        switch (text.severity) {
-            .@"error" => {
-                list.errors_total += 1;
-                list.files_with_errors.set(diagnostic.file);
-                if (list.errors_count == errors_max) return;
-                list.errors[list.errors_count] = diagnostic;
-                list.errors_count += 1;
-            },
-            .warning => {
-                list.warnings_total += 1;
-                if (list.warnings_count == warnings_max) return;
-                list.warnings[list.warnings_count] = diagnostic;
-                list.warnings_count += 1;
-            },
+        list.errors_total += 1;
+        list.files_with_errors.set(diagnostic.file);
+        if (list.errors_count < errors_max) {
+            list.errors[list.errors_count] = diagnostic;
+            list.errors_count += 1;
         }
         assert(list.errors_count <= list.errors_total);
-        assert(list.warnings_count <= list.warnings_total);
+        assert(list.errors_count <= errors_max);
     }
 
     /// The errors kept, in the order they were found (or sorted, after
     /// `write`).
     pub fn errors_slice(list: *const List) []const Diagnostic {
         return list.errors[0..list.errors_count];
-    }
-
-    pub fn warnings_slice(list: *const List) []const Diagnostic {
-        return list.warnings[0..list.warnings_count];
     }
 };
 
@@ -314,26 +294,14 @@ fn characters_count(text: []const u8) u32 {
 // Writing: the one function that renders a list
 // =====================================================================
 
-/// Sorts the list's diagnostics by path and then by place, and writes
-/// them: the warnings, then the errors, then the line that says the
-/// build stopped, if it did. `unreadable` is how many files the build
+/// Sorts the list's errors by path and then by place, and writes them,
+/// then the line that says the build stopped, if it did. `unreadable` is how many files the build
 /// could not read (each already said in a plain line): the build stops
 /// for them too, and the last line counts them. Nothing else of the
 /// build writes a diagnostic.
 pub fn write(writer: anytype, files: []const File, list: *List, unreadable: u32) !void {
     assert(files.len <= files_max);
-    sort(files, list.warnings[0..list.warnings_count]);
     sort(files, list.errors[0..list.errors_count]);
-    for (list.warnings_slice()) |*diagnostic| {
-        try diagnostic_write(writer, files, diagnostic);
-        try writer.writeAll("\n");
-    }
-    const warnings_unshown = list.warnings_total - list.warnings_count;
-    if (warnings_unshown > 0) {
-        try writer.print("warning: {d} more {s} not shown\n\n", .{
-            warnings_unshown, plural(warnings_unshown, "warning", "warnings"),
-        });
-    }
     for (list.errors_slice()) |*diagnostic| {
         try diagnostic_write(writer, files, diagnostic);
         try writer.writeAll("\n");
@@ -372,7 +340,7 @@ fn plural(count: u32, one: []const u8, many: []const u8) []const u8 {
 /// at one place keep the order they were found in. At most `errors_max`
 /// of them: an insertion sort.
 fn sort(files: []const File, diagnostics: []Diagnostic) void {
-    assert(diagnostics.len <= @max(errors_max, warnings_max));
+    assert(diagnostics.len <= errors_max);
     const Order = struct {
         fn less(context: []const File, a: Diagnostic, b: Diagnostic) bool {
             const order = std.mem.order(u8, context[a.file].path, context[b.file].path);
@@ -397,9 +365,7 @@ pub fn diagnostic_write(writer: anytype, files: []const File, diagnostic: *const
         gutter = @max(gutter, line_number_width(related_line));
     }
 
-    try writer.print("{s}[{s}]: {s}\n", .{
-        @tagName(text.severity), @tagName(diagnostic.kind), text.title,
-    });
+    try writer.print("error[{s}]: {s}\n", .{ @tagName(diagnostic.kind), text.title });
     try place_write(writer, gutter, file, diagnostic.span, text.label, diagnostic.name);
     if (diagnostic.related) |related| {
         try place_write(writer, gutter, files[related.file], related.span, text.related, .{});
@@ -658,6 +624,11 @@ pub const Kind = enum(u8) {
     cron_every_too_long,
     // Statuses.
     render_status_missing,
+    status_not_literal,
+    status_spelling,
+    write_before_refusal,
+    keep_without_write,
+    write_rows_unstated,
     status_name_invalid,
     statuses_too_many,
     // Dispatching a worker, and what a worker names.
@@ -693,6 +664,7 @@ pub const Kind = enum(u8) {
     // What a phase may be, and call.
     route_async,
     route_returns_body,
+    route_params_returned,
     handle_async,
     render_async,
     clock_read,
@@ -714,7 +686,7 @@ pub const Kind = enum(u8) {
     render_sql_not_select,
     handle_sql_not_write,
     sql_names_reserved_table,
-    sql_not_written_out,
+    sql_not_literal,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -791,7 +763,6 @@ const declare_function = "write an exported function on the first line under the
 
 fn error_text(title: []const u8, label: []const u8, why: []const u8, help: []const u8) Text {
     return .{
-        .severity = .@"error",
         .title = title,
         .label = label,
         .why = why,
@@ -990,16 +961,15 @@ const texts_route = .{
         "a parameter is read by its name (`req.params.order_id`), which is an identifier",
         "use letters, digits and `_`: `// match GET /orders/:order_id`",
     ),
-    .route_shared = Text{
-        .severity = .warning,
-        .title = "two routes match the same method and path",
-        .label = "matched by `.{name}` too",
-        .related = "the other route",
-        .why = "the server tries routes in turn, so each route's [route] must turn " ++
-            "down the requests that are the other's",
-        .help = "make each [route] return null for the other's requests (by a query " ++
+    .route_shared = related_text(
+        "two operations match the same method and path",
+        "matched by `.{name}` too",
+        "the other route",
+        "a method and a path are one operation: which of two a request is for " ++
+            "would be decided by the order their routes are tried in",
+        "make them one operation whose [route] reads the difference (a query " ++
             "parameter or the body), or give one of them another path",
-    },
+    ),
     .query_before_match = error_text(
         "a `// query` comes before its route's `// match`",
         "no `// match` above it",
@@ -1330,6 +1300,49 @@ const texts_status = .{
         "the build checks that every outcome of a handle has a page, branch by branch",
         "add a branch for it: `case \"{name}\":` or `if (ctx.status === \"{name}\")`",
     ),
+    .status_not_literal = error_text(
+        "a [handle] returns a status the build cannot read",
+        "not a status written out",
+        "an operation's statuses are collected from its handle's own returns, and its " ++
+            "render is checked against each, so every return writes its status out",
+        "return the status itself: `return \"sold_out\";`, " ++
+            "`return full ? \"sold_out\" : \"ok\";` or " ++
+            "`return { status: \"ok\", session: \"signOut\" };`",
+    ),
+    .status_spelling = error_text(
+        "a [handle] returns a status that is not lowercase letters, digits and `_`",
+        "not lowercase letters, digits and `_`",
+        "a status crosses to every language by its name, which each writes as an " ++
+            "identifier, and an empty status names none",
+        "write the status in lowercase letters, digits and `_`: `return \"sold_out\";`",
+    ),
+    .write_before_refusal = related_text(
+        "a [handle] refuses after it has written",
+        "a refusal after a write",
+        "the write it follows",
+        "a status that is not `ok` is a refusal, and a refusal changes nothing: the " ++
+            "server commits none of the writes and dispatches of an answer that refuses",
+        "decide before writing: move the check above the write; if the writes are " ++
+            "meant to stay, say so: `return { status: \"invalid_password\", keep: true };`",
+    ),
+    .keep_without_write = error_text(
+        "a [handle] returns `keep: true` that keeps nothing",
+        "nothing to keep",
+        "`keep: true` says that a refusal's writes stay, so it is written only on a " ++
+            "status that is not `ok` and that a write comes before",
+        "remove it: `return { status: \"invalid_password\" };`, or `return \"ok\";`",
+    ),
+    .write_rows_unstated = error_text(
+        "a write that can miss does not say how many rows it changes",
+        "how many rows?",
+        "an UPDATE, a DELETE and an upsert can change no row, or more than one; " ++
+            "the server compares the rows the write says with the rows SQLite changed, " ++
+            "and fails the operation, nothing saved, when they differ; " ++
+            "the count is a whole number written out, or \"any\"",
+        "say it after the call: `db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", " ++
+            "ctx.id).expectRows(1);`, or `.expectRows(\"any\")` for a write that may " ++
+            "rightly change any number",
+    ),
     .status_name_invalid = error_text(
         "a [handle] returns a status whose name is not snake_case",
         "`{name}` is not snake_case (at most " ++ operation_name_size_text ++ " characters)",
@@ -1554,6 +1567,15 @@ const texts_phase_code = .{
             "named otherwise is read by nothing",
         "return `{ id, data: { ... } }`: `req.body` is the request's own",
     ),
+    .route_params_returned = error_text(
+        "a [route] returns `params`",
+        "`params` is read by nothing",
+        "a route passes on an id and `data`, and nothing else: path and query parameters " ++
+            "reach only `route`, as `req.params`, so a later phase is given what it needs " ++
+            "in `data`",
+        "pass what a later phase needs in `data`: " ++
+            "`return { id: req.params.id, data: { tab: req.params.tab } };`",
+    ),
     .handle_async = error_text(
         "a [handle] is async",
         "async",
@@ -1696,17 +1718,16 @@ const texts_sql = .{
             "framework's, and the server refuses a handler's SQL that names one",
         "give the table another name",
     ),
-    .sql_not_written_out = Text{
-        .severity = .warning,
-        .title = "a phase runs SQL that is not written out",
-        .label = "runs SQL the build cannot read",
-        .related = "",
-        .why = "the build checks a phase's SQL by reading its string literals, and finds none " ++
-            "here, so this SQL is run unchecked",
-        .help = "write the SQL as a string literal where it is run: " ++
-            "`db.query(\"SELECT ... WHERE id = ?1\", ctx.id)`, " ++
-            "`db.execute(\"UPDATE ... WHERE id = ?1\", ctx.id)`",
-    },
+    .sql_not_literal = error_text(
+        "SQL is not written out where it is run",
+        "not written out here",
+        "the build checks a phase's SQL against the schema, and the server runs a " ++
+            "prefetch's queries itself, only by reading the SQL at the call; a constant, " ++
+            "strings joined with `+` or a template with `${}` hide it from both",
+        "write the SQL at the call, as one string, in backticks when it spans lines; " ++
+            "a value is a parameter: " ++
+            "`db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id)`",
+    ),
 };
 
 // =====================================================================
@@ -1738,11 +1759,6 @@ pub fn annotation_operation(content: []const u8, annotation: ?Span) []const u8 {
 pub fn expect_errors(files: []const File, list: *const List, expected: []const Expected) !void {
     assert(@import("builtin").is_test);
     try expect_diagnostics(files, list.errors_slice(), list.errors_total, expected);
-}
-
-pub fn expect_warnings(files: []const File, list: *const List, expected: []const Expected) !void {
-    assert(@import("builtin").is_test);
-    try expect_diagnostics(files, list.warnings_slice(), list.warnings_total, expected);
 }
 
 fn expect_diagnostics(
@@ -1972,18 +1988,14 @@ test "list: the 65th error is counted, not kept, and the summary says so" {
             .annotation = null,
         }));
     }
-    list.add(make(.sql_not_written_out, 0, .{ .start = 0, .end = 1 }, .{
-        .annotation = null,
-    }));
     try std.testing.expectEqual(@as(u32, errors_max), list.errors_count);
     try std.testing.expectEqual(@as(u32, errors_max + 1), list.errors_total);
-    try std.testing.expectEqual(@as(u32, 1), list.warnings_count);
 
     var output = std.ArrayList(u8).init(std.testing.allocator);
     defer output.deinit();
 
     try write(output.writer(), &files, &list, 0);
-    try std.testing.expect(std.mem.startsWith(u8, output.items, "warning[sql_not_written_out]"));
+    try std.testing.expect(std.mem.startsWith(u8, output.items, "error[templates_too_deep]"));
     try std.testing.expect(std.mem.endsWith(
         u8,
         output.items,

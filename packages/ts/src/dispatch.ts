@@ -26,9 +26,9 @@ import {
   isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
 } from "./synchronous.ts";
 import {
-  declarationsEncode, handleAnswerEncode, operationContextRead, prefetchedRead,
+  declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
   routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, writeRecord,
-  type SessionAnswer, type Write,
+  type SessionAnswer, Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
 import {
@@ -465,11 +465,11 @@ for (let i = 0; i < 256; i++) _hexTable[i] = i.toString(16).padStart(2, "0");
 // The writes of the handle that is running. Both ways of writing check
 // the limits at the call (answer.ts, writeRecord).
 const _writes: Write[] = [];
-function ctxWrite(decl: [string, ...unknown[]]): void {
-  writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
+function ctxWrite(decl: [string, ...unknown[]]): Write {
+  return writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
 }
-function dbExecute(sql: string, ...params: unknown[]): void {
-  writeRecord(_writes, "db.execute", dbExecute, sql, params);
+function dbExecute(sql: string, ...params: unknown[]): Write {
+  return writeRecord(_writes, "db.execute", dbExecute, sql, params);
 }
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};
@@ -650,7 +650,6 @@ function prefetchResult(
     operation: matchedOp,
     id: idHex,
     data: JSON.parse(bodyJsonText),
-    ...(routeResult.params || {}),
     // The operation's, whatever `route` returned: the server runs the
     // queries declared here with them, and gives `handle` the same.
     now: context.now,
@@ -961,6 +960,7 @@ function handleRender(
 
   let status = "ok";
   let session: SessionAnswer = { kind: "none" };
+  let keep = false;
   // Null: a request's handle the project skipped, which writes nothing
   // and answers "ok". Any other kind's is a function (`registryCheck`).
   const handle = entry.handle;
@@ -987,6 +987,7 @@ function handleRender(
       // Only a request has a browser to sign in or out: `render` is
       // true for a request alone.
       session = sessionRead(opName, r as Record<string, unknown>, render);
+      keep = keepRead(opName, r as Record<string, unknown>, status);
     }
   }
   const t2 = _budgetProfileEnabled ? performance.now() : 0;
@@ -1024,7 +1025,8 @@ function handleRender(
 
   // Build RESULT directly into pre-allocated buffer.
   // Layout: [tag:1][request_id:8 BE][flag:1][status_len:2 BE][status][session:1]
-  //   [user:16, sign in only][write_count:1][writes...][dispatch_count:1][dispatches...][html]
+  //   [user:16, sign in only][keep:1][write_count:1][writes...][dispatch_count:1]
+  //   [dispatches...][html]
   // Dispatch: [name_len:1][name][args_len:2 BE][args], args := [id:16 LE][body JSON]
   // A page that does not fit what the writes and dispatches leave
   // throws: the request fails, and none of its writes is applied.
@@ -1032,7 +1034,7 @@ function handleRender(
   _resultDv.setBigUint64(1, requestId, false);
   _resultBuf[9] = 0x00; // success flag
   const rpos = handleAnswerEncode(
-    _resultBuf, _resultDv, 10, opName, status, session, _writes, scope.dispatches,
+    _resultBuf, _resultDv, 10, opName, status, session, keep, _writes, scope.dispatches,
     html,
   );
 

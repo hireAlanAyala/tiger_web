@@ -21,8 +21,8 @@ so, once for each mistake, sorted by file and place:
 - `= help:` what to write instead.
 
 The last line says how many errors there are, in how many files. The
-build shows the first 64 and counts the rest. A warning does not stop
-the build.
+build shows the first 64 and counts the rest. Every kind is an error:
+the build has no warnings.
 
 Each section below is one kind, with an example as the build prints it.
 
@@ -441,10 +441,10 @@ error[route_parameter_name_invalid]: a route parameter's name has a character th
 
 ## `route_shared`
 
-A warning: two routes match the same method and path.
+two operations match the same method and path.
 
 ```
-warning[route_shared]: two routes match the same method and path
+error[route_shared]: two operations match the same method and path
  --> src/search.ts:2:1
   |
 1 | // [route] .search_orders
@@ -457,8 +457,8 @@ warning[route_shared]: two routes match the same method and path
   | ^^^^^^^^^^^^^^^^^^^^ the other route
   |
   = in: [route] .search_orders
-  = why: the server tries routes in turn, so each route's [route] must turn down the requests that are the other's
-  = help: make each [route] return null for the other's requests (by a query parameter or the body), or give one of them another path
+  = why: a method and a path are one operation: which of two a request is for would be decided by the order their routes are tried in
+  = help: make them one operation whose [route] reads the difference (a query parameter or the body), or give one of them another path
 ```
 
 ## `query_before_match`
@@ -1182,6 +1182,96 @@ error[render_status_missing]: a [render] does not show a status its [handle] ret
   = help: add a branch for it: `case "sold_out":` or `if (ctx.status === "sold_out")`
 ```
 
+## `status_not_literal`
+
+a [handle] returns a status the build cannot read.
+
+```
+error[status_not_literal]: a [handle] returns a status the build cannot read
+ --> src/orders.ts:4:10
+  |
+3 |   const status = pick(ctx.prefetched.stock);
+4 |   return status;
+  |          ^^^^^^ not a status written out
+  |
+  = in: [handle] .place_order
+  = why: an operation's statuses are collected from its handle's own returns, and its render is checked against each, so every return writes its status out
+  = help: return the status itself: `return "sold_out";`, `return full ? "sold_out" : "ok";` or `return { status: "ok", session: "signOut" };`
+```
+
+## `status_spelling`
+
+a [handle] returns a status that is not lowercase letters, digits and `_`.
+
+```
+error[status_spelling]: a [handle] returns a status that is not lowercase letters, digits and `_`
+ --> src/orders.ts:3:37
+  |
+2 | export function handle(ctx, db) {
+3 |   if (!ctx.prefetched.stock) return "sold-out";
+  |                                     ^^^^^^^^^^ not lowercase letters, digits and `_`
+  |
+  = in: [handle] .place_order
+  = why: a status crosses to every language by its name, which each writes as an identifier, and an empty status names none
+  = help: write the status in lowercase letters, digits and `_`: `return "sold_out";`
+```
+
+## `write_before_refusal`
+
+a [handle] refuses after it has written.
+
+```
+error[write_before_refusal]: a [handle] refuses after it has written
+ --> src/orders.ts:4:30
+  |
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id).expectRows(1);
+4 |   if (!ctx.data.paid) return "unpaid";
+  |                              ^^^^^^^^ a refusal after a write
+ --> src/orders.ts:3:3
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id).expectRows(1);
+  |   ^^^^^^^^^^ the write it follows
+  |
+  = in: [handle] .place_order
+  = why: a status that is not `ok` is a refusal, and a refusal changes nothing: the server commits none of the writes and dispatches of an answer that refuses
+  = help: decide before writing: move the check above the write; if the writes are meant to stay, say so: `return { status: "invalid_password", keep: true };`
+```
+
+## `keep_without_write`
+
+a [handle] returns `keep: true` that keeps nothing.
+
+```
+error[keep_without_write]: a [handle] returns `keep: true` that keeps nothing
+ --> src/orders.ts:3:50
+  |
+2 | export function handle(ctx, db) {
+3 |   if (!ctx.data.paid) return { status: "unpaid", keep: true };
+  |                                                  ^^^^ nothing to keep
+  |
+  = in: [handle] .place_order
+  = why: `keep: true` says that a refusal's writes stay, so it is written only on a status that is not `ok` and that a write comes before
+  = help: remove it: `return { status: "invalid_password" };`, or `return "ok";`
+```
+
+## `write_rows_unstated`
+
+a write that can miss does not say how many rows it changes.
+
+```
+error[write_rows_unstated]: a write that can miss does not say how many rows it changes
+ --> src/orders.ts:3:3
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
+  |   ^^^^^^^^^^ how many rows?
+  |
+  = in: [handle] .pay_order
+  = why: an UPDATE, a DELETE and an upsert can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed, and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
+  = help: say it after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
+```
+
 ## `status_name_invalid`
 
 a [handle] returns a status whose name is not snake_case.
@@ -1191,8 +1281,8 @@ error[status_name_invalid]: a [handle] returns a status whose name is not snake_
  --> src/orders.ts:3:11
   |
 2 | export function handle(ctx, db) {
-3 |   return "SoldOut";
-  |           ^^^^^^^ `SoldOut` is not snake_case (at most 255 characters)
+3 |   return "1st_try";
+  |           ^^^^^^^ `1st_try` is not snake_case (at most 255 characters)
   |
   = in: [handle] .place_order
   = why: a status crosses to every language by its name, which each writes as an identifier
@@ -1696,6 +1786,23 @@ error[route_returns_body]: a [route] returns `body`
   = help: return `{ id, data: { ... } }`: `req.body` is the request's own
 ```
 
+## `route_params_returned`
+
+a [route] returns `params`.
+
+```
+error[route_params_returned]: a [route] returns `params`
+ --> src/orders.ts:3:31
+  |
+2 | export function route(req) {
+3 |   return { id: req.params.id, params: { tab: req.params.tab } };
+  |                               ^^^^^^ `params` is read by nothing
+  |
+  = in: [route] .get_order
+  = why: a route passes on an id and `data`, and nothing else: path and query parameters reach only `route`, as `req.params`, so a later phase is given what it needs in `data`
+  = help: pass what a later phase needs in `data`: `return { id: req.params.id, data: { tab: req.params.tab } };`
+```
+
 ## `handle_async`
 
 a [handle] is async.
@@ -2029,19 +2136,19 @@ error[sql_names_reserved_table]: SQL names a table whose name begins with `tiger
   = help: give the table another name
 ```
 
-## `sql_not_written_out`
+## `sql_not_literal`
 
-A warning: a phase runs SQL that is not written out.
+SQL is not written out where it is run.
 
 ```
-warning[sql_not_written_out]: a phase runs SQL that is not written out
- --> src/orders.ts:3:3
+error[sql_not_literal]: SQL is not written out where it is run
+ --> src/orders.ts:3:14
   |
 2 | export function handle(ctx, db) {
 3 |   db.execute(statements.paid, ctx.id);
-  |   ^^^^^^^^^^^ runs SQL the build cannot read
+  |              ^^^^^^^^^^^^^^^ not written out here
   |
   = in: [handle] .place_order
-  = why: the build checks a phase's SQL by reading its string literals, and finds none here, so this SQL is run unchecked
-  = help: write the SQL as a string literal where it is run: `db.query("SELECT ... WHERE id = ?1", ctx.id)`, `db.execute("UPDATE ... WHERE id = ?1", ctx.id)`
+  = why: the build checks a phase's SQL against the schema, and the server runs a prefetch's queries itself, only by reading the SQL at the call; a constant, strings joined with `+` or a template with `${}` hide it from both
+  = help: write the SQL at the call, as one string, in backticks when it spans lines; a value is a parameter: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id)`
 ```

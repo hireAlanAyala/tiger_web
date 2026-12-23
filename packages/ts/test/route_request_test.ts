@@ -202,11 +202,14 @@ assertEq(routedBody({ data: { b: 2 } }), { b: 2 }, "route data");
     }
     return "";
   };
-  // The three it reads, together and alone.
-  assertEq(refusal({ id: uuid_a, data: { a: 1 }, params: { tab: "x" } }), "", "id, data, params");
+  // The two it reads, together and alone.
+  assertEq(refusal({ id: uuid_a, data: { a: 1 } }), "", "id and data");
   assertEq(refusal({ id: uuid_a }), "", "id alone");
   assertEq(refusal({ data: {} }), "", "data alone");
-  assertEq(refusal({ params: {} }), "", "params alone");
+  // `params`, deleted: a route passes on its id and data, nothing else.
+  assertEq(refusal({ id: uuid_a, params: { tab: "x" } }),
+    "[route] .get_thing: route returned `params`, which nothing reads: a route returns " +
+    "`id`, `data`", "params refused");
   assertEq(refusal({}), "", "none");
   // `body`, the key's old name: told that a route returns `data`.
   assertEq(refusal({ id: uuid_a, body: { a: 1 } }),
@@ -215,7 +218,7 @@ assertEq(routedBody({ data: { b: 2 } }), { b: 2 }, "route data");
   // A misspelling: the key, and the keys that are read.
   assertEq(refusal({ id: uuid_a, Data: { a: 1 } }),
     "[route] .get_thing: route returned `Data`, which nothing reads: a route returns " +
-    "`id`, `data`, `params`", "Data refused, naming the keys read");
+    "`id`, `data`", "Data refused, naming the keys read");
   // `data` is an object, or left out: anything else is refused.
   assertEq(refusal({ data: undefined }), "", "data left out as undefined");
   assertEq(refusal({ data: Object.create(null) }), "", "data with no prototype");

@@ -31,7 +31,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // [handle] .purge_login_codes
 export function handle(ctx: HandleContext, db: WriteDb): string {
   for (const code of ctx.prefetched.expired) {
-    db.execute("DELETE FROM login_codes WHERE email = ?1", code.email);
+    db.execute("DELETE FROM login_codes WHERE email = ?1", code.email).expectRows(1);
   }
   return "ok";
 }

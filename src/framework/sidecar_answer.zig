@@ -130,7 +130,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// the answer carried) or out, or none. Written into the
             /// response's cookie after the commit (`commit_render_sidecar`).
             handle_session: App.SessionAction = .none,
+            /// The handle said a refusal's writes and dispatches are
+            /// kept (`keep: true`; protocol 17). Never with `ok`.
+            handle_keep: bool = false,
+            /// The answer was refused because it refuses, writes or
+            /// dispatches and does not keep them: the cause its record
+            /// gives (`Failures.refused_cause`).
+            handle_refused_unkept: bool = false,
             handle_write_count: u8 = 0,
+            /// Where the rows each write expects begin: `write_count`
+            /// of `protocol.rows_expectation_size`, before the writes.
+            handle_rows_offset: u32 = 0,
             handle_dispatch_count: u8 = 0,
             body_len: u16 = 0,
 
@@ -149,6 +159,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 assert(handle_answer_max <= std.math.maxInt(u32));
             }
 
+            pub fn handle_rows(self: *const Slot) []const u8 {
+                const size = @import("protocol.zig").rows_expectation_size;
+                const len = @as(u32, self.handle_write_count) * size;
+                assert(self.handle_rows_offset + len <= self.handle_len);
+                return self.handle_buf[self.handle_rows_offset..][0..len];
+            }
             pub fn handle_writes(self: *const Slot) []const u8 {
                 assert(self.handle_writes_offset + self.handle_writes_len <= self.handle_len);
                 return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
@@ -397,7 +413,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                         "sidecar: handle RESULT refused: {d} bytes " ++
                         "do not hold a status, session and write count", .{ reference, data.len }),
                     // Logged where it was read.
-                    error.Session => {},
+                    error.Session, error.Keep => {},
                 }
                 return .violation;
             };
@@ -441,27 +457,55 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return .failed;
                 }
             }
-            return null;
+            return refusal_unkept(slot, reference);
+        }
+
+        /// A status that is not `ok` is a refusal, and a refusal changes
+        /// nothing: an answer that refuses with writes or dispatches it
+        /// does not keep (`keep: true`) fails, none of them applied.
+        /// The build refuses the handle that can answer it
+        /// (`write_before_refusal`); this is the check behind it, for a
+        /// handle the build could not read the same way. Not a
+        /// violation: the SDK sends what the handle returned.
+        fn refusal_unkept(slot: *Slot, reference: u128) ?Refusal {
+            assert(!slot.handle_refused_unkept);
+            if (slot.handle_keep) assert(slot.handle_status != .ok);
+            if (slot.handle_status == .ok or slot.handle_keep) return null;
+            const write_count = slot.handle_write_count;
+            const dispatch_count = slot.handle_dispatch_count;
+            if (write_count == 0 and dispatch_count == 0) return null;
+            log.mark.warn("ref={x:0>32}: sidecar: .{s} refused with {s} after {d} writes and " ++
+                "{d} dispatches, and does not keep them. Failed: a refusal changes nothing; " ++
+                "return `keep: true` beside the status to keep them.", .{
+                reference,
+                @tagName(slot.operation),
+                @tagName(slot.handle_status),
+                write_count,
+                dispatch_count,
+            });
+            slot.handle_refused_unkept = true;
+            return .failed;
         }
 
         /// Parse the fixed-prefix header of a combined RESULT into the
         /// slot: status, session, write count. Returns the byte offset
         /// past the header. `error.Short` when the frame is cut short;
         /// `error.Session` (logged here) when its session part is not
-        /// one a handle may answer.
+        /// one a handle may answer; `error.Keep` (logged here) when its
+        /// keep byte is neither 0 nor 1, or keeps the writes of `ok`.
         fn parse_combined_header_into_slot(
             slot: *Slot,
             data: []const u8,
             reference: u128,
-        ) error{ Short, Session }!u32 {
+        ) error{ Short, Session, Keep }!u32 {
             const protocol = @import("protocol.zig");
             if (data.len < protocol.handle_result_min_size) return error.Short;
 
             var pos: u32 = 0;
             const status_len = std.mem.readInt(u16, data[pos..][0..2], .big);
             pos += 2;
-            // +3 for session, write_count, dispatch_count.
-            if (pos + status_len + 3 > data.len) return error.Short;
+            // +4 for session, keep, write_count, dispatch_count.
+            if (pos + status_len + 4 > data.len) return error.Short;
             assert(pos + status_len <= data.len);
 
             const status_slice = data[pos..][0..status_len];
@@ -476,9 +520,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
 
             pos = try parse_session_into_slot(slot, data, pos, reference);
 
-            // The write count, then (read by the dispatches section)
-            // the dispatch count.
-            if (pos + 2 > data.len) return error.Short;
+            // The keep byte, the write count, then (read by the
+            // dispatches section) the dispatch count.
+            if (pos + 3 > data.len) return error.Short;
+            if (data[pos] > 1 or (data[pos] == 1 and slot.handle_status == .ok)) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered " ++
+                    "keep byte {d} with status {s}", .{
+                    reference,
+                    @tagName(slot.operation),
+                    data[pos],
+                    @tagName(slot.handle_status),
+                });
+                return error.Keep;
+            }
+            slot.handle_keep = data[pos] == 1;
+            pos += 1;
             slot.handle_write_count = data[pos];
             pos += 1;
             assert(pos <= data.len);
@@ -569,7 +625,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return null;
             }
 
-            var pos: u32 = start;
+            var pos = rows_section_read(slot, answer, start, reference) orelse return null;
+            const writes_start = pos;
             for (0..count) |index| {
                 pos = write_end(answer, pos) catch |err| {
                     switch (err) {
@@ -604,9 +661,100 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 };
             }
             assert(pos <= answer.len);
-            slot.handle_writes_offset = start;
-            slot.handle_writes_len = pos - start;
+            slot.handle_writes_offset = writes_start;
+            slot.handle_writes_len = pos - writes_start;
             return pos;
+        }
+
+        /// The rows each write expects (`protocol.RowsKind`), from
+        /// `start`: record where they are and return the offset past
+        /// them, or null (with a warning) when they are cut short, a
+        /// kind is none of them, or a count stands beside a kind that
+        /// takes none.
+        fn rows_section_read(slot: *Slot, answer: []const u8, start: u32, reference: u128) ?u32 {
+            const protocol = @import("protocol.zig");
+            const count = slot.handle_write_count;
+            assert(count <= protocol.writes_max);
+            assert(start <= answer.len);
+            const size = @as(u32, count) * protocol.rows_expectation_size;
+            if (start + size > answer.len) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the rows of " ++
+                    ".{s}'s {d} writes are cut short", .{
+                    reference,
+                    @tagName(slot.operation),
+                    count,
+                });
+                return null;
+            }
+            for (0..count) |index| {
+                const at = start + index * protocol.rows_expectation_size;
+                const kind = std.meta.intToEnum(protocol.RowsKind, answer[at]) catch null;
+                const rows = std.mem.readInt(u32, answer[at + 1 ..][0..4], .big);
+                const valid = if (kind) |known| known == .exactly or rows == 0 else false;
+                if (!valid) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: write {d} " ++
+                        "of .{s} expects rows of kind {d}, count {d}", .{
+                        reference,
+                        index + 1,
+                        @tagName(slot.operation),
+                        answer[at],
+                        rows,
+                    });
+                    return null;
+                }
+            }
+            slot.handle_rows_offset = start;
+            return start + size;
+        }
+
+        /// Run the writes of a parsed answer on `write_view`, each
+        /// held to the rows it expects. False when one failed, SQLite's
+        /// refusal or a count of rows other than the one expected
+        /// (`storage.write_failure` says which): the caller rolls the
+        /// transaction back.
+        pub fn writes_execute(write_view: anytype, slot: *const Slot, reference: u128) bool {
+            const protocol = @import("protocol.zig");
+            assert(reference != 0);
+            const data = slot.handle_writes();
+            const rows = slot.handle_rows();
+            const write_count = slot.handle_write_count;
+            // Pair: `parse_writes_section_into_slot` refused an answer
+            // over these limits or with a write cut short.
+            assert(write_count <= protocol.writes_max);
+            assert(data.len <= @import("wal.zig").body_max);
+            if (write_count > 0) assert(data.len > 0);
+            var dpos: usize = 0;
+            for (0..write_count) |index| {
+                const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
+                dpos += 2;
+                assert(sql_len > 0);
+                assert(sql_len <= protocol.sql_max);
+                const sql = data[dpos..][0..sql_len];
+                dpos += sql_len;
+                const param_count = data[dpos];
+                dpos += 1;
+                const params_start = dpos;
+                dpos = protocol.skip_params(data, dpos, param_count).?;
+                const params = data[params_start..dpos];
+                const expectation = rows[index * protocol.rows_expectation_size ..];
+                const kind: protocol.RowsKind = @enumFromInt(expectation[0]);
+                const expected: ?u32 = switch (kind) {
+                    .exactly => std.mem.readInt(u32, expectation[1..5], .big),
+                    .unstated, .any => null,
+                };
+                if (!write_view.execute_raw(sql, params, param_count, expected)) {
+                    log.mark.warn("ref={x:0>32}: handler write failed: {s} " ++
+                        "(params={d}). The request is rolled back. Check table names, " ++
+                        "column types, constraints and the rows the write expects.", .{
+                        reference,
+                        write_view.storage.write_failure(),
+                        param_count,
+                    });
+                    return false;
+                }
+            }
+            assert(dpos == data.len);
+            return true;
         }
 
         /// The offset past the write at `start`:

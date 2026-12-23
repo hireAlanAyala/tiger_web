@@ -142,13 +142,37 @@ writes at a time, from reading its rows to saving its writes, so no
 other write lands in between.
 
 What it cannot see: what its own writes do (`db.execute` runs after the
-handler returns, and returns nothing to it), rows its `prefetch` did not
+handler returns, and tells it nothing), rows its `prefetch` did not
 read, and anything after the save. A rule about the row a write leaves
 behind is a `CHECK`.
+
+What it says instead: how many rows each write changes. An `UPDATE`, a
+`DELETE` and an `INSERT ... ON CONFLICT` can change none, or more than
+one, so each ends with `.expectRows(1)` (any whole number), or
+`.expectRows("any")` for one that may rightly change any number; the
+build refuses one that does not (`write_rows_unstated`). The server
+compares SQLite's count of the rows the statement changed, in the
+transaction (rows a trigger changes are not counted; an upsert that
+updates counts its row): a difference fails the operation, nothing of it
+saved, and the failure's record names the write, the count it said and
+the count it found.
+
+The SQL of a write, as of a query, is written out at the call: one
+string, or one template with no `${...}`, its values in parameters
+(`?1`). A constant, strings joined with `+` or a template with `${...}`
+is refused (`sql_not_literal`). SQL in double quotes is also checked
+against the schema.
 
 Use a status, not an assertion, for anything a user can cause: an
 assertion gives them the failure page, which says trying again will not
 help.
+
+Decide before you write. A status other than `"ok"` is a refusal, and a
+refusal saves nothing: the build refuses a handle that can return one
+after a `db.execute`, a `ctx.write` or a `worker.` call
+(`write_before_refusal`). When the writes are meant to stay (a failed
+sign-in that counts the attempt), say so on that return:
+`return { status: "invalid_password", keep: true };`.
 
 ## A write that depends on the current value: write it relative
 
@@ -159,7 +183,7 @@ Write the change, not the result you computed:
 db.execute(
   "UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1",
   ctx.id, qty,
-);
+).expectRows(1);
 ```
 
 rather than `SET inventory = ?2` with `source.inventory - qty`. Today

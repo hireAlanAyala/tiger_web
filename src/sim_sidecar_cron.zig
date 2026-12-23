@@ -278,9 +278,10 @@ test "cron: a run waits for a free slot, and takes none while it waits" {
     h.connect_http();
     h.connect_http_b();
     purge_due_within(&h, 50);
-    // Two reads hold both slots, unanswered: neither takes the turn.
-    h.io.inject_get(TestHarness.http_slot, "/products");
-    h.io.inject_get(TestHarness.http_slot_b, "/products");
+    // Two reads on one trip hold both slots, unanswered: neither takes
+    // the turn.
+    h.io.inject_get(TestHarness.http_slot, "/collections");
+    h.io.inject_get(TestHarness.http_slot_b, "/collections");
     h.run_server_until(sidecar_harness.two_slots_handle_pending);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
     h.run_server_until(purge_due);
@@ -356,7 +357,8 @@ test "cron: a run does not disturb a request on another slot" {
     h.connect_sidecar();
     h.connect_http();
     purge_due_within(&h, 50);
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    // A read on one trip, unanswered.
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     h.run_server_until(one_slot_handle_pending);
     // The cron starts beside the read, and fails.
     h.sidecar.cron_operation = purge;

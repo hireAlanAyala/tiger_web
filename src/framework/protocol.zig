@@ -560,7 +560,15 @@ pub const CallTag = enum(u8) {
 /// gone, and function 6 is `submitted_prefetch`, the first trip of an
 /// operation a worker's end submits (`sidecar_dispatch.zig`); a stopped
 /// run's process answers with nothing.
-pub const protocol_version: u16 = 16;
+/// Version 17 is the keep byte: a handle answer says, after its
+/// session, whether a refusal's writes and dispatches are kept
+/// (`keep: true`). One that refuses with writes or dispatches and does
+/// not keep them is failed, nothing of it applied (`sidecar_answer.zig`).
+/// Version 18 is the rows a write expects: after the write count, each
+/// write's `RowsKind` and count (`rows_expectation_size`), which the
+/// server compares with SQLite's count of the rows the statement
+/// changed (`.expectRows`).
+pub const protocol_version: u16 = 18;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -2397,19 +2405,36 @@ pub const SessionByte = enum(u8) {
 
 pub const session_user_size = 16;
 
+/// What a write of a handle answer says of the rows it changes
+/// (`.expectRows`), checked against SQLite's count of the rows the
+/// statement changed, in the transaction (`storage.zig`,
+/// `WriteView.execute_raw`). Its count is zero but for `exactly`; any
+/// other byte, or a count beside another kind, breaks the protocol.
+pub const RowsKind = enum(u8) {
+    /// Nothing said: a plain INSERT makes its row or fails.
+    unstated = 0,
+    exactly = 1,
+    /// Any number, none included: said, and not checked.
+    any = 2,
+};
+
+/// A write's kind and count, before the writes (`RowsKind`).
+pub const rows_expectation_size = 1 + 4;
+
 // Handle RESULT payload layout:
 //   [status_len: u16 BE][status_str][session: u8]
 //   [user: 16 LE, when the session byte names one (`names_user`)]
-//   [write_count: u8][writes...]
+//   [keep: u8, 0 or 1][write_count: u8]
+//   [rows: write_count x (kind: u8 `RowsKind`, rows: u32 BE)][writes...]
 // Each write: [sql_len: u16 BE][sql][param_count: u8][params...]
 // Pin with comptime: offsets are fixed relative to start of result data.
 pub const handle_result_status_offset = 0; // u16 BE status_len at byte 0
-// status_len(2) + session(1) + write_count(1) + dispatch_count(1)
-// minimum (empty status, no session change).
-pub const handle_result_min_size = 2 + 1 + 1 + 1;
+// status_len(2) + session(1) + keep(1) + write_count(1) +
+// dispatch_count(1) minimum (empty status, no session change).
+pub const handle_result_min_size = 2 + 1 + 1 + 1 + 1;
 
 comptime {
-    assert(handle_result_min_size == 5);
+    assert(handle_result_min_size == 6);
 }
 
 // =====================================================================

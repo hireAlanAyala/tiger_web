@@ -187,21 +187,27 @@ test "1-RT: rerouted to an operation that renders → 200 in two round trips" {
     h.connect_http();
     h.sidecar.route_decline = .reroute;
 
-    // GET /products is list_products or search_products; only the
-    // handlers' `route` functions can tell.
-    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    // The server guesses list_collections from GET /collections (one
+    // trip: it runs that query ahead); only the handlers' `route`
+    // functions can tell, and the simulated sidecar's names
+    // list_products, a read that renders.
+    assert(App.prefetch_specs[@intFromEnum(App.Operation.list_collections)] != null);
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
+    // The second CALL carried no route: it was already run.
+    try std.testing.expect(h.sidecar.route_seen == null);
 
     // Without a reroute the same request is one round trip.
     h.sidecar.route_decline = .never;
     h.prepare_next_request();
-    h.io.inject_get(TestHarness.http_slot, "/products?q=widget");
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const resp_next = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp_next.expect_ok();
     try std.testing.expectEqual(@as(u32, 3), h.sidecar.calls_processed);
+    try std.testing.expect(h.sidecar.route_seen != null);
 }
 
 test "sidecar: rerouting a CALL that carried no route is refused → failed" {
@@ -409,12 +415,14 @@ test "ids: a request with no id in its path carries the zero id" {
     const created = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u128, 0), created.id);
 
+    // A read on one trip (list_collections), whose CALL carries its
+    // route section.
     h.prepare_next_request();
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
     const listed = h.sidecar.route_seen orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("/products", listed.path());
+    try std.testing.expectEqualStrings("/collections", listed.path());
     try std.testing.expectEqual(@as(u128, 0), listed.id);
 }
 
@@ -620,20 +628,24 @@ test "2-RT: declarations whose keys are not one whole key per query are refused"
 }
 
 test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
-    // `GET /products?q=` with 4,000 characters: the server guesses
-    // list_products (one trip), its `route` declines, and search's
-    // accepts. Its declarations are about 4,160 bytes: refused before
-    // the limit (4,113), run now. The body {"query":q} is 4,012 bytes,
-    // under the default body limit (4,096), and under this project's.
+    // `GET /products?q=` with 4,000 characters: list_products takes two
+    // trips (the build does not follow a query's parameter from
+    // `route`), so the server sends a route_prefetch CALL, answered
+    // with the search's body and declarations. Its declarations are
+    // 4,184 bytes (the query of 165 bytes, its parameter of 4,000, the
+    // key "products"), under `protocol.declarations_max`. The body
+    // {"query":q} is 4,012 bytes, under the default body limit (4,096),
+    // and under this project's.
+    comptime assert(4_184 <= protocol.declarations_max);
     comptime assert(4_012 <= http.body_max);
     comptime assert(4_012 <= App.body_max);
+    assert(App.prefetch_specs[@intFromEnum(App.Operation.list_products)] == null);
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
 
     h.connect_sidecar();
     h.connect_http();
-    h.sidecar.route_decline = .reroute;
     h.sidecar.route_search = true;
 
     const prefix = "/products?q=";
@@ -645,8 +657,11 @@ test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") != null);
+    // The route_prefetch CALL, then handle_render with the search's
+    // one row set and no route section.
     try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
     try std.testing.expectEqual(@as(?u8, 1), h.sidecar.row_sets_seen);
+    try std.testing.expect(h.sidecar.route_seen == null);
 }
 
 /// A JSON object of `len` bytes: `{"id":"..."}` and spaces.

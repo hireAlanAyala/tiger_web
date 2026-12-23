@@ -57,7 +57,6 @@ pub const Operation = enum(u16) {
             .list_collections,
             .get_order,
             .list_orders,
-            .search_products,
             .page_load_dashboard,
             .request_login_code,
             .verify_login_code,
@@ -75,6 +74,7 @@ pub const Operation = enum(u16) {
             .create_order,
             .complete_order,
             .cancel_order,
+            .search_products,
             .charge_payment,
             .process_image,
             .send_order_email,
@@ -184,7 +184,6 @@ pub fn routes(comptime Route: type) []const Route {
         .{ .operation = .list_products, .method = .get, .pattern = "/products", .query_params = &.{ "q", "cursor" } },
         .{ .operation = .logout, .method = .post, .pattern = "/logout", .query_params = &.{} },
         .{ .operation = .page_load_login, .method = .get, .pattern = "/login", .query_params = &.{} },
-        .{ .operation = .search_products, .method = .get, .pattern = "/products", .query_params = &.{"q"} },
         .{ .operation = .page_load_dashboard, .method = .get, .pattern = "/", .query_params = &.{} },
     };
 }
@@ -215,7 +214,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [30]?PrefetchSpec {
         null, // .list_orders — native
         null, // .complete_order — native
         null, // .cancel_order — native
-        null, // .search_products — native
+        .{ .queries = &.{} }, // .search_products — no prefetch
         null, // .page_load_dashboard — native
         null, // .request_login_code — native
         null, // .verify_login_code — native
@@ -557,12 +556,6 @@ pub const handlers = struct {
         pub const handle = @import("../handlers/cancel_order.zig").handle;
         pub const render = @import("../handlers/cancel_order.zig").render;
     };
-    pub const search_products = struct {
-        pub const route = @import("../handlers/search_products.zig").route;
-        pub const prefetch = @import("../handlers/search_products.zig").prefetch;
-        pub const handle = @import("../handlers/search_products.zig").handle;
-        pub const render = @import("../handlers/search_products.zig").render;
-    };
     pub const page_load_dashboard = struct {
         pub const route = @import("../handlers/page_load_dashboard.zig").route;
         pub const prefetch = @import("../handlers/page_load_dashboard.zig").prefetch;
@@ -599,4 +592,4 @@ pub const handlers = struct {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x507089714e1d93350b3a9173f1fa1861;
+pub const build_digest: u128 = 0xa04a8bf373f77ee67ce1ca005dd818e0;

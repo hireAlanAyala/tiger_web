@@ -1637,7 +1637,6 @@ const FuzzAction = enum {
     cancel_order,
     get_order,
     list_orders,
-    search_products,
     page_load_dashboard,
     toggle_faults,
 };
@@ -1699,7 +1698,6 @@ const Fuzzer = struct {
             .cancel_order => self.step_cancel_order(prng, io, server),
             .get_order => self.step_get_order(prng, io, server),
             .list_orders => self.step_list_orders(prng, io, server),
-            .search_products => self.step_search_products(prng, io, server),
             .page_load_dashboard => self.step_page_load_dashboard(prng, io, server),
             .toggle_faults => self.step_toggle_faults(prng, io, storage),
         }
@@ -1765,6 +1763,8 @@ const Fuzzer = struct {
     }
 
     fn step_list_products(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
+        // A listing as often as a search (`?q=`): one operation serves both.
+        if (prng.boolean()) return self.step_list_products_search(prng, io, server);
         self.ensure_connected(io, server);
         const client = self.pick_connected(prng);
         const path = switch (prng.int_inclusive(u8, 3)) {
@@ -1784,7 +1784,7 @@ const Fuzzer = struct {
         clear_and_reconnect(io, server, client);
     }
 
-    fn step_search_products(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
+    fn step_list_products_search(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
         self.ensure_connected(io, server);
         const client = self.pick_connected(prng);
         const queries = [_][]const u8{ "widget", "shirt", "a", "test", "pro" };
@@ -2429,7 +2429,7 @@ const test_uuid_p1 = "11111111111111111111111111111111";
 const test_uuid_c1 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const test_uuid_c_missing = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
-test "search_products — empty database returns no matches" {
+test "list_products ?q= — empty database returns no matches" {
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");
@@ -2460,9 +2460,11 @@ test "search_products — empty database returns no matches" {
     const resp = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
     try resp.expect_ok();
+    // A search's page, not a listing's ("No products").
+    try std.testing.expect(body_contains(resp.body, "No results"));
 }
 
-test "search_products — finds matching product by name" {
+test "list_products ?q= — finds matching product by name" {
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));
     var storage = try App.Storage.init(":memory:");

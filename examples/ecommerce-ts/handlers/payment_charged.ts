@@ -22,6 +22,6 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!order) return "not_found";
   if (order.payment_status !== "charging" && order.payment_status !== "unknown") return "ignored";
   db.execute("UPDATE orders SET payment_status = 'paid', charge_id = ?2 WHERE id = ?1",
-    ctx.id, ctx.data.charge_id);
+    ctx.id, ctx.data.charge_id).expectRows(1);
   return "ok";
 }

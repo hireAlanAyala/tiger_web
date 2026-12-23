@@ -307,7 +307,6 @@ const TestWalk = struct {
     fn expect_none(walk: *const TestWalk) !void {
         try std.testing.expectEqual(@as(u32, 0), walk.errors);
         try build_diagnostic.expect_errors(&walk.files, &walk.diagnostics, &.{});
-        try build_diagnostic.expect_warnings(&walk.files, &walk.diagnostics, &.{});
     }
 };
 
@@ -346,7 +345,6 @@ fn test_walk_refused(
     defer result.deinit();
 
     try build_diagnostic.expect_errors(&result.files, &result.diagnostics, &.{expected});
-    try build_diagnostic.expect_warnings(&result.files, &result.diagnostics, &.{});
     try std.testing.expectEqual(@as(u32, 1), result.errors);
     try std.testing.expectEqualStrings(name, result.diagnostics.errors_slice()[0].name.slice());
     // A refused annotation is registered all the same, so that its
@@ -1000,7 +998,6 @@ fn test_phases_expect(files: []const File, cases: []const TestPhases) !void {
         for (case.said, 0..) |said, index| expected_buffer[index] = said.expected;
         const expected = expected_buffer[0..case.said.len];
         try build_diagnostic.expect_errors(files, &diagnostics, expected);
-        try build_diagnostic.expect_warnings(files, &diagnostics, &.{});
         for (case.said, diagnostics.errors_slice()) |said, found| {
             try std.testing.expectEqualStrings(said.name, found.name.slice());
         }

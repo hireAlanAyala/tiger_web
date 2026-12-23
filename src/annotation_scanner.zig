@@ -83,6 +83,7 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
+const handle_checks = @import("annotation_handle_checks.zig");
 const Binding = annotation_binding.Binding;
 
 // What the build says of a project it refuses: one diagnostic per
@@ -1099,9 +1100,9 @@ pub const zig_adapter = LanguageAdapter{
 };
 
 /// TypeScript adapter.
-/// handle: `return "not_found"` or `status: "not_found"` → "not_found"
-///   A handle returns its status as a bare string or as an object with
-///   a `status` field; the runtime accepts both.
+/// handle: its own returns, each a literal status: `return "not_found"`,
+///   `return { status: "not_found" }`, or a conditional of them, read as
+///   statements (`annotation_handle_checks.zig`), not by patterns.
 /// render: `case "not_found":` or `=== "not_found"` → status names
 ///
 /// `!==` is deliberately excluded. `if (status !== "ok")` is a catch-all
@@ -1112,10 +1113,8 @@ pub const zig_adapter = LanguageAdapter{
 pub const ts_adapter = LanguageAdapter{
     .extensions = &.{ ".ts", ".js" },
     .comment_prefix = "//",
-    .handle_patterns = &.{
-        .{ .prefix = "status: \"", .terminators = "\"" },
-        .{ .prefix = "return \"", .terminators = "\"" },
-    },
+    // Read as statements, not by patterns (`annotation_handle_checks.zig`).
+    .handle_patterns = &.{},
     .render_patterns = &.{
         .{ .prefix = "case \"", .terminators = "\"" },
         .{ .prefix = "=== \"", .terminators = "\"" },
@@ -1138,7 +1137,9 @@ comptime {
     for (adapters) |a| {
         assert(a.extensions.len > 0);
         assert(a.comment_prefix.len > 0);
-        assert(a.handle_patterns.len > 0);
+        // A sidecar's handle is read as statements
+        // (`annotation_handle_checks.zig`), a native one by patterns.
+        assert((a.runtime == .native) == (a.handle_patterns.len > 0));
         assert(a.render_patterns.len > 0);
         // Runtime is enum-typed (`Runtime`); the type system enforces
         // that it's a valid variant. No length check needed.
@@ -1168,7 +1169,6 @@ pub fn find_adapter(path: []const u8) ?LanguageAdapter {
 
 // Aliases for tests.
 pub const zig_status_patterns = zig_adapter.handle_patterns;
-pub const ts_status_patterns = ts_adapter.handle_patterns;
 
 /// Extract status literals from a function body: the bound function's
 /// (`Annotation.binding`), as for every other check of a phase's body.
@@ -1740,8 +1740,8 @@ pub fn duplicate_check(diagnostics: *Diagnostics, annotations: []const Annotatio
 
 /// What the walk's annotations may not be, across files and
 /// operations, once every file is read: a phase written twice, an
-/// operation in two languages, a route two operations share (a
-/// warning), each operation's phases against its kind, what each worker
+/// operation in two languages, a method and path two operations share,
+/// each operation's phases against its kind, what each worker
 /// names, and the crons. Returns what the workers name (`targets`).
 /// Each refused is added to `diagnostics`.
 pub fn operations_check(
@@ -1781,11 +1781,13 @@ pub fn operations_check(
         }
     }
 
-    // Check for shared route patterns — two operations claiming the same URL.
-    // This is valid when handlers disambiguate by query params or body content
-    // (e.g., GET /products: list_products vs search_products based on ?q=).
-    // Runtime assertion in translate() catches true duplicates (two handlers
-    // both claiming the same request). Warn here so developers are aware.
+    // Two operations on one method and path: refused. One method and
+    // path is one operation, whose `route` reads what tells requests
+    // apart (a query parameter, the body). Two patterns that differ can
+    // still both match a request (`/products/new`, `/products/:id`):
+    // the server's guess, the sidecar's reroute and, in a Zig project,
+    // `handler_route`'s assertion under `constants.verify` stay for
+    // those.
     for (annotations, 0..) |a, i| {
         const a_match = a.route_match orelse continue;
         for (annotations[i + 1 ..]) |b| {
@@ -2045,10 +2047,34 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
         } else unreachable;
 
-        const handle_statuses = extract_statuses_from_handle(
-            function.body.text(content),
-            adapter.handle_patterns,
-        );
+        // A sidecar's handle is read as statements: its own returns,
+        // each a literal status (`annotation_handle_checks.zig`). A Zig
+        // handle's status is its enum's, which its compiler checks.
+        const handle_statuses = switch (adapter.runtime) {
+            .native => extract_statuses_from_handle(
+                function.body.text(content),
+                adapter.handle_patterns,
+            ),
+            .sidecar => statuses: {
+                var code = try handle_checks.handle_read(
+                    allocator,
+                    content,
+                    function,
+                    adapter.comment_prefix,
+                );
+                defer code.deinit();
+
+                handle_checks.refusal_after_write_check(&diagnostics, ann, content, &code);
+                handle_checks.write_rows_check(
+                    &diagnostics,
+                    ann,
+                    content,
+                    &code,
+                    adapter.comment_prefix,
+                );
+                break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
+            },
+        };
         try op_statuses.append(.{ .operation = ann.operation, .statuses = handle_statuses });
 
         // Single-status handlers (just ok) don't need a switch in render —
@@ -2275,7 +2301,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     found_sql = true;
                     sql_check(&diagnostics, ann, content, sql);
                 }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
+                // A Zig prefetch's SQL is its project's constants
+                // (`sql.zig`), which its compiler checks are there.
+                if (adapter.runtime == .sidecar) {
+                    handle_checks.sql_literal_check(
+                        &diagnostics,
+                        ann,
+                        content,
+                        adapter.comment_prefix,
+                    );
+                }
 
                 // One round trip if the server can run this prefetch's
                 // queries itself, two if the sidecar has to declare them.
@@ -2335,21 +2370,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             },
             .execute => {
                 var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
+                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                if (adapter.runtime == .sidecar) {
+                    handle_checks.sql_literal_check(
+                        &diagnostics,
+                        ann,
+                        content,
+                        adapter.comment_prefix,
+                    );
                 }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
             },
             .render => {
                 var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                var found_sql = false;
-                while (sql_iter.next()) |sql| {
-                    found_sql = true;
-                    sql_check(&diagnostics, ann, content, sql);
-                }
-                if (!found_sql) sql_unread_warn(&diagnostics, ann, content);
+                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
             },
             .translate, .worker, .cron => {}, // Route/worker/cron have no SQL.
         }
@@ -2450,7 +2483,7 @@ fn diagnostics_report(
     plain: u32,
 ) !void {
     const errors = diagnostics.errors_total;
-    const said = errors + diagnostics.warnings_total + plain;
+    const said = errors + plain;
     if (said > 0) try diagnostic.write(writer, files, diagnostics, plain);
     // Each written once: a second report says only what is new.
     diagnostics.* = .{};
@@ -2609,7 +2642,7 @@ pub fn worker_declared(annotations: []const Annotation, name: []const u8) bool {
 }
 
 /// Extract the first whitespace-delimited word from a SQL string.
-fn sql_first_keyword(sql: []const u8) ?[]const u8 {
+pub fn sql_first_keyword(sql: []const u8) ?[]const u8 {
     // Skip leading whitespace.
     var start: usize = 0;
     while (start < sql.len) : (start += 1) {
@@ -2646,47 +2679,6 @@ pub fn sql_starts_with_write(sql: []const u8) bool {
     return std.ascii.eqlIgnoreCase(kw, "INSERT") or
         std.ascii.eqlIgnoreCase(kw, "UPDATE") or
         std.ascii.eqlIgnoreCase(kw, "DELETE");
-}
-
-/// Check if a function body references SQL execution without a string literal.
-/// Used to warn when SQL is constructed dynamically (scanner can't validate).
-pub fn body_references_sql(body: []const u8, phase: Phase) bool {
-    return sql_reference(body, phase) != null;
-}
-
-/// Where `body` first runs SQL in a way `body_references_sql` reads,
-/// and how long the words that say so are.
-pub fn sql_reference(body: []const u8, phase: Phase) ?struct { pos: usize, len: usize } {
-    const words: []const []const u8 = switch (phase) {
-        .execute => &.{"db.execute("},
-        .prefetch => &.{ "sql:", "sql =", "query(", "query_raw(" },
-        .render => &.{ "sql:", "query(", "query_raw(" },
-        .translate, .worker, .cron => return null,
-    };
-    var first: ?usize = null;
-    var first_len: usize = 0;
-    for (words) |word| {
-        const pos = std.mem.indexOf(u8, body, word) orelse continue;
-        if (first == null or pos < first.?) {
-            first = pos;
-            first_len = word.len;
-        }
-    }
-    const pos = first orelse return null;
-    return .{ .pos = pos, .len = first_len };
-}
-
-/// A phase that runs SQL the build cannot read: a warning at the words
-/// that run it.
-fn sql_unread_warn(diagnostics: *Diagnostics, ann: Annotation, content: []const u8) void {
-    const body = ann.binding.function.body.text(content);
-    const found = sql_reference(body, ann.phase) orelse return;
-    diagnostics.add(diagnostic.make(
-        .sql_not_written_out,
-        ann.file_index,
-        Span.of(content, body[found.pos..][0..found.len]),
-        .{ .annotation = ann.span },
-    ));
 }
 
 /// Whether the SQL names something whose name begins with
@@ -3162,7 +3154,8 @@ fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 }
     return .{ .key = key, .value = entry[colon + 1 ..] };
 }
 
-/// A sidecar route that returns `body`, the key's name before `data`:
+/// A sidecar route that returns `body`, the key's name before `data`,
+/// or `params`, which was spread into a two-trip prefetch and is gone:
 /// refused at the key, in each object literal a `return` of the
 /// function gives (the SDK refuses it, and any key it does not read,
 /// when the route runs). A key in a spread or a built object is the
@@ -3192,9 +3185,14 @@ pub fn route_body_returned_check(
             var entries = JsEntryIterator{ .text = body[open + 1 .. close] };
             while (entries.next()) |entry| {
                 const property = js_property(entry) orelse continue;
-                if (!std.mem.eql(u8, property.key, "body")) continue;
+                const kind: Kind = if (std.mem.eql(u8, property.key, "body"))
+                    .route_returns_body
+                else if (std.mem.eql(u8, property.key, "params"))
+                    .route_params_returned
+                else
+                    continue;
                 diagnostics.add(diagnostic.make(
-                    .route_returns_body,
+                    kind,
                     ann.file_index,
                     Span.of(content, property.key),
                     .{ .annotation = ann.span },
@@ -3291,8 +3289,11 @@ const PrefetchPlan = union(enum) {
 pub const TwoTrips = enum {
     /// A `for` loop: how many queries it makes is known when it runs.
     loop,
-    /// A query whose SQL is not one SELECT string literal, its first
-    /// argument: a template, or SQL built up in a variable.
+    /// A query whose SQL is not one SELECT in double quotes, its first
+    /// argument: in a sidecar, a template or a string in single quotes,
+    /// which `sql_literal_check` lets through and this does not read
+    /// (SQL built up in a variable is refused there); in a Zig handler,
+    /// its project's constant.
     sql_built,
     /// More queries than the server runs ahead of a handler.
     queries_many,
@@ -3312,7 +3313,8 @@ pub const TwoTrips = enum {
     pub fn reason(two_trips: TwoTrips) []const u8 {
         return switch (two_trips) {
             .loop => "a loop (`for`): how many queries it makes is known only when it runs",
-            .sql_built => "SQL built at run time: a query's SQL is not one SELECT string literal",
+            .sql_built => "a query's SQL is not one SELECT in double quotes, the SQL the " ++
+                "build reads",
             .queries_many => std.fmt.comptimePrint(
                 "more than {d} queries, the most the server runs ahead of a handler",
                 .{max_prefetch_queries},

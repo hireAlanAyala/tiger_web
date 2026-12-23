@@ -30,7 +30,7 @@ export function handle(
   // its own `ctx.now` plus ten minutes.
   if (entry.expires_at < ctx.now) return "code_expired";
   // Consume the code.
-  db.execute("DELETE FROM login_codes WHERE email = ?1", ctx.data.email);
+  db.execute("DELETE FROM login_codes WHERE email = ?1", ctx.data.email).expectRows(1);
   // Sign in as the user with this email. The first time, the user is
   // made, with the id of the browser it signs in on: the framework
   // minted that id for this browser alone, and every later sign-in, on

@@ -23,8 +23,10 @@
 //! - a transfer on two round trips (`POST /orders`, `create_order`,
 //!   whose queries the sidecar declares);
 //! - a read of one account (`get_product_inventory`, one trip) or of
-//!   all (`list_products`, one trip, which the sidecar may reroute to
-//!   `search_products`, as the example's does);
+//!   all: on one trip (`GET /`, `page_load_dashboard`, whose products
+//!   the server reads ahead), which the sidecar may reroute to
+//!   `list_products` on two, or on two (`GET /products`,
+//!   `list_products`, whose query the sidecar declares);
 //! - the project's native handle (`cancel_order` in its read-modify-
 //!   write mode, `sim_sidecar_project.zig`): one account's version plus
 //!   one, read and written in one dispatch.
@@ -238,9 +240,12 @@ const transfer_sql = "UPDATE products SET inventory = ?2, version = ?3, descript
 /// product (`transfer_inventory`'s, which the server runs for one trip).
 const account_sql = "SELECT id, name, description, price_cents, inventory, version, active " ++
     "FROM products WHERE id = ?1";
-/// Every account, as `list_products` reads them.
+/// Every account, as the example's `list_products` reads them for
+/// `?q=a`: every account's name ("account") holds it.
 const accounts_sql = "SELECT id, name, description, price_cents, inventory, version, active " ++
-    "FROM products ORDER BY id LIMIT ?1";
+    "FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') " ++
+    "ORDER BY id LIMIT 50";
+const accounts_query = "a";
 /// A write the database refuses: `login_codes` holds this email from
 /// the start.
 const taken_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1)";
@@ -458,13 +463,14 @@ const RequestKind = enum {
     transfer_one_trip,
     transfer_two_trips,
     read_one,
-    read_all,
+    read_all_one_trip,
+    read_all_two_trips,
     native,
 
     fn mutation(kind: RequestKind) bool {
         return switch (kind) {
             .transfer_one_trip, .transfer_two_trips, .native => true,
-            .read_one, .read_all => false,
+            .read_one, .read_all_one_trip, .read_all_two_trips => false,
         };
     }
 
@@ -728,9 +734,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     });
     const weights = env.swarm.request;
     log.info("mutation turn fuzz: weights transfer_one_trip={d} transfer_two_trips={d} " ++
-        "read_one={d} read_all={d} native={d}", .{
+        "read_one={d} read_all_one_trip={d} read_all_two_trips={d} native={d}", .{
         weights.transfer_one_trip, weights.transfer_two_trips, weights.read_one,
-        weights.read_all,          weights.native,
+        weights.read_all_one_trip, weights.read_all_two_trips, weights.native,
     });
     assert(stats.done >= events_max);
     assert(stats.commits_transfer + stats.commits_native == env.model.commits);
@@ -1266,7 +1272,8 @@ fn request_inject(env: *Env, connection: usize, request: *const Request) void {
             "/products/{s}/inventory",
             .{&source_hex},
         ) catch unreachable),
-        .read_all => env.io.inject_get(connection, "/products?q=a"),
+        .read_all_one_trip => env.io.inject_get(connection, "/"),
+        .read_all_two_trips => env.io.inject_get(connection, "/products?q=" ++ accounts_query),
         .native => {
             var id_hex: [32]u8 = undefined;
             stdx.write_uuid_to_buf(&id_hex, account_id(request.account) | request.tag);
@@ -1597,7 +1604,7 @@ fn response_check(env: *Env, request: *Request, response: SimIO.HttpResponse) vo
             transfer_response_check(env, request, response.body);
         },
         .native => native_response_check(env, request, response.body),
-        .read_one, .read_all => {
+        .read_one, .read_all_one_trip, .read_all_two_trips => {
             read_response_check(env, request, response.body);
             request.state = .answered_unchanged;
             env.stats.reads += 1;
@@ -1684,7 +1691,7 @@ fn read_rows_of(
         rows[0] = .{ .index = request.account, .account = accounts[request.account] };
         return rows[0..1];
     }
-    assert(request.kind == .read_all);
+    assert(request.kind == .read_all_one_trip or request.kind == .read_all_two_trips);
     for (0..env.model.accounts_count) |index| {
         rows[index] = .{ .index = @intCast(index), .account = accounts[index] };
     }
@@ -1869,7 +1876,10 @@ fn handle_render_answer(env: *Env, call: Call) void {
     if (App.is_cron(seen.operation)) return cron_answer(env, call, seen);
     switch (seen.operation) {
         .transfer_inventory, .create_order => transfer_answer(env, call, seen),
-        .get_product_inventory, .list_products, .search_products => read_answer(env, call, seen),
+        .get_product_inventory,
+        .page_load_dashboard,
+        .list_products,
+        => read_answer(env, call, seen),
         else => std.debug.panic(
             "mutation turn fuzz: a handle_render CALL of {s}, which no request makes",
             .{@tagName(seen.operation)},
@@ -1933,10 +1943,15 @@ fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
 }
 
 /// A read's handle and render, from the rows its CALL carried: one
-/// account, or every account (on one trip, or rerouted to two).
+/// account, or every account (on one trip, the dashboard's, which may
+/// be rerouted to two; or on two, `list_products`').
 fn read_answer(env: *Env, call: Call, seen: HandleRender) void {
-    if (seen.operation == .list_products) {
-        assert(seen.routed);
+    switch (seen.operation) {
+        .get_product_inventory, .page_load_dashboard => assert(seen.routed),
+        .list_products => assert(!seen.routed),
+        else => unreachable,
+    }
+    if (seen.operation == .page_load_dashboard) {
         if (env.prng.chance(env.swarm.reroute)) {
             env.stats.reroutes += 1;
             var encoder: Encoder = .{ .buffer = env.answer };
@@ -1944,16 +1959,23 @@ fn read_answer(env: *Env, call: Call, seen: HandleRender) void {
             return result_write(env, call, .rerouted, encoder.written());
         }
     }
-    if (seen.operation == .search_products) assert(!seen.routed);
-    if (seen.operation == .get_product_inventory) assert(seen.routed);
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
         return result_write(env, call, .failure, "the handler threw");
     }
-    assert(seen.row_set_count == 1);
     var rows: [accounts_max]AccountRow = undefined;
     const count: u8 = if (seen.operation == .get_product_inventory) 1 else env.model.accounts_count;
-    assert(rows_read(seen.rows, 0, &rows, count) == seen.rows.len);
+    var pos = rows_read(seen.rows, 0, &rows, count);
+    if (seen.operation == .page_load_dashboard) {
+        // Its products, then its collections and orders: the fuzzer
+        // writes neither, so they hold no rows.
+        assert(seen.row_set_count == 3);
+        pos = rows_read(seen.rows, pos, rows[0..0], 0);
+        pos = rows_read(seen.rows, pos, rows[0..0], 0);
+    } else {
+        assert(seen.row_set_count == 1);
+    }
+    assert(pos == seen.rows.len);
     var page_buffer: [page_max]u8 = undefined;
     var encoder: Encoder = .{ .buffer = env.answer };
     answer_head_encode(&encoder, "ok", 0);
@@ -1973,22 +1995,32 @@ fn cron_answer(env: *Env, call: Call, seen: HandleRender) void {
 
 /// route_prefetch args after the operation's context:
 ///   [method u8][path_len u16][path][body_len u16][body]
-/// Only a two-trip transfer's: `POST /orders` has no queries the server
-/// can run.
+/// A two-trip transfer's (`POST /orders`) or a two-trip read of every
+/// account's (`GET /products?q=a`): neither has queries the server can
+/// run.
 fn route_prefetch_answer(env: *Env, call: Call) void {
     const path_len = std.mem.readInt(u16, call.args[1..3], .big);
     const path = call.args[3..][0..path_len];
     const body_len = std.mem.readInt(u16, call.args[3 + path_len ..][0..2], .big);
     const body = call.args[3 + path_len + 2 ..][0..body_len];
-    assert(std.mem.eql(u8, path, "/orders"));
-    const request = request_of_body(env, body);
-    assert(request.kind == .transfer_two_trips);
+    const read = std.mem.eql(u8, path, "/products?q=" ++ accounts_query);
+    if (read) {
+        assert(body_len == 0);
+    } else {
+        assert(std.mem.eql(u8, path, "/orders"));
+    }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
         return result_write(env, call, .failure, "route threw");
     }
     var encoder: Encoder = .{ .buffer = env.answer };
-    route_transfer_encode(&encoder, request);
+    if (read) {
+        route_read_encode(&encoder);
+    } else {
+        const request = request_of_body(env, body);
+        assert(request.kind == .transfer_two_trips);
+        route_transfer_encode(&encoder, request);
+    }
     result_write(env, call, .success, encoder.written());
 }
 
@@ -2032,13 +2064,21 @@ fn rows_read(rows: []const u8, pos_in: usize, out: []AccountRow, count: u8) usiz
     return pos;
 }
 
-/// `[status_len][status][session][write_count]`: no session change.
+/// `[status_len][status][session][keep][write_count][rows]`: no session
+/// change, and a refusal that writes nothing, so keeps nothing.
 fn answer_head_encode(encoder: *Encoder, status: []const u8, write_count: u8) void {
     assert(App.Status.from_string(status) != null);
+    if (!std.mem.eql(u8, status, "ok")) assert(write_count == 0);
     encoder.int(u16, @intCast(status.len));
     encoder.bytes(status);
     encoder.int(u8, @intFromEnum(protocol.SessionByte.none));
+    encoder.int(u8, 0);
     encoder.int(u8, write_count);
+    // Unstated: the server checks no row count.
+    for (0..write_count) |_| {
+        encoder.int(u8, @intFromEnum(protocol.RowsKind.unstated));
+        encoder.int(u32, 0);
+    }
 }
 
 /// `[dispatch_count][page]`: no dispatches.
@@ -2083,10 +2123,11 @@ fn route_transfer_encode(encoder: *Encoder, request: *const Request) void {
     }
 }
 
-/// A read of every account rerouted to two trips, as the example's
-/// `list_products` sends a search to `search_products`.
+/// A read of every account on two trips: `list_products`, as the
+/// example's `route` and `prefetch` answer `?q=a`. The route result of
+/// `GET /products?q=a`, and of a dashboard's one trip rerouted.
 fn route_read_encode(encoder: *Encoder) void {
-    encoder.int(u16, @intFromEnum(App.Operation.search_products));
+    encoder.int(u16, @intFromEnum(App.Operation.list_products));
     @memset(encoder.buffer[encoder.len..][0..16], 0);
     encoder.len += 16;
     encoder.int(u16, 0);
@@ -2095,9 +2136,9 @@ fn route_read_encode(encoder: *Encoder) void {
     encoder.int(u16, accounts_sql.len);
     encoder.bytes(accounts_sql);
     encoder.int(u8, 1);
-    encoder.value_integer(accounts_max);
+    encoder.value_text(accounts_query);
     encoder.int(u8, 1);
-    const key = "results";
+    const key = "products";
     encoder.int(u8, key.len);
     encoder.bytes(key);
     encoder.int(u8, @intFromEnum(protocol.QueryMode.query_all));

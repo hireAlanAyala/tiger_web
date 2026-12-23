@@ -437,7 +437,9 @@ The route section says whether the handler's `route` still has to run.
 [status: status_len bytes]    — status string (e.g., "ok", "not_found")
 [session: u8]                 — 0=none, 1=sign in, 2=sign out
 [user: 16 bytes LE]           — only after 1: the user to sign in as, never 0
+[keep: u8]                    — 1: a refusal keeps its writes and dispatches; else 0
 [write_count: u8]
+[rows: ...]                   — write_count × { u8 kind (0 unstated, 1 exactly, 2 any), u32 BE rows }
 [writes: ...]                 — write_count × { u16 sql_len, sql, u8 param_count, params }
 [dispatch_count: u8]
 [dispatches: ...]             — dispatch_count × { u8 name_len, name, u16 args_len, args }
@@ -462,6 +464,23 @@ now (no room among the dispatches waiting, no large response buffer
 free).
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
+
+Each write's rows are what its handle said with `.expectRows`: kind 1
+and the count, kind 2 for `"any"`, kind 0 when it said nothing (a plain
+`INSERT`). The server compares a count of kind 1 with SQLite's count of
+the rows the statement changed, in the transaction; a difference fails
+the operation, nothing applied, like a write SQLite refuses (cause
+`write_failed`, its text the count expected and the count found). A
+kind past 2, or a count beside kind 0 or 2, breaks the protocol.
+
+A status other than `ok` is a refusal, and a refusal changes nothing:
+an answer that refuses with writes or dispatches and a keep byte of 0
+fails, none of them applied (the failure page, "nothing was changed",
+cause `refusal_unkept` in the failure record). The handle said its
+refusal keeps them with `keep: true` beside its status; the keep byte
+is then 1. A keep byte other than 0 or 1, or 1 beside `ok`, breaks the
+protocol. The adapter sends what the handle returned, and the build
+refuses the handle that can answer this (`write_before_refusal`).
 
 The session part signs the browser in as a user or out. The server sets
 the cookie only once the answer's writes have committed and the page is

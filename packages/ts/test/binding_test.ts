@@ -229,7 +229,7 @@ function submitted(
 
 /** What a handle answer says: its flag, status, write count, and the
  *  whole RESULT as text (the page is at its end). Layout after the
- *  flag: [status_len:2 BE][status][session:1][write_count:1]... */
+ *  flag: [status_len:2 BE][status][session:1][keep:1][write_count:1]... */
 function answerRead(result: Uint8Array): {
   flag: number; status: string; writeCount: number; text: string;
 } {
@@ -240,7 +240,7 @@ function answerRead(result: Uint8Array): {
   }
   const statusLength = data.readUInt16BE(0);
   const status = decoder.decode(data.subarray(2, 2 + statusLength));
-  return { flag, status, writeCount: data[2 + statusLength + 1], text: decoder.decode(data) };
+  return { flag, status, writeCount: data[2 + statusLength + 2], text: decoder.decode(data) };
 }
 
 const reports: string[] = [];

@@ -193,6 +193,7 @@ gives up names a cause; `kind_of` maps each to its kind.
 | `query_failed` | application | a prefetch query failed |
 | `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
 | `worker_failed` | application | a worker's run threw |
+| `refusal_unkept` | application | a handle refused (a status not `ok`) with writes or dispatches and no `keep: true`; none applied (added 2026-12-22) |
 | `answer_over_limit` | limit | an answer over a server limit a correct sidecar can reach |
 | `handle_refused` | limit | a Zig handle's writes or dispatches over a limit |
 | `page_too_large` | limit | a Zig render's page over a response |

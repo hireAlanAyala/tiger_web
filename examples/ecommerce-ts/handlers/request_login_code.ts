@@ -24,7 +24,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute(
     "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, ?3) ON CONFLICT(email) DO UPDATE SET code = ?2, expires_at = ?3",
     ctx.data.email, code, expires_at,
-  );
+  ).expectRows(1);
   return "ok";
 }
 

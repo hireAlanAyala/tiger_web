@@ -1,5 +1,5 @@
 {
-  "build_digest": "507089714e1d93350b3a9173f1fa1861",
+  "build_digest": "a04a8bf373f77ee67ce1ca005dd818e0",
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "examples/ecommerce-zig/handlers/add_collection_member.zig", "runtime": "native", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/products/:sub_id" }, "live": false },
     { "phase": "prefetch", "operation": "add_collection_member", "file": "examples/ecommerce-zig/handlers/add_collection_member.zig", "runtime": "native", "has_body": true, "function": "prefetch" },
@@ -81,10 +81,6 @@
     { "phase": "prefetch", "operation": "request_login_code", "file": "examples/ecommerce-zig/handlers/request_login_code.zig", "runtime": "native", "has_body": true, "function": "prefetch" },
     { "phase": "execute", "operation": "request_login_code", "file": "examples/ecommerce-zig/handlers/request_login_code.zig", "runtime": "native", "has_body": true, "function": "handle", "statuses": ["ok"] },
     { "phase": "render", "operation": "request_login_code", "file": "examples/ecommerce-zig/handlers/request_login_code.zig", "runtime": "native", "has_body": true, "function": "render" },
-    { "phase": "translate", "operation": "search_products", "file": "examples/ecommerce-zig/handlers/search_products.zig", "runtime": "native", "has_body": true, "function": "route", "route_match": { "method": "get", "pattern": "/products", "query_params": ["q"] }, "live": false },
-    { "phase": "prefetch", "operation": "search_products", "file": "examples/ecommerce-zig/handlers/search_products.zig", "runtime": "native", "has_body": true, "function": "prefetch" },
-    { "phase": "execute", "operation": "search_products", "file": "examples/ecommerce-zig/handlers/search_products.zig", "runtime": "native", "has_body": true, "function": "handle", "statuses": ["ok"] },
-    { "phase": "render", "operation": "search_products", "file": "examples/ecommerce-zig/handlers/search_products.zig", "runtime": "native", "has_body": true, "function": "render" },
     { "phase": "translate", "operation": "transfer_inventory", "file": "examples/ecommerce-zig/handlers/transfer_inventory.zig", "runtime": "native", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/products/:id/transfer-inventory/:sub_id" }, "live": false },
     { "phase": "prefetch", "operation": "transfer_inventory", "file": "examples/ecommerce-zig/handlers/transfer_inventory.zig", "runtime": "native", "has_body": true, "function": "prefetch" },
     { "phase": "execute", "operation": "transfer_inventory", "file": "examples/ecommerce-zig/handlers/transfer_inventory.zig", "runtime": "native", "has_body": true, "function": "handle", "statuses": ["not_found", "insufficient_inventory", "ok"] },

@@ -5,6 +5,7 @@ const std = @import("std");
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
+const App = @import("app.zig");
 const protocol = @import("framework/protocol.zig");
 const marks = @import("framework/marks.zig");
 const two_trips_path = sidecar_harness.two_trips_path;
@@ -405,8 +406,8 @@ fn expect_declarations_fail(
     h.prepare_next_request();
 }
 
-/// `GET /products` (`list_products`, one trip: the server runs its
-/// query before the CALL) with the products the test stored: the guess
+/// `GET /collections` (`list_collections`, one trip: the server runs
+/// its query before the CALL) with the collections the test stored: the guess
 /// fails with the warning that names `mark_text`, and no rows of it
 /// reach the handler. The request goes to two trips, where the sim
 /// sidecar declares no queries of its own, so it is served with none.
@@ -414,7 +415,7 @@ fn expect_one_trip_fails(h: *TestHarness, mark_text: []const u8) !void {
     const calls_before = h.sidecar.calls_processed;
     h.sidecar.row_sets_seen = null;
     const mark = marks.check(mark_text);
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp.expect_ok();
@@ -432,11 +433,12 @@ test "values: a value at the limit reaches a one-trip CALL whole; over it, no ro
     h.connect_sidecar();
     h.connect_http();
 
-    const insert = "INSERT INTO products (id, name, description) " ++
-        "VALUES (randomblob(16), 'p', printf('%.*c', 65535, 'd'));";
+    assert(App.prefetch_specs[@intFromEnum(App.Operation.list_collections)] != null);
+    const insert = "INSERT INTO collections (id, name) " ++
+        "VALUES (randomblob(16), printf('%.*c', 65535, 'd'));";
     try std.testing.expect(h.storage.execute(insert, .{}));
     h.sidecar.rows_seen = null;
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_get(TestHarness.http_slot, "/collections");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
     try std.testing.expect(h.sidecar.route_seen != null);
@@ -446,13 +448,12 @@ test "values: a value at the limit reaches a one-trip CALL whole; over it, no ro
     const count = protocol.read_row_count(rows, header.pos).?;
     try std.testing.expectEqual(@as(u32, 1), count.count);
     const id = protocol.read_value(rows, count.pos).?;
-    const name = protocol.read_value(rows, id.pos).?;
-    const description = protocol.read_value(rows, name.pos).?.value.text;
-    try std.testing.expectEqual(@as(usize, protocol.cell_value_max), description.len);
-    try std.testing.expect(std.mem.allEqual(u8, description, 'd'));
+    const name = protocol.read_value(rows, id.pos).?.value.text;
+    try std.testing.expectEqual(@as(usize, protocol.cell_value_max), name.len);
+    try std.testing.expect(std.mem.allEqual(u8, name, 'd'));
     h.prepare_next_request();
 
-    const update = "UPDATE products SET description = description || 'd';";
+    const update = "UPDATE collections SET name = name || 'd';";
     try std.testing.expect(h.storage.execute(update, .{}));
     try expect_one_trip_fails(&h, mark_value_over);
 }
@@ -469,8 +470,8 @@ test "values: rows that do not fit a one-trip CALL send no rows of the query" {
     // (`HandleRenderType(...).rows_max` has room for three at this
     // project's body limit).
     for (0..4) |_| {
-        const insert = "INSERT INTO products (id, name, description) " ++
-            "VALUES (randomblob(16), 'p', printf('%.*c', 65535, 'd'));";
+        const insert = "INSERT INTO collections (id, name) " ++
+            "VALUES (randomblob(16), printf('%.*c', 65535, 'd'));";
         try std.testing.expect(h.storage.execute(insert, .{}));
     }
     try expect_one_trip_fails(&h, mark_rows_over);

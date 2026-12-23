@@ -1588,53 +1588,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Execute parsed write statements from sidecar RESULT data.
-        /// Standalone with primitive args for hot-loop extraction (TB pattern).
-        ///
-        /// False when a statement fails or the list does not hold the
-        /// count it declares. It stops there: the caller rolls back
-        /// what ran, so running the rest would be work thrown away.
-        fn execute_parsed_writes(
-            write_view: *Storage.WriteView,
-            data: []const u8,
-            write_count: u8,
-            reference: u128,
-        ) bool {
-            assert(reference != 0);
-            const proto = @import("protocol.zig");
-            // Pair: `parse_writes_section_into_slot` refused an answer
-            // over these limits or with a write cut short.
-            assert(write_count <= proto.writes_max);
-            assert(data.len <= @import("wal.zig").body_max);
-            if (write_count > 0) assert(data.len > 0);
-            var dpos: usize = 0;
-            for (0..write_count) |_| {
-                const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
-                dpos += 2;
-                assert(sql_len > 0);
-                assert(sql_len <= proto.sql_max);
-                const sql = data[dpos..][0..sql_len];
-                dpos += sql_len;
-                const param_count = data[dpos];
-                dpos += 1;
-                const params_start = dpos;
-                dpos = proto.skip_params(data, dpos, param_count).?;
-                const params = data[params_start..dpos];
-                if (!write_view.execute_raw(sql, params, param_count)) {
-                    log.mark.warn("ref={x:0>32}: handler write failed: {s} " ++
-                        "(params={d}). The request is rolled back. Check table names, " ++
-                        "column types and constraints.", .{
-                        reference,
-                        write_view.storage.write_failure(),
-                        param_count,
-                    });
-                    return false;
-                }
-            }
-            assert(dpos == data.len);
-            return true;
-        }
-
         /// Poll SHM for new sidecar responses and worker completions.
         /// Called on every pass of the event loop while a request is
         /// in flight — cost is slot_count atomic loads + worker
@@ -1727,7 +1680,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     } });
                     if (server.parse_combined_result_into_slot(slot, data)) |refused| {
                         server.cancel_slot(slot, .out_of_dispatch, refused, .{
-                            .cause = Failures.refused_cause(refused),
+                            .cause = Failures.refused_cause(slot, refused),
                         });
                         return;
                     }
@@ -1769,7 +1722,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.parse_route_prefetch_result_into_slot(slot, data);
             if (refused) |refused_outcome| {
                 server.cancel_slot(slot, .out_of_dispatch, refused_outcome, .{
-                    .cause = Failures.refused_cause(refused_outcome),
+                    .cause = Failures.refused_cause(slot, refused_outcome),
                 });
                 return;
             }
@@ -3811,12 +3764,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     Storage.WriteView.init_recording(sm.storage, &server.wal_record_scratch)
                 else
                     Storage.WriteView.init(sm.storage);
-                if (!execute_parsed_writes(
-                    &write_view,
-                    slot.sidecar.handle_writes(),
-                    slot.sidecar.handle_write_count,
-                    slot.reference,
-                )) return .write_failed;
+                if (!SidecarAnswer.writes_execute(&write_view, &slot.sidecar, slot.reference)) {
+                    return .write_failed;
+                }
                 // The revocation after the handle's own writes, in its
                 // transaction and before its log entry.
                 if (revoke) |cutoff| {

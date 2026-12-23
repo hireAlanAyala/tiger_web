@@ -31,7 +31,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // [handle] .purge_login_codes
 export function handle(ctx: HandleContext, db: WriteDb): string {
   for (const code of ctx.prefetched.expired) {
-    db.execute("DELETE FROM login_codes WHERE email = ?1", code.email);
+    db.execute("DELETE FROM login_codes WHERE email = ?1", code.email).expectRows(1);
   }
   return "ok";
 }
@@ -114,7 +114,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // [handle] .send_due_emails
 export function handle(ctx: HandleContext, db: WriteDb): string {
   for (const email of ctx.prefetched.due) {
-    db.execute("UPDATE emails SET status = 'sending' WHERE id = ?1", email.id);
+    db.execute("UPDATE emails SET status = 'sending' WHERE id = ?1", email.id).expectRows(1);
     worker.send_email(email.id, {});
   }
   return "ok";

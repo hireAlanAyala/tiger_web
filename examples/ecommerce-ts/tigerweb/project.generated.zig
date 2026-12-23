@@ -72,7 +72,6 @@ pub const Operation = enum(u16) {
             .list_collections,
             .get_order,
             .list_orders,
-            .search_products,
             .page_load_dashboard,
             .logout,
             .page_load_login,
@@ -88,6 +87,7 @@ pub const Operation = enum(u16) {
             .create_order,
             .complete_order,
             .cancel_order,
+            .search_products,
             .request_login_code,
             .verify_login_code,
             .charge_payment,
@@ -227,7 +227,6 @@ pub fn routes(comptime Route: type) []const Route {
         .{ .operation = .list_products, .method = .get, .pattern = "/products", .query_params = &.{"q"} },
         .{ .operation = .logout, .method = .post, .pattern = "/logout", .query_params = &.{} },
         .{ .operation = .page_load_login, .method = .get, .pattern = "/login", .query_params = &.{} },
-        .{ .operation = .search_products, .method = .get, .pattern = "/products", .query_params = &.{"q"} },
         .{ .operation = .page_load_dashboard, .method = .get, .pattern = "/", .query_params = &.{} },
     };
 }
@@ -256,14 +255,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
                 .key = "product",
             },
         } }, // .get_product
-        .{ .queries = &.{
-            .{
-                .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products ORDER BY id LIMIT ?1",
-                .mode = .query_all,
-                .params = &.{.{ .source = .literal_int, .field = "", .int_val = 50 }},
-                .key = "products",
-            },
-        } }, // .list_products
+        null, // .list_products — 2-RT
         .{ .queries = &.{
             .{
                 .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1",
@@ -383,7 +375,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
                 .key = "order",
             },
         } }, // .cancel_order
-        null, // .search_products — 2-RT
+        .{ .queries = &.{} }, // .search_products — no prefetch
         .{ .queries = &.{
             .{
                 .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1",
@@ -713,7 +705,7 @@ pub const prefetch_keys = [40][]const []const u8{
     &.{"orders"}, // .list_orders
     &.{"order"}, // .complete_order
     &.{"order"}, // .cancel_order
-    &.{"results"}, // .search_products
+    &.{}, // .search_products
     &.{ "products", "collections", "orders" }, // .page_load_dashboard
     &.{}, // .request_login_code
     &.{ "login_code", "user" }, // .verify_login_code
@@ -745,4 +737,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x2a96b87ac37d4f06552dd0cecee14778;
+pub const build_digest: u128 = 0x27a366c4b25bf7cdd3075b25b83d5f67;

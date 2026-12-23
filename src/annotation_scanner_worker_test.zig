@@ -168,7 +168,6 @@ const TestWalk = struct {
 
     fn expect_errors(walk: TestWalk, expected: []const Expected) !void {
         try build_diagnostic.expect_errors(walk.files, walk.diagnostics, expected);
-        try build_diagnostic.expect_warnings(walk.files, walk.diagnostics, &.{});
         try std.testing.expectEqual(@as(u32, @intCast(expected.len)), walk.errors);
     }
 };
@@ -295,7 +294,6 @@ fn test_operation_uses(
     var diagnostics: Diagnostics = .{};
     operation_uses_check(&diagnostics, 0, walked.files[0], walked.annotations);
     try build_diagnostic.expect_errors(walked.files, &diagnostics, expected);
-    try build_diagnostic.expect_warnings(walked.files, &diagnostics, &.{});
 }
 
 test "operation uses: called in a worker's body, imported, a field of something else" {
@@ -426,7 +424,6 @@ fn test_sdk_imports(content: []const u8, expected: []const Expected) !void {
     var diagnostics: Diagnostics = .{};
     sdk_imports_check(&diagnostics, 0, files[0]);
     try build_diagnostic.expect_errors(&files, &diagnostics, expected);
-    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 test "sdk imports: a static named import is the one door" {
@@ -674,7 +671,6 @@ fn test_reads_of(header: []const u8, body: []const u8, said: []const TestRead) !
     }
     const expected = expected_buffer[0..said.len];
     try build_diagnostic.expect_errors(&files, &diagnostics, expected);
-    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 test "worker reads: each a SELECT written out as one string literal" {
@@ -1098,7 +1094,6 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         ".charge_failed",
         related.span.text(refund_content),
     );
-    try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
 }
 
 // --- The project file's tables ---
@@ -1200,13 +1195,11 @@ test "worker body limit: a project with a worker holds its failure operation's b
         var diagnostics: Diagnostics = .{};
         scanner.body_max_check(&diagnostics, &.{handle}, body_max);
         try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
-        try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
     }
     for ([_]?u32{ 4_208, 8_192 }) |body_max| {
         var diagnostics: Diagnostics = .{};
         scanner.body_max_check(&diagnostics, &.{ handle, charge }, body_max);
         try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
-        try build_diagnostic.expect_warnings(&files, &diagnostics, &.{});
     }
 
     // At the worker's annotation, naming the limit; the default when

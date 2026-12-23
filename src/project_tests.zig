@@ -53,7 +53,9 @@ const dev_log_size_max = 1024 * 1024;
 /// A handler the scaffold does not ship: its `handle` returns a status
 /// that only this project defines, and its `render` echoes the status
 /// it was given. The `case` labels are there for the scanner, which
-/// requires a render to name every status its `handle` can return.
+/// requires a render to name every status its `handle` can return. A
+/// status that is not `ok` is a refusal, which keeps its write only
+/// when it says so (`keep: true`; the build refuses it otherwise).
 const archive_item_source =
     \\import type {
     \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
@@ -73,8 +75,8 @@ const archive_item_source =
     \\
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id);
-    \\  return "archived";
+    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id).expectRows(1);
+    \\  return { status: "archived", keep: true };
     \\}
     \\
     \\// [render] .archive_item
@@ -113,9 +115,11 @@ const find_item_source =
     \\// [prefetch] .find_item
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const like = `%${String(ctx.data.query || "")}%`;
-    \\  const sql = "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10";
     \\  return {
-    \\    found: db.queryAll(sql, like),
+    \\    found: db.queryAll(
+    \\      "SELECT id, name FROM items WHERE name LIKE ?1 ORDER BY id LIMIT 10",
+    \\      like,
+    \\    ),
     \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
     \\  };
     \\}
@@ -137,18 +141,14 @@ const find_item_source =
 ;
 
 /// Two queries the server reads from the source and runs itself (one
-/// round trip), each held in a name before it is returned. Its `route`
-/// declines a request that says `by`: `count_named` has the same
-/// pattern and takes those.
+/// round trip), each held in a name before it is returned.
 const count_items_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_items
     \\// match GET /count
-    \\// query by
-    \\export function route(req: RouteRequest): RouteResult | null {
-    \\  if (req.params.by) return null;
+    \\export function route(_req: RouteRequest): RouteResult | null {
     \\  return {};
     \\}
     \\
@@ -182,7 +182,7 @@ const count_named_source =
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_named
-    \\// match GET /count
+    \\// match GET /count/named
     \\// query by
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const by = req.params.by || "";
@@ -193,10 +193,12 @@ const count_named_source =
     \\// [prefetch] .count_named
     \\export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
     \\  const like = `%${String(ctx.data.by)}%`;
-    \\  const one = "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name";
     \\  return {
-    \\    lowest: db.query(one + " LIMIT 1", like),
-    \\    names: db.queryAll(one + " LIMIT 50", like),
+    \\    lowest: db.query("SELECT name FROM items WHERE name LIKE ?1 ORDER BY name LIMIT 1", like),
+    \\    names: db.queryAll(
+    \\      "SELECT name FROM items WHERE name LIKE ?1 ORDER BY name LIMIT 50",
+    \\      like,
+    \\    ),
     \\    total: db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE ?1", like),
     \\  };
     \\}
@@ -397,13 +399,14 @@ const stamp_item_source =
     \\// [handle] .item_stamped
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  if (ctx.data.types) {
-    \\    const name = "'types:' || ?1 || ':' || ?2 || ':' || ?3";
-    \\    const sql = `UPDATE items SET name = ${name} WHERE id = ?4`;
-    \\    db.execute(sql, 2.5, true, ctx.data.name, ctx.id);
+    \\    db.execute(
+    \\      "UPDATE items SET name = 'types:' || ?1 || ':' || ?2 || ':' || ?3 WHERE id = ?4",
+    \\      2.5, true, ctx.data.name, ctx.id,
+    \\    ).expectRows(1);
     \\    return "ok";
     \\  }
     \\  const seen = `done:${JSON.stringify(ctx.data)}`;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id);
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -414,7 +417,7 @@ const stamp_item_source =
     \\export function handle_failed(ctx: HandleContext, db: WriteDb): string {
     \\  const failure = ctx.data as WorkerFailure<{ mode?: string }>;
     \\  const name = `failed:${failure.ended}:${failure.data.mode || "stamp"}`;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -494,7 +497,8 @@ const stamp_late_source =
     \\// [handle] .late_failed
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  const failure = ctx.data as WorkerFailure;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${failure.ended}`, ctx.id);
+    \\  const name = `late:${failure.ended}`;
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -696,6 +700,35 @@ const tick_items_unit_refused_source = tick_items_unit_refused: {
     const accepted = "// every 1s\n";
     const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
     break :tick_items_unit_refused tick_items_source[0..at] ++ "// every 2d\n" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's handle refusing after its write and its dispatch: a
+/// refusal changes nothing, so the build refuses it at its status.
+const tick_items_refusal_refused_source = tick_items_refusal_refused: {
+    const accepted = "  return \"ok\";\n";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_refusal_refused tick_items_source[0..at] ++ "  return \"late\";\n" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's write an UPDATE that does not say its rows: it can change
+/// none, so the build refuses it at the call.
+const tick_items_rows_refused_source = tick_items_rows_refused: {
+    const accepted = "db.execute(\"INSERT INTO items (id, name) VALUES (?1, ?2)\", id, name);";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_rows_refused tick_items_source[0..at] ++
+        "db.execute(\"UPDATE items SET name = ?2 WHERE id = ?1\", id, name);" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's write with its SQL joined from two strings: not written
+/// out at the call, so the build refuses it at the SQL.
+const tick_items_sql_refused_source = tick_items_sql_refused: {
+    const accepted = "db.execute(\"INSERT INTO items (id, name) VALUES (?1, ?2)\", id, name);";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_sql_refused tick_items_source[0..at] ++
+        "db.execute(\"INSERT INTO items (id, name) \" + \"VALUES (?1, ?2)\", id, name);" ++
         tick_items_source[at + accepted.len ..];
 };
 
@@ -938,7 +971,8 @@ test "scaffolded project: its own operations are executed and recorded" {
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, list_after_big.body, "big-page-307200") == null);
 
-    // A status only this project defines reaches its render.
+    // A status only this project defines reaches its render, and the
+    // write its refusal keeps is applied and logged (below).
     const archived = try dev.request(.POST, "/archive", "{\"id\":\"" ++ item_id ++ "\"}");
     try archived.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, archived.body, "status=archived") != null);
@@ -1756,16 +1790,15 @@ test "scaffolded project: a prefetch's queries are read by name, one trip or two
     try all.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, all.body, "all first=apple count=6<") != null);
 
-    // The same pattern with `by`: the first operation's `route`
-    // declines, the sidecar names the other and declares its three
-    // queries, and the server runs them (two trips). One row, many
-    // rows, one row: each under its own name.
-    const named = try dev.request(.GET, "/count?by=ap", null);
+    // By name: the sidecar runs the operation's `route` and declares
+    // its three queries, and the server runs them (two trips). One row,
+    // many rows, one row: each under its own name.
+    const named = try dev.request(.GET, "/count/named?by=ap", null);
     try named.expect_ok();
     try std.testing.expect(
         std.mem.indexOf(u8, named.body, "named lowest=apple names=apple,apricot n=2<") != null,
     );
-    const none = try dev.request(.GET, "/count?by=zzz", null);
+    const none = try dev.request(.GET, "/count/named?by=zzz", null);
     try std.testing.expect(std.mem.indexOf(u8, none.body, "named lowest=none names= n=0<") != null);
 
     // At once, on every pipeline slot: each request is answered from
@@ -1877,6 +1910,18 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try build_refused(shell, project, tick_path, tick_items_old_names_refused_source, .{
         .kind = "prefetch_parameters",
         .place = tick_path ++ ":8:26",
+    });
+    try build_refused(shell, project, tick_path, tick_items_refusal_refused_source, .{
+        .kind = "write_before_refusal",
+        .place = tick_path ++ ":18:10",
+    });
+    try build_refused(shell, project, tick_path, tick_items_rows_refused_source, .{
+        .kind = "write_rows_unstated",
+        .place = tick_path ++ ":16:3",
+    });
+    try build_refused(shell, project, tick_path, tick_items_sql_refused_source, .{
+        .kind = "sql_not_literal",
+        .place = tick_path ++ ":16:14",
     });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});
@@ -2221,7 +2266,11 @@ fn prefetch_requests_run(port: u16, name: []const u8, failures: *std.atomic.Valu
     const found = std.fmt.allocPrint(allocator, "found={s} total=1<", .{name}) catch unreachable;
     const requests = [_]struct { path: []const u8, expected: []const u8 }{
         .{
-            .path = std.fmt.allocPrint(allocator, "/count?by={s}", .{name}) catch unreachable,
+            .path = std.fmt.allocPrint(
+                allocator,
+                "/count/named?by={s}",
+                .{name},
+            ) catch unreachable,
             .expected = named,
         },
         .{

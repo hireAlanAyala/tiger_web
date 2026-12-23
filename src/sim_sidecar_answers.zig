@@ -220,7 +220,7 @@ test "handle answer: writes of more than 64 KiB commit whole" {
     var answer = try answer_with_inserts(code_lens.len, &code_lens);
     defer answer.deinit();
 
-    try std.testing.expect(answer.len - Answer.header_size > std.math.maxInt(u16));
+    try std.testing.expect(answer.len - Answer.header_len(20) > std.math.maxInt(u16));
     answer.int(u8, 0); // dispatch_count
     answer.bytes("<div>sim</div>");
 
@@ -265,7 +265,8 @@ test "handle answer: more writes than the limit are refused, the limit is applie
 }
 
 test "handle answer: a write cut short is refused, and the server keeps running" {
-    // One write counted, none carried: [status_len 0][session][1][dispatches 0].
+    // One write counted, its rows unstated, none carried:
+    // [status_len 0][session][keep][1][rows: unstated, 0][dispatches 0].
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -274,7 +275,7 @@ test "handle answer: a write cut short is refused, and the server keeps running"
     h.connect_http();
     try expect_answer_refused(
         &h,
-        &.{ 0, 0, 0, 1, 0 },
+        &.{ 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 },
         "write {d} of {d} from .{s} is cut short",
         .violation,
     );
@@ -1073,7 +1074,7 @@ test "handle answer: an answer of the full frame is taken or refused by rule, wh
     // Nearly all writes: four rows whose codes fill the frame but for a
     // page of 1,000 bytes. Taken, and every byte stored.
     const page_len = 1_000;
-    const writes_len = Server.handle_answer_max - Answer.header_size - 1 - page_len;
+    const writes_len = Server.handle_answer_max - Answer.header_len(4) - 1 - page_len;
     const per_write = writes_len / 4;
     const code_len = per_write - Answer.insert_size(4, 0);
     const last_len = writes_len - 3 * per_write - Answer.insert_size(4, 0);
@@ -1148,4 +1149,183 @@ test "sidecar: a cron's run that answers a page is refused as a failure of the r
         if (operation == .purge_login_codes) break index;
     } else unreachable;
     try std.testing.expectEqual(@as(u32, 1), h.server.cron_schedule.entries[purge_index].failures);
+}
+
+test "handle answer: a refusal with a write it does not keep fails; one that keeps it commits" {
+    // A status that is not `ok` (one the project does not have is
+    // `storage_error`) with one write: failed, nothing applied, the
+    // sidecar kept (the SDK sends what the handle returned).
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var unkept = try Answer.init_status("zz", 0, 1);
+    defer unkept.deinit();
+
+    unkept.write(Answer.insert_sql, &.{ "a", "code" });
+    unkept.int(u8, 0);
+    unkept.page(16);
+    const failures_before = failures_counted(&h);
+    h.sidecar.handle_result_data = unkept.data();
+    const mark = marks.check("and does not keep them");
+    h.inject_post();
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try refused.expect_failure(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
+    try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+    try std.testing.expect(h.server.sidecar_any_ready());
+    h.prepare_next_request();
+
+    // The same, keeping its write: committed, its page served.
+    var kept = try Answer.init_status("zz", 1, 1);
+    defer kept.deinit();
+
+    kept.write(Answer.insert_sql, &.{ "a", "code" });
+    kept.int(u8, 0);
+    kept.page(16);
+    h.sidecar.handle_result_data = kept.data();
+    const mark_kept = marks.check("and does not keep them");
+    h.inject_post();
+    const committed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark_kept.expect_not_hit();
+    try committed.expect_ok();
+    try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: a refusal that writes nothing needs no keep; a dispatch is kept or refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var nothing = try Answer.init_status("zz", 0, 0);
+    defer nothing.deinit();
+
+    nothing.int(u8, 0);
+    nothing.page(16);
+    h.sidecar.handle_result_data = nothing.data();
+    h.inject_post();
+    const answered = h.wait_response() orelse return error.TestUnexpectedResult;
+    try answered.expect_ok();
+    h.prepare_next_request();
+
+    // A dispatch and no write, not kept: failed.
+    var dispatch = try Answer.init_status("zz", 0, 0);
+    defer dispatch.deinit();
+
+    dispatch.int(u8, 1);
+    dispatch.int(u8, worker_name.len);
+    dispatch.bytes(worker_name);
+    dispatch.int(u16, 16 + 2);
+    dispatch.bytes(&([_]u8{1} ** 16));
+    dispatch.bytes("{}");
+    dispatch.page(16);
+    h.sidecar.handle_result_data = dispatch.data();
+    const mark = marks.check("and does not keep them");
+    h.inject_post();
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try refused.expect_failure(.failed);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: a keep byte past 1, or keep beside ok, is a violation" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    for ([_]struct { status: []const u8, keep: u8 }{
+        .{ .status = "zz", .keep = 2 },
+        .{ .status = "ok", .keep = 255 },
+        .{ .status = "ok", .keep = 1 },
+    }) |case| {
+        var answer = try Answer.init_status(case.status, case.keep, 1);
+        defer answer.deinit();
+
+        answer.write(Answer.insert_sql, &.{ "a", "code" });
+        answer.int(u8, 0);
+        try expect_answer_refused(&h, answer.data(), "answered keep byte", .violation);
+    }
+}
+
+test "handle answer: a write held to its rows: the count said commits, another fails it all" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Two inserts, each of one row: exactly 1, and any.
+    var kept = try answer_with_inserts(2, &.{ 4, 4 });
+    defer kept.deinit();
+
+    kept.rows_set(0, @intFromEnum(protocol.RowsKind.exactly), 1);
+    kept.rows_set(1, @intFromEnum(protocol.RowsKind.any), 0);
+    kept.int(u8, 0);
+    kept.page(16);
+    h.sidecar.handle_result_data = kept.data();
+    h.inject_post();
+    const committed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try committed.expect_ok();
+    try std.testing.expectEqual(@as(i64, 2), rows_count(&h));
+    h.prepare_next_request();
+
+    // The second of two new rows said 2: nothing of the answer stays,
+    // and the record's text names the counts and the write.
+    try std.testing.expect(h.storage.execute("DELETE FROM login_codes;", .{}));
+    var missed = try answer_with_inserts(2, &.{ 4, 4 });
+    defer missed.deinit();
+
+    missed.rows_set(1, @intFromEnum(protocol.RowsKind.exactly), 2);
+    missed.int(u8, 0);
+    missed.page(16);
+    const failures_before = failures_counted(&h);
+    h.sidecar.handle_result_data = missed.data();
+    const mark = marks.check("handler write failed");
+    h.inject_post();
+    const failed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        h.storage.write_failure(),
+        "expected 2 rows (.expectRows) and changed 1, in write 2: INSERT",
+    ));
+    try failed.expect_failure(.failed);
+    try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
+    try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+    // Not the protocol's: the sidecar stays.
+    try std.testing.expect(h.server.sidecar_any_ready());
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: rows of a kind past the kinds, or a count beside one that takes none" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    for ([_]struct { kind: u8, rows: u32 }{
+        .{ .kind = 3, .rows = 0 },
+        .{ .kind = 255, .rows = 1 },
+        .{ .kind = @intFromEnum(protocol.RowsKind.unstated), .rows = 1 },
+        .{ .kind = @intFromEnum(protocol.RowsKind.any), .rows = 7 },
+    }) |case| {
+        var answer = try answer_with_inserts(1, &.{4});
+        defer answer.deinit();
+
+        answer.rows_set(0, case.kind, case.rows);
+        answer.int(u8, 0);
+        try expect_answer_refused(&h, answer.data(), "expects rows of kind", .violation);
+    }
+    // Cut short in the rows: a write counted, its rows not there.
+    try expect_answer_refused(&h, &.{ 0, 0, 0, 0, 1, 1, 0 }, "are cut short", .violation);
 }

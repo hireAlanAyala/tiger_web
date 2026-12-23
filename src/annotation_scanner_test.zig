@@ -29,7 +29,7 @@ const OperationStatuses = scanner.OperationStatuses;
 const zig_adapter = scanner.zig_adapter;
 const ts_adapter = scanner.ts_adapter;
 const zig_status_patterns = scanner.zig_status_patterns;
-const ts_status_patterns = scanner.ts_status_patterns;
+const handle_checks = @import("annotation_handle_checks.zig");
 const extract_statuses_from_body = scanner.extract_statuses_from_body;
 const extract_statuses_from_handle = scanner.extract_statuses_from_handle;
 const scan_file_content = scanner.scan_file_content;
@@ -41,7 +41,6 @@ const worker_uses_check = body_checks.worker_uses_check;
 const handle_may_write = body_checks.handle_may_write;
 const sql_starts_with_select = scanner.sql_starts_with_select;
 const sql_starts_with_write = scanner.sql_starts_with_write;
-const body_references_sql = scanner.body_references_sql;
 const RouteTrace = scanner.RouteTrace;
 const server_queries = scanner.server_queries;
 const route_trace_ts = scanner.route_trace_ts;
@@ -100,7 +99,6 @@ const Kind = build_diagnostic.Kind;
 const DirectiveContext = scanner.DirectiveContext;
 const Span = build_diagnostic.Span;
 const expect_errors = build_diagnostic.expect_errors;
-const expect_warnings = build_diagnostic.expect_warnings;
 
 test "parse_annotation valid" {
     const result = parse_annotation("// [handle] .create_product", "//");
@@ -637,6 +635,25 @@ fn test_function(content: []const u8, line: u32) annotation_binding.Function {
         };
     }
     unreachable;
+}
+
+/// The statuses the first function of `content`, a TypeScript
+/// `[handle]`, returns, as the build reads them
+/// (`annotation_handle_checks.zig`); none of its returns is refused.
+fn test_ts_statuses(content: []const u8) !StatusSet {
+    const function = test_function(content, 1);
+    var code = try handle_checks.handle_read(std.testing.allocator, content, function, "//");
+    defer code.deinit();
+
+    var diagnostics: Diagnostics = .{};
+    const statuses = handle_checks.handle_statuses(
+        &diagnostics,
+        test_annotation(.execute, "t"),
+        content,
+        &code,
+    );
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
+    return statuses;
 }
 
 /// The body of the first function of `content`, as every check reads it.
@@ -1513,7 +1530,7 @@ test "status: TypeScript pattern" {
         \\    return { status: "ok", writes: [] };
         \\}
     ;
-    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
+    const ss = try test_ts_statuses(content);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1531,7 +1548,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
+    const ss = try test_ts_statuses(content);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "failed"));
@@ -1546,7 +1563,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss_lines = extract_statuses_from_handle(test_body(content_lines), ts_status_patterns);
+    const ss_lines = try test_ts_statuses(content_lines);
     try std.testing.expectEqual(@as(u8, 2), ss_lines.len);
     try std.testing.expect(has_name(&ss_lines, "failed"));
 
@@ -1724,8 +1741,8 @@ test "integration: extracted handle statuses match declared Status enum" {
         checked += 1;
     }
 
-    // Must have checked all 24 handlers.
-    try std.testing.expectEqual(@as(u32, 24), checked);
+    // Must have checked all 23 handlers.
+    try std.testing.expectEqual(@as(u32, 23), checked);
 }
 
 test "render: Zig multi-status with other switches" {
@@ -1843,15 +1860,6 @@ test "sql: sql_starts_with_write" {
     try std.testing.expect(!sql_starts_with_write(""));
 }
 
-test "sql: body_references_sql detects execute calls" {
-    try std.testing.expect(body_references_sql("db.execute(sql, params)", .execute));
-    // not db.execute
-    try std.testing.expect(!body_references_sql("self.execute(callback)", .execute));
-    try std.testing.expect(!body_references_sql("return \"ok\"", .execute));
-    try std.testing.expect(body_references_sql("{ sql: variable }", .prefetch));
-    try std.testing.expect(!body_references_sql("return {}", .prefetch));
-}
-
 test "sql: braces inside strings don't break body scoping" {
     const content =
         \\export function prefetch(ctx) {
@@ -1879,11 +1887,9 @@ test "sql: Zig handle with comptime SQL constant" {
         \\}
     ;
     var iter = SqlStringIterator.init(content, test_function(content, 1).body, '"');
-    // No SQL string literals found.
+    // No SQL string literals found, and none needed: a Zig handler's
+    // SQL is its project's constants.
     try std.testing.expect(iter.next() == null);
-    // But body references execute.
-    const body = test_function(content, 1).body.text(content);
-    try std.testing.expect(body_references_sql(body, .execute));
 }
 
 // --- Operation registry ---
@@ -2292,7 +2298,6 @@ test "handlers table: what the scanner writes is the fixture's table" {
         try std.testing.expectEqual(@as(u32, 0), errors);
     }
     try expect_errors(&files, &diagnostics, &.{});
-    try expect_warnings(&files, &diagnostics, &.{});
     try std.testing.expectEqual(@as(usize, 12), annotations.items.len);
 
     // As `prelude.zig`'s `Operation`: `root` runs in the sidecar.
@@ -2371,7 +2376,7 @@ test "ts handle: a status returned as a bare string is extracted" {
         \\  return "archived";
         \\}
     ;
-    const statuses = extract_statuses_from_handle(test_body(content), ts_adapter.handle_patterns);
+    const statuses = try test_ts_statuses(content);
     // `ok` is always present: every handler can return it.
     try std.testing.expectEqual(@as(u8, 4), statuses.len);
     try std.testing.expect(has_name(&statuses, "ok"));
@@ -2424,7 +2429,7 @@ test "statuses_collect: a status that cannot be an enum field is an error, at it
         \\// [handle] .get_item
         \\export function handle(ctx, db) {
         \\  return "1st_try";
-        \\  return "SoldOut";
+        \\  return "2nd_try";
         \\}
         \\
     ;
@@ -2434,10 +2439,7 @@ test "statuses_collect: a status that cannot be an enum field is an error, at it
     handle.binding = .{ .function = test_function(content, 2) };
     const op_statuses = [_]OperationStatuses{.{
         .operation = "get_item",
-        .statuses = extract_statuses_from_handle(
-            handle.binding.function.body.text(content),
-            ts_status_patterns,
-        ),
+        .statuses = try test_ts_statuses(content),
     }};
     var diagnostics: Diagnostics = .{};
     var statuses = try statuses_collect(
@@ -2495,10 +2497,7 @@ test "statuses_collect: the status past the limit is an error, at its name" {
         annotations[index] = handle;
         op_statuses[index] = .{
             .operation = operation,
-            .statuses = extract_statuses_from_handle(
-                handle.binding.function.body.text(content),
-                ts_status_patterns,
-            ),
+            .statuses = try test_ts_statuses(content),
         };
     }
     var diagnostics: Diagnostics = .{};
@@ -4870,7 +4869,7 @@ fn test_live_route(operation: []const u8, comptime method: ?[]const u8) Annotati
     return route;
 }
 
-test "route_body_returned_check: a route's `body` key is refused, at the key" {
+test "route_body_returned_check: a route's `body` and `params` keys are refused, at the key" {
     const content =
         \\// [route] .a
         \\// match POST /a
@@ -4894,13 +4893,20 @@ test "route_body_returned_check: a route's `body` key is refused, at the key" {
     route_body_returned_check(&result.diagnostics, result.annotations.items, &result.files);
     // Only the returned object's own key: not a field of its `data`,
     // not an arrow's object, and not the other route's.
-    try expect_errors(&result.files, &result.diagnostics, &.{.{
+    // `params`, deleted, is refused the same way.
+    try expect_errors(&result.files, &result.diagnostics, &.{ .{
         .kind = .route_returns_body,
         .path = "src/t.ts",
         .line = 4,
         .column = 27,
         .operation = "a",
-    }});
+    }, .{
+        .kind = .route_params_returned,
+        .path = "src/t.ts",
+        .line = 12,
+        .column = 22,
+        .operation = "b",
+    } });
 }
 
 test "live_check: a read's GET route with a page, not a worker or a cron" {
@@ -5248,4 +5254,45 @@ test "emit_manifest_function: the bound name after has_body, nothing for a skipp
     skipped.binding = .skipped;
     try emit_manifest_function(stream.writer(), skipped);
     try std.testing.expectEqualStrings("", stream.getWritten());
+}
+
+/// An operation of `name` on `match`, its four phases: thirteen lines.
+fn test_route_operation(comptime name: []const u8, comptime match: []const u8) []const u8 {
+    return "// [route] ." ++ name ++ "\n// match " ++ match ++ "\n" ++
+        "export function route_" ++ name ++ "() { return {}; }\n\n" ++
+        "// [prefetch] ." ++ name ++ "\nexport function prefetch_" ++ name ++
+        "() { return {}; }\n\n" ++
+        "// [handle] ." ++ name ++ "\nexport function handle_" ++ name ++
+        "() { return \"ok\"; }\n\n" ++
+        "// [render] ." ++ name ++ "\nexport function render_" ++ name ++
+        "() { return \"\"; }\n\n";
+}
+
+test "routes: two operations on one method and path are an error, at the second's match" {
+    try test_scan_one_error(
+        comptime test_route_operation("list_items", "GET /items") ++
+            test_route_operation("search_items", "GET /items"),
+        .{ .kind = .route_shared, .line = 15, .column = 1 },
+        "search_items",
+    );
+}
+
+test "routes: another method, another path, or two patterns that differ are not refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const content = comptime test_route_operation("list_items", "GET /items") ++
+        test_route_operation("create_item", "POST /items") ++
+        test_route_operation("get_item", "GET /items/:id") ++
+        test_route_operation("new_item", "GET /items/new");
+    var result = try test_scan_path(content, "src/t.ts");
+    defer free_test_scan(&result.annotations);
+
+    _ = try operations_check(
+        arena.allocator(),
+        &result.diagnostics,
+        result.annotations.items,
+        &result.files,
+    );
+    try expect_errors(&result.files, &result.diagnostics, &.{});
 }

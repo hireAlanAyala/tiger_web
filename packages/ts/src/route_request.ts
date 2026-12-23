@@ -25,7 +25,6 @@ export interface RouteEntry {
 export interface RouteOutcome {
   id?: string;
   data?: unknown;
-  params?: Record<string, unknown>;
 }
 
 export type RouteFunction = (request: {
@@ -129,11 +128,11 @@ function dataCheck(operation: string, data: unknown): void {
     `(\`{ ... }\`): ${shown}; leave it out for none`);
 }
 
-/** The keys of a route's result the framework reads: the id, the data
- *  the later phases are given, and `params`, spread into a two-trip
- *  prefetch's `ctx` (docs/plans/audit-build-1.md section 2 plans its
- *  deletion). Any other key would be dropped without a word: refused. */
-const outcomeKeys = ["id", "data", "params"] as const;
+/** The keys of a route's result the framework reads: the id and the
+ *  data the later phases are given (`params`, once spread into a
+ *  two-trip prefetch, is gone: docs/plans/audit-build-1.md, section 2).
+ *  Any other key would be dropped without a word: refused. */
+const outcomeKeys = ["id", "data"] as const;
 
 /** Throws, naming the operation and the key, when `route` returned a
  *  key no phase reads. `body`, the key's name before `data`, is told
@@ -146,7 +145,7 @@ function outcomeKeysCheck(operation: string, outcome: object): void {
       dataCheck(operation, (outcome as RouteOutcome).data);
       continue;
     }
-    if (key === "id" || key === "params") continue;
+    if (key === "id") continue;
     if (key === "body") {
       throw new Error(`[route] .${operation}: route returned \`body\`: a route returns ` +
         `the operation's data as \`data\` (\`req.body\` is the request's own)`);

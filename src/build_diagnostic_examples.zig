@@ -577,13 +577,52 @@ fn example_names_a(kind: Kind) ?Example {
             .name = "sold_out",
             .related = .{ .at = "sold_out" },
         },
+        .status_not_literal => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  const status = pick(ctx.prefetched.stock);\n  return status;\n",
+            .at = "status",
+            .after = "return ",
+            .in = "[handle] .place_order",
+        },
+        .status_spelling => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.prefetched.stock) return \"sold-out\";\n",
+            .at = "\"sold-out\"",
+            .in = "[handle] .place_order",
+        },
+        .write_before_refusal => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  db.execute(\"UPDATE stock SET held = 1 WHERE id = ?1\", ctx.id)" ++
+                ".expectRows(1);\n" ++
+                "  if (!ctx.data.paid) return \"unpaid\";\n",
+            .at = "\"unpaid\"",
+            .in = "[handle] .place_order",
+            .related = .{ .at = "db.execute" },
+        },
+        .keep_without_write => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.data.paid) return { status: \"unpaid\", keep: true };\n",
+            .at = "keep",
+            .in = "[handle] .place_order",
+        },
+        .write_rows_unstated => .{
+            .path = ts,
+            .source = "// [handle] .pay_order\nexport function handle(ctx, db) {\n" ++
+                "  db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id);\n",
+            .at = "db.execute",
+            .in = "[handle] .pay_order",
+        },
         .status_name_invalid => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
-                "  return \"SoldOut\";\n",
-            .at = "SoldOut",
+                "  return \"1st_try\";\n",
+            .at = "1st_try",
             .in = "[handle] .place_order",
-            .name = "SoldOut",
+            .name = "1st_try",
         },
         .statuses_too_many => .{
             .path = ts,
@@ -792,6 +831,14 @@ fn example_code_a(kind: Kind) ?Example {
             .at = "body",
             .in = "[route] .get_order",
         },
+        .route_params_returned => .{
+            .path = ts,
+            .source = "// [route] .get_order\nexport function route(req) {\n" ++
+                "  return { id: req.params.id, params: { tab: req.params.tab } };\n",
+            .at = "params",
+            .after = "id, ",
+            .in = "[route] .get_order",
+        },
         .handle_async => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport async function handle(ctx, db) {\n",
@@ -898,10 +945,10 @@ fn example_code_b(kind: Kind) ?Example {
             .at = "SELECT * FROM tiger_web_log",
             .in = "[prefetch] .get_order",
         },
-        .sql_not_written_out => .{
+        .sql_not_literal => .{
             .path = ts,
             .source = handle ++ "  db.execute(statements.paid, ctx.id);\n",
-            .at = "db.execute(",
+            .at = "statements.paid",
             .in = "[handle] .place_order",
         },
         else => null,
@@ -971,11 +1018,7 @@ pub fn guide_write(writer: anytype) !void {
     try writer.writeAll(guide_head);
     for (std.enums.values(Kind)) |kind| {
         const text = diagnostic.text_of(kind);
-        try writer.print("\n## `{s}`\n\n{s}{s}.\n\n```\n", .{
-            @tagName(kind),
-            if (text.severity == .warning) "A warning: " else "",
-            text.title,
-        });
+        try writer.print("\n## `{s}`\n\n{s}.\n\n```\n", .{ @tagName(kind), text.title });
         try example_write(writer, kind);
         try writer.writeAll("```\n");
     }
@@ -1005,8 +1048,8 @@ const guide_head =
     \\- `= help:` what to write instead.
     \\
     \\The last line says how many errors there are, in how many files. The
-    \\build shows the first 64 and counts the rest. A warning does not stop
-    \\the build.
+    \\build shows the first 64 and counts the rest. Every kind is an error:
+    \\the build has no warnings.
     \\
     \\Each section below is one kind, with an example as the build prints it.
     \\
