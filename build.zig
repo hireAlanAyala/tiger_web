@@ -1466,6 +1466,11 @@ fn build_ci(
         build_ci_step(b, step_ci, &.{"bench"});
         // Simulation tests.
         build_ci_step(b, step_ci, &.{"test"});
+        // The sidecar simulation: the server against a simulated
+        // sidecar, built from the TypeScript example's project. A
+        // compile error in it stayed on main for five days while CI
+        // did not run it (docs/plans/todo.md, 2026-12-22).
+        build_ci_step(b, step_ci, &.{"test-sidecar"});
         // Cross-language adapter tests (Level 1: binary protocol boundary).
         // Must run after unit-test which generates the binary vectors.
         build_ci_step(b, step_ci, &.{"test-adapter"});

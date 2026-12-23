@@ -143,8 +143,8 @@ before anyone outside is handed the framework.
   a helper, the other expected a submitted operation's handle ahead of
   a due cron, against `decision-mutation-turn.md`. No production code
   changed.
-- [ ] **CI does not run `test-sidecar`**, which is how the above
-  stayed on `main` for five days. Add it to `ci -- test`.
+- [x] **CI does not run `test-sidecar`**, which is how the above
+  stayed on `main` for five days. **Done**: `ci -- test` runs it.
 
 ~~**A worker's result does not run an ordinary operation.**~~ **Done**
 (2026-12-17, sidecar protocol 16): a worker is one function and names
