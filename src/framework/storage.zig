@@ -31,6 +31,17 @@ const revocations = @import("revocations.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
+/// What only a test does to this file's storage (a death at COMMIT,
+/// `test_die_at_commit`): on in test builds, and in an executable
+/// whose root file asks for it (`pub const storage_test_hooks = true;`,
+/// `fuzz_tests.zig`), as `marks.enabled` is: its fuzzers drive a server
+/// through it. Off in every server a user runs.
+pub const test_hooks = builtin.is_test or
+    (if (@hasDecl(@import("root"), "storage_test_hooks"))
+        @import("root").storage_test_hooks
+    else
+        false);
+
 const c = @cImport({
     @cInclude("sqlite3.h");
     // Zig shim: wraps SQLITE_TRANSIENT calls in C inline functions.
@@ -1084,7 +1095,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         pub fn commit(self: *Storage) void {
             assert(self.in_transaction());
             const written = self.tables_written_take();
-            if (builtin.is_test and (self.test_die_at_commit or self.test_died)) {
+            if (test_hooks and (self.test_die_at_commit or self.test_died)) {
                 self.test_die_at_commit = false;
                 if (!self.test_died) {
                     self.test_died = true;
@@ -1099,7 +1110,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         }
 
         fn test_log_end(fd: std.posix.fd_t) void {
-            comptime assert(builtin.is_test);
+            comptime assert(test_hooks);
             const full = std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0) catch
                 @panic("test_log_end: /dev/full");
             defer std.posix.close(full);

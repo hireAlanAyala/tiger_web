@@ -175,8 +175,6 @@ const Action = enum {
     /// The request process is replaced by one with other code.
     deploy,
     submitted_dispatches,
-    /// The next COMMIT is where the server dies.
-    dies_at_commit,
     /// From the next write on, the log takes none (a full disk).
     log_breaks,
     idle,
@@ -230,7 +228,6 @@ const Weights = struct {
         weights.action.worker_socket_breaks = 1;
         weights.action.request_process_dies = @max(@min(weights.action.request_process_dies, 5), 1);
         weights.action.deploy = @max(@min(weights.action.deploy, 2), 1);
-        weights.action.dies_at_commit = @min(weights.action.dies_at_commit, 2);
         // Each costs a restart some steps later: rare.
         weights.action.log_breaks = @min(weights.action.log_breaks, 1);
         weights.action.submitted_dispatches = @min(weights.action.submitted_dispatches, 20);
@@ -373,6 +370,8 @@ const Env = struct {
     /// How often a process acts when it may: at once, or now and then.
     pace: PRNG.Ratio,
     restart_ratio: PRNG.Ratio,
+    /// How often the server dies at its next COMMIT.
+    death_ratio: PRNG.Ratio,
     mood: Mood,
     /// The end: nothing more is asked, and every process answers.
     draining: bool,
@@ -406,6 +405,11 @@ const Env = struct {
     log_off_restart_step: ?u64,
     /// The log took no writes as the last tick ended.
     log_was_off: bool,
+    /// A place in the pending index came free since the last look: a
+    /// dispatch was resolved or held (`PendingIndex.room_freed`).
+    room_freed: bool,
+    /// The dispatches held at the last look.
+    held_seen: u8,
     /// The bodies of the dispatches the next request makes, and of the
     /// one the next submitted operation makes: each its own.
     args_first: [128]u8,
@@ -468,6 +472,15 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
         2 => PRNG.ratio(1, 1_000),
         else => unreachable,
     };
+    // A run is stopped only after some 200 steps of its process (`Weights`),
+    // and a death ends every run: at the most, one in about 600 steps lets
+    // enough of them live.
+    env.death_ratio = switch (env.prng.int_inclusive(u8, 2)) {
+        0 => PRNG.ratio(1, 3_000),
+        1 => PRNG.ratio(1, 1_500),
+        2 => PRNG.ratio(1, 600),
+        else => unreachable,
+    };
     env.mood = .commits;
     env.draining = false;
     env.dispatches_count = 0;
@@ -481,6 +494,8 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.restart_due = false;
     env.log_off_restart_step = null;
     env.log_was_off = false;
+    env.room_freed = false;
+    env.held_seen = 0;
     env.stats = .{};
 
     // A directory of its own: seeds run side by side.
@@ -594,6 +609,10 @@ fn step(env: *Env) void {
         restart(env);
         return;
     }
+    if (env.prng.chance(env.death_ratio)) {
+        if (!h.storage.test_die_at_commit) env.stats.deaths_at_commit += 1;
+        h.storage.test_die_at_commit = true;
+    }
     switch (env.prng.enum_weighted(Action, env.weights.action)) {
         .request => if (!env.request.active) request_send(env),
         .workers_connect => h.connect_workers(),
@@ -616,10 +635,6 @@ fn step(env: *Env) void {
             env.posts += 1;
             h.sidecar.submitted_dispatch_args = dispatch_args(&env.args_submitted, env.posts, 0);
             h.sidecar.submitted_dispatch_name = harness.worker_name;
-        },
-        .dies_at_commit => {
-            if (!h.storage.test_die_at_commit) env.stats.deaths_at_commit += 1;
-            h.storage.test_die_at_commit = true;
         },
         .log_breaks => if (env.log_off_restart_step == null) {
             h.wal_break() catch unreachable;
@@ -795,6 +810,8 @@ fn generation_begin(env: *Env) void {
     env.request = .{};
     env.log_off_restart_step = null;
     env.log_was_off = false;
+    env.room_freed = false;
+    env.held_seen = 0;
     env.restart_due = false;
 }
 
@@ -1136,9 +1153,19 @@ fn drain(env: *Env) void {
         h.tick_all();
         request_poll(env);
         const settled = !env.request.active and env.dispatches_count == 0 and
-            h.worker_lifecycle_settled();
+            runs_none(env) and h.worker_lifecycle_settled();
         if (settled) break;
     } else @panic("worker lifecycle fuzz: the dispatches did not settle");
+}
+
+/// No worker process is in a run the model knows of: one killed is
+/// not over until its supervisor has started its place
+/// (`kills_observe`).
+fn runs_none(env: *const Env) bool {
+    for (env.runs) |run| {
+        if (run != null) return false;
+    }
+    return true;
 }
 
 /// Everything is resolved, and a server started on the log finds
@@ -1176,6 +1203,8 @@ fn observe(h: *TestHarness) void {
     model_check(env);
     slots_observe(env);
     env.log_was_off = h.wal.?.disabled;
+    env.room_freed = false;
+    env.held_seen = h.server.pending_index.held_count();
 }
 
 /// The kills the server asked since the last tick, and the processes
@@ -1378,6 +1407,7 @@ fn dispatch_resolved(env: *Env, header: *const EntryHeader) void {
         assert(rows == @intFromBool(header.entry_flags == .completion_failure));
     }
     env.entry_last.?.resolved = dispatch.*;
+    env.room_freed = true;
     env.dispatches[index] = env.dispatches[env.dispatches_count - 1];
     env.dispatches_count -= 1;
 }
@@ -1682,6 +1712,10 @@ fn submission_ended(env: *Env, dispatch: *Dispatch) void {
     } else if (pending.in_slot) {
         // It waited for room, and a place came free in the same tick:
         // it was taken again.
+        env.stats.waits_room += 1;
+    } else if (env.room_freed or h.server.pending_index.held_count() > env.held_seen) {
+        // It waited for room, and a place came free in the same tick:
+        // it is owed, and taken again when a slot is.
         env.stats.waits_room += 1;
     } else {
         assert(h.wal.?.disabled);
