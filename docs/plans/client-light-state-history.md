@@ -1345,3 +1345,48 @@ Rerun by the reviewing session, with a seed of its own for the fuzzer.
 Not done: the html5lib tokenizer tests the advisers asked for, the
 strict subset that refuses what it does not accept (this pass follows
 foreign content where they would refuse it), Firefox, Safari, SSE.
+
+## The second review of the travel design (2026-12-22)
+
+The first travel design gave every answer the commit number it read
+and the server's start, and judged "older" per swapped element. The
+three advisers (the chat, and the two simulated views) read it with
+the teapot decision in the brief. All three found the same fault and
+the design was changed.
+
+- **Commit numbers cannot order answers in a browser.** A write's
+  markup shows what its prefetch read, so stamping it with its own
+  commit is false; two reads of one commit differ (a filter typed
+  quickly); an older answer for a parent overwrites a newer child; a
+  server's start says "another", not "later". Changed: no commit
+  number and no start reach the browser. A stream's events apply in
+  arrival order, only a stream redraws what it drew, and the later of
+  two calls of one operation and id wins.
+- **Signals and script of a superseded read are as stale as its
+  markup.** Changed: such an answer is ignored whole.
+- **A live page's whole document as an event would never apply** (no
+  id on `<html>`). Changed: a whole document replaces `<body>`.
+- **Two html items next to each other were merged by the event's
+  format.** Changed: each item begins with its kind, `+` continues.
+- **The JSON of `js` and `signals` was not checked before the
+  commit.** Changed: a small validator, before any write.
+- **A reload on a build mismatch loses typed text and can loop.**
+  Changed: a notice, and the person reloads.
+- **A route that declines, asked by the engine, is an answer** (the
+  teapot), not `NoReply`. Changed: a notice.
+- **Replacing a stream raced the four-a-visitor limit.** Changed: a
+  stream is keyed by visitor, page and operation and replaced in one
+  tick.
+- **The build's digest did not cover the engine's bytes.** Changed: a
+  digest of the engine's file, new.
+- **The 20-second bound was not a proof.** Changed: a server deadline
+  of 10 s before the last CALL; the engine's 30 s is a policy, and
+  stops once a response begins.
+- **Order of work.** The chat: prove in a browser what applying an
+  answer means before fixing the wire. Taken as step 0.
+
+Not taken: moving the markup's rewrite into the build ("every
+language" excludes a source rewrite); dropping the order of dispatch
+from the CALL (the owner ruled the server knows it); one JSON value
+per event in place of lines (the lines keep markup readable in a
+browser's tools and cost less of the 64 KiB).

@@ -250,11 +250,10 @@ from its `sig`.
 - The page carries everything at once: the render's list is folded
   into the one document, its signals as first values and its `js` as
   inert data the engine runs once loaded. Advisers agree; not ruled.
-- `/kissly.js` is loaded by an ordinary script element in the head,
-  written by the developer as Datastar's is today. It runs before the
-  body is read, hides the page until the first fill, and shows an
-  error if that fails. In development the server says when a page
-  holds client pieces and does not load it.
+- The engine's file is loaded by a script element the server's pass
+  writes into the head; the developer writes none. Its address holds
+  the digest of its bytes. It runs before the body is read, hides the
+  page until the first fill, and shows an error if that fails.
 - The browser fills every `{{ }}`; the server never runs the page's
   JavaScript.
 - A true-or-false attribute is present or absent, by HTML's own list.
@@ -266,38 +265,46 @@ from its `sig`.
 
 ## When an answer arrives
 
-By a navigation, as the answer to a call, or over SSE on a live page.
-A call's answer and a live event have the same format.
+By a navigation, as the answer to a call, or over a live page's
+stream. A call's answer and a live event have the same format. How
+each travels, and the reasons, are in `client-travel.md`; the rules:
 
-0. **What it carries.** The commit number of the state it read, the
-   server's start beside it (the server's counter of commits, in
-   memory, starts at zero at each start), and its session. The pass
-   writes them onto `<html>`. No address: the engine does no
-   navigation, so an answer is always for the document that asked.
-1. **One whole answer, applied whole.** Advisers agree; not ruled.
-2. **Older is judged per element, not per page.** Each swapped
-   element is compared with what is in place by commit number and the
-   server's start. A call's `js` and `signals` are never dropped for a
-   commit number: they are instructions, not a picture. Advisers
-   agree; not ruled. A page's one commit number cannot do it: a
-   write's answer and the live re-render of the same commit come over
-   two connections in either order; a read of one table would be
-   thrown away for a write to another; and after a restart an open
-   page would discard everything until the new count passed the old.
-3. **Of two reads of one operation from a page, only the later one's
-   answer is applied.** Advisers agree; not ruled.
-4. **An answer identical to the last applied is skipped**, by a
-   checksum of the whole encoded list. A live page's first event then
-   repeats nothing of the first load, and `js` does not run again at
-   each reconnect. Advisers agree; not ruled.
-5. **Signals.** A signal not yet live is made with its `sig` value. A
+0. **What it carries.** A stamp, `<build> <sum>`: the digest of the
+   engine's file and a checksum of the answer's list. No commit
+   number and no mark of the server's start reach the browser: the
+   second review showed that neither can order two answers (a write's
+   markup shows what its prefetch read; two reads of one commit
+   differ; a restart is another server, not a later one). No address:
+   the engine does no navigation, so an answer is always for the
+   document that asked.
+1. **A stream's events are applied in the order they arrive.**
+2. **What a stream draws, only that stream redraws.** A call's markup
+   for an element a stream drew, or one inside it, is not applied. On
+   a live page a write's render says what happened with `signals`,
+   `js` and elements outside the live part. Chosen, the owner's to
+   change.
+3. **Of two calls of one operation with one id, an answer to the
+   earlier is ignored whole** once the later's has been applied.
+4. **Every other answer is applied whole, when it arrives.** A
+   write's answer is never dropped.
+5. **Within an answer, markup first**, then its `signals` and `js` in
+   the list's order, then the redraw, then the promise resolves. It
+   resolves for an answer that was ignored too.
+6. **A stream's event identical to the last from that stream is
+   skipped**, by `sum`: the first event after a navigation repeats
+   nothing, and `js` does not run again at each reconnect.
+7. **Signals.** A signal not yet live is made with its `sig` value. A
    live one is changed only by `signals(...)`. A signal no script on
    the page declares any more ends.
-6. **One uninterrupted step.** Reading the answer, the signals,
-   filling the new markup's `{{ }}`, the swap and the redraw are one
+8. **One uninterrupted step.** Reading the answer, the swap, the
+   signals, filling the new markup's `{{ }}` and the redraw are one
    step. Compiled handlers raised inside it are dropped, not queued; a
    listener the developer added with `addEventListener` is not
    covered.
+
+What this leaves, for the guide: on a page with no stream, a read
+sent before a write and answered after it shows the older state until
+something asks again.
 
 The swap is the copied morph, unchanged. A form control follows the
 copy: what a person typed is kept unless the server's value for it
@@ -316,7 +323,8 @@ There is no gate and no queue: a call is sent when it is made, and two
 writes in flight may cross. What they do to each other is the
 application's. Each call carries where it stands in the order its page
 dispatched them: the page's instance and a counter. The server has it
-in the log and the failure record, and for the application's own rule
+in the CALL, the failure record and the call records (not the
+write-ahead log, which records writes), for the application's own rule
 (an older draft arriving after a newer one). Nothing of the
 framework's acts on it: whether a later arrival is dropped or applied
 depends on the operation (a replaced text, an added one), which only
@@ -324,7 +332,7 @@ its author knows.
 
 It travels in the CALL, as `ctx.dispatch` (a placeholder; null for a
 worker, a cron and a re-render), so the failure record holds it and
-replay stays exact. Advisers agree; not ruled. It is a visitor's
+replay stays exact. It is a visitor's
 claim, never authority, and it orders one tab only.
 
 ## Failures
@@ -334,12 +342,16 @@ that the operation succeeded; the page says whether it did.
 
 - **The server answered that it failed.** Its answer is the
   framework's failure page, applied like any answer, and the promise
-  resolves. Where the notice goes: one place on the page, replaced,
-  never appended again (advisers agree; not ruled).
+  resolves. The notice goes into the element with the id
+  `kissly-failure` (the engine keeps one at the end of the body unless
+  the page has its own), replaced, never appended again. A page of
+  another build, and an address no route takes, are answered the same
+  way, each with its own notice.
 - **No answer came.** The promise rejects with an `Error` named
   `"NoReply"`. What the page shows then is the developer's code in the
   browser ("a page or toast"): a `catch`, or one `unhandledrejection`
-  listener. When to give up is open, below.
+  listener. The engine gives up when the connection fails or no
+  response has begun within 30 seconds.
 
 ## Markup, the policy and the server's pass
 
@@ -349,7 +361,7 @@ language. Nothing in the developer's source is rewritten.
 **The build reads each language's literals.** It finds, in the
 project's string literals, three things: a signals script, an
 `on<event>="..."` attribute and a `{{...}}`. It compiles each and
-writes one file, `/kissly.js`: the engine and a table from each
+writes one file, served at an address that holds its digest: the engine and a table from each
 piece's exact text to its compiled function. It also refuses a server
 value inside a handler or a `{{ }}`, which the pass cannot see. An
 adapter for another language needs only what it needs for SQL already:
@@ -571,57 +583,48 @@ owner's to change:
 - **An operation with no record** is called with `null` for its id:
   `operation.search_products(null, { q })`. One shape for every call.
 - **Where the advisers agreed and nothing was ruled**, their answer is
-  taken: the first load folds the list into the document; one whole
-  answer, applied whole; older judged per element; the later of two
-  reads applied; an identical answer skipped; a redraw at once; the
-  order of dispatch in the CALL; the failure notice in one place,
-  replaced; a route that declines stays as it is.
+  taken: the first load folds the list into the document; a redraw
+  at once; the order of dispatch in the CALL; the failure notice in
+  one place, replaced. "Older judged per element" was taken and then
+  withdrawn after the second review; the rules above replace it.
 
 ## Open
 
-1. **design**: a deadline on a whole request. Today only a CALL has
-   one (5 s). Without it the browser gives up while the server
-   commits, and a second press makes a second record. When the
-   promise rejects follows from it (the chat: 30 s, provisional; the
-   other advisers: derived from the server's bounds).
-2. **design**: the build's fingerprint on the page and on each call,
-    a mismatch answered with a reload. Today an open page after a
-    deploy calls with the old shape and is declined in silence.
-3. **design**: a live stream re-renders the request it was opened
-    with, so a filter applied by `operation` on a live page is undone
-    at the next commit. And how a live page's stream is opened.
-4. **design**: what a re-render may know of the page it renders for
-    (it carries no order of dispatch).
-5. **design**: the pass's strict subset and the html5lib tokenizer
-    tests; the fuzzer against a browser's parse, ported with the pass
-    to Zig.
-6. **design**: Firefox, Safari, SSE; select, radio, `<details>`.
-7. **design**: the example's `create_collection` refuses an empty
-    name in its route, to be fixed. Advisers agree (not ruled) that a
-    route that declines stays as it is, and that validation that needs
-    a message is `handle`'s, with a status.
-8. **design**: the order in which one answer's `html`, `js` and
-    `signals` are applied.
-9. **design**: an answer of another session. The first rule made it a
-    navigation ending every signal; the engine now does no navigation.
-10. **design**: which literals the build reads: every literal of a
-    handler file takes a `{{` in an e-mail's text for ours; the
-    arguments of a render's methods would not.
-11. **design**: whether the signals script may hold `let` and
-    statements, and when they run; whether `event` is there in a
-    handler.
-12. **design**: the same top-level function name in two scripts glued
-    onto one page (the build sees files, not pages).
-13. **design**: the policy refuses the inline `<style>` and `<script>`
-    the example's pages have today.
-14. **design**: the cost of working out every `{{ }}` again on a large
-    page, measured on one page only.
-15. **design**: tree-sitter in the tool: its generated parser is
+Answered by `client-travel.md` since this list was first written: the
+deadline on a whole request, the build's mark and what an old page is
+told, how a live page's stream is opened and kept to its filter, the
+order within one answer, and which literals the build reads (the
+arguments of `html`, `js` and a returned string).
+
+1. **owner**: how a project lists its own files (a library, a
+   stylesheet, an image) and names them in markup.
+2. **design**: the pass's strict subset and the html5lib tokenizer
+   tests; the fuzzer against a browser's parse, ported with the pass
+   to Zig.
+3. **design**: Firefox, Safari, the stream through a real proxy;
+   select, radio, `<details>`.
+4. **design**: the example's `create_collection` refuses an empty
+   name in its route, to be fixed: validation that needs a message is
+   `handle`'s, with a status.
+5. **design**: an answer made for another session (a sign-out in
+   another tab). The engine does no navigation; today a stream ends
+   when its visitor's session changes, and a call is answered as the
+   new session.
+6. **design**: whether the signals script may hold `let` and
+   statements, and when they run; whether `event` is there in a
+   handler.
+7. **design**: the same top-level function name in two scripts glued
+   onto one page (the build sees files, not pages).
+8. **design**: the policy refuses the inline `<script>` the example's
+   pages have today; they move to the signals script or a listed
+   file.
+9. **design**: the cost of working out every `{{ }}` again on a large
+   page, measured on one page only.
+10. **design**: tree-sitter in the tool: its generated parser is
     fetched by hash; a syntax error has a place and no message.
 
 ## Next
 
-The render's answer and the engine are built together. Before them,
-the travel path (what an answer carries, how it is compared and
-applied, over a call and over SSE) is designed and reviewed. Before
-building in the framework: the build order of `audit-build-1.md`.
+`client-travel.md` holds the travel design and the order of work. Its
+first step is a browser experiment that settles how an answer is
+applied, before the wire format is fixed.
