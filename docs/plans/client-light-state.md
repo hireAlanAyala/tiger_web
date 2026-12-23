@@ -557,6 +557,25 @@ points of view (simulated). Where all three agree:
   browser's parse before and after. No simpler way for every language
   was found by any of them.
 
+**Against `decision-teapot.md` (the owner asked, 2026-12-22).** The
+advisers were not given that decision, and on one point their answer,
+and the session's, breaks it. "The promise rejects when the server
+answers that it failed" makes the outcome reach the developer's code
+as well as the page: two signals for one fact, and a status by another
+name. By the teapot the promise means what 200 means: the server
+produced an answer and it is on the page, not that the operation
+succeeded. So the ruling of the morning stands as it was: resolved
+whenever an answer was applied, the framework's failure page included;
+rejected only when no answer came, where there is no page. The
+advisers' case (`await operation.save(...); box.value = ""` erasing
+the text after a failed save) is code deciding by an outcome in the
+browser: what follows from an outcome is the render's to send
+(`signals({ body: "" })` from the status that saved). After `await`
+goes only what is true of any answer, such as a button enabled again.
+For the guide. What the teapot does take from the round: the
+framework's notice for a failed call is one place on the page,
+replaced, never appended again.
+
 Where they split:
 
 - **Typing while a save is in flight.** The chat: the developer's.
