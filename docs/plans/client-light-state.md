@@ -430,6 +430,18 @@ What follows from it here (the session's reading, to be corrected):
 - The server's guarantees are untouched: nothing here lets the
   browser hold authority.
 
+## To be revisited: native controls and a light `sig` (the owner)
+
+The owner, 2026-12-22, after the question of drag and drop on phones
+came back unsettled: "I think we need to revisit the native controls
+with a light sig declaration. Let the user figure all else out".
+
+This puts in question the parts of this document that go past that:
+the closed subset of section 2 and its list of what a handler may
+read, a handler held to be pure, the bounds, and anything built for a
+gesture. What it means for each is not yet worked out with the owner;
+until it is, sections 2, 6 and 7 are not the design.
+
 ## To rule (the owner)
 
 1. Handlers as JavaScript compiled by the build, in the subset of
