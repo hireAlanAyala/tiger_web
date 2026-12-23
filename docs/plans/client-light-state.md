@@ -1,13 +1,22 @@
 # The client's light state: `sig`, `{{ }}`, `operation`, and the server's pages
 
-The design, ruled by the owner on 2026-12-22 ("Lets try this I like
-it", "Yes tree sitter", "Yes to all"). Not built in the framework; two
-throwaway experiments built it outside the repository. How it was
-reached, the experiments' measurements and the advisers' rounds are
-in `client-light-state-history.md`; the invariant and the parked
-write reference are in `draft_client-engine.md`.
+The browser side of the framework: the state a page holds in the
+browser, how a developer writes it, how the server's answers change
+it, and how the browser sends. Ruled by the owner on 2026-12-22 ("Lets
+try this I like it", "Yes tree sitter", "Yes to all") and by his later
+rulings below. Not built in the framework; four throwaway experiments
+built parts of it outside the repository. How it was reached, the
+experiments and the advisers' rounds are in
+`client-light-state-history.md`; the invariant and the parked write
+reference are in `draft_client-engine.md`. It follows
+`docs/internal/decision-teapot.md`.
+
+Where a rule rests only on the advisers' agreement and the owner has
+not ruled on it, it says "advisers agree; not ruled".
 
 ## The owner's rulings
+
+All of 2026-12-22 unless dated.
 
 - The server owns everything; client state is ephemeral.
 - "it's ok if the client runtime can't have the same guarantees that
@@ -23,6 +32,34 @@ write reference are in `draft_client-engine.md`.
   of it named after every operation in the server, and we invoke it
   like a local function, but underneath the hood it actually makes an
   API call."
+- A call is a dispatcher, not a function with a value: "we don't need
+  to rely on save note to give us a value it's more of a dispatcher.
+  The operation will sse something back into the client. A new signal
+  or new ui". Its promise resolves, with no value, once the answer is
+  on the page ("Yes").
+- When the server cannot reply: "The page will have its own
+  programmable client side failure features. Can be a page or toast
+  up to the user. Only when the server cannot reply."
+- No gate and no queue on calls: "we let that be business logic and
+  we default to the ordering design where the client writes clues to
+  the order of dispatch so the server knows what the client intended".
+- A render's answer comes by separate methods: "We would use
+  something closer to datastar. A server method for sending the html
+  and a server method for sending the js separately". And "the server
+  can also use any js to the client to be ran immediately".
+- The server changes a signal only by `signals({...})` ("Yes this
+  seems fine"), below.
+- The engine does no navigation. Whether a read changes the address
+  bar and what the back button does: "Maybe this is business logic?"
+  Whether the query string is part of a page's identity: "same".
+- Every language: "Whatever we do needs to work for all future
+  languages".
+- Pages are strings in the handler's own language: "I'm leaning
+  strings. With ai writing most code syntax ide missing features on
+  strings are not a big deal and all languages gave them" (have them).
+- Handlers keep the native spelling: "Yes keep on click".
+- Large data: "Outside store. Client sends them. There's an unpack
+  primitive on the server."
 - State per row: "Is there an easy way to do this with the primitive
   we decided on already or should we say at that point you must reach
   out to a server operation with a resource id." Both, below.
@@ -31,80 +68,336 @@ write reference are in `draft_client-engine.md`.
 - The page's JavaScript is read by tree-sitter in the framework's Zig
   tool.
 - JavaScript is assumed on.
+- Ruled with the teapot check: the promise means what the teapot's 200
+  means (below), and text typed while a save is in flight is the
+  developer's.
 
-## What a developer writes
+## What a developer writes in the browser
 
-```html
-<div id="note">
-  <script>
-    sig body = ${note.body};
+A note's page, rendered by a read operation in TypeScript. `esc` is the
+markup encoder the example has today; `scriptValue` stands for the
+encoder for a script, whose name is open.
+
+```ts
+// [render] .get_note
+export function render(ctx: RenderContext): string {
+  const note = ctx.prefetched.note;
+  return `<div id="note">
+  <script type="kissly">
+    sig noteId = ${scriptValue(note.id)};
+    sig body = ${scriptValue(note.body)};
     sig message = "";
+    sig sending = false;
     function left() { return 500 - body.length; }
     async function save() {
-      const status = await operation.save_note(noteId, { body });
-      if (status === "ok") message = "Saved";
+      sending = true;
+      try { await operation.save_note(noteId, { body }); }
+      finally { sending = false; }
     }
   </script>
-
   <form onsubmit="save()">
-    <textarea id="note-body" oninput="body = this.value">{{body}}</textarea>
+    <textarea oninput="body = this.value">{{body}}</textarea>
     <span>{{left()}}</span>
-    <button disabled="{{body.length === 0}}">Save</button>
+    <button disabled="{{sending || body.length === 0}}">Save</button>
   </form>
-  <p role="status">{{message}}</p>
-</div>
+  <p id="note-message" role="status">{{message}}</p>
+</div>`;
+}
+```
+
+"Saved" is not written in the browser. The write's render sends it:
+
+```ts
+// [render] .save_note
+export function render(ctx: RenderContext) {
+  switch (ctx.status) {
+    case "ok": return [signals({ message: "Saved" })];
+    case "too_long": return [signals({ message: "Too long" })];
+  }
+  throw new Error("unreachable: " + ctx.status);
+}
 ```
 
 - **`sig name = value;`** beside `let` and `const`, which keep their
-  meaning. A primitive: a boolean, a number, a string. Its first
-  value is a literal or a value of the server's, which the build
-  encodes for a script by itself.
+  meaning. A primitive: a boolean, a number, a string. Its first value
+  is a literal or the server's value through the encoder for a script.
 - **Read and assigned by its name**, in the script and in native
   `on<event>` handlers.
-- **`{{expr}}`** in text and in an attribute's value, worked out
-  again whenever any signal changes. `this` in it is the element the
+- **`{{expr}}`** in text and in an attribute's value, worked out again
+  whenever a signal it reads changes. `this` in it is the element the
   expression is on (for text, the element that holds it), as in a
   handler. For a formula used more than once, an ordinary function.
 - **`operation.<name>(id, data)`**: lowercase, generated from the
   server's operations a browser may call, shaped as the server's own.
-  It returns a promise of the status and never throws: one of the
-  operation's statuses, or `"failed"` (the server said so),
-  `"unknown"` (no answer came; nothing is sent again), `"busy"`
-  (another write of this page is unanswered; refused, not queued).
-- **The page after a write is the developer's to ask for**, by a read
-  operation; a live page updates by itself. A message such as
-  "Saved" is a signal the developer sets.
-- **A new record's id is the developer's.** For the guide: made once
-  when the form is rendered, a second press after `"unknown"` sends
-  the same id and is safe; made at each press, it makes a second
-  record.
-- **A native `<form>`** is kept for Enter, autofill, password
-  managers and the browser's validation; the engine stops the
-  browser's own submit.
+  It dispatches. Its promise resolves, with no value, when an answer
+  has been applied to the page, whatever the answer says: the
+  framework's failure page is an answer. It rejects only when no
+  answer came; nothing is sent again. There is no status in the
+  browser to branch on.
+- **What follows from an outcome is the render's to send.** After
+  `await` goes only what is true of any answer, such as a button
+  enabled again.
+- **A native `<form>`** is kept for Enter, autofill, password managers
+  and the browser's validation; the engine stops the browser's own
+  submit.
 - **Everything else is the developer's JavaScript**, as written. Not
   ours: drag and drop, touch, charts, widgets.
 
+## What a render returns
+
+A string, or a list of:
+
+- `html(markup)`: markup put in place by its elements' ids, through
+  the copied swap;
+- `js(code, values)`: JavaScript the browser runs when the answer is
+  applied;
+- `signals({ name: value, ... })`: new values for signals.
+
+A render does nothing by side effect: what reaches the browser is what
+it returns. The names are placeholders. Because each method's argument
+is the text to read, the build need not take every string of a handler
+file for a page.
+
+A write that adds a message to a list and scrolls to it:
+
+```ts
+// [render] .post_message
+export function render(ctx: RenderContext) {
+  switch (ctx.status) {
+    case "ok": {
+      const rows = ctx.prefetched.messages
+        .map((m) => `<li id="message-${esc(m.id)}">${esc(m.body)}</li>`)
+        .join("");
+      return [
+        html(`<ul id="messages">${rows}</ul>`),
+        js("document.getElementById(id).scrollIntoView()",
+          { id: `message-${ctx.id}` }),
+        signals({ draft: "" }),
+      ];
+    }
+  }
+  throw new Error("unreachable: " + ctx.status);
+}
+```
+
+The code of `js` is text fixed in the source, read and compiled by
+the build as a handler's is: under the policy the browser runs nothing
+else. So a server value never goes into the code; it goes beside it,
+in `values`. How the code names its values is open; here it is a bare
+name.
+
+## How the server changes a signal
+
+- `sig x = ...` sets the value once: when the signal first appears,
+  again after it went and came back, or in a new document.
+- After that, a page that arrives never changes it. The server changes
+  it only by `signals({ x: ... })` in a render's list.
+- The browser assigns it whenever it likes, with no trip to the
+  server: that is what it is for.
+- A read's render may not send a signal that the browser's code
+  assigns (refused by the build): a live page's re-render would undo
+  what the person did. A write's render may (`signals({ body: "" })`
+  from the status that saved).
+
+What this gives up: a value that both the person and the server move
+(a wizard's step an approver moves) is written by hand, in about four
+lines, where it is needed. A `sig` marked to follow the server can be
+added later without changing what today's code means.
+
+## Staying in the browser
+
+A signal changes with no trip to the server, and the page redraws from
+it at once. For a thing that should feel instant: change the signal
+first, dispatch second, and do not send that value back from the
+write's own render (two fast presses would show the first answer's
+number for a moment).
+
+The engine does no navigation of its own. A link is the browser's: a
+new document, every signal anew. A read by `operation` puts its answer
+in place and touches no address. A developer who wants the address to
+follow writes `history.pushState` in their own code.
+
 ## State per row of a list
 
-A declaring element is never repeated: compiled code is the same for
-every request. "Which one row" (the open one, the selected one, the
-one being edited) is one signal on the list holding a row's id, and
-the row carries its id as data from the server:
+"Which one row" (the open one, the selected one, the one being edited)
+is one signal on the list holding a row's id, and the row carries its
+id as data from the server:
 
-```html
-<ul id="orders">
-  <script>sig open = "";</script>
-  <li id="order-${o.id}" data-id="${o.id}">
+```ts
+return `<ul id="orders">
+  <script type="kissly">sig open = "";</script>
+  ${orders.map((o) => `<li id="order-${esc(o.id)}" data-id="${esc(o.id)}">
     <button onclick="open = this.closest('li').dataset.id">Details</button>
     <div hidden="{{open !== this.closest('li').dataset.id}}">...</div>
-  </li>
-</ul>
+  </li>`).join("")}
+</ul>`;
 ```
 
 State of each row apart is a native control's own (kept across a swap
 by the element's id) or the server's: an operation called with the
-row's id. For the guide: an id read from the page is a string, and a
-row's id is its record's, never its position.
+row's id.
+
+## Signals by name
+
+A signal is known by the build in the file that declares it. In the
+browser a page has one set of signals by name. A second declaration
+of a name on one page is refused at load in development. No element
+needs an id for it, and nesting means nothing. A signal lives while a
+script that declares it is on the page; one that returns starts anew
+from its `sig`.
+
+## The first load
+
+- The page carries everything at once: the render's list is folded
+  into the one document, its signals as first values and its `js` as
+  inert data the engine runs once loaded. Advisers agree; not ruled.
+- `/kissly.js` is loaded by an ordinary script element in the head,
+  written by the developer as Datastar's is today. It runs before the
+  body is read, hides the page until the first fill, and shows an
+  error if that fails. In development the server says when a page
+  holds client pieces and does not load it.
+- The browser fills every `{{ }}`; the server never runs the page's
+  JavaScript.
+- A true-or-false attribute is present or absent, by HTML's own list.
+- For `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
+  carries the signal's server value in the control, and the engine
+  writes the property, never the attribute.
+- Without the engine, a bare signal and a control show the server's
+  value, an expression shows nothing, and no handler runs.
+
+## When an answer arrives
+
+By a navigation, as the answer to a call, or over SSE on a live page.
+A call's answer and a live event have the same format.
+
+0. **What it carries.** The commit number of the state it read, the
+   server's start beside it (the server's counter of commits, in
+   memory, starts at zero at each start), and its session. The pass
+   writes them onto `<html>`. No address: the engine does no
+   navigation, so an answer is always for the document that asked.
+1. **One whole answer, applied whole.** Advisers agree; not ruled.
+2. **Older is judged per element, not per page.** Each swapped
+   element is compared with what is in place by commit number and the
+   server's start. A call's `js` and `signals` are never dropped for a
+   commit number: they are instructions, not a picture. Advisers
+   agree; not ruled. A page's one commit number cannot do it: a
+   write's answer and the live re-render of the same commit come over
+   two connections in either order; a read of one table would be
+   thrown away for a write to another; and after a restart an open
+   page would discard everything until the new count passed the old.
+3. **Of two reads of one operation from a page, only the later one's
+   answer is applied.** Advisers agree; not ruled.
+4. **An answer identical to the last applied is skipped**, by a
+   checksum of the whole encoded list. A live page's first event then
+   repeats nothing of the first load, and `js` does not run again at
+   each reconnect. Advisers agree; not ruled.
+5. **Signals.** A signal not yet live is made with its `sig` value. A
+   live one is changed only by `signals(...)`. A signal no script on
+   the page declares any more ends.
+6. **One uninterrupted step.** Reading the answer, the signals,
+   filling the new markup's `{{ }}`, the swap and the redraw are one
+   step. Compiled handlers raised inside it are dropped, not queued; a
+   listener the developer added with `addEventListener` is not
+   covered.
+
+The swap is the copied morph, unchanged. A form control follows the
+copy: what a person typed is kept unless the server's value for it
+changed between the two pages. A control that mirrors a signal
+(`value="{{body}}"`) has one owner: its attribute's text is the same
+on every page, so the swap never touches it, and the engine alone
+writes its value from the signal.
+
+A signal's assignment redraws at once the bindings that read it, so
+the page is redrawn before the next line runs. Advisers agree; not
+ruled.
+
+## The order of dispatch
+
+There is no gate and no queue: a call is sent when it is made, and two
+writes in flight may cross. What they do to each other is the
+application's. Each call carries where it stands in the order its page
+dispatched them: the page's instance and a counter. The server has it
+in the log and the failure record, and for the application's own rule
+(an older draft arriving after a newer one). Nothing of the
+framework's acts on it: whether a later arrival is dropped or applied
+depends on the operation (a replaced text, an added one), which only
+its author knows.
+
+It travels in the CALL, as `ctx.dispatch` (a placeholder; null for a
+worker, a cron and a re-render), so the failure record holds it and
+replay stays exact. Advisers agree; not ruled. It is a visitor's
+claim, never authority, and it orders one tab only.
+
+## Failures
+
+By the teapot, every answer means the server produced an answer, not
+that the operation succeeded; the page says whether it did.
+
+- **The server answered that it failed.** Its answer is the
+  framework's failure page, applied like any answer, and the promise
+  resolves. Where the notice goes: one place on the page, replaced,
+  never appended again (advisers agree; not ruled).
+- **No answer came.** The promise rejects. What the page shows then is
+  the developer's code in the browser ("a page or toast"); its
+  spelling is open. When to give up is open, below.
+
+## Markup, the policy and the server's pass
+
+**Pages are strings** in the handler's own language, in every
+language. Nothing in the developer's source is rewritten.
+
+**The build reads each language's literals.** It finds, in the
+project's string literals, three things: a signals script, an
+`on<event>="..."` attribute and a `{{...}}`. It compiles each and
+writes one file, `/kissly.js`: the engine and a table from each
+piece's exact text to its compiled function. It also refuses a server
+value inside a handler or a `{{ }}`, which the pass cannot see. An
+adapter for another language needs only what it needs for SQL already:
+finding the string literals.
+
+**Each language's SDK gives two encoders**, one for markup and one for
+a script, nothing else. The markup encoder escapes both `{` and `}`:
+with `{` alone, a developer's stray `{{` is closed by a visitor's `}}`
+and their text becomes an expression.
+
+**The server's pass** runs over the rendered markup before it is sent,
+one program for every language. A handler attribute becomes a `data-`
+attribute, the developer's `{{ }}` becomes a marker, and the page's
+commit number and session are written onto `<html>`. There the bytes
+still tell the developer's `{{` from a visitor's (the encoder wrote
+that one as an entity), which the browser erases before the engine can
+look. A build that only reads cannot tell them apart, and a rewrite of
+each language's source is ruled out by "every language".
+
+**The pass is sound only as a real HTML tokenizer over a strict subset
+that refuses the rest**, checked against the html5lib tokenizer tests
+and by a fuzzer that compares a browser's parse before and after.
+Advisers agree; not ruled. Every state of it is bounded.
+
+**The engine ties text to code in the browser.** At load, and in the
+one step when an answer arrives, it reads each signals script for its
+first values, listens on each `data-` handler with the compiled
+function of its text, and fills each marker with the compiled function
+of its text. A text the build never saw has no function: it does
+nothing, and in development the page says so. Only code the build read
+ever runs.
+
+**The policy.** The framework sends a strict content security policy
+on every page: no inline script, no code made at run time. Before the
+engine binds a handler, the browser itself refuses to run it.
+
+**The signals script is inert in the browser**, by a type the browser
+does not run (`<script type="kissly">` here; the spelling is the
+owner's). Its `sig` declarations come first, each `sig name = <literal
+or the encoder's hole>;`, so the engine reads the first values with a
+few lines and no parser; functions follow, compiled by the build.
+
+**What it asks of the developer's markup:** data through the encoder,
+in quoted attribute values; handlers quoted; a signals script before
+the place that shows its value; each signals script opening and closing
+in one literal; each handler's value and each `{{ }}` in one literal
+with no hole in it. A page may otherwise be glued from as many pieces,
+conditions and helpers as the developer likes.
 
 ## What the build refuses
 
@@ -112,588 +405,205 @@ In the build's format (`build_diagnostic.zig`).
 
 1. **A `sig` whose first value reads a signal.** A `sig` is a value,
    set once. Help: `{{quantity * price}}`, or a function.
-2. **A `sig` whose first value is neither a literal nor the
-   server's** (`sig t = Date.now()`).
-3. **A declaring element with no id; a name declared twice in one
-   element; a nested declaration that hides an outer one; a `sig`
-   script in a loop.**
-4. **A signal's name declared again** (a local, a parameter, a name
-   in a pattern) in its declaring element's code. With this the build
-   needs no analysis of scopes: each use of the name is, by its kind
-   in the tree, a reference (compiled), a declaration (refused) or a
-   property (left).
-5. **An input whose handler assigns a signal from `this.value` or
-   `this.checked` and whose value is not `{{thatSignal}}`.** What
-   goes through a helper or `event.target` is not checked.
-6. **`operation`**: a name the server does not have, where the call
-   is a literal; `operation[name]`; a call inside `{{ }}` (it would
-   send at every redraw).
-7. **In the page's scripts**: the same top-level name in two scripts
-   of a page; `document.write`; `document.currentScript`; `with`.
+2. **A `sig` whose first value is neither a literal nor a call of the
+   encoder for a script** (`sig t = Date.now()`, or any other hole).
+3. **A server value in client code:** a hole inside a handler, a
+   `{{ }}` or a script's code. Help: "put it in a `sig` or in a
+   `data-` attribute and read `this.dataset`". In TypeScript a
+   backtick or `${` of the client code's own ends the string or makes
+   a hole, and is refused by this rule by name.
+4. **A signals script not closed in its literal.**
+5. **A backslash in client code inside a string**, which the server's
+   language would eat in silence (`\S` becomes `S`).
+6. **The same text compiled two ways.** `{{message}}` in two files is
+   one function when `message` is a signal in both; if a name is a
+   signal in one file and an ordinary name in another within the same
+   text, the build says which two.
+7. **A signal's name declared again** (a local, a parameter, a name in
+   a pattern) in client code of the file that declares it. With this
+   the build needs no analysis of scopes: each use of the name is, by
+   its kind in the tree, a reference (compiled), a declaration
+   (refused) or a property (left).
+8. **An input whose handler assigns a signal from `this.value` or
+   `this.checked` and whose value is not `{{thatSignal}}`.** What goes
+   through a helper or `event.target` is not checked.
+9. **`operation`**: a name the server does not have, where the call is
+   a literal; `operation[name]`; a call inside `{{ }}` (it would send
+   at every redraw).
+10. **A read's render that sends a signal the browser's code assigns.**
+11. **In client code**: `document.write`, `document.currentScript`,
+    `with`.
 
-Not checked (two advisers wanted it, and it needs the scopes
-tree-sitter does not give): a bare name that nothing declares.
+Refused at load, in development: a name declared as a signal twice on
+one page. Not checked: a bare name that nothing declares (it needs the
+scopes tree-sitter does not give).
 
-## The page's scripts are one module
+## Large data
 
-For a strict content security policy (no inline script, no code made
-at run time), the build moves a page's scripts and handlers into one
-static module and replaces each handler by a reference. What differs
-from a script written in place, for the guide: strict mode; nothing
-lands on `window` unless assigned there; the code runs after the page
-is read; a handler no longer finds its form's members by a bare name
-(`this.form.reset()`, not `reset()`). A signal's first value travels
-in the page as data.
+A body is at most 64 KiB, `data` is JSON, and a call has no progress,
+so a file cannot be sent today. The design is a claim check, a design
+of its own, after the engine.
 
-## The first paint
-
-The browser fills every `{{ }}`; the server never runs the page's
-JavaScript. At the first load an element that declares signals is not
-shown, keeping its room, until it is filled; if the engine fails, an
-error is shown there. A true-or-false attribute is present or absent,
-by HTML's own list; the build never sends a raw `{{` in an attribute.
-For `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
-carries the signal's server value in the control and the engine
-writes the property, never the attribute: that is what keeps the
-copied swap's comparison, and refusal 5's promise.
-
-## When the server's page arrives
-
-By a navigation, as the answer to a read, or again over SSE on a live
-page. The swap is the copy's. For a signal:
-
-0. Each page carries the commit number of the state it read, its
-   address (with what names its record) and its session. A page older
-   than the last applied is dropped whole. Another address or session
-   is a navigation, the browser's own: every signal ends, and nothing
-   below applies.
-1. Each signal keeps a baseline: the value the last applied page
-   declared for it.
-2. The new page declares a value equal to the baseline (`Object.is`):
-   the client's value is kept.
-3. It declares another value: the client's value and the baseline
-   become the server's.
-4. It declares a signal not yet live: made with the server's value.
-5. No element of that id declares that name after the swap: the
-   signal ends. One that returns starts anew.
-6. Reading the page, rules 2 to 5, filling the new page's `{{ }}`,
-   the swap and the redraw are one uninterrupted step. Compiled
-   handlers raised inside it are dropped, not queued; a listener the
-   developer added with `addEventListener` is not covered.
-
-A form control follows the copy: what a person typed is kept unless
-the server's value for it changed between the two pages.
-
-## Pages as strings: how the build and the engine meet (the session's design, being tested)
-
-The owner leans to pages staying strings in the handler's language,
-and asked the session to work out what that leaves open. This
-section is that; a third experiment tests it on real render
-functions. Where it differs from the sections above, it is marked.
-
-**The build only reads. Nothing in the developer's source is
-rewritten.** It finds, in the string literals of the project's
-files, three things: a signals script, an `on<event>="..."`
-attribute, a `{{...}}`. It compiles each and writes one file,
-`/kissly.js`: the engine and a table from each piece's exact text to
-its compiled function. An adapter for another language needs only
-what it needs for SQL already, finding the string literals.
-
-**The engine ties text to code in the browser.** At load, and in the
-one step when a page arrives, it reads each signals script for its
-first values, takes each `on<event>` attribute off its element and
-listens with the compiled function of that text, and fills each
-`{{ }}` with the compiled function of that text. A text the build
-never saw has no function: it does nothing, and in development the
-page says so. So only code the build read ever runs.
-
-**That rests on the server's strict content security policy**, sent
-on every page by the framework: before the engine has taken a
-handler's attribute off, the browser itself refuses to run it. With
-no such policy `onclick="open = !open"` would run natively against
-`window`.
-
-What follows:
-
-1. **Unbroken at the smallest grain, not the page.** Each signals
-   script opens and closes in one literal; each handler's value and
-   each `{{ }}` lies in one literal with no hole in it. A page may be
-   glued from as many pieces, conditions and helpers as the developer
-   likes. Refused: a script not closed in its literal; a hole inside
-   a handler, a `{{ }}` or a script's code ("a server value in client
-   code: put it in a `sig` or in a `data-` attribute and read
-   `this.dataset`").
-2. **A hole is allowed in one place: a `sig`'s first value**, and
-   there it must be a call of the framework's encoder for a script
-   (the build reads the hole's expression and refuses any other).
-   (Differs from above: the build cannot encode by itself when it
-   rewrites nothing.)
-3. **The signals script is inert in the browser.** A plain `<script>`
-   holding `sig` would be refused by the policy with an error in the
-   console at every load. So it carries a type the browser does not
-   run. Spelling the owner's: `<script type="kissly">` here.
-   Its `sig` declarations come first, each `sig name = <literal or
-   the encoder's hole>;`, so the engine reads the first values with a
-   few lines and no parser; functions follow, compiled by the build.
-4. **Names: per file in the build, flat per page in the browser.** A
-   signal is known in the file that declares it. In the browser a
-   page has one set of signals by name; a second declaration of a
-   name on one page is refused at load in development. No element
-   needs an id for it, and nesting means nothing. (Differs from
-   above: identity was the declaring element's id and the name.) A
-   signal lives while a script that declares it is on the page.
-5. **The same text compiled two ways is refused.** `{{message}}` in
-   two files is one function when `message` is a signal in both. If a
-   name is a signal in one file and an ordinary name in another
-   within the same text, the build refuses and says which two.
-6. **`esc` also escapes `{`**, so the server's data never makes a
-   `{{ }}`. Even unescaped, a `{{ }}` from data could only match a
-   function the build already compiled.
-7. **A control that mirrors a signal has one owner.** With
-   `value="{{body}}"` the attribute's text is the same on every
-   page, so the copied swap never touches the control; the engine
-   alone writes the control's value from the signal, after the rule
-   for signals. (Simpler than above: the swap's comparison is not
-   involved.)
-8. **The first paint.** `/kissly.js` is loaded by an ordinary script
-   element in the head, written by the developer as Datastar's is
-   today; it runs before the body is read, hides the page until the
-   first fill, and shows an error if that fails. (Differs from above:
-   the whole page, not each declaring element; the build marks
-   nothing.) In development the server says when a page holds client
-   pieces and does not load it.
-9. **JavaScript inside another language's string.** In TypeScript the
-   page's client code sits in a backtick string: a backtick or `${`
-   of its own ends the string or makes a hole, which rules 1 and 2
-   then refuse by name. Client code in strings uses `+`, or escapes.
-
-## What writing 33 features found (2026-12-22, syntax only, nothing run)
-
-Three Opus agents each wrote the features of one kind of app (a shop's
-admin, a live team tool, a forms site) with this document as their only
-manual. 14 came out clean, 18 awkward, 1 impossible. Code nobody ran:
-this finds where the primitive and this document run out, not bugs.
-
-Found by more than one of them, most serious first:
-
-1. **What happens to a write's page is not said** (all three). The
-   guide says a write's `render` tells what happened; `operation`
-   gives back only the status, so each message is written again in
-   the browser, and a counter cannot learn its new number from its own
-   write. Asked for: the write's page is put in place by id, as a
-   read's is, and the promise still gives the status.
-2. **`"busy"` refuses and the whole page shares it** (all three). A
-   write nobody sees (a typing ping, a read marker, a draft saved by
-   itself) makes the person's Send or Submit fail; each wrote a queue
-   or a retry loop by hand, about twenty lines. Asked for: the page's
-   writes wait in order, or a call may be marked as replaceable.
-3. **A write cannot be tied to the page that includes it** (two). A
-   count that should feel instant counts twice or dips back; a dropped
-   card cannot stay where it was let go. Asked for: the promise gives
-   the commit number too, or resolves once a page at or past that
-   commit is in place.
-4. **Nothing runs when a page is put in place** (two). Scrolling to
-   the newest message, focus after a redraw and marking a room read
-   were written as functions with effects inside a hidden `{{ }}`,
-   which also carries an `operation` call past refusal 6. Asked for:
-   one event on `document` after each page, with its commit number.
-5. **A read's answer overwrites what is being typed** (one, the
-   filter box). A `sig` whose first value is the server's echo of the
-   box is replaced by the answer to an earlier read; two reads'
-   answers are applied in the order they arrive. Asked for: only the
-   answer to the page's latest read is applied.
-6. **A file cannot be sent** (the one impossible feature): a body is
-   at most 64 KiB, `data` is JSON, a call has no progress.
-7. **A backslash in client code inside a backtick string** is eaten
-   by the server's language in silence: `\S` becomes `S`, a regular
-   expression that is valid and wrong. Point 9 of "Pages as strings"
-   names only the backtick and `${`. The build can see and refuse it.
-
-**The owner's ruling on finding 1 (2026-12-22):** "we don't need to
-rely on save note to give us a value it's more of a dispatcher. The
-operation will sse something back into the client. A new signal or new
-ui". So `operation.<name>(id, data)` dispatches; what the write's
-`render` returns is put on the page as a read's page is (rules 0 to 6:
-its markup by id, a signal's value where the server's changed), and
-"Saved" or "Too long" is the server's, written once. This replaces
-"The page after a write is the developer's to ask for" and "A message
-such as "Saved" is a signal the developer sets" above. The call
-returns a promise that resolves, with no value, once the answer is on
-the page (owner: "Yes"); there is no status in the browser to branch
-on. When the server answers that it failed, its answer is its own
-failure page. When it cannot answer, the owner: "The page will have its
-own programmable client side failure features. Can be a page or toast
-up to the user. Only when the server cannot reply." So that case alone
-is the developer's code in the browser; its spelling is open.
-
-**The owner's ruling on finding 2 (2026-12-22):** no gate and no
-queue. A call is sent when it is made; `"busy"` is gone. What two
-writes in flight do to each other is the application's: "we let that
-be business logic and we default to the ordering design where the
-client writes clues to the order of dispatch so the server knows what
-the client intended". So each call carries where it stands in the
-order its page dispatched them (the page's instance and a counter),
-and the server has it: in the log and the failure record, and for the
-application's own rule (an older draft arriving after a newer one).
-Nothing of the framework's acts on it: whether the later arrival is
-dropped or applied depends on the operation (a replaced text, an added
-one), which only its author knows. Open: how a handler reads it. For
-the guide: a draft that saves by itself does not send the next until
-the last is answered.
-
-**On finding 6, the owner's earlier design (recovered 2026-12-22 from
-the architecture chat's history of 2026-04-26; written nowhere in this
-repository until now).** A claim check: data too large for an
-operation is put in storage the framework manages, and the operation
-carries a reference. As the chat recovered the owner's decisions
-(paraphrased there, not his words): no upload API and no publish API
-of its own; `pack(value)` exists, and any operation call carries
-packed data (`api.image_upload({ image })` with `image =
-api.pack(file)`, in today's spelling `operation.image_upload(id, {
-image: pack(file) })`); messages handled in a tick stay bounded; the
-handle does not read the bytes, it dispatches a worker and the render
-says "loading"; a worker reads or streams them; the browser owns a
-retry by hand. An earlier spelling, `api.publish().toLink()` and
-`ctx.payload.read()` in a worker, was replaced by `pack`. The chat's
-own suggestions at the time, not known to be approved: packing does no
-I/O and the call uploads; the bytes are durable in the store before
-the operation is acknowledged; unattached bytes end by a TTL. Not
-recovered, so open: what the reference holds, whether the browser
-sends the bytes to the store or the server takes them, the server's
-disk or an outside store, how a file is served back and who may read
-it, the failure record and replay, every limit.
-
-**The owner on large data, 2026-12-22:** "Outside store. Client sends
-them. There's an unpack primitive on the server." And from the chat's
-history of 2026-05-03 (the owner's message, paraphrased there): the
-spellings `pack(data)`, `unpack(url)` and `unpack(url).stream`; the
-reference is a URL; `unpack` is called in a worker; data too large
-that is not packed is a build error. Suggested by the chat then and
-not known to be approved: the browser writes with a signed, one-use
-permission; packed bytes never change (named by their content), so a
-replay finds the same bytes; only a worker may unpack. Never settled:
-who signs and when, what the browser may write, whether the server
-checks the bytes are there before the handle runs, how the store is
-set up and where its secret is kept, how a file is shown to a visitor
-and who may see it, bytes nobody attached, replay, every limit. This
-is a design of its own, after the engine.
-
-**The owner's ruling on finding 4 (2026-12-22):** no event of the
-engine's. "the server can also use any js to the client to be ran
-immediately": a page from the server may carry JavaScript that runs
-when the page is put in place, so scrolling to the newest message or
-moving the focus is said by the render that knows it happened. After
-the developer's own call, the code after `await` does it; for a
-change nobody on the page asked for, the browser's own
-`MutationObserver` remains. Open: how such a script is told from the
-signals script (which only declares), whether it runs at every page
-that carries it, and, with pages as strings, that its text is one the
-build compiled, as a handler's is. To pin beside it: a signal's
-assignment has redrawn the page before the next line runs.
-
-The shape, the owner, same day: "We would use something closer to
-datastar. A server method for sending the html and a server method for
-sending the js separately". So a render's answer is not one string
-with a script in it: the markup is sent by one method and JavaScript
-to run by another, as Datastar's patch-elements and execute-script
-events are. The methods' names, whether a signal's value has a third,
-and what a render that returns a plain string means are open. It
-helps the build: the argument of each method is the text to read, so
-it no longer has to take every string of a handler file for a page.
-
-**The owner on three open points (2026-12-22).** Whether a read
-called from the browser changes the address bar and what the back
-button does: "Maybe this is business logic?" Whether the query string
-is part of a page's identity: "same". So the engine does no navigation
-of its own: a link is the browser's (a new document, every signal
-anew), a read by `operation` puts its answer in place and touches no
-address, and a developer who wants the address to follow writes
-`history.pushState` in their own code. The address then leaves rule 0:
-a page that arrives is always for the document that asked. On whether
-the build rewrites the markup or only reads it: "Whatever we do needs
-to work for all future languages". That rules out a rewrite of each
-language's source and a tagged template (few languages have one). To
-test: the server, which is one program for every language, rewrites
-the rendered markup on its way out. There the bytes still tell the
-developer's `{{` from a visitor's (the encoder wrote that one as an
-entity), which the browser erases before the engine can look.
-
-**How the server changes a signal (the owner, 2026-12-22: "Yes this
-seems fine").** `sig x = ...` sets the value once, when the signal
-first appears (and again after it went and came back, or in a new
-document). After that a page that arrives never changes it; the
-server changes it only by `signals({ x: ... })` in a render's list.
-The browser assigns it whenever it likes, with no trip to the server:
-that is what it is for. A read's render may not send a signal that
-the browser's code assigns (refused by the build): a live page's
-re-render would undo what the person did. This replaces rule 3 of
-"When the server's page arrives" ("kept unless the server's value
-changed"). Explored first in 25 places of the 33 features: the old
-rule went wrong in 12, in silence and set off by other people; this
-one in 4, each a line left out of a render, the same every time. What
-it gives up: a value that both the person and the server move (a
-wizard's step an approver moves), written by hand in four lines where
-it is needed; a `sig` marked to follow the server can be added later
-without changing what today's code means. For the guide: change the
-signal first and dispatch second for a thing that should feel instant,
-and do not send that value back from the write's own render (two fast
-presses would show the first answer's number for a moment).
-
-Left to the developer by each agent's own advice, to be said in the
-guide: no list in the browser (a repeating group is the server's rows;
-dependent options are all rendered and hidden, and Safari does not hide
-an `<option>`); a draft lost when its record is deleted or changed by
-another (a tombstone; the version taken at the first keystroke, not at
-the save); presence needs a table and a cron; a live page's 65,095
-bytes beside the pattern of every row's details rendered hidden.
-
-Where this document is silent, by all three: the encoder's name; how
-a live page's stream is opened; whether the signals script may hold
-`let` and statements, and when they run; whether `event` is there in a
-handler; when the redraw happens; whether the query string is part of
-a page's address (if it is, every filter, sort and page is a navigation
-that ends every signal); how long until `"unknown"`; the id of an
-operation with no record. Where it contradicts itself: the sections
-before "Pages as strings" still name signals by their element's id
-(refusal 3), and hide each declaring element at the first paint where
-point 8 hides the page.
-
-Each refusal of the build fired on first drafts, 37 times in all, most
-often a `${ }` in a handler (11) and an input without its
-`value="{{ }}"` (5); every one was a real mistake. None caught the
-bugs above.
-
-The write-ups, with the code of every feature, are not in the
-repository.
-
-## What the third experiment found (2026-12-22, pages as strings, run)
-
-The shop's pages as strings in real TypeScript render functions, a
-build that only reads them, the engine matching each piece by its
-text, under a strict policy. In `kissly-light-state-experiment-3`,
-outside the repository. Rerun by the session: build 83 of 84 checks,
-browser 100 of 112, the rest marked as findings. 6.5 KB gzipped for
-this app; the engine's first pass on 1,020 elements, 290 bindings and
-144 handlers 1.6 ms; the same page arriving again about 11 ms.
-
-It works: every page, rules 0 to 6, the mirrored control, a name
-declared twice refused at load, a handler assembled at run time never
-run, no raw `{{` in any frame, positions exact inside a literal with
-holes. Two things do not hold as designed:
-
-1. **Point 6 is wrong: `esc` cannot keep a visitor's `{{ }}` from
-   being read as ours.** The browser decodes an escaped brace before
-   the engine sees the page, so a product named `{{quantity}}` showed
-   the quantity. No code of the visitor's runs (only text the build
-   compiled has a function), but their text is replaced by a signal's
-   value. A page that is only read cannot say which braces were the
-   developer's.
-2. **Point 1's policy is noisy: Chromium reports every `on<event>`
-   attribute when it is parsed,** not when it would run, and again
-   when the morph sets it: 144 console errors a load on the large
-   page. Nothing of the visitor's runs, which is the point of the
-   policy; the reports cannot be stopped by the engine. Allowing the
-   compiled handlers by hash (`'unsafe-hashes'`) silences them, and
-   then a handler runs natively, and wrongly, when the engine did not
-   load (`body = this.value` assigns `document.body`).
-
-Both come from the build only reading. A build that rewrites the
-literal (the handler to a `data-` attribute naming its function, the
-`{{ }}` to a marker) has neither, and needs a rewrite per language of
-the server. That choice is the owner's.
-
-Smaller: every literal of every handler file is read, so a `{{` in an
-e-mail's text is taken for ours; a backslash in client code is eaten
-by the TypeScript string; a first value is JSON only; with no engine
-loaded the page shows raw `{{ }}` (against "The first paint"); the
-policy also refuses the inline `<style>` and `<script>` the example's
-pages have today; the commit number, address and session have to be
-written onto the page by the framework. Not run: Firefox, Safari, SSE,
-select, radio, `<details>`.
-
-## The advisers' fourth round (2026-12-22): how a render's answer travels
-
-Ten questions, options and no recommendation, to the architecture
-chat and to two Opus agents taking TigerBeetle's and the Zig founder's
-points of view (simulated). Where all three agree:
-
-- **A page's one commit number cannot be what discards an answer.**
-  A write's answer and the live re-render of the same commit come over
-  two connections in either order, and a newer page throws away the
-  write's `js` and `signals`, which are instructions, not a picture.
-  A read of one table is thrown away for a write to another. And the
-  server's counter (`Commits`, in memory) starts at zero at each
-  start, so after a deploy an open page discards everything until the
-  new count passes the old. Asked for: compare per swapped element,
-  with the server's start beside the number; never drop a call's `js`
-  and `signals` for a commit number.
-- **The promise rejects when the server answers that it failed**, not
-  only when it cannot reply: `await operation.save(...); box.value =
-  ""` otherwise runs after a failed save and erases what was typed.
-  The reason and the failure's reference go with the rejection; no
-  notice is appended to the page (today each failure appends another).
-  This would change the owner's ruling of this morning; his to rule.
-- **The first load folds the list into the one document** (signals as
-  first values, `js` as inert data the engine runs once loaded). A
-  live page's first event then repeats it: the engine skips an answer
-  whose checksum is the last one it applied, which also stops `js`
-  running again at each reconnect.
-- **One whole answer, applied whole**, the same format for a call and
-  a live event; "unchanged" is the whole encoded list.
-- **A route that declines stays as it is**; validation that needs a
-  message is `handle`'s, with a status. The example's
-  `create_collection` refuses an empty name in its route and is wrong
-  by this.
-- **Of two reads of one operation from a page, only the later one's
-  answer is applied.**
-- **The order of dispatch is in the CALL** (`ctx.dispatch`, null for a
-  worker, a cron, a re-render), so the failure record holds it and
-  replay stays exact; a visitor's claim, never authority; it orders
-  one tab only, so a draft across tabs needs a row's version.
-- **A signal's assignment redraws at once**, the bindings that read it.
-- **The server's pass over rendered markup is sound only as a real
-  HTML tokenizer over a strict subset that refuses the rest**, checked
-  against the html5lib tokenizer tests and by a fuzzer that compares a
-  browser's parse before and after. No simpler way for every language
-  was found by any of them.
-
-**Against `decision-teapot.md` (the owner asked, 2026-12-22).** The
-advisers were not given that decision, and on one point their answer,
-and the session's, breaks it. "The promise rejects when the server
-answers that it failed" makes the outcome reach the developer's code
-as well as the page: two signals for one fact, and a status by another
-name. By the teapot the promise means what 200 means: the server
-produced an answer and it is on the page, not that the operation
-succeeded. So the ruling of the morning stands as it was: resolved
-whenever an answer was applied, the framework's failure page included;
-rejected only when no answer came, where there is no page. The
-advisers' case (`await operation.save(...); box.value = ""` erasing
-the text after a failed save) is code deciding by an outcome in the
-browser: what follows from an outcome is the render's to send
-(`signals({ body: "" })` from the status that saved). After `await`
-goes only what is true of any answer, such as a button enabled again.
-For the guide. What the teapot does take from the round: the
-framework's notice for a failed call is one place on the page,
-replaced, never appended again.
-
-Where they split:
-
-- **Typing while a save is in flight.** The chat: the developer's.
-  The Zig view: no render may send a signal the browser assigns.
-  TigerBeetle's: the engine keeps, per signal, the dispatch counter at
-  its last assignment by the browser, and an answer to an earlier call
-  does not overwrite it.
-- **The handler's spelling.** The Zig view: `data-on-click` in the
-  source; the native `onclick` under a policy that forbids it is what
-  the pass is rescuing. The others kept the native spelling.
-- **"No reply".** The chat: 30 s, provisional. The other two: derived
-  from the server's own bounds, which first needs a deadline on a whole
-  request (today only a CALL has one, 5 s), or the browser gives up
-  while the server commits and a second press makes a second record.
-
-**Settled from the splits (2026-12-22).** Text typed while a save is
-in flight is not the framework's: an explicit `signals({ body: "" })`
-means that and nothing less, and an engine that set it aside for
-something typed since would make the render's word depend on the
-browser's history. For the guide: empty the box in the handler as the
-call is made (`operation.send_message(id, { body }); body = ''`; the
-call took its data), and choose that or the server's confirmation
-knowing what each loses. The handler's spelling: the owner, "Yes keep
-on click": native `on<event>` in the source; the server's pass turns
-it into a `data-` attribute before a browser sees it, so the policy
-has nothing to report.
-
-Found on the way, in the server: a live stream re-renders the request
-it was opened with, so a filter applied by `operation` on a live page
-is undone at the next commit; an open page after a deploy calls with
-the old shape and is declined in silence (asked for: the build's
-fingerprint on the page and on each call, a mismatch answered with a
-reload).
-
-## What the fourth experiment found (2026-12-22): the server's pass, run
-
-One forward pass over the rendered markup in the server, before it is
-sent: a handler attribute becomes a `data-` attribute, the
-developer's `{{ }}` a marker, the page's commit number and session are
-written onto `<html>`. In `kissly-light-state-experiment-4`, outside
-the repository; a state machine of about 60 states after HTML's own
-tokenizer rules, written to be ported to Zig, every state bounded.
-Rerun by the session, with a seed of its own for the fuzzer.
-
-- **Both findings of the third experiment are closed.** No policy
-  violation and no console error under the strict policy, at load and
-  at every arriving page; with no engine and no policy nothing runs
-  natively. A visitor's `{{x}}` stays their text in nine hostile
-  spellings in thirteen places each.
-- **The encoder must escape `}` as well as `{`.** With `{` alone, a
-  developer's stray `{{` is closed by a visitor's `}}` and their text
-  becomes an expression (7 of 1,500 generated fragments in the
-  session's run). With both: none.
-- **The pass and Chromium's parser never disagreed dangerously**: in
-  4,500 generated fragments and 70 named attacks, the browser had no
-  handler and no binding the pass did not make. Harmless
-  disagreements: inside `<noscript>`, an unclosed HTML child of
-  `foreignObject`, duplicate attributes.
-- The copied morph is unchanged. The same 1,020-element page arriving
-  again takes 5 to 6 ms (10 before); the pass 0.6 ms in node, 9% more
-  bytes, 1.6% gzipped; the engine 6.6 KB gzipped.
-- **Each language's SDK gives the encoder for markup and the encoder
-  for a script, nothing else.** The build still reads each language's
-  literals, to compile the pieces and to refuse a server value inside
-  a handler or a `{{ }}`, which the pass cannot see.
-- It asks of the developer's markup: data through the encoder, in
-  quoted attribute values; handlers quoted; a signals script before
-  the place that shows its value. Without the engine a bare signal
-  and a control show the server's value and an expression shows
-  nothing.
-
-Not done: the html5lib tokenizer tests the advisers asked for, the
-strict subset that refuses what it does not accept (this pass follows
-foreign content where they would refuse it), Firefox, Safari, SSE.
+- The owner: the bytes go to an outside store, the browser sends them,
+  and the server has `unpack`.
+- From the architecture chat's history (2026-04-26 and 2026-05-03, the
+  owner's decisions paraphrased there, not his words): no upload API
+  and no publish API of its own; `pack(data)` exists and any operation
+  call carries packed data (`operation.image_upload(id, { image:
+  pack(file) })`); the reference is a URL; `unpack(url)` and
+  `unpack(url).stream`, called in a worker; the handle does not read
+  the bytes, it dispatches a worker and the render says "loading";
+  messages handled in a tick stay bounded; the browser owns a retry by
+  hand; data too large that is not packed is a build error.
+- Suggested by the chat then, not known to be approved: packing does
+  no I/O and the call uploads; the bytes are durable in the store
+  before the operation is acknowledged; the browser writes with a
+  signed, one-use permission; packed bytes never change (named by
+  their content), so a replay finds the same bytes; only a worker may
+  unpack; unattached bytes end by a time to live.
+- Never settled: what the reference holds beyond a URL; who signs and
+  when; what the browser may write; whether the server checks the
+  bytes are there before the handle runs; how the store is set up and
+  where its secret is kept; how a file is shown to a visitor and who
+  may see it; bytes nobody attached; the failure record and replay;
+  every limit.
 
 ## Left to the developer, and said in the guide
 
-- The page after a write, and any message about it.
-- A signal keeps its value across a page that declares it the same:
-  a dialog stays open unless the handler closes it.
-- A draft is replaced when the data under it changes; whether it
-  survives a change and a change back depends on timing.
-- Typing after a submit may be replaced by a page that follows.
+- A new record's id is the developer's. Made once when the form is
+  rendered, a second press after no answer came sends the same id and
+  is safe; made at each press, it makes a second record.
+- An id read from the page is a string; a row's id is its record's,
+  never its position.
+- After `await` goes only what is true of any answer; what follows
+  from an outcome is the render's to send.
+- Text typed while a save is in flight is the developer's. An explicit
+  `signals({ body: "" })` means that and nothing less. Either empty
+  the box in the handler as the call is made
+  (`operation.send_message(id, { body }); body = ''`: the call took its
+  data) or wait for the server's confirmation, knowing what each loses.
+- Change the signal first and dispatch second for a thing that should
+  feel instant; do not send that value back from the write's own
+  render.
+- A draft that saves by itself does not send the next until the last
+  is answered. The order of dispatch orders one tab only: a draft
+  across tabs needs a row's version.
+- A draft is lost when its record is deleted or changed by another: a
+  tombstone; the version taken at the first keystroke, not at the
+  save.
+- A value both the person and the server move is written by hand.
+- A signal keeps its value across every page that arrives: a dialog
+  stays open unless a handler closes it or a write's render sends
+  `signals(...)`.
+- The address follows a read only by the developer's
+  `history.pushState`.
+- No list in the browser: a repeating group is the server's rows;
+  dependent options are all rendered and hidden, and Safari does not
+  hide an `<option>`.
+- Presence needs a table and a cron.
+- A live page's event holds at most 65,095 bytes, which limits the
+  pattern of every row's details rendered hidden.
+- Client code inside a string uses `+` or escapes for a backtick or
+  `${` of its own, and no backslash.
+- Compiled client code is not a script written in place: strict mode;
+  nothing lands on `window` unless assigned there; a handler does not
+  find its form's members by a bare name (`this.form.reset()`, not
+  `reset()`).
 - The server works out again anything it commits; a value the browser
   worked out is never trusted.
-- Two forms on one page wait for each other.
 - Everything a handler does beyond signals and `operation`.
 
-## Measured (the second experiment)
+## Measured
 
-The engine 193 lines; the copy 558, unchanged; a browser loads 3.9 KB
-minified and gzipped for the engine, the swap and a page's code. 83
-checks in headless Chromium and 16 of the build passed, with a parser
-from npm in tree-sitter's place.
+The fourth experiment (the server's pass, run in headless Chromium,
+outside the repository in `kissly-light-state-experiment-4`):
+
+- No policy violation and no console error under the strict policy,
+  at load and at every arriving page. With no engine and no policy,
+  nothing ran natively.
+- A visitor's `{{x}}` stayed their text in nine hostile spellings in
+  thirteen places each. With the encoder escaping `{` alone, 7 of
+  1,500 generated fragments turned a visitor's text into an
+  expression; with both braces, none.
+- In 4,500 generated fragments and 70 named attacks, the browser had
+  no handler and no binding the pass did not make. Harmless
+  disagreements: inside `<noscript>`, an unclosed HTML child of
+  `foreignObject`, duplicate attributes.
+- A 1,020-element page arriving again: 5 to 6 ms with the copied morph
+  unchanged. The pass: 0.6 ms in node, 9% more bytes, 1.6% gzipped.
+  The engine: 6.6 KB gzipped.
+- Not run: the html5lib tokenizer tests, the strict subset (this pass
+  follows foreign content where the subset would refuse it), Firefox,
+  Safari, SSE.
+
+The third experiment (pages as strings in real TypeScript renders,
+`kissly-light-state-experiment-3`): the engine's first pass on 1,020
+elements, 290 bindings and 144 handlers took 1.6 ms. Not run there:
+select, radio, `<details>`.
+
+Writing 33 features of three kinds of app against the design (syntax
+only, nothing run): each refusal fired on first drafts, 37 times in
+all, every one a real mistake.
 
 ## Open
 
-1. **Where the markup is.** The build compiles what it can read as a
-   literal. The owner, first "Not sure", then, shown the choice
-   between string-built renders, template files and a mix: "I'm
-   leaning strings. With ai writing most code syntax ide missing
-   features on strings are not a big deal and all languages gave
-   them" (have them). So: pages stay strings in the handler's own
-   language. What that asks of the build (how a signal's script, its
-   handlers and its `{{ }}` are tied together when a page is glued
-   from pieces; how compiled code reaches a string the developer's
-   function returns; JavaScript quoted inside another language's
-   string) is not designed. Both experiments read whole pages from
-   files.
-2. **Two `${ }`**: the server's holes and a developer's own template
-   literal in a page's script read the same.
-3. The copy's tests are ours, in a browser: `<details>`, select and
-   radio, Firefox and Safari are untested.
-4. The cost of working out every `{{ }}` again on a large page.
-5. tree-sitter in the tool: its generated parser is fetched by hash;
-   a syntax error has a place and no message.
+Marked **owner** for a spelling or a developer-facing choice,
+**design** otherwise.
+
+1. **owner**: the names of a render's methods (`html`, `js`,
+   `signals`) and of its return type.
+2. **owner**: the signals script's type (`<script type="kissly">`).
+3. **owner**: the name of the encoder for a script.
+4. **owner**: how the code of `js(code, values)` names its values.
+5. **owner**: how a handler reads the order of dispatch
+   (`ctx.dispatch`).
+6. **owner**: the spelling of the page's own features for no reply.
+7. **owner**: the id given to an operation with no record.
+8. **owner**: redirects, deferred by the teapot decision until the
+   client side is built.
+9. **design**: a deadline on a whole request. Today only a CALL has
+   one (5 s). Without it the browser gives up while the server
+   commits, and a second press makes a second record. When the
+   promise rejects follows from it (the chat: 30 s, provisional; the
+   other advisers: derived from the server's bounds).
+10. **design**: the build's fingerprint on the page and on each call,
+    a mismatch answered with a reload. Today an open page after a
+    deploy calls with the old shape and is declined in silence.
+11. **design**: a live stream re-renders the request it was opened
+    with, so a filter applied by `operation` on a live page is undone
+    at the next commit. And how a live page's stream is opened.
+12. **design**: what a re-render may know of the page it renders for
+    (it carries no order of dispatch).
+13. **design**: the pass's strict subset and the html5lib tokenizer
+    tests; the fuzzer against a browser's parse, ported with the pass
+    to Zig.
+14. **design**: Firefox, Safari, SSE; select, radio, `<details>`.
+15. **design**: the example's `create_collection` refuses an empty
+    name in its route, to be fixed. Advisers agree (not ruled) that a
+    route that declines stays as it is, and that validation that needs
+    a message is `handle`'s, with a status.
+16. **design**: the order in which one answer's `html`, `js` and
+    `signals` are applied.
+17. **design**: an answer of another session. The first rule made it a
+    navigation ending every signal; the engine now does no navigation.
+18. **design**: which literals the build reads: every literal of a
+    handler file takes a `{{` in an e-mail's text for ours; the
+    arguments of a render's methods would not.
+19. **design**: whether the signals script may hold `let` and
+    statements, and when they run; whether `event` is there in a
+    handler.
+20. **design**: the same top-level function name in two scripts glued
+    onto one page (the build sees files, not pages).
+21. **design**: the policy refuses the inline `<style>` and `<script>`
+    the example's pages have today.
+22. **design**: the cost of working out every `{{ }}` again on a large
+    page, measured on one page only.
+23. **design**: tree-sitter in the tool: its generated parser is
+    fetched by hash; a syntax error has a place and no message.
 
 ## Next
 
-Building it in the framework is not started and waits on the first
-open point. Before it: the build order of `audit-build-1.md`.
+The render's answer and the engine are built together. Before them,
+the travel path (what an answer carries, how it is compared and
+applied, over a call and over SSE) is designed and reviewed. Before
+building in the framework: the build order of `audit-build-1.md`.
