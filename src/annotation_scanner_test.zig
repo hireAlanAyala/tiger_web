@@ -3210,7 +3210,11 @@ test "build digest: a bound function renamed changes the manifest and not the pr
 // --- Following `route` ---
 
 fn test_route_trace(arena: std.mem.Allocator, body: []const u8, pattern: []const u8) RouteTrace {
-    return route_trace_ts(arena, body, "req", pattern_path_params(arena, pattern));
+    return route_trace_ts(arena, body, "req", pattern_path_params(arena, pattern), &.{});
+}
+
+fn test_route_trace_query(arena: std.mem.Allocator, body: []const u8) RouteTrace {
+    return route_trace_ts(arena, body, "req", &.{"id"}, &.{ "q", "id", "toString" });
 }
 
 test "route trace: the shapes the example app's routes take" {
@@ -3295,7 +3299,8 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
     // A spread could carry an id.
     try expect(test_route_trace(arena, "  return { ...base };", "/products").id == .unknown);
 
-    // A query parameter is not a path parameter.
+    // A name the route does not declare is neither a path nor a query
+    // parameter.
     const query = test_route_trace(arena,
         \\  const q = req.params.q || "";
         \\  return { id: "0".repeat(32), data: { query: q } };
@@ -3332,6 +3337,70 @@ test "route trace: a shape that is not followed is unknown, never guessed" {
         \\  return { id };
     , "/products");
     try expect(rebound.id == .unknown);
+}
+
+test "route trace: a declared query parameter, as it is or with ?? or || and a string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const expect = std.testing.expect;
+    const expectEqualStrings = std.testing.expectEqualStrings;
+
+    const trace = test_route_trace_query(arena,
+        \\  const given = req.params.q ?? 'none';
+        \\  return { data: {
+        \\    plain: req.params.q,
+        \\    given,
+        \\    filled: String(req.params.q || "a \x62"),
+        \\    other: req.params.q || "",
+        \\  } };
+    );
+    const plain = trace.field("plain").query_param;
+    try expectEqualStrings("q", plain.name);
+    try expect(plain.absent == .null_value);
+    const given = trace.field("given").query_param;
+    try expect(given.absent == .fallback);
+    try expectEqualStrings("none", given.fallback);
+    // The fallback decoded as JavaScript reads it.
+    const filled = trace.field("filled").query_param;
+    try expect(filled.absent == .fallback_or_empty);
+    try expectEqualStrings("a b", filled.fallback);
+    try expectEqualStrings("", trace.field("other").query_param.fallback);
+
+    // Not followed: a fallback that is not one string, a template with
+    // a substitution, a name of a path parameter too, a name every
+    // object has, String() with no fallback, a fallback stacked on a
+    // const.
+    const not_followed = test_route_trace_query(arena,
+        \\  const q = req.params.q || "";
+        \\  return { data: {
+        \\    number: req.params.q || 0,
+        \\    joined: req.params.q ?? "a" + "b",
+        \\    template: req.params.q ?? `${x}`,
+        \\    id: req.params.id,
+        \\    member: req.params.toString,
+        \\    stringified: String(req.params.q),
+        \\    stacked: q ?? "x",
+        \\  } };
+    );
+    for ([_][]const u8{
+        "number", "joined", "template", "id", "member", "stringified", "stacked",
+    }) |name| {
+        errdefer std.debug.print("field {s}\n", .{name});
+        try expect(not_followed.field(name) == .unknown);
+    }
+
+    // A query parameter is no id: the server does not read one from it.
+    const queries = [_]PrefetchQuery{.{
+        .sql = "SELECT 1",
+        .mode = .query,
+        .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+        .key = "a",
+    }};
+    const as_id = test_route_trace_query(arena, "  return { id: req.params.q };");
+    try expect(as_id.id == .query_param);
+    try expect(server_queries(arena, &queries, &as_id) == null);
 }
 
 test "server_queries: predicted from the trace, or not at all" {

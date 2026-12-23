@@ -208,6 +208,18 @@ Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `ctx.id` or `ctx.data.<field>` as it stands,
 and let `route` put the finished value in the data.
 
+`route` keeps the operation to one trip when each value of the data a
+query reads is one the build follows: a path parameter
+(`req.params.id`), a field of the JSON body, or a `// query` parameter
+passed on as it is (`req.params.q`), or with a string for when it is
+missing: `req.params.q ?? "none"` (missing), `req.params.q || "none"`
+(missing or empty). The server reads the query as `route` is given it,
+`+` a space and `%20` decoded alike, the first `q` of several, so the
+rows are the ones two trips would give. A query with characters that
+are not ASCII (a browser sends them escaped), or a value too long to
+send along, takes two trips. Anything else made in `route` (a call, a
+join, a number) takes two.
+
 The one place a comment is refused is between an annotation and its
 function. Under an annotation come only its own directives (a route's
 `// match`, `// query` and `// live`, a worker's `// timeout`, a cron's

@@ -1,5 +1,5 @@
 {
-  "build_digest": "2a7d98850bd59e569b34f5349c5f8a36",
+  "build_digest": "ddc931f78b8caa7a384f87fee1f2f758",
   "body_max": 8192,
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/members" }, "live": false },
@@ -64,7 +64,7 @@
     { "phase": "execute", "operation": "list_orders", "file": "handlers/list_orders.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["ok"] },
     { "phase": "render", "operation": "list_orders", "file": "handlers/list_orders.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
     { "phase": "translate", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "get", "pattern": "/products", "query_params": ["q"] }, "live": false },
-    { "phase": "prefetch", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "keys": [{ "key": "products", "mode": "queryAll" }] },
+    { "phase": "prefetch", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "prefetch", "queries": [{ "params": [{ "source": "body_field", "field": "query" }] }], "keys": [{ "key": "products", "mode": "queryAll" }] },
     { "phase": "execute", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "handle", "statuses": ["ok"] },
     { "phase": "render", "operation": "list_products", "file": "handlers/list_products.ts", "runtime": "sidecar", "has_body": true, "function": "render" },
     { "phase": "translate", "operation": "logout", "file": "handlers/logout.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/logout" }, "live": false },

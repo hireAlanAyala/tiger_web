@@ -2719,14 +2719,30 @@ fn sql_identifier_char(char: u8) bool {
 // A shape not read at all makes the operation take two round trips.
 
 /// What the server does when a body field is not in the request (or is
-/// not a JSON string), mirroring what `route` does with it.
+/// not a JSON string), or a query parameter is not in the request's
+/// query, mirroring what `route` does with it.
 const Absent = enum {
-    /// `parsed.field`: the handler sees undefined, the query gets NULL.
+    /// `parsed.field`, `req.params.name`: the handler sees undefined,
+    /// the query gets NULL.
     null_value,
     /// `String(parsed.field || "")`.
     empty,
     /// `String(parsed.field || "0".repeat(32))`: the zero id.
     zeros,
+    /// `req.params.name ?? "text"`: the text when it is absent.
+    fallback,
+    /// `req.params.name || "text"`: the text when it is absent or
+    /// empty.
+    fallback_or_empty,
+};
+
+/// A `// query` parameter of the route as `route` passes it on: its
+/// value, or `fallback` when it is absent (or empty, for `||`).
+pub const QueryValue = struct {
+    name: []const u8,
+    absent: Absent,
+    /// The fallback's text, decoded as JavaScript reads it.
+    fallback: []const u8,
 };
 
 /// Where one value in `route`'s result comes from in the request.
@@ -2737,6 +2753,8 @@ const RouteValue = union(enum) {
     path_param: []const u8,
     /// A field of the JSON request body.
     body_field: struct { field: []const u8, absent: Absent },
+    /// `req.params.name`, where `name` is a `// query` of the route.
+    query_param: QueryValue,
     /// `"0".repeat(32)`, or no value at all where an id is expected.
     zero_id,
 };
@@ -2784,6 +2802,9 @@ pub const ServerParam = union(enum) {
     path_id,
     path_param: []const u8,
     body_field: struct { field: []const u8, absent: Absent },
+    /// Read from the request's query as the sidecar reads it
+    /// (`framework/query_string.zig`).
+    query_param: QueryValue,
     zero_id,
     literal_int: i64,
     body_json_array: struct { field: []const u8, subfield: []const u8 },
@@ -2826,6 +2847,12 @@ fn server_param(spec: ParamSpec, trace: *const RouteTrace) ?ServerParam {
             .path_id
         else
             .{ .path_param = name },
+        // A field of the data only: an id is 32 hex digits the SDK
+        // reads, which the server does not predict from a query.
+        .query_param => |query| if (spec.source == .body_field)
+            .{ .query_param = query }
+        else
+            null,
     };
 }
 
@@ -2849,25 +2876,30 @@ pub fn server_queries(
 
 /// Read a TypeScript `route` function. `body` is the text between its
 /// braces, `request_name` its parameter, `path_params` the names in
-/// its pattern.
+/// its pattern, `query_params` its `// query` names.
 ///
 /// Followed: one `return { id, data: { ... } }` (any other return must
 /// be `null`), whose values are `req.params.name`, `"0".repeat(32)`,
 /// `parsed.field`, `String(parsed.field || "")`,
-/// `String(parsed.field || "0".repeat(32))`, or a `const` bound to one
-/// of those, where `parsed` is a `const` bound to
+/// `String(parsed.field || "0".repeat(32))`, a query parameter as
+/// `req.params.name`, `req.params.name || "text"` or
+/// `req.params.name ?? "text"` (any one string literal), or a `const`
+/// bound to one of those, where `parsed` is a `const` bound to
 /// `JSON.parse(req.body || "{}")`.
 pub fn route_trace_ts(
     allocator: std.mem.Allocator,
     body: []const u8,
     request_name: []const u8,
     path_params: []const []const u8,
+    query_params: []const []const u8,
 ) RouteTrace {
     assert(request_name.len > 0);
     const follow: RouteFollow = .{
+        .allocator = allocator,
         .body = body,
         .request_name = request_name,
         .path_params = path_params,
+        .query_params = query_params,
     };
     const object = follow.returned_object() orelse return RouteTrace.unknown;
 
@@ -2888,9 +2920,11 @@ pub fn route_trace_ts(
 }
 
 const RouteFollow = struct {
+    allocator: std.mem.Allocator,
     body: []const u8,
     request_name: []const u8,
     path_params: []const []const u8,
+    query_params: []const []const u8,
 
     const depth_max = 4;
 
@@ -2950,40 +2984,72 @@ const RouteFollow = struct {
             stringified = true;
         }
 
-        // `|| ""` or `|| "0".repeat(32)` after the source.
-        var absent: ?Absent = null;
-        if (js_index_top_level(text, "||")) |index| {
-            const fallback = text[index + 2 ..];
-            if (js_squeezed_equal(fallback, "\"\"")) {
-                absent = .empty;
-            } else if (js_squeezed_equal(fallback, "\"0\".repeat(32)")) {
-                absent = .zeros;
-            } else return .unknown;
-            text = std.mem.trim(u8, text[0..index], " \t\r\n");
+        // `|| fallback` or `?? fallback` after the source.
+        var fallback: ?Fallback = null;
+        if (Fallback.split(text)) |split| {
+            fallback = split.fallback;
+            text = split.source;
         }
         // String(undefined) is the text "undefined": not followed.
-        if (stringified and absent == null) return .unknown;
+        if (stringified and fallback == null) return .unknown;
 
         if (js_member(text)) |member| {
             if (follow.is_request_member(member.object, "params")) {
-                for (follow.path_params) |name| {
-                    if (std.mem.eql(u8, name, member.property)) return .{ .path_param = name };
-                }
-                return .unknown; // A query parameter.
+                return follow.param_value(member.property, fallback);
             }
             if (!follow.is_parsed_body(member.object)) return .unknown;
             return .{ .body_field = .{
                 .field = member.property,
-                .absent = absent orelse .null_value,
+                .absent = if (fallback) |given| given.body_absent() orelse
+                    return .unknown else .null_value,
             } };
         }
 
         // A const bound to one of the above. A fallback applied to the
         // name would stack on the binding's own: not followed.
-        if (absent != null or stringified) return .unknown;
+        if (fallback != null or stringified) return .unknown;
         if (!js_is_identifier(text)) return .unknown;
         const initializer = follow.const_initializer(text) orelse return .unknown;
         return follow.value(initializer, depth + 1);
+    }
+
+    /// `req.params.name`, with the fallback after it if any. A path
+    /// parameter is always there and never empty; a query parameter
+    /// is the sidecar's, from the request's query. A name of both, or
+    /// one every object has (`req.params` is a plain object, so
+    /// `req.params.toString` is a function when no query names it), is
+    /// not followed.
+    fn param_value(follow: *const RouteFollow, name: []const u8, fallback: ?Fallback) RouteValue {
+        const path_param = for (follow.path_params) |path_name| {
+            if (std.mem.eql(u8, path_name, name)) break path_name;
+        } else null;
+        const query_param = for (follow.query_params) |query_name| {
+            if (std.mem.eql(u8, query_name, name)) break query_name;
+        } else null;
+        if (path_param != null and query_param != null) return .unknown;
+        if (path_param) |path_name| {
+            if (fallback) |given| _ = given.body_absent() orelse return .unknown;
+            return .{ .path_param = path_name };
+        }
+        const query_name = query_param orelse return .unknown;
+        if (js_object_member(query_name)) return .unknown;
+        const given = fallback orelse return .{ .query_param = .{
+            .name = query_name,
+            .absent = .null_value,
+            .fallback = "",
+        } };
+        var buffer: [sql_calls.text_max]u8 = undefined;
+        const literal = sql_calls.literal_read(given.text, 0, given.text.len, &buffer) catch
+            return .unknown;
+        if (literal.span.end != given.text.len) return .unknown;
+        return .{ .query_param = .{
+            .name = query_name,
+            .absent = switch (given.operator) {
+                .or_else => .fallback_or_empty,
+                .nullish => .fallback,
+            },
+            .fallback = follow.allocator.dupe(u8, literal.text) catch return .unknown,
+        } };
     }
 
     /// True if `text` is `req.<property>`, for the function's own name
@@ -3034,6 +3100,59 @@ const RouteFollow = struct {
         return found;
     }
 };
+
+/// What `route` writes after a value for when it is absent:
+/// `source || text` (absent or empty) or `source ?? text` (absent).
+const Fallback = struct {
+    operator: Operator,
+    /// The fallback's expression, trimmed.
+    text: []const u8,
+
+    const Operator = enum { or_else, nullish };
+
+    /// `expression` split at its one top-level `||` or `??`. Null when
+    /// it has neither; a second one is in the fallback's text, which
+    /// is then no value the follower reads.
+    fn split(expression: []const u8) ?struct { source: []const u8, fallback: Fallback } {
+        const or_else = js_index_top_level(expression, "||");
+        const nullish = js_index_top_level(expression, "??");
+        if (or_else == null and nullish == null) return null;
+        const first_nullish = nullish != null and (or_else == null or nullish.? < or_else.?);
+        const index = if (first_nullish) nullish.? else or_else.?;
+        const operator: Operator = if (first_nullish) .nullish else .or_else;
+        return .{
+            .source = std.mem.trim(u8, expression[0..index], " \t\r\n"),
+            .fallback = .{
+                .operator = operator,
+                .text = std.mem.trim(u8, expression[index + 2 ..], " \t\r\n"),
+            },
+        };
+    }
+
+    /// What a body field (or a path parameter, always there) takes
+    /// from it: `|| ""` or `|| "0".repeat(32)`, nothing else.
+    fn body_absent(fallback: Fallback) ?Absent {
+        if (fallback.operator != .or_else) return null;
+        if (js_squeezed_equal(fallback.text, "\"\"")) return .empty;
+        if (js_squeezed_equal(fallback.text, "\"0\".repeat(32)")) return .zeros;
+        return null;
+    }
+};
+
+/// True if every JavaScript object has `name` (`Object.prototype`'s
+/// members): `req.params.name` is then never undefined.
+fn js_object_member(name: []const u8) bool {
+    const members = [_][]const u8{
+        "constructor",          "hasOwnProperty",   "isPrototypeOf",
+        "propertyIsEnumerable", "toLocaleString",   "toString",
+        "valueOf",              "__proto__",        "__defineGetter__",
+        "__defineSetter__",     "__lookupGetter__", "__lookupSetter__",
+    };
+    for (members) |member| {
+        if (std.mem.eql(u8, member, name)) return true;
+    }
+    return false;
+}
 
 /// True if `text`, with its whitespace removed, is `expected`.
 fn js_squeezed_equal(text: []const u8, expected: []const u8) bool {
@@ -3254,6 +3373,7 @@ fn route_trace_for(
         body,
         request_name,
         pattern_path_params(allocator, match.pattern),
+        match.query_params.names[0..match.query_params.len],
     );
 }
 
@@ -4505,6 +4625,11 @@ fn emit_server_param(w: anytype, param: ServerParam) !void {
         .body_field => |body_field| try w.print(
             ".{{ .source = .body_field, .field = \"{s}\", .int_val = 0, .absent = .{s} }}",
             .{ body_field.field, @tagName(body_field.absent) },
+        ),
+        .query_param => |query| try w.print(
+            ".{{ .source = .query_param, .field = \"{s}\", .int_val = 0, " ++
+                ".absent = .{s}, .fallback = \"{}\" }}",
+            .{ query.name, @tagName(query.absent), std.zig.fmtEscapes(query.fallback) },
         ),
         .literal_int => |value| try w.print(
             ".{{ .source = .literal_int, .field = \"\", .int_val = {d} }}",

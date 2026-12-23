@@ -25,8 +25,9 @@
 //! - a read of one account (`get_product_inventory`, one trip) or of
 //!   all: on one trip (`GET /`, `page_load_dashboard`, whose products
 //!   the server reads ahead), which the sidecar may reroute to
-//!   `list_products` on two, or on two (`GET /products`,
-//!   `list_products`, whose query the sidecar declares);
+//!   `list_products` on two, or on two (`GET /products` with a query
+//!   the server does not read, `list_products`, whose query the
+//!   sidecar declares);
 //! - the project's native handle (`cancel_order` in its read-modify-
 //!   write mode, `sim_sidecar_project.zig`): one account's version plus
 //!   one, read and written in one dispatch.
@@ -246,6 +247,11 @@ const accounts_sql = "SELECT id, name, description, price_cents, inventory, vers
     "FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') " ++
     "ORDER BY id LIMIT 50";
 const accounts_query = "a";
+/// A read of every account on two trips: `list_products` reads its `q`
+/// on one trip, but not from a query that is not ASCII
+/// (`framework/query_string.zig`), so a byte that is not keeps it on
+/// two. The sidecar's `route` still finds `q=a` in it.
+const accounts_path = "/products?q=" ++ accounts_query ++ "&\xc3\xa9";
 /// A write the database refuses: `login_codes` holds this email from
 /// the start.
 const taken_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1)";
@@ -1273,7 +1279,7 @@ fn request_inject(env: *Env, connection: usize, request: *const Request) void {
             .{&source_hex},
         ) catch unreachable),
         .read_all_one_trip => env.io.inject_get(connection, "/"),
-        .read_all_two_trips => env.io.inject_get(connection, "/products?q=" ++ accounts_query),
+        .read_all_two_trips => env.io.inject_get(connection, accounts_path),
         .native => {
             var id_hex: [32]u8 = undefined;
             stdx.write_uuid_to_buf(&id_hex, account_id(request.account) | request.tag);
@@ -1996,14 +2002,14 @@ fn cron_answer(env: *Env, call: Call, seen: HandleRender) void {
 /// route_prefetch args after the operation's context:
 ///   [method u8][path_len u16][path][body_len u16][body]
 /// A two-trip transfer's (`POST /orders`) or a two-trip read of every
-/// account's (`GET /products?q=a`): neither has queries the server can
+/// account's (`accounts_path`): neither has queries the server can
 /// run.
 fn route_prefetch_answer(env: *Env, call: Call) void {
     const path_len = std.mem.readInt(u16, call.args[1..3], .big);
     const path = call.args[3..][0..path_len];
     const body_len = std.mem.readInt(u16, call.args[3 + path_len ..][0..2], .big);
     const body = call.args[3 + path_len + 2 ..][0..body_len];
-    const read = std.mem.eql(u8, path, "/products?q=" ++ accounts_query);
+    const read = std.mem.eql(u8, path, accounts_path);
     if (read) {
         assert(body_len == 0);
     } else {
@@ -2131,7 +2137,7 @@ fn route_transfer_encode(encoder: *Encoder, request: *const Request) void {
 
 /// A read of every account on two trips: `list_products`, as the
 /// example's `route` and `prefetch` answer `?q=a`. The route result of
-/// `GET /products?q=a`, and of a dashboard's one trip rerouted.
+/// `accounts_path`, and of a dashboard's one trip rerouted.
 fn route_read_encode(encoder: *Encoder) void {
     encoder.int(u16, @intFromEnum(App.Operation.list_products));
     @memset(encoder.buffer[encoder.len..][0..16], 0);

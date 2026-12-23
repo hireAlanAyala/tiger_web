@@ -1348,6 +1348,7 @@ fn build_adapter_tests(
 ) void {
     for ([_][]const u8{
         "packages/ts/test/routing_test.ts",
+        "packages/ts/test/query_param_vectors_test.ts",
         "packages/ts/test/protocol_test.ts",
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/random_test.ts",

@@ -255,7 +255,14 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
                 .key = "product",
             },
         } }, // .get_product
-        null, // .list_products — 2-RT
+        .{ .queries = &.{
+            .{
+                .sql = "SELECT id, name, description, price_cents, inventory, version, active\n       FROM products\n       WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%')\n       ORDER BY id\n       LIMIT 50",
+                .mode = .query_all,
+                .params = &.{.{ .source = .query_param, .field = "q", .int_val = 0, .absent = .fallback_or_empty, .fallback = "" }},
+                .key = "products",
+            },
+        } }, // .list_products
         .{ .queries = &.{
             .{
                 .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id = ?1",
@@ -737,4 +744,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x2a7d98850bd59e569b34f5349c5f8a36;
+pub const build_digest: u128 = 0xddc931f78b8caa7a384f87fee1f2f758;

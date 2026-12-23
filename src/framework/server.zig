@@ -1226,6 +1226,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &msg,
                 &operation_context(slot),
                 &route_result.path_params,
+                if (std.mem.indexOfScalar(u8, path, '?')) |mark| path[mark + 1 ..] else "",
                 body,
                 &rows_buf,
                 &params_buf,
@@ -1233,8 +1234,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             );
             server.slot_reads_end(slot);
             const prefetch_result = prefetched orelse {
-                // Too many parameters to send along, or a query
-                // failed: two round trips. Rows of a failed query are
+                // Too many parameters to send along, a query
+                // parameter not read here (`query_string.zig`), or a
+                // query failed: two round trips. Rows of a failed query are
                 // never sent. The failure is not final here because
                 // this run was a guess: the parameters are predicted,
                 // the handler's `route` has not run, and a query can
@@ -1475,6 +1477,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             msg: *const App.Message,
             context: *const proto_limits.OperationContext,
             path_params: *const @import("parse.zig").RouteParams,
+            target_query: []const u8,
             body: []const u8,
             rows_buf: *[HandleRender.rows_max]u8,
             params_buf: *[@import("sidecar_dispatch.zig").handle_render_params_max]u8,
@@ -1495,6 +1498,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     msg,
                     context,
                     path_params,
+                    target_query,
                     body,
                     &param_buf,
                 ) orelse return null;
