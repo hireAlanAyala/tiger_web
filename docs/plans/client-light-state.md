@@ -378,6 +378,19 @@ set up and where its secret is kept, how a file is shown to a visitor
 and who may see it, bytes nobody attached, replay, every limit. This
 is a design of its own, after the engine.
 
+**The owner's ruling on finding 4 (2026-12-22):** no event of the
+engine's. "the server can also use any js to the client to be ran
+immediately": a page from the server may carry JavaScript that runs
+when the page is put in place, so scrolling to the newest message or
+moving the focus is said by the render that knows it happened. After
+the developer's own call, the code after `await` does it; for a
+change nobody on the page asked for, the browser's own
+`MutationObserver` remains. Open: how such a script is told from the
+signals script (which only declares), whether it runs at every page
+that carries it, and, with pages as strings, that its text is one the
+build compiled, as a handler's is. To pin beside it: a signal's
+assignment has redrawn the page before the next line runs.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
