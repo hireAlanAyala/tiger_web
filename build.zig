@@ -935,6 +935,8 @@ fn build_cli(
     // For shm_unlink: the CLI removes the shared memory of a server
     // it stopped.
     cli_exe.linkLibC();
+    // `tiger-web build` reads the page's JavaScript (`client_js.zig`).
+    tree_sitter_link(b, cli_exe);
 
     cli_exe.step.dependOn(options.native_addon_step);
     steps.install.dependOn(&b.addInstallArtifact(cli_exe, .{
@@ -1022,6 +1024,7 @@ fn build_scanner(
         .optimize = options.optimize,
     });
     exe.root_module.addImport("stdx", options.stdx_module);
+    tree_sitter_link(b, exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const cmd = b.addRunArtifact(exe);
@@ -1056,6 +1059,47 @@ fn build_build_errors(
     cmd.setCwd(b.path("."));
     cmd.has_side_effects = true;
     steps.build_errors.dependOn(&cmd.step);
+}
+
+/// tree-sitter's runtime and its JavaScript grammar, compiled into
+/// `compile` from the packages `build.zig.zon` pins by hash: the build
+/// reads the page's JavaScript with them (`src/tree_sitter.zig`,
+/// `src/client_js.zig`). Zig's package manager fetches each once into
+/// its global cache and checks it against the hash; a build with
+/// neither the packages in the cache nor a network stops there, naming
+/// the URL. Only the CLI and the scan tool (and their tests) link it: a
+/// project's server, built on a user's machine from the archive the CLI
+/// carries, has no use for it and never fetches it.
+///
+/// The runtime is the C library as the tree-sitter project publishes it
+/// for Rust (crates.io's `tree-sitter`, the same `lib/` as its
+/// repository): its repository's archive carries a `build.zig` that Zig
+/// 0.14.1 does not compile, and a package's `build.zig` is compiled
+/// when it is used; the crate has none. Its one amalgamated file
+/// (`src/lib.c`) is compiled with the macros the project's own build
+/// gives it. The grammar is its release archive: the generated parser
+/// and the hand-written scanner. Wasm support stays off.
+fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
+    const runtime = b.dependency("tree_sitter", .{});
+    const javascript = b.dependency("tree_sitter_javascript", .{});
+    compile.addCSourceFile(.{
+        .file = runtime.path("src/lib.c"),
+        .flags = &.{
+            "-std=c11",
+            "-D_POSIX_C_SOURCE=200112L",
+            "-D_DEFAULT_SOURCE",
+            "-D_DARWIN_C_SOURCE",
+        },
+    });
+    compile.addIncludePath(runtime.path("include"));
+    compile.addIncludePath(runtime.path("src"));
+    compile.addCSourceFiles(.{
+        .root = javascript.path("src"),
+        .files = &.{ "parser.c", "scanner.c" },
+        .flags = &.{"-std=c11"},
+    });
+    compile.addIncludePath(javascript.path("src"));
+    compile.linkLibC();
 }
 
 /// Aggregate per-module unit tests, wired into the `unit-test` step.
@@ -1095,6 +1139,11 @@ fn build_unit_tests(
         "src/build_diagnostic.zig",
         "src/build_diagnostic_examples.zig",
         "src/framework/supervisor.zig",
+    });
+
+    // The build's reading of the page's JavaScript: tree-sitter, in C.
+    add_module_tests(b, steps.unit_test, options, .tree_sitter, &.{
+        "src/tree_sitter.zig",
     });
 
     // Framework modules — no sqlite, no libc.
@@ -1145,7 +1194,7 @@ fn add_module_tests(
     b: *std.Build,
     unit_test_step: *std.Build.Step,
     options: anytype,
-    linkage: enum { pure, libc, sqlite },
+    linkage: enum { pure, libc, sqlite, tree_sitter },
     modules: []const []const u8,
 ) void {
     for (modules) |mod| {
@@ -1160,6 +1209,7 @@ fn add_module_tests(
             .pure => {},
             .libc => t.linkLibC(),
             .sqlite => link_sqlite(t),
+            .tree_sitter => tree_sitter_link(b, t),
         }
         const run = b.addRunArtifact(t);
         run.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
@@ -1254,6 +1304,7 @@ fn build_unit_test_binary(
     unit_test_binary.root_module.addOptions("test_options", test_options);
     link_sqlite(unit_test_binary);
     unit_test_binary.linkLibC();
+    tree_sitter_link(b, unit_test_binary);
     steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
 
     const run_unit_test_binary = b.addRunArtifact(unit_test_binary);

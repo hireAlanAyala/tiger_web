@@ -54,6 +54,7 @@ comptime {
     _ = @import("annotation_sql.zig");
     _ = @import("annotation_binding.zig");
     _ = @import("annotation_binding_test.zig");
+    _ = @import("tree_sitter.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("framework/supervisor.zig");
