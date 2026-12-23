@@ -14,7 +14,7 @@
 # accepted for a commit that changes only Markdown files.
 set -u
 cd "$(git rev-parse --show-toplevel)"
-state=.git/tiger-gates
+state=$(git rev-parse --absolute-git-dir)/tiger-gates
 
 refuse() {
     echo "pre-commit: refused: $1" >&2

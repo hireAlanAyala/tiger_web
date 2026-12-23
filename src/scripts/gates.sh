@@ -39,25 +39,32 @@
 # freshness check compares the scan's output with the files as they
 # were, committed or not, and tidy sees files not yet added.
 #
-# A failing gate's output is kept in .git/tiger-gates/failures/, with
+# A failing gate's output is kept in .git/tiger-gates/failures/ (in a
+# worktree, under that worktree's own git directory), with
 # the date, the gate and the tree it ran on: a fuzz seed in it can be
 # run again (zig build fuzz -- <fuzzer> <seed>).
 #
-# Install the hook once (git runs it; the file in .git/hooks is not tracked):
-#   printf '#!/bin/sh\nexec bash src/scripts/pre-commit.sh\n' > .git/hooks/pre-commit
-#   chmod +x .git/hooks/pre-commit
+# Install the hook once (git runs it; the file is not tracked; worktrees
+# share the one hooks directory):
+#   hook=$(git rev-parse --git-path hooks/pre-commit)
+#   printf '#!/bin/sh\nexec bash src/scripts/pre-commit.sh\n' > "$hook"
+#   chmod +x "$hook"
 set -u
 cd "$(git rev-parse --show-toplevel)"
-state=.git/tiger-gates
+# The git directory is asked of git: in a worktree `.git` is a file, and
+# the index and this state are the worktree's own (what passed here says
+# nothing of another worktree's files).
+git_dir=$(git rev-parse --absolute-git-dir)
+state=$git_dir/tiger-gates
 mkdir -p "$state/failures" "$state/logs"
 
 mode=all
 [ "${1:-}" = "--docs" ] && mode=docs
 
-# The index of the working tree as it is: .git/index with everything
+# The index of the working tree as it is: git's index with everything
 # added. Written to the file named by $1.
 index_of_worktree() {
-    cp .git/index "$1"
+    cp "$git_dir/index" "$1"
     GIT_INDEX_FILE=$1 git add -A >/dev/null 2>&1
 }
 
