@@ -807,6 +807,14 @@ fn example_code_a(kind: Kind) ?Example {
             .at = "body",
             .in = "[route] .get_order",
         },
+        .route_params_returned => .{
+            .path = ts,
+            .source = "// [route] .get_order\nexport function route(req) {\n" ++
+                "  return { id: req.params.id, params: { tab: req.params.tab } };\n",
+            .at = "params",
+            .after = "id, ",
+            .in = "[route] .get_order",
+        },
         .handle_async => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport async function handle(ctx, db) {\n",

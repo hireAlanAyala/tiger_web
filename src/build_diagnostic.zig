@@ -695,6 +695,7 @@ pub const Kind = enum(u8) {
     // What a phase may be, and call.
     route_async,
     route_returns_body,
+    route_params_returned,
     handle_async,
     render_async,
     clock_read,
@@ -1571,6 +1572,15 @@ const texts_phase_code = .{
         "the later phases are given what a route returns as `data`, and a key " ++
             "named otherwise is read by nothing",
         "return `{ id, data: { ... } }`: `req.body` is the request's own",
+    ),
+    .route_params_returned = error_text(
+        "a [route] returns `params`",
+        "`params` is read by nothing",
+        "a route passes on an id and `data`, and nothing else: path and query parameters " ++
+            "reach only `route`, as `req.params`, so a later phase is given what it needs " ++
+            "in `data`",
+        "pass what a later phase needs in `data`: " ++
+            "`return { id: req.params.id, data: { tab: req.params.tab } };`",
     ),
     .handle_async = error_text(
         "a [handle] is async",

@@ -650,7 +650,6 @@ function prefetchResult(
     operation: matchedOp,
     id: idHex,
     data: JSON.parse(bodyJsonText),
-    ...(routeResult.params || {}),
     // The operation's, whatever `route` returned: the server runs the
     // queries declared here with them, and gives `handle` the same.
     now: context.now,

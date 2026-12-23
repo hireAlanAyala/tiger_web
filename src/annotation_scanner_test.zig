@@ -4883,7 +4883,7 @@ fn test_live_route(operation: []const u8, comptime method: ?[]const u8) Annotati
     return route;
 }
 
-test "route_body_returned_check: a route's `body` key is refused, at the key" {
+test "route_body_returned_check: a route's `body` and `params` keys are refused, at the key" {
     const content =
         \\// [route] .a
         \\// match POST /a
@@ -4907,13 +4907,20 @@ test "route_body_returned_check: a route's `body` key is refused, at the key" {
     route_body_returned_check(&result.diagnostics, result.annotations.items, &result.files);
     // Only the returned object's own key: not a field of its `data`,
     // not an arrow's object, and not the other route's.
-    try expect_errors(&result.files, &result.diagnostics, &.{.{
+    // `params`, deleted, is refused the same way.
+    try expect_errors(&result.files, &result.diagnostics, &.{ .{
         .kind = .route_returns_body,
         .path = "src/t.ts",
         .line = 4,
         .column = 27,
         .operation = "a",
-    }});
+    }, .{
+        .kind = .route_params_returned,
+        .path = "src/t.ts",
+        .line = 12,
+        .column = 22,
+        .operation = "b",
+    } });
 }
 
 test "live_check: a read's GET route with a page, not a worker or a cron" {

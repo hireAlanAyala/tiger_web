@@ -1730,6 +1730,23 @@ error[route_returns_body]: a [route] returns `body`
   = help: return `{ id, data: { ... } }`: `req.body` is the request's own
 ```
 
+## `route_params_returned`
+
+a [route] returns `params`.
+
+```
+error[route_params_returned]: a [route] returns `params`
+ --> src/orders.ts:3:31
+  |
+2 | export function route(req) {
+3 |   return { id: req.params.id, params: { tab: req.params.tab } };
+  |                               ^^^^^^ `params` is read by nothing
+  |
+  = in: [route] .get_order
+  = why: a route passes on an id and `data`, and nothing else: path and query parameters reach only `route`, as `req.params`, so a later phase is given what it needs in `data`
+  = help: pass what a later phase needs in `data`: `return { id: req.params.id, data: { tab: req.params.tab } };`
+```
+
 ## `handle_async`
 
 a [handle] is async.

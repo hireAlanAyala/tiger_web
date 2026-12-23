@@ -3178,7 +3178,8 @@ fn js_property(entry: []const u8) ?struct { key: []const u8, value: []const u8 }
     return .{ .key = key, .value = entry[colon + 1 ..] };
 }
 
-/// A sidecar route that returns `body`, the key's name before `data`:
+/// A sidecar route that returns `body`, the key's name before `data`,
+/// or `params`, which was spread into a two-trip prefetch and is gone:
 /// refused at the key, in each object literal a `return` of the
 /// function gives (the SDK refuses it, and any key it does not read,
 /// when the route runs). A key in a spread or a built object is the
@@ -3208,9 +3209,14 @@ pub fn route_body_returned_check(
             var entries = JsEntryIterator{ .text = body[open + 1 .. close] };
             while (entries.next()) |entry| {
                 const property = js_property(entry) orelse continue;
-                if (!std.mem.eql(u8, property.key, "body")) continue;
+                const kind: Kind = if (std.mem.eql(u8, property.key, "body"))
+                    .route_returns_body
+                else if (std.mem.eql(u8, property.key, "params"))
+                    .route_params_returned
+                else
+                    continue;
                 diagnostics.add(diagnostic.make(
-                    .route_returns_body,
+                    kind,
                     ann.file_index,
                     Span.of(content, property.key),
                     .{ .annotation = ann.span },
