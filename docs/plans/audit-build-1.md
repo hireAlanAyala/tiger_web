@@ -142,7 +142,9 @@ is enforced; the build is first wherever the build can know.
 | `db.queryAll` without a limit | accepted | build error `list_without_limit`; the limit is a number written in the SQL |
 | SQL built at run time, in prefetch or handle | accepted | build error `sql_not_literal`: the first argument of `db.query`, `db.queryAll` and `db.execute` is a string literal, or a template with no `${}` |
 | A prefetch whose parameters have other names | finds no queries, no error | build error `prefetch_parameters` naming the two expected |
-| A route parameter named `id`, `body` or `operation` | overwrites that field | build error `route_parameter_reserved` |
+| A route returns `params`, spread into a two-trip prefetch only | a second channel beside `{ id?, data }`, different on one trip and two; a name like `id` or `now` overwrites or is lost | deleted: build error `route_params_returned`; `RouteOutcome.params` and the spread go |
+| A handle returns a status that is not `ok` after recording a write or a dispatch | the write commits under the refusal | build error `write_before_refusal`, unless that return says the writes are kept |
+| An `UPDATE`, `DELETE` or upsert that matches no row, or more than meant | silent | build error `write_rows_unstated`: every such write says how many rows it expects; the server checks it in the transaction |
 
 The rules, exactly. The reviews found that each of these, written
 loosely, refuses correct code or passes a mistake; the cases they gave
@@ -198,23 +200,42 @@ are the tests.
   strings joined with `+` and a tagged template are refused; the help
   says to write the SQL at the call, in backticks when it spans
   lines.
-- **Reserved route parameters.** Everything `ctx` carries: `id`,
-  `data` (after the rename), `operation`, `now`, `visitor`, `user`,
-  `random`, `prefetched`, `status`. Today a parameter of one of the
-  later names is silently lost.
+- **A route passes on `{ id?, data }` and nothing else** (ruled,
+  below). Path and query parameters reach only `route`, as
+  `req.params`; a route that wants one later passes it as the id or
+  in `data`. The returned `params` key, its spread into a two-trip
+  prefetch and the reserved names it would have needed are gone. No
+  handler of the example returns one.
+- **No refusal after a write** (ruled, below). In the handle function
+  itself, a `return` of a status that is not `"ok"` that can be
+  reached after a `db.execute` or a `worker.` call is refused: a
+  return later in the same block or in a block that follows, and any
+  such return inside a loop that writes. The developer decides before
+  writing, as every handle of the example already does. A return that
+  means it says so: `return { status: "invalid_password", keep: true }`.
+  Behind the build, the server fails an operation whose answer has a
+  status that is not `ok`, writes or dispatches, and no `keep`:
+  nothing commits. `keep` is not allowed with `ok`, nor on a return
+  no write can reach (`keep_without_write`): it would say nothing.
+- **Every write that can miss says its rows** (ruled, below). An
+  `UPDATE`, a `DELETE` and an `INSERT ... ON CONFLICT` end with
+  `.expectRows(n)`, `n` a whole number written out, or
+  `.expectRows("any")` for a write that may rightly touch none or
+  many (the example has one: removing a collection's member that may
+  already be removed). A plain `INSERT` needs none: it makes its row
+  or fails on a constraint. The server compares SQLite's count of
+  rows changed by that statement, inside the transaction; a mismatch
+  rolls the operation back and fails it, the record naming the
+  statement, the count expected and the count found. The handle
+  still sees no result. To check when built: what SQLite counts for a
+  row a trigger changes, and for an upsert that updates.
 - **Literal SQL in the example.** The order's `IN` list becomes one
   parameter (`WHERE id IN (SELECT value FROM json_each(?1))`, after
   checking the index on the id is still used) and the search's `%q%`
   moves into the SQL (`'%' || ?1 || '%'`).
 
-Not in this part, because each waits on a ruling:
-
-- **A write's row expectation** (piece 4): the rule is approved, its
-  spelling is not (`.expectRows(1)` was the chat's).
-- **Writes recorded before a status that is not `ok`** (pieces 4, 5):
-  commit as today, or discard.
-- **Route's silent defaults** (piece 2): built with piece 2's other
-  owed items, after the renames.
+Not in this part: **route's silent defaults** (piece 2), built with
+piece 2's other owed items, after the renames.
 
 ## 3. The renames, before the rules that name them
 
@@ -333,11 +354,32 @@ Where a reviewer was not followed:
 - The chat would have the build check that a covered status renders
   something. A render's content is the application's.
 
-## To rule (the owner)
+## Ruled by the owner, 2026-12-22
 
-- **Route parameters under `ctx.params`**, not spread into `ctx` (the
-  review's). It removes the reserved-name rule and the lost
-  parameters with it, and changes what every handler that reads a
-  path parameter writes. Until ruled, the reserved names are built.
-- **A write's row expectation**: its spelling.
-- **Writes before a status that is not `ok`**: commit, or discard.
+Each was put to the architecture chat and to a TigerBeetle-minded
+review, briefed with the framework's purpose and responsibilities and
+no hint of an answer. Where the two differed the owner: "Do what tiger
+beetle wants for these". So:
+
+- **Route's returned `params` is deleted.** The review found the
+  brief wrong: parameters are not spread into `ctx`; a route may
+  return a `params` object, spread only into a two-trip prefetch, and
+  no handler does. (The chat, answering the brief as written, chose
+  `ctx.params`.)
+- **The build refuses a status that is not `ok` after a write, unless
+  the return is marked.** TigerBeetle returns every error before it
+  changes anything; none of the example's 22 writing handles does
+  otherwise. (The chat would have kept today's commit, a status being
+  a label.) The mark's spelling, `keep: true` on the returned object,
+  is the review's example and the session's choice: the owner's to
+  change.
+- **A write's row expectation is required** on every `UPDATE`,
+  `DELETE` and upsert, spelled `.expectRows(n)`. This reverses
+  "optional" in piece 4's verdict. Of the example's 22 such writes,
+  21 expect exactly one row. (The chat: the same spelling, optional.)
+  The spelling of "any", `.expectRows("any")`, is the session's
+  choice: the owner's to change.
+- **Escaping in render is not built now**: "I think we should skip the
+  templates as the entire client render will be rewritten."
+
+These three join step 5 of the order of building.

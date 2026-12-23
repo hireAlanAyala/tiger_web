@@ -179,15 +179,24 @@ Two pages were written to hold the reasoning:
 
 **Owed from the audit:** see "Left for the MVP" above.
 
-**Not ruled as of 2026-12-14; ask the owner, do not decide.** These
-were not checked against the rulings of 2026-12-16 and 17: read the
-piece first.
+**Not ruled as of 2026-12-14; ask the owner, do not decide.** Not
+checked against the rulings of 2026-12-16 and 17: read the piece
+first.
 
-- Whether writes recorded before a non-`ok` status commit (today) or
-  are discarded (piece 5).
-- The spelling of a write's row expectation (piece 4).
 - What `// query q` means, and the names of the body-reading helpers
   (piece 2).
+
+Ruled on 2026-12-22 (`docs/plans/audit-build-1.md`, "Ruled by the
+owner"): a route's returned `params` goes; the build refuses a status
+that is not `ok` after a write unless marked; a write's row
+expectation is required, `.expectRows(n)`.
+
+**Parked: a write's reference made by the server** when it renders
+the form, one commit per reference (ruled), so a write sent twice by
+a browser is caught and "did this commit" can be answered.
+`docs/plans/draft_client-engine.md`. The owner, 2026-12-22: "park the
+full design for this new decision". Its cost is not measured and its
+design is not written.
 
 **Known caveats in what was written:**
 

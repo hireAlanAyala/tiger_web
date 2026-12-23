@@ -205,9 +205,11 @@ try, its cost measured first.
 Still the owner's: the window a reference lives, the start deadline,
 and the row per write once measured.
 
-Next: measure what a row per mutation in the write's transaction
-costs (the pipeline benchmark and the HTTP load, rounds alternated
-with and without it), before a design is written for building.
+**Parked by the owner, 2026-12-22**: "park the full design for this
+new decision". Nothing is measured, designed or built until it is
+taken up. When it is, first: measure what a row per mutation in the
+write's transaction costs (the pipeline benchmark and the HTTP load,
+rounds alternated with and without it), then write the design.
 
 ## Ordering one client's requests (an older draft)
 
