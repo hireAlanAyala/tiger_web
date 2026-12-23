@@ -97,7 +97,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     db.execute(
       "UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1",
       item.product_id, item.quantity,
-    );
+    ).expectRows(1);
   }
 
   // Create order, as whoever placed it (get_order.ts). Its first

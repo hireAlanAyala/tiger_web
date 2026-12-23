@@ -59,6 +59,9 @@ const whoSeen: Record<string, unknown> = {};
 const randomSeen: Record<string, unknown> = {};
 // What `session_answer`'s handle returns.
 let sessionReturned: unknown = "ok";
+// What `rows_answer`'s handle gives `.expectRows`, one call per entry
+// on its one write: none, one, or two (said twice).
+let rowsSaid: unknown[] = [];
 // What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
 let cronSession: unknown = null;
@@ -276,6 +279,15 @@ const handlers: Record<string, any> = {
   session_answer: {
     handle: () => sessionReturned,
     render: () => "s",
+  },
+  // A handle of one write, held to the rows the test sets.
+  rows_answer: {
+    handle: (_ctx: any, db: any) => {
+      const write = db.execute(insert, id, "v");
+      for (const rows of rowsSaid) write.expectRows(rows);
+      return "ok";
+    },
+    render: () => "r",
   },
   // An operation a worker submits that tries to change a session.
   session_submitted: {
@@ -649,9 +661,10 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("256 parameters by ctx.write too",
     ctxOver.includes("ctx.write: 256 parameters; the most is 255"), ctxOver);
   const atLimit = await handle("params_at_limit");
-  // After the status (2 + "ok"), the session, keep and write count.
-  const sqlLength = new DataView(atLimit.data.buffer).getUint16(2 + 2 + 3, false);
-  const countAt = 2 + 2 + 3 + 2 + sqlLength;
+  // After the status (2 + "ok"), the session, keep and write count,
+  // and the write's rows (kind and count, 5).
+  const sqlLength = new DataView(atLimit.data.buffer).getUint16(2 + 2 + 3 + 5, false);
+  const countAt = 2 + 2 + 3 + 5 + 2 + sqlLength;
   check("255 parameters are answered, and counted 255",
     atLimit.flag === ResultFlag.success && atLimit.data[countAt] === 255,
     `flag ${atLimit.flag}, count ${atLimit.data[countAt]}`);
@@ -1147,6 +1160,47 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const submittedSession = failure(await submittedRun("session_submitted"));
   check("a submitted operation that signs out fails",
     submittedSession.includes("has no browser"), submittedSession);
+}
+
+// --- The rows a write expects (protocol 18): after the write count,
+// each write's kind (unstated 0, exactly 1, any 2) and count, u32 BE.
+{
+  const rowsAt = 2 + 2 + 1 + 1 + 1; // after ["ok"][session][keep][write_count]
+  const answerFor = async (said: unknown[]) => {
+    rowsSaid = said;
+    return await call("handle_render", handleRenderArgs("rows_answer", 0, []));
+  };
+  const expectation = (data: Uint8Array) => [
+    data[rowsAt],
+    new DataView(data.buffer, data.byteOffset + rowsAt + 1, 4).getUint32(0, false),
+  ];
+  const cases: Array<[string, unknown[], number[]]> = [
+    ["unstated", [], [0, 0]],
+    ["exactly 1", [1], [1, 1]],
+    ["exactly 0", [0], [1, 0]],
+    ["the most a u32 holds", [0xFFFF_FFFF], [1, 0xFFFF_FFFF]],
+    ["any", ["any"], [2, 0]],
+  ];
+  for (const [what, said, bytes] of cases) {
+    const answer = await answerFor(said);
+    check(`rows ${what}: kind and count after the write count`,
+      answer.flag === ResultFlag.success && answer.data[rowsAt - 1] === 1 &&
+      JSON.stringify(expectation(answer.data)) === JSON.stringify(bytes),
+      `${failure(answer)} ${expectation(answer.data)}`);
+  }
+  const rowsRefusals: Array<[string, unknown[], string]> = [
+    ["said twice", [1, 1], "db.execute(...).expectRows: said twice"],
+    ["a negative count", [-1], "expectRows(-1): it is a whole number"],
+    ["a fraction", [1.5], "expectRows(1.5): it is a whole number"],
+    ["past a u32", [0x1_0000_0000], "expectRows(4294967296): it is a whole number"],
+    ["another word", ["all"], "expectRows(\"all\"): it is a whole number"],
+    ["a number as text", ["1"], "expectRows(\"1\"): it is a whole number"],
+  ];
+  for (const [what, said, text] of rowsRefusals) {
+    const refused = failure(await answerFor(said));
+    check(`rows refused: ${what}`, refused.includes(text), refused);
+  }
+  rowsSaid = [];
 }
 
 // --- A cron: a handle_render with no route. Its handle is given the

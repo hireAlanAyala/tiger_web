@@ -266,6 +266,10 @@ const HandleLimit = enum {
     keep_beside_ok,
     /// A refusal with a write it does not keep: failed, none applied.
     refusal_unkept,
+    /// A write's rows of a kind none of `RowsKind`: a violation.
+    rows_kind_unknown,
+    /// A write that expects 2 rows and changes 1: it fails, rolled back.
+    rows_mismatch,
 };
 
 const RouteLimit = enum {
@@ -415,6 +419,10 @@ const HandleShape = struct {
     /// The keep byte (protocol 17): 1 keeps a refusal's writes and
     /// dispatches, and is refused beside `ok`; past 1, refused.
     keep: u8 = 0,
+    /// A write that expects 2 rows of the 1 it changes: it fails.
+    rows_wrong_index: ?u8 = null,
+    /// The first write's rows of a kind past the kinds: a violation.
+    rows_kind: u8 = 0,
 };
 
 /// The session part of a built handle answer: none, a sign-in (as a
@@ -446,6 +454,9 @@ const Row = struct { email_at: u32, email_len: u32, code_at: u32, code_len: u32 
 const HandleRecord = struct {
     verdict: Verdict,
     len: u32,
+    /// The write count's byte; the rows each write expects follow it,
+    /// then the writes (`writes_start`).
+    write_count_at: u32,
     writes_start: u32,
     write_count: u8,
     /// The dispatch count's byte: where the writes end.
@@ -2166,7 +2177,7 @@ fn entry_account(answered: Answered, answer: []const u8, entry: []const u8) void
     const header = entry_header(entry);
     assert(header.operation == answered.operation);
     const writes_start = answer_header_len(answer);
-    assert(answer[writes_start - 1] == header.write_count);
+    assert(answer[answer_write_count_at(answer)] == header.write_count);
     const body = header.body_sections(entry).?;
     const writes_len = App.Wal.skip_writes_section(body, header.write_count).?;
     const writes = answer[writes_start..][0..writes_len];
@@ -2340,12 +2351,18 @@ fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAct
 
 /// The length of a handle answer's header as the server reads it: the
 /// status, the session part (a byte, and a user after a sign-in), the
-/// keep byte and the write count.
+/// keep byte, the write count and the rows each write expects.
 fn answer_header_len(answer: []const u8) usize {
+    const count_at = answer_write_count_at(answer);
+    return count_at + 1 + @as(usize, answer[count_at]) * protocol.rows_expectation_size;
+}
+
+/// Where a handle answer's write count is.
+fn answer_write_count_at(answer: []const u8) usize {
     const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
     const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
     const user_len: usize = if (byte.names_user()) protocol.session_user_size else 0;
-    return session_at + 1 + user_len + 1 + 1;
+    return session_at + 1 + user_len + 1;
 }
 
 /// The session change of a handle answer the server took.
@@ -2601,6 +2618,14 @@ fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
             shape.keep = prng.range_inclusive(u8, 2, 255);
         },
         .keep_beside_ok => shape.keep = 1,
+        .rows_kind_unknown => {
+            shape.writes = prng.range_inclusive(u8, 1, 3);
+            shape.rows_kind = prng.range_inclusive(u8, 3, 255);
+        },
+        .rows_mismatch => {
+            shape.writes = prng.range_inclusive(u8, 1, 3);
+            shape.rows_wrong_index = prng.int_inclusive(u8, shape.writes - 1);
+        },
         .refusal_unkept => {
             shape.status_unknown = true;
             shape.writes = prng.int_inclusive(u8, 2);
@@ -2631,6 +2656,7 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
     if (shape.keep > 1) return .refuse;
     if (shape.keep == 1 and !shape.status_unknown) return .refuse;
     if (shape.writes > protocol.writes_max) return .refuse;
+    if (shape.rows_kind != 0) return .refuse;
     if (shape.sql_len_index != null) {
         if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
     }
@@ -2657,6 +2683,7 @@ fn handle_verdict(context: HandleContext, shape: HandleShape, page_len: u32) Ver
         }
     }
     if (shape.fails_index != null) return .fail;
+    if (shape.rows_wrong_index != null) return .fail;
     return .accept;
 }
 
@@ -2674,10 +2701,13 @@ fn handle_build(
     encoder.bytes(status);
     const session = session_build(prng, encoder, shape.session);
     encoder.int(u8, shape.keep);
+    const write_count_at = encoder.len;
     encoder.int(u8, shape.writes);
+    rows_build(prng, encoder, shape);
     var record: HandleRecord = .{
         .verdict = undefined,
         .len = 0,
+        .write_count_at = write_count_at,
         .writes_start = encoder.len,
         .write_count = shape.writes,
         .dispatch_count_at = 0,
@@ -2743,6 +2773,29 @@ fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.Sessio
                 else => unreachable,
             };
         },
+    }
+}
+
+/// The rows each write expects: each insert changes its one row, so
+/// unstated, `any` or exactly 1 is taken; the one `rows_wrong_index`
+/// names expects 2, and its write fails, rolled back
+/// (`.rows_mismatch`); `rows_kind` other than 0 is a byte past the kinds
+/// (`.rows_kind_unknown`), a violation.
+fn rows_build(prng: *PRNG, encoder: *Encoder, shape: HandleShape) void {
+    for (0..shape.writes) |index| {
+        if (shape.rows_kind != 0 and index == 0) {
+            encoder.int(u8, shape.rows_kind);
+            encoder.int(u32, 0);
+            continue;
+        }
+        if (shape.rows_wrong_index == @as(u8, @intCast(index))) {
+            encoder.int(u8, @intFromEnum(protocol.RowsKind.exactly));
+            encoder.int(u32, 2);
+            continue;
+        }
+        const kind = prng.enum_uniform(protocol.RowsKind);
+        encoder.int(u8, @intFromEnum(kind));
+        encoder.int(u32, if (kind == .exactly) 1 else 0);
     }
 }
 
@@ -2850,6 +2903,7 @@ fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
     return .{
         .verdict = .either,
         .len = len,
+        .write_count_at = 0,
         .writes_start = 0,
         .write_count = 0,
         .dispatch_count_at = 0,
@@ -2867,7 +2921,14 @@ fn handle_truncate(env: *Env, encoder: *Encoder, context: HandleContext) HandleR
     var record = handle_build(env, encoder, context, shape);
     if (record.len == 0) return record;
     // Mostly at or around a section's edge.
-    const edges = [_]u32{ 0, 2, record.writes_start, record.dispatch_count_at, record.page_start };
+    const edges = [_]u32{
+        0,
+        2,
+        record.write_count_at + 1,
+        record.writes_start,
+        record.dispatch_count_at,
+        record.page_start,
+    };
     const cut = if (prng.boolean())
         prng.int_inclusive(u32, record.len - 1)
     else
@@ -2920,7 +2981,7 @@ fn handle_field_mutate(
             return if (2 + @as(u32, value) + 3 > len) .refuse else .either;
         },
         .write_count => {
-            const at = record.writes_start - 1;
+            const at = record.write_count_at;
             const value = value_mutate(prng, record.write_count, u8, 255);
             buf[at] = value;
             if (value == record.write_count) return record.verdict;
@@ -3012,6 +3073,7 @@ fn handle_dispatch_mutate(
         .byte_inserted => {
             if (len == answer_max) return record.verdict;
             const edges = [_]u32{
+                record.write_count_at + 1,
                 record.writes_start,
                 record.dispatch_count_at,
                 record.page_start,

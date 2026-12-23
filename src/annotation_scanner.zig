@@ -2063,6 +2063,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 defer code.deinit();
 
                 handle_checks.refusal_after_write_check(&diagnostics, ann, content, &code);
+                handle_checks.write_rows_check(
+                    &diagnostics,
+                    ann,
+                    content,
+                    &code,
+                    adapter.comment_prefix,
+                );
                 break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
             },
         };
@@ -2626,7 +2633,7 @@ pub fn worker_declared(annotations: []const Annotation, name: []const u8) bool {
 }
 
 /// Extract the first whitespace-delimited word from a SQL string.
-fn sql_first_keyword(sql: []const u8) ?[]const u8 {
+pub fn sql_first_keyword(sql: []const u8) ?[]const u8 {
     // Skip leading whitespace.
     var start: usize = 0;
     while (start < sql.len) : (start += 1) {

@@ -30,7 +30,7 @@ export function prefetch(ctx, db) {
 // [handle] .transfer_inventory
 export function handle(ctx, db) {
   if (ctx.prefetched.source.inventory < ctx.data.quantity) return "insufficient_inventory";
-  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, ctx.data.quantity);
+  db.execute("UPDATE products SET inventory = inventory - ?2 WHERE id = ?1", ctx.id, ctx.data.quantity).expectRows(1);
   return "ok";
 }
 
@@ -73,7 +73,7 @@ export function prefetch(ctx, db) {
 ```ts
 // [handle] .complete_order
 export function handle(ctx, db) {
-  db.execute("UPDATE orders SET status = 'confirmed' WHERE id = ?1", ctx.id);
+  db.execute("UPDATE orders SET status = 'confirmed' WHERE id = ?1", ctx.id).expectRows(1);
   return "ok";
 }
 
@@ -127,7 +127,7 @@ export function prefetch(ctx, db) {
 // [handle] .create_order
 export function handle(ctx, db) {
   const number = ctx.prefetched.counter.value + 1;
-  db.execute("UPDATE counters SET value = ?1 WHERE name = 'order_number'", number);
+  db.execute("UPDATE counters SET value = ?1 WHERE name = 'order_number'", number).expectRows(1);
   db.execute("INSERT INTO orders (id, number, total_cents) VALUES (?1, ?2, ?3)", ctx.id, number, total);
   return "ok";
 }

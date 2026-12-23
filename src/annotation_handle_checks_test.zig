@@ -30,6 +30,11 @@ const TestHandle = struct {
     statuses: StatusSet,
 
     fn init(content: []const u8) !TestHandle {
+        return init_checked(content, false);
+    }
+
+    /// With `rows_checked`, each write's rows are checked too.
+    fn init_checked(content: []const u8, rows_checked: bool) !TestHandle {
         var handle: TestHandle = .{
             .annotations = std.ArrayList(Annotation).init(std.testing.allocator),
             .diagnostics = .{},
@@ -58,6 +63,9 @@ const TestHandle = struct {
             defer code.deinit();
 
             handle_checks.refusal_after_write_check(&handle.diagnostics, ann, content, &code);
+            if (rows_checked) {
+                handle_checks.write_rows_check(&handle.diagnostics, ann, content, &code, "//");
+            }
             handle.statuses = handle_checks.handle_statuses(
                 &handle.diagnostics,
                 ann,
@@ -363,4 +371,79 @@ test "refusal after a write: keep: true keeps the writes, and is refused where i
         \\  return { status: "held", keep: false };
         \\
     ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 20 }});
+}
+
+/// The handle in `content`, its writes' rows checked, is refused exactly
+/// as `expected` says.
+fn test_rows_refused(content: []const u8, expected: []const TestRefusal) !void {
+    var handle = try TestHandle.init_checked(content, true);
+    defer handle.deinit();
+
+    var wanted: [8]Expected = undefined;
+    assert(expected.len <= wanted.len);
+    for (expected, 0..) |refusal, index| {
+        wanted[index] = .{
+            .kind = refusal.kind,
+            .path = test_path,
+            .line = refusal.line,
+            .column = refusal.column,
+            .operation = "t",
+        };
+    }
+    try expect_errors(&handle.files, &handle.diagnostics, wanted[0..expected.len]);
+}
+
+test "rows: a write that can miss says its rows, a whole number or \"any\"" {
+    try test_rows_refused(test_wrap(
+        \\  db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);
+        \\  db.execute(
+        \\    `DELETE FROM carts
+        \\     WHERE id = ?1`,
+        \\    ctx.id,
+        \\  )
+        \\    // Over lines, a comment between.
+        \\    .expectRows("any");
+        \\  ctx.write(["UPDATE stock SET n = n - 1 WHERE id = ?1", ctx.id]).expectRows(0);
+        \\  db.execute("insert into t (id) values (?1) on conflict (id) do nothing", ctx.id)
+        \\    .expectRows(4294967295);
+        \\  return "ok";
+        \\
+    ), &.{});
+    // Not a write that can miss: a plain INSERT, `ON CONFLICT` inside a
+    // string of the SQL, an `INSERT OR IGNORE` (the plan names upserts
+    // by `ON CONFLICT`), a dispatch; SQL not written out is refused
+    // for that, not here.
+    try test_rows_refused(test_wrap(
+        \\  db.execute("INSERT INTO t (id, note) VALUES (?1, 'on conflict')", ctx.id);
+        \\  db.execute("INSERT OR IGNORE INTO t (id) VALUES (?1)", ctx.id);
+        \\  worker.update_all(ctx.id, {});
+        \\  db.execute(sql, ctx.id);
+        \\  db.execute(`UPDATE ${table} SET a = 1`, ctx.id);
+        \\  return "ok";
+        \\
+    ), &.{});
+}
+
+test "rows: unsaid, refused at the call; a count not written out, at the count" {
+    try test_rows_refused(test_wrap(
+        \\  db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
+        \\  ctx.write([" delete from carts where id = ?1", ctx.id]);
+        \\  db.execute("INSERT INTO t (id) VALUES (?1) ON CONFLICT(id) DO UPDATE SET n = 1", ctx.id);
+        \\  db.execute("UPDATE a SET b = 1").expectRows(count);
+        \\  db.execute("UPDATE a SET b = 2").expectRows(-1);
+        \\  db.execute("UPDATE a SET b = 3").expectRows(4294967296);
+        \\  db.execute("UPDATE a SET b = 4").expectRows("all");
+        \\  db.execute("UPDATE a SET b = 5").expectRow(1);
+        \\  return "ok";
+        \\
+    ), &.{
+        .{ .kind = .write_rows_unstated, .line = 3, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 4, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 5, .column = 3 },
+        .{ .kind = .write_rows_unstated, .line = 6, .column = 47 },
+        .{ .kind = .write_rows_unstated, .line = 7, .column = 47 },
+        .{ .kind = .write_rows_unstated, .line = 8, .column = 47 },
+        .{ .kind = .write_rows_unstated, .line = 9, .column = 47 },
+        .{ .kind = .write_rows_unstated, .line = 10, .column = 3 },
+    });
 }

@@ -662,6 +662,7 @@ pub const Kind = enum(u8) {
     status_spelling,
     write_before_refusal,
     keep_without_write,
+    write_rows_unstated,
     status_name_invalid,
     statuses_too_many,
     // Dispatching a worker, and what a worker names.
@@ -1366,6 +1367,17 @@ const texts_status = .{
         "`keep: true` says that a refusal's writes stay, so it is written only on a " ++
             "status that is not `ok` and that a write comes before",
         "remove it: `return { status: \"invalid_password\" };`, or `return \"ok\";`",
+    ),
+    .write_rows_unstated = error_text(
+        "a write that can miss does not say how many rows it changes",
+        "how many rows?",
+        "an UPDATE, a DELETE and an upsert can change no row, or more than one; " ++
+            "the server compares the rows the write says with the rows SQLite changed, " ++
+            "and fails the operation, nothing saved, when they differ; " ++
+            "the count is a whole number written out, or \"any\"",
+        "say it after the call: `db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", " ++
+            "ctx.id).expectRows(1);`, or `.expectRows(\"any\")` for a write that may " ++
+            "rightly change any number",
     ),
     .status_name_invalid = error_text(
         "a [handle] returns a status whose name is not snake_case",

@@ -16,6 +16,6 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const order = ctx.prefetched.order;
   if (!order) return "not_found";
   if (order.email_status !== "sending") return "ignored";
-  db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ?1", ctx.id);
+  db.execute("UPDATE orders SET email_status = 'failed' WHERE id = ?1", ctx.id).expectRows(1);
   return "ok";
 }

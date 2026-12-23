@@ -3,7 +3,8 @@
 //! it (`items.filter(function (i) { return i.qty > 5; })`), in which of
 //! its blocks each is, and the status each returns (`return_branches`,
 //! `handle_statuses`), and which returns a write or a dispatch can
-//! reach (`refusal_after_write_check`): the rules of
+//! reach (`refusal_after_write_check`), and that each write that can
+//! miss says its rows (`write_rows_check`): the rules of
 //! `docs/plans/audit-build-1.md`,
 //! section 2, that need the handle's control flow and not only its
 //! words. In a file of its own because the scanner and its body checks
@@ -912,4 +913,151 @@ pub fn refusal_after_write_check(
             }));
         }
     }
+}
+
+// =====================================================================
+// Every write that can miss says its rows
+//
+// A write whose SQL can change no row, or more than one, says how many
+// it expects: an `UPDATE`, a `DELETE` and an `INSERT ... ON CONFLICT`
+// end with `.expectRows(n)`, `n` a whole number written out, or
+// `.expectRows("any")`. A plain `INSERT` makes its row or fails on a
+// constraint, and needs none. The server compares SQLite's count of the
+// rows the statement changed (`storage.zig`, `execute_raw`). A write
+// whose SQL is not written out at the call is refused for that
+// (`sql_not_literal`), not here.
+// =====================================================================
+
+/// Each `db.execute` or `ctx.write` whose SQL can miss and that does not
+/// say its rows, refused at the call; and each `.expectRows` whose
+/// count is not written out, refused at the count.
+pub fn write_rows_check(
+    diagnostics: *Diagnostics,
+    handle: Annotation,
+    content: []const u8,
+    code: *const HandleCode,
+    line_comment: []const u8,
+) void {
+    assert(handle.phase == .execute);
+    const body = handle.binding.function.body;
+    for (code.writes.items) |write| {
+        const call = write_call_read(content, write.call, body.end, line_comment) orelse continue;
+        if (!sql_can_miss(call.sql.text(content))) continue;
+        const at: Span = if (call.rows) |rows|
+            rows_refused(content, rows) orelse continue
+        else
+            write.call;
+        diagnostics.add(diagnostic.make(.write_rows_unstated, handle.file_index, at, .{
+            .annotation = handle.span,
+        }));
+    }
+}
+
+/// A write call as the check reads it: its SQL, when a string written
+/// out is its first argument (inside `[` for `ctx.write`), and the
+/// count of `.expectRows(...)` after its closing parenthesis.
+const WriteCall = struct { sql: Span, rows: ?Span };
+
+fn write_call_read(
+    content: []const u8,
+    call: Span,
+    end: usize,
+    line_comment: []const u8,
+) ?WriteCall {
+    assert(call.end <= end);
+    const text = call.text(content);
+    // A dispatch (`worker.<name>`) writes no SQL.
+    const ctx_write = std.mem.eql(u8, text, "ctx.write");
+    if (!ctx_write and !std.mem.eql(u8, text, "db.execute")) return null;
+    var pos = space_skip(content, call.end, end, line_comment);
+    if (pos == end or content[pos] != '(') return null;
+    const open = pos;
+    pos = space_skip(content, pos + 1, end, line_comment);
+    if (ctx_write) {
+        if (pos == end or content[pos] != '[') return null;
+        pos = space_skip(content, pos + 1, end, line_comment);
+    }
+    if (pos == end) return null;
+    const quote = content[pos];
+    if (quote != '"' and quote != '\'' and quote != '`') return null;
+    const string_end = skip_string_literal(content[0..end], pos);
+    if (string_end <= pos + 1 or content[string_end - 1] != quote) return null;
+    const sql: Span = .{ .start = @intCast(pos + 1), .end = @intCast(string_end - 1) };
+    // A template with a substitution is not written out.
+    if (quote == '`' and std.mem.indexOf(u8, sql.text(content), "${") != null) return null;
+    const close = skip_balanced(content[0..end], open, '(', ')') orelse return null;
+    const after = space_skip(content, close, end, line_comment);
+    const method = ".expectRows";
+    if (!std.mem.startsWith(u8, content[after..end], method)) return .{ .sql = sql, .rows = null };
+    const rows_open = space_skip(content, after + method.len, end, line_comment);
+    if (rows_open == end or content[rows_open] != '(') return .{ .sql = sql, .rows = null };
+    const rows_close = skip_balanced(content[0..end], rows_open, '(', ')') orelse
+        return .{ .sql = sql, .rows = null };
+    return .{ .sql = sql, .rows = expression_trim(content, .{
+        .start = @intCast(rows_open + 1),
+        .end = @intCast(rows_close - 1),
+    }) };
+}
+
+/// Past white space and comments from `pos`.
+fn space_skip(content: []const u8, from: usize, end: usize, line_comment: []const u8) usize {
+    var pos = from;
+    while (pos < end) {
+        if (std.ascii.isWhitespace(content[pos])) {
+            pos += 1;
+        } else if (code_skip(content, pos, end, line_comment)) |skipped| {
+            pos = skipped;
+        } else break;
+    }
+    return pos;
+}
+
+/// The count `.expectRows` was given, when it is not a whole number
+/// written out or `"any"`: where to refuse it. Null when it is one.
+fn rows_refused(content: []const u8, rows: Span) ?Span {
+    const text = rows.text(content);
+    if (text.len == 0) return rows;
+    if (std.mem.eql(u8, text, "\"any\"") or std.mem.eql(u8, text, "'any'")) return null;
+    if (text.len > 10) return rows;
+    for (text) |char| if (!std.ascii.isDigit(char)) return rows;
+    _ = std.fmt.parseInt(u32, text, 10) catch return rows;
+    return null;
+}
+
+/// Whether a write's SQL can change no row or more than one: an
+/// `UPDATE`, a `DELETE`, or an `INSERT` with `ON CONFLICT` (an upsert,
+/// which may update a row or, with `DO NOTHING`, change none).
+pub fn sql_can_miss(sql: []const u8) bool {
+    const keyword = scanner.sql_first_keyword(sql) orelse return false;
+    if (std.ascii.eqlIgnoreCase(keyword, "UPDATE")) return true;
+    if (std.ascii.eqlIgnoreCase(keyword, "DELETE")) return true;
+    if (!std.ascii.eqlIgnoreCase(keyword, "INSERT")) return false;
+    return sql_words_find(sql, "ON", "CONFLICT");
+}
+
+/// Whether `first` then `second` are two words of `sql`, one after the
+/// other with only white space between, outside a '...' string.
+fn sql_words_find(sql: []const u8, first: []const u8, second: []const u8) bool {
+    var in_string = false;
+    var index: usize = 0;
+    while (index < sql.len) : (index += 1) {
+        if (sql[index] == '\'') in_string = !in_string;
+        if (in_string) continue;
+        if (index > 0 and is_identifier_char(sql[index - 1])) continue;
+        if (!word_at(sql, index, first)) continue;
+        var next = index + first.len;
+        if (next == sql.len or !std.ascii.isWhitespace(sql[next])) continue;
+        while (next < sql.len and std.ascii.isWhitespace(sql[next])) next += 1;
+        if (word_at(sql, next, second)) return true;
+    }
+    return false;
+}
+
+/// `word`, in any case, at `index` of `sql`, and no identifier going on
+/// past it.
+fn word_at(sql: []const u8, index: usize, word: []const u8) bool {
+    if (sql.len - index < word.len) return false;
+    if (!std.ascii.eqlIgnoreCase(sql[index..][0..word.len], word)) return false;
+    const after = index + word.len;
+    return after == sql.len or !is_identifier_char(sql[after]);
 }

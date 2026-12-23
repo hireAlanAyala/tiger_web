@@ -1224,13 +1224,13 @@ a [handle] refuses after it has written.
 error[write_before_refusal]: a [handle] refuses after it has written
  --> src/orders.ts:4:30
   |
-3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id);
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id).expectRows(1);
 4 |   if (!ctx.data.paid) return "unpaid";
   |                              ^^^^^^^^ a refusal after a write
  --> src/orders.ts:3:3
   |
 2 | export function handle(ctx, db) {
-3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id);
+3 |   db.execute("UPDATE stock SET held = 1 WHERE id = ?1", ctx.id).expectRows(1);
   |   ^^^^^^^^^^ the write it follows
   |
   = in: [handle] .place_order
@@ -1253,6 +1253,23 @@ error[keep_without_write]: a [handle] returns `keep: true` that keeps nothing
   = in: [handle] .place_order
   = why: `keep: true` says that a refusal's writes stay, so it is written only on a status that is not `ok` and that a write comes before
   = help: remove it: `return { status: "invalid_password" };`, or `return "ok";`
+```
+
+## `write_rows_unstated`
+
+a write that can miss does not say how many rows it changes.
+
+```
+error[write_rows_unstated]: a write that can miss does not say how many rows it changes
+ --> src/orders.ts:3:3
+  |
+2 | export function handle(ctx, db) {
+3 |   db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
+  |   ^^^^^^^^^^ how many rows?
+  |
+  = in: [handle] .pay_order
+  = why: an UPDATE, a DELETE and an upsert can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed, and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
+  = help: say it after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
 ```
 
 ## `status_name_invalid`

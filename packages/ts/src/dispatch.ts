@@ -28,7 +28,7 @@ import {
 import {
   declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
   routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, writeRecord,
-  type SessionAnswer, type Write,
+  type SessionAnswer, Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
 import {
@@ -465,11 +465,11 @@ for (let i = 0; i < 256; i++) _hexTable[i] = i.toString(16).padStart(2, "0");
 // The writes of the handle that is running. Both ways of writing check
 // the limits at the call (answer.ts, writeRecord).
 const _writes: Write[] = [];
-function ctxWrite(decl: [string, ...unknown[]]): void {
-  writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
+function ctxWrite(decl: [string, ...unknown[]]): Write {
+  return writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
 }
-function dbExecute(sql: string, ...params: unknown[]): void {
-  writeRecord(_writes, "db.execute", dbExecute, sql, params);
+function dbExecute(sql: string, ...params: unknown[]): Write {
+  return writeRecord(_writes, "db.execute", dbExecute, sql, params);
 }
 const _emptyRows: any[] = [];
 const _emptyParams: Record<string, string> = {};

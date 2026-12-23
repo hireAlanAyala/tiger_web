@@ -21,6 +21,6 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   if (product.image_status !== "processing") return "ignored";
   if (product.image_url !== ctx.data.full_url) return "ignored";
   db.execute("UPDATE products SET thumbnail_url = ?2, image_status = 'ready' WHERE id = ?1",
-    ctx.id, ctx.data.thumbnail_url);
+    ctx.id, ctx.data.thumbnail_url).expectRows(1);
   return "ok";
 }

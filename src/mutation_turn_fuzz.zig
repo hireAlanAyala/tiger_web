@@ -2032,7 +2032,7 @@ fn rows_read(rows: []const u8, pos_in: usize, out: []AccountRow, count: u8) usiz
     return pos;
 }
 
-/// `[status_len][status][session][keep][write_count]`: no session
+/// `[status_len][status][session][keep][write_count][rows]`: no session
 /// change, and a refusal that writes nothing, so keeps nothing.
 fn answer_head_encode(encoder: *Encoder, status: []const u8, write_count: u8) void {
     assert(App.Status.from_string(status) != null);
@@ -2042,6 +2042,11 @@ fn answer_head_encode(encoder: *Encoder, status: []const u8, write_count: u8) vo
     encoder.int(u8, @intFromEnum(protocol.SessionByte.none));
     encoder.int(u8, 0);
     encoder.int(u8, write_count);
+    // Unstated: the server checks no row count.
+    for (0..write_count) |_| {
+        encoder.int(u8, @intFromEnum(protocol.RowsKind.unstated));
+        encoder.int(u32, 0);
+    }
 }
 
 /// `[dispatch_count][page]`: no dispatches.

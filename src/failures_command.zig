@@ -536,10 +536,24 @@ fn handle_answer_decode(
         .label = "writes",
         .value = try std.fmt.allocPrint(arena, "{d}", .{write_count}),
     });
+    // The rows each write expects (protocol 18), before the writes.
+    const rows = try reader.take(@as(usize, write_count) * protocol.rows_expectation_size);
     for (0..write_count) |index| {
+        const expectation = rows[index * protocol.rows_expectation_size ..];
+        const count = std.mem.readInt(u32, expectation[1..5], .big);
+        const kind = std.meta.intToEnum(protocol.RowsKind, expectation[0]) catch
+            return error.CutShort;
+        const statement = try statement_decode(arena, reader);
         try fields.append(.{
             .label = try std.fmt.allocPrint(arena, "write {d}", .{index + 1}),
-            .value = try statement_decode(arena, reader),
+            .value = switch (kind) {
+                .unstated => statement,
+                .exactly => try std.fmt.allocPrint(arena, "{s}  .expectRows({d})", .{
+                    statement,
+                    count,
+                }),
+                .any => try std.fmt.allocPrint(arena, "{s}  .expectRows(\"any\")", .{statement}),
+            },
         });
     }
     const dispatch_count = (try reader.take(1))[0];
@@ -1188,6 +1202,8 @@ fn test_handle_answer(buffer: []u8, status: []const u8, page: []const u8) []cons
     writer.writeByte(@intFromEnum(protocol.SessionByte.none)) catch unreachable;
     writer.writeByte(0) catch unreachable; // keep: nothing kept
     writer.writeByte(1) catch unreachable;
+    writer.writeByte(@intFromEnum(protocol.RowsKind.exactly)) catch unreachable;
+    writer.writeInt(u32, 1, .big) catch unreachable;
     const sql = "INSERT INTO things (id, n) VALUES (?1, ?2)";
     writer.writeInt(u16, sql.len, .big) catch unreachable;
     writer.writeAll(sql) catch unreachable;
@@ -1222,7 +1238,7 @@ test "failures command: an answer is decoded, and two are compared by what they 
     try expect_has(output.items, "status=\"ok\"\n");
     try expect_has(output.items, "session=none\n");
     try expect_has(output.items, "write 1=\"INSERT INTO things (id, n) VALUES (?1, ?2)\" " ++
-        "(\"pear\", -3)\n");
+        "(\"pear\", -3)  .expectRows(1)\n");
     try expect_has(output.items, "dispatches=0\n");
     try expect_has(output.items, "page=22 bytes\n");
 

@@ -138,6 +138,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// gives (`Failures.refused_cause`).
             handle_refused_unkept: bool = false,
             handle_write_count: u8 = 0,
+            /// Where the rows each write expects begin: `write_count`
+            /// of `protocol.rows_expectation_size`, before the writes.
+            handle_rows_offset: u32 = 0,
             handle_dispatch_count: u8 = 0,
             body_len: u16 = 0,
 
@@ -156,6 +159,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 assert(handle_answer_max <= std.math.maxInt(u32));
             }
 
+            pub fn handle_rows(self: *const Slot) []const u8 {
+                const size = @import("protocol.zig").rows_expectation_size;
+                const len = @as(u32, self.handle_write_count) * size;
+                assert(self.handle_rows_offset + len <= self.handle_len);
+                return self.handle_buf[self.handle_rows_offset..][0..len];
+            }
             pub fn handle_writes(self: *const Slot) []const u8 {
                 assert(self.handle_writes_offset + self.handle_writes_len <= self.handle_len);
                 return self.handle_buf[self.handle_writes_offset..][0..self.handle_writes_len];
@@ -616,7 +625,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return null;
             }
 
-            var pos: u32 = start;
+            var pos = rows_section_read(slot, answer, start, reference) orelse return null;
+            const writes_start = pos;
             for (0..count) |index| {
                 pos = write_end(answer, pos) catch |err| {
                     switch (err) {
@@ -651,9 +661,100 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 };
             }
             assert(pos <= answer.len);
-            slot.handle_writes_offset = start;
-            slot.handle_writes_len = pos - start;
+            slot.handle_writes_offset = writes_start;
+            slot.handle_writes_len = pos - writes_start;
             return pos;
+        }
+
+        /// The rows each write expects (`protocol.RowsKind`), from
+        /// `start`: record where they are and return the offset past
+        /// them, or null (with a warning) when they are cut short, a
+        /// kind is none of them, or a count stands beside a kind that
+        /// takes none.
+        fn rows_section_read(slot: *Slot, answer: []const u8, start: u32, reference: u128) ?u32 {
+            const protocol = @import("protocol.zig");
+            const count = slot.handle_write_count;
+            assert(count <= protocol.writes_max);
+            assert(start <= answer.len);
+            const size = @as(u32, count) * protocol.rows_expectation_size;
+            if (start + size > answer.len) {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the rows of " ++
+                    ".{s}'s {d} writes are cut short", .{
+                    reference,
+                    @tagName(slot.operation),
+                    count,
+                });
+                return null;
+            }
+            for (0..count) |index| {
+                const at = start + index * protocol.rows_expectation_size;
+                const kind = std.meta.intToEnum(protocol.RowsKind, answer[at]) catch null;
+                const rows = std.mem.readInt(u32, answer[at + 1 ..][0..4], .big);
+                const valid = if (kind) |known| known == .exactly or rows == 0 else false;
+                if (!valid) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: write {d} " ++
+                        "of .{s} expects rows of kind {d}, count {d}", .{
+                        reference,
+                        index + 1,
+                        @tagName(slot.operation),
+                        answer[at],
+                        rows,
+                    });
+                    return null;
+                }
+            }
+            slot.handle_rows_offset = start;
+            return start + size;
+        }
+
+        /// Run the writes of a parsed answer on `write_view`, each
+        /// held to the rows it expects. False when one failed, SQLite's
+        /// refusal or a count of rows other than the one expected
+        /// (`storage.write_failure` says which): the caller rolls the
+        /// transaction back.
+        pub fn writes_execute(write_view: anytype, slot: *const Slot, reference: u128) bool {
+            const protocol = @import("protocol.zig");
+            assert(reference != 0);
+            const data = slot.handle_writes();
+            const rows = slot.handle_rows();
+            const write_count = slot.handle_write_count;
+            // Pair: `parse_writes_section_into_slot` refused an answer
+            // over these limits or with a write cut short.
+            assert(write_count <= protocol.writes_max);
+            assert(data.len <= @import("wal.zig").body_max);
+            if (write_count > 0) assert(data.len > 0);
+            var dpos: usize = 0;
+            for (0..write_count) |index| {
+                const sql_len = std.mem.readInt(u16, data[dpos..][0..2], .big);
+                dpos += 2;
+                assert(sql_len > 0);
+                assert(sql_len <= protocol.sql_max);
+                const sql = data[dpos..][0..sql_len];
+                dpos += sql_len;
+                const param_count = data[dpos];
+                dpos += 1;
+                const params_start = dpos;
+                dpos = protocol.skip_params(data, dpos, param_count).?;
+                const params = data[params_start..dpos];
+                const expectation = rows[index * protocol.rows_expectation_size ..];
+                const kind: protocol.RowsKind = @enumFromInt(expectation[0]);
+                const expected: ?u32 = switch (kind) {
+                    .exactly => std.mem.readInt(u32, expectation[1..5], .big),
+                    .unstated, .any => null,
+                };
+                if (!write_view.execute_raw(sql, params, param_count, expected)) {
+                    log.mark.warn("ref={x:0>32}: handler write failed: {s} " ++
+                        "(params={d}). The request is rolled back. Check table names, " ++
+                        "column types, constraints and the rows the write expects.", .{
+                        reference,
+                        write_view.storage.write_failure(),
+                        param_count,
+                    });
+                    return false;
+                }
+            }
+            assert(dpos == data.len);
+            return true;
         }
 
         /// The offset past the write at `start`:

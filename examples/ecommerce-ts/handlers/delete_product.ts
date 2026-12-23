@@ -20,7 +20,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute(
     "UPDATE products SET active = ?2 WHERE id = ?1",
     ctx.id, false,
-  );
+  ).expectRows(1);
   return "ok";
 }
 

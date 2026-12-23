@@ -665,13 +665,20 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             /// format IS the recording format.
             ///
             /// Its one caller runs the writes of a sidecar's answer the
-            /// server's parser let through (`execute_parsed_writes`), so
-            /// the limits are asserted, not checked.
+            /// server's parser let through (`writes_execute`), so the
+            /// limits are asserted, not checked.
+            ///
+            /// `expected_rows`, when the write said it (`.expectRows`),
+            /// is compared with SQLite's count of the rows the statement
+            /// changed (`sqlite3_changes64`: rows a trigger changes are
+            /// not counted; an upsert that updates counts its row). A
+            /// difference fails the write as SQLite's refusal does.
             pub fn execute_raw(
                 self: *WriteView,
                 sql: []const u8,
                 params_buf: []const u8,
                 param_count: u8,
+                expected_rows: ?u32,
             ) bool {
                 // Pair: `parse_writes_section_into_slot` refused an
                 // answer of more writes, of SQL empty or too long, or
@@ -688,6 +695,19 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                     // Said in the failure's record and the server's log.
                     self.storage.write_failure_set(self.record_count + 1, sql);
                     return false;
+                }
+                if (expected_rows) |expected| {
+                    const changed = c.sqlite3_changes64(self.storage.db);
+                    assert(changed >= 0);
+                    if (changed != expected) {
+                        var reason: [raw_error_max]u8 = undefined;
+                        const said = std.fmt.bufPrint(&reason, "expected {d} rows " ++
+                            "(.expectRows) and changed {d}", .{ expected, changed }) catch
+                            unreachable;
+                        _ = self.storage.raw_failed(said);
+                        self.storage.write_failure_set(self.record_count + 1, sql);
+                        return false;
+                    }
                 }
 
                 // The sidecar's binary format matches the WAL recording
@@ -3791,8 +3811,8 @@ test "execute_raw: a refused write says what SQLite said, which write, and its S
     {
         var view = WriteView.init(&s);
         s.begin();
-        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
-        try std.testing.expect(!view.execute_raw(oversold, &.{}, 0));
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0, null));
+        try std.testing.expect(!view.execute_raw(oversold, &.{}, 0, null));
         try std.testing.expectEqualStrings(
             "CHECK constraint failed: stock_not_negative, in write 2: " ++ oversold,
             s.write_failure(),
@@ -3808,7 +3828,7 @@ test "execute_raw: a refused write says what SQLite said, which write, and its S
         s.begin();
         const unknown = "UPDATE stock SET missing = 1 WHERE id = 1 " ++ ("AND 1 = 1 " ** 200);
         comptime assert(unknown.len <= proto.sql_max);
-        try std.testing.expect(!view.execute_raw(unknown, &.{}, 0));
+        try std.testing.expect(!view.execute_raw(unknown, &.{}, 0, null));
         const failure = s.write_failure();
         try std.testing.expectEqual(@as(usize, proto.failure_text_max), failure.len);
         try std.testing.expect(std.mem.startsWith(
@@ -3823,9 +3843,9 @@ test "execute_raw: a refused write says what SQLite said, which write, and its S
     {
         var view = WriteView.init(&s);
         s.begin();
-        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0, null));
         const rolling_back = "UPDATE OR ROLLBACK stock SET n = n - 5 WHERE id = 1;";
-        try std.testing.expect(!view.execute_raw(rolling_back, &.{}, 0));
+        try std.testing.expect(!view.execute_raw(rolling_back, &.{}, 0, null));
         try std.testing.expect(!s.in_transaction());
         try std.testing.expect(s.raw_rolled_back);
         s.rollback();
@@ -3836,7 +3856,7 @@ test "execute_raw: a refused write says what SQLite said, which write, and its S
     {
         var view = WriteView.init(&s);
         s.begin();
-        try std.testing.expect(view.execute_raw(taken, &.{}, 0));
+        try std.testing.expect(view.execute_raw(taken, &.{}, 0, null));
         s.commit();
         try std.testing.expectEqual(@as(i64, 0), s.query(Stock, stock_sql, .{}).?.n);
     }

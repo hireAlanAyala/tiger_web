@@ -75,7 +75,7 @@ const archive_item_source =
     \\
     \\// [handle] .archive_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
-    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id);
+    \\  db.execute("DELETE FROM items WHERE id = ?1", ctx.data.id).expectRows(1);
     \\  return { status: "archived", keep: true };
     \\}
     \\
@@ -405,7 +405,7 @@ const stamp_item_source =
     \\    return "ok";
     \\  }
     \\  const seen = `done:${JSON.stringify(ctx.data)}`;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id);
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", seen, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -416,7 +416,7 @@ const stamp_item_source =
     \\export function handle_failed(ctx: HandleContext, db: WriteDb): string {
     \\  const failure = ctx.data as WorkerFailure<{ mode?: string }>;
     \\  const name = `failed:${failure.ended}:${failure.data.mode || "stamp"}`;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id);
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -496,7 +496,8 @@ const stamp_late_source =
     \\// [handle] .late_failed
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
     \\  const failure = ctx.data as WorkerFailure;
-    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", `late:${failure.ended}`, ctx.id);
+    \\  const name = `late:${failure.ended}`;
+    \\  db.execute("UPDATE items SET name = ?1 WHERE id = ?2", name, ctx.id).expectRows(1);
     \\  return "ok";
     \\}
     \\
@@ -707,6 +708,16 @@ const tick_items_refusal_refused_source = tick_items_refusal_refused: {
     const accepted = "  return \"ok\";\n";
     const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
     break :tick_items_refusal_refused tick_items_source[0..at] ++ "  return \"late\";\n" ++
+        tick_items_source[at + accepted.len ..];
+};
+
+/// The cron's write an UPDATE that does not say its rows: it can change
+/// none, so the build refuses it at the call.
+const tick_items_rows_refused_source = tick_items_rows_refused: {
+    const accepted = "db.execute(\"INSERT INTO items (id, name) VALUES (?1, ?2)\", id, name);";
+    const at = std.mem.indexOf(u8, tick_items_source, accepted).?;
+    break :tick_items_rows_refused tick_items_source[0..at] ++
+        "db.execute(\"UPDATE items SET name = ?2 WHERE id = ?1\", id, name);" ++
         tick_items_source[at + accepted.len ..];
 };
 
@@ -1893,6 +1904,10 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     try build_refused(shell, project, tick_path, tick_items_refusal_refused_source, .{
         .kind = "write_before_refusal",
         .place = tick_path ++ ":18:10",
+    });
+    try build_refused(shell, project, tick_path, tick_items_rows_refused_source, .{
+        .kind = "write_rows_unstated",
+        .place = tick_path ++ ":16:3",
     });
     {
         var dir = try std.fs.openDirAbsolute(project, .{});

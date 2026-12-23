@@ -87,10 +87,37 @@ export function thrownAt<E extends Error>(error: E, call: Function): E {
   return error;
 }
 
-/// One write a handle made: `db.execute(sql, ...params)`.
-export interface Write {
-  sql: string;
-  params: unknown[];
+/// The rows a write said it changes (`.expectRows`, protocol 18): a
+/// whole number, "any", or unstated (a plain INSERT needs none).
+export type Rows = number | "any" | undefined;
+
+/// The most rows `.expectRows` can name: the wire's u32.
+export const rows_max = 0xFFFF_FFFF;
+
+/// One write a handle made: `db.execute(sql, ...params)`, returned to
+/// the handle so that it can say how many rows the write changes:
+/// `.expectRows(n)` or `.expectRows("any")`. The server compares the
+/// count SQLite gives for the statement, in the transaction, and fails
+/// the operation on a difference, nothing of it applied. The build
+/// requires it on an UPDATE, a DELETE and an upsert
+/// (`write_rows_unstated`).
+export class Write {
+  rows: Rows = undefined;
+  constructor(readonly sql: string, readonly params: unknown[], private readonly name: string) {}
+
+  expectRows(rows: unknown): void {
+    if (this.rows !== undefined) {
+      throw thrownAt(new Error(`${this.name}(...).expectRows: said twice`), this.expectRows);
+    }
+    const whole = typeof rows === "number" && Number.isInteger(rows) && rows >= 0 &&
+      rows <= rows_max;
+    if (!whole && rows !== "any") {
+      throw thrownAt(new Error(
+        `${this.name}(...).expectRows(${JSON.stringify(rows)}): it is a whole number ` +
+        `from 0 to ${rows_max}, or "any"`), this.expectRows);
+    }
+    this.rows = rows as number | "any";
+  }
 }
 
 /// Record a write of a handle, or refuse it: more than `writes_max`
@@ -99,7 +126,7 @@ export interface Write {
 /// is the function the developer called, left off the error's stack.
 export function writeRecord(
   writes: Write[], name: string, call: Function, sql: unknown, params: unknown[],
-): void {
+): Write {
   if (writes.length >= writes_max) {
     throw thrownAt(new Error(
       `${name}: a handle makes at most ${writes_max} writes; this would be write ` +
@@ -108,8 +135,13 @@ export function writeRecord(
   const text = String(sql);
   const refusal = statementRefusal(text, params);
   if (refusal !== null) throw thrownAt(new Error(`${name}: ${refusal}`), call);
-  writes.push({ sql: text, params });
+  const write = new Write(text, params, name);
+  writes.push(write);
+  return write;
 }
+
+/// The kind byte of a write's rows on the wire (protocol.zig, `RowsKind`).
+const rowsKind = { unstated: 0, exactly: 1, any: 2 } as const;
 
 /// A handle's session change, as the wire carries it (protocol.zig,
 /// `SessionByte`): none, sign out, sign in as `user`, revoke `user`
@@ -225,7 +257,8 @@ export function keepRead(
 
 /// Write a handle's answer at `start` in `buf`:
 ///   [status_len:2 BE][status][session:1][user:16, but for none and sign out]
-///   [keep:1][write_count:1][writes...][dispatch_count:1][dispatches...][page]
+///   [keep:1][write_count:1][rows: write_count x (kind:1, rows:4 BE)][writes...]
+///   [dispatch_count:1][dispatches...][page]
 /// and return where it ends. Throws, failing the request, when the
 /// page is over what a response carries (`page_max`), or the page or
 /// the whole answer does not fit `buf`.
@@ -251,6 +284,13 @@ export function handleAnswerEncode(
     }
     dv.setUint8(pos, keep ? 1 : 0); pos += 1;
     dv.setUint8(pos, writes.length); pos += 1;
+    for (const write of writes) {
+      const rows = write.rows;
+      const kind = rows === undefined ? rowsKind.unstated :
+        rows === "any" ? rowsKind.any : rowsKind.exactly;
+      dv.setUint8(pos, kind); pos += 1;
+      dv.setUint32(pos, typeof rows === "number" ? rows : 0, false); pos += 4;
+    }
     for (const write of writes) {
       pos = statementEncode(dv, pos, write.sql, write.params, "write SQL");
     }

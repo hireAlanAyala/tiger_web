@@ -1337,8 +1337,8 @@ pub const SimSidecar = struct {
 
     /// Build handle RESULT data:
     /// [status_name_len: u16 BE]["ok"][session: 0 or 2, or 1, 3 or 4
-    /// and the user: 16 LE][keep: 0][write_count: u8] then per write
-    /// [sql_len: u16 BE][sql][param_count: 0]
+    /// and the user: 16 LE][keep: 0][write_count: u8][rows: unstated
+    /// each] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
     fn build_handle_result(
         buf: []u8,
@@ -1358,13 +1358,16 @@ pub const SimSidecar = struct {
         buf[pos] = 0; // keep: "ok" keeps nothing of its own
         pos += 1;
         if (write_sql == null) assert(write_sql_second == null);
-        const write_count_pos = pos;
-        buf[write_count_pos] = 0;
+        const write_count: u8 = @as(u8, @intFromBool(write_sql != null)) +
+            @intFromBool(write_sql_second != null);
+        buf[pos] = write_count;
         pos += 1;
+        const rows_size = @as(usize, write_count) * protocol.rows_expectation_size;
+        @memset(buf[pos..][0..rows_size], 0);
+        pos += rows_size;
         for ([_]?[]const u8{ write_sql, write_sql_second }) |write| {
             const sql = write orelse continue;
             assert(sql.len > 0);
-            buf[write_count_pos] += 1;
             std.mem.writeInt(u16, buf[pos..][0..2], @intCast(sql.len), .big);
             pos += 2;
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..sql.len], sql);
@@ -2811,18 +2814,24 @@ pub const Answer = struct {
 
     /// The status "ok", no session change, no keep, and the write count.
     pub const header_size = 2 + "ok".len + 1 + 1 + 1;
+
+    /// The header of an answer of `write_count` writes: the rows each
+    /// expects follow the write count.
+    pub fn header_len(write_count: u8) usize {
+        return header_size + @as(usize, write_count) * protocol.rows_expectation_size;
+    }
     /// The write each test makes: one row of `login_codes`.
     pub const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
 
     pub fn init(write_count: u8) !Answer {
         const answer = try init_status("ok", 0, write_count);
-        assert(answer.len == header_size);
+        assert(answer.len == header_len(write_count));
         return answer;
     }
 
     /// The status `status`, no session change, the keep byte `keep`
-    /// (any byte, for the tests of the ones refused), and the write
-    /// count.
+    /// (any byte, for the tests of the ones refused), the write count,
+    /// and the rows of each write unstated (`rows_set` states them).
     pub fn init_status(status: []const u8, keep: u8, write_count: u8) !Answer {
         var answer: Answer = .{
             .buf = try std.testing.allocator.alloc(u8, Server.handle_answer_max),
@@ -2833,7 +2842,22 @@ pub const Answer = struct {
         answer.int(u8, @intFromEnum(protocol.SessionByte.none));
         answer.int(u8, keep);
         answer.int(u8, write_count);
+        for (0..write_count) |_| {
+            answer.int(u8, @intFromEnum(protocol.RowsKind.unstated));
+            answer.int(u32, 0);
+        }
         return answer;
+    }
+
+    /// State the rows write `index` (from 0) expects: any byte of kind
+    /// and count, for the tests of the ones refused.
+    pub fn rows_set(answer: *Answer, index: u8, kind: u8, rows: u32) void {
+        const status_len = std.mem.readInt(u16, answer.buf[0..2], .big);
+        const write_count_at = 2 + @as(usize, status_len) + 1 + 1;
+        assert(index < answer.buf[write_count_at]);
+        const at = write_count_at + 1 + @as(usize, index) * protocol.rows_expectation_size;
+        answer.buf[at] = kind;
+        std.mem.writeInt(u32, answer.buf[at + 1 ..][0..4], rows, .big);
     }
 
     pub fn deinit(answer: *Answer) void {

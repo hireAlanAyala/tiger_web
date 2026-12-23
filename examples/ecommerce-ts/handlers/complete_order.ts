@@ -36,12 +36,12 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   db.execute(
     "UPDATE orders SET status = ?2 WHERE id = ?1",
     ctx.id, ctx.data.result,
-  );
+  ).expectRows(1);
   // A confirmed order with somewhere to write to gets its email
   // (send_order_email.ts), which is `sending` until the worker's
   // operation records how it went.
   if (ctx.data.result === "confirmed" && ctx.data.email) {
-    db.execute("UPDATE orders SET email_status = 'sending' WHERE id = ?1", ctx.id);
+    db.execute("UPDATE orders SET email_status = 'sending' WHERE id = ?1", ctx.id).expectRows(1);
     worker.send_order_email(ctx.id, { email: ctx.data.email });
   }
   return "ok";

@@ -595,7 +595,8 @@ fn example_names_a(kind: Kind) ?Example {
         .write_before_refusal => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
-                "  db.execute(\"UPDATE stock SET held = 1 WHERE id = ?1\", ctx.id);\n" ++
+                "  db.execute(\"UPDATE stock SET held = 1 WHERE id = ?1\", ctx.id)" ++
+                ".expectRows(1);\n" ++
                 "  if (!ctx.data.paid) return \"unpaid\";\n",
             .at = "\"unpaid\"",
             .in = "[handle] .place_order",
@@ -607,6 +608,13 @@ fn example_names_a(kind: Kind) ?Example {
                 "  if (!ctx.data.paid) return { status: \"unpaid\", keep: true };\n",
             .at = "keep",
             .in = "[handle] .place_order",
+        },
+        .write_rows_unstated => .{
+            .path = ts,
+            .source = "// [handle] .pay_order\nexport function handle(ctx, db) {\n" ++
+                "  db.execute(\"UPDATE orders SET paid = 1 WHERE id = ?1\", ctx.id);\n",
+            .at = "db.execute",
+            .in = "[handle] .pay_order",
         },
         .status_name_invalid => .{
             .path = ts,
