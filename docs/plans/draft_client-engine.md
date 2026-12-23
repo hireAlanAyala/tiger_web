@@ -195,10 +195,19 @@ As it would stand:
 - Cost: a row per mutation. To be measured before it is proposed for
   building; the owner refused a 20 to 27% cost on writes before.
 
-Not ruled. The owner's to decide: one commit per reference (the
-review holds it is a fact of the framework's, "this attempt already
-committed", and not what a repeat means; the owner kept a stored
-reply out); the window; the deadline; the row per write.
+**Ruled by the owner, 2026-12-22: one commit per reference.** "I agree
+with 3." (Rule 3 as put to the owner: a second write under a reference
+that already committed gets a framework answer, "already done", and
+then the developer's own read; no stored reply.) And of the whole
+design: "Should we try this as the answer". Taken as the direction to
+try, its cost measured first.
+
+Still the owner's: the window a reference lives, the start deadline,
+and the row per write once measured.
+
+Next: measure what a row per mutation in the write's transaction
+costs (the pipeline benchmark and the HTTP load, rounds alternated
+with and without it), before a design is written for building.
 
 ## Ordering one client's requests (an older draft)
 
