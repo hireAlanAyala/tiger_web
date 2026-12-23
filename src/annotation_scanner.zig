@@ -83,6 +83,7 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
+const handle_checks = @import("annotation_handle_checks.zig");
 const Binding = annotation_binding.Binding;
 
 // What the build says of a project it refuses: one diagnostic per
@@ -1099,9 +1100,9 @@ pub const zig_adapter = LanguageAdapter{
 };
 
 /// TypeScript adapter.
-/// handle: `return "not_found"` or `status: "not_found"` → "not_found"
-///   A handle returns its status as a bare string or as an object with
-///   a `status` field; the runtime accepts both.
+/// handle: its own returns, each a literal status: `return "not_found"`,
+///   `return { status: "not_found" }`, or a conditional of them, read as
+///   statements (`annotation_handle_checks.zig`), not by patterns.
 /// render: `case "not_found":` or `=== "not_found"` → status names
 ///
 /// `!==` is deliberately excluded. `if (status !== "ok")` is a catch-all
@@ -1112,10 +1113,8 @@ pub const zig_adapter = LanguageAdapter{
 pub const ts_adapter = LanguageAdapter{
     .extensions = &.{ ".ts", ".js" },
     .comment_prefix = "//",
-    .handle_patterns = &.{
-        .{ .prefix = "status: \"", .terminators = "\"" },
-        .{ .prefix = "return \"", .terminators = "\"" },
-    },
+    // Read as statements, not by patterns (`annotation_handle_checks.zig`).
+    .handle_patterns = &.{},
     .render_patterns = &.{
         .{ .prefix = "case \"", .terminators = "\"" },
         .{ .prefix = "=== \"", .terminators = "\"" },
@@ -1138,7 +1137,9 @@ comptime {
     for (adapters) |a| {
         assert(a.extensions.len > 0);
         assert(a.comment_prefix.len > 0);
-        assert(a.handle_patterns.len > 0);
+        // A sidecar's handle is read as statements
+        // (`annotation_handle_checks.zig`), a native one by patterns.
+        assert((a.runtime == .native) == (a.handle_patterns.len > 0));
         assert(a.render_patterns.len > 0);
         // Runtime is enum-typed (`Runtime`); the type system enforces
         // that it's a valid variant. No length check needed.
@@ -1168,7 +1169,6 @@ pub fn find_adapter(path: []const u8) ?LanguageAdapter {
 
 // Aliases for tests.
 pub const zig_status_patterns = zig_adapter.handle_patterns;
-pub const ts_status_patterns = ts_adapter.handle_patterns;
 
 /// Extract status literals from a function body: the bound function's
 /// (`Annotation.binding`), as for every other check of a phase's body.
@@ -2045,10 +2045,26 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             if (std.mem.eql(u8, f.path, ann.file)) break f.content;
         } else unreachable;
 
-        const handle_statuses = extract_statuses_from_handle(
-            function.body.text(content),
-            adapter.handle_patterns,
-        );
+        // A sidecar's handle is read as statements: its own returns,
+        // each a literal status (`annotation_handle_checks.zig`). A Zig
+        // handle's status is its enum's, which its compiler checks.
+        const handle_statuses = switch (adapter.runtime) {
+            .native => extract_statuses_from_handle(
+                function.body.text(content),
+                adapter.handle_patterns,
+            ),
+            .sidecar => statuses: {
+                var code = try handle_checks.handle_read(
+                    allocator,
+                    content,
+                    function,
+                    adapter.comment_prefix,
+                );
+                defer code.deinit();
+
+                break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
+            },
+        };
         try op_statuses.append(.{ .operation = ann.operation, .statuses = handle_statuses });
 
         // Single-status handlers (just ok) don't need a switch in render —

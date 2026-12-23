@@ -577,13 +577,28 @@ fn example_names_a(kind: Kind) ?Example {
             .name = "sold_out",
             .related = .{ .at = "sold_out" },
         },
+        .status_not_literal => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  const status = pick(ctx.prefetched.stock);\n  return status;\n",
+            .at = "status",
+            .after = "return ",
+            .in = "[handle] .place_order",
+        },
+        .status_spelling => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.prefetched.stock) return \"sold-out\";\n",
+            .at = "\"sold-out\"",
+            .in = "[handle] .place_order",
+        },
         .status_name_invalid => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
-                "  return \"SoldOut\";\n",
-            .at = "SoldOut",
+                "  return \"1st_try\";\n",
+            .at = "1st_try",
             .in = "[handle] .place_order",
-            .name = "SoldOut",
+            .name = "1st_try",
         },
         .statuses_too_many => .{
             .path = ts,

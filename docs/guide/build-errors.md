@@ -1182,6 +1182,40 @@ error[render_status_missing]: a [render] does not show a status its [handle] ret
   = help: add a branch for it: `case "sold_out":` or `if (ctx.status === "sold_out")`
 ```
 
+## `status_not_literal`
+
+a [handle] returns a status the build cannot read.
+
+```
+error[status_not_literal]: a [handle] returns a status the build cannot read
+ --> src/orders.ts:4:10
+  |
+3 |   const status = pick(ctx.prefetched.stock);
+4 |   return status;
+  |          ^^^^^^ not a status written out
+  |
+  = in: [handle] .place_order
+  = why: an operation's statuses are collected from its handle's own returns, and its render is checked against each, so every return writes its status out
+  = help: return the status itself: `return "sold_out";`, `return full ? "sold_out" : "ok";` or `return { status: "ok", session: "signOut" };`
+```
+
+## `status_spelling`
+
+a [handle] returns a status that is not lowercase letters, digits and `_`.
+
+```
+error[status_spelling]: a [handle] returns a status that is not lowercase letters, digits and `_`
+ --> src/orders.ts:3:37
+  |
+2 | export function handle(ctx, db) {
+3 |   if (!ctx.prefetched.stock) return "sold-out";
+  |                                     ^^^^^^^^^^ not lowercase letters, digits and `_`
+  |
+  = in: [handle] .place_order
+  = why: a status crosses to every language by its name, which each writes as an identifier, and an empty status names none
+  = help: write the status in lowercase letters, digits and `_`: `return "sold_out";`
+```
+
 ## `status_name_invalid`
 
 a [handle] returns a status whose name is not snake_case.
@@ -1191,8 +1225,8 @@ error[status_name_invalid]: a [handle] returns a status whose name is not snake_
  --> src/orders.ts:3:11
   |
 2 | export function handle(ctx, db) {
-3 |   return "SoldOut";
-  |           ^^^^^^^ `SoldOut` is not snake_case (at most 255 characters)
+3 |   return "1st_try";
+  |           ^^^^^^^ `1st_try` is not snake_case (at most 255 characters)
   |
   = in: [handle] .place_order
   = why: a status crosses to every language by its name, which each writes as an identifier

@@ -1,0 +1,263 @@
+//! The build's tests of a sidecar `[handle]` read as statements
+//! (`annotation_handle_checks.zig`): which returns are the handle's own,
+//! and that each returns a literal status. In a file of their own
+//! because the scanner's tests are near the 256 KiB a file may have.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const scanner = @import("annotation_scanner.zig");
+const handle_checks = @import("annotation_handle_checks.zig");
+const build_diagnostic = @import("build_diagnostic.zig");
+
+const Diagnostics = build_diagnostic.List;
+const Expected = build_diagnostic.Expected;
+const File = build_diagnostic.File;
+const Kind = build_diagnostic.Kind;
+const Span = build_diagnostic.Span;
+const Annotation = scanner.Annotation;
+const StatusSet = scanner.StatusSet;
+const expect_errors = build_diagnostic.expect_errors;
+
+const test_path = "src/t.ts";
+
+/// `content` scanned as `src/t.ts`, its one `[handle]`'s statuses read
+/// as the build reads them, and what was refused.
+const TestHandle = struct {
+    annotations: std.ArrayList(Annotation),
+    diagnostics: Diagnostics,
+    files: [1]File,
+    statuses: StatusSet,
+
+    fn init(content: []const u8) !TestHandle {
+        var handle: TestHandle = .{
+            .annotations = std.ArrayList(Annotation).init(std.testing.allocator),
+            .diagnostics = .{},
+            .files = .{.{ .path = test_path, .content = content }},
+            .statuses = .{},
+        };
+        errdefer handle.deinit();
+        _ = try scanner.scan_file_content(
+            std.testing.allocator,
+            &handle.diagnostics,
+            0,
+            content,
+            "//",
+            test_path,
+            &handle.annotations,
+        );
+        try expect_errors(&handle.files, &handle.diagnostics, &.{});
+        for (handle.annotations.items) |ann| {
+            if (ann.phase != .execute) continue;
+            var code = try handle_checks.handle_read(
+                std.testing.allocator,
+                content,
+                ann.binding.function,
+                "//",
+            );
+            defer code.deinit();
+
+            handle.statuses = handle_checks.handle_statuses(
+                &handle.diagnostics,
+                ann,
+                content,
+                &code,
+            );
+            break;
+        } else unreachable;
+        return handle;
+    }
+
+    fn deinit(handle: *TestHandle) void {
+        for (handle.annotations.items) |ann| {
+            std.testing.allocator.free(ann.operation);
+            std.testing.allocator.free(ann.file);
+        }
+        handle.annotations.deinit();
+    }
+};
+
+/// The handle in `content` returns exactly `statuses` (and `ok`), and
+/// none of its returns is refused.
+fn test_statuses(content: []const u8, statuses: []const []const u8) !void {
+    var handle = try TestHandle.init(content);
+    defer handle.deinit();
+
+    try expect_errors(&handle.files, &handle.diagnostics, &.{});
+    for (statuses) |status| {
+        if (!scanner.has_name(&handle.statuses, status)) {
+            std.debug.print("not read: {s}\n", .{status});
+            return error.TestExpectedEqual;
+        }
+    }
+    const ok_extra: u8 = if (scanner.has_name(&handle.statuses, "ok")) 1 else 0;
+    const ok_listed: u8 = for (statuses) |status| {
+        if (std.mem.eql(u8, status, "ok")) break 1;
+    } else 0;
+    try std.testing.expectEqual(statuses.len + ok_extra - ok_listed, handle.statuses.len);
+}
+
+/// The handle in `content` is refused exactly as `expected` says, each
+/// under `[handle] .t`.
+fn test_refused(content: []const u8, expected: []const TestRefusal) !void {
+    var handle = try TestHandle.init(content);
+    defer handle.deinit();
+
+    var wanted: [8]Expected = undefined;
+    assert(expected.len <= wanted.len);
+    for (expected, 0..) |refusal, index| {
+        wanted[index] = .{
+            .kind = refusal.kind,
+            .path = test_path,
+            .line = refusal.line,
+            .column = refusal.column,
+            .operation = "t",
+        };
+    }
+    try expect_errors(&handle.files, &handle.diagnostics, wanted[0..expected.len]);
+}
+
+const TestRefusal = struct { kind: Kind, line: u32, column: u32 };
+
+fn test_wrap(comptime body: []const u8) []const u8 {
+    return "// [handle] .t\nexport function handle(ctx: HandleContext, db: WriteDb): string {\n" ++
+        body ++ "}\n";
+}
+
+test "status: a string, an object's own status, a conditional of them" {
+    try test_statuses(test_wrap(
+        \\  if (!ctx.prefetched.order) return "not_found";
+        \\  if (ctx.prefetched.order.done) return { status: "done" };
+        \\  return ctx.data.full ? "sold_out" : 'ok';
+        \\
+    ), &.{ "not_found", "done", "sold_out", "ok" });
+    // Nested conditionals, `as const`, parentheses, a session beside.
+    try test_statuses(test_wrap(
+        \\  return a ? (b ? "x" : "y") : c ? "z" as const : { status: "w", session: "signOut" };
+        \\
+    ), &.{ "x", "y", "z", "w" });
+    // Over lines: a conditional goes on past a line break.
+    try test_statuses(test_wrap(
+        \\  return ctx.data.full
+        \\    ? "sold_out"
+        \\    : "ok";
+        \\
+    ), &.{"sold_out"});
+    // `??` and `?.` are not a conditional's.
+    try test_statuses(test_wrap(
+        \\  return ctx.prefetched?.order ?? null ? "found" : "missing";
+        \\
+    ), &.{ "found", "missing" });
+    // A `return` in a block with no `;`, and a multiline object.
+    try test_statuses(test_wrap(
+        \\  if (ctx.user === null) { return "not_signed_in" }
+        \\  return {
+        \\    status: "ok",
+        \\    session: { signIn: ctx.user, revoke: true },
+        \\  };
+        \\
+    ), &.{"not_signed_in"});
+}
+
+test "status: an arrow whose body is an expression returns it" {
+    try test_statuses(
+        \\// [handle] .t
+        \\export const handle = (ctx: HandleContext) => ctx.prefetched.p ? "ok" : "not_found";
+        \\
+    , &.{"not_found"});
+    try test_statuses(
+        \\// [handle] .t
+        \\export const handle = (ctx) => ({ status: "gone" });
+        \\
+    , &.{"gone"});
+}
+
+test "status: a return of a function written inside the handle is not read" {
+    try test_statuses(test_wrap(
+        \\  const big = ctx.prefetched.items.filter(function (i) { return i.qty > 5; });
+        \\  const names = ctx.prefetched.items.map((i) => { return i.name; });
+        \\  const total = { sum() { return 1; } };
+        \\  function local(x: number): number { return x * 2; }
+        \\  if (big.length > 0) { return "too_many"; }
+        \\  return "ok";
+        \\
+    ), &.{"too_many"});
+    // Nor words in comments, strings, templates or regular expressions.
+    try test_statuses(test_wrap(
+        \\  // return wrong;
+        \\  /* return wrong; */
+        \\  const s = "return wrong; {";
+        \\  const t = `return ${"{"} wrong`;
+        \\  const r = /{return}/;
+        \\  return "ok";
+        \\
+    ), &.{});
+}
+
+test "status: a status that is not one written out is refused, at what is returned" {
+    try test_refused(test_wrap(
+        \\  const status = pick(ctx.prefetched);
+        \\  return status;
+        \\
+    ), &.{.{ .kind = .status_not_literal, .line = 4, .column = 10 }});
+    // A call, a template, a status inside a nested object, an object
+    // without its own status, a shorthand.
+    try test_refused(test_wrap(
+        \\  if (a) return pick();
+        \\  if (b) return `ok`;
+        \\  if (c) return { result: { status: "x" } };
+        \\  if (d) return { status };
+        \\  return { status: kind };
+        \\
+    ), &.{
+        .{ .kind = .status_not_literal, .line = 3, .column = 17 },
+        .{ .kind = .status_not_literal, .line = 4, .column = 17 },
+        .{ .kind = .status_not_literal, .line = 5, .column = 17 },
+        .{ .kind = .status_not_literal, .line = 6, .column = 19 },
+        .{ .kind = .status_not_literal, .line = 7, .column = 20 },
+    });
+    // One end of a conditional, and a return of nothing.
+    try test_refused(test_wrap(
+        \\  if (a) return b ? "ok" : other;
+        \\  return;
+        \\
+    ), &.{
+        .{ .kind = .status_not_literal, .line = 3, .column = 28 },
+        .{ .kind = .status_not_literal, .line = 4, .column = 3 },
+    });
+}
+
+test "status: a status a dispatch's argument names is not the handle's" {
+    try test_statuses(test_wrap(
+        \\  worker.notify(ctx.id, { status: "pending" });
+        \\  return "ok";
+        \\
+    ), &.{});
+}
+
+test "status: a string that is not lowercase letters, digits and _ is spelled wrong" {
+    try test_refused(test_wrap(
+        \\  if (a) return "sold-out";
+        \\  if (b) return "";
+        \\  if (c) return { status: "Sold" };
+        \\  return "ok";
+        \\
+    ), &.{
+        .{ .kind = .status_spelling, .line = 3, .column = 17 },
+        .{ .kind = .status_spelling, .line = 4, .column = 17 },
+        .{ .kind = .status_spelling, .line = 5, .column = 27 },
+    });
+}
+
+test "status: the statuses of a handle are slices of its file, read where returned" {
+    const content = test_wrap(
+        \\  return "sold_out";
+        \\
+    );
+    var handle = try TestHandle.init(content);
+    defer handle.deinit();
+
+    const name = handle.statuses.slice()[0];
+    try std.testing.expectEqualStrings("sold_out", name);
+    const span = Span.of(content, name);
+    try std.testing.expectEqualStrings("sold_out", span.text(content));
+}

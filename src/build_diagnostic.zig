@@ -658,6 +658,8 @@ pub const Kind = enum(u8) {
     cron_every_too_long,
     // Statuses.
     render_status_missing,
+    status_not_literal,
+    status_spelling,
     status_name_invalid,
     statuses_too_many,
     // Dispatching a worker, and what a worker names.
@@ -1329,6 +1331,22 @@ const texts_status = .{
         "returned here",
         "the build checks that every outcome of a handle has a page, branch by branch",
         "add a branch for it: `case \"{name}\":` or `if (ctx.status === \"{name}\")`",
+    ),
+    .status_not_literal = error_text(
+        "a [handle] returns a status the build cannot read",
+        "not a status written out",
+        "an operation's statuses are collected from its handle's own returns, and its " ++
+            "render is checked against each, so every return writes its status out",
+        "return the status itself: `return \"sold_out\";`, " ++
+            "`return full ? \"sold_out\" : \"ok\";` or " ++
+            "`return { status: \"ok\", session: \"signOut\" };`",
+    ),
+    .status_spelling = error_text(
+        "a [handle] returns a status that is not lowercase letters, digits and `_`",
+        "not lowercase letters, digits and `_`",
+        "a status crosses to every language by its name, which each writes as an " ++
+            "identifier, and an empty status names none",
+        "write the status in lowercase letters, digits and `_`: `return \"sold_out\";`",
     ),
     .status_name_invalid = error_text(
         "a [handle] returns a status whose name is not snake_case",

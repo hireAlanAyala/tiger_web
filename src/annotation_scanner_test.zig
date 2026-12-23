@@ -29,7 +29,7 @@ const OperationStatuses = scanner.OperationStatuses;
 const zig_adapter = scanner.zig_adapter;
 const ts_adapter = scanner.ts_adapter;
 const zig_status_patterns = scanner.zig_status_patterns;
-const ts_status_patterns = scanner.ts_status_patterns;
+const handle_checks = @import("annotation_handle_checks.zig");
 const extract_statuses_from_body = scanner.extract_statuses_from_body;
 const extract_statuses_from_handle = scanner.extract_statuses_from_handle;
 const scan_file_content = scanner.scan_file_content;
@@ -637,6 +637,25 @@ fn test_function(content: []const u8, line: u32) annotation_binding.Function {
         };
     }
     unreachable;
+}
+
+/// The statuses the first function of `content`, a TypeScript
+/// `[handle]`, returns, as the build reads them
+/// (`annotation_handle_checks.zig`); none of its returns is refused.
+fn test_ts_statuses(content: []const u8) !StatusSet {
+    const function = test_function(content, 1);
+    var code = try handle_checks.handle_read(std.testing.allocator, content, function, "//");
+    defer code.deinit();
+
+    var diagnostics: Diagnostics = .{};
+    const statuses = handle_checks.handle_statuses(
+        &diagnostics,
+        test_annotation(.execute, "t"),
+        content,
+        &code,
+    );
+    try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
+    return statuses;
 }
 
 /// The body of the first function of `content`, as every check reads it.
@@ -1513,7 +1532,7 @@ test "status: TypeScript pattern" {
         \\    return { status: "ok", writes: [] };
         \\}
     ;
-    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
+    const ss = try test_ts_statuses(content);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -1531,7 +1550,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss = extract_statuses_from_handle(test_body(content), ts_status_patterns);
+    const ss = try test_ts_statuses(content);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "failed"));
@@ -1546,7 +1565,7 @@ test "status: a brace in the signature is not the body" {
         \\  return "ok";
         \\}
     ;
-    const ss_lines = extract_statuses_from_handle(test_body(content_lines), ts_status_patterns);
+    const ss_lines = try test_ts_statuses(content_lines);
     try std.testing.expectEqual(@as(u8, 2), ss_lines.len);
     try std.testing.expect(has_name(&ss_lines, "failed"));
 
@@ -2371,7 +2390,7 @@ test "ts handle: a status returned as a bare string is extracted" {
         \\  return "archived";
         \\}
     ;
-    const statuses = extract_statuses_from_handle(test_body(content), ts_adapter.handle_patterns);
+    const statuses = try test_ts_statuses(content);
     // `ok` is always present: every handler can return it.
     try std.testing.expectEqual(@as(u8, 4), statuses.len);
     try std.testing.expect(has_name(&statuses, "ok"));
@@ -2424,7 +2443,7 @@ test "statuses_collect: a status that cannot be an enum field is an error, at it
         \\// [handle] .get_item
         \\export function handle(ctx, db) {
         \\  return "1st_try";
-        \\  return "SoldOut";
+        \\  return "2nd_try";
         \\}
         \\
     ;
@@ -2434,10 +2453,7 @@ test "statuses_collect: a status that cannot be an enum field is an error, at it
     handle.binding = .{ .function = test_function(content, 2) };
     const op_statuses = [_]OperationStatuses{.{
         .operation = "get_item",
-        .statuses = extract_statuses_from_handle(
-            handle.binding.function.body.text(content),
-            ts_status_patterns,
-        ),
+        .statuses = try test_ts_statuses(content),
     }};
     var diagnostics: Diagnostics = .{};
     var statuses = try statuses_collect(
@@ -2495,10 +2511,7 @@ test "statuses_collect: the status past the limit is an error, at its name" {
         annotations[index] = handle;
         op_statuses[index] = .{
             .operation = operation,
-            .statuses = extract_statuses_from_handle(
-                handle.binding.function.body.text(content),
-                ts_status_patterns,
-            ),
+            .statuses = try test_ts_statuses(content),
         };
     }
     var diagnostics: Diagnostics = .{};
