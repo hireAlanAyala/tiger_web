@@ -194,9 +194,11 @@ Not done: the first paint as the advisers later advised (here a
 radio; Firefox and Safari; the cost of redrawing a large page (every
 write rescans the document); a rendered page's check in development.
 
-## Which parser reads the page's JavaScript (researched, not ruled)
+## Which parser reads the page's JavaScript: tree-sitter (the owner)
 
-The owner leans to the framework's Zig tool. What was read and
+Ruled 2026-12-22, "Yes tree sitter": tree-sitter in the framework's
+Zig tool, with the rule below that a signal's name may not be
+declared again. The owner had leaned to the framework's Zig tool. What was read and
 measured, 2026-12-22 (Zig 0.14.1, our pin):
 
 | Route | Fits our Zig | Gives | Costs |
