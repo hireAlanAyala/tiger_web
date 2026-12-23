@@ -326,6 +326,21 @@ own programmable client side failure features. Can be a page or toast
 up to the user. Only when the server cannot reply." So that case alone
 is the developer's code in the browser; its spelling is open.
 
+**The owner's ruling on finding 2 (2026-12-22):** no gate and no
+queue. A call is sent when it is made; `"busy"` is gone. What two
+writes in flight do to each other is the application's: "we let that
+be business logic and we default to the ordering design where the
+client writes clues to the order of dispatch so the server knows what
+the client intended". So each call carries where it stands in the
+order its page dispatched them (the page's instance and a counter),
+and the server has it: in the log and the failure record, and for the
+application's own rule (an older draft arriving after a newer one).
+Nothing of the framework's acts on it: whether the later arrival is
+dropped or applied depends on the operation (a replaced text, an added
+one), which only its author knows. Open: how a handler reads it. For
+the guide: a draft that saves by itself does not send the next until
+the last is answered.
+
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
 dependent options are all rendered and hidden, and Safari does not hide
