@@ -8,14 +8,18 @@
 // None of the three means the card was not charged. One that threw may
 // have thrown after the provider took the money; one that did not
 // answer may have been cut off just after; and `operation_failed` means
-// the worker had its answer and only recording it failed. So the order
-// is marked `unknown`, not `failed`: its page offers to try again with
+// the worker had its answer and only recording it failed: the body then
+// carries what it named (`named`), so a charge the provider made is kept
+// on the order (`charge_id`) for whoever looks into it. So the order is
+// marked `unknown`, not `failed`: its page offers to try again with
 // the same key (retry_payment.ts), and the provider answers that retry
 // with the first charge if it went through. A real shop may also ask the
 // provider about it by its key, from a cron that looks for orders left
 // `unknown`.
 
-import type { PrefetchMessage, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
+import type {
+  PrefetchMessage, PrefetchDb, HandleContext, WriteDb, WorkerFailure,
+} from "tigerweb-node";
 
 // [prefetch] .payment_failed
 export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
@@ -29,9 +33,13 @@ export function prefetch(msg: PrefetchMessage, db: PrefetchDb) {
 
 // [handle] .payment_failed
 export function handle(ctx: HandleContext, db: WriteDb): string {
+  const failure = ctx.body as WorkerFailure<{ amount: number; key: string }, { charge_id?: string }>;
   const order = ctx.prefetched.order;
   if (!order) return "not_found";
   if (order.payment_status !== "charging") return "ignored";
-  db.execute("UPDATE orders SET payment_status = 'unknown' WHERE id = ?1", ctx.id);
+  const charge_id = failure.ended === "operation_failed" &&
+    failure.named.operation === "payment_charged" ? (failure.named.data.charge_id ?? "") : "";
+  db.execute("UPDATE orders SET payment_status = 'unknown', charge_id = ?2 WHERE id = ?1",
+    ctx.id, charge_id);
   return "ok";
 }

@@ -26,12 +26,17 @@ the automatic retries"). A dispatch in the pending index is `pending`,
 then `running`, then `ended` with exactly one end: it named an
 operation, it named none, or it failed (`threw`, `no_answer`,
 `operation_failed`). The end is never set back to `pending`
-(`PendingDispatch.end_set`; `run_again` is gone). The server submits
-at most one operation for the end, and, when a named operation does
-not commit, the failure operation once after it. A restart of the
-server ends every dispatch the log holds unresolved as `no_answer`
-(`recovered_end`) and runs none of their workers
-(`worker-operations.md`, decision 1).
+(`PendingDispatch.end_set`; `run_again` is gone), and is written to
+the log as it is set (entry 5, `run_ended`). The server submits the
+one operation the end calls for, and, when a named operation does not
+commit, the failure operation after it, given what was named. Only
+that operation is sent again, until it commits: after a loss that was
+not its doing (at most twice), after a restart, and, for a failure
+operation the request process refused, once a request process with
+other code pairs (it is **held** until then). A restart of the server
+keeps the end the log holds for each dispatch it left unresolved, ends
+the others as `no_answer` (`recovered_end`), and runs none of their
+workers (`worker-operations.md`, decision 1; `lifecycles.md`).
 
 Until 2026-12-17 a worker whose process ended under it was run again,
 up to `worker_runs_max` (3) runs in one server process, a restart ran
@@ -186,16 +191,18 @@ runs after a named one whose record a machine failure lost.
 orphans via schema-level checks. See `decision-wal-dispatch-crash.md`.
 
 **`entry_flags` as parallel discriminator.** The WAL header uses
-`entry_flags` alongside `operation`: `normal`, and four kinds that
+`entry_flags` alongside `operation`: `normal`; three kinds that
 resolve a dispatch, `completion` (the named operation committed),
-`dead_dispatch` (neither the named nor the failure operation
-committed), `run_named_none` (the run named none) and
-`completion_failure` (the failure operation committed). One operation
-can be a request, a named result and a failure operation, and the log
-is the one record of who caused what, so the entry says which road it
-came by. The kinds are part of the log's format: kinds 3 and 4 came
-with format version 4, and a start refuses an entry of a kind its
-version does not have (`wal.entry_kind_known`) rather than skip it.
+`run_named_none` (the run named none) and `completion_failure` (the
+failure operation committed); and `run_ended`, which resolves none and
+says how a run ended. `dead_dispatch` (neither the named nor the
+failure operation committed) is read, and no longer written. One
+operation can be a request, a named result and a failure operation,
+and the log is the one record of who caused what, so the entry says
+which road it came by. The kinds are part of the log's format: kinds 3
+and 4 came with format version 4, kind 5 with version 5, and a start
+refuses an entry of a kind its version does not have
+(`wal.entry_kind_known`) rather than skip it.
 The operation field identifies the handler; the flags field identifies
 the entry type. This avoids consuming Operation enum values for
 framework-internal concepts.

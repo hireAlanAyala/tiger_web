@@ -553,9 +553,11 @@ test "failures: a named operation whose write breaks a CHECK: nothing applied, n
         header.text(),
     );
     // Nothing of the named operation: its writes rolled back. The log
-    // holds the failure operation's commit, which ended the dispatch.
+    // holds the run's end and its named operation's failure (two
+    // entries 5), and the failure operation's commit, which ended the
+    // dispatch.
     try expect_lamp_untouched(&h);
-    try std.testing.expectEqual(wal_op_before + 1, h.wal.?.op);
+    try std.testing.expectEqual(wal_op_before + 3, h.wal.?.op);
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 
     try expect_serving(&h);

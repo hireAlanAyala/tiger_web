@@ -2020,12 +2020,12 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
 }
 
 test "scaffolded project: body_max in .tigerweb sets the body limits" {
-    // A body of 15,000 bytes is over the scaffold's limit (8,192, which
-    // its worker needs): the server closes the connection unread. With
-    // `body_max = 20000` in .tigerweb it is read, and the handler gets
-    // all of it. A value that is not a number of bytes in the range
-    // stops the build, and so does the default (4,096) in a project
-    // with a worker.
+    // A body of 15,000 bytes is over the scaffold's limit (8,192): the
+    // server closes the connection unread. With `body_max = 20000` in
+    // .tigerweb it is read, and the handler gets all of it. A value that
+    // is not a number of bytes in the range stops the build. The default
+    // (4,096) builds a project with a worker: the framework makes room
+    // for what its failure operation is given, with no setting.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -2092,8 +2092,8 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         }
     }
 
-    // The default is less than a worker's failure operation is given:
-    // the build stops, saying what to set.
+    // The default is less than a worker's failure operation may be
+    // given, and builds: the framework sizes the message for it.
     {
         try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb_new });
         try shell.pushd(project);
@@ -2101,14 +2101,9 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
 
         const build = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(build.term == .Exited);
-        try std.testing.expectEqual(@as(u8, 1), build.term.Exited);
-        const said = "body_max (4096) is less than 4208, the most a worker's failure " ++
-            "operation is given";
-        for ([_][]const u8{ said, "set `body_max = 8192` in .tigerweb" }) |expected| {
-            if (std.mem.indexOf(u8, build.stderr, expected) == null) {
-                std.debug.print("stderr: {s}\n", .{build.stderr});
-                return error.TestUnexpectedResult;
-            }
+        if (build.term.Exited != 0) {
+            std.debug.print("stderr: {s}\n", .{build.stderr});
+            return error.TestUnexpectedResult;
         }
     }
 
@@ -3743,8 +3738,10 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
     return project;
 }
 
-/// What the scaffold adds to `.tigerweb`: its worker's failure operation
-/// is given more than the default body_max (4,096) holds.
+/// What the tests' scaffold adds to `.tigerweb`: a body limit above the
+/// default (4,096), which the body limit's test reads. (Until protocol
+/// 17 a project with a worker needed it: its failure operation is given
+/// more than the default holds, and the framework now makes room.)
 const scaffold_body_max = "body_max = 8192\n";
 
 fn body_max_append(shell: *Shell, dir: std.fs.Dir) !void {

@@ -91,12 +91,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// operation (its terminal entry is `completion_failure`),
             /// not the one the run named.
             worker_failure: bool = false,
-            /// A submitted operation: which of the dispatch's two
-            /// submissions this is, 1 (what the run named, or the
-            /// failure operation when the run named none) or 2 (the
-            /// failure operation after the named one did not commit):
-            /// its attempt in a failure record.
-            worker_attempt: u8 = 0,
+            /// A submitted operation: which of the dispatch's
+            /// submissions by this server this is, counted from 1
+            /// (`PendingDispatch.submissions`): its attempt in a
+            /// failure record. An operation lost is sent again, and a
+            /// named one that does not commit is followed by the
+            /// failure operation.
+            worker_attempt: u32 = 0,
 
             /// The ticks from the slot's last CALL being sent to its
             /// answer arriving (`Failures.call_answered`), or to the
@@ -707,6 +708,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     });
                     return error.NoSuchWorker;
                 }
+                // The body is pasted as it is into the failure
+                // operation's (`failure_body_build`): bytes that are not
+                // JSON would fail that operation every time it is sent.
+                // The SDK writes it with `JSON.stringify`.
+                const dispatched = parsed.args[pd.dispatch_args_id_size..];
+                if (!@import("json_check.zig").valid(dispatched)) {
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: .{s} dispatches '{s}' with a " ++
+                        "body that is not JSON", .{
+                        reference,
+                        @tagName(operation),
+                        parsed.name,
+                    });
+                    return error.Violation;
+                }
             }
             assert(dpos <= body.len);
             slot.handle_dispatches_len = @intCast(dpos);
@@ -778,12 +794,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // SDK refuses the same at the `route` that returned it, but
             // against the limit its build gave it, which READY does not
             // check is this one: not a violation.
-            if (body_len > App.body_max) {
+            if (body_len > App.route_body_max) {
                 log.mark.warn(
                     "ref={x:0>32}: " ++
                         "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
                         "(body_max)",
-                    .{ reference, @tagName(op), body_len, App.body_max },
+                    .{ reference, @tagName(op), body_len, App.route_body_max },
                 );
                 return .failed;
             }

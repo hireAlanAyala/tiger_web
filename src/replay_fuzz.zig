@@ -87,7 +87,7 @@ const EntryRecord = struct {
 /// held to. Sized as the index recovery fills, so the two are full at
 /// the same moment.
 const Model = struct {
-    ids: [constants.in_flight_workers_max]DispatchId = undefined,
+    ids: [constants.pending_dispatches_max]DispatchId = undefined,
     len: u8 = 0,
 
     fn room(model: *const Model) u8 {
@@ -239,7 +239,7 @@ const Phase2Result = struct { file_size: u64, entries_replayed: u64 };
 /// model drifts from the actual append calls.
 ///
 /// Capacity-matched to recovery: `Wal.PendingIndex` is bounded by
-/// `constants.in_flight_workers_max`, and `pending.add()` returns
+/// `constants.pending_dispatches_max`, and `pending.add()` returns
 /// false once at cap. An entry is only given dispatches the model has
 /// room for, as a server only logs dispatches its index took.
 fn phase_1_write_entries(
@@ -307,10 +307,19 @@ fn phase_1_write_entries(
         } else if (roll >= 90 and model.len > 0) {
             // Resolved in no transaction: neither operation committed,
             // or the run named none.
-            const flags: wal_mod.EntryFlags =
-                if (prng.boolean()) .dead_dispatch else .run_named_none;
             const completes = model.remove_random(prng);
-            wal.append_dispatch_end(.fuzz_worker, timestamp, completes, flags, &scratch);
+            if (prng.boolean()) {
+                // Of a log a server of version 4 wrote.
+                wt.append_dead_dispatch(&wal, .fuzz_worker, timestamp, completes);
+            } else {
+                wal.append_dispatch_end(
+                    .fuzz_worker,
+                    timestamp,
+                    completes,
+                    .run_named_none,
+                    &scratch,
+                );
+            }
         } else if (roll < 10) {
             const revoke = revokes.next(prng);
             wt.append_writes_revoke(

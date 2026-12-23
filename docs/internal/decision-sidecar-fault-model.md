@@ -210,11 +210,20 @@ it. It is now killed as well (below).
 - **Not killed:** a refused READY (healthy, exits on the close), and
   a connection that closed from the sidecar's side or broke (EOF, a
   socket error): that process is gone or going.
-- **Workers.** On the close, `workers_of_ended_process` marks that
-  process's workers to run again. No worker CALL is sent while a kill
-  the server asked for is not yet taken (`dispatch_pending_workers`),
-  so a worker is not given to another process while the one given up
-  on may still be running it.
+- **Workers.** On the close of a worker process, the run it held ends
+  `no_answer` and is never run again; its failure operation records
+  it. No worker CALL is sent while a kill the server asked for is not
+  yet taken (`dispatch_pending_workers`), so a worker is not given to
+  another process while the one given up on may still be running it.
+- **A request process that ends under an operation a worker's end
+  submitted** (the one the run named, or its failure operation): the
+  operation did not commit, and that is not its doing. It is sent
+  again, to the next ready process, and counted
+  (`submitted_lost_max`, 2): at the second loss a named operation ends
+  `operation_failed` and its failure operation is sent, given what was
+  named; a failure operation is held until a process with other code
+  pairs, or the server restarts (`lifecycles.md`). The worker is not
+  run again.
 - **Pid reuse.** The pid is read when the process connects and used
   while its connection is still open from the server's side. A pid is
   reused only after its process exited and was reaped; the gap left

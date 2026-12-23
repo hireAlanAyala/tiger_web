@@ -1816,41 +1816,6 @@ pub fn duplicate_check(writer: anytype, annotations: []const Annotation) !u32 {
     return errors;
 }
 
-/// Refuses a body limit too small for the project's workers, in
-/// `.tigerweb`'s terms, before the project file is written. A worker's
-/// failure operation is given the data the worker was dispatched with,
-/// its name and how it ended, up to `protocol.worker_failure_body_max`
-/// bytes; an operation a worker names, the worker's data, up to
-/// `protocol.worker_result_max`. Each is a message body, at most the
-/// project's limit (`body_max`; `http.body_max` when `.tigerweb` sets
-/// none). Pair: `src/app.zig` refuses the same when the project file is
-/// compiled, whoever wrote it. Returns the errors reported.
-pub fn body_max_check(writer: anytype, annotations: []const Annotation, body_max: ?u32) !u32 {
-    comptime assert(protocol.worker_result_max <= protocol.worker_failure_body_max);
-    comptime assert(http.body_max < protocol.worker_failure_body_max);
-    if (body_max) |given| assert(given >= http.body_max_floor and given <= http.body_max_ceiling);
-
-    const worker = for (annotations) |ann| {
-        if (ann.phase == .worker) break ann;
-    } else return 0;
-    const limit = body_max orelse http.body_max;
-    if (limit >= protocol.worker_failure_body_max) return 0;
-    try writer.print("error: .tigerweb: body_max ({d}) is less than {d}, the most a worker's " ++
-        "failure operation is given (the data it was dispatched with, its name and how it " ++
-        "ended), and {s}:{d} has [worker] .{s}: set `body_max = 8192` in .tigerweb", .{
-        limit,
-        protocol.worker_failure_body_max,
-        worker.file,
-        worker.line,
-        worker.operation,
-    });
-    if (body_max == null) {
-        try writer.print(", which sets none (the default is {d})", .{http.body_max});
-    }
-    try writer.writeAll("\n");
-    return 1;
-}
-
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
@@ -2412,11 +2377,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // the queries are extracted, above.
     errors += try cron_prefetch_check(stderr, annotations.items);
     errors += try live_check(stderr, annotations.items, files.items);
-    // The body limit the project file is written with, against its
-    // workers. A scan that writes no project file is given no limit.
-    if (project_zig_path != null) {
-        errors += try body_max_check(stderr, annotations.items, opts.body_max);
-    }
+    // No body limit is held against the workers: the framework sizes a
+    // project's message for its failure operation's body (`app.zig`,
+    // `body_max`), so no project sets one for it.
 
     // Summary.
     const stdout = std.io.getStdOut().writer();
@@ -3772,8 +3735,11 @@ pub fn registry_parse(
 
 /// A name becomes a Zig enum field and a TypeScript key.
 fn operation_name_valid(name: []const u8) bool {
+    // The bound a worker's failure body is sized by
+    // (`protocol.worker_failure_body_max`).
+    comptime assert(protocol.operation_name_max == std.math.maxInt(u8));
     if (name.len == 0) return false;
-    if (name.len > std.math.maxInt(u8)) return false;
+    if (name.len > protocol.operation_name_max) return false;
     if (std.ascii.isDigit(name[0])) return false;
     for (name) |char| {
         if (!std.ascii.isLower(char) and !std.ascii.isDigit(char) and char != '_') return false;

@@ -560,7 +560,14 @@ pub const CallTag = enum(u8) {
 /// gone, and function 6 is `submitted_prefetch`, the first trip of an
 /// operation a worker's end submits (`sidecar_dispatch.zig`); a stopped
 /// run's process answers with nothing.
-pub const protocol_version: u16 = 16;
+/// Version 17 is the failure operation's `named`: when a run named an
+/// operation that did not commit, the body its failure operation is
+/// given carries that operation's name, id and data
+/// (`worker_failure_body_max` grows to hold them, and the framework
+/// sizes a project's message for it: `app.zig`); a worker's named data
+/// and a handle's dispatched body that are not JSON are refused as
+/// violations (`json_check.zig`).
+pub const protocol_version: u16 = 17;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -767,29 +774,57 @@ pub const WorkerEnded = enum(u8) {
 ///
 ///   {"worker":"<name>","ended":"<WorkerEnded tag>","data":<body>}
 ///
-/// `worker_failure_envelope_max` is the room for the bytes of it that
-/// are not the name or the body: 48 with the longest `ended`, asserted
-/// below from the tags. A worker's name is ASCII the scanner checked
-/// and an `ended` is a tag, so neither is escaped.
-/// `worker_failure_body_max` is the most bytes of all of it: a
-/// dispatch's args less their 16-byte id, the longest name, the
-/// envelope. What it bounds: the body of the operation submitted for a
-/// failed run, which the server writes into a message of the project's
-/// body limit. Who checks: the build refuses a project with a worker
-/// whose body limit is under it (`src/app.zig`).
-pub const worker_failure_envelope_max = 64;
-pub const worker_failure_body_max: u32 = (worker_args_max - 16) + worker_name_max +
-    worker_failure_envelope_max;
+/// and, when the run named an operation that did not commit (`ended`
+/// is `operation_failed`), what it named, before the closing brace:
+///
+///   ,"named":{"operation":"<name>","id":"<32 hex>","data":<data>}
+///
+/// A worker's and an operation's name are ASCII the scanner checked,
+/// an `ended` is a tag and the id is hex, so none is escaped. Both
+/// data are JSON, checked where they entered the server
+/// (`json_check.zig`), so the body always parses.
+/// `worker_failure_body_max` is the most bytes of all of it, derived
+/// here from the two envelopes' literal bytes, the longest `ended`,
+/// the longest names, a dispatch's args less their 16-byte id, and a
+/// worker's most data. What it bounds: the body of the operation
+/// submitted for a failed run, which the server writes into a message.
+/// Who keeps the room: the framework sizes a project's message for it
+/// when the project has a worker (`app.zig`); no project setting
+/// changes for it. The SDK reads it from the vectors.
+pub const worker_failure_envelope = "{\"worker\":\"\",\"ended\":\"\",\"data\":}";
+pub const worker_failure_named_envelope = ",\"named\":{\"operation\":\"\",\"id\":\"\",\"data\":}";
+
+/// The longest name an operation can have: the scanner's bound
+/// (`operation_name_valid` in `annotation_scanner.zig`), which a
+/// project's names are asserted against where the failure body is
+/// built (`server_workers.zig`). The longest worker name is
+/// `worker_name_max`.
+pub const operation_name_max = 255;
+
+/// The hex digits of a u128 id in the failure body.
+pub const worker_failure_id_hex_size = 32;
+
+pub const worker_failure_ended_longest: usize = longest: {
+    var longest: usize = 0;
+    for (std.meta.fieldNames(WorkerEnded)) |name| longest = @max(longest, name.len);
+    break :longest longest;
+};
+
+pub const worker_failure_body_max: u32 = worker_failure_envelope.len +
+    worker_failure_ended_longest + worker_name_max + (worker_args_max - 16) +
+    worker_failure_named_envelope.len + operation_name_max + worker_failure_id_hex_size +
+    worker_result_max;
 
 comptime {
-    var ended_longest: usize = 0;
-    for (std.meta.fieldNames(WorkerEnded)) |name| {
-        ended_longest = @max(ended_longest, name.len);
-    }
-    const envelope = "{\"worker\":\"\",\"ended\":\"\",\"data\":}".len + ended_longest;
-    assert(envelope == 48);
-    assert(envelope <= worker_failure_envelope_max);
-    assert(worker_failure_body_max == 4_208);
+    // The bytes the envelopes add, counted by hand once, so that a
+    // change to them is seen: 32 and 41.
+    assert(worker_failure_envelope.len == 32);
+    assert(worker_failure_named_envelope.len == 41);
+    assert(worker_failure_ended_longest == "operation_failed".len);
+    assert(worker_failure_body_max == 8_616);
+    // Its length goes on the wire in two bytes, as any body's.
+    assert(worker_failure_body_max <= std.math.maxInt(u16));
+    assert(worker_failure_body_max > worker_result_max);
     // Every tag's byte is one the wire can say and not zero.
     for (std.enums.values(WorkerEnded)) |ended| assert(@intFromEnum(ended) != 0);
 }

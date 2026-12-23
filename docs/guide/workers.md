@@ -100,7 +100,7 @@ again when they are.
 | The worker's `ctx` | `ctx.id` and `ctx.data`: what the dispatch passed. `ctx.signal`: an `AbortSignal`, aborted when the worker's time is up ("How long a worker may run"). No `now` and no `random`: a worker runs outside any operation, and may read the clock and use the platform's randomness |
 | `operation.<name>(id, data)` | `id`: 32 hex characters, usually `ctx.id`. `data`: an object, sent as JSON. Optional |
 | The named operation's `msg` and `ctx` | `id` and `body`: what the worker passed to `operation`. `now`: the time of this operation, taken when it starts; not the time of the request that dispatched the worker ([`now`](prefetch.md#the-time-now)). `random`: its own ([`random`](prefetch.md#randomness-random)). `visitor` and `user`: `null` |
-| The failure operation's `msg` and `ctx` | `id`: the id that was dispatched. `body`: `{ worker, ended, data }` (below). The rest as for a named operation |
+| The failure operation's `msg` and `ctx` | `id`: the id that was dispatched. `body`: `{ worker, ended, data }`, and `named` when the operation the worker named did not commit (below). The rest as for a named operation |
 
 A named operation and a failure operation read what they were given
 from `body`, as every other `prefetch` and `handle` does. Only the
@@ -123,7 +123,7 @@ of these ways, and the server then runs what the table says:
 | Returned having named no operation | Nothing. The dispatch is done |
 | Threw, or broke a rule or a limit below | The failure operation, with `ended: "threw"` |
 | Its time was up, or its process ended under it | The failure operation, with `ended: "no_answer"` |
-| Returned after `operation.x(...)`, and `x` did not commit | The failure operation, with `ended: "operation_failed"` |
+| Returned after `operation.x(...)`, and `x` did not commit | The failure operation, with `ended: "operation_failed"` and what was named |
 
 A worker that has nothing to record may return without naming an
 operation: a run may be ephemeral. A decline is the worker's own
@@ -151,8 +151,13 @@ The failure operation is given, as its `body`:
 ```ts
 {
   worker: "charge_payment",            // the worker that failed
-  ended: "threw",                      // "threw", "no_answer" or "operation_failed"
+  ended: "operation_failed",           // "threw", "no_answer" or "operation_failed"
   data: { amount: 1999, key: "..." },  // what was dispatched, unchanged
+  named: {                             // only with "operation_failed":
+    operation: "payment_charged",      //   what the worker named,
+    id: "...",                         //   its id,
+    data: { charge_id: "ch_..." },     //   and its data, unchanged
+  },
 }
 ```
 
@@ -189,8 +194,9 @@ What `ended` tells you, and what it does not:
 - **`"operation_failed"`**: the worker returned and named an
   operation, and that operation did not commit: its handle threw, its
   answer was refused, a query or a write failed, or its sidecar died
-  or ran out of time under it. The worker did its work outside; only
-  recording it failed.
+  or ran out of time under it twice. The worker did its work outside;
+  only recording it failed. `named` is what it named, so that what it
+  learned (a charge's id) is not lost: keep it on the row.
 - **None of the three means nothing happened outside.** A worker that
   threw may have thrown after the payment service took the money, and
   one that did not answer may have been cut off just after. So write
@@ -198,21 +204,34 @@ What `ended` tells you, and what it does not:
   against the service, as `unknown` above, not one that says the charge
   never happened.
 
-The worker's `data` under `data` and the framework's two fields beside
-it make the body larger than what was dispatched: up to 4,208 bytes. A
-project with a worker must allow that much: set `body_max` in
-`.tigerweb` to at least 4,208 (`body_max = 8192`). The default is
-4,096, and the build stops with a message that says what to write.
+The dispatched `data`, the named `data` and the framework's fields
+beside them make the body larger than what was dispatched: up to 8,616
+bytes. The framework makes room for that in a project with a worker,
+whatever its `body_max`; you set nothing.
+
+### When an operation is sent again
+
+The operation the worker named, or its failure operation, is sent
+again (never the worker) when it did not commit and that was not its
+doing: the request process ended under it, or it ran out of time.
+Twice at most: at the second loss a named operation counts as not
+committed (the failure operation runs, with `"operation_failed"`), and
+a failure operation is held, as below. A handle is not sandboxed: one
+that does I/O against the rules (a `fetch` in a handle) would repeat it
+when its operation is sent again.
 
 ### When the failure operation fails too
 
-If the failure operation does not commit either, the server stops
-there: it writes an error to its log (a line with `dispatch dead`,
-naming the worker and the dispatch) and a failure record, and the
-dispatch is done. Nothing more runs. The row stays as the last
-operation that committed left it (`'charging'`), which is why that
-first write is worth making, and why a row in such a state should be
-findable by its state and its time.
+If the failure operation does not commit (its handle threw, its
+answer or a write was refused), the dispatch is **held**: the server
+writes an error to its log (a line with `dispatch held`, naming the
+worker and the dispatch) and a failure record, and sends the failure
+operation again only when a request process with other code connects
+(you deployed a fix) or the server restarts. Until then it waits, and
+the metrics line counts it (`worker dispatches held`). A failure is
+recorded in your tables exactly once, by the failure operation that
+commits. Held dispatches have places of their own (16), and do not
+take places from new requests'.
 
 ## Naming the operation: `operation`
 
@@ -404,15 +423,17 @@ there.
 ## No automatic retries, and what a restart does
 
 The server never runs a worker again by itself. Every way a run can
-be cut off ends it, and its failure operation runs:
+be cut off ends it, and its failure operation runs. How each run ended
+is written to the log as it ends, so a restart keeps it:
 
 - **The worker's process ends** while it runs (a crash, a kill after
   its timeout): `"no_answer"`. Another process is started; the worker
   is not given to it.
 - **The server stops** with dispatches not done: at its next start each
-  of them ends `"no_answer"`, and its failure operation runs. The
-  worker is not run, whether it had not started, was running, or had
-  ended and the operation it named had not yet committed.
+  whose run had ended is sent what it ended with (the operation it
+  named, with its id and data, or its failure operation), and each
+  whose run had not ended (or not started) ends `"no_answer"`, and its
+  failure operation runs. The worker is not run again.
 - **`tiger-web dev` and a change you save.** A change to a handler
   restarts the worker processes as well as the sidecar. A worker that
   was running is cut off: it ends `"no_answer"` and its failure
@@ -508,32 +529,23 @@ attempt, on purpose: only you know what counts as "the same effect".
 
 The server records every dispatch in its log (`<db>.wal`), and what
 resolved it. If a write to that file fails (a full disk is the usual
-reason) the server keeps serving, and the workers already asked for
-keep running, but until you restart it:
+reason) the server keeps serving, but no worker's work goes on until
+you restart it. Nothing of a worker's is saved without its record:
 
 - **a request whose handler calls `worker` is refused.** Nothing of it
   is saved, and the user gets the framework's failure page saying
-  nothing was changed and that trying again will not help. Such a
+  nothing was changed and that trying again will not help. That
+  includes the request whose own record failed to be written. Such a
   request could not be recorded: had it been accepted, its worker
   would be lost without a trace if the server stopped before it
-  finished. Requests that ask for no worker are served as usual. So is
-  a named or failure operation that asks for none; one that asks for
-  the next worker is refused, as a request is, and counts as not
-  committed (after a named operation the failure operation runs; after
-  a failure operation nothing more). A [cron](cron.md) whose handler
-  asks for a worker is refused too, and runs again at its next
-  interval;
-- the one request whose own record failed to be written (it was
-  accepted before the failure was known) keeps its worker: if that
-  dispatch is not done when the server stops, nothing runs for it at
-  the next start, and its row stays as the first handler left it
-  (`'charging'`);
-- a dispatch made before the failure and done after it: that it was
-  done could not be recorded, so at the next start it counts as cut
-  off, and its failure operation runs with `"no_answer"`, even if the
-  operation the worker named committed. This is one more reason a
-  failure operation must change nothing when the row is no longer in
-  the state the worker was dispatched for.
+  finished. Requests that ask for no worker are served as usual. A
+  [cron](cron.md) whose handler asks for a worker is refused too, and
+  runs again at its next interval;
+- **no worker starts, and no operation a worker's run came to is
+  sent.** They wait for the restart, which sends each once. A worker
+  already running when the write failed runs to its end, but its end
+  cannot be recorded: at the restart it counts as cut off
+  (`"no_answer"`), and its failure operation runs.
 
 The server's log output says so when it happens (`write failed ... the
 server keeps running without its log`), at every refused request
@@ -541,11 +553,9 @@ server keeps running without its log`), at every refused request
 op ...` with counts for as long as it lasts. Watch for those lines;
 free the disk and restart the server.
 
-The next start, and every start after it, says that worker work is
-missing from the log (`the database committed worker work ... that the
-log does not hold`, `log gap`). It cannot say which workers: what was
-asked for was only ever going to be in the entries that could not be
-written.
+The next start, and every start after it, says that the log has a
+hole (`log gap`): the entries after the failure are missing. No worker
+work is missing with them: none was saved without its record.
 
 ## What the server checks when it starts
 
@@ -559,9 +569,10 @@ database.
   (`app.db.wal.aside-...`). It is kept for you to read; the server
   never reads it again.
 - **A dispatch counts as done only when the writes of the operation
-  that resolved it are saved.** A dispatch that is not done is ended
-  `"no_answer"`, and its failure operation runs. Its worker is not run
-  again.
+  that resolved it are saved.** A dispatch that is not done keeps how
+  its run ended, if the log has it, and what that calls for is sent;
+  one whose run had not ended is ended `"no_answer"`, and its failure
+  operation runs. Its worker is not run again.
 - **The log has to be this database's.** A log that belongs to another
   database, or to another past of this one, stops the server before it
   does anything (see "When it refuses to start" in
@@ -569,9 +580,9 @@ database.
 
 What it cannot do, and you should plan for:
 
-- **Find a request for work that was never written down.** When the
-  log could not be written, or a machine failure took its end, the
-  server knows that something is missing and says so at every start.
+- **Find a request for work that was never written down.** When a
+  machine failure took the log's end, the server knows that something
+  is missing and says so at every start.
   Nothing runs for those dispatches, not even their failure
   operations. Their rows stay as the first handler left them, so give
   such rows a state and a time you can search for (`payment_status =
@@ -598,13 +609,13 @@ What it cannot do, and you should plan for:
 | A dispatch's `data`, as JSON | 4,080 bytes |
 | Calls to `operation` in one run | 1 |
 | Its `data`, as JSON | 4,096 bytes |
-| A failure operation's `body` | up to 4,208 bytes: the project's `body_max` must be at least that |
+| A failure operation's `body` | up to 8,616 bytes, whatever the project's `body_max`: the framework makes room |
 | A worker's SQL | 4,096 bytes per query |
 | Queries by one run | 64 |
 | Time a worker has | its own `// timeout`, 1 second to 10 minutes, required |
 | Past it, before its process is killed | 5 seconds |
 | Worker processes | 4 under `start` (`--workers`, 1 to 16), 2 under `dev` |
-| Dispatches waiting or running at once | 16. Past that, the request whose handler asks for one more is refused and nothing of it is saved: the user gets the framework's failure page, saying nothing was changed and to try again |
+| Dispatches waiting or running at once | 16, and 16 more held. Past that, the request whose handler asks for one more is refused and nothing of it is saved: the user gets the framework's failure page, saying nothing was changed and to try again |
 
 Past the first two the call throws, in the handler that made it.
 

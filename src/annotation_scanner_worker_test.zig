@@ -5,8 +5,7 @@
 //! (`worker_reads_check`); the operations workers name
 //! (`worker_targets`) and what each may be (`worker_targets_check`);
 //! and the project file's tables of them (`worker_failures`,
-//! `worker_operations`) and the body limit they need
-//! (`body_max_check`). In a file of their own because the scanner's
+//! `worker_operations`). In a file of their own because the scanner's
 //! tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -923,39 +922,4 @@ test "worker tables: each worker's failure operation, and what it names in value
     try scanner.emit_manifest_worker(entry.writer(), charge, &targets);
     try std.testing.expectEqualStrings(", \"timeout_ms\": 30000, \"failed\": " ++
         "\"charge_failed\", \"operations\": [\"audited\", \"charged\"]", entry.items);
-}
-
-test "worker body limit: a project with a worker holds its failure operation's body" {
-    var report = std.ArrayList(u8).init(std.testing.allocator);
-    defer report.deinit();
-
-    const charge = test_phase(.worker, "charge", "src/charge.ts", 3);
-    const handle = test_phase(.execute, "create", "src/create.ts", 1);
-
-    // No worker: any limit in the range, or none.
-    for ([_]?u32{ null, 1_024 }) |body_max| {
-        const errors = try scanner.body_max_check(report.writer(), &.{handle}, body_max);
-        try std.testing.expectEqual(@as(u32, 0), errors);
-    }
-    for ([_]?u32{ 4_208, 8_192 }) |body_max| {
-        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
-        try std.testing.expectEqual(@as(u32, 0), errors);
-    }
-    try std.testing.expectEqualStrings("", report.items);
-
-    const said = "error: .tigerweb: body_max ({d}) is less than 4208, the most a worker's " ++
-        "failure operation is given (the data it was dispatched with, its name and how it " ++
-        "ended), and src/charge.ts:3 has [worker] .charge: set `body_max = 8192` in .tigerweb";
-    var expected: [512]u8 = undefined;
-    for ([_]?u32{ null, 4_207 }) |body_max| {
-        report.clearRetainingCapacity();
-        const errors = try scanner.body_max_check(report.writer(), &.{ handle, charge }, body_max);
-        try std.testing.expectEqual(@as(u32, 1), errors);
-        const line = if (body_max) |limit|
-            try std.fmt.bufPrint(&expected, said ++ "\n", .{limit})
-        else
-            try std.fmt.bufPrint(&expected, said ++ ", which sets none (the default is " ++
-                "4096)\n", .{4_096});
-        try std.testing.expectEqualStrings(line, report.items);
-    }
 }

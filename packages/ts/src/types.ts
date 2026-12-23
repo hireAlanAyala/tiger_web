@@ -246,11 +246,27 @@ export interface WorkerContext<D = Record<string, any>> {
 export type WorkerEnded = "threw" | "no_answer" | "operation_failed";
 
 /** The body a worker's failure operation (`// failed .name`) is given,
- *  as `ctx.body` and `msg.body`. */
-export interface WorkerFailure<D = Record<string, any>> {
+ *  as `ctx.body` and `msg.body`. When the run named an operation that
+ *  did not commit (`"operation_failed"`), `named` is what it named, as
+ *  it named it: the worker had its answer, and only recording it
+ *  failed. */
+export type WorkerFailure<D = Record<string, any>, N = Record<string, any>> =
+  | WorkerFailureCommon<D, "threw" | "no_answer">
+  | (WorkerFailureCommon<D, "operation_failed"> & {
+      named: {
+        /** The operation's name. */
+        operation: string;
+        /** Its id: 32 hex characters. */
+        id: string;
+        /** The data the worker gave it. */
+        data: N;
+      };
+    });
+
+interface WorkerFailureCommon<D, E extends WorkerEnded> {
   /** The worker's name. Several workers may share one failure operation. */
   worker: string;
-  ended: WorkerEnded;
+  ended: E;
   /** The data the worker was dispatched with. */
   data: D;
 }

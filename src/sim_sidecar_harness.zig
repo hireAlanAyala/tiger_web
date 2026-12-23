@@ -364,6 +364,19 @@ pub const SimSidecar = struct {
     /// of `worker_dispatch_args`. No correct sidecar sends args
     /// without an id.
     dispatch_args_override: ?[]const u8,
+    /// When set, a request's second dispatch carries these args in
+    /// place of the first's: two dispatches of one entry told apart by
+    /// their data (`worker_lifecycle_fuzz.zig`, I5).
+    dispatch_args_second_override: ?[]const u8,
+    /// When set, the dispatch a submitted operation's handle makes
+    /// (`submitted_dispatch_name`) carries these args.
+    submitted_dispatch_args: ?[]const u8,
+    /// When set, the handle of a worker's failure operation writes its
+    /// body into `worker_failures_seen` (first of its writes, in its
+    /// transaction): the failure, recorded as an application records
+    /// it, once per commit (`worker_lifecycle_fuzz.zig`, I5). The
+    /// table, with no unique constraint, is the test's to create.
+    submitted_failure_rows: bool,
 
     /// Count of submitted_prefetch CALLs: operations a worker's end
     /// submitted, at their first trip. The last of them, and the
@@ -549,6 +562,9 @@ pub const SimSidecar = struct {
             .process = process_first + slot,
             .handlers_fingerprint = handlers_fingerprint_first + slot,
             .dispatch_args_override = null,
+            .dispatch_args_second_override = null,
+            .submitted_dispatch_args = null,
+            .submitted_failure_rows = false,
             .submitted_prefetch_calls = 0,
             .submitted_prefetch_last = null,
             .submitted_operations = undefined,
@@ -824,11 +840,12 @@ pub const SimSidecar = struct {
                 data_pos = answer.len;
             } else if (flag == .success or self.handle_fails) {
                 const writes = !self.writes_mutations_only or operation.is_mutation();
+                const args_first = self.dispatch_args_override orelse worker_dispatch_args;
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     self.session,
                     dispatch_names,
-                    self.dispatch_args_override orelse worker_dispatch_args,
+                    .{ args_first, self.dispatch_args_second_override orelse args_first },
                     if (writes) self.write_sql else null,
                     if (writes) self.write_sql_second else null,
                 );
@@ -990,7 +1007,7 @@ pub const SimSidecar = struct {
             &data_buf,
             if (scripted) self.cron_session else .none,
             .{ if (scripted) self.cron_dispatch_name else null, null },
-            worker_dispatch_args,
+            .{ worker_dispatch_args, worker_dispatch_args },
             if (scripted) self.cron_write_sql else null,
             null,
         );
@@ -1056,13 +1073,21 @@ pub const SimSidecar = struct {
                 if (self.submitted_silent) return;
                 const dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
                 self.submitted_dispatch_name = null;
+                const dispatch_args = self.submitted_dispatch_args orelse worker_dispatch_args;
+                var row_buf: [protocol.sql_max]u8 = undefined;
+                const failure = failure_operation_is(self.submitted_handle_last.?.operation);
+                const writes = if (self.submitted_failure_rows and failure) writes: {
+                    assert(self.write_sql_second == null);
+                    const row = failure_row_sql(&row_buf, self.submitted_handle_last.?.body());
+                    break :writes [2]?[]const u8{ row, self.write_sql };
+                } else [2]?[]const u8{ self.write_sql, self.write_sql_second };
                 data_pos += build_handle_result(
                     &data_buf,
                     self.submitted_session,
                     dispatch_names,
-                    worker_dispatch_args,
-                    self.write_sql,
-                    self.write_sql_second,
+                    .{ dispatch_args, dispatch_args },
+                    writes[0],
+                    writes[1],
                 );
                 const html = self.submitted_page;
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..html.len], html);
@@ -1336,11 +1361,31 @@ pub const SimSidecar = struct {
     /// [status_name_len: u16 BE]["ok"][session: 0 or 2, or 1, 3 or 4
     /// and the user: 16 LE][write_count: u8] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
+    /// Whether `operation` is a worker's failure operation.
+    fn failure_operation_is(operation: App.Operation) bool {
+        for (std.enums.values(App.Operation)) |worker| {
+            if (!worker.is_worker()) continue;
+            if (App.worker_failure(worker) == operation) return true;
+        }
+        return false;
+    }
+
+    /// The write that records a failure operation's body
+    /// (`submitted_failure_rows`): its body as a text literal.
+    fn failure_row_sql(buf: []u8, body: []const u8) []const u8 {
+        assert(std.mem.indexOfScalar(u8, body, '\'') == null);
+        return std.fmt.bufPrint(
+            buf,
+            "INSERT INTO worker_failures_seen (body) VALUES ('{s}');",
+            .{body},
+        ) catch unreachable;
+    }
+
     fn build_handle_result(
         buf: []u8,
         session: App.SessionAction,
         dispatch_names: [2]?[]const u8,
-        dispatch_args: []const u8,
+        dispatch_args: [2][]const u8,
         write_sql: ?[]const u8,
         write_sql_second: ?[]const u8,
     ) usize {
@@ -1369,7 +1414,7 @@ pub const SimSidecar = struct {
         const dispatch_count_pos = pos;
         buf[dispatch_count_pos] = 0;
         pos += 1;
-        for (dispatch_names) |dispatch_name| {
+        for (dispatch_names, dispatch_args) |dispatch_name, args| {
             const name = dispatch_name orelse continue;
             assert(name.len > 0);
             buf[dispatch_count_pos] += 1;
@@ -1377,10 +1422,10 @@ pub const SimSidecar = struct {
             pos += 1;
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
             pos += name.len;
-            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(dispatch_args.len), .big);
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
             pos += 2;
-            stdx.copy_disjoint(.exact, u8, buf[pos..][0..dispatch_args.len], dispatch_args);
-            pos += dispatch_args.len;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
+            pos += args.len;
         }
         return pos;
     }
@@ -1595,6 +1640,7 @@ pub const TestHarness = struct {
             const lineage = seed_prng.int(u128) | 1;
             h.wal = try App.Wal.open(h.wal_path, &pending_index, &h.storage, lineage);
         }
+        h.storage.test_log_fd = if (h.wal) |*log_file| log_file.fd else null;
 
         h.server = try Server.init(
             h.allocator,
@@ -1621,8 +1667,21 @@ pub const TestHarness = struct {
     }
 
     /// Everything of the running server but its database and the log
-    /// file on disk.
+    /// file on disk. The process ends here: what the ticks below make it
+    /// do (its processes' closes, ended as a stop ends them) reaches
+    /// neither file, as nothing of a process that has ended does
+    /// (`Storage.test_log_fd`): its log takes no more writes, and every
+    /// COMMIT rolls back.
     fn server_stop(h: *TestHarness) void {
+        if (h.wal) |*log_file| {
+            h.storage.test_died = true;
+            const full = std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0) catch
+                @panic("server_stop: /dev/full");
+            defer std.posix.close(full);
+
+            std.posix.dup2(full, log_file.fd) catch @panic("server_stop: dup2");
+        }
+        defer h.storage.test_died = false;
         // Disconnect both sidecars and drain until bus connections close.
         if (h.io.clients[sidecar_slot].connected) {
             h.sidecar.disconnect();
@@ -2255,7 +2314,13 @@ pub const TestHarness = struct {
             const call_name = call[11..][0..call_name_len];
             assert(App.Operation.from_string(call_name).?.is_worker());
             // The worker is given what the handler dispatched: id and body.
-            assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
+            const entry = &dispatch.entries[index];
+            // (A stopped run's dispatch may be resolved already.)
+            if (entry.state != .free and entry.request_id == request_id) {
+                if (h.server.pending_index.find(entry.dispatch_id())) |pending| {
+                    assert(std.mem.eql(u8, call[11 + call_name_len ..], pending.args_slice()));
+                }
+            }
         }
 
         var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
@@ -2546,14 +2611,15 @@ pub const TestHarness = struct {
         h.run_until(worker_lifecycle_settled);
 
         // One terminal entry resolved it: the submitted operation's
-        // commit, or entry 3 for a run that named none.
+        // commit, or entry 3 for a run that named none; a run that named
+        // one or failed has its end recorded before (entry 5).
         const submitted: u32 = if (answer == .none) 0 else 1;
         try std.testing.expectEqual(
             submitted_before + submitted,
             h.sidecar.submitted_prefetch_calls,
         );
         try std.testing.expectEqual(handled_before + submitted, h.sidecar.submitted_handle_calls);
-        try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+        try std.testing.expectEqual(wal_op_dispatched + 1 + submitted, h.wal.?.op);
         h.prepare_next_request();
     }
 
@@ -3007,7 +3073,8 @@ pub fn expect_rows_inserted(h: *TestHarness, code_lens: []const usize) !void {
 /// Requests whose handlers dispatch two workers each, until the table
 /// of pending dispatches is full.
 pub fn fill_pending_index(h: *TestHarness) !void {
-    const pending_max = h.server.pending_index.entries.len;
+    // The places dispatches in flight share; the rest are held ones'.
+    const pending_max = constants.in_flight_workers_max;
     comptime assert(constants.in_flight_workers_max % 2 == 0);
     h.sidecar.dispatch_worker_name = worker_name;
     h.sidecar.dispatch_worker_name_second = worker_name_second;

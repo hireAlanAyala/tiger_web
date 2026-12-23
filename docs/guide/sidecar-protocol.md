@@ -44,8 +44,9 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (16, a worker's RESULT naming an
-  operation and `submitted_prefetch`).
+- `version` is `protocol_version` (17: a failure operation's body
+  carries what its run named, `named`, and the largest such body is a
+  constant).
 - `process` is this sidecar process's id: 64 random bits, chosen anew
   by every process, never 0. The server refuses a READY whose id is 0
   or is another connected sidecar's. It names this id in the worker
@@ -499,7 +500,7 @@ id and body given.
 [operation: u16 BE]           — the named or failure operation
 [id: 16 bytes LE]             — the id the worker named, or the one that was dispatched
 [body_len: u16 BE]
-[body: body_len bytes]        — JSON: the data the worker named, or { worker, ended, data }
+[body: body_len bytes]        — JSON: the data the worker named, or { worker, ended, data[, named] }
 ```
 
 An adapter refuses an operation that no worker can submit (the
@@ -509,9 +510,18 @@ generated table's targets). For a failure operation the body is
 {"worker":"<worker's name>","ended":"<threw|no_answer|operation_failed>","data":<the dispatched JSON>}
 ```
 
-at most `worker_failure_body_max` (4,208) bytes; a project with a
-worker sets its `body_max` at least that high, and the build checks
-it.
+and, when `ended` is `operation_failed`, with what the run named before
+the closing brace:
+
+```
+,"named":{"operation":"<its name>","id":"<32 hex>","data":<the JSON the worker gave>}
+```
+
+at most `worker_failure_body_max` (8,616) bytes. The server sizes a
+project's message for it, whatever the project's `body_max`; both
+JSON parts were checked to be JSON where they entered the server. The
+same operation may be sent more than once (it did not commit, and was
+not refused): an adapter does nothing differently.
 
 The RESULT, with the success flag, is the declarations part of a
 `route_prefetch` RESULT and nothing before it:
@@ -751,7 +761,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 16 | Sent in READY; the server refuses any other |
+| `protocol_version` | 17 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 72 | The operation's time, visitor, user and seed that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
@@ -764,7 +774,7 @@ A column has no type of its own: read each value by its own tag.
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
 | `worker_result_max` | 4096 | Max data of the operation a worker names (JSON) |
-| `worker_failure_body_max` | 4208 | Max body of a failure operation: the dispatched JSON, the worker's name and the envelope |
+| `worker_failure_body_max` | 8616 | Max body of a failure operation: the dispatched JSON, the worker's name, what its run named and the envelopes |
 | `sql_max` | 4096 | Max SQL of one statement, at least 1 byte: a write, a prefetch query, a worker query |
 | `parameters_max` | 255 | Max parameters of one statement |
 | `writes_max` | 21 | Max writes in one handle answer |
