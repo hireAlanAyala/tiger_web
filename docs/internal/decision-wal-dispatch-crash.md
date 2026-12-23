@@ -8,7 +8,13 @@ by the owner on 2026-12-04; a marker for worker transactions and a
 start that checks the log against it adopted on 2026-12-05 (the section
 "Decision: a marker for worker transactions" below, which changes what
 a crash can do). The earlier version said SQLite is fsynced and
-that the WAL is written after the commit. Both were wrong.
+that the WAL is written after the commit. Both were wrong. Exactly once
+through a machine failure adopted on 2026-12-23 (owner's choice "Full",
+worker gaps PR E): the worker's entries and SQLite's journal are
+synced where the section "Decision: exactly once through a machine
+failure" says, and a start keeps the runs' ends it used to set aside.
+It replaces "Decision: accept the gap" for workers; the sections before
+it say what the server did until then.
 
 ## Context
 
@@ -16,7 +22,9 @@ Worker dispatches are recorded in the WAL, in the same entry as the
 handler's SQL writes. The WAL is the only record of an unfinished
 dispatch: the pending index is rebuilt from it at startup.
 
-Neither file is synced per commit:
+Neither file is synced per commit (until 2026-12-23; since, a
+worker's entries and transactions are: "Decision: exactly once through
+a machine failure" below):
 
 - The WAL has no fsync. The kernel writes it back on its own schedule
   (up to about 30 s).
@@ -47,7 +55,10 @@ in-memory pending index (`commit_execute_writes` in
   failure operation runs. No worker runs again (`worker-operations.md`,
   decision 1; until 2026-12-17 each ran again).
 
-**The machine dies** (power, kernel, VM host):
+**The machine dies** (power, kernel, VM host), as it was until
+2026-12-23; since, a worker's entries and transactions are synced, and
+none of the three below happens to one ("Decision: exactly once
+through a machine failure"):
 
 - The two files reach disk on separate schedules, so any combination is
   possible: the order without its dispatch, the dispatch without its
@@ -63,6 +74,9 @@ in-memory pending index (`commit_execute_writes` in
   committed. (Until 2026-12-17: a finished worker ran again.)
 
 ## Decision: accept the gap
+
+Superseded for workers on 2026-12-23 ("Decision: exactly once through a
+machine failure"); it still holds for every other mutation.
 
 The framework does not guarantee that every dispatch survives a machine
 failure. No fsync, and no dispatch table in SQLite.
@@ -400,12 +414,15 @@ holds.
 - **Acknowledged transactions can be lost.** Neither file is synced
   per commit. A process that dies loses nothing; a machine that fails
   can lose the last seconds of both files, after the client was told
-  success.
+  success. (Still true of a plain mutation. A dispatching one keeps
+  its entry since 2026-12-23, and its transaction once its run is
+  sent.)
 - **An effect outside can outlive its transaction.** A worker that
   charged the card, followed by a machine failure that took the
   order's row and the dispatch's entry, leaves a charge with no order.
   An idempotency key keeps a person's retry from charging twice. It does not undo an
-  effect whose row is gone.
+  effect whose row is gone. (Closed on 2026-12-23: a run is sent only
+  once the transaction that dispatched it is on the disk.)
 - **Not every divergence after a restore is seen.** Two files of one
   lineage that went separate ways are refused when the log holds an
   entry at the marker's number and it is another entry. When the log
@@ -510,6 +527,210 @@ payment worker run. It also cannot live with "keep running when the
 log cannot be written": operations accepted in that time are in the
 database and not in the log, so the log is not the whole history and
 nothing can be rebuilt from it alone.
+
+## Decision: exactly once through a machine failure (2026-12-23)
+
+Adopted (owner, 2026-12-23: "Full"; worker gaps PR E). A dispatch
+is run at most once, resolved exactly once, and its failure recorded
+exactly once in the database, through a machine failure (power, the
+kernel, the VM host) as through a process's death. Before, a machine
+failure could lose a dispatch the database kept (it never ran nor
+ended), record a failure twice, or leave a worker's effect outside with
+no transaction that dispatched it. Built in `src/framework/wal.zig`,
+`src/framework/storage.zig` and `src/framework/server_workers.zig`.
+
+### The syncs
+
+| Sync | When | Without it, after a machine failure |
+|---|---|---|
+| The log, with everything written before it (`fs_sync`: `fsync`, `F_FULLFSYNC` on macOS) | A worker's entry (one that dispatches, kind 1, kind 4) is written, and before its COMMIT (`Wal.commit_prepared`) | **Lost:** the database keeps a transaction that dispatched and the log loses its entry: the dispatch never runs nor ends (the start says committed worker work is missing). **Twice:** the database keeps the failure operation's transaction and the log loses its entry 4: the start ends the dispatch again, and the failure is recorded twice |
+| SQLite's journal, the `-wal` file (`SQLITE_FCNTL_JOURNAL_POINTER`, then its own `xSync`, `SQLITE_SYNC_FULL`) | Before a run's CALL is sent, when a worker's transaction committed since the last such sync (`Storage.worker_commits_sync`): one for every run sent in that poll, none when they are durable already | **Orphan:** with `synchronous=NORMAL` a COMMIT reaches the journal's file and not the disk. A run could start and act outside, and the machine then lose the transaction that dispatched it: the start sets the dispatch aside, and the charge has no order and no record |
+| The log, for the runs' ends (entries 3 and 5) | At the end of a tick, when one was written since the last sync (`Wal.ends_sync`, `Workers.ends_sync`); none when a worker's transaction synced them in between | **An end lost:** a run that named its operation (with the charge's id), or named none, ends `no_answer`, and its failure operation records a failure that did not happen |
+
+And at a start the log is synced before it is read, as TigerBeetle
+syncs its data file at open: a process that died left its writes in the
+kernel's cache, and a start must not decide on bytes a machine failure
+can still take. `PRAGMA fullfsync` and `checkpoint_fullfsync` make
+SQLite's own syncs reach past the drive's cache on macOS.
+
+`PRAGMA synchronous=FULL` for worker transactions only was not
+possible: it cannot be changed inside a transaction, and whether a
+transaction dispatches is known only after its handle ran in it.
+`FULL` for every transaction would put a sync on every request.
+
+A sync of the log that fails turns the log off, as a failed write does
+(`Wal.disabled`), the entries since the last good sync in doubt: after
+a failed `fsync` the kernel may have dropped the pages it could not
+write, and a second `fsync` can report success for them, so none is
+tried. A file that takes no sync (a special file, some FUSE file
+systems: EINVAL) is such a failure, not a crash (`wal.fs_sync`). A
+worker's transaction whose sync failed is rolled back (`log_off`). A
+sync of the journal that fails stops the process, as a COMMIT that
+fails does.
+
+### Per run, and per ordinary request
+
+| | Syncs |
+|---|---|
+| A request that touches no worker (read or write) | **none**. Its entry is written and not synced: the next sync, or the kernel's writeback, takes it to the disk |
+| A request whose handle dispatches | 1 of the log, before its COMMIT (one for up to four dispatches of one handle) |
+| A run | at most 1 of the journal, before its CALL, shared by the runs sent in one poll |
+| A run's end (entry 5, or 3) | at most 1 of the log a tick, shared by every end of that tick |
+| The operation it named, or its failure operation | 1 of the log, before its COMMIT |
+
+So about three to four syncs a run, two of them its own. Asserted: a
+worker's entry is synced before `commit_prepared` returns `written`,
+and again at `transaction_committed`; every run's CALL is sent only
+when `Storage.worker_commits_durable()`; at the end of every tick of
+the worker lifecycle fuzzer no end waits for its sync. Counted, in a
+simulation test (`sim_sidecar_workers.zig`): three ordinary requests
+make no sync; a run makes three of the log and one of the journal.
+
+### A start keeps the runs' ends behind a lost transaction
+
+A machine failure can take a worker's transaction from the database
+(its COMMIT not synced) while the log, synced before that COMMIT, keeps
+its entry and what came after it. The start cuts the log at the first
+worker entry past the marker, as before: every transaction after it
+was lost with it, as the database keeps a prefix of its commits. But
+entries of no transaction were not: that a run named none (3), how a
+run ended (5), that a dispatch came to nothing (2, written by version
+4). They say what happened outside the database. Until 2026-12-23 they
+went aside with the tail, and a run that had named its operation ended
+`no_answer` at the start: a false record of a failure.
+
+Now, of the tail's whole entries, those of no transaction about a
+dispatch the kept entries made and leave unresolved are applied to the
+pending index, and the last of each dispatch (its resolution, which is
+final; else its last end, which supersedes an earlier one) is written
+back after the cut, renumbered from the place of the entry that did
+not commit and chained after the kept ones (`Wal.tail_kept`,
+`Recovery.tail_kept`). The copy set aside holds the whole tail, as
+before. One write at the cut (`log_rewrite`, a step of
+`set_aside_steps` after the copy is on disk and before the cut), then
+the cut after them, then the log's sync. A process that dies between
+the write and the cut leaves the kept entries and then what is left of
+the old tail, which chains to nothing: the next start keeps the
+entries and sets the rest aside. A machine failure before the log's
+sync can tear them: the next start sets the torn ones aside, and their
+dispatches end `no_answer`, as before this step existed. Never a
+second record: nothing that resolves twice, and no dispatch, is
+written back.
+
+At most one entry for each place of the pending index, of at most a
+`run_ended` entry's size: 32 × 4,214 bytes, a static buffer.
+
+### What it rests on
+
+- **A sync reaches stable storage.** `fsync`, and `F_FULLFSYNC` on
+  macOS, are what the drive and the file system say they are. A drive
+  that acknowledges a flush of a cache it does not keep through a
+  power loss (some consumer SSDs), a hypervisor that ignores flushes
+  (`cache=unsafe`), or a network file system that does not pass them
+  on breaks this, as it breaks every database on it. On macOS a file
+  system that refuses `F_FULLFSYNC` gets `fsync`, as TigerBeetle and
+  SQLite do: its drive keeps what its cache keeps.
+- **Each file keeps a prefix.** After a machine failure the log keeps
+  its bytes up to a point at or past its last sync (a torn end is set
+  aside), and SQLite its commits up to one at or past its last sync
+  (its journal's checksums). Not checked: asserted where we make it true.
+- Everything "What it rests on" says for the marker.
+
+### What it does not do
+
+- **Undo a worker's effect.** A run that acted outside before the
+  machine failed stays done. If the server had its end for a tick, the
+  start submits what it came to; if not (the run was out, or its answer
+  had just arrived), the dispatch ends `no_answer`, and its failure
+  operation records a failure for a run that may have succeeded
+  outside: once. Keep the idempotency key you can look up at the
+  service.
+- **Keep an acknowledged request whose run had not started.** A
+  dispatching request's transaction is on the disk once its run is
+  sent, not when its client is answered: a machine failure in between
+  can take the order and its dispatch, after the client was told it was
+  saved. No worker ran for it, and nothing outside happened. Every
+  other mutation can be lost the same way (`synchronous=NORMAL`).
+- **Keep a failure operation that ran for a dispatch a start ended
+  unrun**, when the machine then takes that dispatch's transaction:
+  both go, as the database keeps a prefix of its commits.
+- **Survive a second machine failure during recovery's write-back**
+  without degrading: the ends it was writing back end `no_answer`.
+- **Cost nothing for workers.** Each sync blocks the event loop (the
+  log is written by blocking calls, as before). Measured below.
+
+### How it was checked
+
+- **The worker lifecycle fuzzer** (`src/worker_lifecycle_fuzz.zig`)
+  fails the machine now and then, between two ticks or at a COMMIT in
+  the middle of one, and once in every seed: the log keeps its bytes up
+  to a random point at or past its last sync (`Wal.size_synced`), and
+  the database, in memory, becomes its image at its last journal sync,
+  at a COMMIT since (one kept, drawn uniformly), or stays (`Durability`,
+  `sqlite3_serialize`). Then a server starts on them, and the model is
+  rebuilt from what it recovered, checked against what the model knew:
+  no committed worker work missing (lost); no dispatch gone whose
+  worker ran (orphan); every end and resolution of no transaction the
+  server had synced is what the start holds (an end lost or set
+  aside); and I5 after it, at every resolution and at the end (twice).
+  Each of the four was shown to fail when its sync or the scan's fix is
+  taken out, and to pass with it: without the log's sync before a
+  worker's COMMIT, seed 1 (lost), and seed 6 with that check off
+  (twice: a dispatch's failure recorded in two rows); without the
+  journal's sync, seed 1 (orphan); without the ends' sync, seed 2;
+  without the start keeping a tail's ends, seed 1. With all of them,
+  seeds 1 to 400 of 10,000 steps pass. Seed 361 broke the log between
+  an end's write and its sync: `std.posix.fsync` took the EINVAL of a
+  file that takes no sync for unreachable, and `fs_sync` now returns
+  it as an error.
+- **The recovery fuzzer** (`src/wal_recovery_fuzz.zig`) checks, at
+  every start that sets aside a tail behind a worker entry that did
+  not commit, that exactly the ends it must keep are kept (every seed
+  fails without it), and that an interrupted recovery writes the same.
+  Seeds 1 to 300 pass.
+- **Case by case** (`src/wal_recovery_test.zig`): a database that lost
+  a worker transaction with runs' ends after it in the log; the process
+  dying after each step of setting aside with entries kept; the kept
+  entries torn by a second machine failure.
+
+### What it costs
+
+Measured on a VM (4 cores, ext4 on a virtio disk), the builds before
+and after, `-Drelease`, medians of alternating runs. A sync there takes
+about 62 µs alone (p99 144 µs), more under load: the log's `fsync`
+commits the file system's journal, and with it what SQLite wrote.
+
+Ordinary requests (the reference app, native handlers, `tiger-web
+benchmark`, 64 connections, 100,000 requests, `create_product:80,
+list_products:20`, five alternating runs): 16,004 req/s before and
+16,271 after. Counted with `strace -c`: the same `fsync` calls (SQLite's
+checkpoints), and one more at the start (the log's).
+
+Through the real sidecar (a scaffolded TypeScript project: a plain
+insert, an insert that dispatches a worker, the worker naming an
+operation at once, that operation updating the row; 64 keep-alive
+connections; 10,000 requests, 5,000 when all dispatch; three
+alternating runs):
+
+| Requests that dispatch | req/s before | after | runs/s before | after | p99 before, after |
+|---|---|---|---|---|---|
+| 0% | 10,737 | 10,413 | | | 16 ms, 17 ms |
+| 10% | 4,547 | 2,777 | 442 | 286 | 37 ms, 55 ms |
+| 25% | 3,931 | 2,049 | 974 | 522 | 45 ms, 80 ms |
+| 100% | 2,165 | 893 | 2,116 | 892 | 74 ms, 164 ms |
+
+About 3.2 `fsync` calls a run (`strace`, at 100%). Every one blocks the
+event loop, and every request with it: at 10% of requests dispatching,
+the requests that do not dispatch are slower too. Before, at 100%, 1.7%
+of the requests that dispatch were refused for room (more dispatches
+than places); after, none (they come slower).
+
+What would take the cost off the event loop, not built: a log
+preallocated and synced with `fdatasync` (no journal commit of the
+file system per sync, TigerBeetle's data file), and a sync submitted to
+the IO (`io_uring`) while the transaction waits in a stage of its own,
+which this server's one SQLite connection, holding the transaction
+open, makes hard (a read in between would see its writes).
 
 ## Investigated: backups, restores and histories that part (2026-12-05)
 
@@ -629,6 +850,12 @@ mutations, like the marker.
    it commits.
 4. The scanner checks at build time that every worker names its
    failure operation (`// failed`) and its timeout.
+5. Guarantees 1 and 3 hold through a machine failure too (since
+   2026-12-23): a worker runs only for a dispatch whose transaction is
+   on the disk; no transaction that dispatched or resolved a dispatch
+   survives without its entry; and a run's end the server had for a
+   tick survives. What it rests on, and what it does not do: "Decision:
+   exactly once through a machine failure".
 
 Guarantee 1 has no limit of its own since 2026-12-23 (`worker-gaps`).
 A failure operation that does not commit (its handle threw, its answer

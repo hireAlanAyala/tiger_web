@@ -7,6 +7,7 @@
 //! stands. The second half uses SQLite.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
@@ -47,7 +48,7 @@ const Fixture = struct {
     db: [:0]const u8 = undefined,
     marker: wt.Marker = .{},
     pending: Wal.PendingIndex = .{},
-    scratch: [4096]u8 = undefined,
+    scratch: [@sizeOf(wal_mod.EntryHeader) + wal_mod.RunEnded.size_max]u8 = undefined,
 
     fn init(f: *Fixture) !void {
         f.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }) };
@@ -199,6 +200,16 @@ fn pending_has(pending: *const Wal.PendingIndex, op: u64) bool {
         if (entry.id.op == op) return true;
     }
     return false;
+}
+
+test "fs_sync: a file that takes no sync is an error, not a crash" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // /dev/full answers EINVAL to fsync, as a FUSE file system that
+    // takes none may: the log is then off (`Wal.sync`).
+    const fd = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
+    defer std.posix.close(fd);
+
+    try testing.expectError(error.SyncUnsupported, wal_mod.fs_sync(fd));
 }
 
 test "lineage: the log of another database is refused and left as it is" {
@@ -657,6 +668,205 @@ test "marker: a database restored from an older copy sets aside everything it do
     try testing.expectEqual(size_new - size_old, wal.recovery.aside_bytes);
 }
 
+const kept_named: pd.PendingDispatch.Named = .{ .operation = 1, .id = 0xc4a7 };
+const kept_named_data = "{\"charge_id\":\"ch_1\"}";
+
+/// A log the database lost a worker transaction of, with entries of no
+/// transaction after it: the database was last synced after three
+/// dispatches (`first`, `second`, `third`); then a fourth dispatched
+/// (`lost_op`), and the machine failed before the database synced it.
+/// The log, synced before each COMMIT of a worker, holds the fourth,
+/// then: the first's run named an operation, the second's named none,
+/// the fourth's own run ended (it never was, as its transaction is
+/// gone), the third's threw, and a plain mutation, lost with the
+/// database.
+const LostTail = struct { first: u64, second: u64, third: u64, lost_op: u64, size_kept: u64 };
+
+fn log_with_lost_transaction(f: *Fixture) !LostTail {
+    var wal = try f.start();
+    defer wal.deinit();
+
+    var tail: LostTail = undefined;
+    tail.first = f.dispatch(&wal);
+    tail.second = f.dispatch(&wal);
+    tail.third = f.dispatch(&wal);
+    const synced = f.marker;
+    tail.size_kept = try f.size();
+    tail.lost_op = f.dispatch(&wal);
+    wal.append_run_ended(.charge_payment, 1, .{ .op = tail.first, .index = 0 }, .{
+        .reference = 0x51,
+        .end = .{ .named = kept_named },
+        .data = kept_named_data,
+    }, &f.scratch);
+    f.resolve(&wal, tail.second, .run_named_none);
+    wal.append_run_ended(.charge_payment, 1, .{ .op = tail.lost_op, .index = 0 }, .{
+        .reference = 0x52,
+        .end = .{ .failed = .{ .ended = .threw } },
+        .data = "",
+    }, &f.scratch);
+    wal.append_run_ended(.charge_payment, 1, .{ .op = tail.third, .index = 0 }, .{
+        .reference = 0x53,
+        .end = .{ .failed = .{ .ended = .threw } },
+        .data = "",
+    }, &f.scratch);
+    f.plain(&wal);
+    // The database is what it was at its last sync.
+    f.marker = synced;
+    return tail;
+}
+
+/// The start after it: the fourth dispatch and the plain mutation are
+/// gone; how the first's and third's runs ended, and that the second's
+/// named none, are kept.
+fn expect_lost_tail_recovered(f: *Fixture, wal: *const Wal, tail: LostTail) !void {
+    try testing.expectEqual(@as(u8, 2), f.pending.len);
+    const first = f.pending.find(.{ .op = tail.first, .index = 0 }).?;
+    try testing.expectEqual(pd.PendingDispatch.State.ended, first.state);
+    try testing.expect(first.end == .named);
+    try testing.expect(first.end.named.eql(kept_named));
+    try testing.expectEqualSlices(u8, kept_named_data, first.end_data_slice());
+    try testing.expectEqual(@as(u128, 0x51), first.reference);
+    try testing.expect(f.pending.find(.{ .op = tail.second, .index = 0 }) == null);
+    const third = f.pending.find(.{ .op = tail.third, .index = 0 }).?;
+    try testing.expectEqual(pd.PendingDispatch.State.ended, third.state);
+    try testing.expect(third.end == .failed);
+    try testing.expectEqual(.threw, third.end.failed.ended);
+    try testing.expect(f.pending.find(.{ .op = tail.lost_op, .index = 0 }) == null);
+    // Renumbered after the kept entries, from the place of the one
+    // that did not commit.
+    try testing.expectEqual(tail.lost_op + 3, wal.op);
+}
+
+test "machine failure: the database lost a worker's transaction; the runs' ends after it are kept" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const tail = try log_with_lost_transaction(&f);
+    const size_crashed = try f.size();
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        try testing.expectEqual(tail.lost_op, wal.recovery.aside_op);
+        try testing.expectEqual(size_crashed - tail.size_kept, wal.recovery.aside_bytes);
+        try testing.expectEqual(@as(u32, 3), wal.recovery.tail_kept);
+        try testing.expectEqual(tail.size_kept + wal.recovery.tail_kept_bytes, try f.size());
+        try testing.expectEqual(wal.size, try f.size());
+        try testing.expectEqual(wal.size, wal.size_synced);
+        try expect_lost_tail_recovered(&f, &wal, tail);
+        // The whole tail is in the file set aside.
+        var bytes: [8192]u8 = undefined;
+        const found = try f.aside(&bytes);
+        try testing.expectEqual(@as(u32, 1), found.count);
+        try testing.expectEqual(size_crashed - tail.size_kept, found.len);
+
+        // What is appended chains after the kept entries.
+        const next = f.dispatch(&wal);
+        try testing.expectEqual(tail.lost_op + 3, next);
+    }
+    // The kept entries are entries of the log like any other: the next
+    // start reads them, and sets nothing aside.
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u64, 0), wal.recovery.aside_bytes);
+    try testing.expectEqual(@as(u8, 3), f.pending.len);
+}
+
+/// The bytes a full recovery writes back at the cut, learned from a
+/// recovery of a copy of the log.
+fn tail_kept_learn(f: *Fixture, kept: []u8) !usize {
+    try f.tmp.dir.copyFile("app.db.wal", f.tmp.dir, "trial.wal", .{});
+    defer f.tmp.dir.deleteFile("trial.wal") catch {};
+
+    var trial_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try f.tmp.dir.realpath(".", &dir_buf);
+    const trial = try std.fmt.bufPrintZ(&trial_buf, "{s}/trial.wal", .{dir});
+    var pending: Wal.PendingIndex = .{};
+    var wal = try Wal.init(trial, &pending, f.marker.identity());
+    defer wal.deinit();
+
+    const size_trial = (try std.fs.cwd().statFile(trial)).size;
+    const kept_len = wal.recovery.tail_kept_bytes;
+    var file = try f.tmp.dir.openFile("trial.wal", .{});
+    defer file.close();
+
+    const read = try file.preadAll(kept[0..kept_len], size_trial - kept_len);
+    try testing.expectEqual(kept_len, read);
+    // The copy's own set-aside file goes: only the log's is looked at.
+    var entries = f.tmp.dir.iterate();
+    while (try entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "trial.wal" ++ wal_mod.aside_suffix)) {
+            try f.tmp.dir.deleteFile(entry.name);
+        }
+    }
+    return kept_len;
+}
+
+test "machine failure: with entries kept, the process dies after any step; the next start ends it" {
+    for (0..wal_mod.set_aside_steps.len + 1) |steps_done| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        const tail = try log_with_lost_transaction(&f);
+        const size_crashed = try f.size();
+        var kept: [8192]u8 = undefined;
+        const kept_len = try tail_kept_learn(&f, &kept);
+        try testing.expect(kept_len > 0);
+
+        try Wal.set_aside(f.path, tail.size_kept, size_crashed, kept[0..kept_len], steps_done);
+        for (0..2) |_| {
+            var wal = try f.start();
+            defer wal.deinit();
+
+            try expect_lost_tail_recovered(&f, &wal, tail);
+            try testing.expectEqual(tail.size_kept + kept_len, try f.size());
+        }
+    }
+}
+
+test "machine failure: the entries kept are torn before their sync; the start degrades them" {
+    // A second machine failure inside recovery, after the kept entries
+    // were written over the tail and before the log was synced: what
+    // of them reached the disk is whole entries, then a torn one. The
+    // whole ones are read; from the torn one on, the dispatches they
+    // were about end `no_answer`. Never a second record: nothing
+    // resolves a dispatch twice, and no dispatch is made.
+    for (1..8) |eighths| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        const tail = try log_with_lost_transaction(&f);
+        const size_crashed = try f.size();
+        var kept: [8192]u8 = undefined;
+        const kept_len = try tail_kept_learn(&f, &kept);
+        const rewrite = std.mem.indexOfScalar(
+            wal_mod.SetAsideStep,
+            &wal_mod.set_aside_steps,
+            .log_rewrite,
+        ).?;
+        try Wal.set_aside(f.path, tail.size_kept, size_crashed, kept[0..kept_len], rewrite + 1);
+        {
+            const file = try f.tmp.dir.openFile("app.db.wal", .{ .mode = .read_write });
+            defer file.close();
+
+            try file.setEndPos(tail.size_kept + kept_len * eighths / 8);
+        }
+
+        var wal = try f.start();
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u32, 0), wal.recovery.resolves_unmatched);
+        try testing.expect(f.pending.find(.{ .op = tail.lost_op, .index = 0 }) == null);
+        try testing.expect(f.pending.find(.{ .op = tail.first, .index = 0 }) != null);
+        try testing.expect(f.pending.find(.{ .op = tail.third, .index = 0 }) != null);
+    }
+}
+
 test "marker: worker work the database committed and the log lost is reported at every start" {
     // The log stopped taking writes at op 3. Three worker
     // transactions committed after that (ops 3, 4, 5), and op 5 is
@@ -854,7 +1064,7 @@ test "set aside: the process dies after any step; the next start does the rest" 
 
         // Recovery gets this far and the process dies. Everything it
         // wrote stays (the machine is up).
-        try Wal.set_aside(f.path, size_committed, size_crashed, steps_done);
+        try Wal.set_aside(f.path, size_committed, size_crashed, "", steps_done);
 
         // Twice: the second start finds nothing left to do.
         try expect_set_aside_done(&f, size_committed, tail);
@@ -880,7 +1090,7 @@ test "set aside: the machine fails after any step; what was not synced is lost" 
         const whole = try f.tmp.dir.readFile("app.db.wal", &whole_buf);
         const tail = whole[size_committed..];
 
-        try Wal.set_aside(f.path, size_committed, size_crashed, index + 1);
+        try Wal.set_aside(f.path, size_committed, size_crashed, "", index + 1);
 
         const temp = "app.db.wal" ++ wal_mod.aside_suffix ++ "tmp";
         switch (step_last) {
@@ -905,6 +1115,8 @@ test "set aside: the machine fails after any step; what was not synced is lost" 
             },
             // The copy is on disk under its name.
             .directory_sync => {},
+            // Nothing of this tail is kept: nothing is written.
+            .log_rewrite => {},
             // Cut, not synced: the log has its tail again.
             .log_truncate => try f.tmp.dir.writeFile(.{ .sub_path = "app.db.wal", .data = whole }),
             .log_sync => {},

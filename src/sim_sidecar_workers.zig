@@ -637,6 +637,55 @@ test "worker: the operation a run names reads the rows as they are, and its entr
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
 }
 
+test "worker: a request with no worker syncs nothing; a run, the log thrice and the database once" {
+    // What machine failure costs, counted: the log is synced for the
+    // dispatching entry before its COMMIT, for the run's end (entry 5)
+    // before the server goes back to its loop, and for the named
+    // operation's entry before its COMMIT; SQLite's journal once, before
+    // the run's CALL. A request that touches no worker syncs neither.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const syncs_start = h.wal.?.syncs;
+    const journal_start = h.storage.journal_syncs;
+    for (0..3) |_| {
+        h.prepare_next_request();
+        h.sidecar.write_sql = "UPDATE login_codes SET code = 'c' WHERE email = 'plain';";
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp.expect_ok();
+        h.sidecar.write_sql = null;
+    }
+    // Their entries are in the log, and not synced.
+    try std.testing.expectEqual(syncs_start, h.wal.?.syncs);
+    try std.testing.expectEqual(journal_start, h.storage.journal_syncs);
+    try std.testing.expect(h.wal.?.size_synced < h.wal.?.size);
+
+    h.prepare_next_request();
+    _ = try h.dispatch_worker();
+    try std.testing.expectEqual(syncs_start + 1, h.wal.?.syncs);
+    try std.testing.expectEqual(journal_start + 1, h.storage.journal_syncs);
+    try std.testing.expect(h.storage.worker_commits_durable());
+
+    h.worker_answer(answer_named);
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(wal.EntryFlags.completion, (try h.wal_entry_last()).entry_flags);
+    try std.testing.expectEqual(syncs_start + 3, h.wal.?.syncs);
+    try std.testing.expectEqual(journal_start + 1, h.storage.journal_syncs);
+    try std.testing.expectEqual(h.wal.?.size, h.wal.?.size_synced);
+
+    // A later request with no worker syncs nothing again.
+    h.prepare_next_request();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expectEqual(syncs_start + 3, h.wal.?.syncs);
+    try std.testing.expectEqual(journal_start + 1, h.storage.journal_syncs);
+}
+
 test "worker: a run that names none is resolved by entry 3, in no pipeline slot" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });

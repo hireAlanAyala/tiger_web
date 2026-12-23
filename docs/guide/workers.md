@@ -580,26 +580,34 @@ database.
 
 What it cannot do, and you should plan for:
 
-- **Find a request for work that was never written down.** When a
-  machine failure took the log's end, the server knows that something
-  is missing and says so at every start.
+- **Find a request for work that was never written down.** When the
+  log was lost, or cut by hand, the server knows that something is
+  missing and says so at every start.
   Nothing runs for those dispatches, not even their failure
   operations. Their rows stay as the first handler left them, so give
   such rows a state and a time you can search for (`payment_status =
   'charging'` and older than a minute), and let a [cron](cron.md) look
   for them.
-- **Keep what the machine lost.** The server does not force each
-  request to disk before it answers. A process that dies loses
-  nothing. A machine that loses power, or whose kernel crashes, can
-  lose the last seconds of what was answered: an order the client was
-  told was saved may be gone. It can also lose the record that a
-  dispatch was done while keeping the writes that did it: the failure
-  operation then runs at the next start, after the named one.
-- **Take back what a worker did.** If the worker charged the card and
-  the machine failed before the order reached disk, the charge exists
-  and the order does not. An idempotency key stops a second charge; it
-  does not undo the first. Use a key you can look up at the service, so
-  the two can be compared afterwards.
+- **Keep every request the machine lost.** A machine that loses power,
+  or whose kernel crashes, keeps what workers need: a request's work
+  for a worker is on the disk before the request commits; the request
+  itself is on the disk before its worker starts; how a run ended is
+  on the disk within a tick of the server learning it; and the
+  operation that records it before it commits. So a worker never runs
+  for an order the machine then loses, and a failure is never recorded
+  twice. What is not forced to the disk: an ordinary request, and a
+  request whose worker has not started yet. A machine failure can
+  lose the last moments of those, after the client was told they were
+  saved; nothing ran for them.
+- **Take back what a worker did.** A run that was out when the machine
+  failed, or whose answer had just arrived, ends `"no_answer"` at the
+  start, and its failure operation runs, once, even if the charge went
+  through. An idempotency key stops a second charge; it does not undo
+  the first. Use a key you can look up at the service, so the two can
+  be compared afterwards.
+- **Trust a disk that lies.** This rests on the disk keeping what it
+  says it synced. A drive or a virtual machine that acknowledges a
+  flush it did not make loses what any database on it loses.
 
 ## Limits
 
