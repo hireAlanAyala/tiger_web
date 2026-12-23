@@ -238,11 +238,11 @@ const tally_source =
 /// A response as the server sent it: its headers, and its body by its
 /// stated length, or up to the server's close when it states none (an
 /// event stream).
-const Exchange = struct {
+pub const Exchange = struct {
     head: []const u8,
     body: []const u8,
 
-    fn header(response: Exchange, comptime name: []const u8) ?[]const u8 {
+    pub fn header(response: Exchange, comptime name: []const u8) ?[]const u8 {
         const start = (std.mem.indexOf(u8, response.head, "\r\n" ++ name ++ ": ") orelse
             return null) + name.len + 4;
         const end = std.mem.indexOfScalarPos(u8, response.head, start, '\r').?;
@@ -252,7 +252,7 @@ const Exchange = struct {
 
 const exchange_size_max = 1024 * 1024;
 
-fn http_exchange(shell: *Shell, port: u16, request: []const u8) !Exchange {
+pub fn http_exchange(shell: *Shell, port: u16, request: []const u8) !Exchange {
     assert(port != 0);
     const socket = try std.net.tcpConnectToAddress(
         std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port),

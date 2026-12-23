@@ -3429,3 +3429,171 @@ error[client_await_not_async]: `await` outside an async function
   = why: the client file is one JavaScript module, where `await` is only an operator of an async function and a browser refuses the module otherwise: no page would run any of its code. A handler is an async function; a `{{ }}`, the top of a signals script and the code of `js` are not: they run to their end at once
   = help: await in a handler, or in an `async function` of the signals script that a handler calls: `async function save() { await operation.save_note(id, data); }`
 ```
+
+## `asset_not_found`
+
+a path under /assets/ that names no file.
+
+```
+error[asset_not_found]: a path under /assets/ that names no file
+ --> src/page.ts:2:40
+  |
+1 | export function render() {
+2 |   return `<link rel="stylesheet" href="/assets/ap.css">`;
+  |                                        ^^^^^^^^^^^^^^ `/assets/ap.css` is not a file of `assets/`
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; a file that is not there has no address, and the server serves nothing at the plain path
+  = help: put the file in the project's `assets/` directory under this path, or correct the path: it is taken as written, capitals included
+```
+
+## `asset_path_query`
+
+a query on a path under /assets/.
+
+```
+error[asset_path_query]: a query on a path under /assets/
+ --> src/page.ts:2:21
+  |
+1 | export function render() {
+2 |   return `<img src="/assets/logo.png?v=3" alt="">`;
+  |                     ^^^^^^^^^^^^^^^^^^^^ `/assets/logo.png?v=3` has a `?`
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; a query that told one version of a file from another has nothing left to do, and the server serves a file at its whole address only
+  = help: write the path without the `?` and what follows it; a `#fragment` is kept
+```
+
+## `asset_url_outside`
+
+a stylesheet names a file outside assets/.
+
+```
+error[asset_url_outside]: a stylesheet names a file outside assets/
+ --> assets/css/site.css:3:12
+  |
+2 |   font-family: Inter;
+3 |   src: url(../../fonts/inter.woff2);
+  |            ^^^^^^^^^^^^^^^^^^^^^^^ `../../fonts/inter.woff2` leaves `assets/`
+  |
+  = why: the server serves the files of the project's `assets/` directory and no other; a relative path is read from the stylesheet's own place, and this one climbs out of the directory
+  = help: move the file under `assets/` and name it from there, by a relative path or by `/assets/...`
+```
+
+## `asset_cycle`
+
+stylesheets that name each other in a circle.
+
+```
+error[asset_cycle]: stylesheets that name each other in a circle
+ --> assets/theme.css:1:10
+  |
+1 | @import "base.css";
+  |          ^^^^^^^^ base.css -> theme.css -> base.css
+  |
+  = why: a stylesheet's address holds the digest of its bytes, and its bytes hold the addresses of the files it names; in a circle each address would have to hold the other's
+  = help: move what the stylesheets share into one that both import and that imports neither
+```
+
+## `asset_extension_unknown`
+
+a file of assets/ the server has no content type for.
+
+```
+error[asset_extension_unknown]: a file of assets/ the server has no content type for
+ --> assets/logo.bmp:1:1
+  |
+1 |
+  | ^ its extension is .bmp
+  |
+  = why: the content type tells a browser what to do with a file, so the server never guesses it: it has a fixed table of extensions, and the build takes no file outside it
+  = help: the extensions are avif, css, gif, ico, jpeg, jpg, js, json, map, mjs, otf, png, svg, ttf, txt, webp, woff, woff2, in lowercase; a file that is not for a browser does not belong in `assets/`, and a name that begins with a dot is passed over
+```
+
+## `asset_too_large`
+
+a file of assets/ is too large.
+
+```
+error[asset_too_large]: a file of assets/ is too large
+ --> assets/hero.png:1:1
+  |
+1 |
+  | ^ 5242880 bytes; the most is 4194304 (4 MiB)
+  |
+  = why: a file is compiled into the server and sent whole from its memory; a larger one wants ranges and downloads that resume, which a server made for files gives
+  = help: make the file smaller, or serve it from a store made for files and name it by its whole URL, which the build leaves as written
+```
+
+## `assets_too_large`
+
+the files of assets/ are too large together.
+
+```
+error[assets_too_large]: the files of assets/ are too large together
+ --> assets/photos/4.jpg:1:1
+  |
+1 |
+  | ^ with this file they pass 16777216 bytes (16 MiB): 20971547 in all
+  |
+  = why: every file is compiled into the server: together they are what the files add to its binary, to its memory, and to every build
+  = help: take out what no page loads, or serve the largest files from a store made for files and name them by their whole URLs
+```
+
+## `assets_too_many`
+
+too many files in assets/.
+
+```
+error[assets_too_many]: too many files in assets/
+ --> assets/tiles/1021.png:1:1
+  |
+1 |
+  | ^ the project has more than 1023 files
+  |
+  = why: the server finds a file by its address in a table compiled into it; a project with more files than this is serving a tree, which a server made for files does
+  = help: keep in `assets/` what the project's pages load
+```
+
+## `asset_name_refused`
+
+a file of assets/ whose name an address cannot hold as written.
+
+```
+error[asset_name_refused]: a file of assets/ whose name an address cannot hold as written
+ --> assets/hero image.png:1:1
+  |
+1 |
+  | ^ a name holds letters, digits, `.`, `_` and `-`
+  |
+  = why: the file's name is part of its address, which markup and stylesheets hold as written; a space or any other character is written differently in a URL, in an attribute and in a stylesheet, and the build would have to guess which
+  = help: rename the file, and name it by its new path
+```
+
+## `asset_name_too_long`
+
+a file of assets/ whose address is too long.
+
+```
+error[asset_name_too_long]: a file of assets/ whose address is too long
+ --> assets/icons/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.svg:1:1
+  |
+1 |
+  | ^ its address would be 257 bytes; the most is 256
+  |
+  = why: the address is the path under `assets/` and the digest; the server holds a request's address and its answer's headers in fixed room
+  = help: shorten the file's name or the directories above it
+```
+
+## `asset_not_file`
+
+something in assets/ that is not a file.
+
+```
+error[asset_not_file]: something in assets/ that is not a file
+ --> assets/shared.css:1:1
+  |
+1 |
+  | ^ a link, or something else that is not a file
+  |
+  = why: the build compiles the bytes of each file of `assets/` into the server; it follows no link, which may lead outside the project or back into it
+  = help: put the file itself in `assets/`
+```

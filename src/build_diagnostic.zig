@@ -38,6 +38,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
 const client = @import("build_diagnostic_client.zig");
+const assets = @import("build_diagnostic_assets.zig");
 
 /// The most errors a list keeps. Past it the build counts the rest and
 /// says how many it did not show: a developer fixes the first ones and
@@ -770,6 +771,18 @@ pub const Kind = enum(u8) {
     client_js_code_two_ways,
     client_declared_twice,
     client_await_not_async,
+    // A project's own files (`client_assets.zig`).
+    asset_not_found,
+    asset_path_query,
+    asset_url_outside,
+    asset_cycle,
+    asset_extension_unknown,
+    asset_too_large,
+    assets_too_large,
+    assets_too_many,
+    asset_name_refused,
+    asset_name_too_long,
+    asset_not_file,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -787,6 +800,7 @@ const texts: [kinds_count]Text = texts: {
         texts_worker,       texts_cron,          texts_status,         texts_names,
         texts_sdk,          texts_worker_reads,  texts_phase_code,     texts_sql,
         client.texts_place, client.texts_pieces, client.texts_scripts, client.texts_code,
+        assets.texts,
     };
     var found: [kinds_count]?Text = .{null} ** kinds_count;
     for (groups) |group| {

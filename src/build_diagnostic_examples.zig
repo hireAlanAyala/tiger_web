@@ -18,6 +18,7 @@ const diagnostic = @import("build_diagnostic.zig");
 const Kind = diagnostic.Kind;
 const Span = diagnostic.Span;
 const client = @import("build_diagnostic_examples_client.zig");
+const assets = @import("build_diagnostic_examples_assets.zig");
 
 /// A file the example is in. Each place is named by its text: the first
 /// time `at` appears, after the first `after` when one is given.
@@ -84,6 +85,7 @@ const example_groups = .{
     client.example_piece,
     client.example_script,
     client.example_code,
+    assets.example,
 };
 
 fn example_annotation_a(kind: Kind) ?Example {
@@ -980,6 +982,16 @@ fn example_code_b(kind: Kind) ?Example {
 // Rendering
 // =====================================================================
 
+/// Where an example points. One that names no place is of the file
+/// itself, of which nothing is shown (a file of `assets/` refused
+/// whole).
+fn example_span(example: Example) Span {
+    if (example.at.len > 0) return span_find(example.source, example.at, example.after);
+    assert(example.source.len == 0);
+    assert(example.after.len == 0);
+    return .{ .start = 0, .end = 0 };
+}
+
 pub fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
     assert(at.len > 0);
     const from = if (after.len == 0)
@@ -1016,7 +1028,7 @@ pub fn example_write(writer: anytype, kind: Kind) !void {
     const diagnostic_example = diagnostic.make(
         kind,
         0,
-        span_find(example.source, example.at, example.after),
+        example_span(example),
         .{ .annotation = annotation, .name = example.name, .related = related },
     );
     var list: diagnostic.List = .{};
@@ -1146,7 +1158,7 @@ test "every kind's example: its place is in its file, and its name fills its wor
         const example = example_of(kind);
         const text = diagnostic.text_of(kind);
         // `span_find` reaches `unreachable` for a place not in its file.
-        const span = span_find(example.source, example.at, example.after);
+        const span = example_span(example);
         try std.testing.expect(span.end <= example.source.len);
         if (example.in.len > 0) {
             try std.testing.expect(std.mem.indexOf(u8, example.source, example.in) != null);

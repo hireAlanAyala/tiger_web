@@ -461,6 +461,35 @@ step 6 removes it.
    - A page's script calls `operation.<name>(...)` inside a template
      literal: the build's rule against `operation` in a template now
      holds in a `[worker]`'s body only.
+
+   A project's own files, built: `src/client_assets.zig` (the rules,
+   pure) and `src/annotation_files.zig` (the files read, the copies
+   written under `tigerweb/assets/` and embedded); for users,
+   `docs/guide/assets.md`. Chosen in building it, where this document
+   is silent:
+   - The address is `/assets/<path>.<digest>.<extension>`: the
+     extension stays last, so the content type is the extension's on
+     both sides, from one fixed table (`files.content_types`). A file
+     of another extension stops the build. No HTML and no web
+     manifest (it names its icons inside JSON, which is not rewritten).
+   - In markup a path is read in an attribute's value only, where it
+     begins the value or follows white space or a comma, up to white
+     space, a comma, a `#` or the end; a `#fragment` is kept and a `?`
+     is refused. A path a `${}` hole is part of, and any path of an
+     attribute that holds a `{{ }}` or is a handler, is left alone. A
+     `style` attribute's `url()` and a `<style>` element's text are
+     not rewritten: a stylesheet in `assets/` is where files are named.
+   - In a stylesheet, `url()` and `@import` that name a file of
+     `assets/` by `/assets/...` or by a relative path are rewritten; a
+     relative path that leaves `assets/` is refused. Digests are made
+     leaves first, so a stylesheet's address follows what it names; a
+     circle of imports is refused.
+   - A name holds letters, digits, `.`, `_`, `-`; a name a part of
+     which begins with a dot is passed over; a link is refused.
+   - A project that names a file gets the rewritten copy to run even
+     when it writes none of the client's syntax; it has no engine.
+   - A Zig handler's markup is not rewritten.
+   - `dev` watches `assets/` on Linux when it is there at its start.
 3. **The engine**, the arrival rules as one pure function with its
    model and fuzzer, and tests in a real browser. The gate fails
    where no browser is found; it does not skip. Built:

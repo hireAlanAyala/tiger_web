@@ -37,6 +37,7 @@ const markup = @import("client_markup.zig");
 const sql = @import("annotation_sql.zig");
 const body_checks = @import("annotation_body_checks.zig");
 const client_engine = @import("client_engine.zig");
+const client_assets = @import("client_assets.zig");
 
 const Span = diagnostic.Span;
 const Kind = diagnostic.Kind;
@@ -69,11 +70,19 @@ pub const Input = struct {
     operations: []const Operation,
     renders: []const Render,
     development: bool,
+    /// The project's own files (`client_assets.zig`): a plain path that
+    /// names one, in an attribute's value, is rewritten to its address.
+    /// Null: the build reads no such path.
+    assets: ?*const client_assets.Table = null,
 };
 
 pub const Output = struct {
     /// The project writes the client's syntax.
     active: bool,
+    /// A copy differs from its source: the project writes the client's
+    /// syntax, or a literal names one of the project's files. The copies
+    /// run in place of the sources.
+    copied: bool,
     /// The client file, `project.generated.js`: the table the engine is
     /// joined with. Empty when not active.
     table: []const u8,
@@ -135,10 +144,17 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
         }
     }
     const copies = try arena.alloc([]const u8, files.len);
+    var named = false;
+    for (files) |*file| {
+        if (try file.assets_read()) named = true;
+    }
     if (!active) {
-        for (files, copies) |*file, *copy| copy.* = file.content;
+        for (files, copies) |*file, *copy| {
+            copy.* = if (named) try file.rewrite("") else file.content;
+        }
         return .{
             .active = false,
+            .copied = named,
             .table = "",
             .engine = null,
             .digest = @splat('0'),
@@ -159,6 +175,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     for (files, copies) |*file, *copy| copy.* = try file.rewrite(tag);
     return .{
         .active = true,
+        .copied = true,
         .table = table,
         .engine = engine,
         .digest = digest,
@@ -387,6 +404,40 @@ const FileBuild = struct {
         for (file.pass.refusals.items) |refusal| {
             file.refuse(refusal.kind, refusal.span, refusal.name) catch {};
         }
+    }
+
+    /// The plain paths of the file's markup that name the project's
+    /// files (`client_assets.zig`): each is an edit, or a refusal.
+    /// Whether any is an edit.
+    fn assets_read(file: *FileBuild) !bool {
+        const table = file.project.input.assets orelse return false;
+        const arena = file.project.arena;
+        var rewrites: std.ArrayListUnmanaged(client_assets.Rewrite) = .{};
+        var refusals: std.ArrayListUnmanaged(client_assets.MarkupRefusal) = .{};
+        var edited = false;
+        for (file.literals, file.pass.pieces.tokens) |*literal, *found| {
+            const tokens = if (found.*) |*tokens| tokens else continue;
+            rewrites.clearRetainingCapacity();
+            refusals.clearRetainingCapacity();
+            try client_assets.literal_read(
+                arena,
+                table,
+                literal.text,
+                tokens,
+                literal.holes,
+                &rewrites,
+                &refusals,
+            );
+            for (rewrites.items) |found_path| {
+                try file.replace(literal, found_path.start, found_path.end, found_path.address);
+                edited = true;
+            }
+            for (refusals.items) |refusal| {
+                const span = span_of(literal, refusal.start, refusal.end);
+                file.refuse(refusal.kind, span, refusal.name) catch {};
+            }
+        }
+        return edited;
     }
 
     fn replace(

@@ -2395,16 +2395,24 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if (project_zig_path != null) {
         body_max_check(&diagnostics, annotations.items, opts.body_max);
     }
-    const client: ?annotation_client.Result = if (opts.client) |client_options|
-        try annotation_client.check(
+    // The project's own files are read first: the client's checks
+    // rewrite the paths that name them. What is refused of them is said
+    // after, each against its file, which joins the scan's files then.
+    var assets: annotation_files.Assets = annotation_files.assets_none;
+    var client: ?annotation_client.Result = null;
+    if (opts.client) |given| {
+        assets = try annotation_files.assets_read(allocator);
+        var client_options = given;
+        client_options.assets = &assets.table;
+        client = try annotation_client.check(
             allocator,
             &diagnostics,
             annotations.items,
             files.items,
             client_options,
-        )
-    else
-        null;
+        );
+        try annotation_files.assets_report(allocator, &diagnostics, &files, assets);
+    }
 
     // Summary: every diagnostic, once, sorted.
     const stdout = std.io.getStdOut().writer();
@@ -2479,13 +2487,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 error.ScanDirectoryRefused => std.process.exit(1),
                 else => return err,
             };
-            if (result.output.active) run_dir = client_options.run_dir;
+            if (result.output.copied) run_dir = client_options.run_dir;
         }
         // The files the server serves, written beside the project file,
         // which embeds them (`annotation_files.zig`).
         var served_text: []const u8 = "";
         if (client) |result| {
-            const served = try annotation_files.built(allocator, result);
+            const served = try annotation_files.built(allocator, result, &assets.table);
             try annotation_files.write(std.fs.path.dirname(out_path) orelse ".", served);
             served_text = try annotation_files.project_text(
                 allocator,

@@ -65,6 +65,7 @@ comptime {
     _ = @import("annotation_client.zig");
     _ = @import("annotation_files.zig");
     _ = @import("client_engine.zig");
+    _ = @import("client_assets_test.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("framework/supervisor.zig");
@@ -254,6 +255,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_build_digest.zig",
     "src/project_tests_query_param.zig",
     "src/project_tests_client.zig",
+    "src/project_tests_assets.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

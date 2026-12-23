@@ -25,6 +25,7 @@ const assert = std.debug.assert;
 
 const scanner = @import("annotation_scanner.zig");
 const client_build = @import("client_build.zig");
+const client_assets = @import("client_assets.zig");
 const diagnostic = @import("build_diagnostic.zig");
 
 const Annotation = scanner.Annotation;
@@ -37,6 +38,10 @@ pub const Options = struct {
     table_path: []const u8 = table_path_default,
     /// `dev`: the engine says more when a page breaks a rule.
     development: bool,
+    /// The project's own files, which the scan reads before the client's
+    /// checks (`annotation_files.zig`): the paths that name them are
+    /// rewritten in the copy.
+    assets: ?*const client_assets.Table = null,
 };
 
 pub const run_dir_default = "tigerweb/run";
@@ -71,6 +76,7 @@ pub fn check(
         .operations = operations,
         .renders = renders,
         .development = options.development,
+        .assets = options.assets,
     });
     assert(output.copies.len == sources.items.len);
     if (!output.active) assert(output.table.len == 0);
@@ -172,11 +178,13 @@ pub fn write(
     try cwd.deleteTree(next_path);
     try cwd.deleteTree(old_path);
     if (!result.output.active) {
-        try cwd.deleteTree(options.run_dir);
         cwd.deleteFile(options.table_path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
+    }
+    if (!result.output.copied) {
+        try cwd.deleteTree(options.run_dir);
         return;
     }
     const scan_path = try scan_path_of(arena, scan_dir);
@@ -193,7 +201,9 @@ pub fn write(
     };
     try cwd.rename(next_path, options.run_dir);
     try cwd.deleteTree(old_path);
-    try cwd.writeFile(.{ .sub_path = options.table_path, .data = result.output.table });
+    if (result.output.active) {
+        try cwd.writeFile(.{ .sub_path = options.table_path, .data = result.output.table });
+    }
 }
 
 /// The scanned directory as a path from the project's directory, `/`

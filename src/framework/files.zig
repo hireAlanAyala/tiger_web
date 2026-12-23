@@ -88,6 +88,8 @@ pub const cache_control = "public, max-age=31536000, immutable";
 /// file of any other extension is refused by the build, which lists
 /// these: the type decides what a browser does with a file, so it is
 /// never guessed. No HTML: a document is a render's, under the policy.
+/// No web manifest: it names its icons by paths inside JSON, which the
+/// build does not rewrite, so they would name no address.
 pub const content_types = [_]struct { extension: []const u8, content_type: []const u8 }{
     .{ .extension = "avif", .content_type = "image/avif" },
     .{ .extension = "css", .content_type = "text/css; charset=utf-8" },
@@ -104,7 +106,6 @@ pub const content_types = [_]struct { extension: []const u8, content_type: []con
     .{ .extension = "svg", .content_type = "image/svg+xml" },
     .{ .extension = "ttf", .content_type = "font/ttf" },
     .{ .extension = "txt", .content_type = "text/plain; charset=utf-8" },
-    .{ .extension = "webmanifest", .content_type = "application/manifest+json" },
     .{ .extension = "webp", .content_type = "image/webp" },
     .{ .extension = "woff", .content_type = "font/woff" },
     .{ .extension = "woff2", .content_type = "font/woff2" },

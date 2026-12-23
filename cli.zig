@@ -1481,6 +1481,14 @@ const FileWatcher = struct {
             const watch_root = real_path orelse path;
 
             try add_watches_recursive(fd, gpa, watch_root);
+            // The project's own files (`src/annotation_files.zig`): the
+            // build compiles them in, so a change to one is a change. A
+            // directory made after `dev` started is seen at its next
+            // start.
+            add_watches_recursive(fd, gpa, "assets") catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
 
             return .{ .inotify_fd = fd, .path = path, .last_mtime = 0 };
         } else {

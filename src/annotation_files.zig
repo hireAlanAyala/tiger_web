@@ -15,6 +15,12 @@
 //! and nothing of these when the project writes no client syntax and
 //! has no file of its own: its server is the one built before them.
 //!
+//! A project's own files are those of its `assets/` directory
+//! (`client_assets.zig` has the rules): read here, each written under
+//! `assets/` beside the project file as it is served (a stylesheet with
+//! its addresses rewritten) and embedded from there. What is refused of
+//! them is said in the build's words, against the file under `assets/`.
+//!
 //! The engine's pages are every operation a navigation reaches that a
 //! sidecar renders: a GET route, a handler in a sidecar's language. A
 //! project that writes the client's syntax is the engine's whole: the
@@ -30,6 +36,8 @@ const assert = std.debug.assert;
 
 const scanner = @import("annotation_scanner.zig");
 const annotation_client = @import("annotation_client.zig");
+const client_assets = @import("client_assets.zig");
+const diagnostic = @import("build_diagnostic.zig");
 const files = @import("framework/files.zig");
 
 const Annotation = scanner.Annotation;
@@ -37,6 +45,97 @@ const OperationEntry = scanner.OperationEntry;
 
 /// The engine's file, beside the project file.
 pub const engine_file_name = "kissly.generated.js";
+
+/// A project's own files, from the project's directory; and where they
+/// are written as served, beside the project file.
+pub const assets_dir = "assets";
+
+/// A project's files as read: the table, and what was refused of them.
+pub const Assets = struct {
+    table: client_assets.Table,
+    refusals: []const client_assets.Refusal,
+    /// The files as read, in the table's order: what a refusal's span
+    /// is in.
+    read: []const client_assets.Asset,
+};
+
+/// A project with no file of its own.
+pub const assets_none: Assets = .{ .table = client_assets.empty, .refusals = &.{}, .read = &.{} };
+
+/// Reads the files of `assets/` in the working directory, the
+/// project's, and makes their table. No directory: no file.
+pub fn assets_read(arena: std.mem.Allocator) !Assets {
+    var read = std.ArrayList(client_assets.Asset).init(arena);
+    var dir = std.fs.cwd().openDir(assets_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return assets_none,
+        else => return err,
+    };
+    defer dir.close();
+
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+
+    // One past the most the table holds: the build says there are too
+    // many, and reads no further.
+    while (read.items.len < files.files_max) {
+        const entry = try walker.next() orelse break;
+        if (entry.kind == .directory) continue;
+        const name = try arena.dupe(u8, entry.path);
+        std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+        if (client_assets.hidden(name)) continue;
+        if (entry.kind != .file) {
+            try read.append(.{ .name = name, .bytes = "", .size = 0, .other = true });
+            continue;
+        }
+        const stat = try dir.statFile(entry.path);
+        const bytes = if (stat.size > files.file_size_max)
+            ""
+        else
+            try dir.readFileAlloc(arena, entry.path, files.file_size_max);
+        try read.append(.{ .name = name, .bytes = bytes, .size = @max(stat.size, bytes.len) });
+    }
+    std.mem.sort(client_assets.Asset, read.items, {}, client_assets.name_before);
+    var refusals = std.ArrayList(client_assets.Refusal).init(arena);
+    const table = try client_assets.build(arena, read.items, &refusals);
+    assert(table.built.len == read.items.len);
+    return .{ .table = table, .refusals = refusals.items, .read = read.items };
+}
+
+/// Says what was refused of the project's files: each against its file
+/// under `assets/`, which joins the scan's files for the report. A
+/// stylesheet is shown where it names what is refused; of any other
+/// file nothing is shown, the refusal being of the file itself.
+pub fn assets_report(
+    arena: std.mem.Allocator,
+    diagnostics: *diagnostic.List,
+    scan_files: *std.ArrayList(diagnostic.File),
+    assets: Assets,
+) !void {
+    const indexes = try arena.alloc(?u16, assets.read.len);
+    @memset(indexes, null);
+    for (assets.refusals) |refusal| {
+        const asset = assets.read[refusal.asset];
+        const placed = refusal.end > refusal.start;
+        if (indexes[refusal.asset] == null) {
+            indexes[refusal.asset] = @intCast(scan_files.items.len);
+            try scan_files.append(.{
+                .path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_dir, asset.name }),
+                .content = if (placed) asset.bytes else "",
+            });
+        }
+        const index = indexes[refusal.asset].?;
+        // A file is shown or not: a stylesheet's refusals are all of
+        // places in it, or (its size, its name) come before it is read.
+        if (placed) assert(scan_files.items[index].content.len == asset.bytes.len);
+        if (!placed) assert(scan_files.items[index].content.len == 0);
+        diagnostics.add(diagnostic.make(
+            refusal.kind,
+            index,
+            .{ .start = refusal.start, .end = refusal.end },
+            .{ .annotation = null, .name = refusal.name },
+        ));
+    }
+}
 
 /// A file the server is to serve.
 pub const Served = struct {
@@ -60,9 +159,26 @@ pub const Built = struct {
     served: []const Served,
 };
 
-/// What the server serves, from what the client's build made.
-pub fn built(arena: std.mem.Allocator, client: annotation_client.Result) !Built {
+/// What the server serves: the engine's file, from what the client's
+/// build made, and the project's own.
+pub fn built(
+    arena: std.mem.Allocator,
+    client: annotation_client.Result,
+    table: *const client_assets.Table,
+) !Built {
     var served = std.ArrayList(Served).init(arena);
+    for (table.built) |file| {
+        // The build stopped on a refusal before it came here.
+        assert(!file.refused);
+        assert(file.address.len > 0);
+        try served.append(.{
+            .path = file.address,
+            .content_type = file.content_type,
+            .digest = file.digest,
+            .embed = try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_dir, file.name }),
+            .bytes = file.bytes,
+        });
+    }
     var engine_build: u128 = 0;
     if (client.output.engine) |engine| {
         assert(client.output.active);
@@ -84,12 +200,13 @@ pub fn built(arena: std.mem.Allocator, client: annotation_client.Result) !Built 
 }
 
 /// Writes the files the project file embeds into `out_dir`, the project
-/// file's directory, and removes the engine's file of an earlier build
-/// when this one has none.
+/// file's directory, and removes those of an earlier build that this
+/// one does not have.
 pub fn write(out_dir: []const u8, result: Built) !void {
     var dir = try std.fs.cwd().openDir(out_dir, .{});
     defer dir.close();
 
+    try dir.deleteTree(assets_dir);
     if (result.engine_build == 0) {
         dir.deleteFile(engine_file_name) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -244,10 +361,11 @@ test "annotation_files: the project file's text for an engine, as zig fmt writes
             .table = "export const development = false\n",
             .engine = engine,
             .digest = files.digest_hex(digest),
+            .copied = true,
             .copies = &.{},
         },
         .sources = &.{},
-    });
+    }, &client_assets.empty);
     try testing.expectEqual(digest, result.engine_build);
     try testing.expectEqual(@as(usize, 1), result.served.len);
     try testing.expectEqualStrings(&files.engine_path(digest), result.served[0].path);
@@ -292,10 +410,11 @@ test "annotation_files: a project with no engine and no file adds nothing" {
             .table = "",
             .engine = null,
             .digest = @splat('0'),
+            .copied = false,
             .copies = &.{},
         },
         .sources = &.{},
-    });
+    }, &client_assets.empty);
     try testing.expectEqual(@as(u128, 0), result.engine_build);
     const registry = [_]OperationEntry{.{ .name = "show_page", .value = 1 }};
     try testing.expectEqualStrings("", try project_text(arena, &.{}, &registry, result));
