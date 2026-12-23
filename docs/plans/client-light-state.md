@@ -317,10 +317,14 @@ ui". So `operation.<name>(id, data)` dispatches; what the write's
 its markup by id, a signal's value where the server's changed), and
 "Saved" or "Too long" is the server's, written once. This replaces
 "The page after a write is the developer's to ask for" and "A message
-such as "Saved" is a signal the developer sets" above. Still to
-settle: whether the call gives a status back at all, and where the
-framework's own outcomes (`"failed"`, `"unknown"`, `"busy"`) are
-shown.
+such as "Saved" is a signal the developer sets" above. The call
+returns a promise that resolves, with no value, once the answer is on
+the page (owner: "Yes"); there is no status in the browser to branch
+on. When the server answers that it failed, its answer is its own
+failure page. When it cannot answer, the owner: "The page will have its
+own programmable client side failure features. Can be a page or toast
+up to the user. Only when the server cannot reply." So that case alone
+is the developer's code in the browser; its spelling is open.
 
 Left to the developer by each agent's own advice, to be said in the
 guide: no list in the browser (a repeating group is the server's rows;
