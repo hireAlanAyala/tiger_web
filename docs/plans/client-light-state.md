@@ -175,6 +175,24 @@ An element and what a person did to it:
   without a word where ids were missing
   (`decision-live-updates.md`).
 
+### The swap is copied, and changed as little as possible (the owner)
+
+The swap itself (matching old elements to new, so a matched element
+stays the same node) is not written here. Datastar's is Idiomorph,
+copied into one file of its own; the owner, 2026-12-22: "maybe we can
+borrow it from datastar", and then "We should make as little changes
+as possible to what we copy. For now".
+
+So, for now: the copy's own behaviour stands wherever this section
+says otherwise. The rule for typed input above ("only where the person
+changed it", the conflict mark) and the refusal of a missing id are
+what this design would want, not what is built first; each is a
+change to the copy and waits. What is ours from the start is only
+what sits outside the copy: signals, handlers, sending. Which source
+is copied (Datastar's file or Idiomorph itself) is not chosen; it
+goes by which needs the fewest changes. The swap works on the real
+DOM, so it is outside the pure core of section 6.
+
 The chat would add an explicit marker for what the client keeps; the
 review holds the id and the "changed by the person" rule are enough,
 and one mechanism is fewer than two. Recommended: the id alone.
