@@ -1390,3 +1390,759 @@ error[write_replace]: a write replaces rows (REPLACE)
   = in: [handle] .place_order
   = why: REPLACE, INSERT OR REPLACE and UPDATE OR REPLACE delete every row the new one collides with, and SQLite counts none of the rows they delete, so neither `.expectRows` nor the server can see them
   = help: write an upsert, which changes the one row it names, and say its row: `db.execute("INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET n = excluded.n", ctx.id, n).expectRows(1);`
+
+error[client_tagged_template]: a handler or `{{ }}` in a tagged template
+ --> src/notes.ts:1:26
+  |
+1 | export const page = html`<button onclick="save()">Save</button>`;
+  |                          ^^^^^^^ a tagged template
+  |
+  = why: the tag function receives the raw text too, so the build cannot rewrite it without changing what the program sees
+  = help: write the page in an untagged template literal
+
+error[client_handler_outside_markup]: a handler attribute in a string that holds no tag
+ --> src/notes.ts:1:17
+  |
+1 | const extra = ' onclick="save()"';
+  |                 ^^^^^^^^^ `onclick` outside markup
+  |
+  = why: the build reads a literal as markup when it holds a tag; this one does not, so the build cannot tell whether this is an attribute, and it would reach the browser as written, where the page's policy refuses it
+  = help: write `onclick` in the literal that holds its tag; to choose it, choose between whole literals: `${cond ? ` onclick="..."` : ""}`
+
+error[client_literal_starts_in_tag]: a literal starts inside a tag the build cannot see
+ --> src/notes.ts:1:16
+  |
+1 | const rest = ' onclick="save()">Save</button>';
+  |                ^^^^^^^^^ after a `>` and before any `<`
+  |
+  = why: a literal that is not inside another's `${}` is read as starting in text; this one has a `>` before any `<`, so it starts inside a tag glued on from outside, and the build cannot tell whether this is in text or in an attribute
+  = help: write the whole tag in one literal; glue pages between elements, not inside a tag
+
+error[client_literal_ends_in_tag]: a literal ends inside a tag
+ --> src/notes.ts:1:35
+  |
+1 | const open = '<button class="save" ' + more;
+  |                                   ^^ ends between attributes
+  |
+  = why: what follows it (glued on with `+` or by a function) is read by the browser inside the tag, where the markup encoder does not escape a space, `=` or letters: a value there can add attributes of its own, a `data-k-` marker among them
+  = help: end the literal after the tag's `>` and write the tag whole; put a server value in a quoted attribute with `${}`
+
+error[client_literal_ends_open]: a literal ends inside a value or an element it leaves open
+ --> src/notes.ts:1:24
+  |
+1 | const open = '<p title="' + esc(title) + '">x</p>';
+  |                        ^^^^ ends in a "..." value
+  |
+  = why: the build reads every literal that is not inside another's `${}` as starting in text; what follows this one (glued on with `+` or by a function) is read by the browser where this one ends, so a server value glued on there, or a hole of the next literal, lands where the build did not check it: past the value's quote, or as markup where the build reads text
+  = help: write the value, the element or the svg whole in one literal, and put the server's value in it with a `${}` hole
+
+error[client_text_lt_starts_tag]: a `<` in a string the build cannot tell is not part of a page
+ --> src/notes.ts:1:17
+  |
+1 | const less = "a <";
+  |                 ^^^ ends right after `<`
+  |
+  = why: the build reads every string as a piece of a page unless the code shows it is not (compared with `===`, a `case`, searched or split by): glued before more text (with `+`, by a function, in an array that is joined), a `<` here is the start of a tag to the browser, and the letters, spaces and `=` after it, a server value's among them, which the markup encoder leaves as they are, are its name and attributes
+  = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`) or write the character as `"\x3c"`; a server value never goes right after a `<`: put it in text or a quoted attribute
+
+error[client_nested_literal_changes_context]: a literal in a `${}` leaves the outer literal in another state
+ --> src/notes.ts:2:22
+  |
+1 | export function render() {
+2 |   return `<p>${ok ? `<b title="` : ""}x</p>`;
+  |                      ^^^^^^^^ ends in a "..." value
+  |
+  = why: the outer literal goes on after the `${}` as if this one ended where it began, so the build would read the rest of the page wrong
+  = help: close in this literal what it opens (a quote, a tag, a comment), or move the whole element into it
+
+error[client_hole_in_script_attribute]: a server value in an attribute of a `<script>`
+ --> src/notes.ts:2:24
+  |
+1 | export function render() {
+2 |   return `<script src="${url}"></script>`;
+  |                        ^^^^^^ a server value here
+  |
+  = why: a script's type and address decide what runs; the build reads them, so they are written in the literal
+  = help: write the attribute without `${}`
+
+error[client_hole_unquoted]: a server value in an unquoted attribute value
+ --> src/notes.ts:2:24
+  |
+1 | export function render() {
+2 |   return `<input value=${draft}>`;
+  |                        ^^^^^^^^ not in quotes
+  |
+  = why: the markup encoder does not escape a space, `=` or letters, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
+  = help: quote the value: `name="${...}"`
+
+error[client_hole_in_tag]: a server value inside a tag
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p ${attributes}>x</p>`;
+  |              ^^^^^^^^^^^^^ a server value between attributes
+  |
+  = why: the markup encoder does not escape a space, `=` or letters, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
+  = help: write the tag and its attributes in the literal and put the value in a quoted attribute; to choose attributes, choose between whole literals: `${cond ? ` hidden` : ""}`
+
+error[client_hole_in_comment]: a server value in a comment
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<!-- ${note} -->`;
+  |                ^^^^^^^ a server value in a comment
+  |
+  = why: the markup encoder does not escape `-` or letters: text at a comment's start can make the engine's own `<!--k:...-->` marker, or end the comment
+  = help: leave the value out of the comment
+
+error[client_marker_comment]: a comment in the engine's own form
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p><!--k:1-->x</p>`;
+  |              ^^^^^^ `<!--k:` or `<!--/k`
+  |
+  = why: `<!--k:...-->` and `<!--/k-->` are the markers the build writes for `{{ }}`
+  = help: write the comment another way
+
+error[client_raw_text_in_foreign]: an element whose content is read two ways
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<svg><style><b onclick="go()">x</b></style></svg>`;
+  |                ^^^^^^^ inside <svg>
+  |
+  = why: inside <svg> and <math> the browser reads the content of <style>, <textarea>, <title> and the like as markup, where the build reads it as text: a handler, `{{ }}`, script or marker there would be neither rewritten nor refused
+  = help: keep handlers, `{{ }}`, scripts and markers out of it and close every tag, comment and quote in it, or close the <svg> first
+
+error[client_live_in_noscript]: a handler, `{{ }}`, script or marker inside <noscript>
+ --> src/notes.ts:2:21
+  |
+1 | export function render() {
+2 |   return `<noscript><button onclick="go()">x</button></noscript>`;
+  |                     ^^^^^^^ inside <noscript>
+  |
+  = why: its content shows only where no script runs, and the engine reads it as markup in an arriving page but the browser as text in the document
+  = help: put the live part outside the <noscript>
+
+error[client_noscript_read_two_ways]: the content of <noscript> is not plain markup
+ --> src/notes.ts:2:21
+  |
+1 | export function render() {
+2 |   return `<noscript><p title="x</noscript>`;
+  |                     ^^^^^^^^ read two ways
+  |
+  = why: read as markup (as the engine reads an arriving page) it does not end where its text ends, or it puts a server value inside a tag or comment
+  = help: close every tag, comment and quote inside the <noscript>, and put server values in text or quoted values
+
+error[client_framework_attribute]: an attribute in the framework's names
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p data-k-a-1>x</p>`;
+  |              ^^^^^^^^^^ `data-k-a-1`
+  |
+  = why: `data-k-` attributes are the markers the build writes, and the engine binds every one it finds; `data-kissly` is the framework's too
+  = help: name `data-k-a-1` another way
+
+error[client_script_type_encoded]: a character reference in a script's type
+ --> src/notes.ts:2:25
+  |
+1 | export function render() {
+2 |   return `<script type="&#107;issly">sig n = 1;</script>`;
+  |                         ^^^^^^ encoded
+  |
+  = why: the browser decodes it (`&#107;issly` is `kissly`) and the engine would take the script for a signals script the build never read
+  = help: write the type as plain text
+
+error[client_answer_script]: a script of type kissly-answer
+ --> src/notes.ts:2:11
+  |
+1 | export function render() {
+2 |   return `<script type="kissly-answer">x</script>`;
+  |           ^^^^^^^ the server's own
+  |
+  = why: the server appends the one answer script of a document
+  = help: remove it; send `js` and `signals` items from the render
+
+error[client_engine_script]: the engine's script element, written by hand
+ --> src/notes.ts:2:17
+  |
+1 | export function render() {
+2 |   return `<head><script src="/kissly-1f.js"></script></head>`;
+  |                 ^^^^^^^ the build's own
+  |
+  = why: the build writes the engine's script element after <head>, with the digest of the engine it built
+  = help: remove it
+
+error[client_failure_element]: a handler or `{{ }}` on the element of id kissly-failure
+ --> src/notes.ts:2:36
+  |
+1 | export function render() {
+2 |   return `<div id="kissly-failure" onclick="go()"></div>`;
+  |                                    ^^^^^^^ the failure notice's element
+  |
+  = why: the framework swaps its failure notice into that element
+  = help: put the handler or `{{ }}` on an element inside or beside it
+
+error[client_inline_script]: an inline <script> the page's policy refuses
+ --> src/notes.ts:2:11
+  |
+1 | export function render() {
+2 |   return `<script>start()</script>`;
+  |           ^^^^^^^^ runs nowhere
+  |
+  = why: every page with the client is sent with a strict content security policy (no inline script): the browser will not run this and logs an error at every load
+  = help: move it to a file of `assets/` and load it with `<script src="/assets/...">`, or write it as a signals script, `<script type="kissly">`
+
+error[client_sig_in_plain_script]: a `sig` in a plain <script>
+ --> src/notes.ts:2:11
+  |
+1 | export function render() {
+2 |   return `<script>sig n = 1;</script>`;
+  |           ^^^^^^^^ not a signals script
+  |
+  = why: the page's policy refuses an inline script; a signals script carries a type the browser does not run, and the build compiles it
+  = help: write `<script type="kissly">`
+
+error[client_script_not_closed]: a signals script is not closed in its literal
+ --> src/notes.ts:2:11
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 1;`;
+  |           ^^^^^^^ ends before `</script>`
+  |
+  = why: the build compiles a signals script from one literal; the rest is glued on with `+` or comes from another function, so the engine would find code the build never read
+  = help: open and close the script in one string or template literal; glue the page around it, not through it
+
+error[client_attribute_duplicate]: an attribute twice on one tag
+ --> src/notes.ts:2:19
+  |
+1 | export function render() {
+2 |   return `<button onclick="a()" onclick="b()">x</button>`;
+  |                   ^^^^^^^ `onclick` again
+  |
+  = why: the browser keeps the first and drops the rest; the build would mark both
+  = help: write `onclick` once
+
+error[client_handler_unquoted]: a handler's value is not quoted
+ --> src/notes.ts:2:19
+  |
+1 | export function render() {
+2 |   return `<button onclick=go()>x</button>`;
+  |                   ^^^^^^^ `onclick` unquoted
+  |
+  = why: the build reads a handler's value from its quotes to its quotes
+  = help: write `onclick="..."`
+
+error[client_handler_not_closed]: a handler is not closed in its literal
+ --> src/notes.ts:1:25
+  |
+1 | const button = '<button onclick="save(' + id + ')">Save</button>';
+  |                         ^^^^^^^ `onclick` goes on in another literal
+  |
+  = why: the build compiles a handler from the text of one literal, and this one ends inside the handler's quotes: the browser would hand the engine a text the build never saw
+  = help: write the whole `onclick` handler in one literal
+
+error[client_hole_in_handler]: a server value inside a handler
+ --> src/notes.ts:2:33
+  |
+1 | export function render() {
+2 |   return `<button onclick="save(${id})">x</button>`;
+  |                                 ^^^^^ in `onclick`
+  |
+  = why: a piece is compiled once for every request and found in the page by its text; with a server value in it, its text changes per request and no compiled function has it. In TypeScript a `${` of the client code's own opens such a value in the string
+  = help: put it in a `sig` (`sig x = ${value(x)};`) or in a `data-` attribute and read `this.dataset`; for the client code's own `${` write `\${`, and use `onclick` with fixed text
+
+error[client_hole_in_binding]: a server value inside `{{ }}`
+ --> src/notes.ts:2:24
+  |
+1 | export function render() {
+2 |   return `<p>{{count + ${base}}}</p>`;
+  |                        ^^^^^^^ a server value here
+  |
+  = why: a piece is compiled once for every request and found in the page by its text; with a server value in it, its text changes per request and no compiled function has it
+  = help: put it in a `sig` (`sig x = ${value(x)};`) or in a `data-` attribute and read `this.dataset`
+
+error[client_hole_in_script]: a server value inside a signals script's code
+ --> src/notes.ts:3:23
+  |
+2 |   return `<script type="kissly">sig n = 1;
+3 | function f() { return ${limit}; }</script>`;
+  |                       ^^^^^^^^ a server value here
+  |
+  = why: a piece is compiled once for every request and found in the page by its text; with a server value in it, its text changes per request and no compiled function has it. In TypeScript a backtick or `${` of the client code's own ends the string or opens such a value
+  = help: put it in a `sig` (`sig x = ${value(x)};`) or in a `data-` attribute and read `this.dataset`; for the client code's own write \` and `\${`, or build that string with `+`
+
+error[client_hole_beside_binding]: a server value beside `{{ }}` in one value
+ --> src/notes.ts:2:34
+  |
+1 | export function render() {
+2 |   return `<p title="{{greeting}} ${who}">x</p>`;
+  |                                  ^^^^^^ a server value in a bound value
+  |
+  = why: the engine works a bound value out whole from what the build read; the server's part changes per request and is not in it, so the engine would write over it
+  = help: make the whole value one `{{ }}` and give it the server's part through a `data-` attribute: `title="{{greeting + this.dataset.name}}" data-name="${esc(name)}"`
+
+error[client_binding_not_closed]: `{{` is not closed in its literal
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p>{{count</p>`;
+  |              ^^ no `}}` after it
+  |
+  = why: the build compiles a `{{ }}` from one literal, and this one has no `}}` after it
+  = help: close it with `}}` in the same literal
+
+error[client_binding_in_tag]: `{{ }}` in a tag, outside an attribute's value
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p {{shown}}>x</p>`;
+  |              ^^^^^^^^^ read as an attribute's name
+  |
+  = why: the browser reads it as an attribute's name
+  = help: put it in a quoted value: `name="{{...}}"`
+
+error[client_binding_unquoted]: `{{ }}` in an unquoted value
+ --> src/notes.ts:2:20
+  |
+1 | export function render() {
+2 |   return `<p title={{t}}>x</p>`;
+  |                    ^^^^^ `title` unquoted
+  |
+  = why: the build reads an attribute's value from its quotes to its quotes; unquoted, the browser ends it at the first space
+  = help: write `title="{{...}}"`
+
+error[client_binding_quote_ends]: an attribute's quote ends inside `{{ }}`
+ --> src/notes.ts:2:27
+  |
+1 | export function render() {
+2 |   return `<p title="{{a ? "x" : "y"}}">z</p>`;
+  |                           ^^^ `title` ends here
+  |
+  = why: the browser ends the value at its closing quote, in the middle of the expression
+  = help: use the other quote inside the expression, or write it as `&quot;`
+
+error[client_binding_attribute_not_closed]: a bound value is not closed in its literal
+ --> src/notes.ts:1:15
+  |
+1 | const p = '<p title="{{t}}' + more + '">x</p>';
+  |               ^^^^^ `title` goes on in another literal
+  |
+  = why: the engine works a bound value out whole from what the build read, and this one goes on in another literal
+  = help: write the whole `title` in one literal
+
+error[client_binding_in_title]: `{{ }}` in <title>
+ --> src/notes.ts:2:18
+  |
+1 | export function render() {
+2 |   return `<title>{{heading}}</title>`;
+  |                  ^^^^^^^^^^^ in <title>
+  |
+  = why: the engine fills the body only, and an arriving page's body only is read
+  = help: set `document.title` from a handler or a function
+
+error[client_binding_breaks_markup]: a `<` inside `{{ }}` starts a tag
+ --> src/notes.ts:2:18
+  |
+1 | export function render() {
+2 |   return `<p>{{a <b}}</p>`;
+  |                  ^^^^ a tag starts here
+  |
+  = why: the browser reads `<` followed by a letter, `/` or `!` in text as markup, so the `{{ }}` it hands the engine is cut there
+  = help: write the comparison with a space after `<`, or as `&lt;`
+
+error[client_binding_not_whole]: a property is shown from one `{{ }}` and something more
+ --> src/notes.ts:2:25
+  |
+1 | export function render() {
+2 |   return `<input value="n: {{n}}">`;
+  |                         ^^^^^^^^ `value` is not one `{{ }}`
+  |
+  = why: the attribute is a property of the element, not text: the engine sets it from one value
+  = help: write `value="{{expression}}"`
+
+error[client_binding_not_one_expression]: `{{ }}` holds more than one expression
+ --> src/notes.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p>{{a); (b}}</p>`;
+  |              ^^^^ not one expression
+  |
+  = why: a `{{ }}` is worked out to one value
+  = help: write one expression; a statement goes in a function of the signals script
+
+error[client_character_reference]: a character reference the build does not decode
+ --> src/notes.ts:2:34
+  |
+1 | export function render() {
+2 |   return `<button onclick="go('a &copy; b')">x</button>`;
+  |                                  ^^^^^^ unknown here
+  |
+  = why: the engine finds a piece by the text the browser decodes; the build decodes `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&nbsp;` and numeric references only
+  = help: write the character itself, or one of those
+
+error[client_backslash]: a backslash in client code inside a string
+ --> src/notes.ts:2:32
+  |
+1 | export function render() {
+2 |   return `<button onclick="go(/\d+/)">x</button>`;
+  |                                ^^ read as an escape
+  |
+  = why: the server's language reads a backslash in a string as an escape and drops it in silence (`\S` is `S`), so the browser would run other code than the page shows
+  = help: write the client code without a backslash (`new RegExp` from a `data-` attribute, a character class), or move it to a file of `assets/`
+
+error[client_mirror_not_bound]: a control sets a signal from its value and does not show it
+ --> src/notes.ts:2:64
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig draft = "";</script><input oninput="draft = this.value">`;
+  |                                                                ^^^^^^^ sets `draft`
+  |
+  = why: the control and the signal must have one owner: when the server's page arrives the engine writes the control from the signal, and a control that shows something else can show one value and send another
+  = help: write `value="{{draft}}"` on this control (`<textarea>{{draft}}</textarea>`, or `checked="{{draft}}"` for `this.checked`)
+
+error[client_mirror_unchecked]: a control that sets a signal is not whole in its literal
+ --> src/notes.ts:1:62
+  |
+1 | const input = '<script type="kissly">sig draft = "";</script><input oninput="draft = this.value"' + rest;
+  |                                                              ^^^^^^ sets `draft`
+  |
+  = why: the build checks that a control that sets a signal from its value shows it, and this control goes on in another literal
+  = help: write the whole control, with `value="{{draft}}"`, in one literal
+
+error[client_sig_not_first]: a `sig` after the script's code, or inside it
+ --> src/notes.ts:3:1
+  |
+2 |   return `<script type="kissly">function f() {}
+3 | sig n = 1;</script>`;
+  | ^^^^^ not in the first values
+  |
+  = why: the engine reads a script's first values with a few lines and no parser, so every `sig` comes first, at the top level, with only space between them
+  = help: move the `sig` to the top of the script; use `let` for a function's own variable
+
+error[client_sig_not_one_name]: a `sig` declares something other than one name
+ --> src/notes.ts:2:33
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig a = 1, b = 2;</script>`;
+  |                                 ^^^^^ one name, one value
+  |
+  = why: a signal is a name and a primitive value
+  = help: write one `sig name = value;` per signal
+
+error[client_sig_without_semicolon]: a `sig` does not end with `;`
+ --> src/notes.ts:2:33
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 1
+  |                                 ^^^^^ `n` has no `;`
+  |
+  = why: the engine finds the end of a first value at its `;`
+  = help: write `sig n = value;`
+
+error[client_sig_declared_twice]: a signal is declared twice in one script
+ --> src/notes.ts:2:48
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 1; sig n = 2;</script>`;
+  |                                                ^^^^^ `n` again
+  |
+  = why: a page has one signal of a name
+  = help: remove one declaration of `n`
+
+error[client_sig_without_value]: a signal has no first value
+ --> src/notes.ts:2:37
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n;</script>`;
+  |                                     ^^ `n` has none
+  |
+  = why: a signal starts with a value the page carries
+  = help: write `sig n = value;`
+
+error[client_sig_encoder_required]: a signal's first value is a server value not written by the encoder
+ --> src/notes.ts:2:44
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig body = ${note.body};</script>`;
+  |                                            ^^^^^^^^^^^^ `body` is not `value(...)`
+  |
+  = why: the engine reads a first value as JSON; only `value()` writes the server's value as JSON a script can hold (a `</script>`, a quote or a line break in the data would end the script, end the string or run as code)
+  = help: write `sig body = ${value(...)};`
+
+error[client_sig_not_a_value]: a signal's first value is neither a literal nor the server's
+ --> src/notes.ts:2:41
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig t = Date.now();</script>`;
+  |                                         ^^^^^^^^^^ `t` is worked out
+  |
+  = why: a first value travels in the page as data and no code is run to make it; a signal holds a boolean, a number or a string
+  = help: write a literal, or the server's value: `sig t = ${value(...)};`, and work the rest out in a function
+
+error[client_sig_not_json]: a signal's first value is not written as JSON
+ --> src/notes.ts:2:41
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig s = 'hi';</script>`;
+  |                                         ^^^^ `s` is not JSON
+  |
+  = why: the engine reads first values with `JSON.parse`: single quotes, a leading `.`, `+`, `_` separators, hex and JavaScript's own escapes are not JSON
+  = help: write the first value of `s` as JSON: `"text"`, `12`, `true`
+
+error[client_sig_reads_signal]: a signal's first value reads a signal
+ --> src/notes.ts:2:52
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig a = 1; sig b = a;</script>`;
+  |                                                    ^^ reads `a`
+  |
+  = why: a `sig` is a value, set once: not a formula, and not a copy taken once in silence
+  = help: show the formula with `{{...}}`, or write a function and show `{{f()}}`; `a` itself is shown with `{{a}}`
+
+error[client_sig_unreadable]: the engine would read these first values otherwise
+ --> src/notes.ts:2:33
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig s = "a" ;</script>`;
+  |                                 ^^^^^ read otherwise by the engine
+  |
+  = why: the engine reads each `sig name = <JSON>;` with a few lines and no parser: a value spread over lines, or space before its `;` after a string, is read otherwise than the build read it
+  = help: write each `sig` on one line, its `;` right after its value
+
+error[client_name_collides]: a name is a signal and a script's top-level name in one file
+ --> src/notes.ts:2:37
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig total = 0;
+  |                                     ^^^^^^^^^ `total` is both
+  |
+  = why: a name in a file means one thing
+  = help: rename `total` in one of them
+
+error[client_script_name_not_function]: a script's variable is read outside its script
+ --> src/notes.ts:2:74
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 1; const limit = 5;</script><p>{{limit}}</p>`;
+  |                                                                          ^^^^^^^ `limit` is no function
+  |
+  = why: handlers and `{{ }}` reach a signals script's functions only; its other top-level names stay inside the script
+  = help: make `limit` a `sig`, or read it through a function
+
+error[client_signal_redeclared]: a signal is declared again in client code
+ --> src/notes.ts:2:73
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 1;</script><button onclick="let n = 2; go(n)">x</button>`;
+  |                                                                         ^^^^^ `n` again
+  |
+  = why: a local of a signal's name would make each use mean one or the other, and the build reads each use of the name as the signal
+  = help: rename the local, such as `nValue`
+
+error[client_script_syntax]: a signals script does not parse
+ --> src/notes.ts:3:1
+  |
+2 |   return `<script type="kissly">sig n = 1;
+3 | function f( {}</script>`;
+  | ^^^^^^^^^^^ not JavaScript here
+  |
+  = why: the build reads a signals script as JavaScript
+  = help: fix the syntax
+
+error[client_handler_syntax]: a handler does not parse
+ --> src/notes.ts:2:28
+  |
+1 | export function render() {
+2 |   return `<button onclick="save(">x</button>`;
+  |                            ^^^^^ in `onclick`
+  |
+  = why: a handler is the body of a function the engine calls with `event`
+  = help: fix the syntax of `onclick`
+
+error[client_binding_syntax]: the expression in `{{ }}` does not parse
+ --> src/notes.ts:2:18
+  |
+1 | export function render() {
+2 |   return `<p>{{a +}}</p>`;
+  |                  ^^^ not JavaScript here
+  |
+  = why: a `{{ }}` holds one JavaScript expression and ends at the first `}}`
+  = help: fix the expression (an object literal ending in `}}` needs a space between the braces)
+
+error[client_code_too_deep]: client code nests too deep
+ --> src/notes.ts:2:268
+  |
+1 | export function render() {
+2 |   return `<p>{{[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[...
+  |                                                                                                                                                                 ^^^ too deep
+  |
+  = why: the build walks client code to a bounded depth, never in part
+  = help: move the inner part to a function of its own
+
+error[client_literals_too_deep]: templates nest too deep
+ --> src/notes.ts:1:59
+  |
+1 | const a = `${`${`${`${`${`${`${`${`${`${`${`${`${`${`${`${`${1}`}`}`}`}`}`}`}`}`}`}`}`}`}`}`}`}`;
+  |                                                           ^ too deep
+  |
+  = why: the build reads templates inside one another's `${}` to a bounded depth
+  = help: build the inner part in a function of its own
+
+error[client_literals_unreadable]: the build cannot read this file's strings
+ --> src/notes.ts:2:11
+  |
+1 | const a = `<p>{{1}}</p>`;
+2 | const b = "unclosed;
+  |           ^^^^^^^^^ reading stopped here
+  |
+  = why: the build reads every string and template of a file that writes the client, and this literal does not end, or has an escape the language refuses
+  = help: fix the literal; the TypeScript compiler says what is wrong with it
+
+error[client_operation_computed]: `operation[...]`: the build cannot tell which operation this sends
+ --> src/notes.ts:2:28
+  |
+1 | export function render() {
+2 |   return `<button onclick="operation[name](null, {})">x</button>`;
+  |                            ^^^^^^^^^^^^^^^ computed
+  |
+  = why: the build checks each operation a page calls against the server's
+  = help: call it by name: `operation.save_note(id, data)`
+
+error[client_operation_unknown]: the server has no operation of this name
+ --> src/notes.ts:2:38
+  |
+1 | export function render() {
+2 |   return `<button onclick="operation.save_nte(null, {})">x</button>`;
+  |                                      ^^^^^^^^ `save_nte` is not an operation
+  |
+  = why: a page calls the operations the handlers route; their `[route]` annotations name them
+  = help: check `save_nte` against the handlers' `[route]` annotations
+
+error[client_operation_in_binding]: an operation called inside `{{ }}`
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<p>{{operation.save_note(null, {})}}</p>`;
+  |                ^^^^^^^^^^^^^^^^^^^ sent at every redraw
+  |
+  = why: a `{{ }}` is worked out again whenever any signal changes
+  = help: call it from a handler, or a function a handler calls
+
+error[client_document_write]: `document.write` in client code
+ --> src/notes.ts:2:28
+  |
+1 | export function render() {
+2 |   return `<button onclick="document.write('x')">x</button>`;
+  |                            ^^^^^^^^^^^^^^ replaces the page
+  |
+  = why: the engine keeps a page's state in its elements and signals; writing the document replaces it
+  = help: change the page through a signal and `{{ }}`, or an element's properties
+
+error[client_document_current_script]: `document.currentScript` in client code
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<p>{{document.currentScript.id}}</p>`;
+  |                ^^^^^^^^^^^^^^^^^^^^^^ never the page's script
+  |
+  = why: the engine runs a page's compiled code from its own file, so the script that runs is never the page's
+  = help: give the code what it needs through a `sig` or a `data-` attribute
+
+error[client_with]: `with` in client code
+ --> src/notes.ts:2:28
+  |
+1 | export function render() {
+2 |   return `<button onclick="with (o) { go(x); }">x</button>`;
+  |                            ^^^^ names the build cannot read
+  |
+  = why: inside `with` a name may be the object's property or a signal, and the build cannot tell which
+  = help: name the object: `o.x` for `with (o) x`
+
+error[client_same_text_two_ways]: the same text compiled two ways
+ --> src/orders.ts:2:14
+  |
+1 | export function render() {
+2 |   return `<p>{{label}}</p>`;
+  |              ^^^^^^^^^ `label` is another kind of name here
+ --> src/notes.ts:2:65
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig label = "Notes";</script><p>{{label}}</p>`;
+  |                                                                 ^^^^^^^^^ here it is another
+  |
+  = why: the engine finds a piece's function by its text: in one file this name is a signal or a script's function, in the other something else, so one text would need two functions
+  = help: rename `label` in one of the two files, or make it the same kind of name in both
+
+error[client_signal_sent_by_read]: a read's render sends a signal the browser's code assigns
+ --> src/notes.ts:5:33
+  |
+4 | export function render(ctx: RenderContext) {
+5 |   return [html(page), signals({ draft: ctx.prefetched.note.body })];
+  |                                 ^^^^^^ `draft` is the browser's
+  |
+  = why: a read's answer arrives again on its own (a live page, a newer read), and it would write over what the visitor's code set
+  = help: send `draft` from a write's render, or show the server's value through `{{ }}` of a signal of its own
+
+error[client_js_code_not_literal]: the code of `js(code, values)` is not written out
+ --> src/notes.ts:1:21
+  |
+1 | export const go = js(code, { url });
+  |                     ^^^^^ not fixed text
+  |
+  = why: the build compiles the code of every `js` a render returns; a server value goes in `values`
+  = help: write the code as one string literal: `js("location.assign(url)", { url })`
+
+error[client_js_values_not_object]: the values of `js(code, values)` are not an object written in place
+ --> src/notes.ts:1:44
+  |
+1 | export const go = js("location.assign(url)", values);
+  |                                            ^^^^^^^^ not `{ name, ... }`
+  |
+  = why: the build compiles the code with the names of the values as its parameters
+  = help: write the values in place, with bare names for keys: `{ url }` or `{ url: next }`
+
+error[client_js_code_syntax]: the code of `js(code, values)` does not parse
+ --> src/notes.ts:1:23
+  |
+1 | export const go = js("location.assign(", { url });
+  |                       ^^^^^^^^ not JavaScript here
+  |
+  = why: the build compiles the code as the body of a function of the values
+  = help: fix the syntax
+
+error[client_js_code_two_ways]: the same code of `js` with other values
+ --> src/notes.ts:2:22
+  |
+1 | export const a = js("go(a)", { a });
+2 | export const b = js("go(a)", { a, b });
+  |                      ^^^^^ other names here
+ --> src/notes.ts:1:22
+  |
+1 | export const a = js("go(a)", { a });
+  |                      ^^^^^ first with these
+  |
+  = why: the engine finds a code's function by its text, and its values' names are its parameters
+  = help: give both the same names, or write the two codes apart
+
+error[client_declared_twice]: a name is declared twice in one scope
+ --> src/notes.ts:2:47
+  |
+1 | export function render() {
+2 |   return `<button onclick="let total = 1; let total = 2; go(total)">x</button>`;
+  |                                               ^^^^^ `total` again
+  |
+  = why: the client file is one JavaScript module, and a browser refuses a module that declares a name twice with `let`, `const`, `class` or a block's function, or twice as a parameter: no page would run any of its code
+  = help: rename one of the two, or assign the first (`total = ...`) instead of declaring it again; a handler's code is the body of a function of `$ks`, `$kf`, `operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`
+
+error[client_await_not_async]: `await` outside an async function
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<p>{{await count()}}</p>`;
+  |                ^^^^^ not in an async function
+  |
+  = why: the client file is one JavaScript module, where `await` is only an operator of an async function and a browser refuses the module otherwise: no page would run any of its code. A handler is an async function; a `{{ }}`, the top of a signals script and the code of `js` are not: they run to their end at once
+  = help: await in a handler, or in an `async function` of the signals script that a handler calls: `async function save() { await operation.save_note(id, data); }`

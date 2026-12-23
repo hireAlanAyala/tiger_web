@@ -54,6 +54,15 @@ comptime {
     _ = @import("annotation_sql.zig");
     _ = @import("annotation_binding.zig");
     _ = @import("annotation_binding_test.zig");
+    _ = @import("tree_sitter.zig");
+    _ = @import("client_html.zig");
+    _ = @import("client_literals.zig");
+    _ = @import("client_js.zig");
+    _ = @import("client_markup.zig");
+    _ = @import("client_build.zig");
+    _ = @import("client_build_test.zig");
+    _ = @import("client_build_cases_test.zig");
+    _ = @import("annotation_client.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("framework/supervisor.zig");
@@ -240,6 +249,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_binding.zig",
     "src/project_tests_build_digest.zig",
     "src/project_tests_query_param.zig",
+    "src/project_tests_client.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

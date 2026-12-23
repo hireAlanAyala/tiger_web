@@ -75,14 +75,7 @@ pub const LiteralError = error{
 };
 
 /// The literal whose opening quote is at `content[start]`, read no
-/// further than `end`, its value decoded into `buffer`. TypeScript and
-/// JavaScript, which are modules and so strict: `\n`, `\t`, `\r`, `\b`,
-/// `\f`, `\v`, `\0` (not before a digit), `\xHH`, `\uHHHH`, `\u{H...}`,
-/// a line continuation (a backslash before a line break: nothing), and
-/// a backslash before any other character is that character. A
-/// template's line break is a line feed, whichever it is in the file.
-/// UTF-16 surrogates written as two escapes are joined; one alone is
-/// U+FFFD, as the SDK's encoder writes it.
+/// further than `end`, its value decoded into `buffer` (`part_decode`).
 pub fn literal_read(
     content: []const u8,
     start: usize,
@@ -95,16 +88,58 @@ pub fn literal_read(
     const quote = content[start];
     if (quote != '"' and quote != '\'' and quote != '`') return error.NotLiteral;
 
-    var decoder: Decoder = .{ .buffer = buffer };
-    var pos = start + 1;
+    const part = try part_decode(content, start + 1, end, quote, buffer, null);
+    if (part.substitution) return error.Substitution;
+    assert(content[part.stop] == quote);
+    return .{
+        .span = .{ .start = @intCast(start), .end = @intCast(part.stop + 1) },
+        .text = buffer[0..part.len],
+    };
+}
+
+/// A part of a literal, decoded: `len` bytes of value, and where it
+/// stopped: at the closing quote, or at the `$` of a template's `${`
+/// (`substitution`).
+pub const Part = struct {
+    len: usize,
+    stop: usize,
+    substitution: bool,
+};
+
+/// The part of a literal from `content[start]` (past its opening quote,
+/// or past the `}` of a template's hole) to its closing `quote` or a
+/// template's `${`, read no further than `end`, decoded into `buffer`
+/// as the language reads it. TypeScript and JavaScript, which are
+/// modules and so strict: `\n`, `\t`, `\r`, `\b`, `\f`, `\v`, `\0` (not
+/// before a digit), `\xHH`, `\uHHHH`, `\u{H...}`, a line continuation (a
+/// backslash before a line break: nothing), and a backslash before any
+/// other character is that character. A template's line break is a
+/// line feed, whichever it is in the file. UTF-16 surrogates written as
+/// two escapes are joined; one alone is U+FFFD, as the SDK's encoder
+/// writes it. With `offsets`, each byte of the value gets the offset in
+/// `content` of the character or escape it was decoded from: the one
+/// reader of a literal for the SQL checks and the client's build alike.
+pub fn part_decode(
+    content: []const u8,
+    start: usize,
+    end: usize,
+    quote: u8,
+    buffer: []u8,
+    offsets: ?[]u32,
+) LiteralError!Part {
+    assert(start <= end);
+    assert(end <= content.len);
+    assert(quote == '"' or quote == '\'' or quote == '`');
+    if (offsets) |given| assert(given.len >= buffer.len);
+
+    var decoder: Decoder = .{ .buffer = buffer, .offsets = offsets };
+    var pos = start;
     while (pos < end) {
         const char = content[pos];
+        decoder.source = @intCast(pos);
         if (char == quote) {
             try decoder.surrogate_flush();
-            return .{
-                .span = .{ .start = @intCast(start), .end = @intCast(pos + 1) },
-                .text = buffer[0..decoder.len],
-            };
+            return .{ .len = decoder.len, .stop = pos, .substitution = false };
         }
         if (char == '\\') {
             pos = try decoder.escape(content[0..end], pos + 1);
@@ -114,7 +149,8 @@ pub fn literal_read(
             try decoder.unit('\n');
             pos += if (char == '\r' and pos + 1 < end and content[pos + 1] == '\n') 2 else 1;
         } else if (quote == '`' and char == '$' and pos + 1 < end and content[pos + 1] == '{') {
-            return error.Substitution;
+            try decoder.surrogate_flush();
+            return .{ .len = decoder.len, .stop = pos, .substitution = true };
         } else {
             pos = try decoder.source_character(content[0..end], pos);
         }
@@ -122,25 +158,31 @@ pub fn literal_read(
     return error.Unclosed;
 }
 
-/// The value of a literal as it is decoded: UTF-8 in `buffer`, and a
-/// high surrogate written as an escape, waiting for its low one.
+/// The value of a literal as it is decoded: UTF-8 in `buffer`, the
+/// offset in the file each byte came from in `offsets` when given, and
+/// a high surrogate written as an escape, waiting for its low one.
 const Decoder = struct {
-    buffer: *[text_max]u8,
+    buffer: []u8,
+    offsets: ?[]u32,
     len: usize = 0,
+    /// The offset of the character or escape being decoded.
+    source: u32 = 0,
     high: ?u16 = null,
+    high_source: u32 = 0,
 
-    fn bytes(decoder: *Decoder, value: []const u8) LiteralError!void {
-        if (decoder.len + value.len > text_max) return error.TooLong;
+    fn bytes(decoder: *Decoder, value: []const u8, source: u32) LiteralError!void {
+        if (decoder.len + value.len > decoder.buffer.len) return error.TooLong;
         stdx.copy_disjoint(.exact, u8, decoder.buffer[decoder.len..][0..value.len], value);
+        if (decoder.offsets) |offsets| @memset(offsets[decoder.len..][0..value.len], source);
         decoder.len += value.len;
     }
 
-    fn code_point(decoder: *Decoder, point: u21) LiteralError!void {
+    fn code_point(decoder: *Decoder, point: u21, source: u32) LiteralError!void {
         assert(point <= 0x10FFFF);
         assert(point < 0xD800 or point > 0xDFFF);
         var encoded: [4]u8 = undefined;
         const length = std.unicode.utf8Encode(point, &encoded) catch unreachable;
-        try decoder.bytes(encoded[0..length]);
+        try decoder.bytes(encoded[0..length], source);
     }
 
     /// One UTF-16 code unit of the string, or a code point past them.
@@ -150,16 +192,17 @@ const Decoder = struct {
             if (point >= 0xDC00 and point <= 0xDFFF) {
                 decoder.high = null;
                 const joined: u21 = 0x10000 + ((@as(u21, high) - 0xD800) << 10) + (point - 0xDC00);
-                return decoder.code_point(joined);
+                return decoder.code_point(joined, decoder.high_source);
             }
             try decoder.surrogate_flush();
         }
         if (point >= 0xD800 and point <= 0xDBFF) {
             decoder.high = @intCast(point);
+            decoder.high_source = decoder.source;
         } else if (point >= 0xDC00 and point <= 0xDFFF) {
-            try decoder.code_point(std.unicode.replacement_character);
+            try decoder.code_point(std.unicode.replacement_character, decoder.source);
         } else {
-            try decoder.code_point(point);
+            try decoder.code_point(point, decoder.source);
         }
     }
 
@@ -167,7 +210,7 @@ const Decoder = struct {
     fn surrogate_flush(decoder: *Decoder) LiteralError!void {
         if (decoder.high == null) return;
         decoder.high = null;
-        try decoder.code_point(std.unicode.replacement_character);
+        try decoder.code_point(std.unicode.replacement_character, decoder.high_source);
     }
 
     /// The character of the file at `pos`, as it is; past it.

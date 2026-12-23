@@ -90,6 +90,7 @@ const Binding = annotation_binding.Binding;
 // What the build says of a project it refuses: one diagnostic per
 // mistake, written once at the end (`build_diagnostic.zig`).
 const diagnostic = @import("build_diagnostic.zig");
+const annotation_client = @import("annotation_client.zig");
 pub const Diagnostics = diagnostic.List;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Kind = diagnostic.Kind;
@@ -1877,6 +1878,10 @@ pub const ScanOptions = struct {
     /// (`src/app.zig`). Null: the framework's default, and nothing is
     /// written for it. The caller has checked it is in the range.
     body_max: ?u32 = null,
+    /// The client's checks, and the copy of the handlers that runs
+    /// (`annotation_client.zig`): `tiger-web build` and `dev` give it.
+    /// Null: neither, as for the repository's own scans.
+    client: ?annotation_client.Options = null,
 };
 
 pub fn main() !void {
@@ -2389,6 +2394,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if (project_zig_path != null) {
         body_max_check(&diagnostics, annotations.items, opts.body_max);
     }
+    const client: ?annotation_client.Result = if (opts.client) |client_options|
+        try annotation_client.check(
+            allocator,
+            &diagnostics,
+            annotations.items,
+            files.items,
+            client_options,
+        )
+    else
+        null;
 
     // Summary: every diagnostic, once, sorted.
     const stdout = std.io.getStdOut().writer();
@@ -2449,6 +2464,22 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
         try diagnostics_report(stderr, files.items, &diagnostics, 0);
 
+        // The copy first: the manifest names it only once it is there.
+        var run_dir: ?[]const u8 = null;
+        if (client) |result| {
+            const client_options = opts.client.?;
+            annotation_client.write(
+                allocator,
+                scan_dir,
+                files.items,
+                result,
+                client_options,
+            ) catch |err| switch (err) {
+                error.ScanDirectoryRefused => std.process.exit(1),
+                else => return err,
+            };
+            if (result.output.active) run_dir = client_options.run_dir;
+        }
         try generated_write(
             allocator,
             out_path,
@@ -2459,6 +2490,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             statuses.items,
             op_statuses.items,
             opts.body_max,
+            run_dir,
         );
         try stdout.print("Project: {s}\n", .{out_path});
         try stdout.print("Manifest: {s}\n", .{manifest_path.?});
@@ -4932,6 +4964,7 @@ fn generated_write(
     statuses: []const []const u8,
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
+    run_dir: ?[]const u8,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -4947,7 +4980,11 @@ fn generated_write(
         body_max,
         out_dir,
     );
-    const manifest = try manifest_text(arena, annotations, targets, op_statuses, body_max);
+    const manifest = try annotation_client.manifest_run_add(
+        arena,
+        try manifest_text(arena, annotations, targets, op_statuses, body_max),
+        run_dir,
+    );
     const digest = build_digest(project_text, manifest);
 
     var project_file = std.ArrayList(u8).init(arena);

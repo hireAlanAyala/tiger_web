@@ -1,0 +1,491 @@
+//! The examples of the client's kinds (`build_diagnostic_client.zig`),
+//! for `build_diagnostic_examples.zig`: a handler file with a page that
+//! has the mistake in it. Each is also built, by the build itself, in
+//! `client_build_test.zig`, which checks that the build refuses it with
+//! its kind at its place: an example is never only words.
+
+const examples = @import("build_diagnostic_examples.zig");
+const diagnostic = @import("build_diagnostic.zig");
+
+const Example = examples.Example;
+const Kind = diagnostic.Kind;
+
+const ts = "src/notes.ts";
+
+/// What a client example's file is built beside when it holds no piece
+/// of its own: a page that writes the client, so that the project does.
+pub const beside: diagnostic.File = .{
+    .path = "src/page.ts",
+    .content = "export const shown = `<p>{{1}}</p>`;\n",
+};
+
+/// The operations the examples' pages may call.
+pub const operations = [_][]const u8{"save_note"};
+
+fn page(comptime markup: []const u8) []const u8 {
+    return "export function render() {\n  return `" ++ markup ++ "`;\n}\n";
+}
+
+fn script(comptime code: []const u8) []const u8 {
+    return page("<script type=\"kissly\">" ++ code ++ "</script>");
+}
+
+pub fn example_place(kind: Kind) ?Example {
+    return switch (kind) {
+        .client_tagged_template => .{
+            .path = ts,
+            .source = "export const page = html`<button onclick=\"save()\">Save</button>`;\n",
+            .at = "<button",
+        },
+        .client_handler_outside_markup => .{
+            .path = ts,
+            .source = "const extra = ' onclick=\"save()\"';\n",
+            .at = "onclick=\"",
+            .name = "onclick",
+        },
+        .client_literal_starts_in_tag => .{
+            .path = ts,
+            .source = "const rest = ' onclick=\"save()\">Save</button>';\n",
+            .at = "onclick=\"",
+        },
+        .client_literal_ends_in_tag => .{
+            .path = ts,
+            .source = "const open = '<button class=\"save\" ' + more;\n",
+            .at = " '",
+            .after = "\"save\"",
+            .name = "between attributes",
+        },
+        .client_literal_ends_open => .{
+            .path = ts,
+            .source = "const open = '<p title=\"' + esc(title) + '\">x</p>';\n",
+            .at = "\"' +",
+            .name = "in a \"...\" value",
+        },
+        .client_text_lt_starts_tag => .{
+            .path = ts,
+            .source = "const less = \"a <\";\nexport const shown = `${less} b`;\n",
+            .at = "<\";",
+            .name = "ends right after `<`",
+        },
+        .client_nested_literal_changes_context => .{
+            .path = ts,
+            .source = page("<p>${ok ? `<b title=\"` : \"\"}x</p>"),
+            .at = "<b title",
+            .name = "in a \"...\" value",
+        },
+        .client_hole_in_script_attribute => .{
+            .path = ts,
+            .source = page("<script src=\"${url}\"></script>"),
+            .at = "${url}",
+        },
+        .client_hole_unquoted => .{
+            .path = ts,
+            .source = page("<input value=${draft}>"),
+            .at = "${draft}",
+        },
+        .client_hole_in_tag => .{
+            .path = ts,
+            .source = page("<p ${attributes}>x</p>"),
+            .at = "${attributes}",
+            .name = "between attributes",
+        },
+        .client_hole_in_comment => .{
+            .path = ts,
+            .source = page("<!-- ${note} -->"),
+            .at = "${note}",
+            .name = "in a comment",
+        },
+        .client_marker_comment => .{
+            .path = ts,
+            .source = page("<p><!--k:1-->x</p>"),
+            .at = "<!--k:",
+        },
+        .client_raw_text_in_foreign => .{
+            .path = ts,
+            .source = page("<svg><style><b onclick=\"go()\">x</b></style></svg>"),
+            .at = "<style>",
+            .name = "svg",
+        },
+        .client_live_in_noscript => .{
+            .path = ts,
+            .source = page("<noscript><button onclick=\"go()\">x</button></noscript>"),
+            .at = "<button",
+        },
+        .client_noscript_read_two_ways => .{
+            .path = ts,
+            .source = page("<noscript><p title=\"x</noscript>"),
+            .at = "<p title",
+        },
+        .client_framework_attribute => .{
+            .path = ts,
+            .source = page("<p data-k-a-1>x</p>"),
+            .at = "data-k-a-1",
+            .name = "data-k-a-1",
+        },
+        .client_script_type_encoded => .{
+            .path = ts,
+            .source = page("<script type=\"&#107;issly\">sig n = 1;</script>"),
+            .at = "&#107;",
+        },
+        .client_answer_script => .{
+            .path = ts,
+            .source = page("<script type=\"kissly-answer\">x</script>"),
+            .at = "<script",
+        },
+        .client_engine_script => .{
+            .path = ts,
+            .source = page("<head><script src=\"/kissly-1f.js\"></script></head>"),
+            .at = "<script",
+        },
+        .client_failure_element => .{
+            .path = ts,
+            .source = page("<div id=\"kissly-failure\" onclick=\"go()\"></div>"),
+            .at = "onclick",
+        },
+        .client_inline_script => .{
+            .path = ts,
+            .source = page("<script>start()</script>"),
+            .at = "<script>",
+        },
+        .client_sig_in_plain_script => .{
+            .path = ts,
+            .source = page("<script>sig n = 1;</script>"),
+            .at = "<script>",
+        },
+        .client_script_not_closed => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig n = 1;"),
+            .at = "<script",
+        },
+        else => null,
+    };
+}
+
+pub fn example_piece(kind: Kind) ?Example {
+    return switch (kind) {
+        .client_attribute_duplicate => .{
+            .path = ts,
+            .source = page("<button onclick=\"a()\" onclick=\"b()\">x</button>"),
+            .at = "onclick",
+            .name = "onclick",
+        },
+        .client_handler_unquoted => .{
+            .path = ts,
+            .source = page("<button onclick=go()>x</button>"),
+            .at = "onclick",
+            .name = "onclick",
+        },
+        .client_handler_not_closed => .{
+            .path = ts,
+            .source = "const button = '<button onclick=\"save(' + id + ')\">Save</button>';\n",
+            .at = "onclick",
+            .name = "onclick",
+        },
+        .client_hole_in_handler => .{
+            .path = ts,
+            .source = page("<button onclick=\"save(${id})\">x</button>"),
+            .at = "${id}",
+            .name = "onclick",
+        },
+        .client_hole_in_binding => .{
+            .path = ts,
+            .source = page("<p>{{count + ${base}}}</p>"),
+            .at = "${base}",
+        },
+        .client_hole_in_script => .{
+            .path = ts,
+            .source = script("sig n = 1;\nfunction f() { return ${limit}; }"),
+            .at = "${limit}",
+        },
+        .client_hole_beside_binding => .{
+            .path = ts,
+            .source = page("<p title=\"{{greeting}} ${who}\">x</p>"),
+            .at = "${who}",
+        },
+        .client_binding_not_closed => .{
+            .path = ts,
+            .source = page("<p>{{count</p>"),
+            .at = "{{",
+        },
+        .client_binding_in_tag => .{
+            .path = ts,
+            .source = page("<p {{shown}}>x</p>"),
+            .at = "{{shown}}",
+        },
+        .client_binding_unquoted => .{
+            .path = ts,
+            .source = page("<p title={{t}}>x</p>"),
+            .at = "{{t}}",
+            .name = "title",
+        },
+        .client_binding_quote_ends => .{
+            .path = ts,
+            .source = page("<p title=\"{{a ? \"x\" : \"y\"}}\">z</p>"),
+            .at = "\"x\"",
+            .name = "title",
+        },
+        .client_binding_attribute_not_closed => .{
+            .path = ts,
+            .source = "const p = '<p title=\"{{t}}' + more + '\">x</p>';\n",
+            .at = "title",
+            .name = "title",
+        },
+        .client_binding_in_title => .{
+            .path = ts,
+            .source = page("<title>{{heading}}</title>"),
+            .at = "{{heading}}",
+        },
+        .client_binding_breaks_markup => .{
+            .path = ts,
+            .source = page("<p>{{a <b}}</p>"),
+            .at = "<b}}",
+        },
+        .client_binding_not_whole => .{
+            .path = ts,
+            .source = page("<input value=\"n: {{n}}\">"),
+            .at = "n: {{n}}",
+            .name = "value",
+        },
+        .client_binding_not_one_expression => .{
+            .path = ts,
+            .source = page("<p>{{a); (b}}</p>"),
+            .at = "{{a)",
+        },
+        .client_character_reference => .{
+            .path = ts,
+            .source = page("<button onclick=\"go('a &copy; b')\">x</button>"),
+            .at = "&copy;",
+        },
+        .client_backslash => .{
+            .path = ts,
+            .source = page("<button onclick=\"go(/\\d+/)\">x</button>"),
+            .at = "\\d",
+        },
+        .client_mirror_not_bound => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig draft = \"\";</script>" ++
+                "<input oninput=\"draft = this.value\">"),
+            .at = "oninput",
+            .name = "draft",
+        },
+        .client_mirror_unchecked => .{
+            .path = ts,
+            .source = "const input = '<script type=\"kissly\">sig draft = \"\";</script>" ++
+                "<input oninput=\"draft = this.value\"' + rest;\n",
+            .at = "<input",
+            .name = "draft",
+        },
+        else => null,
+    };
+}
+
+pub fn example_script(kind: Kind) ?Example {
+    return switch (kind) {
+        .client_sig_not_first => .{
+            .path = ts,
+            .source = script("function f() {}\nsig n = 1;"),
+            .at = "sig n",
+        },
+        .client_sig_not_one_name => .{
+            .path = ts,
+            .source = script("sig a = 1, b = 2;"),
+            .at = "sig a",
+        },
+        .client_sig_without_semicolon => .{
+            .path = ts,
+            .source = script("sig n = 1\nfunction f() {}"),
+            .at = "sig n",
+            .name = "n",
+        },
+        .client_sig_declared_twice => .{
+            .path = ts,
+            .source = script("sig n = 1; sig n = 2;"),
+            .at = "n = 2",
+            .name = "n",
+        },
+        .client_sig_without_value => .{
+            .path = ts,
+            .source = script("sig n;"),
+            .at = "n;",
+            .name = "n",
+        },
+        .client_sig_encoder_required => .{
+            .path = ts,
+            .source = script("sig body = ${note.body};"),
+            .at = "${note.body}",
+            .name = "body",
+        },
+        .client_sig_not_a_value => .{
+            .path = ts,
+            .source = script("sig t = Date.now();"),
+            .at = "Date.now()",
+            .name = "t",
+        },
+        .client_sig_not_json => .{
+            .path = ts,
+            .source = script("sig s = 'hi';"),
+            .at = "'hi'",
+            .name = "s",
+        },
+        .client_sig_reads_signal => .{
+            .path = ts,
+            .source = script("sig a = 1; sig b = a;"),
+            .at = "a;",
+            .after = "b = ",
+            .name = "a",
+        },
+        .client_sig_unreadable => .{
+            .path = ts,
+            .source = script("sig s = \"a\" ;"),
+            .at = "sig s",
+        },
+        .client_name_collides => .{
+            .path = ts,
+            .source = script("sig total = 0;\nfunction total() { return 1; }"),
+            .at = "total = 0",
+            .name = "total",
+        },
+        .client_script_name_not_function => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig n = 1; const limit = 5;</script>" ++
+                "<p>{{limit}}</p>"),
+            .at = "limit}}",
+            .name = "limit",
+        },
+        .client_signal_redeclared => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig n = 1;</script>" ++
+                "<button onclick=\"let n = 2; go(n)\">x</button>"),
+            .at = "n = 2",
+            .name = "n",
+        },
+        .client_script_syntax => .{
+            .path = ts,
+            .source = script("sig n = 1;\nfunction f( {}"),
+            .at = "function f(",
+        },
+        .client_handler_syntax => .{
+            .path = ts,
+            .source = page("<button onclick=\"save(\">x</button>"),
+            .at = "save(",
+            .name = "onclick",
+        },
+        .client_binding_syntax => .{
+            .path = ts,
+            .source = page("<p>{{a +}}</p>"),
+            .at = "+}}",
+        },
+        .client_code_too_deep => .{
+            .path = ts,
+            .source = page("<p>{{" ++ "[" ** 300 ++ "]" ** 300 ++ "}}</p>"),
+            .at = "[",
+            .after = "{{" ++ "[" ** 252,
+        },
+        .client_literals_too_deep => .{
+            .path = ts,
+            .source = "const a = " ++ "`${" ** 17 ++ "1" ++ "}`" ** 17 ++ ";\n",
+            .at = "`",
+            .after = "`${" ** 16,
+        },
+        .client_literals_unreadable => .{
+            .path = ts,
+            .source = "const a = `<p>{{1}}</p>`;\nconst b = \"unclosed;\n",
+            .at = "\"unclosed",
+        },
+        else => null,
+    };
+}
+
+pub fn example_code(kind: Kind) ?Example {
+    return switch (kind) {
+        .client_operation_computed => .{
+            .path = ts,
+            .source = page("<button onclick=\"operation[name](null, {})\">x</button>"),
+            .at = "operation[name]",
+        },
+        .client_operation_unknown => .{
+            .path = ts,
+            .source = page("<button onclick=\"operation.save_nte(null, {})\">x</button>"),
+            .at = "save_nte",
+            .name = "save_nte",
+        },
+        .client_operation_in_binding => .{
+            .path = ts,
+            .source = page("<p>{{operation.save_note(null, {})}}</p>"),
+            .at = "operation.save_note",
+        },
+        .client_document_write => .{
+            .path = ts,
+            .source = page("<button onclick=\"document.write('x')\">x</button>"),
+            .at = "document.write",
+        },
+        .client_document_current_script => .{
+            .path = ts,
+            .source = page("<p>{{document.currentScript.id}}</p>"),
+            .at = "document.currentScript",
+        },
+        .client_with => .{
+            .path = ts,
+            .source = page("<button onclick=\"with (o) { go(x); }\">x</button>"),
+            .at = "with",
+        },
+        .client_same_text_two_ways => .{
+            .path = "src/orders.ts",
+            .source = page("<p>{{label}}</p>"),
+            .at = "{{label}}",
+            .name = "label",
+            .related = .{
+                .path = ts,
+                .source = page("<script type=\"kissly\">sig label = \"Notes\";</script>" ++
+                    "<p>{{label}}</p>"),
+                .at = "{{label}}",
+            },
+        },
+        .client_signal_sent_by_read => .{
+            .path = ts,
+            .source = "const page = `<script type=\"kissly\">sig draft = \"\";</script>" ++
+                "<input value=\"{{draft}}\" oninput=\"draft = this.value\">`;\n\n" ++
+                "// [render] .get_note\nexport function render(ctx: RenderContext) {\n" ++
+                "  return [html(page), signals({ draft: ctx.prefetched.note.body })];\n}\n",
+            .at = "draft:",
+            .name = "draft",
+        },
+        .client_js_code_not_literal => .{
+            .path = ts,
+            .source = "export const go = js(code, { url });\n",
+            .at = "(code",
+        },
+        .client_js_values_not_object => .{
+            .path = ts,
+            .source = "export const go = js(\"location.assign(url)\", values);\n",
+            .at = ", values",
+        },
+        .client_js_code_syntax => .{
+            .path = ts,
+            .source = "export const go = js(\"location.assign(\", { url });\n",
+            .at = "location",
+        },
+        .client_js_code_two_ways => .{
+            .path = ts,
+            .source = "export const a = js(\"go(a)\", { a });\n" ++
+                "export const b = js(\"go(a)\", { a, b });\n",
+            .at = "go(a)",
+            .after = "const b",
+            .related = .{ .at = "go(a)" },
+        },
+        .client_declared_twice => .{
+            .path = ts,
+            .source = page("<button onclick=\"let total = 1; let total = 2; go(total)\">" ++
+                "x</button>"),
+            .at = "total",
+            .after = "= 1; let ",
+            .name = "total",
+        },
+        .client_await_not_async => .{
+            .path = ts,
+            .source = page("<p>{{await count()}}</p>"),
+            .at = "await",
+        },
+        else => null,
+    };
+}

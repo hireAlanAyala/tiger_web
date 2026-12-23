@@ -20,8 +20,10 @@ pub fn raw(buf: []u8, s: []const u8) usize {
 pub const escaped_growth_max = 6;
 
 /// Escape text for HTML: for an element's text and for an attribute's
-/// value in either quote. The same five characters as the SDK's `esc`
-/// (`packages/ts/src/types.ts`).
+/// value in either quote. The five characters the SDK's `esc`
+/// (`packages/ts/src/types.ts`) escapes beside `{` and `}`, which it
+/// escapes for the client's `{{ }}` (client-light-state.md); a Zig
+/// handler writes no client syntax.
 pub fn escaped(buf: []u8, s: []const u8) usize {
     var pos: usize = 0;
     for (s) |c| {

@@ -37,6 +37,7 @@ const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
+const client = @import("build_diagnostic_client.zig");
 
 /// The most errors a list keeps. Past it the build counts the rest and
 /// says how many it did not show: a developer fixes the first ones and
@@ -689,6 +690,86 @@ pub const Kind = enum(u8) {
     sql_not_literal,
     sql_too_long,
     write_replace,
+    // A page's client pieces: where a literal is and what it holds.
+    client_tagged_template,
+    client_handler_outside_markup,
+    client_literal_starts_in_tag,
+    client_literal_ends_in_tag,
+    client_literal_ends_open,
+    client_text_lt_starts_tag,
+    client_nested_literal_changes_context,
+    client_hole_in_script_attribute,
+    client_hole_unquoted,
+    client_hole_in_tag,
+    client_hole_in_comment,
+    client_marker_comment,
+    client_raw_text_in_foreign,
+    client_live_in_noscript,
+    client_noscript_read_two_ways,
+    client_framework_attribute,
+    client_script_type_encoded,
+    client_answer_script,
+    client_engine_script,
+    client_failure_element,
+    client_inline_script,
+    client_sig_in_plain_script,
+    client_script_not_closed,
+    // A handler attribute and a `{{ }}`.
+    client_attribute_duplicate,
+    client_handler_unquoted,
+    client_handler_not_closed,
+    client_hole_in_handler,
+    client_hole_in_binding,
+    client_hole_in_script,
+    client_hole_beside_binding,
+    client_binding_not_closed,
+    client_binding_in_tag,
+    client_binding_unquoted,
+    client_binding_quote_ends,
+    client_binding_attribute_not_closed,
+    client_binding_in_title,
+    client_binding_breaks_markup,
+    client_binding_not_whole,
+    client_binding_not_one_expression,
+    client_character_reference,
+    client_backslash,
+    client_mirror_not_bound,
+    client_mirror_unchecked,
+    // A signals script.
+    client_sig_not_first,
+    client_sig_not_one_name,
+    client_sig_without_semicolon,
+    client_sig_declared_twice,
+    client_sig_without_value,
+    client_sig_encoder_required,
+    client_sig_not_a_value,
+    client_sig_not_json,
+    client_sig_reads_signal,
+    client_sig_unreadable,
+    client_name_collides,
+    client_script_name_not_function,
+    client_signal_redeclared,
+    client_script_syntax,
+    client_handler_syntax,
+    client_binding_syntax,
+    client_code_too_deep,
+    client_literals_too_deep,
+    client_literals_unreadable,
+    // What client code calls and names; `js(code, values)`.
+    client_operation_computed,
+    client_operation_unknown,
+    client_operation_in_binding,
+    client_document_write,
+    client_document_current_script,
+    client_with,
+    client_same_text_two_ways,
+    client_signal_sent_by_read,
+    client_js_code_not_literal,
+    client_js_values_not_object,
+    client_js_code_syntax,
+    client_js_code_two_ways,
+    client_declared_twice,
+    client_await_not_async,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -702,9 +783,10 @@ pub fn text_of(kind: Kind) Text {
 const texts: [kinds_count]Text = texts: {
     @setEvalBranchQuota(10_000_000);
     const groups = .{
-        texts_annotation, texts_route,        texts_live,       texts_phases,
-        texts_worker,     texts_cron,         texts_status,     texts_names,
-        texts_sdk,        texts_worker_reads, texts_phase_code, texts_sql,
+        texts_annotation,   texts_route,         texts_live,           texts_phases,
+        texts_worker,       texts_cron,          texts_status,         texts_names,
+        texts_sdk,          texts_worker_reads,  texts_phase_code,     texts_sql,
+        client.texts_place, client.texts_pieces, client.texts_scripts, client.texts_code,
     };
     var found: [kinds_count]?Text = .{null} ** kinds_count;
     for (groups) |group| {

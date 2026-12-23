@@ -1,0 +1,609 @@
+//! What the build says when it refuses a page's client pieces
+//! (`client_markup.zig`, `client_build.zig`): the words of every
+//! `client_` kind of `build_diagnostic.zig`, gathered there with the
+//! others. Its own file because `build_diagnostic.zig` holds the
+//! writer and the rest of the words. The rules and why each exists:
+//! `docs/plans/client-light-state.md`, "What the build refuses", and
+//! `docs/plans/client-travel.md`, section 2.
+
+const diagnostic = @import("build_diagnostic.zig");
+
+const Text = diagnostic.Text;
+
+fn error_text(title: []const u8, label: []const u8, why: []const u8, help: []const u8) Text {
+    return .{ .title = title, .label = label, .why = why, .help = help, .related = "" };
+}
+
+fn related_text(
+    title: []const u8,
+    label: []const u8,
+    related: []const u8,
+    why: []const u8,
+    help: []const u8,
+) Text {
+    var text = error_text(title, label, why, help);
+    text.related = related;
+    return text;
+}
+
+const server_value_help = "put it in a `sig` (`sig x = ${value(x)};`) or in a `data-` " ++
+    "attribute and read `this.dataset`";
+
+const encoder_why = "the markup encoder does not escape a space, `=` or letters, so a " ++
+    "visitor's text there becomes attributes or a tag of its own, a `data-k-` marker " ++
+    "among them, and the build cannot know what the browser will read";
+
+const compiled_once = "a piece is compiled once for every request and found in the page " ++
+    "by its text; with a server value in it, its text changes per request and no " ++
+    "compiled function has it";
+
+const engine_whole = "the engine works a bound value out whole from what the build read";
+
+/// Where a literal is and what it holds: the refusals of place.
+pub const texts_place = .{
+    .client_tagged_template = error_text(
+        "a handler or `{{ }}` in a tagged template",
+        "a tagged template",
+        "the tag function receives the raw text too, so the build cannot rewrite it " ++
+            "without changing what the program sees",
+        "write the page in an untagged template literal",
+    ),
+    .client_handler_outside_markup = error_text(
+        "a handler attribute in a string that holds no tag",
+        "`{name}` outside markup",
+        "the build reads a literal as markup when it holds a tag; this one does not, so " ++
+            "the build cannot tell whether this is an attribute, and it would reach the " ++
+            "browser as written, where the page's policy refuses it",
+        "write `{name}` in the literal that holds its tag; to choose it, choose between " ++
+            "whole literals: `${cond ? ` onclick=\"...\"` : \"\"}`",
+    ),
+    .client_literal_starts_in_tag = error_text(
+        "a literal starts inside a tag the build cannot see",
+        "after a `>` and before any `<`",
+        "a literal that is not inside another's `${}` is read as starting in text; this " ++
+            "one has a `>` before any `<`, so it starts inside a tag glued on from outside, " ++
+            "and the build cannot tell whether this is in text or in an attribute",
+        "write the whole tag in one literal; glue pages between elements, not inside a tag",
+    ),
+    .client_literal_ends_in_tag = error_text(
+        "a literal ends inside a tag",
+        "ends {name}",
+        "what follows it (glued on with `+` or by a function) is read by the browser " ++
+            "inside the tag, where the markup encoder does not escape a space, `=` or " ++
+            "letters: a value there can add attributes of its own, a `data-k-` marker " ++
+            "among them",
+        "end the literal after the tag's `>` and write the tag whole; put a server value " ++
+            "in a quoted attribute with `${}`",
+    ),
+    .client_literal_ends_open = error_text(
+        "a literal ends inside a value or an element it leaves open",
+        "ends {name}",
+        "the build reads every literal that is not inside another's `${}` as starting in " ++
+            "text; what follows this one (glued on with `+` or by a function) is read by " ++
+            "the browser where this one ends, so a server value glued on there, or a hole " ++
+            "of the next literal, lands where the build did not check it: past the value's " ++
+            "quote, or as markup where the build reads text",
+        "write the value, the element or the svg whole in one literal, and put the " ++
+            "server's value in it with a `${}` hole",
+    ),
+    .client_text_lt_starts_tag = error_text(
+        "a `<` in a string the build cannot tell is not part of a page",
+        "{name}",
+        "the build reads every string as a piece of a page unless the code shows it is " ++
+            "not (compared with `===`, a `case`, searched or split by): glued before more " ++
+            "text (with `+`, by a function, in an array that is joined), a `<` here is the " ++
+            "start of a tag to the browser, and the letters, spaces and `=` after it, a " ++
+            "server value's among them, which the markup encoder leaves as they are, are " ++
+            "its name and attributes",
+        "if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or " ++
+            "search with it where you write it (`c === \"<\"`, `s.split(\"<\")`) or " ++
+            "write the character as `\"\\x3c\"`; a server value never goes right after " ++
+            "a `<`: put it in text or a quoted attribute",
+    ),
+    .client_nested_literal_changes_context = error_text(
+        "a literal in a `${}` leaves the outer literal in another state",
+        "ends {name}",
+        "the outer literal goes on after the `${}` as if this one ended where it began, " ++
+            "so the build would read the rest of the page wrong",
+        "close in this literal what it opens (a quote, a tag, a comment), or move the " ++
+            "whole element into it",
+    ),
+    .client_hole_in_script_attribute = error_text(
+        "a server value in an attribute of a `<script>`",
+        "a server value here",
+        "a script's type and address decide what runs; the build reads them, so they " ++
+            "are written in the literal",
+        "write the attribute without `${}`",
+    ),
+    .client_hole_unquoted = error_text(
+        "a server value in an unquoted attribute value",
+        "not in quotes",
+        encoder_why,
+        "quote the value: `name=\"${...}\"`",
+    ),
+    .client_hole_in_tag = error_text(
+        "a server value inside a tag",
+        "a server value {name}",
+        encoder_why,
+        "write the tag and its attributes in the literal and put the value in a quoted " ++
+            "attribute; to choose attributes, choose between whole literals: " ++
+            "`${cond ? ` hidden` : \"\"}`",
+    ),
+    .client_hole_in_comment = error_text(
+        "a server value in a comment",
+        "a server value {name}",
+        "the markup encoder does not escape `-` or letters: text at a comment's start " ++
+            "can make the engine's own `<!--k:...-->` marker, or end the comment",
+        "leave the value out of the comment",
+    ),
+    .client_marker_comment = error_text(
+        "a comment in the engine's own form",
+        "`<!--k:` or `<!--/k`",
+        "`<!--k:...-->` and `<!--/k-->` are the markers the build writes for `{{ }}`",
+        "write the comment another way",
+    ),
+    .client_raw_text_in_foreign = error_text(
+        "an element whose content is read two ways",
+        "inside <{name}>",
+        "inside <svg> and <math> the browser reads the content of <style>, <textarea>, " ++
+            "<title> and the like as markup, where the build reads it as text: a handler, " ++
+            "`{{ }}`, script or marker there would be neither rewritten nor refused",
+        "keep handlers, `{{ }}`, scripts and markers out of it and close every tag, " ++
+            "comment and quote in it, or close the <{name}> first",
+    ),
+    .client_live_in_noscript = error_text(
+        "a handler, `{{ }}`, script or marker inside <noscript>",
+        "inside <noscript>",
+        "its content shows only where no script runs, and the engine reads it as markup " ++
+            "in an arriving page but the browser as text in the document",
+        "put the live part outside the <noscript>",
+    ),
+    .client_noscript_read_two_ways = error_text(
+        "the content of <noscript> is not plain markup",
+        "read two ways",
+        "read as markup (as the engine reads an arriving page) it does not end where its " ++
+            "text ends, or it puts a server value inside a tag or comment",
+        "close every tag, comment and quote inside the <noscript>, and put server " ++
+            "values in text or quoted values",
+    ),
+    .client_framework_attribute = error_text(
+        "an attribute in the framework's names",
+        "`{name}`",
+        "`data-k-` attributes are the markers the build writes, and the engine binds " ++
+            "every one it finds; `data-kissly` is the framework's too",
+        "name `{name}` another way",
+    ),
+    .client_script_type_encoded = error_text(
+        "a character reference in a script's type",
+        "encoded",
+        "the browser decodes it (`&#107;issly` is `kissly`) and the engine would take " ++
+            "the script for a signals script the build never read",
+        "write the type as plain text",
+    ),
+    .client_answer_script = error_text(
+        "a script of type kissly-answer",
+        "the server's own",
+        "the server appends the one answer script of a document",
+        "remove it; send `js` and `signals` items from the render",
+    ),
+    .client_engine_script = error_text(
+        "the engine's script element, written by hand",
+        "the build's own",
+        "the build writes the engine's script element after <head>, with the digest of " ++
+            "the engine it built",
+        "remove it",
+    ),
+    .client_failure_element = error_text(
+        "a handler or `{{ }}` on the element of id kissly-failure",
+        "the failure notice's element",
+        "the framework swaps its failure notice into that element",
+        "put the handler or `{{ }}` on an element inside or beside it",
+    ),
+    .client_inline_script = error_text(
+        "an inline <script> the page's policy refuses",
+        "runs nowhere",
+        "every page with the client is sent with a strict content security policy (no " ++
+            "inline script): the browser will not run this and logs an error at every load",
+        "move it to a file of `assets/` and load it with `<script src=\"/assets/...\">`, " ++
+            "or write it as a signals script, `<script type=\"kissly\">`",
+    ),
+    .client_sig_in_plain_script = error_text(
+        "a `sig` in a plain <script>",
+        "not a signals script",
+        "the page's policy refuses an inline script; a signals script carries a type the " ++
+            "browser does not run, and the build compiles it",
+        "write `<script type=\"kissly\">`",
+    ),
+    .client_script_not_closed = error_text(
+        "a signals script is not closed in its literal",
+        "ends before `</script>`",
+        "the build compiles a signals script from one literal; the rest is glued on " ++
+            "with `+` or comes from another function, so the engine would find code the " ++
+            "build never read",
+        "open and close the script in one string or template literal; glue the page " ++
+            "around it, not through it",
+    ),
+};
+
+/// A handler attribute and a `{{ }}`: what each must be to be compiled.
+pub const texts_pieces = .{
+    .client_attribute_duplicate = error_text(
+        "an attribute twice on one tag",
+        "`{name}` again",
+        "the browser keeps the first and drops the rest; the build would mark both",
+        "write `{name}` once",
+    ),
+    .client_handler_unquoted = error_text(
+        "a handler's value is not quoted",
+        "`{name}` unquoted",
+        "the build reads a handler's value from its quotes to its quotes",
+        "write `{name}=\"...\"`",
+    ),
+    .client_handler_not_closed = error_text(
+        "a handler is not closed in its literal",
+        "`{name}` goes on in another literal",
+        "the build compiles a handler from the text of one literal, and this one ends " ++
+            "inside the handler's quotes: the browser would hand the engine a text the " ++
+            "build never saw",
+        "write the whole `{name}` handler in one literal",
+    ),
+    .client_hole_in_handler = error_text(
+        "a server value inside a handler",
+        "in `{name}`",
+        compiled_once ++ ". In TypeScript a `${` of the client code's own opens such a " ++
+            "value in the string",
+        server_value_help ++ "; for the client code's own `${` write `\\${`, and use " ++
+            "`{name}` with fixed text",
+    ),
+    .client_hole_in_binding = error_text(
+        "a server value inside `{{ }}`",
+        "a server value here",
+        compiled_once,
+        server_value_help,
+    ),
+    .client_hole_in_script = error_text(
+        "a server value inside a signals script's code",
+        "a server value here",
+        compiled_once ++ ". In TypeScript a backtick or `${` of the client code's own " ++
+            "ends the string or opens such a value",
+        server_value_help ++ "; for the client code's own write \\` and `\\${`, or build " ++
+            "that string with `+`",
+    ),
+    .client_hole_beside_binding = error_text(
+        "a server value beside `{{ }}` in one value",
+        "a server value in a bound value",
+        engine_whole ++ "; the server's part changes per request and is not in it, so " ++
+            "the engine would write over it",
+        "make the whole value one `{{ }}` and give it the server's part through a " ++
+            "`data-` attribute: `title=\"{{greeting + this.dataset.name}}\" " ++
+            "data-name=\"${esc(name)}\"`",
+    ),
+    .client_binding_not_closed = error_text(
+        "`{{` is not closed in its literal",
+        "no `}}` after it",
+        "the build compiles a `{{ }}` from one literal, and this one has no `}}` after it",
+        "close it with `}}` in the same literal",
+    ),
+    .client_binding_in_tag = error_text(
+        "`{{ }}` in a tag, outside an attribute's value",
+        "read as an attribute's name",
+        "the browser reads it as an attribute's name",
+        "put it in a quoted value: `name=\"{{...}}\"`",
+    ),
+    .client_binding_unquoted = error_text(
+        "`{{ }}` in an unquoted value",
+        "`{name}` unquoted",
+        "the build reads an attribute's value from its quotes to its quotes; unquoted, " ++
+            "the browser ends it at the first space",
+        "write `{name}=\"{{...}}\"`",
+    ),
+    .client_binding_quote_ends = error_text(
+        "an attribute's quote ends inside `{{ }}`",
+        "`{name}` ends here",
+        "the browser ends the value at its closing quote, in the middle of the expression",
+        "use the other quote inside the expression, or write it as `&quot;`",
+    ),
+    .client_binding_attribute_not_closed = error_text(
+        "a bound value is not closed in its literal",
+        "`{name}` goes on in another literal",
+        engine_whole ++ ", and this one goes on in another literal",
+        "write the whole `{name}` in one literal",
+    ),
+    .client_binding_in_title = error_text(
+        "`{{ }}` in <title>",
+        "in <title>",
+        "the engine fills the body only, and an arriving page's body only is read",
+        "set `document.title` from a handler or a function",
+    ),
+    .client_binding_breaks_markup = error_text(
+        "a `<` inside `{{ }}` starts a tag",
+        "a tag starts here",
+        "the browser reads `<` followed by a letter, `/` or `!` in text as markup, so " ++
+            "the `{{ }}` it hands the engine is cut there",
+        "write the comparison with a space after `<`, or as `&lt;`",
+    ),
+    .client_binding_not_whole = error_text(
+        "a property is shown from one `{{ }}` and something more",
+        "`{name}` is not one `{{ }}`",
+        "the attribute is a property of the element, not text: the engine sets it from " ++
+            "one value",
+        "write `{name}=\"{{expression}}\"`",
+    ),
+    .client_binding_not_one_expression = error_text(
+        "`{{ }}` holds more than one expression",
+        "not one expression",
+        "a `{{ }}` is worked out to one value",
+        "write one expression; a statement goes in a function of the signals script",
+    ),
+    .client_character_reference = error_text(
+        "a character reference the build does not decode",
+        "unknown here",
+        "the engine finds a piece by the text the browser decodes; the build decodes " ++
+            "`&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&nbsp;` and numeric references only",
+        "write the character itself, or one of those",
+    ),
+    .client_backslash = error_text(
+        "a backslash in client code inside a string",
+        "read as an escape",
+        "the server's language reads a backslash in a string as an escape and drops it " ++
+            "in silence (`\\S` is `S`), so the browser would run other code than the page " ++
+            "shows",
+        "write the client code without a backslash (`new RegExp` from a `data-` " ++
+            "attribute, a character class), or move it to a file of `assets/`",
+    ),
+    .client_mirror_not_bound = error_text(
+        "a control sets a signal from its value and does not show it",
+        "sets `{name}`",
+        "the control and the signal must have one owner: when the server's page arrives " ++
+            "the engine writes the control from the signal, and a control that shows " ++
+            "something else can show one value and send another",
+        "write `value=\"{{{name}}}\"` on this control (`<textarea>{{{name}}}</textarea>`, " ++
+            "or `checked=\"{{{name}}}\"` for `this.checked`)",
+    ),
+    .client_mirror_unchecked = error_text(
+        "a control that sets a signal is not whole in its literal",
+        "sets `{name}`",
+        "the build checks that a control that sets a signal from its value shows it, and " ++
+            "this control goes on in another literal",
+        "write the whole control, with `value=\"{{{name}}}\"`, in one literal",
+    ),
+};
+
+/// A signals script: its `sig`s and its names.
+pub const texts_scripts = .{
+    .client_sig_not_first = error_text(
+        "a `sig` after the script's code, or inside it",
+        "not in the first values",
+        "the engine reads a script's first values with a few lines and no parser, so " ++
+            "every `sig` comes first, at the top level, with only space between them",
+        "move the `sig` to the top of the script; use `let` for a function's own variable",
+    ),
+    .client_sig_not_one_name = error_text(
+        "a `sig` declares something other than one name",
+        "one name, one value",
+        "a signal is a name and a primitive value",
+        "write one `sig name = value;` per signal",
+    ),
+    .client_sig_without_semicolon = error_text(
+        "a `sig` does not end with `;`",
+        "`{name}` has no `;`",
+        "the engine finds the end of a first value at its `;`",
+        "write `sig {name} = value;`",
+    ),
+    .client_sig_declared_twice = error_text(
+        "a signal is declared twice in one script",
+        "`{name}` again",
+        "a page has one signal of a name",
+        "remove one declaration of `{name}`",
+    ),
+    .client_sig_without_value = error_text(
+        "a signal has no first value",
+        "`{name}` has none",
+        "a signal starts with a value the page carries",
+        "write `sig {name} = value;`",
+    ),
+    .client_sig_encoder_required = error_text(
+        "a signal's first value is a server value not written by the encoder",
+        "`{name}` is not `value(...)`",
+        "the engine reads a first value as JSON; only `value()` writes the server's value " ++
+            "as JSON a script can hold (a `</script>`, a quote or a line break in the " ++
+            "data would end the script, end the string or run as code)",
+        "write `sig {name} = ${value(...)};`",
+    ),
+    .client_sig_not_a_value = error_text(
+        "a signal's first value is neither a literal nor the server's",
+        "`{name}` is worked out",
+        "a first value travels in the page as data and no code is run to make it; a " ++
+            "signal holds a boolean, a number or a string",
+        "write a literal, or the server's value: `sig {name} = ${value(...)};`, and work " ++
+            "the rest out in a function",
+    ),
+    .client_sig_not_json = error_text(
+        "a signal's first value is not written as JSON",
+        "`{name}` is not JSON",
+        "the engine reads first values with `JSON.parse`: single quotes, a leading `.`, " ++
+            "`+`, `_` separators, hex and JavaScript's own escapes are not JSON",
+        "write the first value of `{name}` as JSON: `\"text\"`, `12`, `true`",
+    ),
+    .client_sig_reads_signal = error_text(
+        "a signal's first value reads a signal",
+        "reads `{name}`",
+        "a `sig` is a value, set once: not a formula, and not a copy taken once in silence",
+        "show the formula with `{{...}}`, or write a function and show `{{f()}}`; " ++
+            "`{name}` itself is shown with `{{{name}}}`",
+    ),
+    .client_sig_unreadable = error_text(
+        "the engine would read these first values otherwise",
+        "read otherwise by the engine",
+        "the engine reads each `sig name = <JSON>;` with a few lines and no parser: a " ++
+            "value spread over lines, or space before its `;` after a string, is read " ++
+            "otherwise than the build read it",
+        "write each `sig` on one line, its `;` right after its value",
+    ),
+    .client_name_collides = error_text(
+        "a name is a signal and a script's top-level name in one file",
+        "`{name}` is both",
+        "a name in a file means one thing",
+        "rename `{name}` in one of them",
+    ),
+    .client_script_name_not_function = error_text(
+        "a script's variable is read outside its script",
+        "`{name}` is no function",
+        "handlers and `{{ }}` reach a signals script's functions only; its other " ++
+            "top-level names stay inside the script",
+        "make `{name}` a `sig`, or read it through a function",
+    ),
+    .client_signal_redeclared = error_text(
+        "a signal is declared again in client code",
+        "`{name}` again",
+        "a local of a signal's name would make each use mean one or the other, and the " ++
+            "build reads each use of the name as the signal",
+        "rename the local, such as `{name}Value`",
+    ),
+    .client_script_syntax = error_text(
+        "a signals script does not parse",
+        "not JavaScript here",
+        "the build reads a signals script as JavaScript",
+        "fix the syntax",
+    ),
+    .client_handler_syntax = error_text(
+        "a handler does not parse",
+        "in `{name}`",
+        "a handler is the body of a function the engine calls with `event`",
+        "fix the syntax of `{name}`",
+    ),
+    .client_binding_syntax = error_text(
+        "the expression in `{{ }}` does not parse",
+        "not JavaScript here",
+        "a `{{ }}` holds one JavaScript expression and ends at the first `}}`",
+        "fix the expression (an object literal ending in `}}` needs a space between the " ++
+            "braces)",
+    ),
+    .client_code_too_deep = error_text(
+        "client code nests too deep",
+        "too deep",
+        "the build walks client code to a bounded depth, never in part",
+        "move the inner part to a function of its own",
+    ),
+    .client_literals_too_deep = error_text(
+        "templates nest too deep",
+        "too deep",
+        "the build reads templates inside one another's `${}` to a bounded depth",
+        "build the inner part in a function of its own",
+    ),
+    .client_literals_unreadable = error_text(
+        "the build cannot read this file's strings",
+        "reading stopped here",
+        "the build reads every string and template of a file that writes the client, " ++
+            "and this literal does not end, or has an escape the language refuses",
+        "fix the literal; the TypeScript compiler says what is wrong with it",
+    ),
+};
+
+/// What client code may call and name, and what a page sends.
+pub const texts_code = .{
+    .client_operation_computed = error_text(
+        "`operation[...]`: the build cannot tell which operation this sends",
+        "computed",
+        "the build checks each operation a page calls against the server's",
+        "call it by name: `operation.save_note(id, data)`",
+    ),
+    .client_operation_unknown = error_text(
+        "the server has no operation of this name",
+        "`{name}` is not an operation",
+        "a page calls the operations the handlers route; their `[route]` annotations " ++
+            "name them",
+        "check `{name}` against the handlers' `[route]` annotations",
+    ),
+    .client_operation_in_binding = error_text(
+        "an operation called inside `{{ }}`",
+        "sent at every redraw",
+        "a `{{ }}` is worked out again whenever any signal changes",
+        "call it from a handler, or a function a handler calls",
+    ),
+    .client_document_write = error_text(
+        "`document.write` in client code",
+        "replaces the page",
+        "the engine keeps a page's state in its elements and signals; writing the " ++
+            "document replaces it",
+        "change the page through a signal and `{{ }}`, or an element's properties",
+    ),
+    .client_document_current_script = error_text(
+        "`document.currentScript` in client code",
+        "never the page's script",
+        "the engine runs a page's compiled code from its own file, so the script that " ++
+            "runs is never the page's",
+        "give the code what it needs through a `sig` or a `data-` attribute",
+    ),
+    .client_with = error_text(
+        "`with` in client code",
+        "names the build cannot read",
+        "inside `with` a name may be the object's property or a signal, and the build " ++
+            "cannot tell which",
+        "name the object: `o.x` for `with (o) x`",
+    ),
+    .client_same_text_two_ways = related_text(
+        "the same text compiled two ways",
+        "`{name}` is another kind of name here",
+        "here it is another",
+        "the engine finds a piece's function by its text: in one file this name is a " ++
+            "signal or a script's function, in the other something else, so one text " ++
+            "would need two functions",
+        "rename `{name}` in one of the two files, or make it the same kind of name in both",
+    ),
+    .client_signal_sent_by_read = error_text(
+        "a read's render sends a signal the browser's code assigns",
+        "`{name}` is the browser's",
+        "a read's answer arrives again on its own (a live page, a newer read), and it " ++
+            "would write over what the visitor's code set",
+        "send `{name}` from a write's render, or show the server's value through `{{ }}` " ++
+            "of a signal of its own",
+    ),
+    .client_js_code_not_literal = error_text(
+        "the code of `js(code, values)` is not written out",
+        "not fixed text",
+        "the build compiles the code of every `js` a render returns; a server value " ++
+            "goes in `values`",
+        "write the code as one string literal: `js(\"location.assign(url)\", { url })`",
+    ),
+    .client_js_values_not_object = error_text(
+        "the values of `js(code, values)` are not an object written in place",
+        "not `{ name, ... }`",
+        "the build compiles the code with the names of the values as its parameters",
+        "write the values in place, with bare names for keys: `{ url }` or `{ url: next }`",
+    ),
+    .client_js_code_syntax = error_text(
+        "the code of `js(code, values)` does not parse",
+        "not JavaScript here",
+        "the build compiles the code as the body of a function of the values",
+        "fix the syntax",
+    ),
+    .client_js_code_two_ways = related_text(
+        "the same code of `js` with other values",
+        "other names here",
+        "first with these",
+        "the engine finds a code's function by its text, and its values' names are its " ++
+            "parameters",
+        "give both the same names, or write the two codes apart",
+    ),
+    .client_declared_twice = error_text(
+        "a name is declared twice in one scope",
+        "`{name}` again",
+        "the client file is one JavaScript module, and a browser refuses a module that " ++
+            "declares a name twice with `let`, `const`, `class` or a block's function, or " ++
+            "twice as a parameter: no page would run any of its code",
+        "rename one of the two, or assign the first (`{name} = ...`) instead of declaring " ++
+            "it again; a handler's code is the body of a function of `$ks`, `$kf`, " ++
+            "`operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`",
+    ),
+    .client_await_not_async = error_text(
+        "`await` outside an async function",
+        "not in an async function",
+        "the client file is one JavaScript module, where `await` is only an operator of " ++
+            "an async function and a browser refuses the module otherwise: no page would " ++
+            "run any of its code. A handler is an async function; a `{{ }}`, the top of a " ++
+            "signals script and the code of `js` are not: they run to their end at once",
+        "await in a handler, or in an `async function` of the signals script that a " ++
+            "handler calls: `async function save() { await operation.save_note(id, data); }`",
+    ),
+};

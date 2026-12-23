@@ -781,6 +781,7 @@ comptime {
     _ = @import("project_tests_binding.zig");
     _ = @import("project_tests_build_digest.zig");
     _ = @import("project_tests_query_param.zig");
+    _ = @import("project_tests_client.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -863,7 +864,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     try dev.wait_until_body(
         .GET,
         "/",
-        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:&#123;&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;&#125;",
     );
 
     // What a worker and a handler pass to SQL arrives as it was given
@@ -1985,7 +1986,7 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
     const serving_ms = std.time.milliTimestamp();
 
     // Two runs, each with the operation its worker named.
-    const completed = "-cron&quot;}";
+    const completed = "-cron&quot;&#125;";
     const page = for (0..ready_poll_count_max) |_| {
         const list = dev.request(.GET, "/", null) catch null;
         if (list) |response| {
@@ -3346,7 +3347,7 @@ test "scaffolded project: a sidecar restart fails a running worker and reruns no
     // One worker runs and finishes.
     const stamped = try dev.request(.POST, "/stamp", "{\"id\":\"" ++ item_id ++ "\"}");
     try stamped.expect_ok();
-    try dev.wait_until_body(.GET, "/", "-stamped&quot;}");
+    try dev.wait_until_body(.GET, "/", "-stamped&quot;&#125;");
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
 
     // A second is started and is still running (it waits ten seconds)
@@ -3473,7 +3474,7 @@ test "scaffolded project: dev restarts a worker process the server killed at a t
     try dev.wait_until_body(
         .GET,
         "/",
-        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:&#123;&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;&#125;",
     );
     try std.testing.expectEqual(@as(u32, 1), try worker_runs_count(shell, dir, "stamp"));
 }
@@ -3635,7 +3636,7 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     try server.wait_until_body(
         .GET,
         "/",
-        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:&#123;&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;&#125;",
     );
 
     // The server dies. Its sidecar and its worker processes notice and
@@ -3662,7 +3663,7 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     try server.wait_until_body(
         .GET,
         "/",
-        "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
+        "done:&#123;&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;&#125;",
     );
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count_all());

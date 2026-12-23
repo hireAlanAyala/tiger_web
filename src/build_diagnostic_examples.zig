@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const diagnostic = @import("build_diagnostic.zig");
 const Kind = diagnostic.Kind;
 const Span = diagnostic.Span;
+const client = @import("build_diagnostic_examples_client.zig");
 
 /// A file the example is in. Each place is named by its text: the first
 /// time `at` appears, after the first `after` when one is given.
@@ -79,6 +80,10 @@ const example_groups = .{
     example_sdk_b,
     example_code_a,
     example_code_b,
+    client.example_place,
+    client.example_piece,
+    client.example_script,
+    client.example_code,
 };
 
 fn example_annotation_a(kind: Kind) ?Example {
@@ -975,7 +980,7 @@ fn example_code_b(kind: Kind) ?Example {
 // Rendering
 // =====================================================================
 
-fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
+pub fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
     assert(at.len > 0);
     const from = if (after.len == 0)
         0
@@ -1066,6 +1071,37 @@ const guide_head =
     \\The last line says how many errors there are, in how many files. The
     \\build shows the first 64 and counts the rest. Every kind is an error:
     \\the build has no warnings.
+    \\
+    \\## What the build does not catch in the browser's JavaScript
+    \\
+    \\All of a project's client code (signals scripts, handlers, `{{ }}` and
+    \\the code of `js`) is compiled into one JavaScript module. A browser
+    \\refuses a module with an early error in it as a whole: then no code of
+    \\any page runs. The build reads client code with a parser that accepts
+    \\some of these errors. It refuses the two most often written, a name
+    \\declared twice in one scope (`client_declared_twice`) and `await`
+    \\outside an async function (`client_await_not_async`), but not the
+    \\others, among them:
+    \\
+    \\- `yield` outside a generator, `break` or `continue` with nowhere to
+    \\  go, a label inside a label of the same name;
+    \\- a regular expression the browser cannot compile, such as `/(/`;
+    \\- what strict mode refuses: assigning to a call or a literal
+    \\  (`f() = 1`), `delete` of a bare name, an octal literal (`010`), a
+    \\  reserved name as a variable (`let`, `static`, `implements`);
+    \\- `super` outside a method, `new.target` outside a function, two
+    \\  `__proto__` in one object literal, a `#name` its class does not
+    \\  declare.
+    \\
+    \\The browser's console names the error and its line in the client file,
+    \\where a comment above each function gives the handler's file and line.
+    \\
+    \\Nor does the build catch what fails while the code runs: a name that
+    \\is not defined, a call of what is not a function, a property of `null`
+    \\or `undefined`, an error thrown, a loop that does not end. Those fail
+    \\in the browser one handler or `{{ }}` at a time, and the console shows
+    \\them; a handler is an async function, so its error is an unhandled
+    \\rejection.
     \\
     \\Each section below is one kind, with an example as the build prints it.
     \\
