@@ -32,6 +32,9 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
     return struct {
         const Connection = @This();
 
+        /// The send of a file compiled into the server (`.sending_file`).
+        pub const file = @import("connection_files.zig").FileSendType(Connection);
+
         pub const State = enum {
             /// Slot is not in use.
             free,
@@ -41,6 +44,11 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             ready,
             /// The server has placed a response in the outbox, sending it.
             sending,
+            /// A file compiled into the server is being sent: its headers
+            /// from `send_buf`, then its body from the binary's own
+            /// memory, in pieces (`connection_files.zig`, `file`). Ends as
+            /// `.sending` does. Ours, not TigerBeetle's.
+            sending_file,
             /// A stream: the request's answer was the first event of a
             /// chunked response that stays open (`stream_open`). Its
             /// receive is always armed, into a buffer of its own, so
@@ -134,6 +142,12 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
         send_len: u32,
         send_pos: u32,
         send_completion: IO.Completion,
+
+        /// The body of the file being sent (`.sending_file`), memory the
+        /// binary holds, and how much of it is sent. Empty and zero in
+        /// every other state.
+        file_body: []const u8 = &.{},
+        file_pos: u32 = 0,
 
         // How many bytes the parsed HTTP request consumed from recv_buf.
         // Used to shift leftover bytes for keep-alive pipelining.
@@ -242,6 +256,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             // by no connection in any other state.
             if (conn.state != .sending) assert(conn.send_buf_large == null);
             if (conn.send_buf_large) |buffer| assert(conn.response_pool.held(buffer));
+            if (conn.state != .sending_file) assert(conn.file_body.len == 0);
+            if (conn.state != .sending_file) assert(conn.file_pos == 0);
             switch (conn.state) {
                 .free => {
                     // Freed only once the kernel owns none of its
@@ -275,6 +291,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     assert(conn.send_pos <= conn.send_len);
                     assert(conn.recv_completion.operation == .none);
                 },
+                .sending_file => file.invariants(conn),
                 .streaming, .refusing, .ending => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
@@ -352,7 +369,7 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     conn.terminate();
                 },
                 .closing => conn.close_join(),
-                .free, .ready, .sending => unreachable,
+                .free, .ready, .sending, .sending_file => unreachable,
             }
         }
 
@@ -517,14 +534,15 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                         conn.terminate();
                     }
                 },
-                .free, .receiving, .ready, .closing => unreachable,
+                .free, .receiving, .ready, .sending_file, .closing => unreachable,
             }
         }
 
         /// Complete a fully-sent response — shared by fast-path and callback.
         /// TB pattern: callback drives the next step immediately.
-        fn send_complete(conn: *Connection) void {
-            assert(conn.state == .sending);
+        /// A file's too (`connection_files.zig`), which is why it is `pub`.
+        pub fn send_complete(conn: *Connection) void {
+            assert(conn.state == .sending or conn.state == .sending_file);
             assert(conn.send_pos >= conn.send_len);
             // Before either branch: the next pipelined request may be
             // dispatched below, and its large page may want this one.
@@ -585,7 +603,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
                     conn.close_join();
                     return;
                 },
-                .free, .receiving, .ready => unreachable,
+                // A file's send has its own callback (`file`).
+                .free, .receiving, .ready, .sending_file => unreachable,
             }
 
             stdx.maybe(result <= 0);
@@ -922,6 +941,8 @@ pub fn ConnectionType(comptime IO: type, comptime request_body_max: u32) type {
             conn.recv_pos = 0;
             conn.recv_completion = .{};
             conn.send_completion = .{};
+            conn.file_body = &.{};
+            conn.file_pos = 0;
             conn.request_consumed = 0;
             conn.keep_alive = true;
             conn.is_datastar_request = false;

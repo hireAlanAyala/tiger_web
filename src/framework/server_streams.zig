@@ -497,7 +497,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                 .ready, .sending => place.* = .ended,
                 // A refusal holds no place (`place_release_unrendered`),
                 // nor a connection ending.
-                .free, .receiving, .refusing, .ending => unreachable,
+                .free, .receiving, .sending_file, .refusing, .ending => unreachable,
             }
         }
 
@@ -621,7 +621,9 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                     .refusing => conn.refusal_end(),
                     .ending => conn.ending_cut(),
                     .closing => {},
-                    .free, .receiving, .ready, .sending, .streaming => unreachable,
+                    .free, .receiving, .ready, .sending, .sending_file, .streaming => {
+                        unreachable;
+                    },
                 }
             } else unreachable;
             return send_overdue;

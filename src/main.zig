@@ -20,6 +20,7 @@ const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 const failure_record = @import("framework/failure_record.zig");
 const failure_page = @import("framework/failure_page.zig");
+const framework_files = @import("framework/files.zig");
 const protocol = @import("framework/protocol.zig");
 const call_text = @import("call_text.zig");
 /// A CALL as text for this build's operations (`failures --export=*.json`,
@@ -210,6 +211,16 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     if (opts.failures_on_page) {
         log.info("failure pages show their record (--failures-on-page): for development; " ++
             "a server that users reach must not be started with it", .{});
+    }
+
+    // The files compiled into the server are the ones their addresses
+    // were made from (`framework/files.zig`, `verify`): a browser keeps
+    // each for a year by its address.
+    if (framework_files.verify(App.files)) |file| {
+        log.err("{s}: the file compiled into this server is not the one the build " ++
+            "made that address from. Build the project again (`tiger-web build`); " ++
+            "nothing under tigerweb/ is edited by hand", .{file.path});
+        return error.InvalidConfig;
     }
 
     var time_real = TimeOS{};

@@ -23,6 +23,7 @@ const log = marks.wrap_log(std.log.scoped(.app));
 // project it is.
 const project = @import("project");
 const project_shapes = @import("framework/project.zig");
+const framework_files = @import("framework/files.zig");
 const fw_message = @import("framework/message.zig");
 const SqliteStorageType = @import("framework/storage.zig").SqliteStorageType;
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
@@ -409,6 +410,18 @@ comptime {
         }
     }
 }
+
+/// The files the server serves from its own binary
+/// (`framework/files.zig`): the engine's one file and the files of the
+/// project's `assets/` directory, each at an address that holds its
+/// digest, sorted by address. The build writes the table into the
+/// project file with the files beside it; none when the project
+/// declares none. Checked where the server binds it
+/// (`framework/server_files.zig`).
+pub const files: []const framework_files.File = if (@hasDecl(project, "files"))
+    project.files(framework_files.File)
+else
+    &.{};
 
 /// Whether a navigation routed to `operation` is answered with the
 /// engine's document.

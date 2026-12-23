@@ -18,6 +18,7 @@ const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const ServerStreamRendersType = @import("server_stream_renders.zig").ServerStreamRendersType;
 const ServerAnswersType = @import("server_answers.zig").ServerAnswersType;
+const ServerFilesType = @import("server_files.zig").ServerFilesType;
 const FailureWriter = @import("failure_record.zig").Writer;
 const FailureCause = @import("failure_record.zig").Cause;
 const TableSet = @import("storage.zig").TableSet;
@@ -278,6 +279,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         const StreamRenders = ServerStreamRendersType(App, Server);
         /// The engine's answers (`server_answers.zig`).
         pub const Answers = ServerAnswersType(App, Server);
+        const Files = ServerFilesType(App, Server);
 
         pub const connections_max = constants.connections_max;
 
@@ -870,6 +872,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// buffer, retried when resources free up.
         fn try_dispatch(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
+            // A request pipelined behind the response a dispatch is
+            // sending (`Connection.send_complete` found it whole in the
+            // receive buffer): the dispatch has not ended, and its slot
+            // is still this connection's. It waits where a request with
+            // no slot waits; the drain after the dispatch takes it.
+            if (server.commit_dispatch_entered) return server.suspend_connection(conn);
             defer if (constants.verify) server.invariants();
 
             // Experiment: pipeline-saturation counters. Gated by env var
@@ -909,6 +917,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .complete => |p| p,
                 .incomplete, .invalid => unreachable,
             };
+            // A file compiled into the server, or a HEAD: answered before
+            // the request is anyone's (`server_files.zig`).
+            if (conn.identity == null and Files.respond(server, conn, &parsed)) return;
             // Set before anything can answer the request: a failure page
             // is a whole document for a navigation and a Datastar event
             // for a Datastar request (`failure_page.zig`), and some are
@@ -1999,7 +2010,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (conn.state) {
                 .streaming => server.live.sent(server.connections, conn, server.tick_count),
                 .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .ending, .closing => unreachable,
+                .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
+                    unreachable;
+                },
             }
         }
 
@@ -4597,7 +4610,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 switch (conn.state) {
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
-                    .sending => connections_sending += 1,
+                    .sending, .sending_file => connections_sending += 1,
                     .streaming, .refusing, .ending, .closing, .free => {},
                 }
             }

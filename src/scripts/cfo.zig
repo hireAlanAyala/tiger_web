@@ -108,6 +108,7 @@ const Fuzzer = enum {
     mutation_turn,
     streams,
     worker_lifecycle,
+    files,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
     const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
@@ -191,6 +192,12 @@ const Fuzzer = enum {
         // as slow per event, and the one randomized test of the worker
         // lifecycle end to end.
         .worker_lifecycle = 3,
+        // Files sent from the binary among other requests, through the
+        // whole server with partial sends, stalls and clients that
+        // leave: cheap per event (most are a tick), and the one
+        // randomized test of the file send path and what is pipelined
+        // behind it.
+        .files = 2,
     });
 
     // Fuzzers go through two binaries, both built from fuzz_tests.zig:

@@ -53,6 +53,7 @@ const Fuzzers = if (sidecar) .{
     .mutation_turn = @import("mutation_turn_fuzz.zig"),
     .streams = @import("streams_fuzz.zig"),
     .worker_lifecycle = @import("worker_lifecycle_fuzz.zig"),
+    .files = @import("files_fuzz.zig"),
     // Quickly run all fuzzers as a smoke test
     .smoke = {},
 } else .{
@@ -97,6 +98,8 @@ const smoke_events_max = .{
     .streams = 2_000, // 0.6 s to 3.6 s by seed: up to 120 tabs through the whole server.
     // Its default, the least at which its coverage asserts hold. Time not measured.
     .worker_lifecycle = 10_000,
+    // Its default, the least at which its coverage asserts hold.
+    .files = 20_000,
 };
 
 // Comptime: every name of this binary in `fuzzers.zig` must have a

@@ -99,6 +99,7 @@ comptime {
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
+    _ = @import("framework/files.zig");
     _ = @import("framework/time.zig");
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");
@@ -220,6 +221,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_cron.zig",
     "src/sim_sidecar_engine.zig",
     "src/sim_sidecar_failures.zig",
+    "src/sim_sidecar_files.zig",
     "src/sim_sidecar_lifecycle.zig",
     "src/sim_sidecar_native.zig",
     "src/sim_sidecar_random.zig",

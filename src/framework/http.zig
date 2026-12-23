@@ -158,6 +158,11 @@ pub const ParseResult = union(enum) {
     /// A complete HTTP request was parsed.
     complete: struct {
         method: Method,
+        /// The request line's method was HEAD (`method` is `.get`): its
+        /// answer is a GET's headers and no body. Only a file's request
+        /// is answered so; any other HEAD is told its address is
+        /// unmapped, with no body (`server_files.zig`).
+        head: bool,
         /// Raw path from the request line (points into buf). Includes leading /.
         path: []const u8,
         /// Body bytes (points into buf). Empty for GET/DELETE.
@@ -254,7 +259,13 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
 
     // Extract method.
     const method_end = std.mem.indexOf(u8, request_line, " ") orelse return .invalid;
-    const method = parse_method(request_line[0..method_end]) orelse return .invalid;
+    // A HEAD is read as a GET that wants no body (`head`): the server
+    // answers one only for a file it serves (`server_files.zig`).
+    const head = std.mem.eql(u8, request_line[0..method_end], "HEAD");
+    const method: Method = if (head)
+        .get
+    else
+        parse_method(request_line[0..method_end]) orelse return .invalid;
 
     // Extract path (between first and second space).
     const after_method = request_line[method_end + 1 ..];
@@ -426,6 +437,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
 
     return .{ .complete = .{
         .method = method,
+        .head = head,
         .path = raw_path,
         .body = body,
         .total_len = @intCast(total_len),
@@ -1120,4 +1132,19 @@ test "fuzz — parse_request at every truncation point" {
         try std.testing.expect(result == .complete);
         try std.testing.expectEqual(result.complete.total_len, @as(u32, @intCast(req.len)));
     }
+}
+
+test "HEAD is read as a GET that wants no body; no other method is" {
+    const head = parse_request("HEAD /kissly-0.js HTTP/1.1\r\n\r\n", body_max_floor);
+    try std.testing.expectEqual(Method.get, head.complete.method);
+    try std.testing.expect(head.complete.head);
+    try std.testing.expectEqualStrings("/kissly-0.js", head.complete.path);
+    try std.testing.expect(head.complete.keep_alive);
+    const get = parse_request("GET / HTTP/1.1\r\n\r\n", body_max_floor);
+    try std.testing.expect(!get.complete.head);
+    const post = parse_request("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n", body_max_floor);
+    try std.testing.expect(!post.complete.head);
+    // The method's name is compared whole, as every method's.
+    try std.testing.expect(parse_request("head / HTTP/1.1\r\n\r\n", body_max_floor) == .invalid);
+    try std.testing.expect(parse_request("HEADS / HTTP/1.1\r\n\r\n", body_max_floor) == .invalid);
 }

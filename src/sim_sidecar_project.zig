@@ -120,6 +120,74 @@ pub const engine_pages = pages: {
     break :pages pages;
 };
 
+/// The files the server of the simulation serves
+/// (`framework/files.zig`; `sim_sidecar_files.zig` asks for them), as a
+/// build writes them into a project file: the engine's file, at the
+/// address of `engine_build`, and four of a project's own. Their sizes
+/// are the cases: nothing, a few bytes, more than a connection's send
+/// buffer (64 KiB), more than a borrowed one (128 KiB), and the most a
+/// file may be (4 MiB). Their digests are not their bytes': a server
+/// checks that when it starts (`files.verify`), which no simulation
+/// does, and a digest of 4 MiB is not made at compile time.
+pub const file_engine_size = 81_337;
+pub const file_large_size = 200_003;
+pub const file_huge_size = 4 * 1024 * 1024;
+pub const file_small_bytes = "body { margin: 0 }\n";
+pub fn files(comptime File: type) []const File {
+    return comptime &[_]File{
+        .{
+            .path = "/assets/empty.000000000000000000000000000000e0.css",
+            .content_type = "text/css; charset=utf-8",
+            .digest = 0xe0,
+            .bytes = "",
+        },
+        .{
+            .path = "/assets/fonts/huge.000000000000000000000000000000f4.woff2",
+            .content_type = "font/woff2",
+            .digest = 0xf4,
+            .bytes = file_pattern(file_huge_size, 3),
+        },
+        .{
+            .path = "/assets/large.000000000000000000000000000000f2.png",
+            .content_type = "image/png",
+            .digest = 0xf2,
+            .bytes = file_pattern(file_large_size, 2),
+        },
+        .{
+            .path = "/assets/small.000000000000000000000000000000f1.css",
+            .content_type = "text/css; charset=utf-8",
+            .digest = 0xf1,
+            .bytes = file_small_bytes,
+        },
+        .{
+            .path = std.fmt.comptimePrint("/kissly-{x:0>32}.js", .{engine_build}),
+            .content_type = "text/javascript; charset=utf-8",
+            .digest = engine_build,
+            .bytes = file_pattern(file_engine_size, 1),
+        },
+    };
+}
+
+/// `size` bytes no piece of which is the piece before it: a block of a
+/// prime length, repeated, so that a byte lost, sent twice or sent out
+/// of place at any boundary of a buffer changes what is received. A
+/// block and not `size` steps: compile time is paid by every build of
+/// the simulation.
+fn file_pattern(comptime size: usize, comptime salt: u8) []const u8 {
+    comptime {
+        const block_size = 4099;
+        @setEvalBranchQuota(block_size * 8);
+        var block: [block_size]u8 = undefined;
+        for (&block, 0..) |*byte, index| {
+            byte.* = @truncate((index *% 2654435761) >> 7 ^ (index >> 3) ^ salt);
+        }
+        const whole = block ** (size / block_size) ++ block[0 .. size % block_size].*;
+        assert(whole.len == size);
+        const bytes = whole;
+        return &bytes;
+    }
+}
+
 /// The crons: the example's (`purge_login_codes`, every minute), and a
 /// second for the tests of two crons (`sim_sidecar_cron.zig`):
 /// `list_items`, an operation the registry keeps with no handler and no
