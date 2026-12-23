@@ -23,6 +23,8 @@ Pages: Every command and flag, Every limit.
 ## How the site is built
 `python3 site/build.py` builds the whole of `site/out`: the home page from `site/landing/`, the docs page from the chapters here, and the reference pages. It needs the two packages of `site/requirements.txt`. `site/out` is not committed: the deploy (`.github/workflows/site.yml`) builds it on every push to main that changes a source, and a pull request builds it without deploying.
 
+What a chapter says is checked against the code by `./zig/zig build tidy` (`src/docs_check.zig`): a flag of the command line, a build error's name in square brackets after `error`, and a number with its unit (`5 seconds`, `64 KB`) must exist in the reference, or the check names the file and line. A number that is not a limit (a measurement, an example) is listed there with what it is.
+
 The code in the chapters and in `snippets/` is not compiled or run by anything: it shows SDKs that do not exist yet (Rust in the chapters, five languages in `snippets/`), and its TypeScript is not today's SDK either (`PrefetchCtx`, `req.param`). When a chapter shows code of an SDK that exists, take it from a file the tests build.
 
 ## Where new content goes

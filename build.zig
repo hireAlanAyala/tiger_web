@@ -325,6 +325,10 @@ pub fn build(b: *std.Build) void {
             "reference",
             "Write docs/guide/reference-cli.md and reference-limits.md from the code",
         ),
+        .docs_check = b.step(
+            "docs-check",
+            "Check the flags, build errors and limits the guide and the website name",
+        ),
         .unit_test = b.step("unit-test", "Run unit tests"),
         .unit_test_build = b.step(
             "unit-test-build",
@@ -438,7 +442,7 @@ pub fn build(b: *std.Build) void {
 
     build_reference(
         b,
-        .{ .reference = steps.reference },
+        .{ .reference = steps.reference, .docs_check = steps.docs_check, .tidy = steps.tidy },
         .{
             .target = target,
             .optimize = optimize,
@@ -1075,11 +1079,17 @@ fn build_build_errors(
 
 /// The guide's reference pages, written from the code (`main` of
 /// `src/reference.zig`: the command line from the argument structs and
-/// their help, the limits from the table beside the constants).
-/// `ci -- scan` checks the pages are fresh.
+/// their help, the limits from the table beside the constants), and
+/// the check of the hand-written pages against the same facts (`main`
+/// of `src/docs_check.zig`). `ci -- scan` checks the pages are fresh;
+/// `tidy` runs the check, so a commit of documentation alone meets it.
 fn build_reference(
     b: *std.Build,
-    steps: struct { reference: *std.Build.Step },
+    steps: struct {
+        reference: *std.Build.Step,
+        docs_check: *std.Build.Step,
+        tidy: *std.Build.Step,
+    },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -1087,18 +1097,26 @@ fn build_reference(
         build_options: *std.Build.Step.Options,
     },
 ) void {
-    const exe = b.addExecutable(.{
-        .name = "reference",
-        .root_source_file = b.path("src/reference.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-    });
-    exe.root_module.addImport("stdx", options.stdx_module);
-    exe.root_module.addOptions("build_options", options.build_options);
-    const cmd = b.addRunArtifact(exe);
-    cmd.setCwd(b.path("."));
-    cmd.has_side_effects = true;
-    steps.reference.dependOn(&cmd.step);
+    const programs = [_]struct { []const u8, []const u8, *std.Build.Step }{
+        .{ "reference", "src/reference.zig", steps.reference },
+        .{ "docs-check", "src/docs_check.zig", steps.docs_check },
+    };
+    for (programs) |program| {
+        const name, const root, const step = program;
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_source_file = b.path(root),
+            .target = options.target,
+            .optimize = options.optimize,
+        });
+        exe.root_module.addImport("stdx", options.stdx_module);
+        exe.root_module.addOptions("build_options", options.build_options);
+        const cmd = b.addRunArtifact(exe);
+        cmd.setCwd(b.path("."));
+        cmd.has_side_effects = true;
+        step.dependOn(&cmd.step);
+    }
+    steps.tidy.dependOn(steps.docs_check);
 }
 
 /// Aggregate per-module unit tests, wired into the `unit-test` step.
@@ -1138,6 +1156,7 @@ fn build_unit_tests(
         "src/build_diagnostic.zig",
         "src/build_diagnostic_examples.zig",
         "src/reference.zig",
+        "src/docs_check.zig",
         "src/framework/limits.zig",
         "src/framework/supervisor.zig",
     });

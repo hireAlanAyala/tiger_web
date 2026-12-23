@@ -138,10 +138,13 @@ node packages/client/test/model_test.js 12345 3000  # the arrival model from a s
 # scan — validate handler annotations against the database schema
 ./zig/zig build scan -- examples/ecommerce-ts/handlers/  # validate annotations
 #
-# reference — the guide's reference pages, written from the code
+# reference — the guide's reference pages, written from the code, and the
+# check of the hand-written pages against it
 ./zig/zig build reference    # docs/guide/reference-cli.md (the argument structs and their help)
                              # and reference-limits.md (framework/limits.zig); ci -- scan
                              # fails when either is stale
+./zig/zig build docs-check   # every flag, build error and limit (number with its unit) that
+                             # docs/guide and site/docs name exists; run by tidy
 python3 site/build.py        # the whole of site/out (kissly.dev) from its sources; needs
                              # site/requirements.txt; not committed, site.yml builds and deploys it
 #
@@ -151,7 +154,7 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # accepted for a commit of Markdown files only. Either mode first
 # refuses a changed file over tidy's 256 KiB blob limit. A failing
 # gate's output is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
-# check of both projects, tidy, scripts --help), ci -- scan (canonical
+# check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
 # test-integration, test-project, test-client. What CI runs beyond them (npm
@@ -612,6 +615,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/toolchain.zig` | What the CLI needs on a user's machine: the pinned compiler (downloaded, hash-checked) and the framework source, in the user's cache directory; runs the server build |
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
 | `src/reference.zig` | `zig build reference`: writes `docs/guide/reference-cli.md` (every command and flag, from the argument structs and the help as printed) and `docs/guide/reference-limits.md` (`framework/limits.zig`). When compiled it checks every flag is named in its program's help and the help names no flag that is not parsed. `ci -- scan` fails when a page is stale; `site/build.py` includes both in the website |
+| `src/docs_check.zig` | `zig build docs-check`, run by `tidy`: every `--flag`, `error[name]` and number with a unit in `docs/guide` and `site/docs` exists in the code (flags, `build_diagnostic.Kind`, the limits' table), or an error names the file and line. What is not the framework's (another program's flag, a measurement) is listed there with what it is, and a list entry no page meets is an error too |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 

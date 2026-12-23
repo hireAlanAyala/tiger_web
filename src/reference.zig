@@ -13,6 +13,10 @@
 //! (`build_diagnostic_examples.zig`). The website includes both pages
 //! (`site/build.py`); nothing else is a source for what they say.
 //!
+//! This file also holds what the pages' facts are, for the check of
+//! the hand-written chapters (`docs_check.zig`): the flags, and a
+//! limit's value as a reader meets it in prose.
+//!
 //! The help is written by hand and the structs are what is parsed, so
 //! the two can disagree. They are held together here, when this file
 //! is compiled: every flag of every command is named in its program's
@@ -28,6 +32,10 @@ pub const limits = @import("framework/limits.zig");
 
 const cli_path = "docs/guide/reference-cli.md";
 const limits_path = "docs/guide/reference-limits.md";
+
+/// The pages this file writes: the check of the chapters reads every
+/// other page of the guide.
+pub const pages = [_][]const u8{ cli_path, limits_path };
 
 // =====================================================================
 // Flags

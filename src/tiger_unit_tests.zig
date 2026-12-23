@@ -58,6 +58,7 @@ comptime {
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("reference.zig");
     _ = @import("framework/limits.zig");
+    _ = @import("docs_check.zig");
     _ = @import("framework/supervisor.zig");
 
     // SQLite-backed modules.
