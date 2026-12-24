@@ -347,7 +347,23 @@ Kissly-Build: <build : 32 hex>
 without a whole event, or when none has begun within 30 seconds. A
 response that has begun and not ended is waited for: a slow answer is
 an answer, and rejecting it would invite a second press of a write
-that was applied.
+that was applied. A response begins at the first byte of its body,
+which the engine reads itself: the time is then the same in every
+browser (Firefox gives a chunked response's headers only with its
+first byte; Chromium gives them at once).
+
+Every promise the engine hands out is made in one place and settled
+by one function, from one list of the calls still open, so each has
+exactly one end. A live call has one clock, the same 30 seconds: with
+no response begun it has no reply and its stream goes on as the
+page's; with one begun it is waited for, and has no reply if that
+response ends without the answer. In development the engine checks,
+after every change to a stream, that each open call still has
+something that will settle it (a request under way, a wait, the
+page's return from the back/forward cache), and says so and rejects
+the call if not. A page that was told it is out of date opens no
+stream, so its call of a live operation goes as a plain call and is
+answered like any other.
 
 **A request a browser sends twice.** Chromium sends a request again,
 a POST too, when its connection closes before any byte of a reply:

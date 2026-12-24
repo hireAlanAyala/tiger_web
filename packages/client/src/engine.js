@@ -535,8 +535,17 @@ function effectRun(item) {
 }
 
 // One answer, in one uninterrupted step. `via` names how it came, for the
-// record. Returns the decision.
+// record. Returns the decision, always: an answer the engine could not
+// read off the page or decide on is said, and is an answer it is done with.
 function receive(answer, via, call, stream) {
+  try { return received(answer, via, call, stream) } catch (error) {
+    failed('an answer could not be applied', error)
+    return { apply: false, reason: 'could not be applied', steps: [], resolve: true,
+      stopStreams: false }
+  }
+}
+
+function received(answer, via, call, stream) {
   const started = performance.now()
   const { parsed, facts } = factsOf(answer, call, stream)
   const result = arrival.arrive(state, facts)
@@ -640,59 +649,125 @@ function headersOf(request, callOrder, extra) {
     'Kissly-Build': build, ...extra }
 }
 
+// Every call the page made and the engine has not finished with, by its
+// order. An entry is made in one place (callMake) and leaves in one
+// (settle), so a promise handed out always settles:
+//   call      { op, order, read }
+//   expire    what its carrier does when the time for a response to begin
+//             is up (a request: callPlain; a stream: callExpire)
+//   expired   that time is up and a response under way is waited for
+//   stream    the stream it rides on, null for a call that is not live and
+//             while its own answer is applied
+const callsOpen = new Map()
+
+function callMake(call) {
+  const entry = { call, settled: false, resolve: null, reject: null, timer: null, expire: null,
+    expired: false, stream: null }
+  const promise = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject })
+  callsOpen.set(call.order, entry)
+  entry.timer = setTimeout(() => { if (!entry.settled) entry.expire() }, options.replyBeginMs)
+  return { entry, promise }
+}
+
+// The one way a call ends: resolved when the engine finished with its
+// answer, rejected with the NoReply given.
+function settle(entry, noReply) {
+  if (entry.settled) return
+  entry.settled = true
+  clearTimeout(entry.timer)
+  callsOpen.delete(entry.call.order)
+  if (noReply === undefined) entry.resolve()
+  else entry.reject(noReply)
+}
+
+// Development: a call riding on a stream is on a stream that will act (a
+// request under way, a wait, or the page's return from the cache). Looked
+// at after every change to a stream; a call found with nothing to settle
+// it is the engine's bug, said and rejected.
+function callsCheck() {
+  if (!development) return
+  for (const entry of [...callsOpen.values()]) {
+    const stream = entry.stream
+    if (stream === null) continue
+    if (streams[stream.key] === stream && !stream.stopped && stream.riding === entry &&
+      (stream.controller !== null || stream.timer !== null || stream.paused)) continue
+    report('engine: a call was left with nothing to settle it', entry.call)
+    settle(entry, new NoReply(`operation.${entry.call.op}: left unanswered by the engine`, 'engine'))
+  }
+}
+
 // A call of an operation that is not live: one event on a response that
 // ends. Applied at the event's blank line, not at the response's end.
-function callPlain(name, call, request) {
-  return new Promise((resolve, reject) => {
-    const controller = new AbortController()
-    let begun = false
-    const timer = setTimeout(() => {
-      if (begun) return
-      controller.abort()
-      reject(new NoReply(`operation.${name}: no response began within ${options.replyBeginMs} ms`,
-        'timeout'))
-    }, options.replyBeginMs)
-    const answered = async () => {
-      let response
-      try {
-        response = await fetch(request.url, { ...request.init,
-          headers: headersOf(request, call.order, {}), signal: controller.signal })
-      } catch {
-        clearTimeout(timer)
-        reject(new NoReply(`operation.${name}: the connection failed`, 'connection'))
-        return
+// Every way out of it returns what settles the call: nothing (the engine
+// finished with its answer) or the NoReply.
+async function callPlain(entry, request) {
+  const name = entry.call.op
+  const controller = new AbortController()
+  let begun = false
+  entry.expire = () => {
+    // A response that began is waited for (section 6).
+    if (begun) return
+    controller.abort()
+    settle(entry, new NoReply(
+      `operation.${name}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+  }
+  settle(entry, await plainAnswer(entry, request, controller, () => { begun = true }))
+}
+
+async function plainAnswer(entry, request, controller, began) {
+  const name = entry.call.op
+  let response
+  try {
+    response = await fetch(request.url, { ...request.init,
+      headers: headersOf(request, entry.call.order, {}), signal: controller.signal })
+  } catch {
+    return new NoReply(`operation.${name}: the connection failed`, 'connection')
+  }
+  const events = new EventReader()
+  let how = 'ended'
+  try {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      // A response begins at the first byte of its body, which the engine
+      // reads itself: browsers differ in when they give the headers of a
+      // response whose body has not begun (Firefox holds a chunked one's
+      // until its first byte), and the time to begin must not.
+      began()
+      for (const event of events.feed(value)) {
+        if (event.event !== 'kissly') continue
+        const answer = answerRead(event.data)
+        reader.cancel().catch(() => {})
+        const decision = receive(answer, 'call', entry.call, null)
+        return decision.resolve ? undefined : new NoReply(
+          `operation.${name}: its answer was not one the engine finishes with (${decision.reason})`,
+          'unresolved')
       }
-      begun = true
-      clearTimeout(timer)
-      const events = new EventReader()
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-      let how = 'ended'
-      try {
-        for (;;) {
-          const { value, done } = await reader.read()
-          if (done) break
-          for (const event of events.feed(value)) {
-            if (event.event !== 'kissly') continue
-            receive(answerRead(event.data), 'call', call, null)
-            reader.cancel().catch(() => {})
-            resolve()
-            return
-          }
-        }
-      } catch (error) {
-        how = error instanceof WireError ? 'unreadable: ' + error.message : 'cut'
-      }
-      reject(new NoReply(`operation.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
-        how + (events.partial ? ', with part of an event' : ', with no part of an event')))
     }
-    answered()
-  })
+  } catch (error) {
+    how = error instanceof WireError ? 'unreadable: ' + error.message : 'cut'
+  }
+  return new NoReply(`operation.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
+    how + (events.partial ? ', with part of an event' : ', with no part of an event'))
 }
 
 // --- live streams (section 5) ----------------------------------------------
 
-// key -> { instance, request, pending, retryMs, timer, controller, stopped,
-//          paused }
+// key -> its stream:
+//   key, request   the operation and the request that opens it
+//   instance       the number of its opening, in the arrival rules' state
+//   controller     the request under way, or null
+//   begun          that request's response has given a byte of its body
+//   timer          the wait before it is opened again, or null
+//   paused         closed while the page is in the back/forward cache
+//   stopped        replaced, or stopped with every stream: nothing more
+//                  happens on it
+//   riding         the call it answers with its first event, or null
+//   told           the wait the server gave in `retry:`, or null
+// A stream that is not stopped has a request under way, a wait, or is
+// paused: there is always something that will act on it, and so on the
+// call riding on it (callsCheck).
 const streams = {}
 let hidden = false
 
@@ -702,43 +777,80 @@ function streamOpened(key, options) {
   return result.instance
 }
 
+// The call riding on a stream, until it is settled.
+function riding(stream) {
+  return stream.riding !== null && !stream.riding.settled ? stream.riding : null
+}
+
+// The request under way and the wait, ended; what its request had read no
+// longer counts.
+function streamQuiet(stream) {
+  clearTimeout(stream.timer)
+  stream.timer = null
+  if (stream.controller !== null) stream.controller.abort()
+  stream.controller = null
+  stream.begun = false
+}
+
 // Opens the stream of `key` with `request`, or replaces it: the server
 // takes the same key's request as the end of the old one. A call rides on
 // it, and its promise resolves at the stream's first event.
-function streamOpen(key, request, { sum = null, ownsDocument = false, pending = null } = {}) {
+function streamOpen(key, request, { sum = null, ownsDocument = false, entry = null } = {}) {
   const previous = streams[key]
   if (previous !== undefined) {
-    clearTimeout(previous.timer)
+    streamQuiet(previous)
     previous.stopped = true
-    if (previous.controller !== null) previous.controller.abort()
     // A live call replaced before its first event: the engine is done with it.
-    if (previous.pending !== null) {
-      previous.pending.resolve();
-      remember(record.decisions, { via: 'stream', op: previous.pending.call.op,
-        order: previous.pending.call.order, key, reason: 'replaced before its answer: resolved' })
+    const replaced = riding(previous)
+    if (replaced !== null) {
+      remember(record.decisions, { via: 'stream', op: replaced.call.op,
+        order: replaced.call.order, key, reason: 'replaced before its answer: resolved' })
+      settle(replaced)
     }
   }
   const stream = {
-    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: streamRetryMs,
-    timer: null,
-    controller: null, stopped: false, paused: false, pending,
+    key, request, instance: streamOpened(key, { sum, ownsDocument }), controller: null,
+    begun: false, timer: null, paused: false, stopped: false, riding: entry, told: null,
   }
   streams[key] = stream
-  streamConnect(key, stream)
-}
-
-function streamsStop() {
-  for (const [key, stream] of Object.entries(streams)) {
-    clearTimeout(stream.timer)
-    stream.stopped = true
-    if (stream.controller !== null) stream.controller.abort()
-    if (stream.pending !== null) { stream.pending.resolve(); stream.pending = null }
-    if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
+  if (entry !== null) {
+    entry.stream = stream
+    entry.expire = () => callExpire(entry, stream)
   }
+  streamConnect(stream)
+  callsCheck()
 }
 
-async function streamConnect(key, stream) {
-  if (state.outOfDate || hidden) return
+// A live call's time to begin is up. A response that began is waited for,
+// and the call rejected if it ends without the answer (streamRetry); with
+// none under way the call has no reply, and its stream goes on as the
+// page's, no longer a call.
+function callExpire(entry, stream) {
+  if (stream.begun) { entry.expired = true; return }
+  const connecting = stream.controller !== null
+  settle(entry, new NoReply(
+    `operation.${entry.call.op}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+  if (!connecting) return
+  streamQuiet(stream)
+  streamRetry(stream)
+}
+
+// Another build's answer arrived: every stream is closed and none opens
+// again. A call riding on one is finished with.
+function streamsStop() {
+  for (const stream of Object.values(streams)) {
+    streamQuiet(stream)
+    stream.stopped = true
+    const entry = riding(stream)
+    if (entry !== null) settle(entry)
+    if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  }
+  callsCheck()
+}
+
+async function streamConnect(stream) {
+  // In the back/forward cache nothing is opened; the return opens it.
+  if (hidden) { stream.paused = true; return }
   const controller = new AbortController()
   stream.controller = controller
   const instance = stream.instance
@@ -747,82 +859,70 @@ async function streamConnect(key, stream) {
   // event: a refusal for room ran nothing, so the retry is still the call.
   // The document's own stream, and a reopening after the call is answered,
   // send 0: they are not calls.
-  const callOrder = stream.pending === null ? 0 : stream.pending.call.order
-  let begun = false
-  const timer = stream.pending === null ? null : setTimeout(() => {
-    if (begun || stream.pending === null) return
-    const pending = stream.pending
-    stream.pending = null
-    pending.reject(new NoReply(
-      `operation.${pending.call.op}: no response began within ${options.replyBeginMs} ms`,
-      'timeout'))
-    controller.abort()
-    streamRetry(key, stream)
-  }, options.replyBeginMs)
+  const entry = riding(stream)
+  const callOrder = entry === null ? 0 : entry.call.order
   try {
     const response = await fetch(stream.request.url, { ...stream.request.init,
       headers: headersOf(stream.request, callOrder, { 'Kissly-Stream': '1' }),
       signal: controller.signal })
-    begun = true
-    clearTimeout(timer)
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
     for (;;) {
       const { value, done } = await reader.read()
+      // Ended by the engine (replaced, stopped, paused, out of time):
+      // whoever ended it says what happens next.
+      if (stream.controller !== controller) return
       if (done) break
-      for (const event of events.feed(value)) streamEvent(key, stream, instance, event)
-      if (events.retry !== null) stream.retryMs = events.retry
+      stream.begun = true
+      for (const event of events.feed(value)) streamEvent(stream, instance, event)
+      if (events.retry !== null) stream.told = events.retry
     }
   } catch {
-    clearTimeout(timer)
-    if (controller.signal.aborted) return
+    if (stream.controller !== controller) return
   }
-  if (events.retry !== null) stream.retryMs = events.retry
-  streamRetry(key, stream)
+  if (events.retry !== null) stream.told = events.retry
+  stream.controller = null
+  stream.begun = false
+  streamRetry(stream)
 }
 
-function streamEvent(key, stream, instance, event) {
+function streamEvent(stream, instance, event) {
   if (event.event !== 'kissly') return
   let answer
   try { answer = answerRead(event.data) } catch (error) {
     report('an event that does not parse', String(error)); return
   }
   // The call riding on the stream is taken off it while its answer is
-  // applied: the answer's own js may replace the stream.
-  const pending = streams[key] === stream ? stream.pending : null
-  stream.pending = null
-  const decision = receive(answer, 'stream', pending === null ? null : pending.call,
-    { key, instance })
-  if (pending === null) return
-  if (decision.resolve) pending.resolve()
-  else if (streams[key] === stream && stream.pending === null) stream.pending = pending
+  // applied: the answer's own js may replace the stream, and the call is
+  // this answer's, not one replaced before its answer.
+  const entry = riding(stream)
+  stream.riding = null
+  if (entry !== null) entry.stream = null
+  const decision = receive(answer, 'stream', entry === null ? null : entry.call,
+    { key: stream.key, instance })
+  if (entry === null) return
+  settle(entry, decision.resolve ? undefined : new NoReply(
+    `operation.${entry.call.op}: its stream was closed before its answer`, 'stream'))
+  callsCheck()
 }
 
 // Ended (its lifetime, the server, a cut, a refusal for room): opened again
 // with the same request after the server's wait or a second, as a new
 // instance. A call riding on it waits through the retries until its time.
-function streamRetry(key, stream) {
-  if (stream.stopped || streams[key] !== stream || state.outOfDate) return
-  if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
-  if (stream.pending !== null && performance.now() > stream.pending.deadline) {
-    const pending = stream.pending
-    stream.pending = null
-    pending.reject(new NoReply(
-      `operation.${pending.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
+function streamRetry(stream) {
+  if (stream.stopped) return
+  if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  const entry = riding(stream)
+  if (entry !== null && entry.expired) {
+    settle(entry, new NoReply(
+      `operation.${entry.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
   }
-  if (stream.paused) return
   stream.timer = setTimeout(() => {
-    if (streams[key] !== stream || stream.stopped || stream.paused || hidden ||
-      state.outOfDate) return
-    stream.instance = streamOpened(key, {})
-    streamConnect(key, stream)
-  }, stream.retryMs)
-}
-
-function callLive(name, call, request) {
-  return new Promise((resolve, reject) => {
-    streamOpen(name, request,
-      { pending: { call, resolve, reject, deadline: performance.now() + options.replyBeginMs } })
-  })
+    stream.timer = null
+    stream.instance = streamOpened(stream.key, {})
+    streamConnect(stream)
+    callsCheck()
+  }, stream.told ?? streamRetryMs)
+  callsCheck()
 }
 
 export const operation = Object.freeze(Object.fromEntries(
@@ -830,8 +930,12 @@ export const operation = Object.freeze(Object.fromEntries(
   const request = requestOf(name, id, data)
   if (order >= orderMax) throw new RangeError('this page has made its last call')
   order += 1
-  const call = { op: name, order, read: routes[name].read }
-  return routes[name].live ? callLive(name, call, request) : callPlain(name, call, request)
+  const { entry, promise } = callMake({ op: name, order, read: routes[name].read })
+  // A page that is out of date opens no stream: its call of a live
+  // operation goes as any call, and is answered with the notice.
+  if (routes[name].live && !state.outOfDate) streamOpen(name, request, { entry })
+  else callPlain(entry, request)
+  return promise
 }])))
 
 // The document's own operation, by its address: the key of its stream.
@@ -851,24 +955,25 @@ function documentOperation() {
 function pageHide(event) {
   if (!event.persisted) return
   hidden = true
-  for (const [key, stream] of Object.entries(streams)) {
+  for (const stream of Object.values(streams)) {
     if (stream.stopped) continue
-    clearTimeout(stream.timer)
+    streamQuiet(stream)
     stream.paused = true
-    if (stream.controller !== null) stream.controller.abort()
-    if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
+    if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
   }
+  callsCheck()
 }
 
 function pageShow(event) {
   if (!event.persisted) return
   hidden = false
-  for (const [key, stream] of Object.entries(streams)) {
+  for (const stream of Object.values(streams)) {
     if (!stream.paused) continue
     stream.paused = false
-    stream.instance = streamOpened(key, {})
-    streamConnect(key, stream)
+    stream.instance = streamOpened(stream.key, {})
+    streamConnect(stream)
   }
+  callsCheck()
 }
 
 // --- the first fill --------------------------------------------------------

@@ -133,17 +133,21 @@ export function standIn(engineFile) {
     return rule
   }
 
-  // A call's answer: headers and the event together, or the headers at once
-  // with `early`.
+  // A call's answer: headers and the event together. Held by a rule: with
+  // `early` the headers and the event's first line go at once, the rest
+  // when released; with `headersOnly` the headers alone, chunked. Released
+  // with `open`: the whole event, and the response left open until
+  // `entry.end()`.
   function callSend(res, info, event) {
     const headers = {
       'content-type': 'text/event-stream', 'cache-control': 'no-store', 'content-security-policy': policy,
       'content-length': Buffer.byteLength(event.text),
     }
-    const entry = { id: gate.nextId++, info: { ...info, sum: event.sum }, kind: 'call' }
+    const { 'content-length': length, ...chunked } = headers
+    const entry = { id: gate.nextId++, info: { ...info, sum: event.sum }, kind: 'call', sent: 0 }
     entry.deliver = (options = {}) => {
       if (res.destroyed) return
-      if (!res.headersSent) res.writeHead(200, headers)
+      if (!res.headersSent) res.writeHead(200, options.open ? chunked : headers)
       if (options.cut) {
         const lines = event.text.split('\n')
         res.write(lines.slice(0, Math.max(1, Math.floor(lines.length / 2))).join('\n') + '\n')
@@ -151,11 +155,16 @@ export function standIn(engineFile) {
       } else if (options.cutAfterEvent) {
         res.write(event.text)
         setTimeout(() => res.destroy(), 30)
-      } else res.end(event.text)
+      } else if (options.open) {
+        res.write(event.text)
+        entry.end = () => res.end()
+        entry.ended = () => res.writableEnded
+      } else res.end(event.text.slice(entry.sent))
     }
     const rule = ruleFor(entry.info)
     if (rule === null) return entry.deliver()
-    if (rule.early) { res.writeHead(200, headers); res.flushHeaders() }
+    if (rule.early) { entry.sent = event.text.indexOf('\n') + 1; res.writeHead(200, headers); res.write(event.text.slice(0, entry.sent)) }
+    if (rule.headersOnly) { res.writeHead(200, chunked); res.flushHeaders() }
     if (rule.drop) { res.destroy(); return }
     held(entry)
   }
@@ -278,7 +287,7 @@ export function standIn(engineFile) {
       const result = run(found.route, { id: found.id, query: url.searchParams, body })
       commitsFlush()
       const document = Buffer.from(documentOf(result.items, result.failed, found.route.live))
-      const headers = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy, 'content-length': document.length }
+      const headers = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': found.route.policy ?? policy, 'content-length': document.length }
       if (cookies(req).kv === undefined) headers['set-cookie'] = `kv=${ctl.references}${Date.now().toString(16)}; Path=/; SameSite=Lax`
       res.writeHead(200, headers)
       return res.end(document)
@@ -398,6 +407,8 @@ function routesOf(db) {
     route('get_live_big', 'GET', '/live-big', { live: true, reads: ['big'], prefetch: () => ({ big: db().big }), render: misc.renderLiveBig }),
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
+    // The shop under a policy that lets no string become markup.
+    route('get_trusted', 'GET', '/trusted', { prefetch: () => ({ inventory: db().inventory }), render: shop.render, policy: policy + "; require-trusted-types-for 'script'" }),
     route('get_clobber', 'GET', '/clobber', { prefetch: clobber, render: edge.renderClobber }),
     route('clobber_swap', 'GET', '/clobber/swap', { prefetch: clobber, render: edge.renderClobberSwap }),
     route('clobber_document', 'GET', '/clobber/document', { prefetch: clobber, render: edge.renderClobberDocument }),

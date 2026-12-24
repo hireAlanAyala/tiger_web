@@ -24,6 +24,7 @@ export const routes = {
   gone: {"method":"POST","path":"/gone","params":[],"live":false,"read":false},
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
+  get_trusted: {"method":"GET","path":"/trusted","params":[],"live":false,"read":true},
   get_clobber: {"method":"GET","path":"/clobber","params":["shape","root"],"live":false,"read":true},
   clobber_swap: {"method":"GET","path":"/clobber/swap","params":[],"live":false,"read":true},
   clobber_document: {"method":"GET","path":"/clobber/document","params":[],"live":false,"read":true},

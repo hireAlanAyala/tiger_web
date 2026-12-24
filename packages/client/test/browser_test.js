@@ -19,6 +19,7 @@
 //   J  timings on 1,020 elements
 //   K  a form: a signals script's functions, a submit, bound attributes
 //   L  names in markup that shadow a form's and a document's own properties
+//   M  a call's promise always settles
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -84,11 +85,17 @@ await preload(`
 
 const violations = []
 const consoleErrors = []
+// Pages a section loads to see the engine fail: their errors are its checks'.
+const expectedErrors = new Set()
+// The engine's reports of a bug of its own, over every page of the run.
+const engineReports = []
 async function harvest(where) {
   const found = await js('window.__violations ? window.__violations.slice() : []').catch(() => [])
-  violations.push(...found.map((v) => ({ where, ...v })))
+  engineReports.push(...(await js(`window.kissly && kissly.debug ? kissly.debug.record.reports.filter((r) => r.kind.startsWith('engine:')).map((r) => r.kind) : []`).catch(() => [])).map((kind) => ({ where, kind })))
+  const expected = expectedErrors.has(where)
+  if (!expected) violations.push(...found.map((v) => ({ where, ...v })))
   for (const line of logs.splice(0)) {
-    if (/kissly \(development\)/.test(line)) continue
+    if (/kissly \(development\)/.test(line) || expected) continue
     if (/error|EXCEPTION|violat/i.test(line)) consoleErrors.push({ where, line })
   }
 }
@@ -156,6 +163,7 @@ try {
   if (runs('J')) await sectionJ()
   if (runs('K')) await sectionK()
   if (runs('L')) await sectionL()
+  if (runs('M')) await sectionM()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -381,7 +389,7 @@ async function sectionE() {
   n = await start(`kissly.operation.search(null, { q: 'abc' })`)
   await control.waitHeld((i) => i.op === 'search')
   await sleep(700)
-  check('a response that began is waited for past the time to begin (30 s, here 300 ms)', await promise(n), 'pending')
+  check('a response that began (its headers and the first line of its event) is waited for past the time to begin (30 s, here 300 ms)', await promise(n), 'pending')
   control.release(control.held((i) => i.op === 'search')[0])
   check('... and applied when it comes', [await settle(n), await text('#results-for')], ['resolved', 'abc'])
   control.hold((i) => i.op === 'search', { once: true })
@@ -398,6 +406,18 @@ async function sectionE() {
   await control.waitHeld((i) => i.op === 'search')
   control.release(control.held((i) => i.op === 'search')[0], { cutAfterEvent: true })
   check('a whole event, then the connection cut: applied and resolved (at the blank line, not at the end)', [await settle(n), await text('#results-for')], ['resolved', 'ba'])
+  // The cut connection is gone before the next request is made: sent on
+  // it, the browser would send that request a second time (section 6), and
+  // the second would be answered whole.
+  await sleep(150)
+  control.hold((i) => i.op === 'search', { once: true })
+  n = await start(`kissly.operation.search(null, { q: 'bab' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  const left = control.held((i) => i.op === 'search')[0]
+  control.release(left, { open: true })
+  check('a whole event on a response the server then leaves open: applied and resolved at the blank line, the response still open (one request, not ended)',
+    [await settle(n, 2000).catch(() => 'pending'), await text('#results-for'), ctl.log.filter((l) => l.url === '/search?q=bab').length, left.ended()], ['resolved', 'bab', 1, false])
+  left.end()
   n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
   await settle(n)
   control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
@@ -688,6 +708,81 @@ async function sectionL() {
     ['2 form.id', '2 top.name', '2 e.parentElement', '2 parentElement.closest'])
 }
 
+async function sectionM() {
+  section = 'M'
+  control.reset(); ctl.retryMs = 100
+  await open('/shop')
+  await js('kissly.debug.options.replyBeginMs = 400')
+  // Headers and no byte of a body: Chromium gives the response at once,
+  // Firefox gives a chunked one's at its first byte. The engine's clock
+  // runs to the first byte in both.
+  control.hold((i) => i.op === 'search', { once: true, headersOnly: true })
+  let n = await start(`kissly.operation.search(null, { q: 'a' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  check('headers and no byte of a body within the time to begin: NoReply, in every browser', await settle(n, 3000).catch(() => 'pending'), 'rejected:NoReply:timeout')
+  control.release(control.held((i) => i.op === 'search')[0])
+  // A live call whose response began and whose first event does not come.
+  control.hold((i) => i.kind === 'first' && i.op === 'get_inventory', { once: true })
+  let l0 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'slow' })`)
+  await control.waitHeld((i) => i.kind === 'first')
+  // Past the time to begin even where a page that is not in front has its
+  // timers held to a second (Firefox, after section A's second tab).
+  await sleep(1800)
+  check('a live call whose stream began (the server\'s `retry:`) and has not answered is waited for past the time to begin', await promise(n), 'pending')
+  control.kill()
+  control.release(control.held((i) => i.kind === 'first')[0])
+  check('... and when that response ends without the answer, its time being up, the call has no reply', await settle(n, 3000).catch(() => 'pending'), 'rejected:NoReply:stream')
+  await until(`document.getElementById('inventory').dataset.filter === 'slow'`, 'the stream, opened again')
+  check('... while its stream goes on as the page\'s: opened again with order 0, and drawn', ctl.log.slice(l0).filter((l) => l.kind === 'stream-request').map((l) => l.order > 0), [true, false])
+  // A stream refused past the call's time.
+  ctl.streamsPerVisitor = 0; ctl.refuseRetryMs = 100
+  l0 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'ban' })`)
+  check('a live call refused for room past its time to begin: NoReply', await settle(n, 3000).catch(() => 'pending'), 'rejected:NoReply:timeout')
+  ctl.streamsPerVisitor = 4
+  await until(`document.getElementById('inventory').dataset.filter === 'ban'`, 'the stream, given room')
+  // The page goes into the back/forward cache with a live call just made.
+  await js(`dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))`)
+  l0 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'che' })`)
+  check('a live call made as the page is put away (nothing is opened there): NoReply when its time is up, not a promise left for good', [await settle(n, 3000).catch(() => 'pending'), ctl.log.slice(l0).filter((l) => l.kind === 'stream-request').length], ['rejected:NoReply:timeout', 0])
+  await js(`dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`)
+  await until(`document.getElementById('inventory').dataset.filter === 'che'`, 'the stream at the return')
+  check('... and its stream is opened when the page comes back, as the page\'s', ctl.log.slice(l0).filter((l) => l.kind === 'stream-request').map((l) => l.order), [0])
+  // Another build: the open stream is closed by the engine, a call riding
+  // on one is finished with, and a live call made after it still settles.
+  await js('kissly.debug.options.replyBeginMs = 30000')
+  control.hold((i) => i.kind === 'first' && i.op === 'get_inventory', { once: true })
+  const riding = await start(`kissly.operation.get_inventory(null, { filter: 'a' })`)
+  await control.waitHeld((i) => i.kind === 'first')
+  l0 = ctl.log.length
+  ctl.build = 'f'.repeat(32)
+  n = await start(`kissly.operation.restock(null, {})`)
+  check('an answer of another build: the call it answers resolves, and a live call riding on a stream with it', [await settle(n), await settle(riding, 2000).catch(() => 'pending')], ['resolved', 'resolved'])
+  await untilServer(() => ctl.log.slice(l0).some((l) => l.kind === 'stream-close'), 'the stream\'s close', 2000).catch(() => {})
+  check('... and the engine closes the stream it had open', ctl.log.slice(l0).filter((l) => l.kind === 'stream-close').map((l) => l.why), ['client'])
+  l0 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'b' })`)
+  check('a live call made after the page learnt it is out of date goes as any call, opens no stream, and resolves with the notice',
+    [await settle(n, 2000).catch(() => 'pending'), ctl.log.slice(l0).map((l) => l.kind), await text('#kissly-failure')],
+    ['resolved', ['call'], 'This page is out of date. Nothing was changed. Reload to continue.'])
+  ctl.build = ctl.engineBuild
+  // An answer the engine cannot apply: under a policy that lets no string
+  // become markup, parsing it throws.
+  expectedErrors.add('M /trusted')
+  await open('/trusted')
+  const trusted = await js(`(() => { try { document.createElement('template').innerHTML = '<b></b>'; return false } catch { return true } })()`)
+  note('this browser enforces require-trusted-types-for', trusted)
+  n = await start(`kissly.operation.search(null, { q: 'a' })`)
+  check('a call whose answer cannot be applied still settles', await settle(n, 2000).catch(() => 'pending'), 'resolved')
+  n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  check('... and a live call whose first event cannot be applied', await settle(n, 2000).catch(() => 'pending'), 'resolved')
+  if (trusted) check('... each said on the console', (await js(`${record}.errors`)).length, 2)
+  await harvest(current)
+  current = null
+}
+
 async function sectionI() {
   section = 'I'
   control.reset()
@@ -701,4 +796,5 @@ async function sectionI() {
   const network = consoleErrors.filter((e) => networkError.test(e.line))
   check('no console error but the network errors of the answers this run cuts on purpose', consoleErrors.filter((e) => !network.includes(e)), [])
   note('network errors in the console over the run (each a response cut on purpose)', network.length)
+  check('the engine reported no call left with nothing to settle it, on any page', engineReports, [])
 }
