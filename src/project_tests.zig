@@ -4258,10 +4258,9 @@ pub const ProjectServer = struct {
         return pids[0];
     }
 
-    /// The server's children started with `TIGERWEB_ROLE=<role>`: its sidecar
-    /// (`requests`) or its worker processes (`worker`). A child forked
-    /// and not yet started, or one that ends while it is read, is not
-    /// among them.
+    /// The groups of the server's commands started with
+    /// `TIGERWEB_ROLE=<role>`: its sidecar (`requests`) or its worker
+    /// processes (`worker`), each named by its guard (`processes_of_role`).
     fn children_of_role(
         server: *const ProjectServer,
         role: []const u8,
@@ -4289,15 +4288,34 @@ pub const ProjectServer = struct {
         return null;
     }
 
-    /// The children of `parent` started with `TIGERWEB_ROLE=<role>`.
+    /// The processes `parent` started with `TIGERWEB_ROLE=<role>`, each
+    /// named by its group: the server's child is the guard of each
+    /// command (`supervisor.zig`, `OS.spawn`), the leader of its group,
+    /// and the command started with the role is the guard's child. A
+    /// guard whose command has not started yet, or one that ends while
+    /// it is read, is not among them.
     fn processes_of_role(
         shell: *Shell,
         parent: std.posix.pid_t,
         role: []const u8,
     ) ![]const std.posix.pid_t {
         const arena = shell.arena.allocator();
+        var groups = std.ArrayList(std.posix.pid_t).init(arena);
+        for (try children_read(shell, parent)) |guard| {
+            for (try children_read(shell, guard)) |command| {
+                if (!try process_role_is(shell, command, role)) continue;
+                try groups.append(guard);
+                break;
+            }
+        }
+        return groups.items;
+    }
+
+    /// The children of `parent`: none when it has ended (processes may
+    /// end while they are read).
+    fn children_read(shell: *Shell, parent: std.posix.pid_t) ![]const std.posix.pid_t {
+        const arena = shell.arena.allocator();
         const path = try shell.fmt("/proc/{d}/task/{d}/children", .{ parent, parent });
-        // The server's children may end while it is read.
         const text = std.fs.cwd().readFileAlloc(arena, path, 4096) catch |err| switch (err) {
             error.FileNotFound => return &.{},
             else => return err,
@@ -4305,8 +4323,7 @@ pub const ProjectServer = struct {
         var children = std.ArrayList(std.posix.pid_t).init(arena);
         var pids = std.mem.tokenizeScalar(u8, text, ' ');
         while (pids.next()) |child_text| {
-            const child = try std.fmt.parseInt(std.posix.pid_t, child_text, 10);
-            if (try process_role_is(shell, child, role)) try children.append(child);
+            try children.append(try std.fmt.parseInt(std.posix.pid_t, child_text, 10));
         }
         return children.items;
     }
