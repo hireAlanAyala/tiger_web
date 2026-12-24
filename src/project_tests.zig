@@ -2784,10 +2784,10 @@ test "example shop: signed in on two browsers, one signs out the other and stays
 test "example shop: an open order page is sent again when its order is written" {
     // The example's live page (examples/ecommerce-ts/handlers/get_order.ts)
     // through the real server and the real sidecar, opened over a socket
-    // as Datastar opens it: a write by the operation a worker names and
-    // by a request is sent on the open stream; a write to a table the page
-    // did not read sends nothing; a visitor's places are bounded, and a
-    // place is given back when its client goes.
+    // as the page's script opens it: a write by the operation a worker
+    // names and by a request is sent on the open stream; a write to a
+    // table the page did not read sends nothing; a visitor's places are
+    // bounded, and a place is given back when its client goes.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const shell = try Shell.create(std.testing.allocator);
@@ -2810,24 +2810,30 @@ test "example shop: an open order page is sent again when its order is written" 
     );
     try created.expect_ok();
 
-    // The page's `data-init` asks for the page itself, with the signals
-    // Datastar adds to a GET (none here).
+    // The engine's build, as a page names the engine's file: a stream
+    // of another build is told the page is out of date.
+    const build = try engine_build_of(&dev);
+
+    // The page's script asks for the page itself when the document is
+    // stamped live: its own address, order 0, `Kissly-Stream`. One page
+    // (a tab) per stream: the server keys a stream by its visitor, its
+    // page and its operation.
     const order_path = "/orders/" ++ order_id;
-    const stream_path = order_path ++ "?datastar=%7B%7D";
-    const page = try LiveStream.open(&dev, stream_path, null);
+    const stream_path = order_path;
+    const page = try LiveStream.open(&dev, stream_path, null, build, 1);
     defer page.close();
     // A new visitor: the stream's headers name it.
     const cookie = page.set_cookie orelse return error.TestUnexpectedResult;
     const first = try page.page_next();
     try std.testing.expect(std.mem.indexOf(u8, first, "Order not found") != null);
+    // The whole document, its signals script the build's.
+    try std.testing.expect(std.mem.indexOf(u8, first, "data: html <!DOCTYPE html>\n") != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         first,
-        "data-init=\"@get('" ++ order_path ++ "', {retry: 'error'})\"",
+        "data: + <script type=application/json data-k-s=",
     ) != null);
-    // Both notes, hidden until the page's script shows one.
-    try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"reconnecting\" hidden>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "<p id=\"stale\" hidden>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "datastar") == null);
 
     // A worker's operation: the order is placed (one write to the
     // table the page read) and charged afterwards (payment_charged,
@@ -2856,7 +2862,7 @@ test "example shop: an open order page is sent again when its order is written" 
     try stranger.expect_ok();
     try std.testing.expect(std.mem.indexOf(u8, stranger.body, "Order not found") != null);
     try std.testing.expect(std.mem.indexOf(u8, stranger.body, paid) == null);
-    const stranger_page = try LiveStream.open(&dev, stream_path, null);
+    const stranger_page = try LiveStream.open(&dev, stream_path, null, build, 1);
     defer stranger_page.close();
 
     const stranger_first = try stranger_page.page_next();
@@ -2887,12 +2893,13 @@ test "example shop: an open order page is sent again when its order is written" 
     try other.expect_ok();
     try page.expect_quiet(stream_quiet_ms);
 
-    // The visitor's other places: three more streams, and the next is
-    // refused with no page, told when to ask again, and ended without
-    // the terminating chunk so that the browser does ask again.
+    // The visitor's other places: three more streams (three more tabs),
+    // and the next is refused with no page, told when to ask again, and
+    // ended with the terminating chunk: the engine asks again after a
+    // clean end too.
     var streams: [stream_places_per_visitor - 1]*LiveStream = undefined;
-    for (&streams) |*stream| {
-        stream.* = try LiveStream.open(&dev, stream_path, cookie);
+    for (&streams, 0..) |*stream, index| {
+        stream.* = try LiveStream.open(&dev, stream_path, cookie, build, 2 + index);
         try std.testing.expect(stream.*.set_cookie == null);
         const opened = try stream.*.page_next();
         try std.testing.expect(std.mem.indexOf(u8, opened, "confirmed") != null);
@@ -2901,21 +2908,22 @@ test "example shop: an open order page is sent again when its order is written" 
         for (streams[0 .. streams.len - 1]) |stream| stream.close();
     }
 
-    const refused = try LiveStream.open(&dev, stream_path, cookie);
+    const refused_page = 2 + streams.len;
+    const refused = try LiveStream.open(&dev, stream_path, cookie, build, refused_page);
     defer refused.close();
 
     const retry_ms = try refused.retry_next();
     try std.testing.expect(retry_ms >= stream_retry_first_min_ms);
     try std.testing.expect(retry_ms <= stream_retry_first_max_ms);
     try std.testing.expectEqual(@as(?[]const u8, null), try refused.event_next(stream_wait_ms));
-    try std.testing.expect(!refused.terminated);
+    try std.testing.expect(refused.terminated);
 
     // A client that goes gives its place back: the next request is a
     // stream, once the server has seen the close.
     streams[streams.len - 1].close();
     const deadline_ms = std.time.milliTimestamp() + stream_wait_ms;
     const reopened = for (0..stream_wait_ms) |_| {
-        const stream = try LiveStream.open(&dev, stream_path, cookie);
+        const stream = try LiveStream.open(&dev, stream_path, cookie, build, refused_page);
         const event = (try stream.event_next(stream_wait_ms)) orelse {
             stream.close();
             return error.StreamEndedWithNoEvent;
@@ -2945,8 +2953,10 @@ test "example shop: an open order page is sent again when its order is written" 
 }
 
 /// A stream of the server's (`docs/internal/decision-live-updates.md`), opened over
-/// a socket as Datastar opens one: a GET over HTTP/1.1 with
-/// `Datastar-Request: true`. Read as it arrives: the headers, then the
+/// a socket as the browser's engine opens a live document's own
+/// (`docs/plans/client-travel.md`, section 5): a GET over HTTP/1.1 of
+/// the page's address with `Kissly-Request: <page> 0`, `Kissly-Stream: 1`
+/// and the engine's build. Read as it arrives: the headers, then the
 /// chunks of the body, decoded, then the body's SSE events. Every wait
 /// has a deadline.
 const LiveStream = struct {
@@ -2963,15 +2973,25 @@ const LiveStream = struct {
     body: [received_max]u8,
     body_len: usize,
     events_pos: usize,
-    /// The terminating chunk was received: the stream finished, as a
-    /// stream the server ends never does.
+    /// The terminating chunk was received: the server ended the stream
+    /// (an engine's stream is ended with it, a refusal for room too).
     terminated: bool,
     /// The server closed the connection.
     closed: bool,
 
     const received_max = 256 * 1024;
 
-    fn open(dev: *const ProjectServer, path: []const u8, cookie: ?[]const u8) !*LiveStream {
+    /// `page`: the number of the page (the tab) that asks, written as
+    /// its 32 hex digits; never zero.
+    fn open(
+        dev: *const ProjectServer,
+        path: []const u8,
+        cookie: ?[]const u8,
+        build: []const u8,
+        page: usize,
+    ) !*LiveStream {
+        assert(page != 0);
+        assert(build.len == 32);
         const stream = try dev.shell.arena.allocator().create(LiveStream);
         stream.* = .{
             .socket = try std.net.tcpConnectToAddress(
@@ -2995,8 +3015,9 @@ const LiveStream = struct {
             "";
         try stream.socket.writeAll(try dev.shell.fmt(
             "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n" ++
-                "Datastar-Request: true\r\n{s}\r\n",
-            .{ path, cookie_line },
+                "Kissly-Request: {x:0>32} 0\r\nKissly-Stream: 1\r\nKissly-Build: {s}\r\n" ++
+                "{s}\r\n",
+            .{ path, page, build, cookie_line },
         ));
         try stream.headers_read(dev.shell);
         return stream;
@@ -3051,7 +3072,7 @@ const LiveStream = struct {
         stream.chunks_pos = end + "\r\n\r\n".len;
     }
 
-    /// The next event that is a page (`datastar-patch-elements`), within
+    /// The next event that is a page (`kissly`), within
     /// `stream_wait_ms`.
     fn page_next(stream: *LiveStream) ![]const u8 {
         const event = try stream.event_next(stream_wait_ms) orelse return error.StreamEnded;
@@ -3086,7 +3107,7 @@ const LiveStream = struct {
                 if (rest[0] == ':') continue;
                 return rest[0..end];
             }
-            if (stream.closed) {
+            if (stream.closed or stream.terminated) {
                 // An event cut in half is not one.
                 try std.testing.expectEqual(@as(usize, 0), rest.len);
                 return null;
@@ -3181,8 +3202,24 @@ const stream_places_per_visitor = 4;
 /// (`live_spread_percent`).
 const stream_retry_first_min_ms = 4_000;
 const stream_retry_first_max_ms = 6_000;
-/// The first line of a page's event (`src/framework/sse.zig`).
-const patch_event_head = "event: datastar-patch-elements\n";
+/// The first line of a page's event (`src/framework/kissly.zig`).
+const patch_event_head = "event: kissly\n";
+
+/// The engine's build of the project `dev` serves, read where a page
+/// names the engine's file (`<script src=/kissly-<build>.js>`).
+fn engine_build_of(dev: *const ProjectServer) ![]const u8 {
+    const page = try dev.request(.GET, "/", null);
+    try page.expect_ok();
+    const prefix = "<script src=/kissly-";
+    const start = (std.mem.indexOf(u8, page.body, prefix) orelse
+        return error.PageNamesNoEngine) + prefix.len;
+    if (page.body.len < start + 32) return error.PageNamesNoEngine;
+    const build = page.body[start..][0..32];
+    for (build) |digit| {
+        if (!std.ascii.isHex(digit) or std.ascii.isUpper(digit)) return error.PageNamesNoEngine;
+    }
+    return try dev.shell.arena.allocator().dupe(u8, build);
+}
 
 /// A `__Host-tiger_id` cookie's value: `<visitor>.<user>.<issued>.<signature>`,
 /// each id 32 hex digits, the stamp 16 (`auth.zig`).
