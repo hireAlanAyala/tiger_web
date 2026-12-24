@@ -4,7 +4,7 @@ The docs have three families written by hand, and a fourth written from the code
 
 ## Fast track
 High level. Hooks the reader and gives them enough value to stay. Short pages, read in order, the why and a gist of the how.
-Pages: Why Kissly, Operations, Constraints, Languages, Replay, Speed, Promises.
+Pages: Why Kissly, Operations, Constraints, Any language, Replay, Speed, Promises.
 No Get started yet: these are public docs for a private alpha.
 
 ## Deep dive
@@ -25,9 +25,7 @@ Pages: Every command and flag, Every limit.
 
 What a chapter says is checked against the code by `./zig/zig build tidy` (`src/docs_check.zig`): a flag of the command line, a build error's name in square brackets after `error`, and a number with its unit (`5 seconds`, `64 KB`) must exist in the reference, or the check names the file and line. A number that is not a limit (a measurement, an example) is listed there with what it is.
 
-The code in the chapters is TypeScript of today's SDK. Nothing in CI compiles it: each sample was checked by building it in a project scaffolded with `tiger-web new --ts` (`tiger-web build src/`) and running it under `tiger-web dev`. Check a new or changed sample the same way, or take it from a file the tests build (`examples/ecommerce-ts/handlers`, `templates/`). Describe only what the code does today: no plans, no SDKs that do not exist.
-
-`snippets/` holds one operation in five languages for the language picker (`<!--LANGS name-->` in a chapter, `langs` in build.py). No chapter uses it: only the TypeScript SDK exists, and the other four files show SDKs that do not.
+The code in the chapters and in `snippets/` is not compiled or run by anything: it shows SDKs that do not exist yet (Rust in the chapters, five languages in `snippets/`), and its TypeScript is not today's SDK either (`PrefetchCtx`, `req.param`). When a chapter shows code of an SDK that exists, take it from a file the tests build.
 
 ## Where new content goes
 - Would it hook a new reader in a few minutes? Fast track.

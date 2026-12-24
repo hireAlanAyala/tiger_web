@@ -17,6 +17,18 @@ function cssSection(rootId, cls) {
   };
 }
 
+// Simulation draws its year cells once, then plays like the others.
+(() => {
+  const root = document.getElementById('kissly-simulation-minimal');
+  root.querySelectorAll('.sm-year').forEach(year => {
+    for (let i = 0; i < 20; i++) {
+      const cell = document.createElement('i');
+      cell.style.setProperty('--cell-delay', (i % 5 * 88 + Math.floor(i / 5) * 22) + 'ms');
+      year.appendChild(cell);
+    }
+  });
+})();
+
 // Replay is driven by timers, and its operations can be clicked.
 const replay = (() => {
   const root = document.getElementById('kissly-replay-inspectable');
@@ -61,9 +73,14 @@ const replay = (() => {
 
 // Each section with how long one play lasts, in ms (from its CSS or timers).
 const sections = new Map([
+  ['feature-agents', [cssSection('kissly-agent-feedback', 'af-playing'), 3750]],
   ['feature-replay', [replay, 3900]],
+  ['feature-simulation', [cssSection('kissly-simulation-minimal', 'sm-animate'), 2250]],
   ['feature-assertions', [cssSection('kissly-assertions-minimal', 'as-playing'), 2400]],
+  ['feature-fuzzing', [cssSection('kissly-fuzzing', 'extra-playing'), 1400]],
+  ['feature-patrol', [cssSection('kissly-patrol-orchestrated', 'po-playing'), 1850]],
   ['feature-limits', [cssSection('kissly-fixed-limits', 'extra-playing'), 1100]],
+  ['feature-languages', [cssSection('kissly-any-language-extended', 'al-playing'), 1750]],
   ['feature-fast', [cssSection('kissly-fast-comparison', 'fc-playing'), 1000]],
   ['feature-cli', [cssSection('kissly-cli-real', 'cr-playing'), 2450]],
 ]);

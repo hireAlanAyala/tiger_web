@@ -94,6 +94,11 @@ const excused = [_]Excused{
     .{ .path = "docs/guide/scaling.md", .text = "5KB", .why = example },
     .{ .path = "docs/guide/where-a-rule-goes.md", .text = "10 ms", .why = tick },
     .{ .path = "docs/guide/workers.md", .text = "4,080 bytes", .why = derived },
+    .{
+        .path = "site/docs/13-dev-tools-and-the-cli.md",
+        .text = "error[K012]",
+        .why = "the website's picture of an error, drawn before the build's errors had names",
+    },
 };
 
 /// How many times each entry of the lists above was met.

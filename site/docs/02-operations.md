@@ -4,7 +4,7 @@ An operation is one thing a user can do, like adding a todo.
 
 If you've used other frameworks, it's an API route: a request comes in, and an answer goes back.
 
-You give each operation a name that starts with a dot, like `.add_todo`. It's like naming a variable: lowercase letters, digits and `_`, starting with a letter.
+You give each operation a name that starts with a dot, like `.add_todo`. It's like naming a variable: call it anything you want.
 
 An operation is made of four small functions, called phases. You mark each one with a comment that names its phase and its operation:
 
@@ -15,9 +15,24 @@ An operation is made of four small functions, called phases. You mark each one w
       └── the phase
 ```
 
-The shared name, `.add_todo`, chains the four functions together. The function names don't matter.
+Here's a whole operation at a glance:
 
-The examples in these docs are TypeScript, the language Kissly's SDK is written for today.
+```rust
+// [route] .add_todo
+// match POST /todos
+fn a(req) { /* read the request */ }
+
+// [prefetch] .add_todo
+fn b(ctx, db) { /* query the database */ }
+
+// [handle] .add_todo
+fn c(ctx, db) { /* decide and save to the database */ }
+
+// [render] .add_todo
+fn d(ctx) { /* build the answer */ }
+```
+
+The shared name, `.add_todo`, chains the four functions together. Call it anything you like. The function names don't matter.
 
 ## Phases
 
@@ -25,51 +40,45 @@ Every operation moves through four phases. Each phase may do only certain things
 
 **1. Route:** takes in the user's input and names the action the other phases carry out.
 
-```ts
+```rust
 // [route] .add_todo
 // match POST /todos
-export function route(req: RouteRequest): RouteResult | null {
-  const title = String(JSON.parse(req.body || "{}").title || "");
-  if (!title) return null;
-  return { data: { title } };
+pub fn route(req: &Request) -> Option<AddTodo> {
+    Some(AddTodo { title: req.param("title")?.to_string() })
 }
 ```
 
-**2. Prefetch:** says which queries the action needs. Kissly runs them.
+**2. Prefetch:** runs queries on the database to get the data the action needs.
 
-```ts
+```rust
 // [prefetch] .add_todo
-export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
-  return { same: db.query("SELECT id FROM todos WHERE title = ?1", ctx.data.title) };
+pub fn prefetch(ctx: &PrefetchCtx, db: &PrefetchDb) -> Prefetched {
+    Prefetched { same: db.query("SELECT id FROM todos WHERE title = ?1", &ctx.data.title) }
 }
 ```
 
-**3. Handle:** makes the decision, the same way every time, from those rows alone.
+**3. Handle:** makes the decision, the same way every time, from that data alone.
 
-```ts
+```rust
 // [handle] .add_todo
-export function handle(ctx: HandleContext, db: WriteDb): string {
-  if (ctx.prefetched.same) return "taken";
-  db.execute("INSERT INTO todos (id, title, added_at) VALUES (?1, ?2, ?3)",
-    ctx.random.id("todo"), ctx.data.title, ctx.now);
-  return "ok";
+pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
+    if ctx.prefetched.same.is_some() { return Status::Taken; }
+    db.execute("INSERT INTO todos (title) VALUES (?1)", &ctx.data.title);
+    Status::Ok
 }
 ```
 
 **4. Render:** controls what goes back to the user.
 
-```ts
+```rust
 // [render] .add_todo
-export function render(ctx: RenderContext): string {
-  switch (ctx.status) {
-    case "ok": return "<p>Added.</p>";
-    case "taken": return "<p>That todo is already on your list.</p>";
-  }
-  throw new Error("unreachable: " + ctx.status);
+pub fn render(ctx: &RenderCtx) -> String {
+    match ctx.status {
+        Status::Ok => "<p>Added.</p>".into(),
+        Status::Taken => "<p>That todo is already on your list.</p>".into(),
+    }
 }
 ```
 
-The types come from the SDK: `import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";`.
-
 !!! note "Notes"
-    A request's phases can live in different files.
+    An operation's phases can live in any file.
