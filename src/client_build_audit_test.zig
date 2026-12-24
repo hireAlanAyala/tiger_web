@@ -163,3 +163,22 @@ test "pages in parse5: a bound attribute's marker before a `=`" {
     const copy = result.output.copies[0];
     try testing.expect(std.mem.indexOf(u8, copy, "\" data-k-a-0=1 =x>y</a>") != null);
 }
+
+test "review 2: `<!--` in a script that is not a signals script" {
+    // After `<!--` a browser's tokenizer reads a script in its escaped
+    // states, where a later `<script>` makes the next `</script>` part
+    // of the text: the script the build read as closed went on, through
+    // the quote of the next tag's value, and the tag after it was the
+    // visitor's. No script may hold `<!--`, whatever its type.
+    try refused(
+        project("const t = `<script type=\"application/json\"><!--<script>--!></script>" ++
+            "<p title=\"</script><p class=${esc(v)}>\">x</p>`;"),
+        .client_script_comment_open,
+        "<!--",
+    );
+    try refused(
+        project("const t = `<script src=\"/a.js\"> <!-- </script><p>${esc(v)}</p>`;"),
+        .client_script_comment_open,
+        "<!--",
+    );
+}

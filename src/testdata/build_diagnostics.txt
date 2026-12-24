@@ -1504,7 +1504,7 @@ error[client_markup_declaration]: a `<!...>`, `<?...>` or `</...>` that is neith
   |                ^^^^^^^^^ a CDATA section
   |
   = why: a browser reads `<![CDATA[` as a section that runs to `]]>` inside <svg> and <math> and as a comment that ends at the first `>` everywhere else, so what follows it, a server value among it, is markup in one reading and text in the other; the other forms are comments to today's browsers and may be more to the next. The build does not guess which reading a browser takes
-  = help: write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`
+  = help: in an svg pasted from a file, delete the first line (`<?xml ... ?>`) and every `<![CDATA[` and `]]>` (keep what is between them, with `<` as `&lt;` and `&` as `&amp;`): a browser needs none of them in a page. Elsewhere, write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`
 
 error[client_plaintext]: a <plaintext> element
  --> src/notes.ts:2:26
@@ -1655,6 +1655,16 @@ error[client_script_markup_open]: a `<` that begins a tag or a comment in a sign
   |
   = why: a browser reads a script's content as markup inside <svg> and <math>, and after `<!--` it takes a later `<script` for part of the script's text: the engine would find another script than the build compiled. A `<` before a letter, `/`, `!` or `?` is where the two readings part
   = help: put a space after the `<` (`a < b`); in a string, write the `<` apart (`"<" + "b"`), or take the text from the server (`sig t = ${value(t)};`)
+
+error[client_script_comment_open]: `<!--` inside a script
+ --> src/notes.ts:2:43
+  |
+1 | export function render() {
+2 |   return `<script type="application/json"><!-- {"a": 1} --></script>`;
+  |                                           ^^^^ `<!--` in a script's content
+  |
+  = why: after `<!--` a browser reads a script otherwise than the build does: a later `<script` there makes the next `</script>` part of the script's text, so the script goes on past where the build read its end, and the markup after it, a server value's place among it, is read as something else. The build does not follow that reading; it refuses what begins it, in a script of any type, with or without `src`
+  = help: delete the `<!--` (and its `-->`): no browser needs a script's content hidden in a comment; in a string or in JSON, write the `<` as `\u003c`
 
 error[client_import_leaves_project]: an import that leaves the project's directory
  --> src/notes.ts:1:24

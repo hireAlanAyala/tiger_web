@@ -452,7 +452,7 @@ test "review 7: `value(...)` in an attribute, and anything in srcdoc" {
 test "review 9: what a signals script may not hold or be" {
     try refused(
         page("<script type=\"kissly\">sig a = \"<!--<script>\";</script>"),
-        .client_script_markup_open,
+        .client_script_comment_open,
         "<!--",
     );
     try refused(

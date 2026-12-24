@@ -142,7 +142,10 @@ pub const texts_place = .{
             "follows it, a server value among it, is markup in one reading and text in " ++
             "the other; the other forms are comments to today's browsers and may be " ++
             "more to the next. The build does not guess which reading a browser takes",
-        "write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`",
+        "in an svg pasted from a file, delete the first line (`<?xml ... ?>`) and every " ++
+            "`<![CDATA[` and `]]>` (keep what is between them, with `<` as `&lt;` and " ++
+            "`&` as `&amp;`): a browser needs none of them in a page. Elsewhere, write a " ++
+            "comment as `<!-- ... -->`, and a `<` that is text as `&lt;`",
     ),
     .client_plaintext = error_text(
         "a <plaintext> element",
@@ -261,6 +264,18 @@ pub const texts_place = .{
             "letter, `/`, `!` or `?` is where the two readings part",
         "put a space after the `<` (`a < b`); in a string, write the `<` apart " ++
             "(`\"<\" + \"b\"`), or take the text from the server (`sig t = ${value(t)};`)",
+    ),
+    .client_script_comment_open = error_text(
+        "`<!--` inside a script",
+        "`<!--` in a script's content",
+        "after `<!--` a browser reads a script otherwise than the build does: a later " ++
+            "`<script` there makes the next `</script>` part of the script's text, so " ++
+            "the script goes on past where the build read its end, and the markup after " ++
+            "it, a server value's place among it, is read as something else. The build " ++
+            "does not follow that reading; it refuses what begins it, in a script of " ++
+            "any type, with or without `src`",
+        "delete the `<!--` (and its `-->`): no browser needs a script's content hidden " ++
+            "in a comment; in a string or in JSON, write the `<` as `\\u003c`",
     ),
     .client_import_leaves_project = error_text(
         "an import that leaves the project's directory",

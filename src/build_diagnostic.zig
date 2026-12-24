@@ -720,6 +720,7 @@ pub const Kind = enum(u8) {
     client_srcdoc,
     client_script_type_not_exact,
     client_script_markup_open,
+    client_script_comment_open,
     client_import_leaves_project,
     // A handler attribute and a `{{ }}`.
     client_attribute_duplicate,

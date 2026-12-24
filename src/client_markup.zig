@@ -15,6 +15,33 @@
 //! refused (`comments_check`), so a visitor's text is where the build
 //! read it under every reading a browser may take.
 //!
+//! Every state of the standard's tokenizer, and which of three things
+//! holds for it:
+//!
+//! - Followed, a function of the bytes alone: data; tag open, end tag
+//!   open, tag name; the attribute name and value states and
+//!   self-closing start tag; markup declaration open; the comment
+//!   states; bogus comment; the DOCTYPE states (read as one: each ends
+//!   at the first `>`); the character reference states, which change
+//!   no state (a reference is text in text and in a value).
+//! - Entered or not as the tree builder says, so read both ways
+//!   (`raw_contents_check`): RCDATA (`<title>`, `<textarea>`), RAWTEXT
+//!   (`<style>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`,
+//!   `<noscript>`) and script data, each with its less-than sign and
+//!   end tag states. Inside svg or math, in a select, or without
+//!   scripting, a browser reads the same bytes in data.
+//! - Never entered, because what begins them is refused:
+//!   the script data escaped and double escaped states (all of them
+//!   begin with `<!--` in script data: `client_script_comment_open`,
+//!   for every script element); PLAINTEXT (`<plaintext>`:
+//!   `client_plaintext`); the CDATA section states (`<![CDATA[`, as
+//!   every `<!` that opens neither a comment nor the doctype:
+//!   `client_markup_declaration`, which also refuses `<?`, a bogus
+//!   comment to every reader but one that knows XML).
+//!
+//! There is no fourth kind: a state added to this file is added to
+//! this list.
+//!
 //! A literal is markup when it holds a tag, a comment or a doctype, or
 //! sits in a hole of one that does. A literal nested in a hole of
 //! another begins in the reading state at that hole (`html.Start`: the
@@ -682,6 +709,19 @@ fn raw_contents_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.
         const content = tag.content orelse continue;
         const a = content.start;
         const b = if (content.end == none) @as(u32, @intCast(literal.text.len)) else content.end;
+        if (std.mem.eql(u8, tag.name, "script")) {
+            // The script data escaped states begin with `<!--` and
+            // with nothing else: no script holds it, so they are never
+            // entered, and a script ends at its first `</script>` to
+            // every reader.
+            if (std.mem.indexOf(u8, literal.text[a..b], "<!--")) |found| {
+                return pass.refuse(
+                    .client_script_comment_open,
+                    span_of(literal, a + found, a + found + 4),
+                    "",
+                );
+            }
+        }
         if (signals_script(literal, tokens, tag)) {
             try script_markup_check(pass, literal, a, b);
         }

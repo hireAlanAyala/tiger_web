@@ -30,8 +30,14 @@
 //! take: `client_markup.zig` refuses every literal that the two readings
 //! would read differently (`raw_contents_check`, `comments_check`), so
 //! what is read here is what every browser reads. Nor followed: the
-//! script data escape states (`<!--<script>` inside a script), refused
-//! there by the same check.
+//! script data escaped states (after `<!--` inside a script, where a
+//! later `<script` makes the next `</script>` text). Nothing here
+//! models them: `client_markup.zig` refuses `<!--` in the content of
+//! every script element, of any type, with or without `src`
+//! (`client_script_comment_open`), and they begin with nothing else.
+//! The whole list of the tokenizer's states, and why each is followed
+//! here, read both ways or never entered, is in `client_markup.zig`'s
+//! header.
 //!
 //! Text is UTF-8: every state change is on an ASCII byte, so a byte of
 //! a longer character is "anything else" in every state, as its

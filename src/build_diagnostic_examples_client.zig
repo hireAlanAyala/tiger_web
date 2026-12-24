@@ -59,6 +59,11 @@ pub fn example_place(kind: Kind) ?Example {
             .source = script("sig n = 1;\nfunction more(a) { return n<a; }"),
             .at = "<a",
         },
+        .client_script_comment_open => .{
+            .path = ts,
+            .source = page("<script type=\"application/json\"><!-- {\"a\": 1} --></script>"),
+            .at = "<!--",
+        },
         .client_import_leaves_project => .{
             .path = ts,
             .source = "import { layout } from \"../../shared/layout.ts\";\n",
