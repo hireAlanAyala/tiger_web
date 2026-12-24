@@ -405,7 +405,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             slot.header.slot_state = .call_written;
             @atomicStore(u64, &slot.header.owner, owner, .release);
 
-            self.server_seqs[slot_index] += 1;
+            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
             const seq_ptr: *u32 = &slot.header.server_seq;
             @atomicStore(u32, seq_ptr, self.server_seqs[slot_index], .release);
         }
@@ -455,7 +455,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 
             // Increment seq with release ordering — all payload stores
             // are visible before the seq update.
-            self.server_seqs[slot_index] += 1;
+            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
             const seq_ptr: *u32 = &slot.header.server_seq;
             @atomicStore(u32, seq_ptr, self.server_seqs[slot_index], .release);
         }

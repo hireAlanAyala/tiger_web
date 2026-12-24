@@ -9,7 +9,7 @@
 // Run: npx tsx packages/ts/test/shm_poll_test.ts
 
 import { createRequire } from "node:module";
-import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
+import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS, sequenceNext } from "../src/shm_layout.ts";
 import { buildCallFrame } from "../src/protocol_generated.ts";
 import { answerChecked } from "../src/shm_client.ts";
 
@@ -50,7 +50,7 @@ function callWrite(region: Buffer, slot: number, owner: bigint, requestId: bigin
   region[header + HEADER_OFFSETS.SLOT_STATE] = 1;
   region.writeBigUInt64LE(owner, header + HEADER_OFFSETS.OWNER);
   const seq = region.readUInt32LE(header + HEADER_OFFSETS.SERVER_SEQ);
-  region.writeUInt32LE(seq + 1, header + HEADER_OFFSETS.SERVER_SEQ);
+  region.writeUInt32LE(sequenceNext(seq), header + HEADER_OFFSETS.SERVER_SEQ);
 }
 
 /** One poll as the process `processId`; the request ids it was called back for. */
@@ -146,6 +146,38 @@ function poll(region: Buffer, lastSeqs: Uint32Array, processId: bigint): bigint[
   check("a result of the slot's size is written",
     full.readUInt32LE(header + HEADER_OFFSETS.RESPONSE_LEN) === frameMax &&
       full.readUInt32LE(header + HEADER_OFFSETS.SIDECAR_SEQ) === 1);
+}
+
+// --- The sequence numbers wrap past 2^32 - 1 to 1, and the poll follows.
+{
+  const most = 0xffff_ffff;
+  const region = Buffer.alloc(regionSize);
+  const header = slotHeader(0);
+  // The slot has carried 2^32 - 1 CALLs, this process took the last,
+  // and its answers' count is at the most too.
+  region.writeUInt32LE(most - 1, header + HEADER_OFFSETS.SERVER_SEQ);
+  callWrite(region, 0, mine, 40n);
+  region.writeUInt32LE(most, header + HEADER_OFFSETS.SIDECAR_SEQ);
+  const lastSeqs = new Uint32Array(slotCount);
+  lastSeqs[0] = most;
+  check("the CALL it took is not run again", poll(region, lastSeqs, mine).length === 0);
+
+  callWrite(region, 0, mine, 41n);
+  check("the next CALL's number wraps to 1, skipping 0",
+    region.readUInt32LE(header + HEADER_OFFSETS.SERVER_SEQ) === 1);
+  const ran = poll(region, lastSeqs, mine);
+  check("and it is run", ran.join() === "41", ran.join());
+  check("its answer's count wraps to 1, skipping 0",
+    region.readUInt32LE(header + HEADER_OFFSETS.SIDECAR_SEQ) === 1);
+  check("once", poll(region, lastSeqs, mine).length === 0);
+}
+
+// --- A slot never written has the number 0, and nothing to run.
+{
+  const region = Buffer.alloc(regionSize);
+  const header = slotHeader(0);
+  region.writeBigUInt64LE(mine, header + HEADER_OFFSETS.OWNER);
+  check("a slot at 0 is not run", poll(region, new Uint32Array(slotCount), mine).length === 0);
 }
 
 // --- The sidecar's side: it never hands the poll such a result.

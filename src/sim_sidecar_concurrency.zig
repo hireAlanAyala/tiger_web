@@ -182,7 +182,7 @@ fn two_trip_mutation_waits_in_its_slot(h: *TestHarness, first_slot: u8) !void {
 
     const first_seq = @atomicLoad(u32, &region.slots[first_slot].header.server_seq, .acquire);
     h.sidecar.last_seen_server_seq[first_slot] = first_seq;
-    h.sidecar.last_seen_server_seq[other_slot] = other_seq - 1;
+    h.sidecar.last_seen_server_seq[other_slot] = other_seq -% 1;
     h.sidecar.tick();
     h.sidecar.enabled = false;
     h.run_server_until(one_slot_waits_for_the_turn);

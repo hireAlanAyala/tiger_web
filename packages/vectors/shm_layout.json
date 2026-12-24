@@ -12,8 +12,8 @@
   "slot_header": {
     "size": 64,
     "fields": {
-      "server_seq":   { "offset": 0,  "size": 4, "type": "u32 LE", "description": "Server increments after writing CALL to request area." },
-      "sidecar_seq":  { "offset": 4,  "size": 4, "type": "u32 LE", "description": "Sidecar increments after writing RESULT to response area." },
+      "server_seq":   { "offset": 0,  "size": 4, "type": "u32 LE", "description": "Server moves it to its next number (see sequence) after writing CALL to request area." },
+      "sidecar_seq":  { "offset": 4,  "size": 4, "type": "u32 LE", "description": "Request region: the sidecar moves it to its next number (see sequence) after writing RESULT to response area. Worker region: the process writes the server_seq of the frame it answers." },
       "request_len":  { "offset": 8,  "size": 4, "type": "u32 LE", "description": "Byte length of CALL frame in request area." },
       "response_len": { "offset": 12, "size": 4, "type": "u32 LE", "description": "Byte length of RESULT frame in response area." },
       "request_crc":  { "offset": 16, "size": 4, "type": "u32 LE", "description": "CRC32 of (request_len as LE bytes ++ request payload)." },
@@ -41,7 +41,12 @@
     "example": "For a 11-byte payload: crc32([0x0B, 0x00, 0x00, 0x00] ++ payload[0..11])"
   },
   "coordination": {
-    "server_to_sidecar": "Server writes request area + request_len + request_crc + slot_state + owner, then increments server_seq with release ordering. Sidecar busy-polls server_seq.",
-    "sidecar_to_server": "Sidecar writes response area + response_len + response_crc + slot_state, then increments sidecar_seq with release ordering. Server busy-polls sidecar_seq."
+    "server_to_sidecar": "Server writes request area + request_len + request_crc + slot_state + owner, then moves server_seq to its next number with release ordering. Sidecar busy-polls server_seq.",
+    "sidecar_to_server": "Sidecar writes response area + response_len + response_crc + slot_state, then moves sidecar_seq to its next number with release ordering. Server busy-polls sidecar_seq."
+  },
+  "sequence": {
+    "next": "One more, wrapping past 2^32 - 1, and 0 skipped: 0xFFFFFFFF -> 1. 0 is a slot that has never held a frame.",
+    "new": "A reader takes a frame when the number is not 0 and differs from the one it took last. Equality only: an order compare stops a slot at the wrap.",
+    "examples": [[0, 1], [1, 2], [4294967294, 4294967295], [4294967295, 1]]
   }
 }
