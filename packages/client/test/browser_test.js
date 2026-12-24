@@ -93,12 +93,17 @@ async function harvest(where) {
   }
 }
 let current = null
+// The wait before a stream that ended is opened again: the server gives
+// none at a stream's opening, so the engine's own (a second), shortened
+// on each page opened here when a section sets it.
+let streamRetryMs = null
 async function open(url) {
   if (current !== null) await harvest(current)
   current = section + ' ' + url
   await js('window.__old = true').catch(() => {})
   await navigate(base + url)
   await until('!window.__old && document.readyState !== "loading" && (!document.querySelector("script[src^=\'/kissly-\']") || (window.kissly && kissly.ready))', `page ${url}`)
+  if (streamRetryMs !== null) await js(`window.kissly ? (kissly.debug.options.streamRetryMs = ${streamRetryMs}) : null`)
 }
 let promises = 0
 async function start(expression) {
@@ -169,7 +174,7 @@ process.exit(failed.length === 0 && results.length > 0 ? 0 : 1)
 
 async function sectionA() {
   section = 'A'
-  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  control.reset(); streamRetryMs = 100; ctl.heartbeatMs = 300
   await open('/board')
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
   await until(`${record}.decisions.some((d) => d.reason.startsWith('the same sum'))`, 'the first event')
@@ -213,7 +218,7 @@ async function sectionA() {
 
 async function sectionB() {
   section = 'B'
-  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  control.reset(); streamRetryMs = 100; ctl.heartbeatMs = 300
   await open('/shop')
   check('before any stream, the inventory is the page\'s', await js(`document.getElementById('inventory').dataset.drawnBy`), 'page')
   let n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
@@ -321,10 +326,13 @@ async function sectionD() {
   await settle(n)
   check('the same list as an event: B sees the new C and D\'s value from before the answer; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before'], ['C2', 'after1']], 'after2'])
   await open('/items?shape=split&n=1')
-  check('a document split over two html items is refused (by the SDK, naming the render): the failure page', await js(`document.title`), 'Failed')
+  check('a document split over two html items is refused (by the SDK, naming the render): the server\'s failure document, no engine on it',
+    await js(`({ title: document.title, failure: document.body.dataset.tigerWebFailure, engine: document.querySelectorAll('script').length, reference: /^Reference: [0-9a-f]{32}$/.test(document.querySelector('p:last-of-type').textContent) })`),
+    { title: 'This could not be done', failure: 'failed', engine: 0, reference: true })
+  await open('/items?shape=fragments&n=1')
   n = await start(`kissly.operation.get_items(null, { shape: 'split', n: '3' })`)
   await settle(n)
-  check('the same list asked for by a call: the failure notice', await js(`document.getElementById('kissly-failure').textContent.includes('The operation failed')`), true)
+  check('the same list asked for by a call: the failure notice', await js(`document.getElementById('kissly-failure').textContent.includes('Trying again will not help.')`), true)
   await open('/items?shape=edges&n=1')
   check('a document: adjacent items, an empty item, a trailing newline, CR LF in a textarea', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-1', x2: '2-1', x3: 't1', x4: 'a1\nb\nc' })
   check('the answer script: a js value holding </script>, <!--, quotes and 30 KB arrives exact; a raw U+2028 from another SDK too', await js(`[window.__edge[0] === ${JSON.stringify(hostile)}, window.__edge[0].length, window.__edge[1] === 'raw\\u2028and\\u2029']`), [true, hostile.length, true])
@@ -359,21 +367,32 @@ async function sectionD() {
 
 async function sectionE() {
   section = 'E'
-  control.reset(); ctl.retryMs = 100
+  control.reset(); streamRetryMs = 100
   await open('/shop')
   control.hold((i) => i.op === 'search', { once: true })
   let n = await start(`kissly.operation.search(null, { q: 'ab' })`)
   await control.waitHeld((i) => i.op === 'search')
   control.release(control.held((i) => i.op === 'search')[0], { cut: true })
-  check('cut mid-way: nothing applied; the promise rejects with NoReply', [await settle(n), await js(`document.getElementById('results').children.length`), await js(`kissly.debug.value('resultsFor')`)], ['rejected:NoReply:cut, with part of an event', 0, ''])
+  check('closed mid-way (a body with no length: its end to the browser): nothing applied; the promise rejects with NoReply', [await settle(n), await js(`document.getElementById('results').children.length`), await js(`kissly.debug.value('resultsFor')`)], ['rejected:NoReply:ended, with part of an event', 0, ''])
+  control.hold((i) => i.op === 'search', { once: true })
+  n = await start(`kissly.operation.search(null, { q: 'ab' })`)
+  await control.waitHeld((i) => i.op === 'search')
+  control.release(control.held((i) => i.op === 'search')[0], { cut: true, reset: true })
+  check('reset mid-way (a proxy, the network): nothing applied; the promise rejects with NoReply', [await settle(n), await js(`document.getElementById('results').children.length`), await js(`kissly.debug.value('resultsFor')`)], ['rejected:NoReply:cut, with part of an event', 0, ''])
   const calls = (op) => ctl.log.filter((l) => l.kind === 'call' && l.op === op).length
   let c0 = calls('search')
+  // The browser sends a request again by itself only on a connection it
+  // reused: a call's answer closes its connection (as the server's does),
+  // so one idle connection is made first, as a document or a file leaves.
+  const idleConnection = () => js(`fetch('/style-0.css', { cache: 'no-store' }).then((r) => r.text())`)
+  await idleConnection()
   control.hold((i) => i.op === 'search', { once: true, drop: true })
   n = await start(`kissly.operation.search(null, { q: 'ab' })`)
   if (differs.sends > 1) {
     check('closed before any byte of a reply, once: the browser sends the GET again by itself, and the engine sees an answer (section 6)', [await settle(n), calls('search') - c0], ['resolved', 2])
     c0 = calls('board_add')
     const cards0 = ctl.db.board.cards.length
+    await idleConnection()
     control.hold((i) => i.op === 'board_add', { once: true, drop: true })
     n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
     check('... a POST too: the write runs twice, which only the operation\'s own rows can tell (section 6)', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['resolved', 2, 2])
@@ -381,11 +400,13 @@ async function sectionE() {
     check('closed before any byte of a reply, once: this browser does not send the GET again: NoReply', [await settle(n), calls('search') - c0], ['rejected:NoReply:connection', 1])
     c0 = calls('board_add')
     const cards0 = ctl.db.board.cards.length
+    await idleConnection()
     control.hold((i) => i.op === 'board_add', { once: true, drop: true })
     n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
     check('... nor a POST: the write ran once, and the page is not told whether it did', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['rejected:NoReply:connection', 1, 1])
   }
   c0 = calls('search')
+  await idleConnection()
   control.hold((i) => i.op === 'search', { times: differs.sends, drop: true })
   n = await start(`kissly.operation.search(null, { q: 'ab' })`)
   check(`closed before any byte ${differs.sends} times (every resend of this browser too): NoReply, after ${differs.sends} requests`, [await settle(n), calls('search') - c0], ['rejected:NoReply:connection', differs.sends])
@@ -427,24 +448,24 @@ async function sectionE() {
 
 async function sectionF() {
   section = 'F'
-  control.reset(); ctl.retryMs = 100
+  control.reset(); streamRetryMs = 100
   await open('/shop')
   let n = await start(`kissly.operation.fail(null, {})`); await settle(n)
   n = await start(`kissly.operation.fail(null, {})`)
   check('a failure\'s promise resolves (the teapot)', await settle(n), 'resolved')
-  check('two failures in a row leave one notice, the second, at the end of <body>', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent, last: document.body.lastElementChild.id })`), { count: 1, text: `The operation failed. Nothing was applied. Reference ${ctl.references.toString(16).padStart(8, '0')}.`, last: 'kissly-failure' })
+  check('two failures in a row leave one notice, the second, at the end of <body>', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent, last: document.body.lastElementChild.id })`), { count: 1, text: `This could not be done Nothing was changed. Trying again will not help. Reference: ${ctl.references.toString(16).padStart(32, '0')}`, last: 'kissly-failure' })
   n = await start(`kissly.operation.gone(null, {})`)
-  check('an address no route takes: "This could not be done", resolved', [await settle(n), await text('#kissly-failure')], ['resolved', 'This could not be done.'])
+  check('an address no route takes: "This could not be done", resolved', [await settle(n), await text('#kissly-failure')], ['resolved', 'This could not be done Nothing was changed.'])
   await open('/own-failure')
   n = await start(`kissly.operation.fail(null, {})`); await settle(n)
-  check('a page with its own #kissly-failure gets the notice there', await js(`({ count: document.querySelectorAll('#kissly-failure').length, after: document.getElementById('kissly-failure').previousElementSibling.id, text: document.getElementById('kissly-failure').textContent.startsWith('The operation failed') })`), { count: 1, after: 'top', text: true })
+  check('a page with its own #kissly-failure gets the notice there', await js(`({ count: document.querySelectorAll('#kissly-failure').length, after: document.getElementById('kissly-failure').previousElementSibling.id, text: document.getElementById('kissly-failure').textContent.includes('Trying again will not help.') })`), { count: 1, after: 'top', text: true })
   await open('/board')
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
   n = await start(`kissly.operation.fail(null, {})`); await settle(n)
   const b0 = await decisions()
   control.commit(['board'], (db) => { db.board.version++; db.board.cards.push({ id: 'c9', text: 'x' }) })
   await nextDecision(b0)
-  check('a stream\'s whole-document event does not delete the engine\'s notice', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent.startsWith('The operation failed') })`), { count: 1, text: true })
+  check('a stream\'s whole-document event does not delete the engine\'s notice', await js(`({ count: document.querySelectorAll('#kissly-failure').length, text: document.getElementById('kissly-failure').textContent.includes('Trying again will not help.') })`), { count: 1, text: true })
   check('a write\'s notice is applied on a live whole-document page (no stream draws #kissly-failure)', await js(`${record}.decisions.filter((d) => d.op === 'fail').map((d) => d.actions)`), [['apply']])
   const requests = () => ctl.log.filter((l) => l.kind === 'stream-request').length
   let r0 = requests()
@@ -468,7 +489,7 @@ async function sectionF() {
 
 async function sectionG() {
   section = 'G'
-  control.reset(); ctl.retryMs = 50; ctl.heartbeatMs = 200
+  control.reset(); streamRetryMs = 50; ctl.heartbeatMs = 200
   await open('/board')
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
   await harvest(current)
@@ -535,11 +556,43 @@ async function sectionG() {
   check('a stream refused for room: the call\'s promise waits through the retries and resolves at its first event; every request until then carries its order',
     [waiting, await settle(n), [...new Set(ctl.log.slice(l1).filter((l) => l.kind === 'stream-request').map((l) => l.order))].map((o) => o > 0), await js(`document.getElementById('inventory').dataset.filter`)],
     ['pending', 'resolved', [true], 'ban'])
+  // A live call whose first page cannot be given is a call that failed:
+  // its notice, then the end of the answer. The promise resolves, the
+  // call is not sent again, and no stream of its key is opened again.
+  ctl.throwIn.add('get_inventory')
+  const l2 = ctl.log.length
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'thrown' })`)
+  const resolved = await settle(n)
+  await sleep(600)
+  ctl.throwIn.delete('get_inventory')
+  const after = ctl.log.slice(l2)
+  check('a live call that failed: resolved, its notice shown, sent once, no stream opened again',
+    [resolved, await js(`document.getElementById('kissly-failure')?.dataset.tigerWebFailure ?? null`),
+      after.filter((l) => l.kind === 'stream-request').length, after.filter((l) => l.kind === 'stream-call-failed').length,
+      await js(`${record}.decisions.at(-1).reason`), await js(`kissly.debug.state().streams.get_inventory?.open ?? null`)],
+    ['resolved', 'failed', 1, 1, 'a live call answered with the notice: no stream opened', false])
+  // A stream's request answered once, as the server answers one over
+  // HTTP/1.0: the `retry` beside its event is the wait before the engine
+  // asks again. The engine's own wait is 50 ms here; the server says 600.
+  control.reset(); ctl.pollRetryMs = 600
+  await open('/board')
+  const polled = () => ctl.log.filter((l) => l.kind === 'stream-polled')
+  await untilServer(() => polled().length >= 1, 'the first poll')
+  await sleep(350)
+  const early = polled().length
+  control.commit(['board'], (db) => { db.board.version++ })
+  await untilServer(() => polled().length >= 3, 'the third poll', 5000)
+  const gaps = polled().slice(0, 3).map((l, k, all) => (k === 0 ? null : l.at - all[k - 1].at >= 550)).slice(1)
+  await until(`window.__liveRuns.length === 2`, 'the poll\'s new answer')
+  check('a stream answered once with a retry beside its event (HTTP/1.0): the engine asks again after the server\'s wait, not its own; each answer is applied as a stream\'s event; no stream is held',
+    [early, gaps, await js('window.__liveRuns'), control.streams().length, [...new Set(polled().map((l) => l.order))]],
+    [1, [true, true], [1, 2], 0, [0]])
+  ctl.pollRetryMs = null
 }
 
 async function sectionH() {
   section = 'H'
-  control.reset(); ctl.retryMs = 100; ctl.heartbeatMs = 300
+  control.reset(); streamRetryMs = 100; ctl.heartbeatMs = 300
   await open('/board')
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
   const opened = streamOpens()

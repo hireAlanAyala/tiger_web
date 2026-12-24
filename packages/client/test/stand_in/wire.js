@@ -4,9 +4,9 @@
 // a document's answer script. The Zig server does the same in step 4; the
 // engine reads what this writes.
 import crypto from 'node:crypto'
-
-export const itemsMax = 16
-export const jsonDepthMax = 16
+// The server's limits, from its vectors (packages/vectors/primitives.json,
+// through the SDK's generated constants): never written again here.
+import { items_max as itemsMax, json_depth_max as jsonDepthMax } from '../../../ts/src/protocol_generated.ts'
 const kindByte = { html: 1, js: 2, signals: 3 }
 
 export class AnswerRefusal extends Error {}
@@ -53,20 +53,21 @@ function jsonCheck(text, what) {
 
 const primitive = (v) => typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
 const plainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-export const documentIs = (markup) => /^\s*<(?:!doctype|html)/i.test(markup)
+// Markup that begins, after spaces, tabs and line breaks, with `<!doctype`
+// or `<html`, in any case: a whole document (the Zig server's
+// `document_wraps`, src/framework/kissly.zig).
+export const documentIs = (markup) => /^[ \t\n\r]*<(?:!doctype|html)/i.test(markup)
 
-// The server's checks, refusing the answer whole.
+// The server's checks, refusing the answer whole. It reads no markup: a
+// list with a whole document beside other markup is the SDK's to refuse
+// (renderItems in packages/ts/src/items.ts), not the server's.
 export function itemsCheck(items) {
   if (items.length > itemsMax) throw new AnswerRefusal(`${items.length} items, more than ${itemsMax}`)
-  let documents = 0
-  let htmls = 0
   for (const [i, item] of items.entries()) {
     if (!Object.hasOwn(kindByte, item.kind)) throw new AnswerRefusal(`item ${i}: no kind ${item.kind}`)
     if (typeof item.text !== 'string' || !item.text.isWellFormed()) throw new AnswerRefusal(`item ${i}: not UTF-8`)
     if (item.kind === 'html') {
-      htmls++
       if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(item.text)) throw new AnswerRefusal(`item ${i}: a control byte in markup`)
-      if (documentIs(item.text)) documents++
     } else if (item.kind === 'js') {
       const v = jsonCheck(item.text, `item ${i} (js)`)
       if (!plainObject(v) || typeof v.code !== 'string' || !plainObject(v.values) || Object.keys(v).length !== 2) {
@@ -77,7 +78,6 @@ export function itemsCheck(items) {
       if (!plainObject(v) || !Object.values(v).every(primitive)) throw new AnswerRefusal(`item ${i} (signals): not an object of names to primitives`)
     }
   }
-  if (documents > 0 && htmls > 1) throw new AnswerRefusal('a whole document is the only html item of its list')
 }
 
 // A call's answer and a live event: one event. CR LF and CR in markup are
@@ -98,4 +98,73 @@ export function eventOf(stamp, items) {
 export function answerScriptOf(stamp, live, items) {
   const lines = items.filter((item) => item.kind !== 'html').map((item) => `${item.kind} ${item.text}\n`).join('')
   return `<script type="kissly-answer">\nat ${stamp}${live ? ' live' : ''}\n${lines}</script>`
+}
+
+// A call's answer, whole (`sse.encode_headers`, then the event): no
+// length, the connection closed after it.
+export const callHead = 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n'
+export const callHeaders = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'close' }
+// A navigation's headers (`http_response.backfill_headers`, with the
+// policy), Content-Length added by the writer.
+export const policy = "script-src 'self'; object-src 'none'; base-uri 'none'"
+export function documentHeaders(length) {
+  return {
+    'Content-Type': 'text/html; charset=utf-8', 'Content-Length': length, Connection: 'keep-alive',
+    'Cache-Control': 'no-cache', 'Content-Security-Policy': policy,
+  }
+}
+
+// A stream, as the server writes it (`sse.stream_status_and_headers`,
+// chunks): its headers, each event one chunk, the terminating chunk. No
+// `retry:` at its opening; the refusal's is one chunk, then the
+// terminating chunk at once (`Connection.stream_refuse`, the engine's).
+export const streamHead = 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n' +
+  'X-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n'
+export const streamEndChunk = '0\r\n\r\n'
+export const chunkOf = (text) => `${Buffer.byteLength(text, 'utf8').toString(16)}\r\n${text}\r\n`
+export const streamOpenOf = (event) => streamHead + chunkOf(event)
+export const streamRefusalOf = (retryMs) => streamHead + chunkOf(`retry: ${retryMs}\n\n`) + streamEndChunk
+
+// The framework's own words (src/framework/failure_page.zig, `wording` and
+// `notice_wording`): a failure's three outcomes and the engine's own two.
+export const noticeWording = {
+  nothing_applied: { heading: 'Something went wrong', paragraph: 'Nothing was changed. Please try again.', marker: 'nothing-applied' },
+  failed: { heading: 'This could not be done', paragraph: 'Nothing was changed. Trying again will not help.', marker: 'failed' },
+  saved_not_shown: { heading: 'Your changes were saved', paragraph: 'This page could not be shown. Your changes were saved.', marker: 'saved-not-shown' },
+  out_of_date: { heading: 'This page is out of date.', paragraph: 'Nothing was changed. Reload to continue.', marker: 'out-of-date' },
+  not_done: { heading: 'This could not be done', paragraph: 'Nothing was changed.', marker: 'not-done' },
+}
+
+// The engine's notice: one html item, the element of
+// `engine_element_before` and `engine_element_after`, with the reference
+// (32 hex) when the request held a slot. The development record is not
+// written: the stand-in is a production server.
+export function noticeItems(notice, reference) {
+  const words = noticeWording[notice]
+  const referenceText = reference === null ? '' : ` <span>Reference: ${reference}</span>`
+  const text = `<div id="kissly-failure" class="tiger-web-failure" role="alert" data-tiger-web-failure="${words.marker}" ` +
+    'style="position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:0.75rem 1rem;background:#fff4f4;color:#222;' +
+    'border-bottom:1px solid #d99;font-family:system-ui,sans-serif">' +
+    `<strong>${words.heading}</strong> ${words.paragraph}${referenceText}</div>`
+  return [{ kind: 'html', text }]
+}
+
+// A navigation that failed: the failure document (`navigation_body`).
+export function failureDocument(outcome, reference) {
+  const words = noticeWording[outcome]
+  const referenceText = reference === null ? '' : `<p>Reference: ${reference}</p>\n`
+  return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+    `<title>${words.heading}</title>\n` +
+    '<style>body{font-family:system-ui,sans-serif;line-height:1.5;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#222}</style>\n' +
+    `</head>\n<body data-tiger-web-failure="${words.marker}">\n<h1>${words.heading}</h1>\n<p>${words.paragraph}</p>\n` +
+    referenceText + '</body>\n</html>\n'
+}
+
+// A navigation's document: the html items as they are, inside a document
+// that loads the engine when they are not one, then its answer script.
+export function documentOf(build, stamp, live, items) {
+  const markup = items.filter((item) => item.kind === 'html').map((item) => item.text).join('')
+  const wrap = documentIs(markup) ? '' : `<!DOCTYPE html><html><head><meta charset="utf-8"><script src=/kissly-${build}.js></script></head><body>`
+  return wrap + markup + answerScriptOf(stamp, live, items)
 }

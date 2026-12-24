@@ -34,14 +34,22 @@ whole reasoning is written beside it.
   with its render):** 5 seconds. A handler runs synchronously and its process
   answers one call at a time, so a handler allowed longer would hold every
   request queued behind it. `sidecar_response_timeout_ms`
+- **The time a request waits for its turn (a free slot, a sidecar that is
+  starting, the mutation before it) before its last call to a handler:** 10
+  seconds. Past it the request is told nothing was applied, and may be sent
+  again; a request that waited longer would be answered after its visitor gave
+  up. `request_deadline_ms`
 - **One call to a handler (the request and the rows its prefetch read), and
   one answer (status, writes, dispatches and page):** 262,144 bytes (256 KiB).
   The query whose rows do not fit fails, and the request with it; an answer
   over it is refused whole. `frame_max`
+- **An operation's name:** 255 bytes. The build refuses a longer one, and a
+  worker's failure operation is sized to carry the longest.
+  `operation_name_max`
 
 ## Pages
 
-- **A page a handler renders:** 130,688 bytes. A page over a connection's own
+- **A page a handler renders:** 130,560 bytes. A page over a connection's own
   64 KiB borrows a 128 KiB buffer; a larger page fills a response the client
   waits on whole, so paginate. `http_response.page_max`
 - **A live page, as one event of its stream:** 65,095 bytes. A stream never
@@ -74,6 +82,9 @@ whole reasoning is written beside it.
 
 - **Workers one handle dispatches:** 4. A handle whose dispatches do not fit
   is refused, nothing applied. `dispatches_per_handle_max`
+- **Workers dispatched by the operation a worker names, or by its failure
+  operation:** 1. It takes the worker's place, so it never waits for room;
+  more is a request's or a cron's to dispatch. `submitted_dispatches_max`
 - **A worker's name:** 64 bytes. The SDK refuses a longer one at the call.
   `worker_name_max`
 - **What a dispatch gives its worker: a 16-byte id, then its data as JSON:**
@@ -82,9 +93,9 @@ whole reasoning is written beside it.
 - **The data a worker gives the operation it names:** 4,096 bytes (4 KiB). It
   arrives as that operation's body, so the project's `body_max` must hold it.
   `worker_result_max`
-- **The body of a worker's failure operation:** 4,208 bytes. The build refuses
-  a project with a worker whose `body_max` is under it.
-  `worker_failure_body_max`
+- **The body of a worker's failure operation:** 8,616 bytes. The framework
+  makes room for it whatever the project's `body_max`, so no setting changes
+  for it. `worker_failure_body_max`
 - **Queries one worker's run makes:** 64. A worker that asks for one more has
   failed. `worker_queries_max`
 - **The least a worker's `// timeout` may be:** 1 second. The smallest the
@@ -96,8 +107,17 @@ whole reasoning is written beside it.
   killed:** 5 seconds. The patience the server has for any answer from handler
   code, one number. `worker_stop_grace_ms`
 - **Dispatches held at once: waiting, running, or waiting for the operation of
-  their end:** 16. A handle whose dispatches do not fit is refused, nothing
-  applied. `in_flight_workers_max`
+  their end:** 16. A request's or a cron's handle whose dispatches do not fit
+  is refused, nothing applied. `in_flight_workers_max`
+- **Dispatches held past those in flight: their failure operation was refused,
+  or lost twice, and they wait for new handler code or a restart:** 16. One
+  worker's broken failure operation cannot take the places every other worker
+  needs; past these, held dispatches take places of those in flight.
+  `held_max`
+- **Times an operation submitted for a dispatch may be lost (its process
+  closed, its time ran out) before the loss is taken for its own doing:** 2.
+  One loss can be an accident of a process many operations share; a second for
+  the same dispatch is not. `submitted_lost_max`
 - **Worker processes, when `--workers` is not given:** 4. A project's workers
   mostly wait on an outside service, so a few cover ordinary traffic.
   `worker_processes_default`

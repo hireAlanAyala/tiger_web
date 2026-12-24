@@ -50,7 +50,8 @@ import { development, routes, handlers, texts, attrs, scripts, codes } from './p
 // a second press of a write that was applied.
 const replyBeginMs = 30000
 // A stream that ends is opened again after the wait the server gave in
-// `retry:`, or this (section 5).
+// `retry:` (a refusal's), or this (section 5): the server gives none at a
+// stream's opening.
 const streamRetryMs = 1000
 // The order of dispatch is a u32 in the CALL; 0 is no page. A page that has
 // made this many calls makes no more.
@@ -930,7 +931,7 @@ function streamOpen(key, request, { sum = null, ownsDocument = false, pending = 
     }
   }
   const stream = {
-    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: streamRetryMs,
+    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: null,
     timer: null,
     controller: null, stopped: false, paused: false, pending,
   }
@@ -1004,8 +1005,28 @@ function streamEvent(key, stream, instance, event) {
   const decision = receive(answer, 'stream', pending === null ? null : pending.call,
     { key, instance })
   if (pending === null) return
-  if (decision.resolve) pending.resolve()
-  else if (streams[key] === stream && stream.pending === null) stream.pending = pending
+  if (decision.resolve) {
+    pending.resolve()
+    // A live call answered with the failure notice failed as any call
+    // does: the server opened no stream and ended its answer. The call is
+    // not sent again, and no stream of its key is opened again.
+    if (streams[key] === stream && noticeOnly(answer)) streamDrop(key, stream, pending.call)
+  } else if (streams[key] === stream && stream.pending === null) stream.pending = pending
+}
+
+// The framework's failure notice alone: one html item, its one element.
+function noticeOnly(answer) {
+  if (answer.items.length !== 1 || answer.items[0].kind !== 'html') return false
+  const markup = markupParse(answer.items[0].text)
+  return markup.document === null && markup.tops.length === 1 && markup.tops[0].id === failureId
+}
+
+function streamDrop(key, stream, call) {
+  clearTimeout(stream.timer)
+  stream.stopped = true
+  if (state.streams[key].open) state = arrival.closed(state, key)
+  remember(record.decisions, { via: 'stream', op: call.op, order: call.order, key,
+    reason: 'a live call answered with the notice: no stream opened' })
 }
 
 // Ended (its lifetime, the server, a cut, a refusal for room): opened again
@@ -1026,7 +1047,7 @@ function streamRetry(key, stream) {
       state.outOfDate) return
     stream.instance = streamOpened(key, {})
     streamConnect(key, stream)
-  }, stream.retryMs)
+  }, stream.retryMs ?? options.streamRetryMs)
 }
 
 function callLive(name, call, request) {
@@ -1207,7 +1228,7 @@ function policyViolation(event) {
 }
 
 // Tests shorten the waiting policy, in development only.
-const options = { replyBeginMs }
+const options = { replyBeginMs, streamRetryMs }
 
 if (!second) {
   // Hidden until the first fill (client-light-state.md, "The first load").

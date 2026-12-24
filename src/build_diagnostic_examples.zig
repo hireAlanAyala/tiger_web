@@ -515,13 +515,6 @@ fn example_worker_b(kind: Kind) ?Example {
             .at = ".payment_failed .refund",
             .in = "[worker] .charge_payment",
         },
-        .body_max_too_small => .{
-            .path = ts,
-            .source = worker ++ "// timeout 30s\n",
-            .at = "[worker] .charge_payment",
-            .in = "[worker] .charge_payment",
-            .name = "4096 (the default)",
-        },
         else => null,
     };
 }

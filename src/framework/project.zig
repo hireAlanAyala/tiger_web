@@ -546,3 +546,49 @@ comptime {
     assert(@intFromEnum(http.Method.delete) == 3);
     assert(@typeInfo(http.Method).@"enum".fields.len == 4);
 }
+
+/// The pages of the browser engine (`engine_pages`, by operation value,
+/// and `engine_build`, the digest of the engine's file; `src/app.zig`):
+/// none without a build, and each a GET's operation, the address a
+/// navigation reaches. Not a worker's: no browser asks for one.
+pub fn engine_pages_check(
+    comptime Operation: type,
+    comptime build: u128,
+    comptime pages: anytype,
+    comptime routes: anytype,
+) void {
+    comptime {
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= pages.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in engine_pages");
+            }
+        }
+        for (pages, 0..) |page, value| {
+            if (!page) continue;
+            if (build == 0) {
+                @compileError(std.fmt.comptimePrint(
+                    "value {d} is a page of the engine, and the project has no engine_build",
+                    .{value},
+                ));
+            }
+            const operation: Operation = for (@typeInfo(Operation).@"enum".fields) |field| {
+                if (field.value == value) break @enumFromInt(value);
+            } else @compileError(std.fmt.comptimePrint(
+                "value {d}: no operation has it, and it is a page of the engine",
+                .{value},
+            ));
+            const name = @tagName(operation);
+            if (operation.is_worker()) {
+                @compileError("operation " ++ name ++ " is a worker and a page of the engine");
+            }
+            var routed = false;
+            for (routes) |route| {
+                if (route.operation == operation and route.method == .get) routed = true;
+            }
+            if (!routed) {
+                @compileError("operation " ++ name ++ " is a page of the engine and no GET " ++
+                    "route names it");
+            }
+        }
+    }
+}

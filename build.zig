@@ -1208,7 +1208,6 @@ fn build_unit_tests(
         "src/reference.zig",
         "src/docs_check.zig",
         "src/framework/limits.zig",
-        "src/framework/supervisor.zig",
     });
 
     // The build's reading of the page's JavaScript and of a handler
@@ -1259,9 +1258,11 @@ fn build_unit_tests(
     }
 
     // The IO layer and TigerBeetle's tests of the per-OS implementation
-    // under it (`io/test.zig`), on every platform we run on.
+    // under it (`io/test.zig`), on every platform we run on; and the
+    // supervisor, whose process calls are libc's (`waitid`).
     add_module_tests(b, steps.unit_test, options, .libc, &.{
         "src/framework/io.zig",
+        "src/framework/supervisor.zig",
     });
 
     // Every file that reaches a project (the app binding, storage,
@@ -1538,7 +1539,8 @@ fn build_adapter_tests(
     steps.test_adapter.dependOn(&limits.step);
 }
 
-/// The browser engine (packages/client/): its arrival rules against a
+/// The browser engine (packages/client/): the server's answers against
+/// its reader and the stand-in, by the vectors the server writes; its arrival rules against a
 /// model, from a random seed the test prints (`node
 /// packages/client/test/model_test.js <seed>` runs it again), then the
 /// engine in a real headless Chromium against the stand-in server, then
@@ -1558,6 +1560,13 @@ fn build_client_tests(
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
+    // The server's answers, by the vectors it writes
+    // (packages/vectors/answer_vectors.json): the engine reads them, and
+    // the stand-in writes the same bytes.
+    const vectors = b.addSystemCommand(&.{ "node", "packages/client/test/vectors_test.js" });
+    vectors.setName("client answer vectors");
+    vectors.has_side_effects = true;
+    model.step.dependOn(&vectors.step);
     const chromium = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
     chromium.setName("client browser: chromium");
     chromium.has_side_effects = true;

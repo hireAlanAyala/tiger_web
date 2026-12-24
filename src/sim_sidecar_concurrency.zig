@@ -6,6 +6,8 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const assert = std.debug.assert;
 const App = @import("app.zig");
 const marks = @import("framework/marks.zig");
+const constants = @import("framework/constants.zig");
+const SimIO = @import("sim_io.zig").SimIO;
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
 const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
@@ -525,4 +527,319 @@ test "operation time: the clock moves while a slot is held; a later request gets
     }
     try std.testing.expect(seen_first);
     try std.testing.expect(seen_second);
+}
+
+test "request deadline: a two-trip mutation waiting in its slot for the turn is answered at it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
+    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
+    h.run_server_until(two_slots_route_prefetch_pending);
+    h.sidecar.tick();
+    h.run_server_until(one_slot_waits_for_the_turn);
+    const waiting = for (h.server.pipeline_slots) |*slot| {
+        if (slot.stage == .execute_route_prefetch) break slot;
+    } else unreachable;
+    // Its wait began a deadline ago: a sidecar's CALL is given up on
+    // sooner (5 s), so the turn's holder is answered or cut before a
+    // wait this long can be reached here by ticks alone. Earlier waits
+    // (for a slot, a handshake) are what make it reachable.
+    const conn = waiting.connection.?;
+    conn.dispatched_tick -%= constants.request_deadline_ticks;
+    const late_a = h.io.clients[TestHarness.http_slot].fd == conn.fd;
+    const holder = h.server.mutation_turn.?;
+    const mark = marks.check("request deadline: waited");
+    run_server_ticks(&h, 1);
+    try mark.expect_hit();
+    try std.testing.expectEqual(.idle, waiting.stage);
+    try std.testing.expectEqual(@as(?u8, holder), h.server.mutation_turn);
+    try std.testing.expectEqual(.handle_pending, h.server.pipeline_slots[holder].stage);
+    // The holder is answered as before; the late request, nothing applied.
+    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
+    const late = if (late_a) resps.a else resps.b;
+    const first = if (late_a) resps.b else resps.a;
+    try late.expect_failure(.nothing_applied);
+    try first.expect_ok();
+    try std.testing.expect(h.server.mutation_turn == null);
+}
+
+test "request deadline: a mutation waiting for the turn without a slot is answered at it" {
+    // The sidecar answers each mutation's handle slowly, within its
+    // CALL's limit: the turn passes from one to the next, and the last
+    // in the queue has waited past its deadline before its turn comes.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    var clients: [4]usize = undefined;
+    for (&clients, 0..) |*client, index| client.* = SimIO.client_small_first + index;
+    for (clients) |client| {
+        h.io.connect_client(client, TestHarness.http_listen_fd);
+        for (0..TestHarness.max_wait_ticks) |_| {
+            h.tick_server();
+            if (h.io.clients[client].accepted) break;
+        } else return error.TestUnexpectedResult;
+    }
+    const mark_waits = marks.check("mutation turn: connection waits");
+    for (clients, 0..) |client, index| {
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/products/aabbccdd11223344aabbccdd1122000{d}", .{
+            index + 1,
+        }) catch unreachable;
+        h.io.inject_put(client, path, "{\"name\":\"A\"}");
+        run_server_ticks(&h, 2);
+    }
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (waiting_count(&h) == clients.len - 1) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    try mark_waits.expect_hit();
+    // The queue's order is the order the server read the requests in.
+    const last = client_of(&h, h.server.mutation_waiting_tail.?);
+    // Two waits end before the second holder's deadline; a third holder's
+    // turn does not end before the last's.
+    const slow_ticks = constants.request_deadline_ticks * 2 / 5;
+    comptime assert(slow_ticks < constants.sidecar_response_timeout_ticks);
+    for (0..2) |index| {
+        const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
+        try std.testing.expectEqual(.handle_pending, holder.stage);
+        const client = client_of(&h, holder.connection.?);
+        try std.testing.expect(client != last);
+        const reference = holder.reference;
+        run_server_ticks(&h, slow_ticks);
+        // The sidecar reads the CALL and answers in the ticks the
+        // simulated socket takes; the next holder's CALL, in the same
+        // slot or the other, is not answered here.
+        for (0..TestHarness.max_wait_ticks) |_| {
+            if (holder.stage != .handle_pending or holder.reference != reference) break;
+            h.sidecar.tick();
+            h.tick_server();
+        } else return error.TestUnexpectedResult;
+        for (0..TestHarness.max_wait_ticks) |_| {
+            if (h.io.read_response(client) != null and h.server.mutation_turn != null) break;
+            h.tick_server();
+        } else return error.TestUnexpectedResult;
+        try h.io.read_response(client).?.expect_ok();
+        try std.testing.expectEqual(@as(u32, @intCast(clients.len - 2 - index)), waiting_count(&h));
+    }
+    // The third has the turn; the last has waited in the queue, without
+    // a slot, since its dispatch: past its deadline it is answered,
+    // nothing applied, before the third's CALL reaches its limit.
+    const third = client_of(&h, h.server.pipeline_slots[h.server.mutation_turn.?].connection.?);
+    try std.testing.expectEqual(h.server.mutation_waiting_head, h.server.mutation_waiting_tail);
+    const mark = marks.check("request deadline: waited");
+    var ticks: u32 = 0;
+    while (h.io.read_response(last) == null) : (ticks += 1) {
+        if (ticks > slow_ticks) return error.TestUnexpectedResult;
+        h.tick_server();
+    }
+    try mark.expect_hit();
+    try h.io.read_response(last).?.expect_failure(.nothing_applied);
+    try std.testing.expect(h.server.mutation_waiting_head == null);
+    try std.testing.expect(h.server.mutation_turn != null);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.read_response(third) != null) break;
+        h.tick_all();
+    }
+    try h.io.read_response(third).?.expect_ok();
+}
+
+/// The client whose connection `conn` is.
+fn client_of(h: *const TestHarness, conn: anytype) usize {
+    for (&h.io.clients, 0..) |*client, index| {
+        if (client.accepted and client.fd == conn.fd) return index;
+    }
+    unreachable;
+}
+
+fn waiting_count(h: *const TestHarness) u32 {
+    var count: u32 = 0;
+    var next = h.server.mutation_waiting_head;
+    while (next) |conn| : (next = conn.active_next) count += 1;
+    return count;
+}
+
+// =====================================================================
+// Requests written together: a client that sends its next request
+// before the answer to the last (keep-alive) has them read by one
+// receive. Each is answered, in order: the next is dispatched after
+// the slot of the one before is reset, never from inside its dispatch.
+// =====================================================================
+
+/// The answers the client has read: each begins with the status line.
+fn answers_count(h: *TestHarness, client: usize) u32 {
+    const sim_client = &h.io.clients[client];
+    const bytes = sim_client.recv_buf[0..sim_client.recv_len];
+    return @intCast(std.mem.count(u8, bytes, "HTTP/1.1 200 OK\r\n"));
+}
+
+/// Write `count` copies of `request` in one write, and wait for an
+/// answer to each.
+fn requests_together(h: *TestHarness, request: []const u8, count: u32) !void {
+    h.io.clients[TestHarness.http_slot].recv_len = 0;
+    // One receive reads them all: else they are not written together.
+    h.io.recv_whole = true;
+    for (0..count) |_| h.io.inject_bytes(TestHarness.http_slot, request);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(h, TestHarness.http_slot) == count and h.pipeline_idle()) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    run_server_ticks(h, 10);
+    try std.testing.expectEqual(count, answers_count(h, TestHarness.http_slot));
+    // Nothing is left behind: the connection is reading again, in no
+    // queue, on no slot.
+    try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+const engine_document_request = "GET /login HTTP/1.1\r\n\r\n";
+
+test "requests together: two and three pages of a sidecar's read, each answered in order" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 2);
+    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 3);
+}
+
+test "requests together: two navigations of an engine's page, each its document" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try requests_together(&h, engine_document_request, 2);
+    const sim_client = &h.io.clients[TestHarness.http_slot];
+    const bytes = sim_client.recv_buf[0..sim_client.recv_len];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "kissly-answer"));
+}
+
+test "requests together: two calls of the engine, the first answered and the connection ended" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var body_buf: [128]u8 = undefined;
+    const body = h.post_body(&body_buf);
+    var request_buf: [512]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buf, "POST /products HTTP/1.1\r\n" ++
+        "Kissly-Request: 0000000000000000000000000000a11e 3\r\n" ++
+        sidecar_harness.engine_build_header ++ "Content-Length: {d}\r\n\r\n{s}", .{
+        body.len,
+        body,
+    });
+    // An event's answer ends its connection: the second is never read.
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    h.io.inject_bytes(TestHarness.http_slot, request);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.clients[TestHarness.http_slot].server_closed) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), answers_count(&h, TestHarness.http_slot));
+    try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+test "requests together: three to a Zig operation, among requests that wait for the sidecar" {
+    // Two requests wait for the sidecar's handshake. A third connection
+    // writes three requests at once to the operation with a Zig handler,
+    // which needs no sidecar: each is answered as soon as it is read,
+    // the next found while the one before is still in its dispatch. A
+    // request found there has been admitted (its visitor resolved, its
+    // deadline begun) like any other that waits, so the deadline check
+    // reads it as one of them.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer sidecar_harness.native_script.reset();
+
+    sidecar_harness.native_script.dispatch_count = 0;
+
+    // Accepted, and no READY yet.
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+
+    h.connect_http();
+    h.connect_http_b();
+    const third: usize = 4;
+    h.io.connect_client(third, TestHarness.http_listen_fd);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.clients[third].accepted) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+
+    h.io.inject_bytes(TestHarness.http_slot, "GET /products HTTP/1.1\r\n\r\n");
+    h.io.inject_bytes(TestHarness.http_slot_b, "GET /products HTTP/1.1\r\n\r\n");
+    for (0..TestHarness.max_wait_ticks) |_| {
+        const head = h.server.suspended_head;
+        if (head != null and head.?.active_next != null) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+
+    const native = "POST " ++ sidecar_harness.native_path ++
+        " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    // One receive reads the three: else the test is of nothing.
+    h.io.recv_whole = true;
+    for (0..3) |_| h.io.inject_bytes(third, native);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, third) == 3) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    const bytes = h.io.clients[third].recv_buf[0..h.io.clients[third].recv_len];
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "<div>cancelled</div>"));
+    // The two still wait, each answered once the sidecar is ready.
+    try std.testing.expectEqual(@as(u32, 0), answers_count(&h, TestHarness.http_slot));
+    try std.testing.expectEqual(@as(u32, 0), answers_count(&h, TestHarness.http_slot_b));
+    h.sidecar.inject_ready();
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, TestHarness.http_slot) == 1 and
+            answers_count(&h, TestHarness.http_slot_b) == 1 and h.pipeline_idle()) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
+test "requests together: a hundred to a Zig operation, answered by one drain's loop" {
+    // Each is answered within its dispatch, and the next is found by
+    // that answer's send: the drain after the first dispatch takes
+    // them one a pass, never one dispatch nested in another.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer sidecar_harness.native_script.reset();
+
+    sidecar_harness.native_script.dispatch_count = 0;
+
+    h.connect_sidecar();
+    h.connect_http();
+    const native = "POST " ++ sidecar_harness.native_path ++
+        " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    const count = 100;
+    comptime assert(native.len * count <=
+        @import("framework/http.zig").recv_buf_size(App.request_body_max));
+    h.io.clients[TestHarness.http_slot].recv_len = 0;
+    h.io.recv_whole = true;
+    for (0..count) |_| h.io.inject_bytes(TestHarness.http_slot, native);
+    const ticks_before = h.server.tick_count;
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (answers_count(&h, TestHarness.http_slot) == count) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    // One receive, one drain: all within the IO of one tick.
+    try std.testing.expect(h.server.tick_count - ticks_before <= 2);
+    try std.testing.expect(!h.server.draining);
+    try std.testing.expect(h.pipeline_idle());
+    try std.testing.expect(h.server.suspended_head == null);
 }

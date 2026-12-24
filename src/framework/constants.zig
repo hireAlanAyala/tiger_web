@@ -316,6 +316,33 @@ comptime {
 pub const sidecar_response_timeout_ms: u32 = protocol.sidecar_response_timeout_ms;
 pub const sidecar_response_timeout_ticks: u32 = sidecar_response_timeout_ms / tick_ms;
 
+/// The most a request waits before its last CALL is sent
+/// (`docs/plans/client-travel.md`, section 8), through every wait there
+/// is: for a pipeline slot, for a sidecar's handshake, and for the
+/// mutation turn, before its first CALL and after it (a two-trip
+/// mutation waits for the turn between its route and its handle). Each
+/// wait alone is unbounded: a slot or the turn is held by requests that
+/// keep coming, a handshake by a sidecar that never says READY.
+///
+/// What it bounds: from the request's first dispatch, the time until it
+/// is answered or its last CALL is out. Why 10 s: the browser's engine
+/// waits 30 s for a response to start; 10 s of waiting and the two
+/// CALLs of `sidecar_response_timeout_ms` (5 s each) leave 10 s for the
+/// commit, the send and the network. A request past it is told nothing
+/// was changed (cause `request_deadline`) and may be sent again. Who
+/// checks: the server, once a tick (`Server.request_deadline_check`).
+pub const request_deadline_ms: u32 = 10_000;
+pub const request_deadline_ticks: u32 = request_deadline_ms / tick_ms;
+
+comptime {
+    assert(request_deadline_ticks * tick_ms == request_deadline_ms);
+    // Longer than one CALL's limit: a request that waits behind one
+    // stuck CALL is answered by that CALL's end, not by its own deadline.
+    assert(request_deadline_ms > sidecar_response_timeout_ms);
+    // Within the engine's 30 s to a response's start, with both CALLs.
+    assert(request_deadline_ms + 2 * sidecar_response_timeout_ms < 30_000);
+}
+
 // The server has no timeout of its own on an HTTP connection; the
 // kernel's are set on each one (`io.zig`, `set_tcp_options`), and what
 // they close was measured (`docs/internal/send-stall-findings.md`):
@@ -386,15 +413,33 @@ comptime {
 /// (measured: 64 streams at 5 ms a render took 64% of the sidecar
 /// before that rule). What a stream request past it gets: no place,
 /// refused before any handler runs, told to retry later
-/// (`live_retry_*`). Who checks: `Streams.open`.
+/// (`live_retry_*`). Who checks: `Streams.open_decide`.
 pub const live_streams_max: u8 = 64;
 
 /// The most streams one visitor may hold. Why 4: a browser opens at
 /// most 6 connections to a host, and 2 are left for the page's own
 /// requests, so a visitor's streams can never starve its own page.
 /// What a fifth gets: refused as for no place. Who checks:
-/// `Streams.open`.
+/// `Streams.open_decide`.
+///
+/// A stream being replaced by a request of its key is not counted: it
+/// keeps its place until its replacement's first page is sent
+/// (`live.Streams.open_decide`), so that a page is never without its
+/// stream. That does not open the browser's limit: the engine aborts
+/// the old request before it sends the new one, so the browser holds
+/// one connection a key, and it is the server alone that still holds
+/// the old one. Nor is it without bound: each stream being replaced
+/// has one replacement, which is counted, so a visitor holds at most
+/// `live_streams_per_visitor_open_max` open streams, and holds the
+/// extra ones no longer than a request may take
+/// (`request_deadline_ticks`): its replacement is given its page, or
+/// fails, or is ended, within that.
 pub const live_streams_per_visitor_max: u8 = 4;
+
+/// The most open streams one visitor holds: those counted toward
+/// `live_streams_per_visitor_max`, and one being replaced for each.
+/// Who checks: `live.Streams.invariants`.
+pub const live_streams_per_visitor_open_max: u8 = 2 * live_streams_per_visitor_max;
 
 /// The least time between the end of one render of a stream and the
 /// start of its next. What it bounds: how often one stream's page is
@@ -456,7 +501,7 @@ pub const live_rerender_failures_max: u32 = 8;
 /// 30 s, a hang costs at most a sixth of the time, and less with each
 /// doubling; 10 minutes is a stream's lifetime, the longest a reader
 /// is kept waiting for any change. Who checks: `Streams.next` and
-/// `Streams.open`.
+/// `Streams.open_decide`.
 pub const live_pause_min_ms: u32 = 30_000;
 pub const live_pause_max_ms: u32 = 600_000;
 
@@ -481,7 +526,7 @@ pub const live_send_max_ms: u32 = 30_000;
 /// arrives within a round trip or two; 5 s is far past that, and short
 /// enough that the list stays small. Beyond it a copied cookie still
 /// opens a stream, as it can make any request
-/// (`decision-sessions.md`). Who checks: `Streams.open`.
+/// (`decision-sessions.md`). Who checks: `Streams.open_decide`.
 pub const live_session_window_ms: u32 = 5_000;
 
 /// The most session changes the list for `live_session_window_ms`
@@ -544,7 +589,7 @@ pub const live_heartbeat_ms: u32 = 30_000;
 /// sooner, so asking again sooner is mostly refused again. Why at most
 /// 60 s: past a minute, a page that should be live reads as stale. What
 /// the count covers past the window: `live_refusal_bucket_ms`. Who
-/// computes it: `Streams.open`; the browser is told it in `retry: N`.
+/// computes it: `Streams.open_commit`; the browser is told it in `retry: N`.
 pub const live_refusal_window_ms: u32 = 5_000;
 pub const live_retry_per_refusal_ms: u32 = 50;
 pub const live_retry_min_ms: u32 = 5_000;
@@ -621,6 +666,7 @@ comptime {
     assert(live_streams_max <= 64);
     assert(live_streams_per_visitor_max >= 1);
     assert(live_streams_per_visitor_max <= live_streams_max);
+    assert(live_streams_per_visitor_open_max <= live_streams_max);
     // Every duration is a whole number of ticks.
     assert(live_render_gap_ticks * tick_ms == live_render_gap_ms);
     assert(live_backoff_min_ticks * tick_ms == live_backoff_min_ms);
@@ -657,6 +703,40 @@ comptime {
 /// and says what it bounds (the build names it).
 pub const in_flight_workers_max: u8 = protocol.in_flight_workers_max;
 
+/// The most dispatches held, beyond `in_flight_workers_max`: a
+/// dispatch whose failure operation was answered and refused, or lost
+/// twice, waits for new handler code or a restart
+/// (`PendingDispatch.held`, `docs/internal/lifecycles.md`). What it
+/// bounds: the pending index's places past the 16 (`pending_dispatches_max`),
+/// so that one worker's broken failure operation does not take the
+/// places every other worker needs. Why 16: as many as can be in flight,
+/// so that every dispatch in flight can be held and the next sixteen
+/// still dispatched. What going over gets: a held dispatch past these
+/// counts against `in_flight_workers_max`, and a request's or a cron's
+/// handle that dispatches is refused for room sooner. Released, the
+/// held count against it too, and such a handle is refused until
+/// enough resolve; the operations submitted for them never are, as
+/// each takes the place it resolves (`submitted_dispatches_max`). What
+/// it costs: a place each, about 8 KiB, 132 KiB static. Who checks:
+/// admission (`pending_has_room` in `server_workers.zig`).
+pub const held_max: u8 = 16;
+
+/// The places of the pending index: in flight and held. Recovery reads
+/// as many unresolved dispatches from the log.
+pub const pending_dispatches_max: u8 = in_flight_workers_max + held_max;
+
+/// How many times an operation submitted for a dispatch may be lost
+/// (its request process closed, the time limit passed, its CALL was not
+/// sent, the marker not written) before the loss is taken for its own
+/// doing. Why 2: one loss can be an accident of a process many
+/// operations share; a second for the same dispatch is not. What going
+/// over gets: a failure operation is held; a named operation ends its
+/// run `operation_failed`, its failure operation owed. What it costs:
+/// a failure operation that kills its process costs two process
+/// restarts per release. Who checks: `submitted_let_go` in
+/// `server_workers.zig`.
+pub const submitted_lost_max: u8 = 2;
+
 // These four are wire limits: `protocol.zig` holds them, and the
 // cross-language vectors carry them to the sidecar.
 
@@ -671,6 +751,11 @@ pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
+
+/// The most workers an operation submitted for a dispatch dispatches
+/// (`protocol.zig` says why: it takes the place of the dispatch it
+/// resolves).
+pub const submitted_dispatches_max: u8 = protocol.submitted_dispatches_max;
 
 /// Maximum queries one worker may make.
 pub const worker_queries_max: u8 = protocol.worker_queries_max;
@@ -719,6 +804,10 @@ pub const worker_stop_grace_ticks: u32 = worker_stop_grace_ms / tick_ms;
 comptime {
     assert(in_flight_workers_max >= 1);
     assert(in_flight_workers_max <= 64); // bounded — static allocation
+    assert(held_max >= 1);
+    assert(held_max <= in_flight_workers_max);
+    assert(pending_dispatches_max == in_flight_workers_max + held_max);
+    assert(submitted_lost_max >= 1);
     assert(worker_processes_default >= 1);
     assert(worker_processes_default <= worker_processes_max);
     // A process runs one run, and a run holds a place: a process past

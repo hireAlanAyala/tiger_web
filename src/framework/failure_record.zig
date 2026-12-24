@@ -224,11 +224,18 @@ pub const Cause = enum(u8) {
     /// it (`write_before_refusal`).
     refusal_unkept = 20,
     /// A sidecar handle's answer whose render's list holds a js or
-    /// signals item, which the server cannot deliver yet (protocol 19):
-    /// none of its writes applied. A tracked follow-up: it ends when
-    /// the server's answers carry the whole list
-    /// (`docs/plans/client-travel.md`, step 4).
+    /// signals item, to a request whose answer cannot deliver one: a
+    /// Datastar request's, or a navigation of a page that does not use
+    /// the browser's engine (protocol 19): none of its writes applied.
+    /// The engine's answers carry the whole list
+    /// (`framework/server_answers.zig`). A tracked follow-up: it ends
+    /// when Datastar's path is deleted (`docs/plans/client-travel.md`,
+    /// step 6).
     items_undeliverable = 21,
+    /// A request that waited past `constants.request_deadline_ms` before
+    /// its last CALL was sent: for a slot, a sidecar's handshake or the
+    /// mutation turn. Nothing applied.
+    request_deadline = 22,
 };
 
 /// Every cause's kind, in one place.
@@ -257,6 +264,7 @@ pub fn kind_of(cause: Cause) Kind {
         .time_limit,
         .worker_process_ended,
         .worker_server_restarted,
+        .request_deadline,
         => .infrastructure,
     };
 }
@@ -1517,7 +1525,8 @@ test "failure record: at most failure_records_per_tick_max a tick, the rest drop
 }
 
 test "failure record: a file of other slots is moved aside, a new one begun" {
-    const path = "/tmp/tiger_failure_record_test.failures";
+    var path_buf: [test_path_max]u8 = undefined;
+    const path = test_path(&path_buf, "failure_record_test");
     remove_test_files(path);
     defer remove_test_files(path);
 
@@ -1577,7 +1586,8 @@ fn test_disk_bytes(fd: std.posix.fd_t) !u64 {
 }
 
 test "failure record: reserved on the disk in production, sparse in development" {
-    const path = "/tmp/tiger_failure_record_test_reserve.failures";
+    var path_buf: [test_path_max]u8 = undefined;
+    const path = test_path(&path_buf, "failure_record_test_reserve");
     remove_test_files(path);
     defer remove_test_files(path);
 
@@ -1607,7 +1617,8 @@ test "failure record: reserved on the disk in production, sparse in development"
 }
 
 test "failure record: a sparse file of before is reserved on open, its records kept" {
-    const path = "/tmp/tiger_failure_record_test_reserve_before.failures";
+    var path_buf: [test_path_max]u8 = undefined;
+    const path = test_path(&path_buf, "failure_record_test_reserve_before");
     remove_test_files(path);
     defer remove_test_files(path);
 
@@ -1660,7 +1671,8 @@ fn test_reserve_unsupported(fd: std.posix.fd_t, size: u64) ReserveError!void {
 }
 
 test "failure record: a reservation that cannot be made is said, and the server runs on" {
-    const path = "/tmp/tiger_failure_record_test_reserve_fails.failures";
+    var path_buf: [test_path_max]u8 = undefined;
+    const path = test_path(&path_buf, "failure_record_test_reserve_fails");
     remove_test_files(path);
     defer remove_test_files(path);
 
@@ -1701,6 +1713,15 @@ fn aside_count(path: [:0]const u8) u32 {
         if (std.mem.startsWith(u8, entry.name[name.len..], aside_suffix)) count += 1;
     }
     return count;
+}
+
+const test_path_max = @import("testing/paths.zig").path_max;
+
+/// A test's file, with the process's id in its name: two test binaries
+/// that hold these tests, or the gates of two checkouts on one machine,
+/// run at once without sharing a file.
+fn test_path(buf: *[test_path_max]u8, comptime name: []const u8) [:0]const u8 {
+    return @import("testing/paths.zig").temporary(buf, name, ".failures");
 }
 
 fn remove_test_files(path: [:0]const u8) void {

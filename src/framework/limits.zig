@@ -111,11 +111,22 @@ pub const met = [_]Limit{
         .why = "A handler runs synchronously and its process answers one call at a time, so a " ++
             "handler allowed longer would hold every request queued behind it.",
     }),
+    of(.requests, constants, "request_deadline_ms", .milliseconds, .{
+        .what = "The time a request waits for its turn (a free slot, a sidecar that is " ++
+            "starting, the mutation before it) before its last call to a handler",
+        .why = "Past it the request is told nothing was applied, and may be sent again; a " ++
+            "request that waited longer would be answered after its visitor gave up.",
+    }),
     of(.requests, protocol, "frame_max", .bytes, .{
         .what = "One call to a handler (the request and the rows its prefetch read), and one " ++
             "answer (status, writes, dispatches and page)",
         .why = "The query whose rows do not fit fails, and the request with it; an answer over " ++
             "it is refused whole.",
+    }),
+    of(.requests, protocol, "operation_name_max", .bytes, .{
+        .what = "An operation's name",
+        .why = "The build refuses a longer one, and a worker's failure operation is sized to " ++
+            "carry the longest.",
     }),
 
     // Pages.
@@ -182,6 +193,12 @@ pub const met = [_]Limit{
         .what = "Workers one handle dispatches",
         .why = "A handle whose dispatches do not fit is refused, nothing applied.",
     }),
+    of(.workers, protocol, "submitted_dispatches_max", .count, .{
+        .what = "Workers dispatched by the operation a worker names, or by its failure " ++
+            "operation",
+        .why = "It takes the worker's place, so it never waits for room; more is a " ++
+            "request's or a cron's to dispatch.",
+    }),
     of(.workers, protocol, "worker_name_max", .bytes, .{
         .what = "A worker's name",
         .why = "The SDK refuses a longer one at the call.",
@@ -197,7 +214,8 @@ pub const met = [_]Limit{
     }),
     of(.workers, protocol, "worker_failure_body_max", .bytes, .{
         .what = "The body of a worker's failure operation",
-        .why = "The build refuses a project with a worker whose `body_max` is under it.",
+        .why = "The framework makes room for it whatever the project's `body_max`, so no " ++
+            "setting changes for it.",
     }),
     of(.workers, protocol, "worker_queries_max", .count, .{
         .what = "Queries one worker's run makes",
@@ -219,7 +237,20 @@ pub const met = [_]Limit{
     of(.workers, protocol, "in_flight_workers_max", .count, .{
         .what = "Dispatches held at once: waiting, running, or waiting for the operation of " ++
             "their end",
-        .why = "A handle whose dispatches do not fit is refused, nothing applied.",
+        .why = "A request's or a cron's handle whose dispatches do not fit is refused, " ++
+            "nothing applied.",
+    }),
+    of(.workers, constants, "held_max", .count, .{
+        .what = "Dispatches held past those in flight: their failure operation was refused, " ++
+            "or lost twice, and they wait for new handler code or a restart",
+        .why = "One worker's broken failure operation cannot take the places every other " ++
+            "worker needs; past these, held dispatches take places of those in flight.",
+    }),
+    of(.workers, constants, "submitted_lost_max", .count, .{
+        .what = "Times an operation submitted for a dispatch may be lost (its process closed, " ++
+            "its time ran out) before the loss is taken for its own doing",
+        .why = "One loss can be an accident of a process many operations share; a second for " ++
+            "the same dispatch is not.",
     }),
     of(.workers, constants, "worker_processes_default", .count, .{
         .what = "Worker processes, when `--workers` is not given",
@@ -310,15 +341,17 @@ const not_met = [_][]const u8{
     // protocol.zig
     "failure_text_max",
     "function_name_max",
-    "worker_failure_envelope_max",
+    "worker_failure_ended_longest",
     "worker_result_payload_max",
     "protocol_version",
     // constants.zig
     "sidecar_count",
+    "pending_dispatches_max",
     "pipeline_slots_max",
     "response_large_buffers_max",
     "session_issued_ahead_max_ms",
     "revocations_cache_max",
+    "live_streams_per_visitor_open_max",
     "tick_ms",
     "rtt_multiple",
     "releases_max",
@@ -344,6 +377,7 @@ const not_met = [_][]const u8{
     "live_refusal_hold_ms",
     "live_spread_percent",
     // http.zig
+    "request_size_min",
     "send_buf_max",
     "response_large_max",
 };
@@ -423,6 +457,6 @@ comptime {
 
 test "limits: a developer's limits are the constants' values" {
     try std.testing.expectEqual(@as(u64, 21), met_find("writes_max").?.value);
-    try std.testing.expectEqual(@as(u64, 130_688), met_find("http_response.page_max").?.value);
+    try std.testing.expectEqual(@as(u64, 130_560), met_find("http_response.page_max").?.value);
     try std.testing.expect(met_find("tick_ms") == null);
 }

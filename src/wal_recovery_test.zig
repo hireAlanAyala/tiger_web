@@ -107,7 +107,7 @@ const Fixture = struct {
         const d = sample_dispatch();
         wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, null, &f.scratch);
         var lost = f.marker;
-        assert(wal.commit_prepared(&lost, &f.scratch));
+        assert(wal.commit_prepared(&lost, &f.scratch) == .written);
         wal.deinit();
     }
 
@@ -126,7 +126,7 @@ const Fixture = struct {
             &f.scratch,
         );
         var lost = f.marker;
-        assert(wal.commit_prepared(&lost, &f.scratch));
+        assert(wal.commit_prepared(&lost, &f.scratch) == .written);
         wal.deinit();
     }
 
@@ -149,10 +149,17 @@ const Fixture = struct {
                 null,
                 &f.scratch,
             );
-            assert(wal.commit_prepared(&f.marker, &f.scratch));
+            assert(wal.commit_prepared(&f.marker, &f.scratch) == .written);
             wal.transaction_committed();
+        } else if (flags == .dead_dispatch) {
+            // No longer written: as a server of version 4 left it.
+            wt.append_dead_dispatch(wal, .charge_payment, 1, completes);
         } else {
-            wal.append_dispatch_end(.charge_payment, 1, completes, flags, &f.scratch);
+            const end: wal_mod.DispatchEnd = switch (flags) {
+                .run_named_none => .run_named_none,
+                else => unreachable,
+            };
+            wal.append_dispatch_end(.charge_payment, 1, completes, end, &f.scratch);
         }
     }
 
@@ -515,10 +522,11 @@ test "version: an entry of a kind its version does not have refuses the start, u
         const op = f.dispatch(&wal);
         f.resolve(&wal, op, .run_named_none);
     }
-    // A kind of no version, then a kind of 4 in an entry of 3: each
-    // refused, not skipped.
+    // A kind of 5 in an entry of 4, a kind of no version, then a kind
+    // of 4 in an entry of 3: each refused, not skipped.
     const rewrites = [_]wt.Rewrite{
-        .{ .kind = .{ .op = 2, .flags = 5 } },
+        .{ .version = 4, .kind = .{ .op = 2, .flags = 5 } },
+        .{ .kind = .{ .op = 2, .flags = 6 } },
         .{ .version = 3, .kind = .{ .op = 2, .flags = 3 } },
     };
     for (rewrites) |rewrite| {
@@ -537,13 +545,77 @@ test "version: an entry of a kind its version does not have refuses the start, u
         try testing.expectEqualSlices(u8, before, after);
     }
 
-    // The same entry in version 4, where the kind is one: read.
+    // The same entry in this version, where the kind is one: read.
     try wt.log_rewrite(f.path, &f.marker, .{ .version = wal_mod.format_version });
     var wal = try f.start();
     defer wal.deinit();
 
     try testing.expectEqual(@as(u8, 0), f.pending.len);
     try testing.expectEqual(@as(u64, 3), wal.op);
+}
+
+test "log off: a worker entry the log cannot take is not committed, and the marker stays" {
+    // Nothing worker-related commits without its log entry: the entry
+    // whose own write fails, and every worker entry after it, is
+    // refused, and its transaction rolls back. An entry with no worker
+    // commits: its writes are the database's record of them.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var first: u64 = 0;
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        first = f.dispatch(&wal);
+        f.plain(&wal);
+        const full = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
+        defer std.posix.close(full);
+
+        try std.posix.dup2(full, wal.fd);
+        const d = sample_dispatch();
+        wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, null, &f.scratch);
+        // The transaction's view of the marker: it rolls back.
+        var marker_rolled_back = f.marker;
+        try testing.expectEqual(
+            Wal.CommitPrepared.log_off,
+            wal.commit_prepared(&marker_rolled_back, &f.scratch),
+        );
+        wal.transaction_rolled_back();
+        try testing.expect(wal.disabled);
+        const op_off = wal.op;
+
+        wal.prepare_completion(
+            .charge_payment,
+            1,
+            "",
+            0,
+            "",
+            0,
+            .{ .op = first, .index = 0 },
+            .completion,
+            null,
+            &f.scratch,
+        );
+        try testing.expectEqual(
+            Wal.CommitPrepared.log_off,
+            wal.commit_prepared(&marker_rolled_back, &f.scratch),
+        );
+        wal.transaction_rolled_back();
+        // Refused before it took a place.
+        try testing.expectEqual(op_off, wal.op);
+        f.plain(&wal);
+        try testing.expectEqual(op_off + 1, wal.op);
+    }
+    try testing.expectEqual(first, f.marker.op);
+
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expect(!wal.recovery.marker_missing);
+    try testing.expectEqual(@as(u8, 1), f.pending.len);
+    try testing.expect(pending_has(&f.pending, first));
 }
 
 test "marker: a database restored from an older copy sets aside everything it does not hold" {
@@ -601,19 +673,17 @@ test "marker: worker work the database committed and the log lost is reported at
 
         first = f.dispatch(&wal);
         f.plain(&wal);
-        // The file takes no more writes.
-        const full = try std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0);
-        defer std.posix.close(full);
-
-        try std.posix.dup2(full, wal.fd);
+        const kept = (try std.posix.fstat(wal.fd)).size;
         const lost_a = f.dispatch(&wal);
         f.complete(&wal, first);
         f.complete(&wal, lost_a);
-        try testing.expect(wal.disabled);
         try testing.expectEqual(@as(u64, 6), wal.op);
+        // A machine failure: the log loses its end, the database keeps
+        // the commits. (A process that dies loses neither; and while
+        // the log takes no writes, no worker entry commits.)
+        try std.posix.ftruncate(wal.fd, @intCast(kept));
     }
     try testing.expectEqual(@as(u64, 5), f.marker.op);
-    try testing.expectEqual(@as(u128, 0), f.marker.checksum);
 
     {
         const mark = marks.check("the database committed worker work");
@@ -916,7 +986,7 @@ fn transaction_dispatch(f: *Fixture, storage: *Storage, wal: *Wal, dies: bool) b
     const d = sample_dispatch();
     storage.begin();
     wal.prepare_writes(.create_order, 1, "", 0, d.data[0..d.len], 1, null, &f.scratch);
-    if (!wal.commit_prepared(storage, &f.scratch)) {
+    if (wal.commit_prepared(storage, &f.scratch) != .written) {
         wal.transaction_rolled_back();
         storage.rollback();
         return false;

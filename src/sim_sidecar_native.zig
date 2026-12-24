@@ -130,7 +130,8 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
     try std.testing.expectEqual(sidecar_harness.worker_named, seen.operation);
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
     try std.testing.expectEqualStrings("{\"charge_id\":\"ch_1\"}", seen.body());
-    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+    // The dispatch, its run's end (entry 5), and the commit.
+    try std.testing.expectEqual(op_before + 3, h.wal.?.op);
 
     // Again, and the log holds it: another process finds the same
     // dispatch, and does not run it again.
@@ -154,7 +155,7 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
     const failed = &h.sidecar.submitted_handle_last.?;
     try std.testing.expectEqual(App.worker_failure(worker_operation), failed.operation);
     try std.testing.expectEqual(worker_dispatch_id, failed.id);
-    try std.testing.expectEqual(op_second + 2, h.wal.?.op);
+    try std.testing.expectEqual(op_second + 3, h.wal.?.op);
 
     try h.restart();
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
@@ -315,7 +316,8 @@ test "native worker: a dispatch there is no room for is refused before it is log
 
     try h.restart();
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
-    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+    // Each ended at the start, `no_answer`: an entry 5 each.
+    try std.testing.expectEqual(wal_op_full + pending_max, h.wal.?.op);
 }
 
 test "native worker: a marker the database refuses fails the request, and nothing is dispatched" {
@@ -353,7 +355,12 @@ test "native worker: a marker the database refuses fails the request, and nothin
     try std.testing.expect(h.worker_lifecycle_settles());
 }
 
-test "native worker: the Zig handle whose log write fails dispatches; later ones are refused" {
+test "native worker: the Zig handle whose log write fails is refused whole; later ones too" {
+    // Nothing worker-related commits without its log entry: the entry
+    // whose own write fails rolls its transaction back (its row and its
+    // dispatch), and the client is told asking again will not help
+    // until the server is restarted (`no_log`). Before, it committed
+    // and its worker ran unrecorded.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var h: TestHarness = undefined;
@@ -369,33 +376,23 @@ test "native worker: the Zig handle whose log write fails dispatches; later ones
     const mark = marks.check("the server keeps running without its log");
     const resp = try native_request(&h);
     try mark.expect_hit();
-    try resp.expect_ok();
+    try resp.expect_failure(.failed);
     try std.testing.expect(h.wal.?.disabled);
-    try std.testing.expect(native_row_committed(&h));
-
-    // It has the place its entry would have had, and is counted as
-    // one the log does not hold.
+    try std.testing.expect(!native_row_committed(&h));
+    // Its place was taken by the write that failed; nothing is pending.
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
-    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
-    try std.testing.expectEqual(op_before, h.server.pending_index.entries[0].id.op);
-    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
 
-    h.run_until(TestHarness.worker_in_flight);
-    h.worker_answer(.{ .named = .{
-        .operation = sidecar_harness.worker_named,
-        .id = worker_dispatch_id,
-        .data = "{}",
-    } });
-    try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
-
-    // With the log off, the next run's dispatch would be recorded
-    // nowhere: the handle is refused whole, as a sidecar's is (its row
-    // rolled back, no dispatch), and a mutation of the sidecar's that
-    // dispatches nothing is still served (`native_refused`).
+    // With the log off, the next handle that dispatches is refused
+    // whole before its entry, as a sidecar's is, and a mutation of the
+    // sidecar's that dispatches nothing is still served
+    // (`native_refused`).
     h.prepare_next_request();
     try native_refused(&h, "handle refused: no log: .", .failed);
-    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
 }
 
 test "native worker: a Zig handle that dispatches on a server with no log is refused" {
@@ -470,7 +467,8 @@ fn native_applied(h: *TestHarness, name_len: usize, dispatch_count: u8) !void {
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
     try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
     try h.restart();
-    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    // Each dispatch ended at the start, `no_answer`: an entry 5 each.
+    try std.testing.expectEqual(op_before + 1 + dispatch_count, h.wal.?.op);
     try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
 }
 
@@ -723,4 +721,63 @@ test "native page: a mutation that changed nothing, its page over the limit, has
     native_script.render_len = 0;
     const resp_next = try native_request(&h);
     try resp_next.expect_ok();
+}
+
+test "native: four requests written together are answered while others wait for a sidecar" {
+    // Found by a review of another branch's fix for a request written
+    // behind one that is answered inside its dispatch: a sidecar that
+    // has connected and not said READY, two clients whose page is the
+    // sidecar's (they wait), then one client that writes four requests
+    // of the Zig handler in one write. Each of the four is answered
+    // inside its dispatch, with the next already in the buffer; there
+    // the fix parked the next request among the waiting ones with no
+    // identity, and the deadline check, which reads it, stopped the
+    // server. Here a request that waits has always been admitted
+    // (`request_admit`), and one in the buffer is not a request yet.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    native_script.dispatch_count = 0;
+    const runs_before = native_project.native_run;
+    h.sidecar.connect();
+    for (0..20) |_| h.tick_all();
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/login");
+    h.io.inject_get(TestHarness.http_slot_b, "/login");
+    for (0..5) |_| h.tick_all();
+    try std.testing.expect(h.io.read_response(TestHarness.http_slot) == null);
+    try std.testing.expect(h.io.read_response(TestHarness.http_slot_b) == null);
+
+    const third: usize = 4;
+    h.io.connect_client(third, TestHarness.http_listen_fd);
+    for (0..10) |_| h.tick_all();
+    try std.testing.expect(h.io.clients[third].accepted);
+    const one = "POST " ++ native_path ++ " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    h.io.recv_whole = true;
+    h.io.inject_bytes(third, one ** 4);
+
+    // Past the deadline of the two that wait: the check runs every
+    // tick, over every waiting connection.
+    var answered: u32 = 0;
+    for (0..constants.request_deadline_ticks + 50) |_| {
+        h.tick_all();
+        while (h.io.read_response(third)) |response| {
+            try response.expect_ok();
+            try std.testing.expectEqualStrings("<div>cancelled</div>", response.body);
+            h.io.clear_response(third);
+            answered += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 4), answered);
+    try std.testing.expectEqual(@as(u32, 4), native_project.native_run - runs_before);
+    // The two that waited are told nothing was applied.
+    for ([_]usize{ TestHarness.http_slot, TestHarness.http_slot_b }) |slot| {
+        const response = h.io.read_response(slot) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?FailureOutcome, .nothing_applied), response.failure());
+    }
 }

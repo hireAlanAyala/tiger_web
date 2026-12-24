@@ -640,7 +640,7 @@ test "2-RT: a search of 4,000 characters on the TypeScript example is served" {
     // and under this project's.
     comptime assert(4_184 <= protocol.declarations_max);
     comptime assert(4_012 <= http.body_max);
-    comptime assert(4_012 <= App.body_max);
+    comptime assert(4_012 <= App.route_body_max);
     comptime assert(4_000 > sidecar_dispatch.handle_render_params_max);
     assert(App.prefetch_specs[@intFromEnum(App.Operation.list_products)] != null);
     var h: TestHarness = undefined;
@@ -685,9 +685,12 @@ test "body limits: this project's are not the default, nor a multiple of 16" {
     // `sim_sidecar_project.zig` declares them, so every test here runs
     // with them; the two differ so that one taken for the other fails.
     comptime assert(App.request_body_max == 5_000);
-    comptime assert(App.body_max == 5_003);
+    comptime assert(App.route_body_max == 5_003);
     comptime assert(App.request_body_max != http.body_max);
-    comptime assert(App.body_max % 16 != 0);
+    comptime assert(App.route_body_max % 16 != 0);
+    // The message holds a worker's failure body, larger than either:
+    // the framework keeps its room, and the project sets nothing for it.
+    comptime assert(App.body_max == protocol.worker_failure_body_max);
     comptime assert(App.request_body_max % 16 != 0);
 }
 
@@ -742,15 +745,19 @@ test "body limits: a two-trip route body of body_max is served, one more is refu
     h.connect_sidecar();
     h.connect_http();
 
-    var route_body: [App.body_max + 1]u8 = undefined;
+    var route_body: [App.route_body_max + 1]u8 = undefined;
     @memset(&route_body, 'r');
 
-    h.sidecar.route_body = route_body[0..App.body_max];
+    h.sidecar.route_body = route_body[0..App.route_body_max];
     h.sidecar.body_seen = null;
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const served = h.wait_response() orelse return error.TestUnexpectedResult;
     try served.expect_ok();
-    try std.testing.expectEqualSlices(u8, route_body[0..App.body_max], h.sidecar.body_seen.?);
+    try std.testing.expectEqualSlices(
+        u8,
+        route_body[0..App.route_body_max],
+        h.sidecar.body_seen.?,
+    );
     h.prepare_next_request();
 
     // One byte more: refused whole, never cut, and the handler is not
@@ -1009,7 +1016,9 @@ test "order of dispatch: the Kissly-Request header reaches every CALL of its req
 
     h.connect_sidecar();
     h.connect_http();
-    const header = "Kissly-Request: 00000000000000000000000000c0ffee 7\r\n";
+    // With the server's build: the engine's call, its answer the engine's.
+    const header = "Kissly-Request: 00000000000000000000000000c0ffee 7\r\n" ++
+        sidecar_harness.engine_build_header;
     const stated: http.Dispatch = .{ .page = 0xc0ffee, .order = 7 };
 
     // Two round trips: both CALLs carry it.

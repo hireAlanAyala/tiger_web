@@ -164,6 +164,23 @@ goes too; every worker names the operation a failed run runs
 `decision-worker-api.md`. Detail and what was recovered of the original
 design: `syntax-audit.md`, piece 3, "Workers and crons".
 
+~~**Two gaps PR #19 left in workers.**~~ **Done** (2026-12-23,
+sidecar protocol 21, log format 5; `worker-gaps` design, PR B): a
+failure operation whose request process died under it was not sent
+again, and one that did not commit ended its dispatch dead, so the
+application never learned of the failure; and `operation_failed` did
+not carry what the run named. Now each run's end is in the log (entry
+5); a lost operation is sent again (twice at most); a refused failure
+operation is held until other code pairs or a restart; the failure
+body carries `named`; and nothing worker-related commits without its
+entry. `docs/internal/lifecycles.md`. The third gap (a kill that can
+reach a reused pid) is closed by PR C: the supervisor issues each
+process its id, the server pairs a process only if the kernel puts it
+in that process's group and asks a kill by the id, and only the
+supervisor signals, the group of a child it has not reaped
+(`decision-sidecar-fault-model.md`, "Killing a sidecar: only its parent
+signals it").
+
 ## The plans
 
 1. **Simulation testing** — Phase 1 DONE, Phase 2-3 pending
@@ -453,9 +470,9 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
    Copy via `cp` when >128 connections is needed. Connections would
    hold pool buffer pointers instead of embedded arrays.
 
-16. **Extract admin socket from main.zig** — cleanup (trigger: second admin command)
-   AdminSocket struct + trace toggle logic inline in main.zig.
-   Fine for one command. Extract when a second admin command is added.
+16. **Extract admin socket from main.zig** — DONE (2026-12-23)
+   The second command, `sidecars-restart` (`tiger-web dev`'s reload),
+   came with worker gaps PR D: `src/framework/admin.zig`.
 
 21. **build.zig: extract per-artifact builder functions** — DONE / promoted
    Done as a prerequisite of the per-operation dispatch work
@@ -953,8 +970,11 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   (the recovery fuzzer drives the log and storage, not the server); a
   server simulation that steps the wall clock (`TimeSim` can; only
   `time.zig`'s own tests do).
-- [ ] **Kill by `pidfd`**, closing the window in which a pid is reused
-  between the server recording a kill and carrying it out.
+- [x] **Kill by `pidfd`**, closing the window in which a pid is reused
+  between the server recording a kill and carrying it out. Not by
+  pidfd (Linux 6.5 and 6.9 for a socket's and a group's; macOS has
+  none): no pid is a kill target any more, and only the supervisor
+  signals its unreaped child's group (worker gap 3, PR C).
 - [ ] **Rebuild time** (the chat): 16 s for a rebuild of a project's
   server is long for a web framework's loop.
 - [ ] **What nothing closes today** (measured 2026-12-11,
@@ -987,6 +1007,46 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   promise is now refused.
 - **A session table now** (the chat). Not for the MVP: live streams
   are in the one process's memory, so a sign-out closes them directly.
+
+## The server's engine answers: structural work left (2026-12-23)
+
+Left out of the structural round on the server's answers (one admission
+of a request, one parsed request, a stream decided then carried out).
+Each is the same kind of change: a rule written once where it is now
+written twice. What each would delete is said with it.
+
+- **The streams' rules as a table in the vectors.** What ends a stream,
+  what replaces one, when a refused one is told to ask again and with
+  what wait are written in `live.zig`, again in the engine
+  (`packages/client/src`) and a third time in the stand-in server the
+  browser checks run against. One table in `packages/vectors/`, written
+  by `live.zig` under `TIGER_WEB_VECTORS_WRITE` (`framework/vectors.zig`)
+  and read by the engine's tests and the stand-in. It would delete: the
+  stand-in's own copy of the rules (`stand_in/server.js`: its `retry`
+  values, its replace and end cases) and the constants the engine's
+  tests restate.
+
+- **A dozen of the engine's browser checks against the real server.**
+  `test-client` runs the engine against the stand-in; `test-project`
+  runs the real server with no browser. The checks that are about the
+  wire (a stream opened, replaced, refused and reopened; a call's
+  notice; a build out of date; a poll over HTTP/1.0) run in
+  `test-project` against the example's server. It would delete: the
+  stand-in's answers for those cases, and with them the question of
+  whether the stand-in still answers as the server does (it has
+  drifted once: `eventSizeMax`, now asserted against the vectors).
+
+- **A stream takes its entry only when its first page is sent.** A
+  stream's request holds its place from its decision
+  (`Streams.open_decide`, `open_commit`) through its first render; a
+  render that fails gives the place back. If the entry were made when
+  the first event is written, a request that never renders would never
+  have held a place. It would delete: the place's state between the
+  decision and the first event (`pending` and its end-before-first-event
+  cases in `live.zig` and `server_stream_renders.zig`), the answer
+  fuzzer's `replaced_early` and `stream_ended` request fields, and the
+  per-visitor count of streams still opening
+  (`live_streams_per_visitor_open_max`).
 
 ## Found while fixing the example's bugs (2026-12-11)
 
@@ -1507,7 +1567,9 @@ An item ticked off was fixed after; how is said at its end.
   under `dev`; no worker is sent while a kill is not yet done
   (`decision-sidecar-fault-model.md`, "Killing a sidecar the server
   gave up on"). Held by `sim_sidecar_lifecycle.zig` and by two
-  `test-project` tests with a handler in `for (;;) {}`.
+  `test-project` tests with a handler in `for (;;) {}`. Since
+  2026-12-23 by the id the supervisor started the process with, not a
+  pid ("Killing a sidecar: only its parent signals it").
 - [ ] **The request that timed out is told "try again", like the ones
   queued behind it on the same sidecar** (read, 2026-12-10). Every
   request waiting on a sidecar that is given up on gets the failure

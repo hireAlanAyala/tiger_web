@@ -4,10 +4,11 @@
 //! (protocol 16: what the run names, or nothing) → tick takes the end → WAL
 //! entry that resolves it → pending index resolved.
 //!
-//! Uses anonymous mmap (no /dev/shm) for the worker SHM and a temp WAL file.
+//! Uses anonymous mmap (no shared memory file) for the worker SHM and a temp WAL file.
 //! No sidecar, no SimIO — tests the worker infrastructure in isolation.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
@@ -53,7 +54,12 @@ const PendingIndex = Wal.PendingIndex;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 
 fn test_wal_path() [:0]const u8 {
-    return "/tmp/tiger_worker_integration_test.wal";
+    // The process's id in the name: two test binaries, or the gates of
+    // two checkouts on one machine, run at once without sharing a log.
+    const static = struct {
+        var buf: [paths.path_max]u8 = undefined;
+    };
+    return paths.temporary(&static.buf, "worker_integration_test", ".wal");
 }
 
 /// The marker a database would hold for the log under test.
@@ -276,7 +282,7 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     try testing.expect(worker_dispatch.expire_past_deadline(100 + timeout_ticks - 1) == null);
     const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks).?;
     try testing.expect(dispatch_id.eql(expired.dispatch_id()));
-    pd_mut.end_set(.{ .failed = .no_answer }, "");
+    pd_mut.end_set(.{ .failed = .{ .ended = .no_answer } }, "");
     const grace_ticks: u32 = 500;
     worker_dispatch.stop(expired, 100 + timeout_ticks, grace_ticks);
     try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
@@ -309,9 +315,20 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     try testing.expect(worker_dispatch.idle(test_owner));
     try testing.expect(worker_dispatch.stop_overdue(100 + timeout_ticks + grace_ticks) == null);
 
-    // Its failure operation does not commit either: the dispatch's end
-    // is a dead entry, kind 2, and nothing else is submitted for it.
-    wal.append_dispatch_end(.create_order, 2100, dispatch_id, .dead_dispatch, &scratch);
+    // Its failure operation commits: entry 4 resolves the dispatch.
+    wt.append_completion(
+        &wal,
+        &marker,
+        .create_order,
+        2100,
+        "",
+        0,
+        "",
+        0,
+        dispatch_id,
+        .completion_failure,
+        &scratch,
+    );
     pending.resolve(dispatch_id);
 
     try testing.expectEqual(@as(u8, 0), pending.pending_count());

@@ -352,7 +352,8 @@ test "sessions: an operation a run submitted that signs in is refused; its failu
         sidecar_harness.worker_named,
         h.sidecar.submitted_handle_last.?.operation,
     );
-    try std.testing.expectEqual(wal_op_dispatched, h.wal.?.op);
+    // The run's end, and its named operation's failure, each entry 5.
+    try std.testing.expectEqual(wal_op_dispatched + 2, h.wal.?.op);
 
     // Refused, the run's failure operation is submitted in its place,
     // told the operation failed, and resolves the dispatch.
@@ -363,7 +364,7 @@ test "sessions: an operation a run submitted that signs in is refused; its failu
         App.worker_failure(sidecar_harness.worker_operation),
         h.sidecar.submitted_handle_last.?.operation,
     );
-    try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+    try std.testing.expectEqual(wal_op_dispatched + 3, h.wal.?.op);
 }
 
 test "sessions: a cron's run that signs out is refused as a failure of the run" {

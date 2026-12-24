@@ -817,7 +817,7 @@ pub fn table_write(h: *TestHarness, sql: []const u8) void {
     h.sidecar.write_sql = null;
 }
 
-fn metric(h: *const TestHarness, event: Trace.EventMetric) u64 {
+pub fn metric(h: *const TestHarness, event: Trace.EventMetric) u64 {
     const aggregate = h.tracer.events_metric[event.slot()] orelse return 0;
     return @intCast(aggregate.value);
 }
@@ -929,7 +929,8 @@ test "streams: a re-render states no order of dispatch; the first render, its re
     h.io.inject_get_with_headers(
         client_first,
         order_path,
-        "Datastar-Request: true\r\nKissly-Request: 0000000000000000000000000000beef 1\r\n",
+        "Kissly-Request: 0000000000000000000000000000beef 1\r\nKissly-Stream: 1\r\n" ++
+            sidecar_harness.engine_build_header,
     );
     for (0..ticks_max) |_| {
         h.tick_all();
@@ -1307,13 +1308,13 @@ fn run_server_and_sidecar(h: *TestHarness, ticks: u32) void {
 // refused.
 // =====================================================================
 
-fn pause_ticks_of(h: *const TestHarness, operation: project.Operation) u32 {
+pub fn pause_ticks_of(h: *const TestHarness, operation: project.Operation) u32 {
     return h.server.live.streams.pause_ticks(@intFromEnum(operation));
 }
 
 /// Tick everything until the server has asked for `count` kills, the
 /// last by the time limit of a render of the hung visitor's.
-fn run_until_killed(h: *TestHarness, count: usize) !void {
+pub fn run_until_killed(h: *TestHarness, count: usize) !void {
     for (0..constants.sidecar_response_timeout_ticks + ticks_max) |_| {
         if (h.kills().len == count) return;
         h.tick_all();

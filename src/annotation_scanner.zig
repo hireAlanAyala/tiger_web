@@ -1848,37 +1848,6 @@ pub fn operations_check(
     return targets;
 }
 
-/// Refuses a body limit too small for the project's workers, in
-/// `.tigerweb`'s terms, before the project file is written. A worker's
-/// failure operation is given the data the worker was dispatched with,
-/// its name and how it ended, up to `protocol.worker_failure_body_max`
-/// bytes; an operation a worker names, the worker's data, up to
-/// `protocol.worker_result_max`. Each is a message body, at most the
-/// project's limit (`body_max`; `http.body_max` when `.tigerweb` sets
-/// none). Pair: `src/app.zig` refuses the same when the project file is
-/// compiled, whoever wrote it. The error is at the first worker.
-pub fn body_max_check(
-    diagnostics: *Diagnostics,
-    annotations: []const Annotation,
-    body_max: ?u32,
-) void {
-    comptime assert(protocol.worker_result_max <= protocol.worker_failure_body_max);
-    comptime assert(http.body_max < protocol.worker_failure_body_max);
-    if (body_max) |given| assert(given >= http.body_max_floor and given <= http.body_max_ceiling);
-
-    const worker = for (annotations) |ann| {
-        if (ann.phase == .worker) break ann;
-    } else return;
-    const limit = body_max orelse http.body_max;
-    if (limit >= protocol.worker_failure_body_max) return;
-    var limit_buffer: [64]u8 = undefined;
-    const said = if (body_max == null)
-        std.fmt.bufPrint(&limit_buffer, "{d} (the default)", .{limit}) catch unreachable
-    else
-        std.fmt.bufPrint(&limit_buffer, "{d}", .{limit}) catch unreachable;
-    diagnostics.add(annotation_diagnostic(.body_max_too_small, worker, said));
-}
-
 /// Options for the scanner — used both by main() and by in-process callers (cli.zig).
 pub const ScanOptions = struct {
     scan_dir: []const u8,
@@ -2423,11 +2392,9 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     cron_prefetch_check(&diagnostics, annotations.items);
     live_check(&diagnostics, annotations.items, files.items);
     route_body_returned_check(&diagnostics, annotations.items, files.items);
-    // The body limit the project file is written with, against its
-    // workers. A scan that writes no project file is given no limit.
-    if (project_zig_path != null) {
-        body_max_check(&diagnostics, annotations.items, opts.body_max);
-    }
+    // No body limit is held against the workers: the framework sizes a
+    // project's message for its failure operation's data (`app.zig`,
+    // `body_max`), so no project sets one for it.
     const client: ?annotation_client.Result = if (opts.client) |client_options|
         annotation_client.check(
             allocator,
@@ -4002,6 +3969,9 @@ pub fn registry_parse(
 
 /// A name becomes a Zig enum field and a TypeScript key.
 fn operation_name_valid(name: []const u8) bool {
+    // The bound a worker's failure body is sized by
+    // (`protocol.worker_failure_body_max`).
+    comptime assert(protocol.operation_name_max == diagnostic.operation_name_size_max);
     if (!snake_case_valid(name)) return false;
     return !std.mem.eql(u8, name, operation_name_reserved);
 }

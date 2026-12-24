@@ -263,8 +263,8 @@ fn refusals_expect(
 ) !void {
     const arena = shell.arena.allocator();
     // Past the highest limit a project can set (`http.body_max_ceiling`),
-    // so past this one's, whatever its `.tigerweb` says: a project with a
-    // worker sets one (`protocol.worker_failure_body_max`).
+    // so past this one's, whatever its `.tigerweb` says (a project with a
+    // worker is sized for `protocol.worker_failure_body_max`).
     const body_long = try std.mem.concat(arena, u8, &.{
         "\"body_text\": \"",
         "x" ** (http.body_max_ceiling + 1),

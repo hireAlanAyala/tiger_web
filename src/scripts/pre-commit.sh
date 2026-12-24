@@ -14,7 +14,7 @@
 # accepted for a commit that changes only Markdown files.
 set -u
 cd "$(git rev-parse --show-toplevel)"
-# As gates.sh names it: a worktree's own.
+# The worktree's own git directory, as gates.sh finds it.
 state=$(git rev-parse --git-dir)/tiger-gates
 
 refuse() {

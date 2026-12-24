@@ -37,6 +37,8 @@ pub const names = [_][]const u8{
     "json_validate",
     "client_markup",
     "client_page",
+    "json_check",
+    "prefetch_params",
 };
 
 /// Run by `tiger-fuzz-sidecar`, compiled with the sidecar simulation's
@@ -46,4 +48,5 @@ pub const names_sidecar = [_][]const u8{
     "mutation_turn",
     "streams",
     "worker_lifecycle",
+    "supervisor",
 };

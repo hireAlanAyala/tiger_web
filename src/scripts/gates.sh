@@ -4,9 +4,14 @@
 # (src/scripts/pre-commit.sh) refuses a commit whose files are not the
 # ones recorded, so a red gate stops the commit mechanically.
 #
-# Usage: bash src/scripts/gates.sh          every gate
+# Usage: bash src/scripts/gates.sh          every gate, stopping at the
+#                                      first that fails
+#        bash src/scripts/gates.sh --keep-going   every gate, whatever fails
 #        bash src/scripts/gates.sh --docs   tidy only; accepted for a commit
 #                                      that changes only documentation
+#
+# Several clones of this repository on one machine run their gates
+# through one queue (gates_slot_take, below).
 #
 # First, in either mode: no file that differs from HEAD is over tidy's
 # blob limit (256 KiB; tidy itself sees only committed history). Then,
@@ -24,9 +29,7 @@
 #   build test-project    CI's clients job
 #   build test-client     the end of CI's clients job: the browser
 #                         engine's model and its tests in a headless
-#                         Chromium (fails where no browser is found),
-#                         then the pages the client's build accepts,
-#                         read by parse5 (the root's node_modules)
+#                         Chromium (fails where no browser is found)
 # What CI runs and the gates do not: the clients job's example script
 # (src/scripts/ci.zig: npm ci, the example's build and the
 # freshness of its tigerweb/, the native addon for every platform, a
@@ -48,19 +51,26 @@
 # Install the hook once (git runs it; the file in .git/hooks is not tracked):
 #   printf '#!/bin/sh\nexec bash src/scripts/pre-commit.sh\n' > .git/hooks/pre-commit
 #   chmod +x .git/hooks/pre-commit
-#
-# In a worktree (`git worktree add`) the state is that worktree's own,
-# in its directory under the repository's .git/worktrees/: two
-# worktrees do not accept each other's runs.
 set -u
 cd "$(git rev-parse --show-toplevel)"
-# .git here, a worktree's own directory there (where .git is a file).
+# The repository's own directory: .git, or, in a worktree (`git
+# worktree add`), where .git points, which holds that worktree's index.
 git_dir=$(git rev-parse --git-dir)
 state=$git_dir/tiger-gates
 mkdir -p "$state/failures" "$state/logs"
 
 mode=all
-[ "${1:-}" = "--docs" ] && mode=docs
+keep_going=0
+for argument in "$@"; do
+    case "$argument" in
+        --docs) mode=docs ;;
+        --keep-going) keep_going=1 ;;
+        *)
+            echo "gates.sh: unknown argument $argument (--docs, --keep-going)"
+            exit 2
+            ;;
+    esac
+done
 
 # The index of the working tree as it is: .git/index with everything
 # added. Written to the file named by $1.
@@ -175,13 +185,44 @@ exec 9>"$state/build-cache.lock"
 build_cache_trim
 flock -s 9
 
+# One queue for every clone on the machine. A full run compiles on
+# every core and then starts servers, sidecars and browsers; seven
+# clones running at once (2026-12-23, 28 cores) took 30 to 45 minutes
+# each for a run that takes about 18 alone (measured that day: 1,100 s,
+# of which test-project 680 s). So a full run first takes one of gates_slots_max slots
+# (a file lock each, held for the run; the gates' children do not
+# inherit it, so an orphaned child cannot keep a slot) and waits, saying
+# so, while all are taken. 3: each run still gets a third of the
+# machine while it compiles, and most of a run is tests on few cores.
+# TIGER_GATES_SLOTS changes it for one run. The docs mode takes no slot:
+# it runs for seconds.
+gates_queue=${XDG_RUNTIME_DIR:-/tmp}/tiger-gates-queue
+gates_slots_max=${TIGER_GATES_SLOTS:-3}
+gates_slot_take() {
+    local slot waited=0
+    mkdir -p "$gates_queue"
+    while :; do
+        for slot in $(seq 1 "$gates_slots_max"); do
+            exec 8>"$gates_queue/slot-$slot.lock"
+            if flock -xn 8; then
+                [ $waited -eq 0 ] || echo "gates: slot $slot taken after $waited s"
+                return 0
+            fi
+        done
+        [ $waited -ne 0 ] || echo "gates: $gates_slots_max runs are going on this machine, waiting for a slot"
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+[ $mode = docs ] || gates_slot_take
+
 failed=0
 for gate in "${gates[@]}"; do
     name=$(echo "$gate" | tr ' /=-' '____')
     log="$state/logs/$name.log"
     start=$(date +%s)
     # shellcheck disable=SC2086
-    GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1 9>&-
+    GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1 8>&- 9>&-
     rc=$?
     echo "$gate: rc=$rc ($(($(date +%s) - start)) s)"
     if [ $rc -ne 0 ]; then
@@ -196,6 +237,12 @@ for gate in "${gates[@]}"; do
             cat "$log"
         } >"$kept"
         echo "  output kept: $kept"
+        # A failed gate refuses the commit whatever the rest do: the
+        # run ends here, and its slot goes to the next run.
+        if [ $keep_going -eq 0 ]; then
+            echo "stopped at the first failing gate (--keep-going runs the rest)"
+            break
+        fi
     fi
 done
 

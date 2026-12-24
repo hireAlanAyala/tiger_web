@@ -93,12 +93,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// operation (its terminal entry is `completion_failure`),
             /// not the one the run named.
             worker_failure: bool = false,
-            /// A submitted operation: which of the dispatch's two
-            /// submissions this is, 1 (what the run named, or the
-            /// failure operation when the run named none) or 2 (the
-            /// failure operation after the named one did not commit):
-            /// its attempt in a failure record.
-            worker_attempt: u8 = 0,
+            /// A submitted operation: which of the dispatch's
+            /// submissions by this server this is, counted from 1
+            /// (`PendingDispatch.submissions`): its attempt in a
+            /// failure record. An operation lost is sent again, and a
+            /// named one that does not commit is followed by the
+            /// failure operation.
+            worker_attempt: u32 = 0,
 
             /// The ticks from the slot's last CALL being sent to its
             /// answer arriving (`Failures.call_answered`), or to the
@@ -147,17 +148,29 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// The items of the render's list (protocol 19), at most
             /// `protocol.items_max`; 0 for a render that was not run.
             handle_item_count: u8 = 0,
-            /// How many of them are js or signals items, which the
-            /// server cannot deliver yet (`items_undeliverable`).
+            /// How many of them are js or signals items, which only the
+            /// browser engine's answers carry (`items_undeliverable`).
             handle_item_scripts: u8 = 0,
+            /// The answer is the browser engine's (`server_answers.zig`):
+            /// its list is kept whole, each item apart, never joined, and
+            /// a js or signals item is delivered. Set by the server before
+            /// the answer is read; false for a Datastar request's and a
+            /// document that does not use the engine, whose html items are
+            /// joined into one page.
+            items_kept: bool = false,
+            /// Where the list lies in `handle_buf`, from its count to its
+            /// last byte, when it is kept (`items`).
+            items_offset: u32 = 0,
+            items_len: u32 = 0,
             /// The checksum of the list as the sidecar encoded it, from
             /// its count to its last byte: what a stream compares to
-            /// tell an unchanged page (`stream_page` in `server.zig`),
+            /// tell an unchanged page (`stream_page` in `server_stream_renders.zig`),
             /// taken before the html items are joined in place.
             handle_items_checksum: u128 = 0,
-            /// The list holds a js or signals item, which the server
-            /// cannot deliver yet: the answer was refused, its cause
-            /// `items_undeliverable` (`Failures.refused_cause`).
+            /// The list holds a js or signals item, and the answer is not
+            /// the engine's, which alone can deliver one: the answer was
+            /// refused, its cause `items_undeliverable`
+            /// (`Failures.refused_cause`).
             handle_items_undeliverable: bool = false,
             body_len: u16 = 0,
 
@@ -195,8 +208,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return self.handle_buf[off..][0..self.handle_dispatches_len];
             }
             pub fn html(self: *const Slot) []const u8 {
+                assert(!self.items_kept);
                 assert(self.html_offset + self.html_len <= self.handle_len);
                 return self.handle_buf[self.html_offset..][0..self.html_len];
+            }
+            /// The list as the sidecar encoded it, kept whole
+            /// (`items_kept`): `kissly.items_of` reads it.
+            pub fn items(self: *const Slot) []const u8 {
+                assert(self.items_kept);
+                assert(self.items_len >= 1);
+                assert(self.items_offset + self.items_len == self.handle_len);
+                return self.handle_buf[self.items_offset..][0..self.items_len];
             }
         };
 
@@ -479,18 +501,20 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 }
             }
             if (refusal_unkept(slot, reference)) |refusal| return refusal;
+            if (slot.items_kept) return null;
             return items_undeliverable(slot, reference);
         }
 
-        /// The server delivers a page today, on the Datastar path, and
-        /// nothing else: an answer whose list holds a js or signals
-        /// item fails, nothing of it applied, its cause
-        /// `items_undeliverable`. A tracked follow-up, not a
-        /// placeholder: it ends with the server's answers that carry
-        /// the whole list (`docs/plans/client-travel.md`, "What changes
-        /// in the code", step 4), when this refusal is deleted. Not a
-        /// violation: the SDK encodes what the render returned.
+        /// Only the browser engine's answers carry a js or signals item
+        /// (`items_kept`): a Datastar request's, and a document of a page
+        /// that does not use the engine, carry one page. An answer to one
+        /// of them whose list holds a js or signals item fails, nothing
+        /// of it applied, its cause `items_undeliverable`. It ends with
+        /// Datastar's path (`docs/plans/client-travel.md`, "What changes
+        /// in the code", step 6). Not a violation: the SDK encodes what
+        /// the render returned, not knowing which a request is.
         fn items_undeliverable(slot: *Slot, reference: u128) ?Refusal {
+            assert(!slot.items_kept);
             assert(!slot.handle_items_undeliverable);
             assert(!slot.handle_refused_unkept);
             assert(slot.handle_item_scripts <= slot.handle_item_count);
@@ -509,7 +533,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// `[kind][len: u32 BE][bytes]`, nothing after the last. Each
         /// item checked (`item_check`); false, with a warning, when the
         /// list is refused, a violation, as no correct SDK sends it.
-        /// When it is read: its checksum taken, and its html items
+        /// When it is read: its checksum taken, and, unless it is kept
+        /// (`items_kept`: `items_offset`, `items_len`), its html items
         /// joined in order over it, in place, as the page
         /// (`html_offset`, `html_len`).
         fn items_read(slot: *Slot, answer: []u8, start: u32, reference: u128) bool {
@@ -529,6 +554,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             var pos: u32 = start + 1;
             var scripts: u8 = 0;
+            // The page: the html items together, held to the SDK's
+            // `page_max` here, as the SDK holds it at the render
+            // (`answer.ts`, `itemsEncode`), whatever form the request is
+            // answered in. Within it, what the form does not fit is the
+            // render's failure, decided by the server.
+            const page_max = @import("http_response.zig").answer_page_max;
+            var page_len: u64 = 0;
             for (0..count) |index| {
                 if (answer.len - pos < proto.item_header_size) {
                     log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} of " ++
@@ -553,8 +585,17 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return false;
                 }
                 if (kind != .html) scripts += 1;
+                if (kind == .html) page_len += len;
+                if (page_len > page_max) {
+                    log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of " ++
+                        ".{s} is {d} bytes, the limit is {d} (the SDK's page_max)", .{
+                        reference, operation, page_len, page_max,
+                    });
+                    return false;
+                }
                 pos += len;
             }
+            assert(page_len <= page_max);
             assert(pos <= answer.len);
             if (pos != answer.len) {
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: {d} bytes after " ++
@@ -567,6 +608,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
             slot.handle_items_checksum = checksum(answer[start..]);
             slot.html_offset = start;
             slot.html_len = 0;
+            if (slot.items_kept) {
+                slot.items_offset = start;
+                slot.items_len = @intCast(answer.len - start);
+                return true;
+            }
             // A list with a js or signals item is refused
             // (`items_undeliverable`): it has no page to join.
             if (scripts == 0) items_join(slot, answer, start);
@@ -1009,6 +1055,19 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 });
                 return error.Violation;
             }
+            // An operation submitted for a dispatch takes its place in
+            // the pending index, and has no other (`protocol.zig`).
+            if (slot.worker_completes_op != 0 and count > constants.submitted_dispatches_max) {
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: .{s}, submitted for a worker's " ++
+                    "dispatch, dispatches {d} workers, the limit is {d}", .{
+                    reference,
+                    @tagName(operation),
+                    count,
+                    constants.submitted_dispatches_max,
+                });
+                return error.Violation;
+            }
 
             const pd = @import("pending_dispatch.zig");
             const body = answer[start + 1 ..];
@@ -1041,6 +1100,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
                         parsed.name,
                     });
                     return error.NoSuchWorker;
+                }
+                // The body is pasted as it is into the failure
+                // operation's (`failure_body_build`): bytes that are not
+                // JSON would fail that operation every time it is sent.
+                // The SDK writes it with `JSON.stringify`.
+                const dispatched = parsed.args[pd.dispatch_args_id_size..];
+                if (!@import("json_check.zig").valid(dispatched)) {
+                    log.mark.warn("ref={x:0>32}: " ++
+                        "sidecar: handle RESULT refused: .{s} dispatches '{s}' with a " ++
+                        "body that is not JSON", .{
+                        reference,
+                        @tagName(operation),
+                        parsed.name,
+                    });
+                    return error.Violation;
                 }
             }
             assert(dpos <= body.len);
@@ -1113,12 +1187,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // SDK refuses the same at the `route` that returned it, but
             // against the limit its build gave it, which READY does not
             // check is this one: not a violation.
-            if (body_len > App.body_max) {
+            if (body_len > App.route_body_max) {
                 log.mark.warn(
                     "ref={x:0>32}: " ++
                         "route_prefetch: .{s} route body is {d} bytes, the most is {d} " ++
                         "(body_max)",
-                    .{ reference, @tagName(op), body_len, App.body_max },
+                    .{ reference, @tagName(op), body_len, App.route_body_max },
                 );
                 return .failed;
             }

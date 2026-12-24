@@ -13,6 +13,7 @@
 //! sidecar runs user-space business logic, not just protocol wrapping.
 
 const std = @import("std");
+const paths = @import("../framework/testing/paths.zig");
 
 const Shell = @import("../shell.zig");
 
@@ -119,11 +120,17 @@ fn run_tests(shell: *Shell) !void {
         var section = try shell.open_section("new-project scaffold+build");
         defer section.close();
 
-        // Use absolute path — pushd to /tmp means relative paths won't resolve.
+        // Use absolute path — after the pushd below relative paths won't resolve.
         const root = try shell.project_root.realpathAlloc(shell.arena.allocator(), ".");
         const cli = try shell.fmt("{s}/zig-out/dist/tiger-web", .{root});
 
-        const project = "/tmp/ci-tigerweb-new-project";
+        // A directory of this run's own: a fixed one was shared by
+        // every checkout on the machine, and one run's `rm -rf` took
+        // the project from under another's build.
+        var project_buf: [paths.path_max]u8 = undefined;
+        const project = paths.temporary(&project_buf, "ci_new_project", "");
+        defer shell.exec("rm -rf {project}", .{ .project = project }) catch {};
+
         shell.exec("rm -rf {project}", .{ .project = project }) catch {};
         try shell.exec("{cli} new --ts {project}", .{ .cli = cli, .project = project });
 

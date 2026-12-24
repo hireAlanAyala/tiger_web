@@ -43,6 +43,16 @@ const log = std.log.scoped(.fuzz);
 
 const Mode = enum { random_bytes, mostly_valid, boundary };
 
+/// The fixed shapes of `.boundary`; two generated ones follow them.
+const fixtures_count = 14;
+
+/// For its route matcher alone (`native_route`): no server is made.
+const Server = @import("framework/server.zig").ServerType(
+    app,
+    @import("sim_io.zig").SimIO,
+    app.Storage,
+);
+
 const methods = [_][]const u8{ "GET", "POST", "PUT", "DELETE" };
 const paths = [_][]const u8{
     "/",
@@ -51,8 +61,59 @@ const paths = [_][]const u8{
     "/products/01HQ7K8MZG3R9TYFA0XV5JN2P4/inventory",
     "/orders",
     "/login/code",
+    "/login/verify",
     "/logout",
 };
+
+/// The fields the shop's routes read from a JSON body.
+const json_fields = [_][]const u8{
+    "email", "code", "id", "name", "description", "price_cents", "product_id", "items",
+};
+
+/// A JSON object of the shop's fields, each a string of a length drawn
+/// round the sizes its types hold (an email's 128, a length byte's 255)
+/// and past them: what a route must refuse before it copies. Random
+/// bytes of body never spell a field, so without this no route was
+/// given a value at all.
+fn json_body_write(prng: *PRNG, out: []u8) usize {
+    var pos: usize = 0;
+    pos += writeAll(out[pos..], "{");
+    const count = prng.range_inclusive(usize, 1, 4);
+    for (0..count) |index| {
+        if (index > 0) pos += writeAll(out[pos..], ",");
+        pos += writeAll(out[pos..], "\"");
+        // The login routes' two fields first, often: a route that
+        // reads both is reached only with both well formed.
+        const field = if (index < 2 and prng.boolean())
+            json_fields[index]
+        else
+            json_fields[prng.index(&json_fields)];
+        const code = std.mem.eql(u8, field, "code") and prng.boolean();
+        pos += writeAll(out[pos..], field);
+        pos += writeAll(out[pos..], "\":\"");
+        const len: usize = if (code) 6 else switch (prng.int_inclusive(u8, 7)) {
+            0 => 0,
+            1, 2 => prng.range_inclusive(usize, 1, 40),
+            3 => prng.range_inclusive(usize, 126, 131),
+            4 => prng.range_inclusive(usize, 254, 258),
+            5 => prng.range_inclusive(usize, 1, 700),
+            6 => 6,
+            7 => 32,
+            else => unreachable,
+        };
+        const digits = code or (!std.mem.eql(u8, field, "email") and prng.boolean());
+        for (0..len) |at| {
+            if (pos >= out.len) break;
+            out[pos] = if (digits)
+                prng.range_inclusive(u8, '0', '9')
+            else if (at == len / 2) '@' else prng.range_inclusive(u8, 'a', 'f');
+            pos += 1;
+        }
+        pos += writeAll(out[pos..], "\"");
+    }
+    pos += writeAll(out[pos..], "}");
+    return pos;
+}
 
 /// Cookie headers, and the identity cookie each must be read as: the
 /// name compared whole, our name twice none, the name before the rename
@@ -121,6 +182,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var invalids: u64 = 0;
     var incompletes: u64 = 0;
     var translates_ok: u64 = 0;
+    var routes_matched: u64 = 0;
     var expectations_checked: u64 = 0;
 
     for (0..events_max) |_| {
@@ -143,6 +205,13 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 // or hand us slices outside the input buffer.
                 assert(c.total_len <= input.len);
                 assert(c.path.len > 0);
+                assert(c.path[0] == '/');
+                // No control and no space: what the parser lets a
+                // target hold.
+                for (c.path) |byte| {
+                    assert(byte > 0x20);
+                    assert(byte != 0x7f);
+                }
                 assert(c.path.len <= input.len);
                 assert(c.body.len <= app.request_body_max);
                 assert(c.body.len <= input.len);
@@ -159,6 +228,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 // parser admits.
                 const msg = app.translate(c.method, c.path, c.body);
                 if (msg != null) translates_ok += 1;
+                // Boundary check 3 — the server's own route matcher, the
+                // first code a server gives an accepted request's path
+                // to, which `translate` is not: it asserts what the
+                // parser must have established. Without this call a
+                // target with no leading `/` (a flipped byte makes one)
+                // was accepted here and found nothing, while it stopped
+                // a server.
+                if (Server.native_route(c.method, c.path) != null) routes_matched += 1;
             },
             .invalid => invalids += 1,
             .incomplete => incompletes += 1,
@@ -183,6 +260,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(completes > 0);
         assert(invalids > 0);
         assert(translates_ok > 0);
+        assert(routes_matched > 0);
         assert(expectations_checked > 0);
     }
 }
@@ -253,7 +331,9 @@ fn generate(
             // Build a well-formed request, then flip a byte at random.
             const method = methods[prng.range_inclusive(usize, 0, methods.len - 1)];
             const path = paths[prng.range_inclusive(usize, 0, paths.len - 1)];
-            const body_len = prng.range_inclusive(usize, 0, 64);
+            var json_buf: [4096]u8 = undefined;
+            const json_len = if (prng.boolean()) json_body_write(prng, &json_buf) else 0;
+            const body_len = if (json_len > 0) json_len else prng.range_inclusive(usize, 0, 64);
             var pos: usize = 0;
             pos += writeAll(out[pos..], method);
             pos += writeAll(out[pos..], " ");
@@ -273,10 +353,14 @@ fn generate(
                 pos += writeAll(out[pos..], lenstr);
             }
             pos += writeAll(out[pos..], "\r\n");
-            for (0..body_len) |_| {
-                if (pos >= out.len) break;
-                out[pos] = prng.int(u8);
-                pos += 1;
+            if (json_len > 0) {
+                pos += writeAll(out[pos..], json_buf[0..json_len]);
+            } else {
+                for (0..body_len) |_| {
+                    if (pos >= out.len) break;
+                    out[pos] = prng.int(u8);
+                    pos += 1;
+                }
             }
             // Apply one mutation 70% of the time — pure-valid is also useful
             // (asserts the happy path doesn't somehow regress).
@@ -296,10 +380,10 @@ fn generate(
             // and two around the limits: headers of about
             // `max_header_size` bytes that end in the same buffer, and a
             // body of about the project's request body limit.
-            const shape = prng.range_inclusive(u32, 0, 11);
-            if (shape == 10) return generate_headers_near_limit(prng, out);
-            if (shape == 11) return generate_body_near_limit(prng, out);
-            const fixtures = [_][]const u8{
+            const shape = prng.range_inclusive(u32, 0, fixtures_count + 1);
+            if (shape == fixtures_count) return generate_headers_near_limit(prng, out);
+            if (shape == fixtures_count + 1) return generate_body_near_limit(prng, out);
+            const fixtures = [fixtures_count][]const u8{
                 // Empty.
                 "",
                 // Just a CR/LF salad.
@@ -314,6 +398,12 @@ fn generate(
                 "GET /\r\n\r\n",
                 // Empty path.
                 "GET  HTTP/1.1\r\n\r\n",
+                // Targets that are not a path: no leading `/`, and the
+                // asterisk, absolute and authority forms.
+                "GET x HTTP/1.1\r\n\r\n",
+                "GET * HTTP/1.1\r\n\r\n",
+                "GET http://shop.example/products HTTP/1.1\r\n\r\n",
+                "POST shop.example:443 HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
                 // Method with embedded space.
                 "GE T / HTTP/1.1\r\n\r\n",
                 // HTTP/1.0 (no keep-alive default).

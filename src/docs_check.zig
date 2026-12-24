@@ -66,8 +66,6 @@ const field_size = "the size of a field, not a limit";
 const example = "an example's own value";
 const derived = "worked out from limits (a sum, a product or a spread of them), not one itself";
 const tick = "the server's tick, the grain a CALL's time is counted in";
-const replay_all = "the time `replay --all` gives a CALL (`all_call_timeout_ms`, " ++
-    "replay_command.zig): a tool's, not the server's";
 
 const excused = [_]Excused{
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "49 MB", .why = measurement },
@@ -81,8 +79,6 @@ const excused = [_]Excused{
     .{ .path = "docs/guide/failures.md", .text = "131 bytes", .why = example },
     .{ .path = "docs/guide/failures.md", .text = "0 bytes", .why = example },
     .{ .path = "docs/guide/failures.md", .text = "47 bytes", .why = example },
-    .{ .path = "docs/guide/failures.md", .text = "10 seconds", .why = replay_all },
-    .{ .path = "docs/guide/failures.md", .text = "10 s", .why = replay_all },
     .{ .path = "docs/guide/live-partial-updates.md", .text = "5 ms", .why = measurement },
     .{ .path = "docs/guide/live-partial-updates.md", .text = "1.3 seconds", .why = measurement },
     .{ .path = "docs/guide/live-partial-updates.md", .text = "72 seconds", .why = derived },
