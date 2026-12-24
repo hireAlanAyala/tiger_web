@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
-import { worker } from "tigerweb-node";
+import { signals, worker } from "tigerweb-node";
 
 // A person's retry of an order's payment: the button on the order's
 // page (get_order.ts) when its payment is `unknown` (the worker failed:
@@ -49,15 +49,32 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   return "ok";
 }
 
-// The button's own element, by its id: Datastar puts this in its place.
-// The order's page, live, is then sent again as the payment goes on.
+// The order's page is live and its stream draws the whole page
+// (get_order.ts), so a call from it cannot put markup there: its answer
+// is the page's `retryMessage`, empty when the retry was taken (the
+// stream then shows the payment charging) and the reason when it was
+// refused. A request no page's script made (`ctx.dispatch` null: a
+// form, curl) cannot carry a signal, and is answered with the message
+// as markup.
 
 // [render] .retry_payment
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext) {
   switch (ctx.status) {
-    case "ok": return '<div id="retry-payment">Trying the payment again</div>';
-    case "not_found": return '<div id="retry-payment" class="error">Order not found</div>';
-    case "not_retryable": return '<div id="retry-payment" class="error">The payment is not one to try again</div>';
+    case "ok":
+      return answer(ctx, "", '<div id="retry-payment">Trying the payment again</div>');
+    case "not_found":
+      return answer(ctx, "Order not found",
+        '<div id="retry-payment" class="error">Order not found</div>');
+    case "not_retryable":
+      return answer(ctx, "The payment is not one to try again",
+        '<div id="retry-payment" class="error">The payment is not one to try again</div>');
   }
   throw new Error("unreachable: " + ctx.status);
+}
+
+// The page's signal for a call of the page's script; the markup for
+// any other request.
+function answer(ctx: RenderContext, message: string, markup: string) {
+  if (ctx.dispatch === null) return markup;
+  return [signals({ retryMessage: message })];
 }

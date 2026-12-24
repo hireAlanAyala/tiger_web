@@ -740,8 +740,73 @@ pub const prefetch_keys = [40][]const []const u8{
 /// the sidecar. The framework derives dispatch from this table.
 pub const handlers = struct {};
 
+/// The browser engine's build: the first 16 bytes of the SHA-256 of
+/// the engine's file (`kissly.generated.js`, beside this file), which
+/// is served at `/kissly-<build>.js`. Every answer to the engine is
+/// stamped with it, and every call of the engine states it.
+pub const engine_build: u128 = 0x865ffd1eb5a5b49a1a9842d1ac194cef;
+
+/// Whether a navigation to each operation is answered with the engine's
+/// document: every operation with a GET route that a sidecar renders.
+/// Indexed by operation value.
+pub const engine_pages = [40]bool{
+    false, // .root
+    false, // .create_product
+    true, // .get_product
+    true, // .list_products
+    false, // .update_product
+    false, // .delete_product
+    true, // .get_product_inventory
+    false, // .create_collection
+    true, // .get_collection
+    true, // .list_collections
+    false, // .delete_collection
+    false, // .add_collection_member
+    false, // .remove_collection_member
+    false, // .transfer_inventory
+    false, // .create_order
+    true, // .get_order
+    true, // .list_orders
+    false, // .complete_order
+    false, // .cancel_order
+    false, // .search_products
+    true, // .page_load_dashboard
+    false, // .request_login_code
+    false, // .verify_login_code
+    false, // .logout
+    true, // .page_load_login
+    false, // .charge_payment
+    false, // .process_image
+    false, // .send_order_email
+    false, // .list_items
+    false, // .create_item
+    false, // .purge_login_codes
+    false, // .logout_everywhere
+    false, // .image_failed
+    false, // .image_processed
+    false, // .order_email_failed
+    false, // .order_email_sent
+    false, // .payment_charged
+    false, // .payment_declined
+    false, // .payment_failed
+    false, // .retry_payment
+};
+
+/// The files the server serves from its own binary, each at an address
+/// that holds the digest of its bytes, sorted by address.
+pub fn files(comptime File: type) []const File {
+    return &.{
+        .{
+            .path = "/kissly-865ffd1eb5a5b49a1a9842d1ac194cef.js",
+            .content_type = "text/javascript; charset=utf-8",
+            .digest = 0x865ffd1eb5a5b49a1a9842d1ac194cef,
+            .bytes = @embedFile("kissly.generated.js"),
+        },
+    };
+}
+
 /// The digest of this build: of this file's text above this comment
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x654c662993b6187c1f26252050f98b7a;
+pub const build_digest: u128 = 0xe24d6df3f111a3b0081701bf3ea0ad5c;
