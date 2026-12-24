@@ -534,8 +534,8 @@ pub const OS = struct {
         defer posix.close(link);
 
         var reports: [reports_max]Report = undefined;
-        const size = posix.recv(link, std.mem.sliceAsBytes(&reports), message_dont_wait) catch
-            |err| switch (err) {
+        const bytes = std.mem.sliceAsBytes(&reports);
+        const size = posix.recv(link, bytes, message_dont_wait) catch |err| switch (err) {
             error.WouldBlock => 0,
             else => std.debug.panic("supervisor: the link of {d}: {}", .{ pid, err }),
         };

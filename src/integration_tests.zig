@@ -293,8 +293,17 @@ const ServerCommanded = struct {
 /// The files of a `ServerCommanded` at `base`, removed.
 fn server_commanded_files_remove(shell: *Shell, base: []const u8) void {
     for ([_][]const u8{
-        ".db", ".db-wal", ".db-shm", ".db.wal", ".db.failures", ".port", ".log", ".sock",
-        ".sh", ".pids", ".pids.part",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".db.wal",
+        ".db.failures",
+        ".port",
+        ".log",
+        ".sock",
+        ".sh",
+        ".pids",
+        ".pids.part",
     }) |end| {
         const path = shell.fmt("{s}{s}", .{ base, end }) catch continue;
         std.fs.cwd().deleteFile(path) catch {};
