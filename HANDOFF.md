@@ -25,6 +25,97 @@ binary and most documents still say Tiger Web.
   modified in the owner's checkout. It is the owner's own uncommitted
   change. Never commit it and never stash the whole tree.
 
+## The browser client: in flight, 2026-12-24 04:45
+
+The project's own client engine (replacing Datastar) is being built to a
+first end-to-end run. Design and its history, with every adviser round and
+the owner's rulings: `docs/plans/client-light-state.md` and
+`docs/plans/client-light-state-history.md`. Read the history's last two
+sections ("patch or primitive", "The advisers' seventh round") first.
+
+### On `main`
+
+| Commit | What |
+|---|---|
+| `84c870dc` (#43) | The server's side: engine answers, a request admitted once with its identity, the bounded drain of buffered requests, `respond`, a strict HTTP parser, own fork/exec spawn. |
+| `65209f70` (#53) | The engine after its review: every DOM read through `packages/client/src/dom.js` (a lint enforces it), one path for every call, stream silence and backoff, `genId()`. |
+| `afd5709f` (#42) | The build: the client's pieces read with tree-sitter, the import closure decides what is read, the signals script leaves the page for the generated table, each marker checked against the tag, event and kind the build recorded. |
+| `70119c60` | Gates stop at the first failure and queue machine-wide (three at once). |
+
+### Not on `main` yet
+
+1. **`client-files`** (worktree `/mnt/ssd/replaceable/tiger_web-audit-4`,
+   not pushed): the engine file and assets served by the server, the
+   joiner (`src/client_engine.zig`), eleven asset build errors,
+   `docs/guide/assets.md`, and the end-to-end page (`/tally`). It has
+   merged main (through #42) locally and fitted file answers into #43's
+   structure. Its gates failed twice in `test-project` only: first on
+   its own stale expectations (fixed), then once on "`dev` rebuilding
+   after an edit", which passed three of three alone. Gates were running
+   again when this was written. Next: commit, merge `github/main`, push,
+   open the PR, CI, merge, then **rerun the end-to-end page** over plain
+   HTTP and in Chromium and Firefox, and tell the owner it is ready to
+   try.
+2. **`server-review-fixes`** (worktree
+   `/mnt/ssd/replaceable/tiger_web-audit-11`, started 04:30): fixes for
+   the review of #43. In order: a guard process per started command (a
+   pipe from the server; the guard kills the command's whole group when
+   the pipe closes, so descendants die with the server however it
+   dies); a command that cannot be executed is named in the log; one
+   JSON string reader (`parse.zig`'s `json_string_field` stops at an
+   escaped quote); `Connection` read as a token list, header names and
+   values held to RFC 9110; the default sidecar socket named by port;
+   tests for three mutations that survived and the answer fuzzer's
+   asserts that never run; tidy's path rule's whole-file exemption.
+   The two review reports are summarized in the history document's next
+   section when this lands; until then they exist only in the session.
+
+### Then
+
+- A controlled benchmark on a quiet machine: main before the client work
+  against main now, the native shop and the TypeScript sidecar path,
+  repeats, no orphaned processes, rows read back. The review's first
+  comparison (native shop, busy machine) showed no difference beyond
+  noise: about 39,000 to 42,000 requests a second on both.
+- Two tests in `test-project` have each failed once under load and
+  passed alone: "the built server runs and restarts its sidecar and its
+  worker processes" (the test notes worker pids before they have
+  paired) and "`dev` rebuilding after an edit". If either fails again,
+  trace it; do not rerun.
+- Step 5: move the example's live pages off Datastar. Step 6: delete
+  Datastar, write the guides. Never edit `site/` for accuracy: it
+  states the owner's target.
+
+### Questions kept for the owner
+
+- The `"\x3c"` escape hatch in scripts was removed: wanted back?
+- Should `esc` refuse `javascript:` addresses?
+- Asset paths must be whole literals (`/assets/icons/${status}.svg` is
+  a build error): keep?
+- Foreign markup can still copy a handler onto the same tag and event
+  the project used; an inert container would close it.
+- Nested live regions: the first to draw keeps its element.
+- The engine is about 124 KB unminified (36 KB gzipped): minify at
+  build?
+- ChatGPT's preference for an explicit `html(...)` mark over the import
+  closure (two of three advisers chose the closure).
+
+### Working rules this stretch added
+
+- Agents: never kill by pattern (`pkill -f`), only their own PIDs; never
+  `git stash` (shared across worktrees); ports above 20000; no
+  `rm -rf` (the session's permissions refuse it; give the owner the
+  command).
+- A usage limit stops agents mid-task: resume each with a message, do
+  not start a new one. Weekly Fable use was 76% on 2026-12-24 with the
+  reset on Wednesday 2026-12-30 13:00: implementation on Opus, Fable
+  for design and reviews.
+- The owner's demo of the client runs on port 3400 from
+  `/mnt/ssd/replaceable/tiger_web-try-project` (see its `TRY.md`):
+  leave it running.
+- Worktrees `tiger_web-audit-5` to `-10` under `/mnt/ssd/replaceable`
+  are merged and can be deleted by the owner.
+
 ## Left for the MVP
 
 The owner's definition (2026-12-07): every lifecycle in the TypeScript

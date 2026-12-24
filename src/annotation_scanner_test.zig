@@ -352,6 +352,17 @@ test "pattern: rejects trailing slash" {
     );
 }
 
+test "pattern: rejects the paths of the server's own files" {
+    const reserved: ?Kind = .route_pattern_reserved;
+    for ([_][]const u8{ "/assets/:name", "/assets/css/app.css", "/kissly-x", "/kissly-/:a" }) |p| {
+        try std.testing.expectEqual(reserved, validate_route_pattern(p));
+    }
+    // Beside them: a path that no file's address begins.
+    for ([_][]const u8{ "/assets", "/asset/:id", "/kissly", "/x/assets/:id", "/Assets/a" }) |p| {
+        try std.testing.expectEqual(@as(?Kind, null), validate_route_pattern(p));
+    }
+}
+
 test "pattern: rejects double slash" {
     try std.testing.expectEqual(
         @as(?Kind, .route_pattern_empty_segment),

@@ -698,7 +698,15 @@ pub fn operation_uses_check(
 
         const text = content[token.start..token.end];
         const use: PrimitiveUse = if (text[0] == '`') use: {
+            // A call in a `${}` is code, and runs on the server where
+            // the template is made, wherever that is.
+            if (template_hole_calls(text, primitive_operation)) break :use .in_template;
+            // The template's own text names the call. In a worker's
+            // body the build cannot tell what the text is for; anywhere
+            // else it is a page's, whose script and handlers call the
+            // browser's `operation` (`client_build.zig` reads those).
             if (!template_calls(text, primitive_operation)) continue;
+            if (!in_phase_body(file, annotations, .worker, token.start)) continue;
             break :use .in_template;
         } else use: {
             if (!std.mem.eql(u8, text, primitive_operation)) continue;
@@ -789,6 +797,76 @@ fn template_calls(literal: []const u8, word: []const u8) bool {
         if (call_name(literal, from) != null) return true;
     }
     return false;
+}
+
+/// Whether a template literal calls `<word>.<name>(` in the code of a
+/// `${}`, at any depth: its own text is passed over, and so are the
+/// strings and comments of the code.
+fn template_hole_calls(literal: []const u8, word: []const u8) bool {
+    assert(literal.len > 0);
+    assert(literal[0] == '`');
+    assert(word.len > 0);
+    var found = false;
+    _ = template_scan(literal, 0, word, &found, 0);
+    return found;
+}
+
+/// The most templates in holes of templates that are read; the code of
+/// a deeper one is not, as `client_literals.zig` refuses it.
+const template_depth_max = 16;
+
+/// From the backtick at `start`, past the template's closing backtick
+/// (or to the text's end).
+fn template_scan(text: []const u8, start: usize, word: []const u8, found: *bool, depth: u32) usize {
+    assert(text[start] == '`');
+    var at = start + 1;
+    while (at < text.len) {
+        if (text[at] == '\\') {
+            at += 2;
+        } else if (text[at] == '`') {
+            return at + 1;
+        } else if (text[at] == '$' and at + 1 < text.len and text[at + 1] == '{') {
+            at = hole_scan(text, at + 2, word, found, depth);
+        } else {
+            at += 1;
+        }
+    }
+    return text.len;
+}
+
+/// The code of a hole, from past its `${`: past its `}`.
+fn hole_scan(text: []const u8, start: usize, word: []const u8, found: *bool, depth: u32) usize {
+    var braces: u32 = 0;
+    var at = start;
+    while (at < text.len) {
+        const char = text[at];
+        if (char == '"' or char == '\'') {
+            at = skip_string_literal(text, at);
+        } else if (char == '`') {
+            if (depth == template_depth_max) return text.len;
+            at = template_scan(text, at, word, found, depth + 1);
+        } else if (char == '/' and at + 1 < text.len and text[at + 1] == '/') {
+            at = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+        } else if (char == '/' and at + 1 < text.len and text[at + 1] == '*') {
+            at = if (std.mem.indexOfPos(u8, text, at + 2, "*/")) |end| end + 2 else text.len;
+        } else if (char == '{') {
+            braces += 1;
+            at += 1;
+        } else if (char == '}') {
+            if (braces == 0) return at + 1;
+            braces -= 1;
+            at += 1;
+        } else if (std.mem.startsWith(u8, text[at..], word)) {
+            const end = at + word.len;
+            const whole = !is_identifier_char(text[at - 1]) and !text_member(text, at) and
+                (end == text.len or !is_identifier_char(text[end]));
+            if (whole and call_name(text, end) != null) found.* = true;
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    return text.len;
 }
 
 /// The line `offset` is on, counted from 1.

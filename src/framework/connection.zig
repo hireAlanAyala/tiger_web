@@ -72,7 +72,10 @@ pub fn ConnectionType(
         /// Who is told what a send's end did: the caller of the call
         /// that started it, by its result, or the server by a callback,
         /// from an IO completion.
-        const Told = enum { caller, callback };
+        pub const Told = enum { caller, callback };
+
+        /// The send of a file compiled into the server (`.sending_file`).
+        pub const file = @import("connection_files.zig").FileSendType(Connection);
 
         pub const State = enum {
             /// Slot is not in use.
@@ -83,6 +86,11 @@ pub fn ConnectionType(
             ready,
             /// The server has placed a response in the outbox, sending it.
             sending,
+            /// A file compiled into the server is being sent: its headers
+            /// from `send_buf`, then its body from the binary's own
+            /// memory, in pieces (`connection_files.zig`, `file`). Ends as
+            /// `.sending` does. Ours, not TigerBeetle's.
+            sending_file,
             /// A stream: the request's answer was the first event of a
             /// chunked response that stays open (`stream_open`). Its
             /// receive is always armed, into a buffer of its own, so
@@ -183,6 +191,12 @@ pub fn ConnectionType(
         send_len: u32,
         send_pos: u32,
         send_completion: IO.Completion,
+
+        /// The body of the file being sent (`.sending_file`), memory the
+        /// binary holds, and how much of it is sent. Empty and zero in
+        /// every other state.
+        file_body: []const u8 = &.{},
+        file_pos: u32 = 0,
 
         // How many bytes the parsed HTTP request consumed from recv_buf.
         // Used to shift leftover bytes for keep-alive pipelining.
@@ -292,6 +306,8 @@ pub fn ConnectionType(
             // by no connection in any other state.
             if (conn.state != .sending) assert(conn.send_buf_large == null);
             if (conn.send_buf_large) |buffer| assert(conn.response_pool.held(buffer));
+            if (conn.state != .sending_file) assert(conn.file_body.len == 0);
+            if (conn.state != .sending_file) assert(conn.file_pos == 0);
             switch (conn.state) {
                 .free => {
                     // Freed only once the kernel owns none of its
@@ -327,6 +343,7 @@ pub fn ConnectionType(
                     assert(conn.send_pos <= conn.send_len);
                     assert(conn.recv_completion.operation == .none);
                 },
+                .sending_file => file.invariants(conn),
                 .streaming, .refusing, .ending => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
@@ -404,7 +421,7 @@ pub fn ConnectionType(
                     conn.terminate();
                 },
                 .closing => conn.close_join(),
-                .free, .ready, .sending => unreachable,
+                .free, .ready, .sending, .sending_file => unreachable,
             }
         }
 
@@ -632,16 +649,17 @@ pub fn ConnectionType(
                         conn.terminate();
                     }
                 },
-                .free, .receiving, .ready, .sending, .closing => unreachable,
+                .free, .receiving, .ready, .sending, .sending_file, .closing => unreachable,
             }
         }
 
         /// A response is fully sent: close, or go on to the next
         /// request. Shared by the fast path (`told` the caller, by the
         /// result) and the send's completion (`told` the server, by a
-        /// callback).
-        fn send_complete(conn: *Connection, told: Told) Responded {
-            assert(conn.state == .sending);
+        /// callback). A file's too (`connection_files.zig`), which is
+        /// why it and `Told` are `pub`.
+        pub fn send_complete(conn: *Connection, told: Told) Responded {
+            assert(conn.state == .sending or conn.state == .sending_file);
             assert(conn.send_pos == conn.send_len);
             assert(conn.send_completion.operation == .none);
             // Before either branch: the next pipelined request may be
@@ -686,7 +704,7 @@ pub fn ConnectionType(
                 },
                 // What was behind the request is not HTTP.
                 .free => return .closed,
-                .sending, .streaming, .refusing, .ending, .closing => unreachable,
+                .sending, .sending_file, .streaming, .refusing, .ending, .closing => unreachable,
             }
         }
 
@@ -706,7 +724,8 @@ pub fn ConnectionType(
                     conn.close_join();
                     return;
                 },
-                .free, .receiving, .ready => unreachable,
+                // A file's send has its own callback (`file`).
+                .free, .receiving, .ready, .sending_file => unreachable,
             }
 
             stdx.maybe(result <= 0);
@@ -1114,6 +1133,8 @@ pub fn ConnectionType(
             conn.recv_pos = 0;
             conn.recv_completion = .{};
             conn.send_completion = .{};
+            conn.file_body = &.{};
+            conn.file_pos = 0;
             conn.request_consumed = 0;
             conn.response_after = .close;
             conn.request = null;

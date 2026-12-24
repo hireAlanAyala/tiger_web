@@ -60,7 +60,7 @@ pub const SimIO = struct {
     const client_buf_size = (request_size_max + http.send_buf_max) * 2;
     /// What a client holds of the server's responses: a response from a
     /// large buffer (`http.response_large_max`) and what follows it.
-    const client_recv_size = (request_size_max + http.response_large_max) * 2;
+    pub const client_recv_size = (request_size_max + http.response_large_max) * 2;
 
     /// Pending completion queue.
     pending: [max_pending]PendingOp,
@@ -922,7 +922,18 @@ pub const SimIO = struct {
                             return;
                         }
                         const buf = completion.buffer_const.?;
-                        const total: u32 = @intCast(buf.len);
+                        // What the client has not read yet fills its
+                        // side: the send takes what room there is, and
+                        // waits when there is none, as a socket's whose
+                        // peer's window is full (a file larger than the
+                        // client's buffer, `sim_sidecar_files.zig`).
+                        const room: u32 = @intCast(client.recv_buf.len - client.recv_len);
+                        if (room == 0) {
+                            completion.operation = .send;
+                            self.enqueue(completion);
+                            return;
+                        }
+                        const total: u32 = @min(@as(u32, @intCast(buf.len)), room);
                         const n = self.prng.range_inclusive(u32, 1, total);
                         assert(client.recv_len + n <= client.recv_buf.len);
                         stdx.copy_disjoint(

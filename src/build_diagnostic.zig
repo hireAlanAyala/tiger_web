@@ -38,6 +38,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
 const client = @import("build_diagnostic_client.zig");
+const assets = @import("build_diagnostic_assets.zig");
 
 /// The most errors a list keeps. Past it the build counts the rest and
 /// says how many it did not show: a developer fixes the first ones and
@@ -576,6 +577,7 @@ pub const Kind = enum(u8) {
     match_repeated,
     route_pattern_trailing_slash,
     route_pattern_empty_segment,
+    route_pattern_reserved,
     route_parameter_name_empty,
     route_parameter_name_invalid,
     route_shared,
@@ -786,6 +788,26 @@ pub const Kind = enum(u8) {
     client_js_code_syntax,
     client_js_code_two_ways,
     client_code_refused_by_browser,
+    // A project's own files (`client_assets.zig`).
+    asset_not_found,
+    asset_path_query,
+    asset_url_outside,
+    asset_path_escaped,
+    asset_path_built,
+    asset_path_in_code,
+    asset_path_left,
+    asset_cycle,
+    asset_extension_unknown,
+    asset_too_large,
+    assets_too_large,
+    assets_too_many,
+    asset_name_refused,
+    asset_name_too_long,
+    asset_not_file,
+    asset_unreadable,
+    assets_not_directory,
+    // The engine's file, as joined (`client_engine_check.zig`).
+    engine_file_refused,
 };
 
 pub fn text_of(kind: Kind) Text {
@@ -803,6 +825,7 @@ const texts: [kinds_count]Text = texts: {
         texts_worker,       texts_cron,          texts_status,         texts_names,
         texts_sdk,          texts_worker_reads,  texts_phase_code,     texts_sql,
         client.texts_place, client.texts_pieces, client.texts_scripts, client.texts_code,
+        assets.texts,
     };
     var found: [kinds_count]?Text = .{null} ** kinds_count;
     for (groups) |group| {
@@ -1048,6 +1071,14 @@ const texts_route = .{
         "a path is matched segment by segment, and an empty one matches only a request " ++
             "whose path has `//`, which links and forms do not make",
         "write one `/` between segments: `// match GET /orders/:id`",
+    ),
+    .route_pattern_reserved = error_text(
+        "a route's path is one of the server's own files'",
+        "under `/assets/`, or beginning `/kissly-`",
+        "the server answers every request under `/assets/` and every path that begins " ++
+            "`/kissly-` from the files compiled into it, before it matches any route: " ++
+            "this route would never be reached",
+        "give the route another path: `// match GET /files/:name`",
     ),
     .route_parameter_name_empty = error_text(
         "a route's path has a `:` with no name after it",

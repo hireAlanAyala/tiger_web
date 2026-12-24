@@ -58,6 +58,21 @@ whole reasoning is written beside it.
 - **Items in a render's list:** 16. A render sends a picture, an instruction
   or two and a few values. `items_max`
 
+## A project's files
+
+- **One file of a project's `assets/`:** 4,194,304 bytes (4096 KiB). What a
+  page should make a browser fetch in one piece; a larger file wants ranges
+  and a server made for files, and the build refuses it by name.
+  `file_size_max`
+- **A project's files together, as they are served:** 16,777,216 bytes (16384
+  KiB). The files are compiled into the server and held in its memory; the
+  build refuses a project over it, with the sizes. `files_size_max`
+- **The files of a project's `assets/`:** 1,023. A project with more is
+  serving a tree, not a page's files; the build refuses it. `assets_max`
+- **A file's address: `/assets/`, its path, the digest and its extension:**
+  256 bytes. A path under `assets/` of 200 bytes is deeper than any tree of a
+  page's files; the build refuses a longer name. `path_size_max`
+
 ## Database
 
 - **Queries one prefetch declares:** 16. A page reads a few things; a prefetch

@@ -791,6 +791,7 @@ fn build_fuzz(
     // The client's build (`client_markup` fuzzer) reads JavaScript with
     // tree-sitter.
     tree_sitter_link(b, fuzz_exe);
+    client_engine_add(b, fuzz_exe);
     steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
 
     const fuzz_sidecar_exe = b.addExecutable(.{
@@ -959,6 +960,7 @@ fn build_cli(
     cli_exe.linkLibC();
     // `tiger-web build` reads the page's JavaScript (`client_js.zig`).
     tree_sitter_link(b, cli_exe);
+    client_engine_add(b, cli_exe);
 
     cli_exe.step.dependOn(options.native_addon_step);
     steps.install.dependOn(&b.addInstallArtifact(cli_exe, .{
@@ -1047,6 +1049,7 @@ fn build_scanner(
     });
     exe.root_module.addImport("stdx", options.stdx_module);
     tree_sitter_link(b, exe);
+    client_engine_add(b, exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const cmd = b.addRunArtifact(exe);
@@ -1133,6 +1136,17 @@ fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
         .flags = &.{"-std=c11"},
     });
     compile.linkLibC();
+}
+
+/// The browser engine's modules (`packages/client/src/`), for
+/// `src/client_engine.zig`, which joins them with a project's table
+/// into the one file a browser loads: given to every binary that holds
+/// the client's build. A module of its own because they are outside
+/// `src/`, and a file embeds only what is under its module's root.
+fn client_engine_add(b: *std.Build, compile: *std.Build.Step.Compile) void {
+    compile.root_module.addAnonymousImport("kissly_engine_sources", .{
+        .root_source_file = b.path("packages/client/kissly_engine_sources.zig"),
+    });
 }
 
 /// The guide's reference pages, written from the code (`main` of
@@ -1302,7 +1316,10 @@ fn add_module_tests(
             .pure => {},
             .libc => t.linkLibC(),
             .sqlite => link_sqlite(t),
-            .tree_sitter => tree_sitter_link(b, t),
+            .tree_sitter => {
+                tree_sitter_link(b, t);
+                client_engine_add(b, t);
+            },
         }
         const run = b.addRunArtifact(t);
         run.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
@@ -1398,6 +1415,7 @@ fn build_unit_test_binary(
     link_sqlite(unit_test_binary);
     unit_test_binary.linkLibC();
     tree_sitter_link(b, unit_test_binary);
+    client_engine_add(b, unit_test_binary);
     steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
 
     const run_unit_test_binary = b.addRunArtifact(unit_test_binary);

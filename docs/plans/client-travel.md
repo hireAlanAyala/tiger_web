@@ -315,8 +315,13 @@ request. A project's files are those of its `assets/` directory, and
 markup names one by its plain path, `/assets/app.css`: the build
 rewrites the path, in a literal and in a stylesheet's `url()`, to the
 address with the digest, and refuses a path whose file is not there,
-where it is named. A path put together at run time is not rewritten;
-it is found in development, not by the build. A file is at most
+where it is named. A path under `/assets/` that the build can see and
+cannot rewrite (one with a `${}` in or beside it, a string that is a
+part of one, one in code, in CSS outside a URL, or written with an
+escape) is refused by the build too, so none is left to reach a
+browser as written. Only a path the build cannot see is found in
+development instead: one joined from strings none of which holds
+`/assets/` whole, or made in the browser. A file is at most
 4 MiB and a project's files 16 MiB in all: they are sent from memory
 the binary already holds, so the bound is on what a page should make
 a browser fetch, and a build that passes it is refused by name.
@@ -557,6 +562,102 @@ step 6 removes it.
    literal and compiled; the rewrite and the copy that runs; the
    refusals of `client-light-state.md`; the engine's file generated,
    digested and embedded; a project's listed files.
+   The engine's file, built: `src/client_engine.zig` joins the
+   engine's modules, compiled into the tool, with the project's table,
+   in `packages/client/bundle.js`'s form byte for byte (the engine's
+   own tests still join with bundle.js in node; `test-project`
+   compares the two). The build writes it to
+   `tigerweb/kissly.generated.js` and the project file embeds it
+   (`src/annotation_files.zig`); the server serves it from its binary
+   (`framework/server_files.zig`, `connection_files.zig`). Chosen in
+   building it, where this document is silent:
+   - `engine_pages` is every operation with a GET route that a
+     sidecar renders: the build puts the engine's script element after
+     every `<head>` of a project that writes the client's syntax, so
+     every page of it loads the engine.
+   - The table holds each piece's place (`// path:line:column`), so an
+     edit that moves a piece changes the engine's file, its digest and
+     the project file: `dev` compiles the server again for it.
+   - A request for a file is answered before it is anyone's: no
+     cross-site check, no visitor, no cookie. A HEAD is a GET that
+     wants no body, for a file and for nothing else. It is answered
+     where the request is read, before it is admitted
+     (`Server.request_take`), so it never waits in a queue; the
+     requests written behind it in the same buffer are taken in the
+     same loop, at most as many passes as a buffer holds requests.
+   - The table is one opaque region of the file: the joiner reads the
+     engine's own modules for `import` and `export`, and nothing of a
+     project's code. The table ends with one fixed line of module
+     syntax (`export { development, ... }`), taken off by its length.
+   - The file is parsed by node, whole, as it is served, in every
+     build that makes one (`src/client_engine_check.zig`): as the
+     classic script it is, and as a module, which has no HTML comment
+     and reserves `await` as the build's own reader does. It is the
+     one check of client code by a real parser. What node refuses
+     stops the build, said at the handler's piece it is in
+     (`client_code_refused_by_browser`) or, outside every piece,
+     against the file (`engine_file_refused`). A project with no
+     piece has no engine's file, and node is not run for it.
+   - A page's script and handler attributes call
+     `operation.<name>(...)` in a template literal's text: the build's
+     rule against `operation` in a template is of the code of a `${}`,
+     in every function, and of the text too in a `[worker]`'s body.
+
+   A project's own files, built: `src/client_assets.zig` (the rules,
+   pure) and `src/annotation_files.zig` (the files read, the copies
+   written under `tigerweb/assets/` and embedded); for users,
+   `docs/guide/assets.md`. Chosen in building it, where this document
+   is silent:
+   - The address is `/assets/<path>.<digest>.<extension>`: the
+     extension stays last, so the content type is the extension's on
+     both sides, from one fixed table (`files.content_types`). A file
+     of another extension stops the build. No HTML and no web
+     manifest (it names its icons inside JSON, which is not rewritten).
+   - Every literal of a handler file is read, but SQL's. In markup, an
+     attribute's value is a URL or, for `srcset`, a set of them; a
+     `style` attribute and a `<style>` element are CSS; a handler
+     attribute, a `{{ }}` and a `<script>` are code. A literal that is
+     not markup is rewritten when it is a whole path and nothing else,
+     which is how a page chooses among files when it is made. A
+     `#fragment` is kept and a `?` before it is refused.
+   - CSS is read by a tokenizer of CSS Syntax Level 3
+     (`src/css_tokenizer.zig`, held to the css-parsing-tests fixture,
+     `src/testdata/css_component_value_list.json`), and a reference is
+     every `<url>` and the string of `@import`, `image-set()` and
+     `src()` (`src/client_assets_css.zig`). In a stylesheet a relative
+     path is resolved from the stylesheet's place and may not leave
+     `assets/`; in a page's CSS only `/assets/...` is the project's.
+     Digests are made leaves first, so a stylesheet's address follows
+     what it names; a circle of imports is refused.
+   - Nothing that names `/assets/` at the root of a path, in any case,
+     is left: where the build cannot replace the bytes as written it
+     refuses, with a kind for the place (`asset_path_built`: a hole in
+     or beside the path, a string that is a part; `asset_path_in_code`;
+     `asset_path_left`: among other text, in CSS outside a URL;
+     `asset_path_escaped`: read by the browser as a path of `assets/`
+     and not written as one). Exempt: comments and an element's text,
+     which nothing fetches. Not seen, and said by `dev`'s log when
+     asked for: strings none of which holds `/assets/` whole, paths
+     made in the browser, a page's relative paths, and what a file of
+     `assets/` other than a stylesheet names.
+   - The 16 MiB in all is of the bytes served (a stylesheet grows by
+     its addresses), the same bytes the server's compile-time check
+     counts, so that check is never the one that speaks.
+   - Every file answer carries `X-Content-Type-Options: nosniff` and
+     `Content-Security-Policy: sandbox` (the table and its reasons:
+     `framework/files.zig`). A route under `/assets/` or beginning
+     `/kissly-` is refused by the build (`route_pattern_reserved`).
+   - `assets` that is a link or a file, and a file or directory the
+     system will not open, are refusals of the build's
+     (`assets_not_directory`, `asset_unreadable`); no link is followed.
+   - A name holds letters, digits, `.`, `_`, `-`; a name a part of
+     which begins with a dot is passed over; a link is refused.
+   - A project that names a file gets the rewritten copy to run even
+     when it writes none of the client's syntax; it has no engine.
+   - A Zig handler's markup is not rewritten.
+   - `dev` watches `assets/` on Linux: files written, made, removed
+     and renamed, directories as they come and go, and `assets` itself
+     when it is made after `dev` started.
 3. **The engine**, the arrival rules as one pure function with its
    model and fuzzer, and tests in a real browser. The gate fails
    where no browser is found; it does not skip. Built:
@@ -620,8 +721,9 @@ step 6 removes it.
      `engine_build` (the digest of the engine's file, which is served
      at `/kissly-<build>.js`) and `engine_pages` (by operation, whether
      a navigation's answer is the engine's document); `src/app.zig`
-     reads both, zero and none when absent. Until the build writes
-     them, the sidecar simulation's project declares them. A page of
+     reads both, zero and none when absent. The build writes them
+     (step 2, "The engine's file"); the sidecar simulation's project
+     declares its own. A page of
      the engine is a sidecar's GET operation; a Zig handler still
      answers an engine's call, its page an event of one html item
      (Open 4).

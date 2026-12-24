@@ -56,6 +56,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
+const served_files = @import("framework/files.zig");
 
 // The checks that read a handler's body as code, and the token reader
 // they share, are in a file of their own (`annotation_body_checks.zig`
@@ -91,6 +92,7 @@ const Binding = annotation_binding.Binding;
 // mistake, written once at the end (`build_diagnostic.zig`).
 const diagnostic = @import("build_diagnostic.zig");
 const annotation_client = @import("annotation_client.zig");
+const annotation_files = @import("annotation_files.zig");
 pub const Diagnostics = diagnostic.List;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Kind = diagnostic.Kind;
@@ -474,6 +476,7 @@ pub fn parse_query_directive(line: []const u8, prefix: []const u8) ?[]const u8 {
 ///   - Segments between / must be non-empty (no //)
 ///   - Param names after : must be non-empty identifiers
 ///   - No trailing slash (except root /)
+///   - Not under `/assets/` and not beginning `/kissly-`
 pub fn validate_route_pattern(pattern: []const u8) ?Kind {
     assert(pattern.len > 0);
     assert(pattern[0] == '/');
@@ -481,6 +484,14 @@ pub fn validate_route_pattern(pattern: []const u8) ?Kind {
 
     // No trailing slash.
     if (pattern[pattern.len - 1] == '/') return .route_pattern_trailing_slash;
+
+    // The server's own files (`framework/files.zig`, `prefixed`): a
+    // request under either prefix is answered from them before any
+    // route is matched.
+    comptime assert(std.mem.eql(u8, served_files.assets_prefix, "/assets/"));
+    comptime assert(std.mem.eql(u8, served_files.engine_prefix, "/kissly-"));
+    if (std.mem.startsWith(u8, pattern, served_files.assets_prefix)) return .route_pattern_reserved;
+    if (std.mem.startsWith(u8, pattern, served_files.engine_prefix)) return .route_pattern_reserved;
 
     // Walk segments.
     var pos: usize = 1; // skip leading /
@@ -1877,7 +1888,9 @@ pub const ScanOptions = struct {
 /// (`annotation_client.swap`).
 pub const client_swap = annotation_client.swap;
 
-pub fn main() !void {
+/// The scanner as a program of its own (`zig build scan`). Its exit
+/// code is what `main` returns: nothing below it ends the process.
+pub fn main() !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
@@ -1889,7 +1902,7 @@ pub fn main() !void {
     const scan_dir = args.next() orelse {
         std.debug.print("Usage: annotation-scanner <directory> [--registry=<operations.json>] " ++
             "[--project-zig=<project.generated.zig> --manifest=<manifest.json>]\n", .{});
-        std.process.exit(1);
+        return 1;
     };
 
     var opts = ScanOptions{ .scan_dir = scan_dir };
@@ -1905,11 +1918,21 @@ pub fn main() !void {
         }
     }
 
-    try scan(allocator, opts);
+    scan(allocator, opts) catch |err| switch (err) {
+        error.BuildRefused => return 1,
+        else => return err,
+    };
+    return 0;
 }
 
 /// Run the annotation scanner with the given options.
 /// Callable in-process from cli.zig (no process args dependency).
+///
+/// `error.BuildRefused`: the project is refused, and why has been
+/// written. It is returned, never the process ended: `tiger-web dev`
+/// calls this with a server and a sidecar running, which an exit here
+/// would leave behind (`zig build tidy` refuses a call that ends the
+/// process outside the programs' entry files).
 pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     const scan_dir = opts.scan_dir;
     const manifest_path = opts.manifest_path;
@@ -1920,7 +1943,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if ((project_zig_path == null) != (manifest_path == null)) {
         try stderr.print("error: --project-zig and --manifest are written together, " ++
             "each with the digest of both: give both or neither\n", .{});
-        std.process.exit(1);
+        return error.BuildRefused;
     }
 
     var annotations = std.ArrayList(Annotation).init(allocator);
@@ -1940,7 +1963,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     {
         var dir = std.fs.cwd().openDir(scan_dir, .{ .iterate = true }) catch |err| {
             try stderr.print("error: cannot open directory '{s}': {}\n", .{ scan_dir, err });
-            std.process.exit(1);
+            return error.BuildRefused;
         };
         defer dir.close();
 
@@ -1984,7 +2007,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 try stderr.print("error: more than {d} handler files under '{s}'\n", .{
                     diagnostic.files_max, scan_dir,
                 });
-                std.process.exit(1);
+                return error.BuildRefused;
             }
             try files.append(.{ .path = path, .content = content });
 
@@ -2395,8 +2418,17 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // No body limit is held against the workers: the framework sizes a
     // project's message for its failure operation's data (`app.zig`,
     // `body_max`), so no project sets one for it.
-    const client: ?annotation_client.Result = if (opts.client) |client_options|
-        annotation_client.check(
+    //
+    // The project's own files are read first: the client's checks
+    // rewrite the paths that name them. What is refused of them is said
+    // after, each against its file, which joins the scan's files then.
+    var assets: annotation_files.Assets = annotation_files.assets_none;
+    var client: ?annotation_client.Result = null;
+    if (opts.client) |given| {
+        assets = try annotation_files.assets_read(allocator);
+        var client_options = given;
+        client_options.assets = &assets.table;
+        client = annotation_client.check(
             allocator,
             &diagnostics,
             annotations.items,
@@ -2405,11 +2437,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             client_options,
         ) catch |err| switch (err) {
             // Said on `stderr` by the check.
-            error.ScanDirectoryRefused, error.ClientFileNotChecked => std.process.exit(1),
+            error.ScanDirectoryRefused, error.ClientFileNotChecked => return error.BuildRefused,
             else => return err,
-        }
-    else
-        null;
+        };
+        try annotation_files.assets_report(allocator, &diagnostics, &files, assets);
+    }
 
     // Summary: every diagnostic, once, sorted.
     const stdout = std.io.getStdOut().writer();
@@ -2426,7 +2458,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     if (registry_path) |path| {
         registry = registry_load(allocator, path, stderr) catch |err| switch (err) {
-            error.RegistryInvalid => std.process.exit(1),
+            error.RegistryInvalid => return error.BuildRefused,
             else => return err,
         };
         const added = registry_assign(
@@ -2441,13 +2473,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 try diagnostics_report(stderr, files.items, &diagnostics, 0);
                 unreachable;
             },
-            error.RegistryFull => std.process.exit(1),
+            error.RegistryFull => return error.BuildRefused,
             else => return err,
         };
         if (opts.registry_check and added > 0) {
             try stderr.print("error: {s} would change ({d} new). Run the build without " ++
                 "--check and commit {s}.\n", .{ path, added, path });
-            std.process.exit(1);
+            return error.BuildRefused;
         }
         registry_derive_mutations(registry.items, annotations.items, files.items, targets);
         // Rewritten only when it grew: an unchanged registry is left
@@ -2457,7 +2489,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if (project_zig_path) |out_path| {
         if (registry_path == null) {
             try stderr.print("error: --project-zig needs --registry\n", .{});
-            std.process.exit(1);
+            return error.BuildRefused;
         }
         var statuses = try statuses_collect(
             allocator,
@@ -2485,6 +2517,19 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             );
             if (result.scan_path != null) run_dir = client_options.run_dir;
         }
+        // The files the server serves, written beside the project file,
+        // which embeds them (`annotation_files.zig`).
+        var served_text: []const u8 = "";
+        if (client) |result| {
+            const served = try annotation_files.built(allocator, result, &assets.table);
+            try annotation_files.write(std.fs.path.dirname(out_path) orelse ".", served);
+            served_text = try annotation_files.project_text(
+                allocator,
+                annotations.items,
+                registry.items,
+                served,
+            );
+        }
         try generated_write(
             allocator,
             out_path,
@@ -2496,6 +2541,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             op_statuses.items,
             opts.body_max,
             run_dir,
+            served_text,
         );
         try stdout.print("Project: {s}\n", .{out_path});
         try stdout.print("Manifest: {s}\n", .{manifest_path.?});
@@ -2517,7 +2563,7 @@ fn diagnostics_report(
     // Each written once: a second report says only what is new.
     diagnostics.* = .{};
     if (errors == 0 and plain == 0) return;
-    std.process.exit(1);
+    return error.BuildRefused;
 }
 
 /// Where `handle`'s body returns `status`: the first place the status's
@@ -4973,21 +5019,27 @@ fn generated_write(
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
     run_dir: ?[]const u8,
+    /// The project file's text for the files the server serves
+    /// (`annotation_files.project_text`); empty when there is none.
+    served_text: []const u8,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
     const out_dir = std.fs.path.dirname(project_zig_path) orelse ".";
-    const project_text = try project_zig_text(
-        arena,
-        annotations,
-        registry,
-        targets,
-        statuses,
-        body_max,
-        out_dir,
-    );
+    const project_text = try std.mem.concat(arena, u8, &.{
+        try project_zig_text(
+            arena,
+            annotations,
+            registry,
+            targets,
+            statuses,
+            body_max,
+            out_dir,
+        ),
+        served_text,
+    });
     const manifest = try annotation_client.manifest_run_add(
         arena,
         try manifest_text(arena, annotations, targets, op_statuses, body_max),
