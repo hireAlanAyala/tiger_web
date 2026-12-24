@@ -664,6 +664,10 @@ niceties like this" was said of it):
   prefix: the engine places markup by id.
 - `raw` refuses the engine's own markers (`data-k-`, `<!--k:`).
 
+Owner, same day: "When we get there we can borrow ideas from other
+frameworks." So start then from how JSX, Go's html/template, Jinja's
+Markup and Python's t-strings do it, not from this list alone.
+
 Three reviewers (two Opus, the architecture chat) agreed on: the build
 inserts the escape, one escape plus refusals over escaping by context,
 markup marked and returnable from a helper, each piece starting and
