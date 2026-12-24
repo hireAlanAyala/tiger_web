@@ -555,6 +555,14 @@ fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!v
                     );
                     return pass.refuse(.client_hole_in_tag, hole_span(hole), name);
                 }
+                // A signals script's holes are its first values, which
+                // the second pass reads. No other script holds one: its
+                // text is code or data, which no encoder of markup
+                // writes. Found by the pages in parse5
+                // (`client_page_fuzz.zig`).
+                if (state == .script and !hole_in_signals_script(literal, tokens, hole)) {
+                    return pass.refuse(.client_hole_in_plain_script, hole_span(hole), "");
+                }
                 continue;
             },
             .value_double_quoted, .value_single_quoted => {
@@ -585,6 +593,23 @@ fn holes_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.Error!v
         if (in_tag) return pass.refuse(.client_hole_in_tag, hole_span(hole), state.describe());
         return pass.refuse(.client_hole_in_comment, hole_span(hole), state.describe());
     }
+}
+
+/// Whether `hole` is in the content of a signals script of its literal.
+fn hole_in_signals_script(
+    literal: *const Literal,
+    tokens: *const html.Tokens,
+    hole: literals_reader.Hole,
+) bool {
+    for (tokens.tags) |*tag| {
+        if (tag.closing or tag.synthetic) continue;
+        const content = tag.content orelse continue;
+        if (hole.start < content.start) continue;
+        if (content.end != none and hole.start >= content.end) continue;
+        if (!std.mem.eql(u8, tag.name, "script")) continue;
+        return signals_script(literal, tokens, tag);
+    }
+    return false;
 }
 
 fn comments_check(

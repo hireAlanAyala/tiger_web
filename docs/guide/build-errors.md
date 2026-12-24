@@ -2315,6 +2315,22 @@ error[client_hole_in_script_attribute]: a server value in an attribute of a `<sc
   = help: write the attribute without `${}`
 ```
 
+## `client_hole_in_plain_script`
+
+a server value in a script that is not a signals script.
+
+```
+error[client_hole_in_plain_script]: a server value in a script that is not a signals script
+ --> src/notes.ts:2:51
+  |
+1 | export function render() {
+2 |   return `<script type="application/json">{"who":"${customer}"}</script>`;
+  |                                                   ^^^^^^^^^^^ a server value here
+  |
+  = why: a script's text is code, or data its reader parses, and the markup encoder writes neither: in a plain script the value runs as code, and in a data script (`application/json`) a quote in it ends the string
+  = help: send it as a signal's first value, `sig name = ${value(...)};` in a `<script type="kissly">`, or in a `data-` attribute through the markup encoder
+```
+
 ## `client_hole_unquoted`
 
 a server value in an unquoted attribute value.

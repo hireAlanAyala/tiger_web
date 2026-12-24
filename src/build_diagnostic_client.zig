@@ -107,6 +107,15 @@ pub const texts_place = .{
             "are written in the literal",
         "write the attribute without `${}`",
     ),
+    .client_hole_in_plain_script = error_text(
+        "a server value in a script that is not a signals script",
+        "a server value here",
+        "a script's text is code, or data its reader parses, and the markup encoder " ++
+            "writes neither: in a plain script the value runs as code, and in a data " ++
+            "script (`application/json`) a quote in it ends the string",
+        "send it as a signal's first value, `sig name = ${value(...)};` in a " ++
+            "`<script type=\"kissly\">`, or in a `data-` attribute through the markup encoder",
+    ),
     .client_hole_unquoted = error_text(
         "a server value in an unquoted attribute value",
         "not in quotes",

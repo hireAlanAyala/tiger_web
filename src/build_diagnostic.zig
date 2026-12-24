@@ -700,6 +700,7 @@ pub const Kind = enum(u8) {
     client_text_lt_starts_tag,
     client_nested_literal_changes_context,
     client_hole_in_script_attribute,
+    client_hole_in_plain_script,
     client_hole_unquoted,
     client_hole_in_tag,
     client_hole_in_comment,

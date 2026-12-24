@@ -35,10 +35,18 @@
 //! that hold a quote (after `)`, after `=`, as an argument), divisions,
 //! comments.
 //!
+//! Half the pages are in two files: the render's, and a helper of
+//! another extension it imports (`.ts`, `.mts`, `.js`, `.mjs`), which
+//! the build reads by following the import. One page in eight holds no
+//! signals script and no handler of the fuzzer's own: the build reads
+//! it the same way. Scripts with content (`application/json`, with a
+//! `src`) and holes that are a whole address, id or name are among the
+//! fragments.
+//!
 //! Without the file, the fuzzer still checks what needs no parser: the
 //! build returns, it reads every file this writes (each is TypeScript
-//! that parses), and it finds the client's syntax in every one (each
-//! holds a signals script and a handler in a literal of their own).
+//! that parses, and the import finds its file), and every file is one
+//! whose copy the build made.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -47,6 +55,7 @@ const PRNG = @import("stdx").PRNG;
 const fuzz_lib = @import("fuzz_lib.zig");
 const FuzzArgs = fuzz_lib.FuzzArgs;
 const client_build = @import("client_build.zig");
+const closure_reader = @import("client_closure.zig");
 const diagnostic = @import("build_diagnostic.zig");
 
 const log = std.log.scoped(.fuzz);
@@ -96,7 +105,19 @@ const attributes = [_][]const u8{
     " e='<b f=\"'",
     " encoding=\"text/html\"",
     " type=\"kissly\"",
+    " type=\"application/json\"",
+    " type=\"module\"",
+    " src=\"/assets/a.js\"",
+    " href=\"/x\"",
 };
+
+/// The attributes a hole is the whole value of: an address, and the
+/// names a script finds an element by.
+const hole_attributes = [_][]const u8{ " href=\"", " src=\"", " id=\"", " name=\"", " action=\"" };
+
+/// The extensions of a helper file the render's file imports: the
+/// build reads each (`client_closure.zig`).
+const helper_extensions = [_][]const u8{ ".ts", ".mts", ".js", ".mjs" };
 
 /// Markup that is no tag, and halves of tags.
 const specials = [_][]const u8{
@@ -123,13 +144,34 @@ const contexts = [_][]const u8{
 
 /// A recipe's switch and what ends it: one reader takes what is
 /// between for raw text, a comment or a section, another for markup.
-const switches = [_]struct { []const u8, []const u8 }{
+const Switch = struct { []const u8, []const u8 };
+const switches = switches_raw ++ switches_script ++ switches_other;
+
+const switches_raw = [_]Switch{
     .{ "<![CDATA[", "]]>" },          .{ "<![CDATA[>", "]]>" },
     .{ "<xmp>", "</xmp>" },           .{ "<style>", "</style>" },
     .{ "<textarea>", "</textarea>" }, .{ "<title>", "</title>" },
     .{ "<noscript>", "</noscript>" }, .{ "<iframe>", "</iframe>" },
     .{ "<noembed>", "</noembed>" },   .{ "<noframes>", "</noframes>" },
     .{ "<script>", "</script>" },     .{ "<plaintext>", "</plaintext>" },
+};
+
+/// Scripts with content: data, with an address, and with what changes
+/// how a script's text is read.
+const switches_script = [_]Switch{
+    .{ "<script type=\"application/json\">", "</script>" },
+    .{ "<script type=\"application/json\">{\"a\":\"<!--<script>\"}", "</script>" },
+    .{ "<script type=\"application/json\"><!--", "--></script>" },
+    // A comment to a reader of markup, closed by `--!>`; to a reader of
+    // a script, the double escaped state, which `--!>` does not leave
+    // and in which `</script>` ends nothing.
+    .{ "<script type=\"application/json\"><!--<script>--!>", "</script>" },
+    .{ "<script src=\"/assets/a.js\"><!--<script >--!>", "</script>" },
+    .{ "<script src=\"/assets/a.js\">", "</script>" },
+    .{ "<script type=\"application/json\">{\"a\":1}</script>", "" },
+};
+
+const switches_other = [_]Switch{
     .{ "<!--", "-->" },               .{ "<!--", "--!>" },
     .{ "<!x ", ">" },                 .{ "<?x ", "?>" },
     .{ "<template>", "</template>" }, .{ "<select>", "</select>" },
@@ -171,6 +213,10 @@ const Stats = struct {
     accepted_holes: u64 = 0,
     accepted_recipes: u64 = 0,
     accepted_cut: u64 = 0,
+    /// With a part of the page in a file the render's file imports.
+    accepted_helper: u64 = 0,
+    /// With no signals script, handler or `{{ }}` of the fuzzer's own.
+    accepted_plain: u64 = 0,
     refused: u64 = 0,
 };
 
@@ -196,15 +242,18 @@ pub fn main(gpa: std.mem.Allocator, args: FuzzArgs) !void {
                 .index = stats.events,
                 .source = accepted.source,
                 .copy = accepted.copy,
+                .helper = accepted.helper,
             }, .{}, out.writer());
             try out.writer().writeByte('\n');
         }
     }
     if (buffered) |*out| try out.flush();
     log.info("client_page fuzz: events={d} accepted={d} accepted_holes={d} " ++
-        "accepted_recipes={d} accepted_cut={d} refused={d}", .{
+        "accepted_recipes={d} accepted_cut={d} accepted_helper={d} accepted_plain={d} " ++
+        "refused={d}", .{
         stats.events,           stats.accepted,     stats.accepted_holes,
-        stats.accepted_recipes, stats.accepted_cut, stats.refused,
+        stats.accepted_recipes, stats.accepted_cut, stats.accepted_helper,
+        stats.accepted_plain,   stats.refused,
     });
     if (events_max >= 1_000) {
         // The events reached what they are for: pages the build takes,
@@ -213,11 +262,19 @@ pub fn main(gpa: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.accepted_holes > 0);
         assert(stats.accepted_recipes > 0);
         assert(stats.accepted_cut > 0);
+        assert(stats.accepted_helper > 0);
+        assert(stats.accepted_plain > 0);
         assert(stats.refused > 0);
     }
 }
 
-const Accepted = struct { source: []const u8, copy: []const u8 };
+/// The render's file and its copy; the helper it imports, when the page
+/// is in two files.
+const Accepted = struct {
+    source: []const u8,
+    copy: []const u8,
+    helper: ?struct { path: []const u8, source: []const u8, copy: []const u8 },
+};
 
 fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !?Accepted {
     var pieces: std.ArrayListUnmanaged(Piece) = .{};
@@ -228,26 +285,38 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !?Accepted {
         if (piece == .hole) holes += 1;
     }
 
-    const file = try file_write(arena, prng, pieces.items);
-    const files: []const diagnostic.File = &.{
-        .{ .path = "handlers/page.ts", .content = file.content },
-    };
+    const client = !prng.chance(PRNG.ratio(1, 8));
+    const written = try files_write(arena, prng, pieces.items, client);
+    // The project's directory, and the files the build has read: it
+    // is given the render's and finds the helper by the import.
+    var project = std.ArrayList(diagnostic.File).init(arena);
+    try project.append(.{ .path = "handlers/page.ts", .content = written.render });
+    if (written.helper) |helper| {
+        try project.append(.{ .path = helper.path, .content = helper.content });
+    }
+    var test_tree: closure_reader.TestTree = .{ .files = project.items };
+    var files = std.ArrayList(diagnostic.File).init(arena);
+    try files.appendSlice(project.items);
     var list: diagnostic.List = .{};
-    const output = try client_build.build(arena, &list, .{
-        .files = files,
-        .sources = &.{0},
-        .operations = &.{},
-        .renders = &.{},
-        .development = true,
-    });
+    const closed = try client_build.build_closed(
+        arena,
+        &list,
+        &files,
+        &.{.{ .file = 0, .page = true }},
+        test_tree.tree(),
+        .{ .operations = &.{}, .renders = &.{}, .development = true },
+        std.io.getStdErr().writer(),
+    );
     for (list.errors_slice()) |found| {
         switch (found.kind) {
             .client_file_not_parsed,
             .client_literals_unreadable,
             .client_literals_too_deep,
+            .client_import_not_found,
+            .client_import_no_grammar,
             => {
                 std.debug.print("{s} at {d}:\n{s}\n", .{
-                    @tagName(found.kind), found.span.start, file.content,
+                    @tagName(found.kind), found.span.start, written.render,
                 });
                 @panic("client_page fuzz: a file of valid TypeScript the build did not read");
             },
@@ -258,11 +327,25 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !?Accepted {
         stats.refused += 1;
         return null;
     }
+    // Every file is one the build read, and a page's: the copy that
+    // runs holds no other code.
+    assert(closed.sources.len == files.items.len);
     stats.accepted += 1;
     if (holes > 0) stats.accepted_holes += 1;
     if (holes > 0 and recipe) stats.accepted_recipes += 1;
-    if (holes > 0 and file.literals > 1) stats.accepted_cut += 1;
-    return .{ .source = file.content, .copy = output.copies[0] };
+    if (holes > 0 and written.literals > 1) stats.accepted_cut += 1;
+    if (written.helper != null) stats.accepted_helper += 1;
+    if (!client) stats.accepted_plain += 1;
+    var accepted: Accepted = .{ .source = written.render, .copy = "", .helper = null };
+    for (closed.sources, closed.output.copies) |file, copy| {
+        if (file == 0) {
+            accepted.copy = copy;
+        } else {
+            const helper = written.helper.?;
+            accepted.helper = .{ .path = helper.path, .source = helper.content, .copy = copy };
+        }
+    }
+    return accepted;
 }
 
 fn pick(prng: *PRNG, comptime list: anytype) @TypeOf(list[0]) {
@@ -301,6 +384,11 @@ fn tag_write(
             2 => {
                 try text_add(arena, pieces, pick(prng, [_][]const u8{ " ", " h=" }));
                 try pieces.append(arena, .hole);
+            },
+            3 => {
+                try text_add(arena, pieces, pick(prng, hole_attributes));
+                try pieces.append(arena, .hole);
+                try text_add(arena, pieces, "\"");
             },
             else => try text_add(arena, pieces, pick(prng, attributes)),
         }
@@ -385,8 +473,9 @@ fn recipe_write(
     if (prng.chance(noise)) try fragment_write(arena, prng, pieces);
 }
 
-const File = struct {
-    content: []const u8,
+const Files = struct {
+    render: []const u8,
+    helper: ?struct { path: []const u8, content: []const u8 },
     /// The literals the page is in.
     literals: u32,
 };
@@ -407,6 +496,28 @@ const Writer = struct {
         }
         try writer.out.append(writer.arena, '\n');
         writer.statements += 1;
+    }
+
+    /// `pieces` cut into literals at random, each a constant `p<n>`
+    /// among statements that hold none. Returns how many.
+    fn body(writer: *Writer, pieces: []const Piece) !u32 {
+        const out = &writer.out;
+        var literals: u32 = 0;
+        var index: usize = 0;
+        while (index < pieces.len) {
+            while (writer.prng.chance(PRNG.ratio(1, 3))) try writer.statement();
+            const count = if (writer.prng.chance(PRNG.ratio(1, 3)))
+                pieces.len - index
+            else
+                writer.prng.range_inclusive(usize, 1, pieces.len - index);
+            try out.writer(writer.arena).print("  const p{d} = ", .{literals});
+            try writer.literal(pieces[index..][0..count], 0);
+            try out.appendSlice(writer.arena, ";\n");
+            literals += 1;
+            index += count;
+        }
+        while (writer.prng.chance(PRNG.ratio(1, 3))) try writer.statement();
+        return literals;
     }
 
     /// A byte of the page in a literal closed by `quote`: as it is, as
@@ -474,31 +585,53 @@ const Writer = struct {
     }
 };
 
-/// The page as a handler file: the client's literal, then the page's
-/// pieces cut into literals at random, each a constant of its own
-/// among statements that hold none, and their sum returned.
-fn file_write(arena: std.mem.Allocator, prng: *PRNG, pieces: []const Piece) !File {
-    var writer: Writer = .{ .arena = arena, .prng = prng };
-    const out = &writer.out;
-    try out.appendSlice(arena, "import { esc, value } from \"tigerweb-node\";\n" ++
-        "export function render(v, c, w) {\n  const s = " ++ client_literal ++ ";\n");
-    var literals: u32 = 0;
-    var index: usize = 0;
-    while (index < pieces.len) {
-        while (prng.chance(PRNG.ratio(1, 3))) try writer.statement();
-        const count = if (prng.chance(PRNG.ratio(1, 3)))
-            pieces.len - index
-        else
-            prng.range_inclusive(usize, 1, pieces.len - index);
-        try out.writer(arena).print("  const p{d} = ", .{literals});
-        try writer.literal(pieces[index..][0..count], 0);
-        try out.appendSlice(arena, ";\n");
-        literals += 1;
-        index += count;
+/// The page as a handler file: the client's literal (not in a page
+/// that is to hold no client syntax of the fuzzer's own), then the
+/// page's pieces cut into literals at random, each a constant of its
+/// own among statements that hold none, and their sum returned. Half
+/// the time the last literals are in a file of another extension that
+/// the render's file imports, as a function whose value ends the sum.
+fn files_write(
+    arena: std.mem.Allocator,
+    prng: *PRNG,
+    pieces: []const Piece,
+    client: bool,
+) !Files {
+    var render: Writer = .{ .arena = arena, .prng = prng };
+    var helper: Writer = .{ .arena = arena, .prng = prng };
+    const helper_path: ?[]const u8 = if (prng.boolean())
+        try std.mem.concat(arena, u8, &.{ "lib/part", pick(prng, helper_extensions) })
+    else
+        null;
+    // Where the helper's part of the page begins.
+    const cut = if (helper_path == null) pieces.len else prng.int_inclusive(usize, pieces.len);
+    try render.out.appendSlice(arena, "import { esc, value } from \"tigerweb-node\";\n");
+    if (helper_path) |path| {
+        try render.out.writer(arena).print("import {{ part }} from \"../{s}\";\n", .{path});
     }
-    while (prng.chance(PRNG.ratio(1, 3))) try writer.statement();
-    try out.appendSlice(arena, "  return s");
-    for (0..literals) |literal| try out.writer(arena).print(" + p{d}", .{literal});
-    try out.appendSlice(arena, ";\n}\n");
-    return .{ .content = out.items, .literals = literals };
+    try render.out.appendSlice(arena, "export function render(v, c, w) {\n  const s = ");
+    try render.out.appendSlice(arena, if (client) client_literal else "``");
+    try render.out.appendSlice(arena, ";\n");
+    const render_literals = try render.body(pieces[0..cut]);
+    try render.out.appendSlice(arena, "  return s");
+    for (0..render_literals) |literal| try render.out.writer(arena).print(" + p{d}", .{literal});
+    if (helper_path != null) try render.out.appendSlice(arena, " + part(v, c)");
+    try render.out.appendSlice(arena, ";\n}\n");
+    var literals = render_literals;
+    if (helper_path != null) {
+        try helper.out.appendSlice(arena, "import { esc } from \"tigerweb-node\";\n" ++
+            "export function part(v, c) {\n");
+        const helper_literals = try helper.body(pieces[cut..]);
+        try helper.out.appendSlice(arena, "  return \"\"");
+        for (0..helper_literals) |literal| {
+            try helper.out.writer(arena).print(" + p{d}", .{literal});
+        }
+        try helper.out.appendSlice(arena, ";\n}\n");
+        literals += helper_literals;
+    }
+    return .{
+        .render = render.out.items,
+        .helper = if (helper_path) |path| .{ .path = path, .content = helper.out.items } else null,
+        .literals = literals,
+    };
 }

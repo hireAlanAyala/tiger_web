@@ -138,6 +138,11 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<script src=\"${url}\"></script>"),
             .at = "${url}",
         },
+        .client_hole_in_plain_script => .{
+            .path = ts,
+            .source = page("<script type=\"application/json\">{\"who\":\"${customer}\"}</script>"),
+            .at = "${customer}",
+        },
         .client_hole_unquoted => .{
             .path = ts,
             .source = page("<input value=${draft}>"),

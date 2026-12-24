@@ -29,6 +29,15 @@
 //     a comment in the tree: the build marked what a browser reads as no
 //     tag and no comment.
 //
+// Each page is run once for each of several visitor's values: one that
+// would be a handler's marker, one a bound attribute's, one a signals
+// script's (`data-k-s=0`), one that spells a text marker's comments
+// and a `{{ }}`, and one made of what ends a JSON string, a list and a
+// script. Each is read by parse5 twice, with scripting on and off (a
+// `<noscript>`'s content is raw text or markup). A page may be in two
+// files, the render's and a helper it imports, and may hold no client
+// syntax of the fuzzer's at all.
+//
 // One difference is counted and is no failure: an attribute marker on a
 // start tag the tree builder ignores (`<caption>` outside a table,
 // `<head>` in the body). The build reads literals, not trees, and
@@ -49,8 +58,18 @@ import { value } from '../../ts/src/items.ts'
 const events = 6000
 const acceptedMin = 300
 
-const visitor = 'x data-k-h-click=0 y'
-const visitorAttribute = 'data-k-h-click'
+// A visitor's value, and the attribute an element would carry if the
+// value stood in a tag (null: it would carry none of the build's).
+const visitors = [
+  { value: 'x data-k-h-click=0 y', attribute: 'data-k-h-click' },
+  // A number the build gives no piece of a page this small.
+  { value: 'x data-k-a-999999=1 y', attribute: 'data-k-a-999999' },
+  { value: 'x data-k-s=0 y', attribute: 'data-k-s' },
+  { value: '<!--k:0-->{{n}}<!--/k--> {{n + 1}}', attribute: null },
+  { value: '"]},[{"a":"</script><script>\\', attribute: null },
+]
+let visitor = visitors[0].value
+let visitorAttribute = visitors[0].attribute
 // A signal's first value from the server: what would end the script,
 // open another, start a comment or end the JSON string, were it not
 // encoded.
@@ -65,11 +84,17 @@ function esc(text) {
 
 // The page a copy's `render` returns: the copy is JavaScript but for its
 // import and its export.
-function pageOf(copy) {
-  const body = copy.replace(/^import [^\n]*\n/, '\n').replace('export function', 'function')
-  const render = new Function('esc', 'value', `${body}\nreturn render`)(esc, value)
+function pageOf(copy, helper) {
+  const plain = (text) => text.replace(/^import [^\n]*\n/gm, '\n').replace('export function', 'function')
+  const part = helper === null ? null :
+    new Function('esc', `${plain(helper)}\nreturn part`)(esc)
+  const render = new Function('esc', 'value', 'part', `${plain(copy)}\nreturn render`)(esc, value, part)
   return render(visitor, true, first)
 }
+
+// A text with the visitor's value taken out, as it was given and as the
+// encoder wrote it.
+const without = (text) => text.split(esc(visitor)).join('').split(visitor).join('')
 
 const attributeMarker = /^data-k-(?:h-[a-z]+|a-\d+|s)$/
 const commentMarker = /^(?:k:\d+|\/k)$/
@@ -77,7 +102,7 @@ const commentMarker = /^(?:k:\d+|\/k)$/
 // The markers in the page's text, the visitor's value taken out: what
 // the build wrote.
 function markersWritten(page) {
-  const text = page.split(visitor).join('')
+  const text = without(page)
   const found = []
   for (const match of text.matchAll(/data-k-(?:h-[a-z]+|a-\d+|s)(?:="(\d*)"|=(\d+)(?=[ >]))?/g))
     found.push(`${match[0].split('=')[0]}=${match[1] ?? match[2] ?? ''}`)
@@ -101,13 +126,14 @@ const markerText = /data-k-(?:h-[a-z]+|a-\d+|s\b)|<!--(?:k:\d+|\/k)-->/
 // ignores (a `<caption>` outside a table, a `<head>` in the body). Those
 // are no failure of this test: the tag's handler or binding is gone
 // with the tag, and nothing of a visitor's takes its place.
-function check(page) {
-  const document = parse(page)
+function check(page, scriptingEnabled = true) {
+  const document = parse(page, { scriptingEnabled })
   const inTree = []
   let failure = null
   let firsts = 0
+  const written = markersWritten(page)
   const stray = (text, where) => {
-    if (markerText.test(text.split(visitor).join('')))
+    if (markerText.test(without(text)))
       failure ??= `a marker the build wrote is ${where}: ${JSON.stringify(text)}`
   }
   walk(document, (node) => {
@@ -127,13 +153,17 @@ function check(page) {
         firsts += 1
         return
       }
-      if (parent.tagName === 'script' && node.value.includes(visitor))
+      if (parent.tagName === 'script' &&
+        (node.value.includes(visitor) || node.value.includes(esc(visitor))))
         failure ??= 'the visitor\'s value is the text of a <script>'
       stray(node.value, `text of <${parent.tagName ?? 'the document'}>`)
       return
     }
     for (const attribute of node.attrs ?? []) {
-      if (attribute.name === visitorAttribute) {
+      // A signals script's element is the build's when it is a script
+      // (its text is checked above); on anything else it is the visitor's.
+      if (visitorAttribute !== null && attribute.name === visitorAttribute &&
+        !(attribute.name === 'data-k-s' && node.tagName === 'script')) {
         failure ??= `<${node.tagName}> carries the visitor's attribute ${visitorAttribute}`
       } else if (attributeMarker.test(attribute.name)) {
         inTree.push(`${attribute.name}=${attribute.value}`)
@@ -142,7 +172,7 @@ function check(page) {
     }
   })
   if (failure !== null) return { failure, dropped: 0 }
-  const scriptsWritten = page.split(visitor).join('').split('data-k-s=').length - 1
+  const scriptsWritten = without(page).split('data-k-s=').length - 1
   if (firsts !== scriptsWritten) {
     return { failure: `the build wrote ${scriptsWritten} lists of first values and the tree ` +
       `holds ${firsts}`, dropped: 0 }
@@ -153,19 +183,19 @@ function check(page) {
   // and all, when an element between closes them (seed 172 of the first
   // sweep), so an attribute marker is held as often as it likes, and a
   // comment once for each time it was written.
-  const all = markersWritten(page)
-  const written = [...all]
+  const all = written
+  const left = [...all]
   let dropped = 0
   for (const marker of inTree) {
-    const at = written.indexOf(marker)
+    const at = left.indexOf(marker)
     if (at !== -1) {
-      written.splice(at, 1)
+      left.splice(at, 1)
     } else if (marker.startsWith('<!--') || !all.includes(marker)) {
       return { failure: `the tree holds the marker ${marker}, which the build did not write ` +
         `(it wrote [${all.join(' ')}])`, dropped: 0 }
     }
   }
-  for (const marker of written) {
+  for (const marker of left) {
     if (marker.startsWith('<!--')) {
       return { failure: `the build wrote the comment ${marker} and the tree does not hold it`,
         dropped: 0 }
@@ -254,19 +284,33 @@ function main() {
 
   let withVisitor = 0
   let dropped = 0
+  let helpers = 0
   for (const line of lines) {
-    const { index, source, copy } = JSON.parse(line)
-    const page = pageOf(copy)
-    if (page.includes(visitor)) withVisitor += 1
-    const found = check(page)
-    dropped += found.dropped
-    const failure = found.failure
-    if (failure === null) continue
-    console.error(`pages_test: seed ${seed}, page ${index}: ${failure}\n` +
-      `\n--- the file the build accepted\n${source}` +
-      `\n--- the page it serves, with the visitor's value ${JSON.stringify(visitor)}\n${page}\n` +
-      `\n--- as parse5 reads it\n${dump(parse(page), 0, []).join('\n')}\n` +
-      `\nagain: node packages/client/test/pages_test.js ${fuzzer} ${seed}`)
+    const { index, source, copy, helper } = JSON.parse(line)
+    if (helper !== null) helpers += 1
+    for (const [which, given] of visitors.entries()) {
+      visitor = given.value
+      visitorAttribute = given.attribute
+      const page = pageOf(copy, helper === null ? null : helper.copy)
+      if (which === 0 && page.includes(esc(visitor))) withVisitor += 1
+      for (const scripting of [true, false]) {
+        const found = check(page, scripting)
+        if (which === 0 && scripting) dropped += found.dropped
+        const failure = found.failure
+        if (failure === null) continue
+        console.error(`pages_test: seed ${seed}, page ${index}: ${failure}\n` +
+          `\n--- the file the build accepted\n${source}` +
+          (helper === null ? '' : `\n--- and ${helper.path}, which it imports\n${helper.source}`) +
+          `\n--- the page it serves, with the visitor's value ${JSON.stringify(visitor)}\n${page}\n` +
+          `\n--- as parse5 reads it, scripting ${scripting ? 'on' : 'off'}\n` +
+          `${dump(parse(page, { scriptingEnabled: scripting }), 0, []).join('\n')}\n` +
+          `\nagain: node packages/client/test/pages_test.js ${fuzzer} ${seed}`)
+        process.exit(1)
+      }
+    }
+  }
+  if (helpers === 0) {
+    console.error(`pages_test: seed ${seed}: no accepted page is in two files`)
     process.exit(1)
   }
   if (withVisitor < acceptedMin) {
@@ -275,8 +319,9 @@ function main() {
       'have drifted apart')
     process.exit(1)
   }
-  console.log(`pages_test: seed ${seed}: ${lines.length} accepted pages, ${withVisitor} with ` +
-    `a visitor's value, none read another way by parse5 (${dropped} markers on tags the ` +
+  console.log(`pages_test: seed ${seed}: ${lines.length} accepted pages (${helpers} in two ` +
+    `files), ${withVisitor} with a visitor's value, ${visitors.length} values each, scripting ` +
+    `on and off: none read another way by parse5 (${dropped} markers on tags the ` +
     'parser drops)')
 }
 

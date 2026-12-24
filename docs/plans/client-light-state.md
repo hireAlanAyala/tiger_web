@@ -561,6 +561,11 @@ In the build's format (`build_diagnostic.zig`).
     ``}>`). Two literals in one hole are alternatives and are not
     refused.
 
+23. **A server value in the text of a script that is not a signals
+    script**: a plain script's text is code and a data script's is
+    parsed by its reader, and the markup encoder writes neither. Found
+    by the pages in parse5 once they held scripts with content.
+
 Refused by the engine in every mode: a marker that is not where the
 build wrote it (client-travel.md, "A marker is the build's only where
 the build wrote it"), and a page or an answer whose signals scripts

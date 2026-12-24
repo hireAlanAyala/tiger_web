@@ -391,3 +391,33 @@ test "review 4: the table names each marker's element, event and kind" {
         }
     }
 }
+
+test "pages in parse5: a server value in a script that is not a signals script" {
+    // `client_page_fuzz.zig`, seed 465258317, once its pages held
+    // scripts with content: the build took a value through the markup
+    // encoder as safe in a data script, and (in a project with no
+    // client syntax, where an inline script is not refused) in a plain
+    // one, where it is code.
+    try refused(
+        project("const t = `<script type=\"application/json\">${esc(v)}</script>`;"),
+        .client_hole_in_plain_script,
+        "${esc(v)}",
+    );
+    try refused(
+        "import { esc } from \"tigerweb-node\";\n" ++
+            "export const render = (v: string) => `<script>track(${esc(v)})</script>`;\n",
+        .client_hole_in_plain_script,
+        "${esc(v)}",
+    );
+    // A signals script's first value is the one server value a script
+    // holds.
+    const result = try client_build.test_build(&.{.{
+        .path = "handlers/page.ts",
+        .content = "import { value } from \"tigerweb-node\";\n" ++
+            "export const render = (v: string) =>\n" ++
+            "  `<script type=\"kissly\">sig a = ${value(v)};</script><p>{{a}}</p>`;\n",
+    }}, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+}
