@@ -635,6 +635,42 @@ signals it").
 
 ---
 
+## Escaping in a render: after the alpha (owner, 2026-12-24)
+
+Owner: "the escaping just seems too confusing. I want it to feel like
+jsx", then "Can we defer excapijg for later? And keep it out of
+alpha?" So the alpha ships with `esc(x)` written by hand, as today,
+and the rule "what a render interpolates is escaped unless marked
+trusted" stays unenforced until this is built.
+
+The shape to build then (proposed, not ruled; the owner's "I want
+niceties like this" was said of it):
+
+- A template string that starts with a tag is markup. No `html(...)`
+  wrapper and no `esc`: the build rewrites the string so its holes are
+  escaped and its result is marked as markup at run time.
+- A hole holding a string or number is text; holding markup, it goes
+  in as markup; holding a list, it is flattened (no `.join("")`).
+- `page.html` refuses a string that is not markup. `raw(x)` is for
+  HTML from outside the app, and the build lists every use.
+- Refused by the build: a markup string that starts with text, `+`
+  between markup strings, a string that ends inside a tag, a hole in
+  an unquoted attribute, a tag or attribute name, `<script>`,
+  `<style>`, `on*`, `style=`, `srcdoc`, a comment, `<template>`.
+- `href`, `src` and the other URL attributes: the scheme checked at
+  run time (escaping does not stop `javascript:`). The shop has one
+  such hole today, the product image `src` in `get_product.ts`.
+- A hole that is a whole `id`, `name`, `form` or `for` needs a static
+  prefix: the engine places markup by id.
+- `raw` refuses the engine's own markers (`data-k-`, `<!--k:`).
+
+Three reviewers (two Opus, the architecture chat) agreed on: the build
+inserts the escape, one escape plus refusals over escaping by context,
+markup marked and returnable from a helper, each piece starting and
+ending outside a tag. Two wanted an explicit `html(...)`; the owner
+found that confusing, and "starts with a tag" answers their objection
+to guessing (no SQL string starts with `<`).
+
 ## The site's essays: one story each (2026-12-24)
 
 "Hidden control flow" and "Two copies of the truth" went live short on
