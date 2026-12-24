@@ -326,6 +326,18 @@ string; a number or boolean is written as JSON writes it; a key the
 route does not declare, or a value that is not one of those, throws in
 the browser before anything is sent.
 
+An id is what the server reads as one in a path: 32 lowercase
+hexadecimal digits, with dashes anywhere among them. Anything else
+throws a `TypeError` naming the operation before anything is sent, so
+the id is always exactly the one segment it was written into: no
+slash, no percent sign, and never `.` or `..`, which a URL resolves
+away into another operation's path. The server matched no route for
+such an id anyway; the engine now sends none. A query value that is
+not well-formed text (a lone surrogate, which a URL would carry as
+another character) throws the same way. A route whose path has a
+second parameter (`:sub_id`) cannot be called from the engine yet: the
+call throws.
+
 It carries:
 
 ```

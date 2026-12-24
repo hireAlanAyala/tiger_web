@@ -73,7 +73,13 @@ export function standIn(engineFile) {
     for (const route of routes) {
       if (route.method !== method) continue
       const found = new RegExp('^' + route.path.replace(':id', '([^/]+)') + '$').exec(pathname)
-      if (found !== null) return { route, id: found[1] === undefined ? null : decodeURIComponent(found[1]) }
+      if (found === null) continue
+      if (found[1] === undefined) return { route, id: null }
+      // The server's rule for a path's `:id` (src/framework/parse.zig,
+      // id_parse): 32 lowercase hex digits once its dashes are removed, read
+      // from the segment as it was sent. Anything else matches no route.
+      const digits = found[1].replace(/-/g, '')
+      if (/^[0-9a-f]{32}$/.test(digits)) return { route, id: digits.replace(/^0+(?=.)/, '') }
     }
     return null
   }

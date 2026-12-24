@@ -610,16 +610,40 @@ const pageId = pageIdDraw()
 let order = 0
 let build = ''
 
+// An id as the server reads one in a path (src/framework/parse.zig,
+// id_parse; the SDK's idParse): 32 lowercase hexadecimal digits, dashes
+// anywhere among them. The server matches a route's `:id` against nothing
+// else, so nothing else is sent. Its alphabet has no dot, slash, percent or
+// question mark: an id is always exactly the one segment it was written
+// into, in any encoding, and never `.` or `..`, which a URL resolves away
+// (`/a/../b` is `/b`: another operation).
+const idText = /^-*(?:[0-9a-f]-*){32}$/
+
+// The route's path with the id in its place: each segment is the route's
+// own text or the id, never text of the caller's that could hold a slash.
+function pathOf(name, id) {
+  const segments = routes[name].path.split('/')
+  const takes = segments.includes(':id')
+  if (!takes && id !== null && id !== undefined)
+    throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
+  if (takes && (id === null || id === undefined))
+    throw new TypeError(`operation.${name}: this operation takes an id`)
+  if (takes && (typeof id !== 'string' || !idText.test(id))) {
+    throw new TypeError(`operation.${name}: ${JSON.stringify(id)}: an id is 32 lowercase ` +
+      'hexadecimal digits, with or without dashes')
+  }
+  return segments.map((segment) => {
+    if (segment === ':id') return id
+    // A second parameter of a path (`:sub_id`) has no place in a call yet.
+    if (segment.startsWith(':')) throw new TypeError(
+      `operation.${name}: its route's path has "${segment}", which a call cannot give`)
+    return segment
+  }).join('/')
+}
+
 function requestOf(name, id, data) {
   const route = routes[name]
-  let path = route.path
-  if (path.includes(':id')) {
-    if (id === null || id === undefined)
-      throw new TypeError(`operation.${name}: this operation takes an id`)
-    path = path.replace(':id', encodeURIComponent(String(id)))
-  } else if (id !== null && id !== undefined) {
-    throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
-  }
+  const path = pathOf(name, id)
   // cache 'no-store': an answer is never the browser's cache's, and a request
   // does not wait on the cache's entry for its address. Firefox holds a
   // second request of an address until the first has ended, and a stream
@@ -638,6 +662,9 @@ function requestOf(name, id, data) {
       throw new TypeError(`operation.${name}: the route does not declare "${key}"`)
     if (!primitive(value))
       throw new TypeError(`operation.${name}: "${key}" is not a string, a number or a boolean`)
+    // URLSearchParams writes a lone surrogate as U+FFFD: another value.
+    if (typeof value === 'string' && !value.isWellFormed())
+      throw new TypeError(`operation.${name}: "${key}" is not well-formed text`)
     query.set(key, typeof value === 'string' ? value : JSON.stringify(value))
   }
   const search = query.toString()

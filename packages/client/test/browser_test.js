@@ -20,6 +20,7 @@
 //   K  a form: a signals script's functions, a submit, bound attributes
 //   L  names in markup that shadow a form's and a document's own properties
 //   M  a call's promise always settles
+//   N  an id is one path segment; a query value arrives as it was given
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -122,6 +123,8 @@ async function nextDecision(before) { await until(`${record}.decisions.length > 
 const reports = () => js(`${record}.reports.map((r) => r.kind + ': ' + (typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail)))`)
 const streamOpens = (op) => ctl.log.filter((l) => l.kind === 'stream-open' && (op === undefined || l.op === op)).length
 const runs = (s) => sections === null || sections.has(s)
+// An id as a path carries one: 32 hex digits. The stand-in's rows have short ones.
+const ID = (n) => String(n).padStart(32, '0')
 // A page whose markup shadows `document.readyState` and the rest is read
 // past the shadows, as the engine reads it (src/dom.js).
 const past = {
@@ -164,6 +167,7 @@ try {
   if (runs('K')) await sectionK()
   if (runs('L')) await sectionL()
   if (runs('M')) await sectionM()
+  if (runs('N')) await sectionN()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -241,7 +245,7 @@ async function sectionB() {
     control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
     const id = first === 'write' ? '1' : '2'
     const b0 = await decisions()
-    n = await start(`kissly.operation.buy('${id}', {})`)
+    n = await start(`kissly.operation.buy('${ID(id)}', {})`)
     await control.waitHeld((i) => (i.kind === 'call' && i.op === 'buy') || (i.kind === 'event' && i.op === 'get_inventory'), 2)
     const [call] = control.held((i) => i.kind === 'call' && i.op === 'buy')
     const [event] = control.held((i) => i.kind === 'event')
@@ -268,7 +272,7 @@ async function sectionB() {
   n = await start(`kissly.operation.get_inventory(null, { filter: 'an' })`)
   await settle(n)
   check('a filter call replaces the stream; the filtered rows are drawn; the element stays the operation\'s', [await js(`[...document.querySelectorAll('#inventory li')].map((l) => l.id)`), await js(`kissly.debug.state().owner`)], [['item-2'], { inventory: 'get_inventory' }])
-  n = await start(`kissly.operation.buy('2', {})`)
+  n = await start(`kissly.operation.buy('${ID(2)}', {})`)
   await settle(n)
   await until(`document.getElementById('qty-2').textContent === '${ctl.db.inventory.items[1].qty}'`, 'the filtered stream\'s event')
   check('after the replacement a write\'s markup inside the live part is still not applied', await js(`document.querySelectorAll('[data-drawn-by=buy]').length`), 0)
@@ -302,8 +306,8 @@ async function sectionC() {
   }
   // One read operation with another id, drawing the same element.
   const rule = control.hold((i) => i.kind === 'call' && i.op === 'select_item')
-  const first = await start(`kissly.operation.select_item('1', {})`)
-  const second = await start(`kissly.operation.select_item('2', {})`)
+  const first = await start(`kissly.operation.select_item('${ID(1)}', {})`)
+  const second = await start(`kissly.operation.select_item('${ID(2)}', {})`)
   await control.waitHeld((i) => i.op === 'select_item', 2)
   const [held1, held2] = control.held((i) => i.op === 'select_item').sort((x, y) => x.info.order - y.info.order)
   control.unhold(rule)
@@ -423,7 +427,7 @@ async function sectionE() {
   control.hold((i) => i.kind === 'event' && i.op === 'get_inventory', { once: true })
   const opens = streamOpens()
   const b1 = await decisions()
-  n = await start(`kissly.operation.buy('3', {})`)
+  n = await start(`kissly.operation.buy('${ID(3)}', {})`)
   await settle(n)
   await control.waitHeld((i) => i.kind === 'event')
   control.release(control.held((i) => i.kind === 'event')[0], { cut: true })
@@ -781,6 +785,28 @@ async function sectionM() {
   if (trusted) check('... each said on the console', (await js(`${record}.errors`)).length, 2)
   await harvest(current)
   current = null
+}
+
+async function sectionN() {
+  section = 'N'
+  control.reset()
+  await open('/shop')
+  const l0 = ctl.log.length
+  const refused = {}
+  for (const id of ['..', '.', 'a/../../b', '%2e%2e', '1', '', 'G'.repeat(32), 'A'.repeat(32), ID(1) + '0', ID(1) + '/x', ID(1) + '?x=1', ID(1) + '#x'])
+    refused[id] = (await settle(await start(`kissly.operation.buy(${JSON.stringify(id)}, {})`))).slice(0, 15)
+  refused.number = (await settle(await start(`kissly.operation.buy(1, {})`))).slice(0, 15)
+  check('an id that is not 32 lowercase hex digits (dashes aside) throws a TypeError before anything is sent: "..", a path, an escape, a number',
+    [[...new Set(Object.values(refused))], Object.keys(refused).length, ctl.log.slice(l0).length], [['threw:TypeError'], 13, 0])
+  check('... naming the operation and the id', await promise(promises - 12), 'threw:TypeError:operation.buy: "..": an id is 32 lowercase hexadecimal digits, with or without dashes')
+  const dashed = '00000000-0000-0000-0000-000000000002'
+  let n = await start(`kissly.operation.buy('${dashed}', {})`)
+  check('an id with its dashes goes as it is, one segment, and the server reads the same id', [await settle(n), ctl.log.slice(l0).map((l) => l.url), await text('#buy-note')], ['resolved', ['/buy/' + dashed], `Bought banana: ${ctl.db.inventory.items[1].qty} left`])
+  const tricky = 'a&b=c#d ?/..%2F+%+\u00e9\u2028"x"\\ <y>'
+  n = await start(`kissly.operation.search(null, { q: ${JSON.stringify(tricky)} })`)
+  check('a query value arrives at the server as it was given: &, =, #, ?, /, %, +, a space, a line separator', [await settle(n), await js(`kissly.debug.value('resultsFor')`)], ['resolved', tricky])
+  n = await start(`kissly.operation.search(null, { q: 'a\\ud800' })`)
+  check('a query value that is not well-formed text (a lone surrogate, which a URL cannot carry) throws before anything is sent', (await settle(n)).slice(0, 15), 'threw:TypeError')
 }
 
 async function sectionI() {
