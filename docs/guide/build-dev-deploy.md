@@ -115,7 +115,9 @@ arguments.
   starts it, starts it again if it dies, and tells it where to attach
   through two environment variables, `SHM` and `SOCK`: the same two
   your `.tigerweb` start hook is given under `dev`, where the server
-  runs the hook with `sh -c`. A third,
+  runs the hook with `sh -c`. `SOCK` is
+  `/tmp/tiger_web_sidecar_<port>.sock` unless you give `--sidecar=<path>`,
+  so two servers on one machine never share it. A third,
   `TIGERWEB_ROLE`, says what the process is: `requests`, or `worker`.
   A fourth, `TIGERWEB_PROCESS`, is the process's id, which it gives
   the server when it connects. The sidecar refuses to start without the

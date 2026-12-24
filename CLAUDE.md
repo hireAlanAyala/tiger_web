@@ -380,6 +380,8 @@ SHM operations short-circuit on `!sidecar_bus_wired`, so pure
 - Shared memory is named by port: `/dev/shm/tiger-<port>` and
   `tiger-<port>-workers`. One pair per port; the next server on the
   port replaces it.
+- The sidecars' socket, when a command is given and no `--sidecar`,
+  is named by port too: `/tmp/tiger_web_sidecar_<port>.sock`.
 - `start ... -- <command>` runs and supervises the sidecar, which is
   given `SHM`, `SOCK`, `TIGERWEB_ROLE` and `TIGERWEB_PROCESS` (the id
   the supervisor started it with, which it says in READY: protocol 22)

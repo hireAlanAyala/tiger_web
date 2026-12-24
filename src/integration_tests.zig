@@ -112,6 +112,8 @@ test "start: a process the server starts has none of its descriptors, and dies w
     const db_file = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.db", .{&suffix});
     const script = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.sh", .{&suffix});
     const listed = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.txt", .{&suffix});
+    // The test's own: the default is the port's, in the shared directory.
+    const socket = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.sock", .{&suffix});
     defer {
         for (&[_][]const u8{ "", "-wal", "-shm", ".wal", ".failures" }) |end| {
             const path = shell.fmt("{s}{s}", .{ db_file, end }) catch continue;
@@ -119,6 +121,7 @@ test "start: a process the server starts has none of its descriptors, and dies w
         }
         std.fs.cwd().deleteFile(script) catch {};
         std.fs.cwd().deleteFile(listed) catch {};
+        std.fs.cwd().deleteFile(socket) catch {};
     }
     // The shell's descriptors and what each is, listed by a program
     // it starts (`ls` of the shell's `/proc` entry: the shell listing
@@ -138,8 +141,8 @@ test "start: a process the server starts has none of its descriptors, and dies w
     var port_buffer: [6]u8 = undefined;
     const spawned = try shell.spawn_server_read_port(
         &port_buffer,
-        "{tiger_web} start --port=0 --db={db} -- sh {script}",
-        .{ .tiger_web = tiger_web, .db = db_file, .script = script },
+        "{tiger_web} start --port=0 --db={db} --sidecar={socket} -- sh {script}",
+        .{ .tiger_web = tiger_web, .db = db_file, .socket = socket, .script = script },
     );
     var child = spawned.child;
     // The process started, once it has said who it is: stopped here
@@ -219,17 +222,31 @@ const ServerCommanded = struct {
     port: u16,
     log_path: []const u8,
 
-    fn start(shell: *Shell, base: []const u8, command: []const u8) !ServerCommanded {
+    /// The socket the sidecars connect to: the test's own beside its
+    /// other files, or the server's default (no `--sidecar`).
+    const Socket = enum { own, default };
+
+    fn start(
+        shell: *Shell,
+        base: []const u8,
+        command: []const u8,
+        socket: Socket,
+    ) !ServerCommanded {
         const arena = shell.arena.allocator();
-        // `$2` is the command, split by the shell into words.
+        // `$2` is the command, split by the shell into words; `$3`, when
+        // not empty, asks for the test's own socket.
         var child = std.process.Child.init(&.{
             "sh",
             "-c",
-            "exec \"$0\" start --port=0 --db=\"$1.db\" --sidecar=\"$1.sock\" -- $2 " ++
+            "exec \"$0\" start --port=0 --db=\"$1.db\" ${3:+\"--sidecar=$1.sock\"} -- $2 " ++
                 ">\"$1.port\" 2>\"$1.log\"",
             tiger_web,
             base,
             command,
+            switch (socket) {
+                .own => "own",
+                .default => "",
+            },
         }, arena);
         child.stdin_behavior = .Ignore;
         try child.spawn();
@@ -384,6 +401,7 @@ test "start: what a started process starts dies with the server, however the ser
         shell,
         base,
         try shell.fmt("sh {s}.sh", .{base}),
+        .own,
     );
     var killed = false;
     defer if (!killed) server.kill();
@@ -418,7 +436,7 @@ test "start: a command that exits is reaped and started again, with no zombie, a
     try script_write(shell, base);
 
     const command = try shell.fmt("sh {s}.sh", .{base});
-    var server = try ServerCommanded.start(shell, base, command);
+    var server = try ServerCommanded.start(shell, base, command, .own);
     defer server.kill();
 
     // The command is killed, alone: it did not pair, and no one asked.
@@ -454,7 +472,12 @@ test "start: a command that cannot be executed is named, with the errno of its e
     const base = paths.temporary(&base_buffer, "int_guard_exec", "");
     defer server_commanded_files_remove(shell, base);
 
-    var server = try ServerCommanded.start(shell, base, "/nonexistent/tiger-web-command a");
+    var server = try ServerCommanded.start(
+        shell,
+        base,
+        "/nonexistent/tiger-web-command a",
+        .own,
+    );
     defer server.kill();
 
     // Said at each start that fails; the backoff between them holds.
@@ -462,6 +485,52 @@ test "start: a command that cannot be executed is named, with the errno of its e
         shell.arena.allocator(),
         "its command '/nonexistent/tiger-web-command a' could not be executed: NOENT",
     );
+}
+
+test "start: two servers given a command and no socket each listen on their own" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+    const arena = shell.arena.allocator();
+
+    // The default was one name for every server: the second took the
+    // socket over, and the first's sidecars, started again, connected
+    // to the second, which refused them. It is named by the port now.
+    var bases: [2][paths.path_max]u8 = undefined;
+    const base_first = paths.temporary(&bases[0], "int_socket_first", "");
+    const base_second = paths.temporary(&bases[1], "int_socket_second", "");
+    defer server_commanded_files_remove(shell, base_first);
+    defer server_commanded_files_remove(shell, base_second);
+
+    var first = try ServerCommanded.start(shell, base_first, "sleep 600", .default);
+    defer first.kill();
+
+    var second = try ServerCommanded.start(shell, base_second, "sleep 600", .default);
+    defer second.kill();
+
+    const said = "sidecar: expected on ";
+    // A killed server leaves its socket: the test removes it.
+    var sockets: [2][]const u8 = .{ "", "" };
+    defer for (sockets) |socket| {
+        if (socket.len > 0) std.fs.cwd().deleteFile(socket) catch {};
+    };
+
+    for ([_]*const ServerCommanded{ &first, &second }, &sockets) |server, *socket| {
+        _ = try server.log_wait(arena, said);
+        const log = try std.fs.cwd().readFileAlloc(arena, server.log_path, 1 << 20);
+        const start = std.mem.indexOf(u8, log, said).? + said.len;
+        const end = std.mem.indexOfScalarPos(u8, log, start, '\n') orelse log.len;
+        socket.* = log[start..end];
+        try std.testing.expect(std.mem.endsWith(
+            u8,
+            socket.*,
+            try shell.fmt("_{d}.sock", .{server.port}),
+        ));
+        _ = try server.log_wait(arena, try shell.fmt("listening on {s}", .{socket.*}));
+    }
+    try std.testing.expect(first.port != second.port);
+    try std.testing.expect(!std.mem.eql(u8, sockets[0], sockets[1]));
 }
 
 test "start: a sidecar socket path that is too long is refused, not a crash" {

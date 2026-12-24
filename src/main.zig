@@ -255,8 +255,9 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     // `--sidecar=<path>` or supplies a `--` argv for the supervisor to
     // spawn. Pure-native deployments leave Server.sidecar_bus_wired
     // false; tick-side SHM operations short-circuit on that flag.
+    var sidecar_path_buffer: SidecarPathBuffer = undefined;
     const sidecar_path: ?[]const u8 = if (opts.sidecar != null or opts.sidecar_argv != null)
-        opts.sidecar orelse sidecar_path_default
+        opts.sidecar orelse sidecar_path_default(&sidecar_path_buffer, actual_port)
     else
         null;
     if (sidecar_path) |path| try server.wire_sidecar(allocator, path, actual_port);
@@ -1048,7 +1049,10 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
     if (opts.sidecar != null or opts.sidecar_argv != null) {
         // Not "paired": that is when one connects and passes the
         // handshake, which the server logs then.
-        log.info("sidecar: expected on {s}", .{opts.sidecar orelse sidecar_path_default});
+        var path_buffer: SidecarPathBuffer = undefined;
+        log.info("sidecar: expected on {s}", .{
+            opts.sidecar orelse sidecar_path_default(&path_buffer, actual_port),
+        });
         if (App.has_workers) {
             if (opts.sidecar_argv != null) {
                 log.info("worker processes: {d} (--workers), each runs one run at a time", .{
@@ -1148,8 +1152,29 @@ fn log_open_refused(err: App.Wal.OpenError, wal_path: []const u8, db: []const u8
 }
 
 /// Where a sidecar connects when the server is given a sidecar command
-/// and no `--sidecar=<path>`.
-const sidecar_path_default = "/tmp/tiger_web_sidecar.sock";
+/// and no `--sidecar=<path>`: named by the server's port, as its shared
+/// memory is (`/dev/shm/tiger-<port>`), so each server on a machine has
+/// its own. One fixed name was shared by every server started so: the
+/// second took the socket over, and the first's sidecars, started again,
+/// connected to the second, which refused to pair with them.
+const sidecar_path_prefix = "/tmp/tiger_web_sidecar_";
+const sidecar_path_suffix = ".sock";
+/// The longest path: a port has at most 5 digits. Under the 107 bytes a
+/// Unix socket's path holds (`io.zig` asserts it at the listen).
+const SidecarPathBuffer = [sidecar_path_prefix.len + 5 + sidecar_path_suffix.len]u8;
+
+comptime {
+    assert(@sizeOf(SidecarPathBuffer) <= 107);
+}
+
+fn sidecar_path_default(buffer: *SidecarPathBuffer, port: u16) []const u8 {
+    assert(port > 0);
+    const path = std.fmt.bufPrint(buffer, sidecar_path_prefix ++ "{d}" ++ sidecar_path_suffix, .{
+        port,
+    }) catch unreachable;
+    assert(path.len > sidecar_path_prefix.len + sidecar_path_suffix.len);
+    return path;
+}
 
 fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.key_length]u8 {
     // SQLite takes an empty name and `:memory:` for databases that
