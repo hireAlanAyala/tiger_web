@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .transfer_inventory
 // match POST /products/:id/transfer-inventory/:sub_id
@@ -48,11 +48,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .transfer_inventory
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Transferred</div>";
-    case "not_found": return '<div class="error">Product not found</div>';
-    case "insufficient_inventory": return '<div class="error">Insufficient inventory</div>';
+    case "ok": page.html("<div>Transferred</div>"); return;
+    case "not_found": page.html('<div class="error">Product not found</div>'); return;
+    case "insufficient_inventory": page.html('<div class="error">Insufficient inventory</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

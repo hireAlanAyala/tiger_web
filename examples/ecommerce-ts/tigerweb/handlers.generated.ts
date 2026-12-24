@@ -136,7 +136,7 @@ export interface OperationPhases {
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;
   /** The page, a string, or a list of html, js and signals. */
-  render?: (ctx: any, db?: any) => unknown;
+  render?: (ctx: any, page: any) => unknown;
 }
 
 export const phases = table<OperationPhases>({
@@ -246,4 +246,4 @@ export const crons = table<number>({"purge_login_codes":60000});
 /** The build this table was generated in: the scanner's digest of the
  *  project file the server is compiled with and of the manifest. The
  *  sidecar states it in READY; a server of another build refuses it. */
-export const buildDigest = 0x0b50fd0d5a31da117fcd6984a5295df7n;
+export const buildDigest = 0x2512167503ee3adf2babc19bddc512c8n;

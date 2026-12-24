@@ -18,6 +18,77 @@ In the owner's words:
   hand with ids classes and such"; the target is written in query
   selector syntax.
 
+## What a render writes on
+
+```ts
+// [render] .post_message
+export function render(ctx: RenderContext, page: Page) {
+  page.html(`<ul id="messages">${rows(ctx)}</ul>`);
+  page.run("document.getElementById(id).scrollIntoView()", { id: `message-${ctx.id}` });
+  page.set({ draft: "" });
+}
+```
+
+- `page.html(markup)`: markup put in place by its elements' ids.
+- `page.set(values)`: new values for signals (was `signals(values)`).
+- `page.run(code, values)`: code the browser runs in its turn (was
+  `js(code, values)`).
+
+The names are chosen, the owner's to change. Each call pushes one
+piece onto one list (`packages/ts/src/items.ts`, `pageMake`); the
+render returns nothing. The list is made fresh for each CALL and
+sealed when the render returns (`pageSeal`): a call after that throws,
+in the call's name. The wire is unchanged: each piece is one item of
+the handle answer, in the order of the calls (protocol 22).
+
+Removed, with no alias: the returned string, the returned list, and
+the SDK's exports `html`, `js` and `signals`. A render that returns a
+value fails its request at run time, always (`dispatch.ts`, its words
+say what to write instead); the build refuses it where it sees it.
+
+A render that writes nothing fails its request, with a failure record:
+an answer of no piece shows the visitor nothing and is always a
+mistake. The build keeps its check that every status has a branch; it
+adds no rule that each branch calls `page` (chosen: a branch may write
+through a helper the build cannot follow, and the run time catches the
+empty answer).
+
+The limits are checked at the call that passes them, in the call's
+name, nothing sent: `items_max` (16) pieces, `page_max` (130,320)
+bytes of markup, and a whole document the only markup of its page. A
+render that catches the throw does not get past it: the page stays
+refused, and the request fails with that limit's words.
+
+## What the build checks, and what it cannot see
+
+The build refuses:
+
+- `render_page_not_named`: a sidecar render whose second parameter is
+  not named `page`. The client build reads `page.run(...)` and
+  `page.set(...)` by that name; a page under another name would send
+  code it never compiled.
+- `render_list_renamed`: an import of `html`, `js` or `signals` from
+  the SDK, saying which call each is now.
+- `client_render_returns_value`: a `return` of a value in the render's
+  own body (not in a function inside it). `return;`, `return
+  undefined` and `return void ...` pass, and so does a return of a
+  call (`return helper(ctx, page)`), which may be a helper that writes
+  and returns nothing.
+- The existing rules, now on `page.run` and `page.set`: the code of
+  `page.run` is compiled and its `values` named literally; a read's
+  render may not `page.set` a signal the browser's code assigns.
+
+What it cannot see, and what catches it instead:
+
+- A call that returns a value (`return helper(ctx)`): the run time.
+- A helper given `page`: the build reads `page.run(...)` and
+  `page.set(...)` in every function of the file, by the receiver's
+  name `page`, so a helper whose parameter is `page` is read. A helper
+  that names it otherwise sends code the build never compiled, and the
+  engine refuses it ("js code the build never compiled"). The read
+  render's `page.set` rule looks at the render's own body only.
+- A branch that writes nothing: the run time.
+
 ## The order of an answer
 
 The browser applies an answer's pieces in the order the render wrote
@@ -73,3 +144,19 @@ applied by the engine once it has read the page, in their written order,
 each stopping the rest when it fails as in an answer. They come after
 every markup piece whatever their place in the list, because all of a
 document's markup is in place before any code of the page runs.
+
+This settles a contradiction between two rules: "the order you write
+them in is the order they stay in", and a first load that shows the
+page the server rendered. The other way to keep the order on the first
+load is to send an empty document and apply every piece, markup too,
+in order after the engine loads. That gives up server-side rendering:
+nothing shows until the script runs, and a page without the engine
+shows nothing. So server-side rendering is kept, and the order holds
+among the `set` and `run` pieces and after all the markup. A render
+that needs code to run before some markup is shown writes that markup
+in a later answer, or writes it hidden and shows it from the code.
+
+A whole document is `page.html(document)`, the only markup of its
+page. A navigation to a page without the engine (a Datastar request,
+a page with no engine script) cannot carry a `set` or `run` piece: its
+answer fails, nothing applied (`items_undeliverable`).

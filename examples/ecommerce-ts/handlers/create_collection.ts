@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .create_collection
 // match POST /collections
@@ -30,10 +30,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .create_collection
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Created</div>";
-    case "version_conflict": return '<div class="error">Collection already exists</div>';
+    case "ok": page.html("<div>Created</div>"); return;
+    case "version_conflict": page.html('<div class="error">Collection already exists</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

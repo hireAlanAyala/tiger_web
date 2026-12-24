@@ -18,7 +18,9 @@ the experiment showed.
 
 ## The shape, in one paragraph
 
-A render returns a string or a list of `html`, `js` and `signals`.
+A render writes its answer on `page`: `page.html`, `page.run` and
+`page.set`, one piece per call, in order
+(`docs/internal/decision-render-writes-to-page.md`).
 The build has already rewritten the markup in the project's literals.
 The SDK encodes the list as items in the handle answer. The server
 checks the items, reads no markup, and sends one of three things: a document (a navigation), one event on a response that
@@ -49,7 +51,7 @@ Nothing follows the last item.
 - **signals**: one line of JSON, an object of names to a boolean, a
   finite number or a string.
 
-A render that returns a string is a list of one `html` item. A render
+Each call on `page` is one item, in the order of the calls. A render
 that is not run (a cron's run, a submitted operation) has no items.
 
 **`items_max` is 16.** What it bounds: the server's loops over a list

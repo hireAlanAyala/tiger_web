@@ -1,34 +1,32 @@
-// The order within an answer, in a document and in an event: [html(A),
-// js(B), html(C), signals(D)], and the edges of the wire.
-import { html, js, signals } from '../../../../ts/src/items.ts'
+// The order within an answer, in a document and in an event: page.html(A),
+// page.run(B), page.html(C), page.set(D), and the edges of the wire.
+import { pagePushUnchecked } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
 const orderCode = 'window.__order = (window.__order || []).concat([[document.getElementById("c") ? document.getElementById("c").textContent : null, kissly.debug.value("d")]])'
 const edgeCode = 'window.__edge = (window.__edge || []).concat([s])'
 
-export function render(ctx) {
+export function render(ctx, page) {
   const { shape, n } = ctx.prefetched
   if (shape === 'split') {
-    return [
-      html(`<!DOCTYPE html><html><head>${engineElement}<meta charset="utf-8"><title>Items</title></head><body><div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`),
-      js(orderCode, {}),
-      html(`<div id="c">C${n}</div></body></html>`),
-      signals({ d: 'after' + n }),
-    ]
+    page.html(`<!DOCTYPE html><html><head>${engineElement}<meta charset="utf-8"><title>Items</title></head><body><div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
+    page.run(orderCode, {})
+    page.html(`<div id="c">C${n}</div></body></html>`)
+    page.set({ d: 'after' + n })
+    return
   }
   if (shape === 'edges') {
-    return [
-      html(`<b id="x1">1-${n}</b>`),
-      html(`<b id="x2">2-${n}</b>`),
-      html(''),
-      html(`<p id="x3">t${n}</p>\n`),
-      html(`<textarea id="x4">a${n}\r\nb\rc</textarea>`),
-      js(edgeCode, { s: ctx.prefetched.hostile }),
-      // Another SDK's JSON, with the two line separators written raw.
-      { raw: true, kind: 'js', text: JSON.stringify({ code: edgeCode, values: { s: 'raw\u2028and\u2029' } }) },
-      html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`),
-      signals({ d: 'edge' + n }),
-    ]
+    page.html(`<b id="x1">1-${n}</b>`)
+    page.html(`<b id="x2">2-${n}</b>`)
+    page.html('')
+    page.html(`<p id="x3">t${n}</p>\n`)
+    page.html(`<textarea id="x4">a${n}\r\nb\rc</textarea>`)
+    page.run(edgeCode, { s: ctx.prefetched.hostile })
+    // Another SDK's JSON, with the two line separators written raw.
+    pagePushUnchecked(page, 'js', JSON.stringify({ code: edgeCode, values: { s: 'raw\u2028and\u2029' } }))
+    page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
+    page.set({ d: 'edge' + n })
+    return
   }
   // Answers whose signals scripts cannot stand with the page's: each brings
   // markup that could be applied before the item that cannot, and a signal.
@@ -44,23 +42,19 @@ export function render(ctx) {
     'replaced-in-answer': null,
   }
   if (shape === 'replaced-in-answer') {
-    return [
-      html(`<div id="c"><p id="inner"><script type=application/json data-k-s=5>["n1","x"]</script></p></div>`),
-      html(`<p id="inner"><script type=application/json data-k-s=5>["n2","y"]</script>inner${n}</p>`),
-      signals({ d: 'replaced' + n }),
-    ]
+    page.html(`<div id="c"><p id="inner"><script type=application/json data-k-s=5>["n1","x"]</script></p></div>`)
+    page.html(`<p id="inner"><script type=application/json data-k-s=5>["n2","y"]</script>inner${n}</p>`)
+    page.set({ d: 'replaced' + n })
+    return
   }
   if (Object.hasOwn(refused, shape)) {
-    return [
-      html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>CHANGED</span></div>`),
-      html(refused[shape]),
-      signals({ d: 'no' }),
-    ]
+    page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>CHANGED</span></div>`)
+    page.html(refused[shape])
+    page.set({ d: 'no' })
+    return
   }
-  return [
-    html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`),
-    js(orderCode, {}),
-    html(`<div id="c">C${n}</div>`),
-    signals({ d: 'after' + n }),
-  ]
+  page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
+  page.run(orderCode, {})
+  page.html(`<div id="c">C${n}</div>`)
+  page.set({ d: 'after' + n })
 }

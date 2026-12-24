@@ -38,11 +38,11 @@ order only for the browser that placed it, or the user signed in there:
 a stream is rendered for the browser that opened it, so anyone else's
 stream shows "not found" and is sent nothing when the order changes.
 
-The render returns the whole document, with one element that asks for
-the same route with Datastar:
+The render writes the whole document with `page.html(...)`, with one
+element that asks for the same route with Datastar:
 
 ```ts
-function page(id: string, content: string): string {
+function orderPage(id: string, content: string): string {
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -109,8 +109,8 @@ table it reads.
 
 - Load Datastar 1.0.0-RC.7, as above, and open the stream with
   `{retry: 'error'}`.
-- Return the whole document from `render`, for the navigation and for
-  the stream alike.
+- Write the whole document with `page.html(...)` in `render`, for the
+  navigation and for the stream alike.
 - Give the element that opens the stream a stable `id`, and never
   change its `data-init` text. Nothing on the page may patch that
   element in Datastar's `replace` mode. Either makes Datastar open the
@@ -254,7 +254,7 @@ page comes back about a second later, and hide it when a page arrives:
 </script>
 ```
 
-Render both notes hidden in the page `render` returns, and the scripts
+Render both notes hidden in the page `render` writes, and the scripts
 in its `<head>`. Both were run on the example's order page in headless
 Chromium with Datastar 1.0.0-RC.7: with the server stopped, the
 reconnecting note appeared two seconds after the first failure and

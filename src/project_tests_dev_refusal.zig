@@ -24,7 +24,7 @@ const ProjectServer = project_tests.ProjectServer;
 
 /// Its render is not exported: the build refuses it.
 const refused_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .refused
     \\export function route(req: RouteRequest): RouteResult | null {
@@ -40,8 +40,8 @@ const refused_source =
     \\}
     \\
     \\// [render] .refused
-    \\function render(ctx: RenderContext): string {
-    \\  return "<p>refused</p>";
+    \\function render(ctx: RenderContext, page: Page): void {
+    \\  page.html("<p>refused</p>");
     \\}
     \\
 ;
@@ -127,7 +127,7 @@ test "scaffolded project: a build refused during dev leaves the server running, 
 }
 
 const sheet_page_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .show_sheet
     \\// match GET /sheet
@@ -144,9 +144,9 @@ const sheet_page_source =
     \\}
     \\
     \\// [render] .show_sheet
-    \\export function render(_ctx: RenderContext): string {
-    \\  return `<html><head><link rel="stylesheet" href="/assets/site.css"></head>
-    \\<body><p>Sheet.</p></body></html>`;
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html(`<html><head><link rel="stylesheet" href="/assets/site.css"></head>
+    \\<body><p>Sheet.</p></body></html>`);
     \\}
     \\
 ;

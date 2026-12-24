@@ -31,7 +31,7 @@ pub const chart: diagnostic.File = .{
 pub const operations = [_][]const u8{"save_note"};
 
 fn page(comptime markup: []const u8) []const u8 {
-    return "export function render() {\n  return `" ++ markup ++ "`;\n}\n";
+    return "export function render(ctx, page) {\n  page.html(`" ++ markup ++ "`);\n}\n";
 }
 
 fn script(comptime code: []const u8) []const u8 {
@@ -558,34 +558,42 @@ pub fn example_code(kind: Kind) ?Example {
         },
         .client_signal_sent_by_read => .{
             .path = ts,
-            .source = "const page = `<script type=\"kissly\">sig draft = \"\";</script>" ++
+            .source = "const note = `<script type=\"kissly\">sig draft = \"\";</script>" ++
                 "<input value=\"{{draft}}\" oninput=\"draft = this.value\">`;\n\n" ++
-                "// [render] .get_note\nexport function render(ctx: RenderContext) {\n" ++
-                "  return [html(page), signals({ draft: ctx.prefetched.note.body })];\n}\n",
+                "// [render] .get_note\n" ++
+                "export function render(ctx: RenderContext, page: Page) {\n" ++
+                "  page.html(note);\n  page.set({ draft: ctx.prefetched.note.body });\n}\n",
             .at = "draft:",
             .name = "draft",
         },
+        .client_render_returns_value => .{
+            .path = ts,
+            .source = "// [render] .get_note\n" ++
+                "export function render(ctx: RenderContext, page: Page) {\n" ++
+                "  return `<p id=\"note\">${esc(ctx.prefetched.note.body)}</p>`;\n}\n",
+            .at = "return `<p id=\"note\">${esc(ctx.prefetched.note.body)}</p>`;",
+        },
         .client_js_code_not_literal => .{
             .path = ts,
-            .source = "export const go = js(code, { url });\n",
+            .source = "page.run(code, { url });\n",
             .at = "(code",
         },
         .client_js_values_not_object => .{
             .path = ts,
-            .source = "export const go = js(\"location.assign(url)\", values);\n",
+            .source = "page.run(\"location.assign(url)\", values);\n",
             .at = ", values",
         },
         .client_js_code_syntax => .{
             .path = ts,
-            .source = "export const go = js(\"location.assign(\", { url });\n",
+            .source = "page.run(\"location.assign(\", { url });\n",
             .at = "location",
         },
         .client_js_code_two_ways => .{
             .path = ts,
-            .source = "export const a = js(\"go(a)\", { a });\n" ++
-                "export const b = js(\"go(a)\", { a, b });\n",
+            .source = "page.run(\"go(a)\", { a });\n" ++
+                "page.run(\"go(a)\", { a, b });\n",
             .at = "go(a)",
-            .after = "const b",
+            .after = "{ a });",
             .related = .{ .at = "go(a)" },
         },
         else => null,

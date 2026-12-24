@@ -43,6 +43,7 @@ import zlib from 'node:zlib'
 import { bundle } from '../bundle.js'
 import { standIn, hostile, policy } from './stand_in/server.js'
 import * as itemsPage from './stand_in/pages/items.js'
+import { pageMake, pageSeal } from '../../ts/src/items.ts'
 import * as chromium from './chromium.js'
 import * as firefox from './firefox.js'
 import * as webkit from './webkit.js'
@@ -383,7 +384,9 @@ async function sectionD() {
   check('the answer script: a js value holding </script>, <!--, quotes and 30 KB arrives exact; a raw U+2028 from another SDK too', await js(`[window.__edge[0] === ${JSON.stringify(hostile)}, window.__edge[0].length, window.__edge[1] === 'raw\\u2028and\\u2029']`), [true, hostile.length, true])
   n = await start(`kissly.action.get_items(null, { shape: 'edges', n: '2' })`)
   await settle(n)
-  const sent = itemsPage.render({ status: 'ok', id: null, prefetched: { shape: 'edges', n: '2', hostile } })
+  const sentPage = pageMake()
+  itemsPage.render({ status: 'ok', id: null, prefetched: { shape: 'edges', n: '2', hostile } }, sentPage)
+  const sent = pageSeal(sentPage)
   const want = sent.map((item) => ({ kind: item.kind, text: item.kind === 'html' ? item.text.replace(/\r\n?/g, '\n') : item.text }))
   check('the event: the engine reads back every item with its boundary (adjacent, empty, a trailing newline; CR LF and CR as LF)', await js(`${record}.answers.at(-1).items`), want)
   check('the event applied: adjacent items each replaced their element; the textarea follows the copied swap', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-2', x2: '2-2', x3: 't2', x4: 'a2\nb\nc' })

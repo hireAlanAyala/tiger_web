@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 const hex32 = /^[0-9a-f]{32}$/;
 
@@ -29,6 +29,6 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .create_item
-export function render(_ctx: RenderContext): string {
-  return "<p>Created.</p>";
+export function render(_ctx: RenderContext, page: Page): void {
+  page.html("<p>Created.</p>");
 }

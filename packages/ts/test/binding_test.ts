@@ -275,7 +275,7 @@ export function save(ctx, db) {
 }
 
 // [render] .save_item
-export function page(ctx) { return "<p>saved " + ctx.data.name + "</p>"; }
+export function page(ctx, page) { page.html("<p>saved " + ctx.data.name + "</p>"); }
 `,
   });
   const generated = await generate(project, "cwd");
@@ -338,7 +338,7 @@ export function leftSave(ctx, db) {
 }
 
 // [render] .pair_left
-export function leftPage(ctx) { return "<p>left</p>"; }
+export function leftPage(ctx, page) { page.html("<p>left</p>"); }
 
 // [handle] .pair_right
 export function rightSave(ctx, db) {
@@ -348,7 +348,7 @@ export function rightSave(ctx, db) {
 }
 
 // [render] .pair_right
-export function rightPage(ctx) { return "<p>right</p>"; }
+export function rightPage(ctx, page) { page.html("<p>right</p>"); }
 `,
   });
   const answer = sidecarDispatch(registryFrom(await generate(project)), report);
@@ -391,7 +391,7 @@ export function save(ctx, db) {
 }
 
 // [render] .split_note
-export function page(ctx) { return "<p>split " + ctx.data.name + " " + ctx.prefetched.note.id + "</p>"; }
+export function page(ctx, page) { page.html("<p>split " + ctx.data.name + " " + ctx.prefetched.note.id + "</p>"); }
 `,
   });
   const answer = sidecarDispatch(registryFrom(await generate(project)), report);
@@ -427,13 +427,13 @@ export function page(ctx) { return "<p>split " + ctx.data.name + " " + ctx.prefe
 // [handle] .one
 export function handle(ctx, db) { db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id); return "ok"; }
 // [render] .one
-export function render(ctx) { return "<p>one</p>"; }
+export function render(ctx, page) { page.html("<p>one</p>"); }
 `,
     "src/two.ts": unroutedSource("two", "two") + `
 // [handle] .two
 export function handle(ctx, db) { return "ok"; }
 // [render] .two
-export function render(ctx) { return "<p>two</p>"; }
+export function render(ctx, page) { page.html("<p>two</p>"); }
 `,
   });
   const generated = await generate(project);
@@ -471,7 +471,7 @@ export function handle(ctx, db) { calls.decoy += 1; return "decoy"; }
 export function save(ctx, db) { calls.save += 1; return "ok"; }
 
 // [render] .save_decoy
-export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
+export function page(ctx, page) { page.html("<p>" + ctx.status + "</p>"); }
 `,
   });
   const generated = await generate(project);
@@ -498,7 +498,7 @@ export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
     [file]: unroutedSource("show_page", "show") + `
 // [handle] .show_page
 // [render] .show_page
-export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
+export function page(ctx, page) { page.html("<p>" + ctx.status + "</p>"); }
 `,
   });
   const generated = await generate(project);
@@ -610,7 +610,7 @@ export function save(ctx, db) {
   return "ok";
 }
 // [render] .refund
-export function page(ctx) { return "<p>refund</p>"; }
+export function page(ctx, page) { page.html("<p>refund</p>"); }
 // [worker] .check_refund
 export async function check(ctx, db) {}
 // [prefetch] .refund_failed
@@ -686,7 +686,7 @@ export function sweepAll(ctx, db) { db.execute("DELETE FROM codes WHERE expires 
     [file]: unroutedSource("here", "here") + `
 // [handle] .here
 // [render] .here
-export function page(ctx) { return "<p>here</p>"; }
+export function page(ctx, page) { page.html("<p>here</p>"); }
 `,
   });
   const generated = await generate(project);
@@ -934,7 +934,7 @@ export function page(ctx) { return "<p>here</p>"; }
 export function accept(req) { return null; }
 export function reads(ctx, db) { return {}; }
 export function save(ctx, db) { return "ok"; }
-export function page(ctx) { return ""; }
+export function page(ctx, page) { page.html(""); }
 `,
   });
   const generated = await generate(project);

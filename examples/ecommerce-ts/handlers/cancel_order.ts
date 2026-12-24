@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 // No imports needed from tiger-web beyond types.
 
 // [route] .cancel_order
@@ -27,11 +27,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .cancel_order
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Cancelled</div>";
-    case "not_found": return '<div class="error">Order not found</div>';
-    case "order_not_pending": return '<div class="error">Order is not pending</div>';
+    case "ok": page.html("<div>Cancelled</div>"); return;
+    case "not_found": page.html('<div class="error">Order not found</div>'); return;
+    case "order_not_pending": page.html('<div class="error">Order is not pending</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

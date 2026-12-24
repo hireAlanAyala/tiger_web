@@ -267,7 +267,7 @@ export function keepRead(
 ///   [dispatch_count:1][dispatches...]
 ///   [item_count:1] then per item [kind:1][len:4 BE][bytes] (protocol 19)
 /// and return where it ends. `items` is the render's list (items.ts,
-/// `renderItems`), none for a render that is not run. Throws, failing
+/// `pageSeal`), none for a render that is not run. Throws, failing
 /// the request, when the page (the html items' bytes together) is over
 /// what a response carries (`page_max`), or the answer does not fit `buf`.
 export function handleAnswerEncode(
@@ -282,8 +282,8 @@ export function handleAnswerEncode(
   assert(writes.length <= writes_max, "writes are counted where they are made");
   assert(dispatches.length <= dispatches_per_handle_max, "dispatches are counted where made");
   assert(!keep || status !== "ok", "keep is never beside ok (keepRead)");
-  // Checked where the render returned them (renderItems).
-  assert(items.length <= items_max, "items are counted where the render returns them");
+  // Checked at the call that wrote each (items.ts, `pageMake`).
+  assert(items.length <= items_max, "pieces are counted where the render writes them");
   let pos = start;
   try {
     pos = writeText16(dv, pos, status, "status");

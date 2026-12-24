@@ -35,14 +35,16 @@ export function handle(ctx, db) {
 }
 
 // [render] .transfer_inventory
-export function render(ctx) {
+export function render(ctx, page) {
   switch (ctx.status) {
     case "ok": {
       const left = ctx.prefetched.source.inventory - ctx.data.quantity;
-      return `<div id="notice">Transferred. ${left} left.</div>`;
+      page.html(`<div id="notice">Transferred. ${left} left.</div>`);
+      return;
     }
     case "insufficient_inventory":
-      return `<div id="notice">Not enough stock.</div>`;
+      page.html(`<div id="notice">Not enough stock.</div>`);
+      return;
   }
 }
 ```
@@ -78,8 +80,8 @@ export function handle(ctx, db) {
 }
 
 // [render] .complete_order
-export function render(ctx) {
-  return `<div id="notice">Payment received.</div>`;
+export function render(ctx, page) {
+  page.html(`<div id="notice">Payment received.</div>`);
 }
 ```
 
@@ -145,9 +147,9 @@ export function handle(ctx, db) {
 }
 
 // [render] .create_order
-export function render(ctx) {
+export function render(ctx, page) {
   const number = ctx.prefetched.counter.value + 1;
-  return `<div id="notice">Your order number is #${number}</div>`;
+  page.html(`<div id="notice">Your order number is #${number}</div>`);
 }
 ```
 
@@ -175,46 +177,59 @@ export function handle(ctx, db) {
 }
 ```
 
-## What a render returns: a page, or a list of items
+## What a render writes: `page`, in order
 
-A `render` returns its page as a string, or a list of items made by
-three functions from `tigerweb-node`:
+A `render` writes its answer on its second parameter, `page`, and
+returns nothing. Each call adds one piece, and the browser applies the
+pieces in the order you wrote them:
 
 ```ts
-import { html, js, signals } from "tigerweb-node";
-
 // [render] .complete_order
-export function render(ctx) {
-  return [
-    html(`<div id="order-status">Completed</div>`),
-    signals({ draft: "", count: 0 }),
-    js("document.getElementById(id).scrollIntoView()", { id: "order-status" }),
-  ];
+export function render(ctx, page) {
+  page.html(`<div id="order-status">Completed</div>`);
+  page.set({ draft: "", count: 0 });
+  page.run("document.getElementById(id).scrollIntoView()", { id: "order-status" });
 }
 ```
 
-- `html(markup)` is markup, put in place by its elements' ids. A
-  string returned alone is the same as one `html` item.
-- `js(code, values)` is code the browser runs when the answer is
-  applied. Keep `code` fixed text in your source; anything from the
-  server goes in `values`, and the code reads it by name.
-- `signals(values)` sets signals by name, each to a boolean, a finite
+- `page.html(markup)` is markup, put in place by its elements' ids.
+- `page.set(values)` sets signals by name, each to a boolean, a finite
   number or a string.
+- `page.run(code, values)` is code the browser runs when its turn
+  comes. Keep `code` fixed text in your source; anything from the
+  server goes in `values`, and the code reads it by name.
 
-A list holds at most 16 items. A whole document (markup beginning with
-`<!doctype` or `<html>`) is the only `html` item of its list. Values
-nest at most 16 deep. Each item is checked where you make it, and a
-mistake fails the request in your render's name with nothing applied.
+The order is kept: a `page.run` written after a `page.set` sees the
+page those values draw, and markup written after a `page.run` is not
+there yet when its code runs. A piece that fails in the browser (its
+code throws, say) stops the answer there: the pieces after it are not
+applied, and it is reported. A `page.run` whose code returns a promise
+is not waited for.
 
-**Only the page's script delivers them.** A `js` or `signals` item
-reaches the browser only when the page's script (the engine) sent the
-request: a call of `action.<name>(...)`. A request that came without
-it (a form or a link while the page's script is off, another program
-such as curl, a Datastar request) cannot carry one, so a render that
-returns one for it fails before the commit: nothing is saved, the page
-says it needs its script, and the failure record names the cause
+The parameter is named `page`: the build reads what a render writes by
+that name, and refuses another. A helper that writes on the page is
+given it under the same name (`function notice(page, text) { ... }`).
+
+A page holds at most 16 pieces, and its markup at most what one
+response carries. A whole document (markup beginning with `<!doctype`
+or `<html>`) is the only markup of its page. Values nest at most 16
+deep. Each piece is checked at the call that writes it, and a mistake
+fails the request in your render's name with nothing applied. So does
+a render that writes nothing, one that returns a value (the build
+refuses the ones it can see), and a call on `page` after the render
+has returned.
+
+**Only the page's script delivers set and run.** A `page.set` or
+`page.run` reaches the browser only when the page's script (the
+engine) sent the request: a call of `action.<name>(...)`, or the first
+load of a page that has the script, where they are applied once the
+page is read, after all of its markup. A request that came without it
+(a form or a link while the page's script is off, another program such
+as curl, a Datastar request) cannot carry one, so a render that writes
+one for it fails before the commit: nothing is saved, the page says it
+needs its script, and the failure record names the cause
 `items_undeliverable`. If an action should also work without the
-page's script, return its markup alone when `ctx.dispatch` is null,
+page's script, write its markup alone when `ctx.dispatch` is null,
 which it is for every request no call of the page's script made.
 
 ## In short

@@ -726,34 +726,45 @@ pub const texts_code = .{
         "rename `{name}` in one of the two files, or make it the same kind of name in both",
     ),
     .client_signal_sent_by_read = error_text(
-        "a read's render sends a signal the browser's code assigns",
+        "a read's render sets a signal the browser's code assigns",
         "`{name}` is the browser's",
         "a read's answer arrives again on its own (a live page, a newer read), and it " ++
             "would write over what the visitor's code set",
         "send `{name}` from a write's render, or show the server's value through `{{ }}` " ++
             "of a signal of its own",
     ),
+    .client_render_returns_value = error_text(
+        "a [render] returns a value",
+        "returned, never sent",
+        "a render writes its answer on its second parameter, `page`, and returns " ++
+            "nothing: the browser applies what it wrote, in the order written, and what " ++
+            "it returns would be lost",
+        "write it on the page: `page.html(markup)` for markup, `page.set({ ... })` for " ++
+            "signals, `page.run(code, { ... })` for code; a list of `html(...)`, " ++
+            "`signals(...)` and `js(...)` is those calls, in its order",
+    ),
     .client_js_code_not_literal = error_text(
-        "the code of `js(code, values)` is not written out",
+        "the code of `page.run(code, values)` is not written out",
         "not fixed text",
-        "the build compiles the code of every `js` a render returns; a server value " ++
-            "goes in `values`",
-        "write the code as one string literal: `js(\"location.assign(url)\", { url })`",
+        "the build compiles the code of every `page.run` a render writes; a server " ++
+            "value goes in `values`",
+        "write the code as one string literal: " ++
+            "`page.run(\"location.assign(url)\", { url })`",
     ),
     .client_js_values_not_object = error_text(
-        "the values of `js(code, values)` are not an object written in place",
+        "the values of `page.run(code, values)` are not an object written in place",
         "not `{ name, ... }`",
         "the build compiles the code with the names of the values as its parameters",
         "write the values in place, with bare names for keys: `{ url }` or `{ url: next }`",
     ),
     .client_js_code_syntax = error_text(
-        "the code of `js(code, values)` does not parse",
+        "the code of `page.run(code, values)` does not parse",
         "not JavaScript here",
         "the build compiles the code as the body of a function of the values",
         "fix the syntax",
     ),
     .client_js_code_two_ways = related_text(
-        "the same code of `js` with other values",
+        "the same code of `page.run` with other values",
         "other names here",
         "first with these",
         "the engine finds a code's function by its text, and its values' names are its " ++

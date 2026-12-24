@@ -86,8 +86,8 @@ which is the id of all zeros. Anything
 else, such as a client's id that is too short or in capitals, is not
 read as some other id: the route does not match, and the request is
 answered as one no route matches. A path's `:id` is held to the same
-rule before your `route` runs. `render` returns the page as a string;
-anything else fails the request.
+rule before your `route` runs. `render` writes its page on `page` and
+returns nothing; a value it returns fails the request.
 
 ```ts
 // [prefetch] .transfer_inventory

@@ -27,7 +27,7 @@ const zig_exe = project_tests.zig_exe;
 /// Each phase under a name of its own, the page a constant's function.
 const save_note_source =
     \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
-    \\import type { RenderContext } from "tigerweb-node";
+    \\import type { RenderContext, Page } from "tigerweb-node";
     \\
     \\const hex32 = /^[0-9a-f]{32}$/;
     \\
@@ -50,16 +50,16 @@ const save_note_source =
     \\}
     \\
     \\// [render] .save_note
-    \\export const page = (_ctx: RenderContext): string => {
-    \\  return "<p>note page</p>";
+    \\export const page = (_ctx: RenderContext, page: Page): void => {
+    \\  page.html("<p>note page</p>");
     \\};
     \\
 ;
 
-/// Two operations in one file, the second's page an arrow whose body
-/// is the page it returns.
+/// Two operations in one file, the second's render an arrow whose body
+/// is one expression, the call that writes its page.
 const pair_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb, Page } from "tigerweb-node";
     \\
     \\const hex32 = /^[0-9a-f]{32}$/;
     \\
@@ -82,8 +82,8 @@ const pair_source =
     \\}
     \\
     \\// [render] .pair_first
-    \\export function first_page(): string {
-    \\  return "<p>first page</p>";
+    \\export function first_page(_ctx: unknown, page: Page): void {
+    \\  page.html("<p>first page</p>");
     \\}
     \\
     \\// [route] .pair_second
@@ -105,7 +105,8 @@ const pair_source =
     \\}
     \\
     \\// [render] .pair_second
-    \\export const second_page = (): string => "<p>second page</p>";
+    \\export const second_page = (_ctx: unknown, page: Page): void =>
+    \\  page.html("<p>second page</p>");
     \\
 ;
 
@@ -131,7 +132,7 @@ const split_a_source =
 ;
 
 const split_b_source =
-    \\import type { HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+    \\import type { HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [handle] .split_item
     \\export function handle(ctx: HandleContext, db: WriteDb): string {
@@ -141,8 +142,8 @@ const split_b_source =
     \\}
     \\
     \\// [render] .split_item
-    \\export function render(_ctx: RenderContext): string {
-    \\  return "<p>split page</p>";
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html("<p>split page</p>");
     \\}
     \\
 ;

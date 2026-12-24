@@ -17,17 +17,18 @@
 //! the node): a reading that guessed its way past the error is how a
 //! page went unseen. What the build needs of the code around a literal
 //! is read off the same tree, never off the bytes beside it: the call
-//! it is an argument of (`js`, `signals`, a call that runs SQL, a tag
+//! it is an argument of (`page.run`, `page.set`, a call that runs SQL, a tag
 //! function), the comparison or `case` it stands in (`lone`), the
 //! import it names (`specifier`), what a hole's expression is
 //! (`Hole.choice`, `Hole.value`), the keys of the object given to
-//! `js` and `signals` (`Call.object`).
+//! `page.run` and `page.set` (`Call.object`), and what each `return`
+//! of a function gives (`Return`).
 //!
 //! Per literal: its value, with each `${...}` a placeholder the markup
 //! reader treats as opaque (`Hole`); the offset in the file of every
 //! byte of it, and of its closing delimiter; its holes' expressions;
 //! whether it is tagged (its tag function receives the raw text too,
-//! so it is not rewritten); whether it is the code of `js(code,
+//! so it is not rewritten); whether it is the code of `page.run(code,
 //! values)` (compiled apart, never markup); and the literal whose hole
 //! it is in. Writing back needs one more thing of the language: a line
 //! break that adds nothing to the value (`line_break`), so that a
@@ -116,7 +117,7 @@ pub const Literal = struct {
     /// backslash a backslash (`text` is that text). A rewrite cannot pad
     /// it with `line_break`, which would be part of the value.
     raw: bool = false,
-    /// The first argument of `js(code, values)`.
+    /// The first argument of `page.run(code, values)`.
     js_code: bool,
     /// In a call of `db.query`, `db.queryAll`, `db.execute` or
     /// `ctx.write` (`annotation_sql.zig`'s calls): SQL or the values
@@ -159,9 +160,12 @@ pub const Failure = struct {
     offset: u32,
 };
 
-/// A call of `js(...)` or `signals(...)`, the functions of a render
-/// whose arguments the build reads: the code of `js` and the names of
-/// the values beside it, the names of the signals a render sends.
+/// A call of `page.run(...)` or `page.set(...)`, the methods of a
+/// render's page whose arguments the build reads: the code of `run` and
+/// the names of the values beside it, the names of the signals a render
+/// sets. A call on a name other than `page` is not one: a render's page
+/// is its parameter `page` (`render_page_not_named`), and a helper that
+/// writes on it is given it under that name to be read.
 pub const Call = struct {
     name: CallName,
     /// Its `(`.
@@ -169,15 +173,42 @@ pub const Call = struct {
     /// Its first argument, when that is a literal: an index into
     /// `Literals.items`.
     literal: ?u32,
-    /// The object the call is given: the second argument of `js`, the
-    /// first of `signals`.
+    /// The object the call is given: the second argument of `run`, the
+    /// first of `set`.
     object: Object,
 };
 
-pub const CallName = enum { js, signals };
+pub const CallName = enum { run, set };
+
+/// The name a render's page is written on (`Call`).
+pub const page_name = "page";
+
+/// A function's `return`, or the expression an arrow's body is: what
+/// the build reads of whether a render returns a value
+/// (`client_render_returns_value`).
+pub const Return = struct {
+    /// The `return` and what it gives, or the arrow's expression, up to
+    /// the end of its first line.
+    span: Span,
+    /// Where the body of the innermost function it is in begins, as
+    /// the scan spans a function's body (`annotation_binding.Function`):
+    /// past a block's `{`, or an arrow's expression's first byte.
+    function_body: u32,
+    value: ReturnValue,
+};
+
+pub const ReturnValue = enum {
+    /// `return;`, `return undefined;` or `return void ...;`.
+    none,
+    /// A call: what it returns the build cannot tell, so the SDK's
+    /// refusal at run time holds it.
+    call,
+    /// Anything else: a value.
+    other,
+};
 
 pub const Object = union(enum) {
-    /// `js(code)`: no values.
+    /// `page.run(code)`: no values.
     none,
     /// An object written in place: each member a name, a string, `name:
     /// value` or a shorthand.
@@ -205,6 +236,8 @@ pub const Import = struct {
 pub const Literals = struct {
     items: []const Literal,
     calls: []const Call,
+    /// In the order they begin.
+    returns: []const Return = &.{},
     /// In no order.
     imports: []const Import = &.{},
     /// Why the file was not read, when it was not: `items` and `calls`
@@ -261,6 +294,7 @@ pub fn read(arena: std.mem.Allocator, content: []const u8, language: Language) !
     return .{
         .items = reader.literals.items,
         .calls = reader.calls.items,
+        .returns = reader.returns.items,
         .imports = reader.imports.items,
         .failure = null,
     };
@@ -296,6 +330,8 @@ const Frame = struct {
         hole: Parent,
         /// A call that runs SQL.
         sql,
+        /// A function, whose body begins here (`Return.function_body`).
+        function: u32,
     },
 };
 
@@ -318,6 +354,7 @@ const Reader = struct {
     /// ends.
     literals: std.ArrayListUnmanaged(Literal) = .{},
     calls: std.ArrayListUnmanaged(Call) = .{},
+    returns: std.ArrayListUnmanaged(Return) = .{},
     imports: std.ArrayListUnmanaged(Import) = .{},
     frames: std.ArrayListUnmanaged(Frame) = .{},
     failure: ?Failure = null,
@@ -376,6 +413,58 @@ const Reader = struct {
             return reader.hole_open(node, depth);
         }
         if (std.mem.eql(u8, kind, "call_expression")) return reader.call(node, depth);
+        if (std.mem.eql(u8, kind, "return_statement")) return reader.return_read(node);
+        for (function_kinds) |function_kind| {
+            if (std.mem.eql(u8, kind, function_kind)) return reader.function_open(node, depth);
+        }
+    }
+
+    /// A function's body opens a frame, so that a `return` in it is
+    /// known to be its own and not of a function around it. An arrow
+    /// whose body is an expression returns it.
+    fn function_open(reader: *Reader, node: ts.Node, depth: u32) Error!void {
+        const body = node.child_by_field("body") orelse return;
+        const block = std.mem.eql(u8, body.kind(), "statement_block");
+        const body_start = if (block) body.start() + 1 else body.start();
+        try reader.frames.append(reader.arena, .{
+            .depth = depth,
+            .what = .{ .function = body_start },
+        });
+        if (block) return;
+        try reader.returns.append(reader.arena, .{
+            .span = reader.line_span(body),
+            .function_body = body_start,
+            .value = return_value(body, reader.content),
+        });
+    }
+
+    /// The node's span, cut at the end of its first line.
+    fn line_span(reader: *const Reader, node: ts.Node) Span {
+        const start = node.start();
+        const line_end = std.mem.indexOfScalarPos(u8, reader.content, start, '\n') orelse
+            reader.content.len;
+        return .{ .start = start, .end = @intCast(@min(node.end(), line_end)) };
+    }
+
+    fn return_read(reader: *Reader, node: ts.Node) Error!void {
+        var index = reader.frames.items.len;
+        const function_body = while (index > 0) {
+            index -= 1;
+            switch (reader.frames.items[index].what) {
+                .function => |body_start| break body_start,
+                .template, .hole, .sql => {},
+            }
+        } else return; // A `return` outside a function does not parse.
+        const value: ReturnValue = for (0..node.named_count()) |child_index| {
+            const child = node.named_child(@intCast(child_index));
+            if (std.mem.eql(u8, child.kind(), "comment")) continue;
+            break return_value(child, reader.content);
+        } else .none;
+        try reader.returns.append(reader.arena, .{
+            .span = reader.line_span(node),
+            .function_body = function_body,
+            .value = value,
+        });
     }
 
     fn leave(reader: *Reader, depth: u32) Error!void {
@@ -385,7 +474,7 @@ const Reader = struct {
             if (frame.depth != depth) return;
             switch (frame.what) {
                 .template => |*template| try reader.template_close(template),
-                .hole, .sql => {},
+                .hole, .sql, .function => {},
             }
             _ = reader.frames.pop();
         }
@@ -399,14 +488,14 @@ const Reader = struct {
         while (index > 0) {
             index -= 1;
             switch (reader.frames.items[index].what) {
-                .template => {},
+                .template, .function => {},
                 .hole => |parent| return .{ .parent = parent, .sql = false },
                 .sql => {
                     const parent = while (index > 0) {
                         index -= 1;
                         switch (reader.frames.items[index].what) {
                             .hole => |parent| break parent,
-                            .template, .sql => {},
+                            .template, .sql, .function => {},
                         }
                     } else null;
                     return .{ .parent = parent, .sql = true };
@@ -417,14 +506,14 @@ const Reader = struct {
     }
 
     /// A literal as the markup reader takes it (`normalise_line_breaks`);
-    /// the code of `js` as the program has it, which is the table's key.
+    /// the code of `page.run` as the program has it, which is the table's key.
     fn normalise(reader: *Reader, literal: Literal) Error!Literal {
         if (literal.js_code) return literal;
         return normalise_line_breaks(reader.arena, literal);
     }
 
     /// The call whose first argument the node is, when it is one of
-    /// `js` or `signals`: the last call recorded, since a call is
+    /// `page.run` or `page.set`: the last call recorded, since a call is
     /// entered before its arguments and nothing is between them.
     fn call_of(reader: *const Reader, node: ts.Node) ?u32 {
         if (reader.calls.items.len == 0) return null;
@@ -466,7 +555,7 @@ const Reader = struct {
             .end_offset = end - 1,
             .holes = &.{},
             .tagged = false,
-            .js_code = call_index != null and reader.calls.items[call_index.?].name == .js,
+            .js_code = call_index != null and reader.calls.items[call_index.?].name == .run,
             .sql = at.sql,
             .lone = around.lone,
             .specifier = around.specifier,
@@ -493,7 +582,7 @@ const Reader = struct {
             .holes = &.{},
             .tagged = tag == .tagged,
             .raw = tag == .raw,
-            .js_code = call_index != null and reader.calls.items[call_index.?].name == .js,
+            .js_code = call_index != null and reader.calls.items[call_index.?].name == .run,
             .sql = at.sql,
             .lone = around.lone,
             .specifier = false,
@@ -586,9 +675,9 @@ const Reader = struct {
         reader.templates_open -= 1;
     }
 
-    /// A call: one of `js` or `signals` is recorded with the object it
-    /// is given; one that runs SQL opens its frame; one of `value`
-    /// marks the hole it is in.
+    /// A call: one of `page.run` or `page.set` is recorded with the
+    /// object it is given; one that runs SQL opens its frame; one of
+    /// `value` marks the hole it is in.
     fn call(reader: *Reader, node: ts.Node, depth: u32) Error!void {
         const content = reader.content;
         const function = node.child_by_field("function") orelse return;
@@ -614,13 +703,19 @@ const Reader = struct {
             }
             return;
         }
-        if (!std.mem.eql(u8, function.kind(), "identifier")) return;
-        const name = content[function.start()..function.end()];
-        if (std.mem.eql(u8, name, "value")) return reader.value_mark();
-        const call_name: CallName = if (std.mem.eql(u8, name, "js"))
-            .js
-        else if (std.mem.eql(u8, name, "signals"))
-            .signals
+        if (std.mem.eql(u8, function.kind(), "identifier")) {
+            const name = content[function.start()..function.end()];
+            if (std.mem.eql(u8, name, "value")) return reader.value_mark();
+            return;
+        }
+        if (!std.mem.eql(u8, function.kind(), "member_expression")) return;
+        const receiver = function.child_by_field("object") orelse return;
+        const property = function.child_by_field("property") orelse return;
+        if (!text_is(receiver, content, "identifier", page_name)) return;
+        const call_name: CallName = if (text_is(property, content, "property_identifier", "run"))
+            .run
+        else if (text_is(property, content, "property_identifier", "set"))
+            .set
         else
             return;
         try reader.calls.append(reader.arena, .{
@@ -638,7 +733,7 @@ const Reader = struct {
             index -= 1;
             const parent = switch (reader.frames.items[index].what) {
                 .hole => |parent| parent,
-                .template, .sql => continue,
+                .template, .sql, .function => continue,
             };
             // A hole's frame stands on its template's.
             const template = &reader.frames.items[index - 1].what.template;
@@ -651,11 +746,11 @@ const Reader = struct {
 
     fn object_of(reader: *Reader, name: CallName, arguments: ts.Node) Error!Object {
         const given = switch (name) {
-            .js => given: {
+            .run => given: {
                 if (argument(arguments, 2) != null) return .other;
                 break :given argument(arguments, 1) orelse return .none;
             },
-            .signals => argument(arguments, 0) orelse return .other,
+            .set => argument(arguments, 0) orelse return .other,
         };
         if (!std.mem.eql(u8, given.kind(), "object")) return .other;
         var keys: std.ArrayListUnmanaged(Key) = .{};
@@ -713,6 +808,33 @@ fn argument(arguments: ts.Node, index: u32) ?ts.Node {
         seen += 1;
     }
     return null;
+}
+
+/// The kinds of node, in the pinned grammars, that are a function with a
+/// body of its own (`Reader.function_open`).
+const function_kinds = [_][]const u8{
+    "function_declaration",           "function_expression", "function",
+    "generator_function_declaration", "generator_function",  "arrow_function",
+    "method_definition",
+};
+
+/// What a `return` gives, or an arrow's expression is (`ReturnValue`).
+fn return_value(node: ts.Node, content: []const u8) ReturnValue {
+    const kind = node.kind();
+    if (std.mem.eql(u8, kind, "call_expression")) return .call;
+    // The grammar's node for `undefined`, or a name when it reads one.
+    if (std.mem.eql(u8, kind, "undefined")) return .none;
+    if (text_is(node, content, "identifier", "undefined")) return .none;
+    if (std.mem.eql(u8, kind, "unary_expression")) {
+        const operator = node.child_by_field("operator") orelse return .other;
+        if (std.mem.eql(u8, content[operator.start()..operator.end()], "void")) return .none;
+        return .other;
+    }
+    if (std.mem.eql(u8, kind, "parenthesized_expression")) {
+        const inner = argument(node, 0) orelse return .other;
+        return return_value(inner, content);
+    }
+    return .other;
 }
 
 fn text_is(node: ts.Node, content: []const u8, kind: []const u8, text: []const u8) bool {
@@ -988,11 +1110,11 @@ test "client_literals: the arguments of a call that runs SQL" {
     }
 }
 
-test "client_literals: a regular expression, a division, a tagged template, js(code)" {
+test "client_literals: a regular expression, a division, a tagged template, run(code)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const content = "x = a / b / c; y = /'`/g.test(s); z = html`<p>`; js('run()', {});" ++
+    const content = "x = a / b / c; y = /'`/g.test(s); z = html`<p>`; page.run('run()', {});" ++
         " w = String.raw`a\\n${b}`; v = a.String.raw`c`;";
     const literals = try read_test(arena.allocator(), content);
     try testing.expect(literals.failure == null);
@@ -1100,13 +1222,14 @@ test "client_literals: what a hole's expression is" {
     }
 }
 
-test "client_literals: the object js and signals are given" {
+test "client_literals: the object page.run and page.set are given" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const content = "js('a()'); js('b()', { c, d: 1, /* e */ 'f': g(`,`), }); js('h()', i);" ++
-        " js('j()', { ...k }); js('l()', {}, m); signals({ n: /}/, o }); signals(p);" ++
-        " js(q); x.js('r'); js('s()', { t() {} }); js('u()', { [v]: 1 });";
+    const content = "page.run('a()'); page.run('b()', { c, d: 1, /* e */ 'f': g(`,`), });" ++
+        " page.run('h()', i); page.run('j()', { ...k }); page.run('l()', {}, m);" ++
+        " page.set({ n: /}/, o }); page.set(p); page.run(q); x.run('r'); js('r2()');" ++
+        " page.run('s()', { t() {} }); page.run('u()', { [v]: 1 }); page.html('w');";
     const literals = try read_test(arena.allocator(), content);
     try testing.expect(literals.failure == null);
     const calls = literals.calls;
@@ -1122,7 +1245,8 @@ test "client_literals: the object js and signals are given" {
     try testing.expect(calls[2].object == .other);
     try testing.expect(calls[3].object == .other);
     try testing.expect(calls[4].object == .other);
-    try testing.expect(calls[5].name == .signals);
+    try testing.expect(calls[0].name == .run);
+    try testing.expect(calls[5].name == .set);
     try testing.expectEqual(@as(usize, 2), calls[5].object.keys.len);
     try testing.expectEqualStrings("o", calls[5].object.keys[1].name);
     try testing.expect(calls[6].object == .other);
@@ -1130,6 +1254,39 @@ test "client_literals: the object js and signals are given" {
     try testing.expect(calls[8].object == .other);
     try testing.expect(calls[9].object == .other);
     try testing.expectEqual(content[calls[1].open], '(');
+}
+
+test "client_literals: a function's returns, each with the body it is in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const content =
+        \\function a(ctx, page) { if (x) return; return "a"; }
+        \\const b = (ctx, page) => `b`;
+        \\const c = (ctx, page) => page.html("c");
+        \\function d() { const e = rows.map((r) => { return r.f; }); return undefined; }
+        \\function g() { return void h(); return (i()); return /* j */ k; }
+    ;
+    const literals = try read_test(arena.allocator(), content);
+    try testing.expect(literals.failure == null);
+    const returns = literals.returns;
+    const expected = [_]struct { []const u8, ReturnValue, []const u8 }{
+        .{ "return;", .none, " if (x)" },
+        .{ "return \"a\";", .other, " if (x)" },
+        .{ "`b`", .other, "`b`" },
+        .{ "page.html(\"c\")", .call, "page.html" },
+        .{ "return r.f;", .other, " return r.f" },
+        .{ "return undefined;", .none, " const e" },
+        .{ "return void h();", .none, " return void" },
+        .{ "return (i());", .call, " return void" },
+        .{ "return /* j */ k;", .other, " return void" },
+    };
+    try testing.expectEqual(expected.len, returns.len);
+    for (expected, returns) |want, got| {
+        try testing.expectEqualStrings(want[0], content[got.span.start..got.span.end]);
+        try testing.expectEqual(want[1], got.value);
+        try testing.expect(std.mem.startsWith(u8, content[got.function_body..], want[2]));
+    }
 }
 
 test "client_literals: CR LF is LF; types; a JavaScript file" {

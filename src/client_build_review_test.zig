@@ -158,7 +158,7 @@ test "review 1: the parser's refusal names a `{{ }}`, a signals script and a `js
         },
         // A reserved word as a key is a parameter of the code's function.
         .{
-            .source = "export const go = js(\"go(d)\", { default: d });\n",
+            .source = "page.run(\"go(d)\", { default: d });\n",
             .at = "go(d)",
         },
     };

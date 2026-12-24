@@ -77,6 +77,8 @@ const PrimitiveCallIterator = body_checks.PrimitiveCallIterator;
 const primitive_worker = body_checks.primitive_worker;
 const operation_uses_check = body_checks.operation_uses_check;
 const worker_reads_check = body_checks.worker_reads_check;
+const render_page_check = body_checks.render_page_check;
+const render_list_imports_check = body_checks.render_list_imports_check;
 const worker_targets = body_checks.worker_targets;
 const worker_uses_check = body_checks.worker_uses_check;
 const sdk_imports_check = body_checks.sdk_imports_check;
@@ -2177,6 +2179,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         sdk_imports_check(&diagnostics, file_index, file);
         worker_uses_check(&diagnostics, file_index, file, annotations.items);
         operation_uses_check(&diagnostics, file_index, file, annotations.items);
+        render_list_imports_check(&diagnostics, file_index, file, annotations.items);
     }
     for (annotations.items) |ann| {
         if (ann.phase != .execute) continue;
@@ -2217,6 +2220,16 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // find_adapter null is unreachable, as in the SQL validation.
         const adapter = find_adapter(ann.file) orelse unreachable;
         worker_reads_check(&diagnostics, ann, content, adapter.comment_prefix);
+    }
+
+    // --- What a render writes on ---
+    //
+    // A sidecar's render writes its answer on its second parameter,
+    // `page`, the name the build reads its calls by
+    // (`render_page_check`).
+    for (annotations.items) |ann| {
+        if (ann.phase != .render) continue;
+        render_page_check(&diagnostics, ann, files.items[ann.file_index].content);
     }
 
     // --- Synchronous phases ---

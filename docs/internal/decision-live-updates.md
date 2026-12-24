@@ -20,10 +20,10 @@ One line, `// live`, under a route's `// match GET`:
 export function route(req: RouteRequest): RouteResult | null { ... }
 ```
 
-and, in the page the render returns, an element that asks for the same
+and, in the page the render writes, an element that asks for the same
 route with Datastar: `<div id="order" data-init="@get('/orders/<id>')">`
 (`examples/ecommerce-ts/handlers/get_order.ts`). No topics, no
-subscribe or publish call, no keys. The render returns the whole
+subscribe or publish call, no keys. The render writes the whole
 document for a navigation and for the stream alike; Datastar morphs the
 open page into it by id.
 

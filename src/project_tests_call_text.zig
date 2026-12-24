@@ -33,7 +33,7 @@ const replay_expect = project_tests.replay_expect;
 /// (`keep: true`): either status is a refusal.
 const grade_item_source =
     \\import type {
-    \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
+    \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext, Page,
     \\} from "tigerweb-node";
     \\
     \\// [route] .grade_item
@@ -58,14 +58,14 @@ const grade_item_source =
     \\}
     \\
     \\// [render] .grade_item
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  switch (ctx.status) {
     \\    case "passed":
     \\    case "low":
     \\    case "ok":
-    \\      return `<p>grade=${ctx.status}</p>`;
+    \\      page.html(`<p>grade=${ctx.status}</p>`); return;
     \\  }
-    \\  return "";
+    \\  page.html("");
     \\}
     \\
 ;

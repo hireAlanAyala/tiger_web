@@ -34,7 +34,9 @@ const cli_exe = project_tests.cli_exe;
 const zig_exe = project_tests.zig_exe;
 
 const counter_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\import type {
+    \\  RouteRequest, RouteResult, HandleContext, RenderContext, Page,
+    \\} from "tigerweb-node";
     \\
     \\// [route] .show_counter
     \\// match GET /counter
@@ -51,12 +53,12 @@ const counter_source =
     \\}
     \\
     \\// [render] .show_counter
-    \\export function render(_ctx: RenderContext): string {
-    \\  return `<html><head><title>Counter</title></head><body>
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html(`<html><head><title>Counter</title></head><body>
     \\<script type="kissly">sig count = 0;
     \\function more() { count++; }</script>
     \\<button onclick="more()">Clicked {{count}} times</button>
-    \\</body></html>`;
+    \\</body></html>`);
     \\}
     \\
 ;
@@ -170,7 +172,7 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
 
 /// A page whose handler tree-sitter reads as code and a browser refuses.
 const unparsed_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .show_unparsed
     \\// match GET /unparsed
@@ -187,16 +189,16 @@ const unparsed_source =
     \\}
     \\
     \\// [render] .show_unparsed
-    \\export function render(_ctx: RenderContext): string {
-    \\  return `<html><head></head><body><button onclick="/x/a.txt">x</button></body></html>`;
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html(`<html><head></head><body><button onclick="/x/a.txt">x</button></body></html>`);
     \\}
     \\
 ;
 
 const tally_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
-    \\import { esc, html, signals, value } from "tigerweb-node";
+    \\import { esc, value } from "tigerweb-node";
     \\
     \\const hex32 = /^[0-9a-f]{32}$/;
     \\
@@ -217,9 +219,9 @@ const tally_source =
     \\}
     \\
     \\// [render] .show_tally
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const total = Number(ctx.prefetched.tally.total);
-    \\  return `<!DOCTYPE html><html><head><title>Tally</title>
+    \\  page.html(`<!DOCTYPE html><html><head><title>Tally</title>
     \\<link rel="stylesheet" href="/assets/site.css"></head><body>
     \\<script type="kissly">sig total = ${value(total)};
     \\sig state = "idle";
@@ -233,7 +235,7 @@ const tally_source =
     \\<button id="quiet" onclick="/*
     \\export const evil = 1 */ void 0">Quiet</button>
     \\<img id="mark" src="/assets/mark.svg" alt="">
-    \\</body></html>`;
+    \\</body></html>`);
     \\}
     \\
     \\// [route] .add_tally
@@ -259,11 +261,9 @@ const tally_source =
     \\}
     \\
     \\// [render] .add_tally
-    \\export function add_render(ctx: RenderContext) {
-    \\  return [
-    \\    html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`),
-    \\    signals({ total: Number(ctx.prefetched.tally.total) + 1 }),
-    \\  ];
+    \\export function add_render(ctx: RenderContext, page: Page): void {
+    \\  page.html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`);
+    \\  page.set({ total: Number(ctx.prefetched.tally.total) + 1 });
     \\}
     \\
 ;

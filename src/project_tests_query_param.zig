@@ -30,7 +30,7 @@ const ProjectServer = project_tests.ProjectServer;
 /// the build does not follow (two round trips). Their pages are to be
 /// the same byte for byte, whatever the query.
 const echo_query_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .echo_query
@@ -63,12 +63,12 @@ const echo_query_source =
     \\}
     \\
     \\// [render] .echo_query
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const echo = ctx.prefetched.echo as {
     \\    given: string; filled: string; raw: string | null; n: number;
     \\  };
-    \\  return `<p>given=${JSON.stringify(echo.given)} filled=${JSON.stringify(echo.filled)} ` +
-    \\    `raw=${JSON.stringify(echo.raw)} n=${echo.n}</p>`;
+    \\  page.html(`<p>given=${JSON.stringify(echo.given)} filled=${JSON.stringify(echo.filled)} ` +
+    \\    `raw=${JSON.stringify(echo.raw)} n=${echo.n}</p>`);
     \\}
     \\
 ;
@@ -76,7 +76,7 @@ const echo_query_source =
 /// `echo_query` with its values made in a way the build does not
 /// follow: two round trips, the same page.
 const echo_query_twice_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .echo_query_twice
@@ -105,12 +105,12 @@ const echo_query_twice_source =
     \\}
     \\
     \\// [render] .echo_query_twice
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const echo = ctx.prefetched.echo as {
     \\    given: string; filled: string; raw: string | null; n: number;
     \\  };
-    \\  return `<p>given=${JSON.stringify(echo.given)} filled=${JSON.stringify(echo.filled)} ` +
-    \\    `raw=${JSON.stringify(echo.raw)} n=${echo.n}</p>`;
+    \\  page.html(`<p>given=${JSON.stringify(echo.given)} filled=${JSON.stringify(echo.filled)} ` +
+    \\    `raw=${JSON.stringify(echo.raw)} n=${echo.n}</p>`);
     \\}
     \\
 ;

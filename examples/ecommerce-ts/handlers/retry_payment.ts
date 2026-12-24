@@ -1,5 +1,5 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
-import { signals, worker } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
+import { worker } from "tigerweb-node";
 
 // A person's retry of an order's payment: the button on the order's
 // page (get_order.ts) when its payment is `unknown` (the worker failed:
@@ -58,23 +58,30 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 // as markup.
 
 // [render] .retry_payment
-export function render(ctx: RenderContext) {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok":
-      return answer(ctx, "", '<div id="retry-payment">Trying the payment again</div>');
+      answer(ctx, page, "", '<div id="retry-payment">Trying the payment again</div>');
+      return;
     case "not_found":
-      return answer(ctx, "Order not found",
+      answer(ctx, page, "Order not found",
         '<div id="retry-payment" class="error">Order not found</div>');
+      return;
     case "not_retryable":
-      return answer(ctx, "The payment is not one to try again",
+      answer(ctx, page, "The payment is not one to try again",
         '<div id="retry-payment" class="error">The payment is not one to try again</div>');
+      return;
   }
   throw new Error("unreachable: " + ctx.status);
 }
 
 // The page's signal for a call of the page's script; the markup for
-// any other request.
-function answer(ctx: RenderContext, message: string, markup: string) {
-  if (ctx.dispatch === null) return markup;
-  return [signals({ retryMessage: message })];
+// any other request. Given the render's page by its name, `page`, so
+// that the build reads what it writes there.
+function answer(ctx: RenderContext, page: Page, message: string, markup: string): void {
+  if (ctx.dispatch === null) {
+    page.html(markup);
+    return;
+  }
+  page.set({ retryMessage: message });
 }

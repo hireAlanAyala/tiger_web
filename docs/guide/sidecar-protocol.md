@@ -486,11 +486,13 @@ The route section says whether the handler's `route` still has to run.
 [items: ...]                  — item_count × { u8 kind (1 html, 2 js, 3 signals), u32 BE len, len bytes }
 ```
 
-Nothing follows the last item. The items are what `render` returned:
-a string is one html item; a list is its items in order. A `render`
-that returns anything else (an object, undefined, null, a number)
-fails its request, as a promise does: answer `failure`. Never make a
-page of it (`[object Object]`, an empty page). A `render` that is not
+Nothing follows the last item. The items are what `render` wrote on
+`page`, one per call, in the order of the calls (`page.html` an html
+item, `page.run` a js item, `page.set` a signals item). A `render`
+that writes nothing, or that returns a value (a string, a list, an
+object, null, a number), fails its request, as a promise does: answer
+`failure`. Never make a page of it (`[object Object]`, an empty
+page). A `render` that is not
 run (a cron's run, a submitted operation, visitor 0) answers no items.
 
 Each item is valid UTF-8. An html item is markup with no control byte

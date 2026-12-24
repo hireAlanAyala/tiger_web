@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .delete_product
 // match DELETE /products/:id
@@ -25,10 +25,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .delete_product
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return '<div class="product">Deleted</div>';
-    case "not_found": return '<div class="error">Product not found</div>';
+    case "ok": page.html('<div class="product">Deleted</div>'); return;
+    case "not_found": page.html('<div class="error">Product not found</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .create_product
 // match POST /products
@@ -45,10 +45,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .create_product
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "";
-    case "version_conflict": return '<div class="error">Product already exists</div>';
+    case "ok": page.html(""); return;
+    case "version_conflict": page.html('<div class="error">Product already exists</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

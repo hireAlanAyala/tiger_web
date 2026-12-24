@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .add_collection_member
 // match POST /collections/:id/members
@@ -27,10 +27,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .add_collection_member
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Added</div>";
-    case "not_found": return '<div class="error">Collection not found</div>';
+    case "ok": page.html("<div>Added</div>"); return;
+    case "not_found": page.html('<div class="error">Collection not found</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

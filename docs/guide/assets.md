@@ -15,9 +15,9 @@ my-project/
 
 ```ts
 // [render] .show_home
-export function render(ctx) {
-  return `<html><head><link rel="stylesheet" href="/assets/css/site.css"></head>
-<body><img src="/assets/img/logo.png" alt=""></body></html>`;
+export function render(ctx, page) {
+  page.html(`<html><head><link rel="stylesheet" href="/assets/css/site.css"></head>
+<body><img src="/assets/img/logo.png" alt=""></body></html>`);
 }
 ```
 
@@ -114,7 +114,7 @@ refuses each, where it is written:
   `${base}/assets/app.css`. Write each file's path whole and choose
   among the whole paths, as above.
 - **A path in code** (`asset_path_in_code`): in a handler attribute, a
-  `{{ }}`, a `<script>`, or the code of `js()`. Name the file in an
+  `{{ }}`, a `<script>`, or the code of `page.run()`. Name the file in an
   attribute the code reads, or give the code the path as a value.
 - **A path that is part of something else** (`asset_path_left`): a
   string with other text round the path (`"see /assets/a.png"`), a CSS

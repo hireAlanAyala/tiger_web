@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc } from "tigerweb-node";
 
 // [route] .list_items
@@ -20,8 +20,11 @@ export function handle(_ctx: HandleContext): string {
 }
 
 // [render] .list_items
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   const items = ctx.prefetched.items as any[] | null;
-  if (!items || items.length === 0) return "<p>No items yet. POST / to create one.</p>";
-  return "<ul>" + items.map((i: any) => `<li>${esc(i.name)}</li>`).join("") + "</ul>";
+  if (!items || items.length === 0) {
+    page.html("<p>No items yet. POST / to create one.</p>");
+    return;
+  }
+  page.html("<ul>" + items.map((i: any) => `<li>${esc(i.name)}</li>`).join("") + "</ul>");
 }

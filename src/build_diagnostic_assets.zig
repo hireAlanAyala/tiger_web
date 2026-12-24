@@ -93,7 +93,7 @@ pub const texts = .{
         "a path under /assets/ in code",
         "`{name}` is in code, where the build rewrites no path",
         address_why ++ "; the code of a handler attribute, a `{{ }}`, a `<script>` or " ++
-            "`js()` reaches the browser as it is written, and the server serves nothing " ++
+            "`page.run()` reaches the browser as it is written, and the server serves nothing " ++
             "at the plain path",
         "name the file in the markup, in an attribute the code reads " ++
             "(`data-src=\"/assets/...\"` is rewritten), or give the code the path as a " ++

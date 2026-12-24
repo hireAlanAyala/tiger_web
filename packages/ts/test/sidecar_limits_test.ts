@@ -24,7 +24,7 @@ import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
   buildCallFrame, cell_value_max, declarations_max, frame_max, operation_context_size, page_max,
-  ProcessRole, queries_max, ResultFlag, sql_max, writes_max,
+  ItemKind, items_max, ProcessRole, queries_max, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -65,6 +65,8 @@ let rowsSaid: unknown[] = [];
 // What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
 let cronSession: unknown = null;
+// The page `render_kept`'s render kept.
+let keptPage: any = null;
 const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
 const page = (bytes: number) => "x".repeat(bytes);
 const writesThen = (count: number, pageBytes: number) => ({
@@ -72,7 +74,7 @@ const writesThen = (count: number, pageBytes: number) => ({
     for (let i = 0; i < count; i++) db.execute(insert, id, `item ${i}`);
     return "ok";
   },
-  render: () => page(pageBytes),
+  render: (_ctx: any, p: any) => p.html(page(pageBytes)),
 });
 
 // A prefetch query with one text parameter, and the bytes its
@@ -106,7 +108,8 @@ function table<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
 /** A request has all four phases. The ones a case does not reach: a
  *  route that declines, a prefetch that declares nothing, a skipped
  *  handle, an empty page. */
-const requestPhases = { route: () => null, prefetch: () => ({}), handle: null, render: () => "" };
+const requestPhases = { route: () => null, prefetch: () => ({}), handle: null,
+  render: (_ctx: any, p: any) => p.html("") };
 
 /** The worker these tests' submitted operations are named by: a worker
  *  is one function, and has no phases. */
@@ -160,16 +163,16 @@ const handlers: Record<string, any> = {
       for (let i = 0; i < 3; i++) db.execute(insert, `${id}${i}`, "v".repeat(cell_value_max));
       return "ok";
     },
-    render: () => page(100_000),
+    render: (_ctx: any, p: any) => p.html(page(100_000)),
   },
   rows: {
     handle: (ctx: any) => { handleRan = true; handleSaw = ctx.prefetched; return "ok"; },
-    render: () => "rows",
+    render: (_ctx: any, p: any) => p.html("rows"),
   },
   route_body: {
     route: (req: any) => ({ id, data: { s: "x".repeat(Number(req.params.n)) } }),
     handle: () => "ok",
-    render: () => "ok",
+    render: (_ctx: any, p: any) => p.html("ok"),
   },
   prefetch_sql_over: {
     route: () => ({ id, data: {} }),
@@ -214,31 +217,31 @@ const handlers: Record<string, any> = {
       db.execute(insert, id, "late");
       return "ok";
     }),
-    render: () => "page",
+    render: (_ctx: any, p: any) => p.html("page"),
   },
   render_promise: { handle: () => "ok", render: () => Promise.resolve("page") },
   // Phases that reach what they are not given (ambient.ts).
-  ambient_handle: { handle: () => (stampedAt() > 0 ? "ok" : "ok"), render: () => "page" },
+  ambient_handle: { handle: () => (stampedAt() > 0 ? "ok" : "ok"), render: (_ctx: any, p: any) => p.html("page") },
   ambient_caught: {
     handle: (_ctx: any, db: any) => {
       db.execute(insert, id, "caught");
       try { Math.random(); } catch { /* goes on */ }
       return "ok";
     },
-    render: () => "page",
+    render: (_ctx: any, p: any) => p.html("page"),
   },
-  ambient_render: { handle: () => "ok", render: () => String(new Date()) },
+  ambient_render: { handle: () => "ok", render: (_ctx: any, p: any) => p.html(String(new Date())) },
   ambient_route: { route: () => ({ id: crypto.randomUUID(), data: {} }), handle: () => "ok" },
   ambient_prefetch: {
     route: () => ({ id, data: {} }),
     prefetch: () => { performance.now(); return {}; },
     handle: () => "ok",
-    render: () => "page",
+    render: (_ctx: any, p: any) => p.html("page"),
   },
   route_promise: {
     route: () => Promise.resolve({ id, data: {} }),
     handle: () => "ok",
-    render: () => "page",
+    render: (_ctx: any, p: any) => p.html("page"),
   },
   // Every phase writes down the time it was given; the prefetch passes
   // it to a query as it is.
@@ -261,11 +264,11 @@ const handlers: Record<string, any> = {
       randomSeen.handle = ctx.random.id("order");
       return "ok";
     },
-    render: (ctx: any) => {
+    render: (ctx: any, p: any) => {
       timeSeen.render = ctx.now;
       whoSeen.render = [ctx.visitor, ctx.user];
       randomSeen.render = ctx.random.id("order");
-      return "t";
+      p.html("t");
     },
   },
   // A worker: one function, run in a worker process, never here.
@@ -282,7 +285,7 @@ const handlers: Record<string, any> = {
   // A handle that answers whatever session the test sets.
   session_answer: {
     handle: () => sessionReturned,
-    render: () => "s",
+    render: (_ctx: any, p: any) => p.html("s"),
   },
   // A handle of one write, held to the rows the test sets.
   rows_answer: {
@@ -291,7 +294,7 @@ const handlers: Record<string, any> = {
       for (const rows of rowsSaid) write.expectRows(rows);
       return "ok";
     },
-    render: () => "r",
+    render: (_ctx: any, p: any) => p.html("r"),
   },
   // An operation a worker submits that tries to change a session.
   session_submitted: {
@@ -311,14 +314,49 @@ const handlers: Record<string, any> = {
   route_id: {
     route: (req: any) => ({ id: req.params.id, data: {} }),
     handle: () => "ok",
-    render: () => "routed",
+    render: (_ctx: any, p: any) => p.html("routed"),
   },
-  // Renders that return something that is not a page.
+  // Renders that return something: a render writes on page and returns
+  // nothing.
   render_object: { handle: () => "ok", render: () => ({ page: "x" }) },
-  render_undefined: { handle: () => "ok", render: () => undefined },
   render_null: { handle: () => "ok", render: () => null },
   render_number: { handle: () => "ok", render: () => 7 },
-  render_empty: { handle: () => "ok", render: () => "" },
+  render_string: { handle: () => "ok", render: () => "<p>x</p>" },
+  render_list: { handle: () => "ok", render: () => ["<p>x</p>"] },
+  // One that writes and returns: refused all the same.
+  render_both: {
+    handle: () => "ok",
+    render: (_ctx: any, p: any) => { p.html("<p>x</p>"); return "<p>x</p>"; },
+  },
+  // One that writes nothing.
+  render_nothing: { handle: () => "ok", render: () => undefined },
+  // Empty markup is a piece.
+  render_empty: { handle: () => "ok", render: (_ctx: any, p: any) => p.html("") },
+  // One that passes the limit on pieces and catches it: still refused.
+  render_caught: {
+    handle: () => "ok",
+    render: (_ctx: any, p: any) => {
+      try {
+        for (let i = 0; i <= items_max; i++) p.html("<p>x</p>");
+      } catch { /* goes on */ }
+    },
+  },
+  // One that keeps its page: a call after it returned throws, and the
+  // answer is what it wrote while it ran.
+  render_kept: {
+    handle: () => "ok",
+    render: (_ctx: any, p: any) => { keptPage = p; p.html("<p>kept</p>"); },
+  },
+  // The pieces in the order written, whatever their kind.
+  render_order: {
+    handle: () => "ok",
+    render: (_ctx: any, p: any) => {
+      p.set({ a: 1 });
+      p.html("<p id=b>b</p>");
+      p.run("c()");
+      p.html("<p id=d>d</p>");
+    },
+  },
 };
 
 const phases = table<any>(Object.fromEntries(Object.entries(handlers).map(([name, entry]) => [
@@ -697,12 +735,12 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     `flag ${fits.flag}, ${fits.data.length} bytes`);
   const over = failure(await handle("page_over"));
   check("a page one byte over fails the request, with its size and the limit",
-    over.includes(`[render] .page_over: the page is ${page_max + 1} bytes; the most a ` +
-      `response carries is ${page_max}`), over);
+    over.includes(`[render] .page_over: page.html(markup): the page's markup would be ` +
+      `${page_max + 1} bytes; the most a response carries is ${page_max}`), over);
   const withWrite = failure(await handle("page_over_with_write"));
   check("with writes, the request fails all the same (no write is sent)",
-    withWrite.includes(`[render] .page_over_with_write: the page is ${300 * 1024} bytes; ` +
-      `the most a response carries is ${page_max}`), withWrite);
+    withWrite.includes(`[render] .page_over_with_write: page.html(markup): the page's markup ` +
+      `would be ${300 * 1024} bytes; the most a response carries is ${page_max}`), withWrite);
   const afterWrites = failure(await handle("page_after_writes"));
   check("a page under the limit that the writes leave no room for fails the request",
     afterWrites.includes(`[render] .page_after_writes: its items are 100005 bytes, and the ` +
@@ -1000,19 +1038,58 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   }
 }
 
-// --- A render returns the page, a string. Anything else fails the
-// request, as a promise does: nothing is made into text.
+// --- A render writes its answer on page and returns nothing. A value
+// it returns fails the request, as a promise does: nothing is made into
+// text, and what it wrote is not sent.
 {
+  const writes = "a render writes its answer on its second parameter, page, and returns nothing";
   for (const [name, said] of [
-    ["render_object", "object"], ["render_undefined", "undefined"],
-    ["render_null", "null"], ["render_number", "number"],
+    ["render_object", "object"], ["render_null", "null"], ["render_number", "number"],
+    ["render_string", "a string"], ["render_list", "a list"], ["render_both", "a string"],
   ]) {
     const refused = failure(await handle(name));
     check(`a render that returns ${said} fails the request`, refused.includes(
-      `[render] .${name}: render returned ${said}; a render returns the page, a string`), refused);
+      `[render] .${name}: render returned ${said}; ${writes}`), refused);
   }
+  const listed = failure(await handle("render_list"));
+  check("a list is said in the page's words", listed.includes(
+    "html(...), signals(...) and js(...) in a list are page.html(...), page.set(...) and " +
+    "page.run(...)"), listed);
+  const nothing = failure(await handle("render_nothing"));
+  check("a render that writes nothing fails the request", nothing.includes(
+    "[render] .render_nothing: the render wrote nothing on page"), nothing);
   const empty = await handle("render_empty");
-  check("an empty page is a page", empty.flag === ResultFlag.success, failure(empty));
+  check("empty markup is a piece", empty.flag === ResultFlag.success, failure(empty));
+  const caught = failure(await handle("render_caught"));
+  check("a limit the render caught still fails the request", caught.includes(
+    `[render] .render_caught: page.html(markup): piece ${items_max + 1} of the page; a render ` +
+    `writes at most ${items_max} pieces`), caught);
+  const kept = await handle("render_kept");
+  check("a render that keeps its page is answered", kept.flag === ResultFlag.success,
+    failure(kept));
+  let late = "";
+  try {
+    keptPage.html("<p>late</p>");
+  } catch (e: any) {
+    late = String(e?.message);
+  }
+  check("a call on the page after the render returned throws",
+    late.includes("page.html(markup): called after the render returned"), late);
+  const order = await handle("render_order");
+  check("written in order: answered", order.flag === ResultFlag.success, failure(order));
+  // The items are the end of the answer: [count][kind][len:4 BE][bytes]...
+  const pieces: [number, string][] = [
+    [ItemKind.signals, '{"a":1}'], [ItemKind.html, "<p id=b>b</p>"],
+    [ItemKind.js, '{"code":"c()","values":{}}'], [ItemKind.html, "<p id=d>d</p>"],
+  ];
+  const tail: number[] = [pieces.length];
+  for (const [kind, text] of pieces) {
+    const bytes = new TextEncoder().encode(text);
+    tail.push(kind, 0, 0, 0, bytes.length, ...bytes);
+  }
+  const end = Array.from(order.data.subarray(order.data.length - tail.length));
+  check("written in order: the pieces, kinds and bytes, in the order written",
+    end.join() === tail.join(), end);
 }
 
 // --- Who is asking: every phase of a request is given the CALL's
