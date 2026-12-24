@@ -31,6 +31,9 @@
 //      image's load and error before the first fill
 //   S  a `{{ }}` where a browser keeps no text
 //   T  a marker is the build's only where the build wrote it
+//   U  events dispatched at an element before the engine has seen it: a
+//      frame's load as the parser, a handler or an answer inserts it, a
+//      focus at once
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -92,6 +95,8 @@ await preload(`
   window.__shows = [];
   addEventListener('pageshow', (e) => window.__shows.push(e.persisted));
   window.__promises = {};
+  window.__marked = [];
+  for (const type of ['load', 'error', 'focus']) document.addEventListener(type, (e) => { if (e.target instanceof Element && e.target.hasAttribute('data-k-h-' + type)) window.__marked.push(type + ':' + e.target.id) }, true);
 `)
 
 const violations = []
@@ -192,6 +197,7 @@ try {
   if (runs('R')) await sectionR()
   if (runs('S')) await sectionS()
   if (runs('T')) await sectionT()
+  if (runs('U')) await sectionU()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -744,10 +750,12 @@ async function sectionR() {
   control.reset()
   await open('/events')
   const seen = async () => (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
-  // The window's load is not a sign that both images' handlers ran: a
-  // browser may dispatch an image's own load after the window's (Firefox
-  // did once, under a loaded machine). Wait for the three facts checked.
-  await until(`['img-load:', 'img-error:', 'load:'].every((x) => document.getElementById('seen').textContent.includes(x))`, 'the images\' and the window\'s load')
+  // Waited for: the browser's dispatch of the images' load and error (the
+  // page's preload counts them, before the engine) and the window's load.
+  // Once an image's event is dispatched its handler has run, at once or
+  // kept until the first fill, so a missing mark below is the engine's and
+  // a wait that times out is the browser's.
+  await until(`window.__marked.includes('load:ok') && window.__marked.includes('error:bad') && document.getElementById('seen').textContent.includes('load:')`, 'the browser\'s dispatch of the images\' load and error, and the window\'s load')
   check('an image\'s load and another\'s error from before the first fill ran their handlers after it, and <body>\'s load ran for the window\'s, `this` the window',
     await seen(), ['img-error:bad', 'img-load:ok', 'load:true'])
   await js(`window.dispatchEvent(new Event('resize'))`)
@@ -1171,6 +1179,29 @@ async function sectionQ() {
     [await value('q'), await text('#e-q'), (await reports()).filter((r) => r.startsWith('a binding assigned')).length > 0], ['', '', true])
   await js(`document.getElementById('eb').click()`)
   check('... while a handler\'s assignment is drawn as ever', [await value('q'), await text('#e-q')], ['submitted', 'submitted'])
+}
+
+// Every event the browser dispatched at an element carrying a handler for
+// it (the page's preload counts them, in the capture phase, before the
+// engine) runs that handler once, however soon after the element's
+// insertion it came. A frame fires its load inside its insertion, so the
+// engine has had no turn yet: the parser's, a handler's copy's and an
+// answer's swap's.
+async function sectionU() {
+  section = 'U'
+  control.reset()
+  await open('/arrivals')
+  const seen = async () => (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
+  const marked = async () => (await js('window.__marked.slice()')).sort()
+  await until(`window.__marked.includes('load:frame') && kissly.ready`, 'the frame\'s load')
+  check('a frame the parser inserts: its load runs its handler', [await seen(), await marked()], [['load:frame'], ['load:frame']])
+  await js(`document.getElementById('copy').click()`)
+  const copied = await marked()
+  check('a handler copies a frame and a field into the page and focuses the field: the frame\'s load came inside the insertion', copied.includes('load:frame-copy'), true)
+  check('... and each event dispatched at the copies ran its handler', await seen(), copied)
+  await js(`document.getElementById('bring').click()`)
+  await until(`window.__marked.includes('load:frame-brought') && window.__marked.includes('load:image-brought')`, 'the brought frame\'s and image\'s load')
+  check('an answer brings a frame (its load inside the swap) and an image: both handlers ran, after the answer\'s step', await seen(), await marked())
 }
 
 async function sectionI() {

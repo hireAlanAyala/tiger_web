@@ -367,15 +367,17 @@ function windowEventsFind() {
 }
 const windowEvents = windowEventsFind()
 const windowWired = new Set()
-// An image or a frame may load, or fail to, before the first fill, when no
-// handler can run yet (the signals are not read). Its `load` or `error` is
-// kept and its handler run right after the first fill, the event by then
-// past its dispatch (no `currentTarget`). Other events before the first
-// fill run nothing, as before: the page is hidden until then. Bounded: a
-// page with more such events than this before its first fill loses the rest.
-const earlyTypes = new Set(['load', 'error'])
-const earlyMax = 256
-const early = [] // { holder, self, event }
+// An image or a frame may load, or fail to, when no handler can run: before
+// the first fill (the signals are not read), or inside an answer's step (a
+// frame fires its load as the swap inserts it). Its `load` or `error` is
+// kept and its handler run right after the first fill or the step, the
+// event by then past its dispatch (no `currentTarget`). Other events then
+// run nothing: before the first fill the page is hidden, and inside a step
+// the page is half drawn. Bounded: a page with more such events than this
+// before its first fill, or in one step, loses the rest.
+const keptTypes = new Set(['load', 'error'])
+const keptMax = 256
+const kept = [] // { holder, self, event }
 
 function listener(event) {
   const element = event.currentTarget
@@ -399,11 +401,10 @@ function handlerRun(holder, self, event) {
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
-  if (!ready) {
-    if (earlyTypes.has(event.type) && early.length < earlyMax) early.push({ holder, self, event })
+  if (!ready || inStep) {
+    if (keptTypes.has(event.type) && kept.length < keptMax) kept.push({ holder, self, event })
     return
   }
-  if (inStep) return
   const id = markerId.exec(text)
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
@@ -423,8 +424,8 @@ function handlerRun(holder, self, event) {
   else if (result instanceof Promise) result.catch((error) => failed('a handler threw', error))
 }
 
-function earlyRun() {
-  for (const { holder, self, event } of early.splice(0)) {
+function keptRun() {
+  for (const { holder, self, event } of kept.splice(0)) {
     if (dom.isConnected(holder)) handlerRun(holder, self, event)
   }
 }
@@ -432,19 +433,46 @@ function earlyRun() {
 function wire(element) {
   if (!dom.hasAttributes(element)) return
   for (const attribute of dom.attributes(element)) {
-    if (!attribute.name.startsWith(handlerPrefix)) continue
-    const type = attribute.name.slice(handlerPrefix.length)
-    // Only for the events the body names: a listener for `unload` or
-    // `beforeunload` costs a page its place in the back/forward cache.
-    if (element === dom.body(document) && windowEvents.has(type)) {
-      if (!windowWired.has(type)) { windowWired.add(type); addEventListener(type, windowListener) }
-      continue
-    }
-    let types = wired.get(element)
-    if (types === undefined) wired.set(element, (types = new Set()))
-    if (types.has(type)) continue
-    types.add(type)
-    dom.addEventListener(element, type, listener)
+    if (attribute.name.startsWith(handlerPrefix))
+      wireType(element, attribute.name.slice(handlerPrefix.length))
+  }
+}
+
+function wireType(element, type) {
+  // Only for the events the body names: a listener for `unload` or
+  // `beforeunload` costs a page its place in the back/forward cache.
+  if (element === dom.body(document) && windowEvents.has(type)) {
+    if (!windowWired.has(type)) { windowWired.add(type); addEventListener(type, windowListener) }
+    return
+  }
+  let types = wired.get(element)
+  if (types === undefined) wired.set(element, (types = new Set()))
+  if (types.has(type)) return
+  types.add(type)
+  dom.addEventListener(element, type, listener)
+}
+
+// An element is wired when the engine sees it: the MutationObserver's turn
+// after markup is inserted, and the page read again after an answer's
+// markup. That turn can come after the element's first event: a frame fires
+// its load inside its own insertion (the parser's, the swap's, a handler's
+// `append`), a control focused as soon as it is inserted fires its focus in
+// the same task, and nothing in the platform orders an element's events
+// after a microtask. An event dispatched at an element in the document
+// passes the document's capture phase before it reaches the element and
+// each of its ancestors, and the listener of each is read only when the
+// event reaches it (DOM, "inner invoke"). So the engine listens there, from
+// before the page has a body, for every event a handler of the build names,
+// and wires the elements on the event's way that carry a handler for it and
+// are not yet wired. The element's own listener then runs where the
+// browser's handler would: in its target or bubbling phase, in its order.
+// The target as the document sees it: an element in a shadow tree is its
+// host, as the engine binds nothing inside one.
+function arriving(event) {
+  const attribute = handlerPrefix + event.type
+  for (let node = event.target; node !== null && node !== document; node = dom.parentNode(node)) {
+    if (dom.nodeType(node) === Node.ELEMENT_NODE && dom.hasAttribute(node, attribute))
+      wireType(node, event.type)
   }
 }
 
@@ -862,6 +890,7 @@ function received(answer, via, call, stream) {
   liveNotice()
   remember(record.applyMs, performance.now() - started)
   if (development) unmarkedBraces(dom.body(document))
+  keptRun()
   return decision
 }
 
@@ -1464,7 +1493,7 @@ function init() {
     // The document's js and signals items, once the page is filled.
     if (answer !== null) for (const item of answer.items) effectRun(item)
     redraw()
-    earlyRun()
+    keptRun()
     remember(record.applyMs, performance.now() - started)
     dom.style(dom.documentElement(document)).visibility = ''
     if (development) unmarkedBraces(dom.body(document))
@@ -1561,7 +1590,10 @@ if (!second) {
   dom.style(dom.documentElement(document)).visibility = 'hidden'
   if (development)
     dom.addEventListener(document, 'securitypolicyviolation', policyViolation, true)
-  // Handlers on markup the developer's own code adds.
+  for (const type of new Set(Object.values(handlers).map((entry) => entry.e)))
+    dom.addEventListener(document, type, arriving, { capture: true, passive: true })
+  // Handlers on markup the developer's own code adds, wired as soon as the
+  // engine has a turn (and by `arriving` if an event comes first).
   new MutationObserver((mutations) => {
     for (const mutation of mutations) for (const node of mutation.addedNodes) wireTree(node)
   }).observe(document, { childList: true, subtree: true })

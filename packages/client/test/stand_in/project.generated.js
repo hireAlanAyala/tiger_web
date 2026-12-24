@@ -26,6 +26,8 @@ const routes = {
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
   get_events: {"method":"GET","path":"/events","params":[],"live":false,"read":true},
+  get_arrivals: {"method":"GET","path":"/arrivals","params":[],"live":false,"read":true},
+  arrivals_bring: {"method":"GET","path":"/arrivals/bring","params":[],"live":false,"read":true},
   get_table: {"method":"GET","path":"/table","params":[],"live":false,"read":true},
   get_markers: {"method":"GET","path":"/markers","params":["part"],"live":false,"read":true},
   get_trusted: {"method":"GET","path":"/trusted","params":[],"live":false,"read":true},
@@ -109,6 +111,23 @@ $ks.q = 'submitted'
 } },
   32: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
 window.__made = genId(); action.create_thing(window.__made, {})
+} },
+  40: { e: "load", t: "iframe", f: function ($ks, $kf, action, event) {
+$ks.seen += 'load:' + this.id + ' '
+} },
+  41: { e: "focus", t: "input", f: function ($ks, $kf, action, event) {
+$ks.seen += 'focus:' + this.id + ' '
+} },
+  42: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
+const frame = document.getElementById('frame').cloneNode(); frame.id = 'frame-copy'
+const field = document.getElementById('field').cloneNode(); field.id = 'field-copy'
+document.getElementById('place').append(frame, field); field.focus()
+} },
+  43: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
+action.arrivals_bring(null, {})
+} },
+  44: { e: "load", t: "img", f: function ($ks, $kf, action, event) {
+$ks.seen += 'load:' + this.id + ' '
 } },
 }
 const texts = {
