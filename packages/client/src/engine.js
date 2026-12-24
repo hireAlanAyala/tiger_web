@@ -184,6 +184,11 @@ const signalsByName = new Proxy(Object.create(null), {
     if (entry === undefined) {
       report('a signal no script on the page declares (not set)', name); return true
     }
+    // A binding shows signals and sets none: one that did would change
+    // what the bindings drawn before it in the same pass were given.
+    if (redrawing) {
+      report('a binding assigned a signal while the page was drawn (not set)', name); return true
+    }
     if (!Object.is(entry.value, value)) { entry.value = value; if (!inStep) redraw() }
     return true
   },
@@ -250,10 +255,14 @@ const wired = new WeakMap() // element -> the event types listened to
 function listener(event) {
   const element = event.currentTarget
   const text = dom.getAttribute(element, handlerPrefix + event.type)
+  // The element has no handler of this type now (an answer's markup took
+  // it away; the listener stays): the event is the browser's, a form's own
+  // submit too.
+  if (text === null) return
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
-  if (!ready || inStep || text === null) return
+  if (!ready || inStep) return
   const id = markerId.exec(text)
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
@@ -386,7 +395,6 @@ function attributeValue(binding) {
 // A control's value and checked state are its properties, never its
 // attributes: the attribute is the server's, the property the person's.
 function redraw() {
-  if (redrawing) return
   redrawing = true
   try {
     for (const binding of textBindings) {
@@ -543,10 +551,23 @@ function markupApply(parsed, step) {
   morph(old, top, 'outer')
 }
 
+// One signals or js item. Whatever it holds, the items after it are run.
 function effectRun(item) {
+  try { effectApply(item) } catch (error) {
+    failed(`a ${item.kind} item could not be run (the rest is still applied)`, error)
+  }
+}
+
+function effectApply(item) {
   let value
   try { value = JSON.parse(item.text) } catch {
     report(`a ${item.kind} item that is not JSON`, item.text.slice(0, 80)); return
+  }
+  // The server writes an object for either kind; anything else is not its.
+  if (value === null || typeof value !== 'object' || Array.isArray(value) ||
+    (item.kind === 'js' && typeof value.code !== 'string')) {
+    report(`a ${item.kind} item that is not what the server writes (not run)`,
+      item.text.slice(0, 80)); return
   }
   if (item.kind === 'signals') {
     for (const [name, next] of Object.entries(value)) {

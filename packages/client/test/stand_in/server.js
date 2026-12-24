@@ -99,7 +99,7 @@ export function standIn(engineFile) {
       if (route.writes.length > 0) commitsPending.push(route.writes)
       const prefetched = route.prefetch ? { ...handled, ...route.prefetch(args) } : handled
       const items = itemsOf(route.render({ status: 'ok', id: args.id, prefetched }))
-      itemsCheck(items)
+      if (!route.unchecked) itemsCheck(items)
       return { items, failed: false }
     } catch (error) {
       if (!(error instanceof Error)) throw error
@@ -418,6 +418,8 @@ function routesOf(db) {
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
     // The shop under a policy that lets no string become markup.
     route('get_trusted', 'GET', '/trusted', { prefetch: () => ({ inventory: db().inventory }), render: shop.render, policy: policy + "; require-trusted-types-for 'script'" }),
+    route('get_edge', 'GET', '/edge', { prefetch: ({ query }) => ({ assign: query.get('assign') === '1' }), render: edge.renderEdge }),
+    route('edge_answer', 'GET', '/edge/answer', { unchecked: true, prefetch: ({ query }) => ({ which: query.get('which') }), render: edge.renderEdgeAnswer }),
     route('get_clobber', 'GET', '/clobber', { prefetch: clobber, render: edge.renderClobber }),
     route('clobber_swap', 'GET', '/clobber/swap', { prefetch: clobber, render: edge.renderClobberSwap }),
     route('clobber_document', 'GET', '/clobber/document', { prefetch: clobber, render: edge.renderClobberDocument }),

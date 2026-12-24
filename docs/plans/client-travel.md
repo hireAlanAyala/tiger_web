@@ -439,7 +439,12 @@ review's explorer; its bounds are at its end).
    its signals and its script. (A filter typed quickly; one item
    chosen, then another.) Reads only, and by operation, not by id:
    the experiment showed a write's message lost by the first form and
-   a detail pane showing the older choice by the second.
+   a detail pane showing the older choice by the second. The later
+   answer counts whatever it holds: when it is a failure's notice, the
+   earlier call's good answer is still ignored. Left so: the later
+   call is the person's newer wish, and the page says what became of
+   it; showing the older result beside that notice would say two
+   things.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
 
@@ -462,7 +467,9 @@ For one answer, in one uninterrupted step:
 3. Then the `signals` and `js` items, in the list's order. A signal
    no script on the page declares is not set; code the build never
    compiled is not run; a function that throws is reported and the
-   rest is still applied. Development says each.
+   rest is still applied; an item that is not what the server writes
+   (`null`, a list, a `js` with no code) is passed over and the rest
+   is still applied. Development says each.
 4. Then the redraw; then the promise resolves. It resolves for every
    answer the engine finished with, an ignored one included.
 
@@ -527,6 +534,14 @@ step 6 removes it.
    - The reader of events holds at most 131,072 characters of one
      event (the largest buffer the server answers from); past it the
      response is read no further and the call has no reply.
+   - A `{{ }}` or a bound attribute that assigns a signal does not
+     set it, and development says so: a binding drawn earlier in the
+     same pass would show the value from before.
+   - An element whose handler an answer's markup took away is the
+     browser's again: a form's own submit is prevented only while the
+     form has a submit handler.
+   - An event an answer's own `js` dispatches while the answer is
+     applied runs no handler.
    - The engine and the swap read the page only through the
      platform's own getters and methods, taken from the prototypes
      when the engine loads (`src/dom.js`), never through a property of

@@ -26,6 +26,8 @@ export const routes = {
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
   get_trusted: {"method":"GET","path":"/trusted","params":[],"live":false,"read":true},
+  get_edge: {"method":"GET","path":"/edge","params":["assign"],"live":false,"read":true},
+  edge_answer: {"method":"GET","path":"/edge/answer","params":["which"],"live":false,"read":false},
   get_clobber: {"method":"GET","path":"/clobber","params":["shape","root"],"live":false,"read":true},
   clobber_swap: {"method":"GET","path":"/clobber/swap","params":[],"live":false,"read":true},
   clobber_document: {"method":"GET","path":"/clobber/document","params":[],"live":false,"read":true},
@@ -47,6 +49,9 @@ window.__invRuns = (window.__invRuns || []).concat([tag])
 },
   "window.__searchJs = (window.__searchJs || []).concat([q])": function (values) { const { q } = values;
 window.__searchJs = (window.__searchJs || []).concat([q])
+},
+  "document.getElementById(id).click()": function (values) { const { id } = values;
+document.getElementById(id).click()
 },
   "kissly.operation.get_inventory(null, { filter: next })": function (values) { const { next } = values;
 kissly.operation.get_inventory(null, { filter: next })
@@ -81,6 +86,8 @@ export const texts = {
   12: function ($ks, $kf) { return ($ks.body) },
   13: function ($ks, $kf) { return ($ks.sending || $ks.body.length === 0) },
   14: function ($ks, $kf) { return ($ks.noteId) },
+  30: function ($ks, $kf) { return ($ks.q = 'set by a binding') },
+  31: function ($ks, $kf) { return ($ks.extra) },
 }
 export const attrs = {
   0: {"n":"value","p":[0]},
@@ -91,6 +98,9 @@ export const attrs = {
   20: {"n":"class","p":["m-",3]},
 }
 export const scripts = {
+  "extra\n": function ($ks, $kf, operation) {
+return {  }
+},
   "note,draft\n\n": function ($ks, $kf, operation) {
 
 return {  }

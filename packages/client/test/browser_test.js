@@ -24,6 +24,9 @@
 //   O  two live operations, one drawing inside the other's element
 //   P  a stream that is silent, refused again and again, told a wait out
 //      of range, or unreadable: closed, opened again more slowly, and said
+//   Q  small things: a form whose handler an answer took away, a binding
+//      that assigns, items no SDK writes, a script an answer removes, an
+//      answer whose items meet
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -176,6 +179,7 @@ try {
   if (runs('N')) await sectionN()
   if (runs('O')) await sectionO()
   if (runs('P')) await sectionP()
+  if (runs('Q')) await sectionQ()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -945,6 +949,53 @@ async function sectionP() {
   for (const entry of control.held((i) => i.kind === 'first')) control.release(entry)
   await until(`document.querySelector('#kissly-failure [data-kissly-notice]') === null`, 'the notice gone', 5000)
   check('... until an opening brings an event', await notice(), [])
+}
+
+async function sectionQ() {
+  section = 'Q'
+  const answer = async (which) => settle(await start(`kissly.operation.edge_answer(null, { which: '${which}' })`))
+  const value = (name) => js(`kissly.debug.value('${name}') ?? null`)
+  control.reset()
+  await open('/edge')
+  check('the page: its two signals scripts read, nothing reported', [await value('extra'), await text('#extra-text'), await reports()], ['e', 'e', []])
+  // A form's submit.
+  await js(`window.__submits = []; addEventListener('submit', (event) => { window.__submits.push(event.defaultPrevented); event.preventDefault() })`)
+  await js(`document.getElementById('ef-go').click()`)
+  check('a form with a submit handler: the handler runs and the browser\'s own submit does not', [await js('window.__submits'), await value('q')], [[true], 'submitted'])
+  await answer('plain-form')
+  await js(`document.getElementById('ef-go').click()`)
+  check('... and once an answer\'s markup has taken the handler away, the form is the browser\'s: its submit is not prevented', await js('window.__submits'), [true, false])
+  // Items no SDK writes.
+  let r0 = (await reports()).length
+  check('an answer whose js item is `null`, whose signals items are `null` and a list, whose js has no code: each is said and passed over, and the item after them is applied',
+    [await answer('js-null'), await value('message'), (await reports()).slice(r0).map((r) => r.split(':')[0]), await js(`${record}.errors.length`)],
+    ['resolved', 'after them', ['a js item that is not what the server writes (not run)', 'a signals item that is not what the server writes (not run)', 'a signals item that is not what the server writes (not run)', 'a js item that is not what the server writes (not run)'], 0])
+  r0 = (await reports()).length
+  check('a signals item with a value that is an object: that signal is not set and is said; the others are',
+    [await answer('bad-signal'), await value('message'), await value('q'), await text('#e-message'), (await reports()).slice(r0)],
+    ['resolved', 'after them', 'good', 'after them', ['a signal value that is not a boolean, a finite number or a string: message']])
+  // A click made by an answer's own js.
+  check('an event an answer\'s js dispatches while the answer is applied runs no handler: the step is not entered twice',
+    [await answer('click-in-step'), await value('q'), await value('message')], ['resolved', 'good', 'clicked'])
+  await js(`document.getElementById('eb').click()`)
+  check('... the same click after the step runs it', await value('q'), 'submitted')
+  // A signals script an answer removes.
+  r0 = (await reports()).length
+  await answer('drop-script')
+  check('an answer that takes a signals script off the page takes its signals with it', [await value('extra'), await text('#extra-text')], [null, 'no script'])
+  // Items of one answer that meet.
+  r0 = (await reports()).length
+  check('an item for an element an earlier item of the same answer removed: not applied, and said',
+    [await answer('remove-then-target'), await js(`document.getElementById('child')`), (await reports()).slice(r0)],
+    ['resolved', null, ['markup not applied (skip-missing: an earlier item of the answer removed it): child']])
+  check('an item for an element an earlier item of the same answer brought: applied',
+    [await answer('bring-then-target'), await text('#brought'), await text('#child')], ['resolved', 'second', 'old'])
+  // A binding that assigns.
+  await open('/edge?assign=1')
+  check('a {{ }} that assigns a signal: the signal is not set, and development says so',
+    [await value('q'), await text('#e-q'), (await reports()).filter((r) => r.startsWith('a binding assigned')).length > 0], ['', '', true])
+  await js(`document.getElementById('eb').click()`)
+  check('... while a handler\'s assignment is drawn as ever', [await value('q'), await text('#e-q')], ['submitted', 'submitted'])
 }
 
 async function sectionI() {

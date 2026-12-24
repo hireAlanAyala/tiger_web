@@ -1477,10 +1477,15 @@ fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Ste
     explore.setName("client explore");
     explore.has_side_effects = true;
     explore.step.dependOn(&model.step);
+    // The reader of events, its input cut at every place.
+    const wire = b.addSystemCommand(&.{ "node", "packages/client/test/wire_test.js" });
+    wire.setName("client wire");
+    wire.has_side_effects = true;
+    wire.step.dependOn(&explore.step);
     const chromium = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
     chromium.setName("client browser: chromium");
     chromium.has_side_effects = true;
-    chromium.step.dependOn(&explore.step);
+    chromium.step.dependOn(&wire.step);
     const firefox = b.addSystemCommand(&.{
         "node", "packages/client/test/browser_test.js", "--browser=firefox",
     });
