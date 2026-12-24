@@ -76,6 +76,7 @@ comptime {
 
 const App = tiger_web.app;
 const protocol = tiger_web.protocol;
+const vectors = tiger_web.vectors;
 
 test "duplicate insert returns false" {
     var storage = try App.Storage.init(":memory:");
@@ -109,7 +110,7 @@ test "project file: the reference app's handlers are all native" {
     try std.testing.expect(App.prefetch_specs[@intFromEnum(Operation.get_product)] == null);
 }
 
-test "cross-language enum vector — write operation/status mappings" {
+test "cross-language enum vector: the operation and status mappings are the committed ones" {
     // Write operation and status enum mappings as JSON. The TS test reads
     // this file and verifies its OperationValues/StatusValues match.
     var buf: [4096]u8 = undefined;
@@ -148,13 +149,10 @@ test "cross-language enum vector — write operation/status mappings" {
     }) catch unreachable;
     w.writeAll("}}") catch unreachable;
 
-    const file = std.fs.cwd().createFile("packages/vectors/enums.json", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
+    try vectors.check("packages/vectors/enums.json", .text, fbs.getWritten());
 }
 
-test "cross-language registry checksum vector — write the compiled-in registry" {
+test "cross-language registry checksum vector: the compiled-in registry is the committed one" {
     // The entries are the compiled-in Operation enum and the checksum is
     // the value the server expects in READY. The TS tests recompute it
     // from these entries with the sidecar's own function.
@@ -193,9 +191,5 @@ test "cross-language registry checksum vector — write the compiled-in registry
     w.print("  \"checksum_hex\": \"0x{x:0>8}\"\n", .{checksum}) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
-    const path = "packages/vectors/registry_checksum.json";
-    const file = std.fs.cwd().createFile(path, .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
+    try vectors.check("packages/vectors/registry_checksum.json", .text, fbs.getWritten());
 }

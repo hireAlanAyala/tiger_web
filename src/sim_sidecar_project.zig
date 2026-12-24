@@ -371,11 +371,13 @@ const native_handler = struct {
             return .{ .session = native_script.session };
         }
         db.execute(native_insert_sql, .{ @as(u128, native_run), native_insert_name });
+        native_changes += 1;
         for (native_script.update_text_lens) |text_len| {
             db.execute(native_update_sql, .{
                 @as(u128, native_run),
                 @as([]const u8, native_update_text[0..text_len]),
             });
+            native_changes += 1;
         }
         return .{ .session = native_script.session };
     }
@@ -407,3 +409,10 @@ const native_handler = struct {
 /// Runs of the native handle since the process began: the id of the
 /// row each writes.
 pub var native_run: u32 = 0;
+
+/// Rows the native handle's statements changed since the process began,
+/// committed or rolled back: each statement changes its one row (the
+/// insert a new id's, an update that row). What SQLite's
+/// `total_changes()` moved by for them, for a test that accounts for
+/// every change.
+pub var native_changes: u64 = 0;

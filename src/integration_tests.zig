@@ -15,10 +15,12 @@
 //! one happy-path request, exits cleanly).
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const Shell = @import("shell.zig");
+const stdx = @import("stdx");
 const failure_page = @import("framework/failure_page.zig");
 
 const tiger_web: []const u8 = @import("test_options").tiger_web_exe;
@@ -91,6 +93,123 @@ test "start smoke" {
     try std.fs.cwd().access(try shell.fmt("{s}.wal", .{db_file}), .{});
 }
 
+test "start: a process the server starts has none of its descriptors, and dies with it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    // The sidecar's command is a project's code: it is told where the
+    // server's socket and shared memory are (`SOCK`, `SHM`), and is
+    // given no descriptor of the server's: not its database, its log,
+    // its failure record, its listeners, its ring. Every descriptor the
+    // server opens is closed on exec, each where it is opened. Here the
+    // command writes down what it was started with, once.
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    var random_bytes: [4]u8 = undefined;
+    std.crypto.random.bytes(&random_bytes);
+    const suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
+    const db_file = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.db", .{&suffix});
+    const script = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.sh", .{&suffix});
+    const listed = try shell.fmt("./.zig-cache/tmp/tiger-web-int-fds-{s}.txt", .{&suffix});
+    defer {
+        for (&[_][]const u8{ "", "-wal", "-shm", ".wal", ".failures" }) |end| {
+            const path = shell.fmt("{s}{s}", .{ db_file, end }) catch continue;
+            std.fs.cwd().deleteFile(path) catch {};
+        }
+        std.fs.cwd().deleteFile(script) catch {};
+        std.fs.cwd().deleteFile(listed) catch {};
+    }
+    // The shell's descriptors and what each is, listed by a program
+    // it starts (`ls` of the shell's `/proc` entry: the shell listing
+    // itself opens descriptors to do it, and lists those); written
+    // whole, then renamed, so the test never reads half. Then it
+    // stays, as a sidecar does.
+    try std.fs.cwd().writeFile(.{ .sub_path = script, .data = try shell.fmt(
+        \\if [ ! -e {s} ]; then
+        \\  echo "pid $$" > {s}.part
+        \\  ls -l /proc/$$/fd >> {s}.part
+        \\  mv {s}.part {s}
+        \\fi
+        \\exec sleep 600
+        \\
+    , .{ listed, listed, listed, listed, listed }) });
+
+    var port_buffer: [6]u8 = undefined;
+    const spawned = try shell.spawn_server_read_port(
+        &port_buffer,
+        "{tiger_web} start --port=0 --db={db} -- sh {script}",
+        .{ .tiger_web = tiger_web, .db = db_file, .script = script },
+    );
+    var child = spawned.child;
+    // The process started, once it has said who it is: stopped here
+    // whatever the test found, with its group. Before the server is
+    // waited for: a process left alive holds the server's output open.
+    var started: ?std.posix.pid_t = null;
+    defer {
+        if (started) |pid| std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
+        _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+        _ = child.wait() catch {};
+        paths.shared_memory_remove(std.fmt.parseInt(u16, spawned.port, 10) catch unreachable);
+    }
+
+    const text = for (0..500) |_| {
+        if (std.fs.cwd().readFileAlloc(shell.arena.allocator(), listed, 64 * 1024)) |text| {
+            break text;
+        } else |err| switch (err) {
+            error.FileNotFound => std.time.sleep(20 * std.time.ns_per_ms),
+            else => return err,
+        }
+    } else return error.TestUnexpectedResult;
+
+    var count: u32 = 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (stdx.cut_prefix(line, "pid ")) |pid_text| {
+            started = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
+            continue;
+        }
+        // `ls -l`: `... <number> -> <target>`; its `total` line has no
+        // arrow.
+        const entry, const target = stdx.cut(line, " -> ") orelse continue;
+        const number_at = std.mem.lastIndexOfScalar(u8, entry, ' ').? + 1;
+        const number = try std.fmt.parseInt(u32, entry[number_at..], 10);
+        count += 1;
+        // Its input, output and error: the server gives it those.
+        if (number <= 2) continue;
+        // The shell's own: the script it reads, the file it writes.
+        if (std.mem.indexOf(u8, target, "tiger-web-int-fds-") != null and
+            !std.mem.endsWith(u8, target, ".db") and
+            std.mem.indexOf(u8, target, ".db") == null) continue;
+        std.debug.print("the started process was given descriptor {d}: {s}\nall:\n{s}", .{
+            number,
+            target,
+            text,
+        });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(count >= 3);
+
+    // The server is killed, as a server is (it has no shutdown): the
+    // process it started, which never connected to it and so has no
+    // closed socket to notice, is killed by the kernel with it.
+    const pid = started.?;
+    try std.posix.kill(pid, 0);
+    try std.posix.kill(child.id, std.posix.SIG.KILL);
+    for (0..500) |_| {
+        // A process of this test's server only: no other can have the
+        // number while the first is not yet reaped by anyone but init.
+        std.posix.kill(pid, 0) catch |err| switch (err) {
+            error.ProcessNotFound => break,
+            else => return err,
+        };
+        std.time.sleep(10 * std.time.ns_per_ms);
+    } else {
+        std.debug.print("the process the server started ({d}) outlived it\n", .{pid});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "start: a sidecar socket path that is too long is refused, not a crash" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -99,7 +218,7 @@ test "start: a sidecar socket path that is too long is refused, not a crash" {
 
     // What an operator typed, not an invariant of the program: an
     // error that says so. It was an assertion failure.
-    const path = "/tmp/" ++ "a" ** 120 ++ ".sock";
+    const path = "/" ++ "a" ** 120 ++ ".sock";
     const result = try shell.exec_raw(
         "{tiger_web} start --port=0 --db=unused.db --sidecar={path}",
         .{ .tiger_web = tiger_web, .path = path },
@@ -127,29 +246,33 @@ test "start: a sidecar socket that cannot be made stops the server" {
         std.fs.cwd().deleteFile(db_file ++ suffix) catch {};
     };
 
-    const regions_before = try shared_memory_count();
+    // A port of its own, so that the regions looked for are this
+    // server's: counting every server's on the machine made this test
+    // fail when another checkout's tests ran beside it.
+    const port = try port_unused();
+    const port_text = try shell.fmt("{d}", .{port});
+    try std.testing.expectEqual(@as(u32, 0), try paths.shared_memory_count(port));
     const result = try shell.exec_raw(
-        "{tiger_web} start --port=0 --db={db} --sidecar=/no-such-directory/sidecar.sock",
-        .{ .tiger_web = tiger_web, .db = db_file },
+        "{tiger_web} start --port={port} --db={db} --sidecar=/no-such-directory/sidecar.sock",
+        .{ .tiger_web = tiger_web, .port = port_text, .db = db_file },
     );
     try std.testing.expect(result.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "sidecar socket") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
-    try std.testing.expectEqual(regions_before, try shared_memory_count());
+    try std.testing.expectEqual(@as(u32, 0), try paths.shared_memory_count(port));
 }
 
-/// Every server's regions of shared memory on this machine.
-fn shared_memory_count() !u32 {
-    var dir = try std.fs.openDirAbsolute("/dev/shm", .{ .iterate = true });
-    defer dir.close();
+/// A port nothing listens on: the kernel's choice for a listener that is
+/// closed again here.
+fn port_unused() !u16 {
+    const address = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try address.listen(.{});
+    defer listener.deinit();
 
-    var count: u32 = 0;
-    var entries = dir.iterate();
-    while (try entries.next()) |entry| {
-        if (std.mem.startsWith(u8, entry.name, "tiger-")) count += 1;
-    }
-    return count;
+    const port = listener.listen_address.getPort();
+    assert(port > 0);
+    return port;
 }
 
 test "start: a database that is not a file is refused" {

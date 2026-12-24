@@ -395,11 +395,10 @@ const vector_cases = [_]VectorCase{
 };
 
 /// The cross-language vectors (`packages/vectors/answer_vectors.json`):
-/// compared with the committed file on every run, and written only when
-/// asked: `TIGER_WEB_VECTORS_WRITE=1 ./zig/zig build unit-test`, run
-/// from the repository's root. A change to the wire form shows as a
-/// failure here until the file is written again and the engine's reader
-/// and the stand-in pass it (`packages/client/test/vectors_test.js`).
+/// compared with the committed file on every run, written only when
+/// asked (`vectors.zig`). A change to the wire form shows as a failure
+/// here until the file is written again and the engine's reader and the
+/// stand-in pass it (`packages/client/test/vectors_test.js`).
 const vectors_path = "packages/vectors/answer_vectors.json";
 
 test "kissly: the cross-language vectors are the committed ones" {
@@ -407,17 +406,7 @@ test "kissly: the cross-language vectors are the committed ones" {
     const written = try vectors_write(allocator);
     defer allocator.free(written);
 
-    if (std.posix.getenv("TIGER_WEB_VECTORS_WRITE") != null) {
-        const file = try std.fs.cwd().createFile(vectors_path, .{});
-        defer file.close();
-
-        try file.writeAll(written);
-        return;
-    }
-    const committed = try std.fs.cwd().readFileAlloc(allocator, vectors_path, 1024 * 1024);
-    defer allocator.free(committed);
-
-    try std.testing.expectEqualStrings(committed, written);
+    try @import("vectors.zig").check(vectors_path, .text, written);
 }
 
 fn vectors_write(allocator: std.mem.Allocator) ![]u8 {

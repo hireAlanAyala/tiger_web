@@ -78,6 +78,7 @@
 //! client has it.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -89,7 +90,7 @@ const auth = @import("framework/auth.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
 const revocations = @import("framework/revocations.zig");
-const App = @import("app.zig");
+pub const App = @import("app.zig");
 const sim_io = @import("sim_io.zig");
 const failure_page = @import("framework/failure_page.zig");
 const FailureOutcome = failure_page.Outcome;
@@ -946,7 +947,7 @@ pub const StreamPlan = struct {
 };
 
 /// The request in flight, and what its response must be.
-const Request = struct {
+pub const Request = struct {
     active: bool = false,
     kind: RequestKind = undefined,
     /// The client it is sent on: the HTTP client, or a stream client
@@ -1124,6 +1125,12 @@ const Stats = struct {
     /// Batches of requests written at once, and their responses read.
     pipelines: u64 = 0,
     pipelined: u64 = 0,
+    /// Those responses by the client its request's headers made it,
+    /// and the batches an answer that closes its connection cut short.
+    pipelined_page: u64 = 0,
+    pipelined_datastar: u64 = 0,
+    pipelined_engine: u64 = 0,
+    pipelines_cut: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
@@ -1196,19 +1203,23 @@ const Park = struct {
 /// each answered in turn: the page each must be given.
 pub const pipeline_max = 4;
 const PipelineEntry = struct {
-    native: bool,
-    /// Its CALL was answered with `page`.
-    answered: bool = false,
-    page: [64]u8 = undefined,
-    page_len: u8 = 0,
+    /// What its headers decide (`request_modelled`), as a request sent
+    /// alone is modelled; then what its CALL carried, and the answer
+    /// its CALL was given (`expect` is `.page`).
+    request: Request,
+    /// The list its CALL was answered with: one html item.
+    list: [pipeline_list_max]u8 = undefined,
+    list_len: u8 = 0,
 };
+
+pub const pipeline_list_max = 1 + protocol.item_header_size + 64;
 
 pub const Pipeline = struct {
     active: bool = false,
     entries: [pipeline_max]PipelineEntry = undefined,
     count: u8 = 0,
-    /// The CALLs answered, in the order the requests were written.
-    calls: u8 = 0,
+    /// The responses read, in the order the requests were written.
+    read: u8 = 0,
 };
 
 pub const Env = struct {
@@ -1269,7 +1280,7 @@ pub const Env = struct {
     post_next: u32,
     stats: Stats,
 
-    dir_buf: [128]u8,
+    dir_buf: [paths.path_max]u8,
     dir_len: usize,
     wal_path_buf: [160]u8,
 };
@@ -1351,7 +1362,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "streams_ended_failing={d} streams_ended_lifetime={d} heartbeats={d} " ++
         "stream_notices={d} http_1_0={d} cross_site={d} invalid={d} native={d} " ++
         "parked={d} large_exhausted={d} pipelines={d} pipelined={d} " ++
-        "documents_closed={d} documents_kept={d} polls={d}", .{
+        "documents_closed={d} documents_kept={d} polls={d} pipelined_page={d} " ++
+        "pipelined_datastar={d} pipelined_engine={d} pipelines_cut={d}", .{
         env.stats.rerenders_sent,
         env.stats.rerenders_unchanged,
         env.stats.rerenders_failed,
@@ -1375,6 +1387,10 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.documents_closed,
         env.stats.documents_kept,
         env.stats.polls,
+        env.stats.pipelined_page,
+        env.stats.pipelined_datastar,
+        env.stats.pipelined_engine,
+        env.stats.pipelines_cut,
     });
     assert(env.stats.results >= events_max);
     if (events_max >= 10_000) {
@@ -1407,6 +1423,13 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.invalid > 0);
         assert(env.stats.parked > 0);
         assert(env.stats.pipelined > 0);
+        // Written together, every client, and a batch cut short by an
+        // answer that closes its connection.
+        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
+            assert(env.stats.pipelined_page > 0);
+        }
+        assert(env.stats.pipelined_datastar + env.stats.pipelined_engine > 0);
+        assert(env.stats.pipelines_cut > 0);
     }
     if (events_max >= 500) {
         // The run reached both halves of the property.
@@ -1526,10 +1549,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.parks = @splat(.{});
     env.pipeline = .{};
 
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_sidecar_answer_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = paths.temporary_seeded(&env.dir_buf, "sidecar_answer_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
@@ -1887,6 +1907,26 @@ pub fn request_poll(env: *Env) void {
     request_end(env);
 }
 
+/// What a request's headers and version decide, whatever its route and
+/// however it is sent, alone or written with others (`pipeline_run`):
+/// which client it is, the order of dispatch it states, whether it asks
+/// its connection closed, and the answers given before any CALL (the
+/// Zig handler's, which has none; a call of another build, or of none,
+/// told so whatever else it says).
+pub fn request_modelled(headers: Headers, http_1_0: bool, native: bool) Request {
+    var request: Request = .{
+        .form = client_model(headers),
+        .dispatch = dispatch_model(headers),
+        .http_1_0 = http_1_0,
+        .native = native,
+        .close_asked = close_asked_model(headers, http_1_0),
+        .polls = http_1_0 and headers.kissly != null and headers.stream,
+    };
+    if (native) request.expect = .native;
+    if (headers.kissly != null and headers.build != .right) request.expect = .out_of_date;
+    return request;
+}
+
 /// Start a request: drawn, or the stream request `plan` names. Besides
 /// its kind and its headers, at rates no seed's weights change: HTTP/1.0,
 /// the operation with a Zig handler, a write's headers of another site
@@ -1899,34 +1939,22 @@ fn request_start(env: *Env, plan: ?StreamPlan) void {
         prng.enum_weighted(RequestKind, env.weights.request);
     const headers = if (plan) |planned| headers_planned(planned) else headers_draw(env);
     const form = client_model(headers);
-    env.request = .{
-        .active = true,
-        .kind = kind,
-        .form = form,
-        .dispatch = dispatch_model(headers),
-        .client = if (plan) |planned| planned.client else http_client,
-        .plan = plan,
-        .valid_only = plan != null and prng.chance(PRNG.ratio(3, 4)),
-        .http_1_0 = plan == null and prng.chance(PRNG.ratio(1, 24)),
-        .native = plan == null and prng.chance(PRNG.ratio(1, 24)),
-    };
+    const valid_only = plan != null and prng.chance(PRNG.ratio(3, 4));
+    const http_1_0 = plan == null and prng.chance(PRNG.ratio(1, 24));
+    const native = plan == null and prng.chance(PRNG.ratio(1, 24));
+    env.request = request_modelled(headers, http_1_0, native);
     const request = &env.request;
-    request.close_asked = close_asked_model(headers, request.http_1_0);
-    request.polls = request.http_1_0 and headers.kissly != null and headers.stream;
+    request.active = true;
+    request.kind = kind;
+    request.client = if (plan) |planned| planned.client else http_client;
+    request.plan = plan;
+    request.valid_only = valid_only;
     const malformed = plan == null and prng.chance(PRNG.ratio(1, 40));
     const write = request.native or kind == .one_trip_mutation or kind == .two_trip;
     const site = site_draw(prng, write);
     // In the order the server reads them: the request (`.invalid`), the
     // write's site, the build, the route.
-    if (request.native) {
-        request.expect = .native;
-        request.native_room_none = dispatch_room(env) == 0;
-    }
-    if (headers.kissly != null and headers.build != .right) {
-        // A call of another build, or of none: told so before any CALL,
-        // whatever else it says.
-        request.expect = .out_of_date;
-    }
+    if (request.native) request.native_room_none = dispatch_room(env) == 0;
     if (write and site == .cross) request.expect = .cross_site;
     if (malformed) request.expect = .invalid;
     request.stream = !request.native and !request.http_1_0 and !malformed and
@@ -1998,19 +2026,38 @@ fn request_write(
         client_connect_index(env, request.client);
     }
     assert(client.recv_len == 0);
-    var buf: [2048]u8 = undefined;
+    var buf: [request_bytes_max]u8 = undefined;
     var stream = std.io.fixedBufferStream(&buf);
-    const writer = stream.writer();
-    const version = if (request.http_1_0) "HTTP/1.0" else "HTTP/1.1";
-    writer.print("{s} {s} {s}\r\n", .{ method, path, version }) catch unreachable;
     var cookie_buf: [512]u8 = undefined;
     const cookie_len = sim_io.write_cookie_header(env.io.cookie, &cookie_buf);
-    writer.writeAll(cookie_buf[0..cookie_len]) catch unreachable;
+    const cookie = cookie_buf[0..cookie_len];
+    request_bytes_write(stream.writer(), method, path, request.http_1_0, cookie, parts, body);
+    env.io.inject_bytes(request.client, stream.getWritten());
+}
+
+/// The most bytes one request of this fuzzer is.
+pub const request_bytes_max = 2048;
+
+/// One request's bytes, the one place they are written, for a request
+/// sent alone and for each of those written together: the request line,
+/// the cookie's header (or none), the headers, a body's length and the
+/// body.
+pub fn request_bytes_write(
+    writer: anytype,
+    method: []const u8,
+    path: []const u8,
+    http_1_0: bool,
+    cookie: []const u8,
+    parts: []const []const u8,
+    body: ?[]const u8,
+) void {
+    const version = if (http_1_0) "HTTP/1.0" else "HTTP/1.1";
+    writer.print("{s} {s} {s}\r\n", .{ method, path, version }) catch unreachable;
+    writer.writeAll(cookie) catch unreachable;
     for (parts) |part| writer.writeAll(part) catch unreachable;
     if (body) |bytes| writer.print("Content-Length: {d}\r\n", .{bytes.len}) catch unreachable;
     writer.writeAll("\r\n") catch unreachable;
     if (body) |bytes| writer.writeAll(bytes) catch unreachable;
-    env.io.inject_bytes(request.client, stream.getWritten());
 }
 
 /// What a request says of the site it comes from: nothing, its own
@@ -2104,7 +2151,7 @@ comptime {
 /// Each header drawn on its own: Datastar's; the engine's request, with
 /// a random page and an order that may be 0; the build, right, wrong or
 /// absent; `Kissly-Stream`.
-fn headers_draw(env: *Env) Headers {
+pub fn headers_draw(env: *Env) Headers {
     const prng = &env.prng;
     const weights = &env.weights;
     // At a rate no seed's weights change: the engine's call, half of
@@ -2139,7 +2186,7 @@ fn headers_draw(env: *Env) Headers {
 
 /// The headers as a client sends them. A wrong build is another value,
 /// or the server's in capitals (no build of that shape).
-fn headers_write(headers: Headers, buf: *[256]u8) []const u8 {
+pub fn headers_write(headers: Headers, buf: *[256]u8) []const u8 {
     var stream = std.io.fixedBufferStream(buf);
     const writer = stream.writer();
     if (headers.datastar) writer.writeAll("Datastar-Request: true\r\n") catch unreachable;
@@ -3173,22 +3220,29 @@ const Snapshot = struct {
     /// appended. That request waits for the mutation turn, or behind
     /// another request of its connection, and runs in the poll that
     /// frees it, whatever RESULT that took. Its dispatches are taken
-    /// out of `pending`; its changes are not known here, so `changes`
-    /// is compared only when it is 0.
+    /// out of `pending`.
     native: u8 = 0,
-    /// The runs of the Zig handle so far (`native_run`): one that ran in
-    /// a poll changes rows, committed or not (a dispatch refused for
-    /// room rolls its row back, and `total_changes()` keeps it).
-    native_runs: u32 = 0,
+    /// The rows the Zig handle's statements changed so far, counted by
+    /// the handle (`native_changes`), committed or not: a dispatch
+    /// refused for room rolls its row back, and `total_changes()` keeps
+    /// it.
+    native_changes: u64 = 0,
+    /// After a poll: those of `native` that dispatched.
+    native_marked: u8 = 0,
     /// After a poll: the entries 5 it appended (how runs ended; they
     /// resolve nothing).
     run_ended: u8 = 0,
 };
 
-/// The poll changed nothing the server counts in `total_changes()`, or
-/// a request of the operation with a Zig handler ran in it.
-fn changes_same(before: Snapshot, after: Snapshot) bool {
-    return after.native_runs != before.native_runs or after.changes == before.changes;
+/// What the poll changed, as `total_changes()` counts, beside what the
+/// Zig handler's requests changed in it (their statements' rows and
+/// their commits' marker): exact, whatever ran.
+fn changes_delta(before: Snapshot, after: Snapshot) i64 {
+    assert(after.native_changes >= before.native_changes);
+    const native: i64 = @intCast(after.native_changes - before.native_changes);
+    // A transaction that dispatches moves the log's marker: one row
+    // more, for each of the Zig handler's that committed.
+    return after.changes - before.changes - native - after.native_marked;
 }
 
 const Count = struct { n: i64 };
@@ -3202,7 +3256,7 @@ pub fn snapshot(env: *Env) Snapshot {
         .rows = rows,
         .wal_size = @intCast(stat.size),
         .pending = env.server.pending_index.len,
-        .native_runs = @import("project").native_run,
+        .native_changes = @import("project").native_changes,
     };
 }
 
@@ -3231,6 +3285,7 @@ pub fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
             assert(after.pending >= header.dispatch_count);
             after.pending -= header.dispatch_count;
             after.native += 1;
+            if (header.dispatch_count > 0) after.native_marked += 1;
         } else if (header.entry_flags == .run_named_none) {
             assert(header.write_count == 0);
             assert(header.dispatch_count == 0);
@@ -3389,7 +3444,7 @@ fn route_checked(
     entry: ?[]const u8,
 ) void {
     assert(entry == null);
-    assert(changes_same(before, after));
+    assert(changes_delta(before, after) == 0);
     assert(after.pending == before.pending);
     const record = answered.route.?;
     switch (answered.verdict) {
@@ -3507,10 +3562,7 @@ fn handle_checked(
                 entry_account(answered, data, bytes);
             }
             env.request.either_rows_delta = after.rows - before.rows;
-            // Unknown with a Zig handler's request run in the same poll:
-            // taken as none, so nothing is concluded from it.
-            env.request.either_changes_delta =
-                if (after.native_runs != before.native_runs) 0 else after.changes - before.changes;
+            env.request.either_changes_delta = changes_delta(before, after);
             assert(after.pending >= before.pending);
             request_expect(env, .either_handle);
         },
@@ -3519,7 +3571,7 @@ fn handle_checked(
 
 pub fn nothing_changed(before: Snapshot, after: Snapshot, entry: ?[]const u8) void {
     assert(entry == null);
-    assert(changes_same(before, after));
+    assert(changes_delta(before, after) == 0);
     assert(after.rows == before.rows);
     assert(after.pending == before.pending);
 }
@@ -3783,7 +3835,7 @@ fn response_check(env: *Env, response_sent: SimIO.HttpResponse) void {
 /// request asked the connection closed; every other answer closes it.
 /// It says one of the two, never both, and `request_end` holds the
 /// server to it: closed once the response is sent, or left open.
-fn connection_check(env: *Env, response: SimIO.HttpResponse) void {
+pub fn connection_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
     const head = response_head(env);
     const says_close = std.mem.indexOf(u8, head, "\r\nConnection: close\r\n") != null;
@@ -3810,7 +3862,7 @@ fn connection_check(env: *Env, response: SimIO.HttpResponse) void {
 /// The operation with a Zig handler, which makes no CALL: its page, as
 /// its one html item in the request's form (a call's is the engine's
 /// event); or, when its dispatch found no room, the failure page.
-fn native_check(env: *Env, response: SimIO.HttpResponse) void {
+pub fn native_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
     assert(request.context == null);
     assert(response.status_code == 200);
@@ -3923,7 +3975,7 @@ fn answer_session(answer: []const u8) App.SessionAction {
 /// the request is: a whole document, one event for Datastar, or the
 /// engine's notice for a call (`failure_page.write_engine`), whatever
 /// page its operation is.
-fn failure_check(
+pub fn failure_check(
     env: *const Env,
     response: SimIO.HttpResponse,
     outcome: FailureOutcome,

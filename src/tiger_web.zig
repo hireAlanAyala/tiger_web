@@ -29,6 +29,7 @@ pub const http_response = @import("framework/http_response.zig");
 pub const message = @import("framework/message.zig");
 pub const parse = @import("framework/parse.zig");
 pub const protocol = @import("framework/protocol.zig");
+pub const vectors = @import("framework/vectors.zig");
 // A project's load generator tells the framework's failure page from a
 // handler's page by it (`examples/ecommerce-zig/benchmark_load.zig`).
 pub const failure_page = @import("framework/failure_page.zig");

@@ -18,6 +18,7 @@ const checksum = @import("framework/checksum.zig").checksum;
 const SimIO = sim_io.SimIO;
 
 const answer_fuzz = @import("sidecar_answer_fuzz.zig");
+const App = answer_fuzz.App;
 const Call = answer_fuzz.Call;
 const Encoder = answer_fuzz.Encoder;
 const EndReason = answer_fuzz.EndReason;
@@ -26,7 +27,6 @@ const HandleRenderSeen = answer_fuzz.HandleRenderSeen;
 const Headers = answer_fuzz.Headers;
 const ModelItem = answer_fuzz.ModelItem;
 const ModelOut = answer_fuzz.ModelOut;
-const Pipeline = answer_fuzz.Pipeline;
 const RequestForm = answer_fuzz.RequestForm;
 const StreamClient = answer_fuzz.StreamClient;
 const StreamPlan = answer_fuzz.StreamPlan;
@@ -894,10 +894,15 @@ pub fn parks_release_all(env: *Env) void {
 // Requests written together on one connection.
 // =====================================================================
 
-/// Two to four keep-alive requests in one write on the HTTP client (in
-/// one read of the server's, now and then): `list_collections`, whose
-/// CALL is answered with a page of its own, or the operation with a Zig
-/// handler. Each is answered, in the order written.
+/// Two to four requests in one write on the HTTP client (in one read
+/// of the server's, now and then): `list_collections`, whose CALL is
+/// answered with a page of its own, or the operation with a Zig
+/// handler. Each draws its headers as a request sent alone does
+/// (`headers_draw`) and is written by the same writer, so each is any
+/// client, of any build, and may ask its connection closed. Each is
+/// answered, in the order written, in the form its headers ask, until
+/// an answer that closes the connection: the requests after that one
+/// are not answered, and not run.
 pub fn pipeline_run(env: *Env) void {
     assert(!env.request.active);
     const prng = &env.prng;
@@ -907,26 +912,36 @@ pub fn pipeline_run(env: *Env) void {
     // submitted runs answered meanwhile take room, and completions give
     // it back.
     var room = dispatch_room(env);
-    var buf: [pipeline_max * 128]u8 = undefined;
+    var buf: [pipeline_max * answer_fuzz.request_bytes_max]u8 = undefined;
     var stream = std.io.fixedBufferStream(&buf);
-    const writer = stream.writer();
     for (pipeline.entries[0..pipeline.count]) |*entry| {
-        entry.* = .{ .native = prng.chance(PRNG.ratio(1, 4)) };
-        if (entry.native) {
-            writer.print("POST /orders/{x:0>32}/cancel HTTP/1.1\r\nContent-Length: 0\r\n\r\n", .{
-                prng.int(u128) | 1,
-            }) catch unreachable;
-        } else {
-            writer.writeAll("GET /collections HTTP/1.1\r\n\r\n") catch unreachable;
-        }
+        const native = prng.chance(PRNG.ratio(1, 4));
+        const headers = answer_fuzz.headers_draw(env);
+        entry.* = .{ .request = answer_fuzz.request_modelled(headers, false, native) };
+        var headers_buf: [256]u8 = undefined;
+        const parts = [_][]const u8{answer_fuzz.headers_write(headers, &headers_buf)};
+        var path_buf: [64]u8 = undefined;
+        const path = if (native)
+            std.fmt.bufPrint(&path_buf, "/orders/{x:0>32}/cancel", .{prng.int(u128) | 1}) catch
+                unreachable
+        else
+            "/collections";
+        answer_fuzz.request_bytes_write(
+            stream.writer(),
+            if (native) "POST" else "GET",
+            path,
+            false,
+            "",
+            &parts,
+            if (native) "" else null,
+        );
     }
     const client = &env.io.clients[http_client];
     assert(client.recv_len == 0);
     assert(!client.server_closed);
     env.io.recv_whole = prng.boolean();
     env.io.inject_bytes(http_client, stream.getWritten());
-    var read: u8 = 0;
-    var failed_last = false;
+    var closes = false;
     for (0..@as(u32, pipeline.count) * request_ticks_max) |_| {
         tick(env);
         sidecar_ensure(env);
@@ -937,54 +952,90 @@ pub fn pipeline_run(env: *Env) void {
         worker_answer_maybe(env);
         room = @min(room, dispatch_room(env));
         streams_poll(env);
-        while (read < pipeline.count) {
-            const response = env.io.read_response(http_client) orelse break;
-            failed_last = pipeline_response_check(pipeline, read, response, room);
-            env.io.clear_response(http_client);
-            read += 1;
+        while (pipeline.read < pipeline.count and !closes) {
+            // A response that says its connection closes ends at the
+            // close: everything the server sent after its head is its
+            // body, so a byte of a later request's answer fails it.
+            const bytes = client.recv_buf[0..client.recv_len];
+            const head_end = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse break;
+            const says_close =
+                std.mem.indexOf(u8, bytes[0..head_end], "\r\nConnection: close") != null;
+            if (says_close and !client.server_closed) break;
+            const response = if (says_close)
+                env.io.read_close_response(http_client).?
+            else
+                env.io.read_response(http_client) orelse break;
+            closes = pipeline_response_check(env, pipeline.read, response, room);
+            assert(closes == says_close);
+            if (closes) client.recv_len = 0 else env.io.clear_response(http_client);
+            pipeline.read += 1;
         }
-        if (read == pipeline.count or client.server_closed) break;
+        if (pipeline.read == pipeline.count or closes) break;
     } else @panic("sidecar answer fuzz: requests written together were not all answered");
     env.io.recv_whole = false;
-    pipeline.active = false;
-    // Closed only after a failure: the rest is not answered.
-    if (read < pipeline.count) {
+    if (closes) {
+        // The answer said its connection closes: the server closes it,
+        // and the requests written after it are never run or answered.
         assert(client.server_closed);
-        assert(failed_last);
-    }
-    env.stats.pipelines += 1;
-    env.stats.pipelined += read;
-    if (client.server_closed) {
-        client.recv_len = 0;
+        assert(client.recv_len == 0);
+        for (pipeline.entries[pipeline.read..pipeline.count]) |*entry| {
+            assert(entry.request.context == null);
+        }
+        if (pipeline.read < pipeline.count) env.stats.pipelines_cut += 1;
         client_close_wait(env, http_client);
         client_connect(env);
+    } else {
+        // Every one a document its request let the connection keep.
+        assert(pipeline.read == pipeline.count);
+        assert(!client.server_closed);
+        assert(client_connection(env, http_client).?.state == .receiving);
     }
+    pipeline.active = false;
+    env.stats.pipelines += 1;
+    env.stats.pipelined += pipeline.read;
     assert(client.recv_len == 0);
 }
 
-/// The CALL of the next request written together that has one: answered
-/// with a page that names it.
+/// The CALL of the request written together that is next to have one:
+/// the first not yet answered whose headers leave it one (not the Zig
+/// handler's, not a call of another build). It carries the order of
+/// dispatch that request stated, and a new visitor (no cookie was
+/// sent). Answered with a page that names it.
 pub fn pipeline_answer(env: *Env, call: Call) void {
     const pipeline = &env.pipeline;
     assert(call.kind == .handle_render);
     const seen = HandleRenderSeen.parse(call.args);
-    assert(answer_form_of(.page, @enumFromInt(seen.operation), false) == .page);
+    const operation: App.Operation = @enumFromInt(seen.operation);
+    assert(answer_form_of(.page, operation, false) == .page);
     const index = for (pipeline.entries[0..pipeline.count], 0..) |*entry, index| {
-        if (!entry.native and !entry.answered) break index;
+        if (entry.request.expect == .pending) break index;
     } else @panic("sidecar answer fuzz: a CALL of requests written together, past them");
+    // One request of a connection at a time, in the order written.
+    assert(index >= pipeline.read);
     const entry = &pipeline.entries[index];
+    const request = &entry.request;
+    assert(request.context == null);
+    assert(std.meta.eql(call.context.dispatch, request.dispatch));
+    assert(call.context.visitor != 0);
+    assert(call.context.user == 0);
+    request.context = call.context;
+    request.answer_form = answer_form_of(request.form, operation, false);
+    request.live = false;
     env.stats.results += 1;
-    const page = std.fmt.bufPrint(&entry.page, "<p>written together {d} {x}</p>", .{
+    var page_buf: [64]u8 = undefined;
+    const page = std.fmt.bufPrint(&page_buf, "<p>written together {d} {x}</p>", .{
         index,
         env.prng.int(u64),
     }) catch unreachable;
-    entry.page_len = @intCast(page.len);
+    var list: Encoder = .{ .buf = &entry.list };
+    list.int(u8, 1);
+    list.int(u8, @intFromEnum(protocol.ItemKind.html));
+    list.int(u32, @intCast(page.len));
+    list.bytes(page);
+    entry.list_len = @intCast(list.len);
     var encoder: Encoder = .{ .buf = env.stream_answer };
     answer_head_write(&encoder);
-    encoder.int(u8, 1);
-    encoder.int(u8, @intFromEnum(protocol.ItemKind.html));
-    encoder.int(u32, @intCast(page.len));
-    encoder.bytes(page);
+    encoder.bytes(entry.list[0..entry.list_len]);
     // Taken, and nothing to check of the database after it: the next
     // request written together may run in the same poll (a Zig handler's
     // write) once this one's slot is free.
@@ -992,29 +1043,59 @@ pub fn pipeline_answer(env: *Env, call: Call) void {
     result_write(env, call, flag, env.stream_answer[0..encoder.len]);
     env.server.poll();
     assert(!kills_take(env));
-    entry.answered = true;
+    request.expect = .page;
 }
 
-/// The response to the `index`th request written together: its page, or
-/// a failure when its CALL never came (its process went) or, for the
-/// operation with a Zig handler, the dispatches outran the room. True
-/// for a failure.
+/// The response to the `index`th request written together, held to
+/// what a request sent alone is held to, by the same checks: what it
+/// says of its connection, its cookie, and its answer in the form its
+/// headers ask (the page of its CALL's answer or of the Zig handler,
+/// the engine's notice to a call of another build), or a failure when
+/// its CALL never came (its process went) or, for the operation with a
+/// Zig handler, the dispatches outran the room. True when the answer
+/// closes the connection.
 pub fn pipeline_response_check(
-    pipeline: *const Pipeline,
+    env: *Env,
     index: u8,
     response: SimIO.HttpResponse,
     room: u8,
 ) bool {
+    const pipeline = &env.pipeline;
     const entry = &pipeline.entries[index];
+    // The checks read the request in flight: this one, while they run.
+    const request_kept = env.request;
+    defer env.request = request_kept;
+
+    env.request = entry.request;
+    const request = &env.request;
     assert(response.status_code == 200);
-    if (response.failure()) |outcome| {
-        assert(outcome != .saved_not_shown);
-        if (entry.native) assert(room < pipeline.count) else assert(!entry.answered);
-        return true;
+    answer_fuzz.connection_check(env, response);
+    cookie_check(env, response, .none);
+    if (response.failure()) |outcome| assert(outcome != .saved_not_shown);
+    switch (request.expect) {
+        .native => {
+            request.native_room_none = room < pipeline.count;
+            answer_fuzz.native_check(env, response);
+        },
+        .out_of_date => {
+            assert(request.context == null);
+            notice_check(response, .out_of_date);
+            env.stats.out_of_date += 1;
+        },
+        .page => {
+            assert(response.failure() == null);
+            answer_check(env, response, entry.list[0..entry.list_len]);
+        },
+        // Its CALL never came: its process went.
+        .pending => answer_fuzz.failure_check(env, response, response.failure().?),
+        else => unreachable,
     }
-    const expected = if (entry.native) native_page else entry.page[0..entry.page_len];
-    assert(std.mem.eql(u8, response.body, expected));
-    return false;
+    switch (request.form) {
+        .page => env.stats.pipelined_page += 1,
+        .datastar => env.stats.pipelined_datastar += 1,
+        .engine => env.stats.pipelined_engine += 1,
+    }
+    return request.close_expected;
 }
 
 /// The page the operation with a Zig handler renders (`native_script`'s

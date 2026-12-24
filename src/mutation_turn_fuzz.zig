@@ -86,6 +86,7 @@
 //! read by `commits_take`) and the model (`Model`).
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -699,7 +700,7 @@ const Env = struct {
     expected: []u8,
     stats: Stats,
 
-    dir_buf: [128]u8,
+    dir_buf: [paths.path_max]u8,
     dir_len: usize,
     wal_path_buf: [160]u8,
 };
@@ -794,10 +795,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
 }
 
 fn server_init(env: *Env, seed: u64) !void {
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_mutation_turn_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = paths.temporary_seeded(&env.dir_buf, "mutation_turn_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);

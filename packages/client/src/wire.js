@@ -25,7 +25,10 @@ export class WireError extends Error {}
 // the server writes an answer from (a call's, borrowed, 131,072 bytes;
 // section 4). A character is at least one byte, so an answer the server
 // sent always fits; an event past it is no answer, and the response
-// carrying it is read no further.
+// carrying it is read no further. The engine is one file with no build
+// of the server's beside it, so the number is written here, and held to
+// the server's (`response_large_max` in packages/vectors/primitives.json,
+// which the Zig server writes) by test/vectors_test.js.
 export const eventSizeMax = 131072
 
 // Server-sent events as the HTML standard reads them: a line ends at CR LF,

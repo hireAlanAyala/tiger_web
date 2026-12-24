@@ -203,12 +203,14 @@ fn response_head_len(comptime bytes: []const u8) usize {
 
 /// Where the reference's digits are in a response, after its head.
 fn reference_offset(comptime bytes: []const u8) usize {
-    @setEvalBranchQuota(16 * bytes.len);
-    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
-    // One reference in a page, and after the head.
-    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
-    assert(label > response_head_len(bytes));
-    return label + reference_label.len;
+    return comptime offset: {
+        @setEvalBranchQuota(16 * bytes.len);
+        const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+        // One reference in a page, and after the head.
+        assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+        assert(label > response_head_len(bytes));
+        break :offset label + reference_label.len;
+    };
 }
 
 /// The longest of the responses, with the longest cookie: what a
@@ -1124,10 +1126,12 @@ fn engine_event_write(
 
 /// Where the reference's digits are in an element.
 fn reference_offset_in(comptime bytes: []const u8) usize {
-    @setEvalBranchQuota(64 * bytes.len);
-    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
-    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
-    return label + reference_label.len;
+    return comptime offset: {
+        @setEvalBranchQuota(64 * bytes.len);
+        const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+        assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+        break :offset label + reference_label.len;
+    };
 }
 
 /// The notice an engine's answer holds, read back for tests and tools,

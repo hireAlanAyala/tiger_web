@@ -4,9 +4,9 @@
 // a document's answer script. The Zig server does the same in step 4; the
 // engine reads what this writes.
 import crypto from 'node:crypto'
-
-export const itemsMax = 16
-export const jsonDepthMax = 16
+// The server's limits, from its vectors (packages/vectors/primitives.json,
+// through the SDK's generated constants): never written again here.
+import { items_max as itemsMax, json_depth_max as jsonDepthMax } from '../../../ts/src/protocol_generated.ts'
 const kindByte = { html: 1, js: 2, signals: 3 }
 
 export class AnswerRefusal extends Error {}

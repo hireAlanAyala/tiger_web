@@ -53,8 +53,9 @@
 //! another pid namespace (`docker run`), whose group the kernel cannot
 //! name here.
 //!
-//! TB pattern (Vortex LoggedProcess): std.process.Child for spawn, the
-//! parent signals only its own unreaped child, no signal handlers. Ours:
+//! TB pattern (Vortex LoggedProcess): the parent signals only its own
+//! unreaped child, no signal handlers. Ours: the start is a fork and an
+//! exec of our own, not std.process.Child (`OS.spawn` says why);
 //! the exit is looked at before it is reaped (`OS.exit_peek`, waitid
 //! with `WNOWAIT`), so that the group is killed while its leader's
 //! zombie still holds its number: LoggedProcess signals only its child,
@@ -107,10 +108,30 @@ pub const OS = struct {
         assert(current.flags & posix.SA.NOCLDWAIT == 0);
     }
 
-    /// Start `argv` in `env` as a child in a new process group of its
-    /// own (`pgid = 0`: the child's pid becomes the group's), so that a
-    /// kill of the group kills the whole tree (npx → node → tsx →
-    /// handler) and leaves no orphan. Its pid.
+    /// Start `argv` in `env` as a child of the server: the leader of a
+    /// process group of its own (so that a kill of the group takes its
+    /// whole tree: npx, node, tsx, the handlers), no input, the
+    /// server's output and error, none of its other descriptors, and,
+    /// on Linux, killed by the kernel when the server dies
+    /// (`PR_SET_PDEATHSIG`). Its pid.
+    ///
+    /// Why the kernel: the server has no shutdown procedure, it is
+    /// killed. A process that is connected exits when its control
+    /// socket closes, but one that has not connected yet (still loading
+    /// its handlers, or a command that never connects) has nothing to
+    /// notice the death by. It lived on, held the server's output open,
+    /// and, when it was the SDK's, connected later to whichever server
+    /// next listened on the socket's path. The signal reaches the
+    /// process started here; a tree under it goes when that process's
+    /// death takes it (a node process started directly, as the CLI
+    /// starts it, is the whole tree).
+    ///
+    /// Not `std.process.Child` (TB's LoggedProcess uses it): it has no
+    /// place for a call between the fork and the exec. Everything that
+    /// allocates is done before the fork; between it and the exec only
+    /// system calls are made. A command that cannot be executed is a
+    /// child that exits at once with 127: the supervisor sees an exit
+    /// and starts it again after its backoff, as for any other.
     pub fn spawn(
         os: *OS,
         argv: []const []const u8,
@@ -118,22 +139,55 @@ pub const OS = struct {
         allocator: std.mem.Allocator,
     ) !posix.pid_t {
         _ = os;
-        var child = std.process.Child.init(argv, allocator);
-        child.env_map = env;
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
-        child.pgid = 0; // 0 = child's PID becomes the group ID
+        assert(argv.len > 0);
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
 
-        try child.spawn();
-        assert(child.id > 0);
-        // Nothing of the child is kept but its pid: with no pipes
-        // (stdin ignored, stdout and stderr inherited), waiting for it
-        // is waitpid on its pid, as `Child.wait` does.
-        assert(child.stdin == null);
-        assert(child.stdout == null);
-        assert(child.stderr == null);
-        return child.id;
+        const arena = arena_state.allocator();
+        const argv_z = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+        for (argv, argv_z) |argument, *argument_z| argument_z.* = try arena.dupeZ(u8, argument);
+        const env_z = try std.process.createNullDelimitedEnvMap(arena, env);
+
+        const server = std.c.getpid();
+        const child = try posix.fork();
+        if (child == 0) {
+            if (builtin.os.tag == .linux) {
+                _ = posix.prctl(.SET_PDEATHSIG, .{posix.SIG.KILL}) catch posix.exit(127);
+                // The server died between the fork and the call above:
+                // no signal comes for a death that is past.
+                if (std.c.getppid() != server) posix.exit(127);
+            }
+            posix.setpgid(0, 0) catch posix.exit(127);
+            // Nothing of the server's but its output: every descriptor
+            // from 3 up is closed here, whatever opened it and with
+            // whatever flags (the listening sockets, the database, the
+            // log, the ring), so that none is inherited by a flag
+            // forgotten at an open. Close-on-exec on each open is the
+            // second lock, and the only one where there is no
+            // `close_range`.
+            if (builtin.os.tag == .linux) {
+                const linux = std.os.linux;
+                // `close_range(first, last, flags)`: no wrapper in this
+                // compiler's library. Linux 5.9; an older kernel
+                // refuses the call, and the process is not started
+                // without it.
+                const closed = linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0);
+                if (linux.E.init(closed) != .SUCCESS) posix.exit(127);
+            }
+            const input = posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch
+                posix.exit(127);
+            posix.dup2(input, posix.STDIN_FILENO) catch posix.exit(127);
+            if (input != posix.STDIN_FILENO) posix.close(input);
+            posix.execvpeZ(argv_z[0].?, argv_z.ptr, env_z.ptr) catch {};
+            posix.exit(127);
+        }
+        assert(child > 0);
+        // In the parent too, so that the group is there before anything
+        // here signals it; the child's own call may not have run yet.
+        // Refused once the child has executed its command: it is in its
+        // group by then, by its own call.
+        posix.setpgid(child, child) catch {};
+        return child;
     }
 
     /// Whether the child `pid` has exited, without reaping it
@@ -738,7 +792,7 @@ pub fn env_process_put(env: *std.process.EnvMap, id: u64) !void {
     var text_buffer: [20]u8 = undefined;
     const text = std.fmt.bufPrint(&text_buffer, "{d}", .{id}) catch unreachable;
     try env.put(env_process_name, text);
-    assert(std.mem.eql(u8, env.get(env_process_name).?, text));
+    if (constants.verify) assert(std.mem.eql(u8, env.get(env_process_name).?, text));
 }
 
 /// The name of the environment variable that carries a sidecar's id.

@@ -3,6 +3,7 @@
 //! tests of more than one subject use.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
@@ -1743,11 +1744,9 @@ pub const TestHarness = struct {
         // The process's id in the name: two test binaries, or the gates of
         // two checkouts on one machine, run at once without sharing a log.
         const static = struct {
-            var buf: [96]u8 = undefined;
+            var buf: [paths.path_max]u8 = undefined;
         };
-        return std.fmt.bufPrintZ(&static.buf, "/tmp/tiger_sim_sidecar_worker_test.{d}.wal", .{
-            std.os.linux.getpid(),
-        }) catch unreachable;
+        return paths.temporary(&static.buf, "sim_sidecar_worker_test", ".wal");
     }
     pub const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;

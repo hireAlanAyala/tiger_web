@@ -83,6 +83,7 @@ export const worker_processes_max = 16;
 export const worker_failure_body_max = 8616;
 export const items_max = 16;
 export const json_depth_max = 16;
+export const response_large_max = 131072;
 
 // === SHM Region Header (64 bytes) ===
 export const RegionHeader = {

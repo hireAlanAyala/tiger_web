@@ -1,4 +1,5 @@
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
@@ -44,11 +45,9 @@ fn test_path() [:0]const u8 {
     // The process's id in the name: two test binaries, or the gates of
     // two checkouts on one machine, run at once without sharing a log.
     const static = struct {
-        var buf: [96]u8 = undefined;
+        var buf: [paths.path_max]u8 = undefined;
     };
-    return std.fmt.bufPrintZ(&static.buf, "/tmp/tiger_web_wal_test.{d}.wal", .{
-        std.os.linux.getpid(),
-    }) catch unreachable;
+    return paths.temporary(&static.buf, "web_wal_test", ".wal");
 }
 
 /// The marker a database would hold for the log under test.

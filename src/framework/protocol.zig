@@ -1697,7 +1697,7 @@ test "read_value rejects truncated text" {
     try std.testing.expect(read_value(buf[0..1], 0) == null);
 }
 
-test "cross-language test vector — write to /tmp for TS reader" {
+test "cross-language row sets vector: the committed file, for the TS reader" {
     // Write a known row set to a file. The TS test (serde_test.ts) reads
     // the same file and verifies agreement. This is a direct cross-language
     // test — not transitive through the spec.
@@ -1755,14 +1755,10 @@ test "cross-language test vector — write to /tmp for TS reader" {
         for (row) |value| pos = write_value(buf, pos, value) orelse unreachable;
     }
 
-    // Write to file.
-    const file = std.fs.cwd().createFile("packages/vectors/row_sets.bin", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(buf[0..pos]) catch unreachable;
+    try @import("vectors.zig").check("packages/vectors/row_sets.bin", .binary, buf[0..pos]);
 }
 
-test "cross-language primitives vector — write type tags, constants, CRC spec" {
+test "cross-language primitives vector: type tags, constants, CRC spec, as committed" {
     // Generate primitives.json from Zig definitions. This is the source
     // of truth — not hand-written. CI asserts committed == generated.
     var buf: [4096]u8 = undefined;
@@ -1902,7 +1898,11 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}," ++
         // The most items of a render's list, and how deep the JSON of a
         // js or signals item may nest.
-        "\"items_max\":{d},\"json_depth_max\":{d}", .{
+        "\"items_max\":{d},\"json_depth_max\":{d}," ++
+        // The largest buffer the server writes an answer from: what
+        // bounds one event the browser's engine holds
+        // (`packages/client/src/wire.js`, `eventSizeMax`).
+        "\"response_large_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1927,15 +1927,14 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         worker_failure_body_max,
         items_max,
         @import("json_validate.zig").depth_max,
+        @import("http.zig").response_large_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
     w.writeAll("}\n") catch unreachable;
 
-    const file = std.fs.cwd().createFile("packages/vectors/primitives.json", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
+    const vectors = @import("vectors.zig");
+    try vectors.check("packages/vectors/primitives.json", .text, fbs.getWritten());
 }
 
 test "registry checksum: comptime and runtime paths agree, order is by value" {
@@ -2125,7 +2124,7 @@ test "READY frame rejects empty" {
     try std.testing.expect(parse_ready_frame(&[_]u8{}) == null);
 }
 
-test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
+test "cross-language CALL/RESULT vector: the committed file, for the TS reader" {
     // Write known CALL/RESULT/QUERY/QUERY_RESULT frames to a file.
     // The TS test reads the same file and verifies agreement.
     //
@@ -2281,10 +2280,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         fpos += len;
     }
 
-    const file = std.fs.cwd().createFile("packages/vectors/frames.bin", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(file_buf[0..fpos]) catch unreachable;
+    try @import("vectors.zig").check("packages/vectors/frames.bin", .binary, file_buf[0..fpos]);
 }
 
 /// A row of `packages/vectors/worker_result_vectors.json`: a worker's
