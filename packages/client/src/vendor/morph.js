@@ -3,10 +3,24 @@
 // this file. Below the definitions that follow this header, the text is
 // lines 291-826 of Datastar's patchElements.ts with its type
 // annotations replaced by spaces (node's stripTypeScriptTypes, mode
-// strip), so every line and column is the original's. The seven names those
-// lines imported from the rest of Datastar are defined here with the values
-// they have in 1.0.5 (engine/consts.ts, engine/csp.ts, utils/dom.ts,
-// utils/text.ts); getElementId is copied from line 19 of the same file.
+// strip). The seven names those lines imported from the rest of Datastar
+// are defined here with the values they have in 1.0.5 (engine/consts.ts,
+// engine/csp.ts, utils/dom.ts, utils/text.ts); getElementId is copied from
+// line 19 of the same file.
+//
+// One change runs through it, and no other: every read of a node, and
+// every call of one of its methods, goes through ../dom.js, where the
+// original wrote the property (`el.parentElement`, `el.getAttribute(...)`).
+// The original guards `id` alone against a form's controls (getElementId,
+// below); a control named `attributes`, `children` or `parentNode` shadows
+// the form's property as well, and the swap then throws or walks into the
+// control. Each line is still the original's line: a line that grew was
+// not split, so a diff against Datastar's file shows the reads and nothing
+// else. Left as written: the properties of a control that no form has
+// (`value`, `type`, `checked`, `defaultValue`), read from an element only
+// after it is known to be an input, a textarea or an option, and a
+// template's `content`.
+import * as dom from '../dom.js'
 const DATASTAR_PROP_CHANGE_EVENT = 'datastar-prop-change'
 const DATASTAR_SCOPE_CHILDREN_EVENT = 'datastar-scope-children'
 const DOCUMENT = document
@@ -22,7 +36,7 @@ const isHTMLOrSVG = (el      )          =>
 const aliasify = (name        ) => `data-${name}`
 
 // Use a dedicate function because named form controls can shadow the form’s `id` property.
-const getElementId = (el         )         => el.getAttribute('id') ?? ''
+const getElementId = (el         )         => dom.id(el)
 
                      
                                
@@ -49,9 +63,9 @@ const hasOwnedAncestor = (
   ownContentRoot                       ,
 ) => {
   for (
-    let ancestor = node.parentElement;
+    let ancestor = dom.parentElement(node);
     ancestor;
-    ancestor = ancestor.parentElement
+    ancestor = dom.parentElement(ancestor)
   ) {
     if (ancestor === ownContentRoot) return false
     if (morphOwnership.get(ancestor)) return true
@@ -75,31 +89,31 @@ export const morph = (
   if (
     (isHTMLOrSVG(oldElt) &&
       isHTMLOrSVG(newContent) &&
-      oldElt.hasAttribute(aliasedIgnoreMorph) &&
-      newContent.hasAttribute(aliasedIgnoreMorph)) ||
-    (!ownContent && oldElt.parentElement?.closest(aliasedIgnoreMorphAttr))
+      dom.hasAttribute(oldElt, aliasedIgnoreMorph) &&
+      dom.hasAttribute(newContent, aliasedIgnoreMorph)) ||
+    (!ownContent && dom.parentElement(oldElt) && dom.closest(dom.parentElement(oldElt), aliasedIgnoreMorphAttr))
   ) {
     return
   }
 
-  const normalizedElt = DOCUMENT.createElement('div')
-  normalizedElt.append(newContent)
+  const normalizedElt = dom.createElement(DOCUMENT, 'div')
+  dom.appendChild(normalizedElt, newContent)
   const outerCtx = ctx
   ctx = {
     idMap: new Map(),
     idElements: new Map(),
     persistentIds: new Set(),
-    pantry: DOCUMENT.createElement('div'),
+    pantry: dom.createElement(DOCUMENT, 'div'),
     ownContentRoot: ownContent ? oldElt : undefined,
   }
-  ctx.pantry.hidden = true
-  DOCUMENT.body.insertAdjacentElement('afterend', ctx.pantry)
+  dom.setAttribute(ctx.pantry, 'hidden', '')
+  dom.insertAdjacentElement(dom.body(DOCUMENT), 'afterend', ctx.pantry)
 
   try {
     const duplicateIds = new Set        ()
 
     // Computes the set of IDs that persist between the two contents excluding duplicates
-    const oldIdElements = [...oldElt.querySelectorAll('[id]')].filter(
+    const oldIdElements = [...dom.querySelectorAll(oldElt, '[id]')].filter(
       (el) => !hasOwnedAncestor(el, ctx.ownContentRoot),
     )
     for (const elt of oldIdElements) {
@@ -119,14 +133,14 @@ export const morph = (
       }
     }
 
-    const newIdElements = [...normalizedElt.querySelectorAll('[id]')].filter(
+    const newIdElements = [...dom.querySelectorAll(normalizedElt, '[id]')].filter(
       (el) => !hasOwnedAncestor(el),
     )
     for (const elt of newIdElements) {
       const id = getElementId(elt)
       if (ctx.persistentIds.has(id)) {
         duplicateIds.add(id)
-      } else if (ctx.idElements.get(id)?.tagName === elt.tagName) {
+      } else if (ctx.idElements.has(id) && dom.tagName(ctx.idElements.get(id)) === dom.tagName(elt)) {
         ctx.persistentIds.add(id)
       }
     }
@@ -135,7 +149,7 @@ export const morph = (
       ctx.persistentIds.delete(id)
     }
 
-    const parent = mode === 'outer' ? oldElt.parentElement  : oldElt
+    const parent = mode === 'outer' ? dom.parentElement(oldElt)  : oldElt
     populateIdMapWithTree(parent, oldIdElements)
     populateIdMapWithTree(normalizedElt, newIdElements)
 
@@ -143,10 +157,10 @@ export const morph = (
       parent,
       normalizedElt,
       mode === 'outer' ? oldElt : null,
-      oldElt.nextSibling,
+      dom.nextSibling(oldElt),
     )
   } finally {
-    ctx.pantry.remove()
+    dom.remove(ctx.pantry)
     ctx = outerCtx
   }
 }
@@ -170,10 +184,10 @@ const morphChildren = (
     oldParent = oldParent.content                      
     newParent = newParent.content                      
   }
-  insertionPoint ??= oldParent.firstChild
+  insertionPoint ??= dom.firstChild(oldParent)
 
   // run through all the new content
-  for (const newChild of newParent.childNodes) {
+  for (const newChild of dom.childNodes(newParent)) {
     // once we reach the end of the old parent content skip to the end and insert the rest
     if (insertionPoint && insertionPoint !== endPoint) {
       const bestMatch = findBestMatch(newChild, insertionPoint, endPoint)
@@ -184,12 +198,12 @@ const morphChildren = (
           // Remove nodes between the start and end nodes
           while (cursor && cursor !== bestMatch) {
             const tempNode = cursor
-            cursor = cursor.nextSibling
+            cursor = dom.nextSibling(cursor)
             removeNode(tempNode)
           }
         }
         morphNode(bestMatch, newChild)
-        insertionPoint = bestMatch.nextSibling
+        insertionPoint = dom.nextSibling(bestMatch)
         continue
       }
     }
@@ -207,7 +221,7 @@ const morphChildren = (
       // Otherwise, its erstwhile ancestors could be mistakenly moved to the pantry rather than being deleted,
       // preventing their removal hooks from being called.
       let current = movedChild
-      while ((current = current.parentNode           )) {
+      while ((current = dom.parentNode(current))) {
         const idSet = ctx.idMap.get(current)
         if (idSet) {
           idSet.delete(newChildId)
@@ -219,7 +233,7 @@ const morphChildren = (
 
       moveBefore(oldParent, movedChild, insertionPoint)
       morphNode(movedChild, newChild)
-      insertionPoint = movedChild.nextSibling
+      insertionPoint = dom.nextSibling(movedChild)
       continue
     }
 
@@ -227,27 +241,27 @@ const morphChildren = (
     // elements with persistent IDs and possible state info we can still preserve by moving in and then morphing
     if (ctx.idMap.has(newChild)) {
       // node has children with IDs with possible state so create a dummy elt of same type and apply full morph algorithm
-      const namespaceURI = (newChild           ).namespaceURI
-      const tagName = (newChild           ).tagName
+      const namespaceURI = dom.namespaceURI(newChild)
+      const tagName = dom.tagName(newChild)
       const newEmptyChild =
         namespaceURI && namespaceURI !== 'http://www.w3.org/1999/xhtml'
-          ? DOCUMENT.createElementNS(namespaceURI, tagName)
-          : DOCUMENT.createElement(tagName)
-      oldParent.insertBefore(newEmptyChild, insertionPoint)
+          ? dom.createElementNS(DOCUMENT, namespaceURI, tagName)
+          : dom.createElement(DOCUMENT, tagName)
+      dom.insertBefore(oldParent, newEmptyChild, insertionPoint)
       morphNode(newEmptyChild, newChild)
-      insertionPoint = newEmptyChild.nextSibling
+      insertionPoint = dom.nextSibling(newEmptyChild)
     } else {
       // optimization: no id state to preserve so we can just insert a clone of the newChild and its descendants
-      const newClonedChild = DOCUMENT.importNode(newChild, true) // importNode to not mutate newParent
-      oldParent.insertBefore(newClonedChild, insertionPoint)
-      insertionPoint = newClonedChild.nextSibling
+      const newClonedChild = dom.importNode(DOCUMENT, newChild, true) // importNode to not mutate newParent
+      dom.insertBefore(oldParent, newClonedChild, insertionPoint)
+      insertionPoint = dom.nextSibling(newClonedChild)
     }
   }
 
   // remove any remaining old nodes that didn't match up with new content
   while (insertionPoint && insertionPoint !== endPoint) {
     const tempNode = insertionPoint
-    insertionPoint = insertionPoint.nextSibling
+    insertionPoint = dom.nextSibling(insertionPoint)
     removeNode(tempNode)
   }
 }
@@ -261,7 +275,7 @@ const findBestMatch = (
   endPoint             ,
 )              => {
   let bestMatch                          = null
-  let nextSibling = node.nextSibling
+  let nextSibling = dom.nextSibling(node)
   let siblingSoftMatchCount = 0
   let displaceMatchCount = 0
 
@@ -317,7 +331,7 @@ const findBestMatch = (
       // The next new node has a soft match with this node, so
       // increment the count of future soft matches
       siblingSoftMatchCount++
-      nextSibling = nextSibling.nextSibling
+      nextSibling = dom.nextSibling(nextSibling)
 
       // If there are two future soft matches, block soft matching for this node to allow
       // future siblings to soft match. This is to reduce churn in the DOM when an element
@@ -327,7 +341,7 @@ const findBestMatch = (
       }
     }
 
-    cursor = cursor.nextSibling
+    cursor = dom.nextSibling(cursor)
   }
 
   return bestMatch || null
@@ -335,12 +349,12 @@ const findBestMatch = (
 
 // Non-element nodes have no `tagName`; only elements need an ID comparison.
 const isSoftMatch = (oldNode      , newNode      )          =>
-  oldNode.nodeType === newNode.nodeType &&
-  (oldNode           ).tagName === (newNode           ).tagName &&
+  dom.nodeType(oldNode) === dom.nodeType(newNode) &&
+  (dom.nodeType(oldNode) !== 1 || dom.tagName(oldNode) === dom.tagName(newNode)) &&
   // If oldElt has an `id` with possible state and it doesn’t match newElt's ID then avoid morphing.
   // We'll still match an anonymous node with an IDed newElt, though, because if it got this far,
   // its not persistent, and new nodes can't have any hidden state.
-  (oldNode.nodeType !== 1 ||
+  (dom.nodeType(oldNode) !== 1 ||
     !getElementId(oldNode           ) ||
     getElementId(oldNode           ) === getElementId(newNode           ))
 
@@ -358,26 +372,26 @@ const removeNode = (node      )       => {
     ? // skip callbacks and move to pantry
       moveBefore(ctx.pantry, node, null)
     : // remove for realsies
-      node.parentNode?.removeChild(node)
+      dom.parentNode(node) && dom.removeChild(dom.parentNode(node), node)
 }
 
 // Moves an element before another element within the same parent.
 // Uses the proposed `moveBefore` API if available (and working), otherwise falls back to `insertBefore`.
 // This is essentially a forward-compat wrapper.
 const moveBefore = (parentNode      , node      , after             )       => {
-  if ('moveBefore' in parentNode) {
+  if (dom.moveBefore && parentNode instanceof Element) {
     const moveableParent = parentNode            
                                                           
      
     try {
-      moveableParent.moveBefore(node, after)
+      dom.moveBefore(moveableParent, node, after)
       return
     } catch {
       // moveBefore throws when the nodes do not share a root, such as when
       // morphing a detached subtree. Fall back to the traditional move.
     }
   }
-  parentNode.insertBefore(node, after)
+  dom.insertBefore(parentNode, node, after)
 }
 
 const aliasedPreserveAttr = aliasify('preserve-attr')
@@ -388,7 +402,7 @@ const morphNode = (
   oldNode      , // root node to merge content into
   newNode      , // new content to merge
 )       => {
-  const type = newNode.nodeType
+  const type = dom.nodeType(newNode)
 
   // if is an element type, sync the attributes from the
   // new node into the new node
@@ -398,11 +412,11 @@ const morphNode = (
     const ownership =
       oldElt === ctx.ownContentRoot ? false : morphOwnership.get(oldElt)
     if (ownership === true) return oldNode
-    const shouldScopeChildren = oldElt.hasAttribute('data-scope-children')
-    const rocketHost = oldElt.hasAttribute('data-rocket-host')
+    const shouldScopeChildren = dom.hasAttribute(oldElt, 'data-scope-children')
+    const rocketHost = dom.hasAttribute(oldElt, 'data-rocket-host')
     if (
-      oldElt.hasAttribute(aliasedIgnoreMorph) &&
-      newElt.hasAttribute(aliasedIgnoreMorph)
+      dom.hasAttribute(oldElt, aliasedIgnoreMorph) &&
+      dom.hasAttribute(newElt, aliasedIgnoreMorph)
     ) {
       return oldNode
     }
@@ -416,7 +430,7 @@ const morphNode = (
     // --
 
     const preserveAttrs = (
-      (newNode               ).getAttribute(aliasedPreserveAttr) ?? ''
+      dom.getAttribute(newNode, aliasedPreserveAttr) ?? ''
     ).split(' ')
 
     const updateElementProp = (
@@ -424,9 +438,9 @@ const morphNode = (
       newElt         ,
       name        ,
     )          => {
-      const newEltHasAttr = newElt.hasAttribute(name)
+      const newEltHasAttr = dom.hasAttribute(newElt, name)
       if (
-        oldElt.hasAttribute(name) !== newEltHasAttr &&
+        dom.hasAttribute(oldElt, name) !== newEltHasAttr &&
         !preserveAttrs.includes(name)
       ) {
         // @ts-expect-error - setting dynamic property for native DOM properties
@@ -443,9 +457,9 @@ const morphNode = (
       newElt.type !== 'file'
     ) {
       // Modify the value only if the new element’s value attribute is different from the old element’s value attribute
-      const newValue = newElt.getAttribute('value')
+      const newValue = dom.getAttribute(newElt, 'value')
       if (
-        oldElt.getAttribute('value') !== newValue &&
+        dom.getAttribute(oldElt, 'value') !== newValue &&
         !preserveAttrs.includes('value')
       ) {
         oldElt.value = newValue ?? ''
@@ -475,37 +489,37 @@ const morphNode = (
         shouldDispatchPropChangeEvent
     }
 
-    for (const { name, value } of newElt.attributes) {
+    for (const { name, value } of dom.attributes(newElt)) {
       if (
-        oldElt.getAttribute(name) !== value &&
+        dom.getAttribute(oldElt, name) !== value &&
         !preserveAttrs.includes(name)
       ) {
-        oldElt.setAttribute(name, value)
+        dom.setAttribute(oldElt, name, value)
       }
     }
 
     // Create a static copy, so we can iterate forward safely as we remove attributes
-    for (const { name } of Array.from(oldElt.attributes)) {
-      if (!newElt.hasAttribute(name) && !preserveAttrs.includes(name)) {
-        oldElt.removeAttribute(name)
+    for (const { name } of Array.from(dom.attributes(oldElt))) {
+      if (!dom.hasAttribute(newElt, name) && !preserveAttrs.includes(name)) {
+        dom.removeAttribute(oldElt, name)
       }
     }
 
     if (shouldDispatchPropChangeEvent) {
       const dispatchElt =
-        oldElt instanceof HTMLOptionElement ? oldElt.closest('select') : oldElt
-      dispatchElt?.dispatchEvent(
+        oldElt instanceof HTMLOptionElement ? dom.closest(oldElt, 'select') : oldElt
+      dispatchElt && dom.dispatchEvent(dispatchElt, 
         new Event(DATASTAR_PROP_CHANGE_EVENT, { bubbles: true }),
       )
     }
 
     // Preserve the scope marker even if the incoming markup doesn't carry it.
-    if (shouldScopeChildren && !oldElt.hasAttribute('data-scope-children')) {
-      oldElt.setAttribute('data-scope-children', '')
+    if (shouldScopeChildren && !dom.hasAttribute(oldElt, 'data-scope-children')) {
+      dom.setAttribute(oldElt, 'data-scope-children', '')
     }
 
-    if (rocketHost && !oldElt.hasAttribute('data-rocket-host')) {
-      oldElt.setAttribute('data-rocket-host', '')
+    if (rocketHost && !dom.hasAttribute(oldElt, 'data-rocket-host')) {
+      dom.setAttribute(oldElt, 'data-rocket-host', '')
     }
     if (ownership === 'children') return oldNode
 
@@ -513,21 +527,21 @@ const morphNode = (
       oldElt instanceof HTMLTemplateElement &&
       newElt instanceof HTMLTemplateElement
     ) {
-      oldElt.innerHTML = createHTML(newElt.innerHTML)
-    } else if (!oldElt.isEqualNode(newElt)) {
+      dom.innerHTMLSet(oldElt, createHTML(dom.innerHTML(newElt)))
+    } else if (!dom.isEqualNode(oldElt, newElt)) {
       morphChildren(oldElt, newElt)
     }
 
     if (shouldScopeChildren) {
-      oldElt.dispatchEvent(
+      dom.dispatchEvent(oldElt, 
         new CustomEvent(DATASTAR_SCOPE_CHILDREN_EVENT, { bubbles: false }),
       )
     }
   }
 
   if (type === 8 /* comment */ || type === 3 /* text */) {
-    if (oldNode.nodeValue !== newNode.nodeValue) {
-      oldNode.nodeValue = newNode.nodeValue
+    if (dom.nodeValue(oldNode) !== dom.nodeValue(newNode)) {
+      dom.nodeValueSet(oldNode, dom.nodeValue(newNode))
     }
   }
 
@@ -555,7 +569,7 @@ const populateIdMapWithTree = (
           ctx.idMap.set(current, idSet)
         }
         idSet.add(id)
-        current = current.parentElement
+        current = dom.parentElement(current)
       }
     }
   }

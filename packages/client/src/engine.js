@@ -22,6 +22,7 @@
 //   scripts      scriptKey -> function ($ks, $kf, operation) -> its functions
 //   codes        a js item's code -> function (values)
 // $ks is the page's signals by name, $kf the signals scripts' functions.
+import * as dom from './dom.js'
 import { morph } from './vendor/morph.js'
 import { readSignals, scriptKey } from './signals_script.js'
 import { EventReader, WireError, answerRead, answerScriptRead } from './wire.js'
@@ -34,10 +35,45 @@ import { development, routes, handlers, texts, attrs, scripts, codes } from './p
 // response that began is waited for, since rejecting a slow answer invites
 // a second press of a write that was applied.
 const replyBeginMs = 30000
-// A stream that ends is opened again after the wait the server gave in
-// `retry:` (a refusal's), or this (section 5): the server gives none at a
-// stream's opening.
-const streamRetryMs = 1000
+// A stream's waits (section 5). The server's numbers are constants.zig's
+// `live_*`.
+//
+// Silence: the server writes to every open stream at least once a
+// heartbeat (live_heartbeat_ms, 30 s: an event, or an empty comment). A
+// stream that gave no byte for two heartbeats and 10 s more (one heartbeat
+// may be late behind a send of up to live_send_max_ms; 10 s for the network)
+// is not one the server is writing to that reaches this page: something
+// between holds it, or the connection died without a word. The engine
+// closes it and opens it again as it does one that ended. The timer is set
+// again at every chunk, so a browser that runs timers late (a tab in the
+// background) only finds a silent stream later, never a live one silent.
+const streamSilenceMs = 2 * 30000 + 10000
+// The wait before a stream is opened again: what the server said in
+// `retry:`, held to this range. The least is the least the server says
+// (live_session_retry_ms, 1 s), and what the engine waits when the server
+// said nothing: `retry: 0` or a server that ends every stream at once is
+// one request a second from a page, not a loop. The most is above the most
+// the server says (live_retry_max_ms, 60 s, spread up by 20 %: 72 s): a
+// larger number is not the server's, and a page told to wait a day would
+// be dead.
+const streamRetryMinMs = 1000
+const streamRetryMaxMs = 120000
+// A stream that fails again and again (an opening that ends without an
+// event: refused for room, cut, an error page; one that cannot be read; a
+// silent one) is opened more slowly each time: the least wait doubled per
+// failure in a row, up to this, and never less than the server said. 60 s
+// is the server's own longest wait for room (live_retry_max_ms): a page
+// left open asks a server that cannot serve it once a minute. Spread by
+// live_spread_percent either way, as the server spreads its own, so the
+// pages a restart cut do not come back in step.
+const streamBackoffMaxMs = 60000
+const streamSpreadPercent = 20
+// After this many failures in a row of one stream the page says so. Two: one
+// failure is an ordinary cut or a deploy, met by the next opening; a second
+// in a row is a page that is not being updated, for at least a few seconds
+// and by silence for over two minutes.
+const streamFailuresNotice = 2
+const liveNoticeText = 'This page is not receiving live updates.'
 // The order of dispatch is a u32 in the CALL; 0 is no page. A page that has
 // made this many calls makes no more.
 const orderMax = 2 ** 32 - 1
@@ -62,12 +98,16 @@ const booleanAttributes = new Set(['hidden', 'disabled', 'checked', 'selected', 
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 
 // A second copy of the engine on one page (a second head glued into a page)
-// does nothing.
-const second = globalThis.kissly !== undefined
+// does nothing. The first leaves its mark under a symbol: the window gives
+// an element its id as a name (`<html id="kissly">` is `window.kissly`
+// before the engine sets it), and no markup names a symbol.
+const mark = Symbol.for('kissly')
+const second = globalThis[mark] === true
 
 // --- development: reports and the record -----------------------------------
 
-const record = { decisions: [], reports: [], effects: [], errors: [], applyMs: [], answers: [] }
+const record = { decisions: [], reports: [], effects: [], errors: [], applyMs: [], answers: [],
+  waits: [] }
 let reportsHeld = []
 let answerScriptDone = false
 
@@ -88,22 +128,22 @@ function report(kind, detail) {
   const line =
     `kissly (development): ${kind}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`
   console.warn(line)
-  if (!answerScriptDone || document.body === null) reportsHeld.push(line)
+  if (!answerScriptDone || dom.body(document) === null) reportsHeld.push(line)
   else reportLine(line)
 }
 
 function reportLine(line) {
-  let box = document.getElementById('kissly-development')
+  let box = dom.getElementById(document, 'kissly-development')
   if (box === null) {
-    box = document.createElement('div')
-    box.id = 'kissly-development'
-    box.setAttribute('role', 'status')
-    document.body.insertAdjacentElement('afterend', box)
+    box = dom.createElement(document, 'div')
+    dom.setAttribute(box, 'id', 'kissly-development')
+    dom.setAttribute(box, 'role', 'status')
+    dom.insertAdjacentElement(dom.body(document), 'afterend', box)
   }
-  const paragraph = document.createElement('p')
-  paragraph.textContent = line
-  box.append(paragraph)
-  while (box.childElementCount > reportLinesMax) box.firstElementChild.remove()
+  const paragraph = dom.createElement(document, 'p')
+  dom.textContentSet(paragraph, line)
+  dom.append(box, paragraph)
+  while (dom.childElementCount(box) > reportLinesMax) dom.remove(dom.firstElementChild(box))
 }
 
 function failed(what, error) {
@@ -144,6 +184,11 @@ const signalsByName = new Proxy(Object.create(null), {
     if (entry === undefined) {
       report('a signal no script on the page declares (not set)', name); return true
     }
+    // A binding shows signals and sets none: one that did would change
+    // what the bindings drawn before it in the same pass were given.
+    if (redrawing) {
+      report('a binding assigned a signal while the page was drawn (not set)', name); return true
+    }
     if (!Object.is(entry.value, value)) { entry.value = value; if (!inStep) redraw() }
     return true
   },
@@ -155,13 +200,13 @@ const functionsByName = new Proxy(Object.create(null), { get: (_, name) => funct
 function declarations() {
   const values = new Map()
   const keys = []
-  for (const script of document.querySelectorAll('script[type="kissly" i]')) {
-    if (script.namespaceURI !== htmlNamespace) continue
-    const { sigs, code } = readSignals(script.textContent)
+  for (const script of dom.querySelectorAllOf(document, 'script[type="kissly" i]')) {
+    if (dom.namespaceURI(script) !== htmlNamespace) continue
+    const { sigs, code } = readSignals(dom.textContent(script))
     const key = scriptKey(sigs.map(([name]) => name), code)
     if (!has(scripts, key)) {
       report('a signals script the build never saw (nothing runs)',
-        script.textContent.slice(0, 80)); continue
+        dom.textContent(script).slice(0, 80)); continue
     }
     for (const [name, text] of sigs) {
       if (values.has(name))
@@ -209,11 +254,15 @@ const wired = new WeakMap() // element -> the event types listened to
 
 function listener(event) {
   const element = event.currentTarget
-  const text = element.getAttribute(handlerPrefix + event.type)
+  const text = dom.getAttribute(element, handlerPrefix + event.type)
+  // The element has no handler of this type now (an answer's markup took
+  // it away; the listener stays): the event is the browser's, a form's own
+  // submit too.
+  if (text === null) return
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
-  if (!ready || inStep || text === null) return
+  if (!ready || inStep) return
   const id = markerId.exec(text)
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
@@ -226,22 +275,22 @@ function listener(event) {
 }
 
 function wire(element) {
-  if (!element.hasAttributes()) return
-  for (const attribute of element.attributes) {
+  if (!dom.hasAttributes(element)) return
+  for (const attribute of dom.attributes(element)) {
     if (!attribute.name.startsWith(handlerPrefix)) continue
     const type = attribute.name.slice(handlerPrefix.length)
     let types = wired.get(element)
     if (types === undefined) wired.set(element, (types = new Set()))
     if (types.has(type)) continue
     types.add(type)
-    element.addEventListener(type, listener)
+    dom.addEventListener(element, type, listener)
   }
 }
 
 function wireTree(node) {
-  if (node.nodeType !== Node.ELEMENT_NODE) return
+  if (dom.nodeType(node) !== Node.ELEMENT_NODE) return
   wire(node)
-  for (const element of node.querySelectorAll('*')) wire(element)
+  for (const element of dom.querySelectorAll(node, '*')) wire(element)
 }
 
 // --- {{ }} -----------------------------------------------------------------
@@ -269,7 +318,7 @@ function kindOf(element, name) {
 
 function attributeParts(element) {
   let byName = null
-  for (const attribute of element.attributes) {
+  for (const attribute of dom.attributes(element)) {
     if (!attribute.name.startsWith(attributePrefix)) continue
     const id = attributeMarker.exec(attribute.name)
     if (id === null || !has(attrs, id[1])) {
@@ -289,10 +338,10 @@ function attributeParts(element) {
 function scan(top) {
   textBindings = []
   attributeBindings = []
-  const walker = document.createTreeWalker(top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
+  const walker = dom.createTreeWalker(document, top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
   for (let node = walker.currentNode; node !== null; node = walker.nextNode()) {
-    if (node.nodeType === Node.COMMENT_NODE) textBindingFind(node)
-    else if (node.hasAttributes()) {
+    if (dom.nodeType(node) === Node.COMMENT_NODE) textBindingFind(node)
+    else if (dom.hasAttributes(node)) {
       const byName = attributeParts(node)
       if (byName === null) continue
       for (const [name, parts] of byName) {
@@ -310,16 +359,16 @@ function textBindingFind(comment) {
   if (!data.startsWith('k:')) return
   const id = markerId.exec(data.slice(2))
   if (id === null) return
-  let fill = comment.nextSibling
-  if (fill !== null && fill.nodeType === Node.COMMENT_NODE && fill.data === '/k') {
-    fill = document.createTextNode('')
-    comment.after(fill)
+  let fill = dom.nextSibling(comment)
+  if (fill !== null && dom.nodeType(fill) === Node.COMMENT_NODE && fill.data === '/k') {
+    fill = dom.createTextNode(document, '')
+    dom.insertBefore(dom.parentNode(comment), fill, dom.nextSibling(comment))
   }
-  if (fill === null || fill.nodeType !== Node.TEXT_NODE) return
-  const end = fill.nextSibling
-  if (end === null || end.nodeType !== Node.COMMENT_NODE || end.data !== '/k') return
+  if (fill === null || dom.nodeType(fill) !== Node.TEXT_NODE) return
+  const end = dom.nextSibling(fill)
+  if (end === null || dom.nodeType(end) !== Node.COMMENT_NODE || end.data !== '/k') return
   const part = textPart(id[1])
-  if (part !== null) textBindings.push({ node: fill, element: comment.parentElement, part })
+  if (part !== null) textBindings.push({ node: fill, element: dom.parentElement(comment), part })
 }
 
 function shown(value) {
@@ -346,12 +395,11 @@ function attributeValue(binding) {
 // A control's value and checked state are its properties, never its
 // attributes: the attribute is the server's, the property the person's.
 function redraw() {
-  if (redrawing) return
   redrawing = true
   try {
     for (const binding of textBindings) {
       const text = shown(evaluate(binding.part, binding.element))
-      if (binding.node.nodeValue !== text) binding.node.nodeValue = text
+      if (dom.nodeValue(binding.node) !== text) dom.nodeValueSet(binding.node, text)
     }
     for (const binding of attributeBindings) {
       const value = attributeValue(binding)
@@ -363,15 +411,17 @@ function redraw() {
         if (element.checked !== Boolean(value)) element.checked = Boolean(value)
       }
       else if (binding.kind === 'text') {
-        const text = shown(value); if (element.textContent !== text) element.textContent = text
+        const text = shown(value)
+        if (dom.textContent(element) !== text) dom.textContentSet(element, text)
       }
       else if (binding.kind === 'boolean') {
-        if (element.hasAttribute(binding.name) !== Boolean(value))
-          element.toggleAttribute(binding.name, Boolean(value))
+        if (dom.hasAttribute(element, binding.name) !== Boolean(value))
+          dom.toggleAttribute(element, binding.name, Boolean(value))
       }
       else {
-        const text = shown(value); if (element.getAttribute(binding.name) !== text)
-          element.setAttribute(binding.name, text)
+        const text = shown(value)
+        if (dom.getAttribute(element, binding.name) !== text)
+          dom.setAttribute(element, binding.name, text)
       }
     }
   } finally {
@@ -389,42 +439,39 @@ let state = arrival.initial('')
 // that swap and put back after.
 let failureBox = null
 function failureBoxKeep() {
-  if (document.getElementById(failureId) !== null) return
+  if (dom.getElementById(document, failureId) !== null) return
   if (failureBox === null) {
-    failureBox = document.createElement('div')
-    failureBox.id = failureId
-    failureBox.setAttribute('role', 'alert')
+    failureBox = dom.createElement(document, 'div')
+    dom.setAttribute(failureBox, 'id', failureId)
+    dom.setAttribute(failureBox, 'role', 'alert')
   }
-  document.body.append(failureBox)
+  dom.append(dom.body(document), failureBox)
 }
 
+// -> { document: the parsed document or null, tops: its top-level elements
+// (a document's: its body) }
 function markupParse(text) {
   if (documentStart.test(text)) {
     const parsed = new DOMParser().parseFromString(text, 'text/html')
-    return { document: parsed, tops: [parsed.body] }
+    return { document: parsed, tops: [dom.body(parsed)] }
   }
-  const template = document.createElement('template')
-  template.innerHTML = text
-  return { document: null, fragment: template.content, tops: [...template.content.children] }
+  const template = dom.createElement(document, 'template')
+  dom.innerHTMLSet(template, text)
+  const tops = []
+  for (let node = dom.firstChild(template.content); node !== null; node = dom.nextSibling(node))
+    if (dom.nodeType(node) === Node.ELEMENT_NODE) tops.push(node)
+  return { document: null, tops }
 }
 
-// The key of the stream that drew `element` or one of its ancestors.
-function ownerOf(element) {
-  for (let e = element; e !== null && e !== document.documentElement; e = e.parentElement) {
-    if (e === document.body) return state.documentOwner
-    if (e.id !== '' && has(state.owner, e.id)) return state.owner[e.id]
-  }
-  return null
-}
-
-// The keys of the streams that drew elements inside `element`.
-function heldBy(element) {
-  const keys = []
-  for (const [id, key] of Object.entries(state.owner)) {
-    const drawn = document.getElementById(id)
-    if (drawn !== null && drawn !== element && element.contains(drawn)) keys.push(key)
-  }
-  return keys
+// The page as the arrival rules read it (arrival.js, `targetFacts`): each
+// read is dom.js's, so no name in the markup stands between a rule and the
+// element it is about.
+const page = {
+  byId: (id) => dom.getElementById(document, id),
+  id: dom.id,
+  parent: dom.parentElement,
+  contains: dom.contains,
+  isBody: (element) => element === dom.body(document),
 }
 
 function factsOf(answer, call, stream) {
@@ -436,20 +483,15 @@ function factsOf(answer, call, stream) {
     const markup = markupParse(item.text)
     parsed[index] = markup
     if (markup.document !== null) {
-      items.push({ kind: 'html', targets: [{ kind: 'document', holds: heldBy(document.body) }] })
+      items.push({ kind: 'html', targets: [arrival.targetFacts(state, page, null, brought)] })
       return
     }
-    const targets = markup.tops.map((top) => {
-      const id = top.getAttribute('id')
-      if (id === null || id === '')
-        return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
-      const old = document.getElementById(id)
-      if (old === null)
-        return { kind: 'element', id, onPage: brought.has(id), owner: null, holds: [] }
-      return { kind: 'element', id, onPage: true, owner: ownerOf(old), holds: heldBy(old) }
-    })
-    items.push({ kind: 'html', targets })
-    for (const element of markup.fragment.querySelectorAll('[id]')) brought.add(element.id)
+    items.push({ kind: 'html',
+      targets: markup.tops.map((top) => arrival.targetFacts(state, page, dom.id(top), brought)) })
+    for (const top of markup.tops) {
+      brought.add(dom.id(top))
+      for (const element of dom.querySelectorAll(top, '[id]')) brought.add(dom.id(element))
+    }
   })
   return { parsed, facts: { build: answer.build, sum: answer.sum, call, stream, items } }
 }
@@ -463,29 +505,30 @@ const ignoreMorph = 'data-ignore-morph'
 // page's own element by the morph's own data-ignore-morph on both sides,
 // the engine's taken out and put back.
 function documentApply(parsed) {
-  const body = parsed.body
-  const failure = document.getElementById(failureId)
-  const failureNew = body.querySelector('#' + failureId)
+  const body = dom.body(parsed)
+  const old = dom.body(document)
+  const failure = dom.getElementById(document, failureId)
+  const failureNew = dom.getElementById(parsed, failureId)
   let detached = null
   if (failure !== null && failureNew !== null) {
-    failure.setAttribute(ignoreMorph, ''); failureNew.setAttribute(ignoreMorph, '')
+    dom.setAttribute(failure, ignoreMorph, ''); dom.setAttribute(failureNew, ignoreMorph, '')
   }
-  else if (failure !== null && failure === failureBox) { detached = failure; failure.remove() }
-  try { morph(document.body, fragmentOf(body), 'inner') } finally {
-    if (failure !== null) failure.removeAttribute(ignoreMorph)
+  else if (failure !== null && failure === failureBox) { detached = failure; dom.remove(failure) }
+  try { morph(old, fragmentOf(body), 'inner') } finally {
+    if (failure !== null) dom.removeAttribute(failure, ignoreMorph)
   }
-  for (const { name, value } of body.attributes)
-    if (document.body.getAttribute(name) !== value) document.body.setAttribute(name, value)
-  for (const { name } of [...document.body.attributes])
-    if (!body.hasAttribute(name)) document.body.removeAttribute(name)
-  if (detached !== null && document.getElementById(failureId) === null)
-    document.body.append(detached)
-  if (document.title !== parsed.title) document.title = parsed.title
+  for (const { name, value } of dom.attributes(body))
+    if (dom.getAttribute(old, name) !== value) dom.setAttribute(old, name, value)
+  for (const { name } of [...dom.attributes(old)])
+    if (!dom.hasAttribute(body, name)) dom.removeAttribute(old, name)
+  if (detached !== null && dom.getElementById(document, failureId) === null)
+    dom.append(old, detached)
+  if (dom.title(document) !== dom.title(parsed)) dom.titleSet(document, dom.title(parsed))
 }
 
 function fragmentOf(element) {
-  const fragment = document.createDocumentFragment()
-  fragment.append(...element.childNodes)
+  const fragment = dom.createDocumentFragment(document)
+  for (const child of [...dom.childNodes(element)]) dom.appendChild(fragment, child)
   return fragment
 }
 
@@ -493,23 +536,38 @@ function markupApply(parsed, step) {
   const markup = parsed[step.item]
   const top = markup.tops[step.target]
   if (step.action !== 'apply') {
-    report(`markup not applied (${step.action})`,
-      top.getAttribute('id') ?? top.nodeName.toLowerCase()); return
+    const why = step.action !== 'skip-nested' ? '' :
+      ': another live operation drew there first and keeps it; this one draws nothing'
+    report(`markup not applied (${step.action}${why})`,
+      dom.getAttribute(top, 'id') ?? dom.nodeName(top).toLowerCase()); return
   }
   if (markup.document !== null) { documentApply(markup.document); return }
   // Still on the page when its turn comes, or an earlier item removed it.
-  const old = document.getElementById(top.id)
+  const old = dom.getElementById(document, dom.id(top))
   if (old === null) {
     report('markup not applied (skip-missing: an earlier item of the answer removed it)',
-      top.id); return
+      dom.id(top)); return
   }
   morph(old, top, 'outer')
 }
 
+// One signals or js item. Whatever it holds, the items after it are run.
 function effectRun(item) {
+  try { effectApply(item) } catch (error) {
+    failed(`a ${item.kind} item could not be run (the rest is still applied)`, error)
+  }
+}
+
+function effectApply(item) {
   let value
   try { value = JSON.parse(item.text) } catch {
     report(`a ${item.kind} item that is not JSON`, item.text.slice(0, 80)); return
+  }
+  // The server writes an object for either kind; anything else is not its.
+  if (value === null || typeof value !== 'object' || Array.isArray(value) ||
+    (item.kind === 'js' && typeof value.code !== 'string')) {
+    report(`a ${item.kind} item that is not what the server writes (not run)`,
+      item.text.slice(0, 80)); return
   }
   if (item.kind === 'signals') {
     for (const [name, next] of Object.entries(value)) {
@@ -537,8 +595,17 @@ function effectRun(item) {
 }
 
 // One answer, in one uninterrupted step. `via` names how it came, for the
-// record. Returns the decision.
+// record. Returns the decision, always: an answer the engine could not
+// read off the page or decide on is said, and is an answer it is done with.
 function receive(answer, via, call, stream) {
+  try { return received(answer, via, call, stream) } catch (error) {
+    failed('an answer could not be applied', error)
+    return { apply: false, reason: 'could not be applied', steps: [], resolve: true,
+      stopStreams: false }
+  }
+}
+
+function received(answer, via, call, stream) {
   const started = performance.now()
   const { parsed, facts } = factsOf(answer, call, stream)
   const result = arrival.arrive(state, facts)
@@ -556,6 +623,9 @@ function receive(answer, via, call, stream) {
       answer.build)
   }
   if (!decision.apply) { report('answer ignored', decision.reason); return decision }
+  // The engine's own line in the failure notice's element is not markup an
+  // answer may morph: taken out, and put back after (liveNotice).
+  if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
   inStep = true
   try {
     // The markup first, then the page read again from what it put in
@@ -569,17 +639,18 @@ function receive(answer, via, call, stream) {
     inStep = false
   }
   redraw()
+  liveNotice()
   remember(record.applyMs, performance.now() - started)
-  if (development) unmarkedBraces(document.body)
+  if (development) unmarkedBraces(dom.body(document))
   return decision
 }
 
 // The page's handlers, signals and bindings, read from what is on it.
 function pageRead() {
   failureBoxKeep()
-  wireTree(document.body)
+  wireTree(dom.body(document))
   declarationsApply()
-  scan(document.documentElement)
+  scan(dom.documentElement(document))
 }
 
 // --- calls (section 6) -----------------------------------------------------
@@ -603,16 +674,58 @@ const pageId = pageIdDraw()
 let order = 0
 let build = ''
 
+// An id as the server reads one in a path (src/framework/parse.zig,
+// id_parse; the SDK's idParse): 32 lowercase hexadecimal digits, dashes
+// anywhere among them. The server matches a route's `:id` against nothing
+// else, so nothing else is sent. Its alphabet has no dot, slash, percent or
+// question mark: an id is always exactly the one segment it was written
+// into, in any encoding, and never `.` or `..`, which a URL resolves away
+// (`/a/../b` is `/b`: another operation).
+const idText = /^-*(?:[0-9a-f]-*){32}$/
+
+// A new id, for a record the page is about to create: 32 lowercase
+// hexadecimal digits, the shape `idText` takes and the server reads, and
+// never all zero, which the server reads as no id (parse.zig,
+// route_params_id). 128 bits from crypto.getRandomValues, taken when the
+// engine loads: it is there on a page served over plain http, where
+// crypto.randomUUID is not.
+const randomValues = crypto.getRandomValues.bind(crypto)
+const hexDigits = '0123456789abcdef'
+function genId() {
+  const bytes = new Uint8Array(16)
+  for (;;) {
+    randomValues(bytes)
+    let text = ''
+    for (const byte of bytes) text += hexDigits[byte >> 4] + hexDigits[byte & 15]
+    if (text !== '0'.repeat(32)) return text
+  }
+}
+
+// The route's path with the id in its place: each segment is the route's
+// own text or the id, never text of the caller's that could hold a slash.
+function pathOf(name, id) {
+  const segments = routes[name].path.split('/')
+  const takes = segments.includes(':id')
+  if (!takes && id !== null && id !== undefined)
+    throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
+  if (takes && (id === null || id === undefined))
+    throw new TypeError(`operation.${name}: this operation takes an id`)
+  if (takes && (typeof id !== 'string' || !idText.test(id))) {
+    throw new TypeError(`operation.${name}: ${JSON.stringify(id)}: an id is 32 lowercase ` +
+      'hexadecimal digits, with or without dashes')
+  }
+  return segments.map((segment) => {
+    if (segment === ':id') return id
+    // A second parameter of a path (`:sub_id`) has no place in a call yet.
+    if (segment.startsWith(':')) throw new TypeError(
+      `operation.${name}: its route's path has "${segment}", which a call cannot give`)
+    return segment
+  }).join('/')
+}
+
 function requestOf(name, id, data) {
   const route = routes[name]
-  let path = route.path
-  if (path.includes(':id')) {
-    if (id === null || id === undefined)
-      throw new TypeError(`operation.${name}: this operation takes an id`)
-    path = path.replace(':id', encodeURIComponent(String(id)))
-  } else if (id !== null && id !== undefined) {
-    throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
-  }
+  const path = pathOf(name, id)
   // cache 'no-store': an answer is never the browser's cache's, and a request
   // does not wait on the cache's entry for its address. Firefox holds a
   // second request of an address until the first has ended, and a stream
@@ -631,6 +744,9 @@ function requestOf(name, id, data) {
       throw new TypeError(`operation.${name}: the route does not declare "${key}"`)
     if (!primitive(value))
       throw new TypeError(`operation.${name}: "${key}" is not a string, a number or a boolean`)
+    // URLSearchParams writes a lone surrogate as U+FFFD: another value.
+    if (typeof value === 'string' && !value.isWellFormed())
+      throw new TypeError(`operation.${name}: "${key}" is not well-formed text`)
     query.set(key, typeof value === 'string' ? value : JSON.stringify(value))
   }
   const search = query.toString()
@@ -642,59 +758,130 @@ function headersOf(request, callOrder, extra) {
     'Kissly-Build': build, ...extra }
 }
 
+// Every call the page made and the engine has not finished with, by its
+// order. An entry is made in one place (callMake) and leaves in one
+// (settle), so a promise handed out always settles:
+//   call      { op, order, read }
+//   expire    what its carrier does when the time for a response to begin
+//             is up (a request: callPlain; a stream: callExpire)
+//   expired   that time is up and a response under way is waited for
+//   stream    the stream it rides on, null for a call that is not live and
+//             while its own answer is applied
+const callsOpen = new Map()
+
+function callMake(call) {
+  const entry = { call, settled: false, resolve: null, reject: null, timer: null, expire: null,
+    expired: false, stream: null }
+  const promise = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject })
+  callsOpen.set(call.order, entry)
+  entry.timer = setTimeout(() => { if (!entry.settled) entry.expire() }, options.replyBeginMs)
+  return { entry, promise }
+}
+
+// The one way a call ends: resolved when the engine finished with its
+// answer, rejected with the NoReply given.
+function settle(entry, noReply) {
+  if (entry.settled) return
+  entry.settled = true
+  clearTimeout(entry.timer)
+  callsOpen.delete(entry.call.order)
+  if (noReply === undefined) entry.resolve()
+  else entry.reject(noReply)
+}
+
+// Development: a call riding on a stream is on a stream that will act (a
+// request under way, a wait, or the page's return from the cache). Looked
+// at after every change to a stream; a call found with nothing to settle
+// it is the engine's bug, said and rejected.
+function callsCheck() {
+  if (!development) return
+  for (const entry of [...callsOpen.values()]) {
+    const stream = entry.stream
+    if (stream === null) continue
+    if (streams[stream.key] === stream && !stream.stopped && stream.riding === entry &&
+      (stream.controller !== null || stream.timer !== null || stream.paused)) continue
+    report('engine: a call was left with nothing to settle it', entry.call)
+    settle(entry, new NoReply(`operation.${entry.call.op}: left unanswered by the engine`, 'engine'))
+  }
+}
+
 // A call of an operation that is not live: one event on a response that
 // ends. Applied at the event's blank line, not at the response's end.
-function callPlain(name, call, request) {
-  return new Promise((resolve, reject) => {
-    const controller = new AbortController()
-    let begun = false
-    const timer = setTimeout(() => {
-      if (begun) return
-      controller.abort()
-      reject(new NoReply(`operation.${name}: no response began within ${options.replyBeginMs} ms`,
-        'timeout'))
-    }, options.replyBeginMs)
-    const answered = async () => {
-      let response
-      try {
-        response = await fetch(request.url, { ...request.init,
-          headers: headersOf(request, call.order, {}), signal: controller.signal })
-      } catch {
-        clearTimeout(timer)
-        reject(new NoReply(`operation.${name}: the connection failed`, 'connection'))
-        return
+// Every way out of it returns what settles the call: nothing (the engine
+// finished with its answer) or the NoReply.
+async function callPlain(entry, request) {
+  const name = entry.call.op
+  const controller = new AbortController()
+  let begun = false
+  entry.expire = () => {
+    // A response that began is waited for (section 6).
+    if (begun) return
+    controller.abort()
+    settle(entry, new NoReply(
+      `operation.${name}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+  }
+  settle(entry, await plainAnswer(entry, request, controller, () => { begun = true }))
+}
+
+async function plainAnswer(entry, request, controller, began) {
+  const name = entry.call.op
+  let response
+  try {
+    response = await fetch(request.url, { ...request.init,
+      headers: headersOf(request, entry.call.order, {}), signal: controller.signal })
+  } catch {
+    return new NoReply(`operation.${name}: the connection failed`, 'connection')
+  }
+  const events = new EventReader()
+  let how = 'ended'
+  try {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      // A response begins at the first byte of its body, which the engine
+      // reads itself: browsers differ in when they give the headers of a
+      // response whose body has not begun (Firefox holds a chunked one's
+      // until its first byte), and the time to begin must not.
+      began()
+      for (const event of events.feed(value)) {
+        if (event.event !== 'kissly') continue
+        const answer = answerRead(event.data)
+        reader.cancel().catch(() => {})
+        const decision = receive(answer, 'call', entry.call, null)
+        return decision.resolve ? undefined : new NoReply(
+          `operation.${name}: its answer was not one the engine finishes with (${decision.reason})`,
+          'unresolved')
       }
-      begun = true
-      clearTimeout(timer)
-      const events = new EventReader()
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-      let how = 'ended'
-      try {
-        for (;;) {
-          const { value, done } = await reader.read()
-          if (done) break
-          for (const event of events.feed(value)) {
-            if (event.event !== 'kissly') continue
-            receive(answerRead(event.data), 'call', call, null)
-            reader.cancel().catch(() => {})
-            resolve()
-            return
-          }
-        }
-      } catch (error) {
-        how = error instanceof WireError ? 'unreadable: ' + error.message : 'cut'
-      }
-      reject(new NoReply(`operation.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
-        how + (events.partial ? ', with part of an event' : ', with no part of an event')))
     }
-    answered()
-  })
+  } catch (error) {
+    how = error instanceof WireError ? 'unreadable: ' + error.message : 'cut'
+  }
+  return new NoReply(`operation.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
+    how + (events.partial ? ', with part of an event' : ', with no part of an event'))
 }
 
 // --- live streams (section 5) ----------------------------------------------
 
-// key -> { instance, request, pending, retryMs, timer, controller, stopped,
-//          paused }
+// key -> its stream:
+//   key, request   the operation and the request that opens it
+//   instance       the number of its opening, in the arrival rules' state
+//   controller     the request under way, or null
+//   begun          that request's response has given a byte of its body
+//   timer          the wait before it is opened again, or null
+//   paused         closed while the page is in the back/forward cache
+//   stopped        replaced, or stopped with every stream: nothing more
+//                  happens on it
+//   riding         the call it answers with its first event, or null
+//   told           the wait the server gave in `retry:`, or null
+//   silence        the timer of the request under way: no byte for
+//                  streamSilenceMs closes it
+//   delivered      that request has given a whole event
+//   failures       how many of its requests in a row failed (streamRetry)
+//   silentBefore   the last of them by silence
+// A stream that is not stopped has a request under way, a wait, or is
+// paused: there is always something that will act on it, and so on the
+// call riding on it (callsCheck).
 const streams = {}
 let hidden = false
 
@@ -704,43 +891,134 @@ function streamOpened(key, options) {
   return result.instance
 }
 
+// The call riding on a stream, until it is settled.
+function riding(stream) {
+  return stream.riding !== null && !stream.riding.settled ? stream.riding : null
+}
+
+// The request under way and the wait, ended; what its request had read no
+// longer counts.
+function streamQuiet(stream) {
+  clearTimeout(stream.timer)
+  stream.timer = null
+  clearTimeout(stream.silence)
+  stream.silence = null
+  if (stream.controller !== null) stream.controller.abort()
+  stream.controller = null
+  stream.begun = false
+}
+
 // Opens the stream of `key` with `request`, or replaces it: the server
 // takes the same key's request as the end of the old one. A call rides on
 // it, and its promise resolves at the stream's first event.
-function streamOpen(key, request, { sum = null, ownsDocument = false, pending = null } = {}) {
+function streamOpen(key, request, { sum = null, ownsDocument = false, entry = null } = {}) {
   const previous = streams[key]
   if (previous !== undefined) {
-    clearTimeout(previous.timer)
+    streamQuiet(previous)
     previous.stopped = true
-    if (previous.controller !== null) previous.controller.abort()
     // A live call replaced before its first event: the engine is done with it.
-    if (previous.pending !== null) {
-      previous.pending.resolve();
-      remember(record.decisions, { via: 'stream', op: previous.pending.call.op,
-        order: previous.pending.call.order, key, reason: 'replaced before its answer: resolved' })
+    const replaced = riding(previous)
+    if (replaced !== null) {
+      remember(record.decisions, { via: 'stream', op: replaced.call.op,
+        order: replaced.call.order, key, reason: 'replaced before its answer: resolved' })
+      settle(replaced)
     }
   }
   const stream = {
-    instance: streamOpened(key, { sum, ownsDocument }), request, retryMs: null,
-    timer: null,
-    controller: null, stopped: false, paused: false, pending,
+    key, request, instance: streamOpened(key, { sum, ownsDocument }), controller: null,
+    begun: false, timer: null, paused: false, stopped: false, riding: entry, told: null,
+    silence: null, delivered: false,
+    // A stream that replaces a failing one is the same page's part, still
+    // not updated: it has to deliver to be taken for working.
+    failures: previous === undefined ? 0 : previous.failures,
+    silentBefore: previous === undefined ? false : previous.silentBefore,
   }
   streams[key] = stream
-  streamConnect(key, stream)
-}
-
-function streamsStop() {
-  for (const [key, stream] of Object.entries(streams)) {
-    clearTimeout(stream.timer)
-    stream.stopped = true
-    if (stream.controller !== null) stream.controller.abort()
-    if (stream.pending !== null) { stream.pending.resolve(); stream.pending = null }
-    if (state.streams[key].open) state = arrival.closed(state, key)
+  if (entry !== null) {
+    entry.stream = stream
+    entry.expire = () => callExpire(entry, stream)
   }
+  streamConnect(stream)
+  callsCheck()
 }
 
-async function streamConnect(key, stream) {
-  if (state.outOfDate || hidden) return
+// A live call's time to begin is up. A response that began is waited for,
+// and the call rejected if it ends without the answer (streamRetry); with
+// none under way the call has no reply, and its stream goes on as the
+// page's, no longer a call.
+function callExpire(entry, stream) {
+  if (stream.begun) { entry.expired = true; return }
+  const connecting = stream.controller !== null
+  settle(entry, new NoReply(
+    `operation.${entry.call.op}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+  if (!connecting) return
+  streamQuiet(stream)
+  streamRetry(stream, 'ended')
+}
+
+// Another build's answer arrived: every stream is closed and none opens
+// again. A call riding on one is finished with.
+function streamsStop() {
+  for (const stream of Object.values(streams)) {
+    streamQuiet(stream)
+    stream.stopped = true
+    const entry = riding(stream)
+    if (entry !== null) settle(entry)
+    if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  }
+  liveNotice()
+  callsCheck()
+}
+
+// The request under way is closed if it gives no byte for the silence's
+// time, and its stream opened again.
+function silenceArm(stream, controller) {
+  clearTimeout(stream.silence)
+  stream.silence = setTimeout(() => {
+    stream.silence = null
+    if (stream.controller !== controller) return
+    report('a stream that gave nothing, not a heartbeat (closed, to be opened again)',
+      { operation: stream.key, ms: options.silenceMs })
+    streamQuiet(stream)
+    streamRetry(stream, 'silent')
+  }, options.silenceMs)
+}
+
+// The stream works: its failures are behind it.
+function streamHeard(stream) {
+  stream.silentBefore = false
+  if (stream.failures === 0) return
+  stream.failures = 0
+  liveNotice()
+}
+
+// The page says that a part of it is not being updated, in the failure
+// notice's element, while any of its streams has failed twice in a row;
+// the line goes when that stream delivers again. A page of another build
+// has its own notice.
+let liveNoticeElement = null
+function liveNotice() {
+  const failing = !state.outOfDate && Object.values(streams).some((stream) =>
+    !stream.stopped && stream.failures >= streamFailuresNotice)
+  const box = dom.getElementById(document, failureId)
+  if (!failing || box === null) {
+    if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
+    liveNoticeElement = null
+    return
+  }
+  if (liveNoticeElement === null) {
+    liveNoticeElement = dom.createElement(document, 'p')
+    dom.setAttribute(liveNoticeElement, 'data-kissly-notice', 'live')
+    dom.textContentSet(liveNoticeElement, liveNoticeText)
+    report('a stream failed twice in a row: the page says it is not receiving live updates',
+      Object.values(streams).filter((s) => !s.stopped && s.failures > 0).map((s) => s.key))
+  }
+  if (dom.parentNode(liveNoticeElement) !== box) dom.append(box, liveNoticeElement)
+}
+
+async function streamConnect(stream) {
+  // In the back/forward cache nothing is opened; the return opens it.
+  if (hidden) { stream.paused = true; return }
   const controller = new AbortController()
   stream.controller = controller
   const instance = stream.instance
@@ -749,102 +1027,132 @@ async function streamConnect(key, stream) {
   // event: a refusal for room ran nothing, so the retry is still the call.
   // The document's own stream, and a reopening after the call is answered,
   // send 0: they are not calls.
-  const callOrder = stream.pending === null ? 0 : stream.pending.call.order
-  let begun = false
-  const timer = stream.pending === null ? null : setTimeout(() => {
-    if (begun || stream.pending === null) return
-    const pending = stream.pending
-    stream.pending = null
-    pending.reject(new NoReply(
-      `operation.${pending.call.op}: no response began within ${options.replyBeginMs} ms`,
-      'timeout'))
-    controller.abort()
-    streamRetry(key, stream)
-  }, options.replyBeginMs)
+  const entry = riding(stream)
+  const callOrder = entry === null ? 0 : entry.call.order
+  let ended = 'ended'
+  stream.delivered = false
+  silenceArm(stream, controller)
   try {
     const response = await fetch(stream.request.url, { ...stream.request.init,
       headers: headersOf(stream.request, callOrder, { 'Kissly-Stream': '1' }),
       signal: controller.signal })
-    begun = true
-    clearTimeout(timer)
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
     for (;;) {
       const { value, done } = await reader.read()
+      // Ended by the engine (replaced, stopped, paused, out of time):
+      // whoever ended it says what happens next.
+      if (stream.controller !== controller) return
       if (done) break
-      for (const event of events.feed(value)) streamEvent(key, stream, instance, event)
-      if (events.retry !== null) stream.retryMs = events.retry
+      silenceArm(stream, controller)
+      stream.begun = true
+      // Heard from again after an event: no stream that lets one event
+      // through and then holds the rest.
+      if (stream.delivered) streamHeard(stream)
+      for (const event of events.feed(value)) streamEvent(stream, instance, event)
+      if (events.retry !== null) stream.told = events.retry
     }
-  } catch {
-    clearTimeout(timer)
-    if (controller.signal.aborted) return
+  } catch (error) {
+    if (stream.controller !== controller) return
+    // An event over the size the engine reads (wire.js): the response is
+    // read no further, and the next opening would bring the same.
+    if (error instanceof WireError) {
+      ended = 'unreadable'
+      report('a stream that cannot be read (closed, to be opened again)',
+        { operation: stream.key, why: error.message })
+    }
+    controller.abort()
   }
-  if (events.retry !== null) stream.retryMs = events.retry
-  streamRetry(key, stream)
+  if (events.retry !== null) stream.told = events.retry
+  clearTimeout(stream.silence)
+  stream.silence = null
+  stream.controller = null
+  stream.begun = false
+  streamRetry(stream, ended)
 }
 
-function streamEvent(key, stream, instance, event) {
+function streamEvent(stream, instance, event) {
   if (event.event !== 'kissly') return
   let answer
   try { answer = answerRead(event.data) } catch (error) {
     report('an event that does not parse', String(error)); return
   }
+  stream.delivered = true
+  if (!stream.silentBefore) streamHeard(stream)
   // The call riding on the stream is taken off it while its answer is
-  // applied: the answer's own js may replace the stream.
-  const pending = streams[key] === stream ? stream.pending : null
-  stream.pending = null
-  const decision = receive(answer, 'stream', pending === null ? null : pending.call,
-    { key, instance })
-  if (pending === null) return
-  if (decision.resolve) {
-    pending.resolve()
-    // A live call answered with the failure notice failed as any call
-    // does: the server opened no stream and ended its answer. The call is
-    // not sent again, and no stream of its key is opened again.
-    if (streams[key] === stream && noticeOnly(answer)) streamDrop(key, stream, pending.call)
-  } else if (streams[key] === stream && stream.pending === null) stream.pending = pending
+  // applied: the answer's own js may replace the stream, and the call is
+  // this answer's, not one replaced before its answer.
+  const entry = riding(stream)
+  stream.riding = null
+  if (entry !== null) entry.stream = null
+  const decision = receive(answer, 'stream', entry === null ? null : entry.call,
+    { key: stream.key, instance })
+  if (entry === null) return
+  settle(entry, decision.resolve ? undefined : new NoReply(
+    `operation.${entry.call.op}: its stream was closed before its answer`, 'stream'))
+  // A live call answered with the failure notice failed as any call
+  // does: the server opened no stream and ended its answer. The call is
+  // not sent again, and no stream of its key is opened again.
+  if (decision.resolve && streams[stream.key] === stream && !stream.stopped && noticeOnly(answer))
+    streamDrop(stream, entry.call)
+  callsCheck()
 }
 
 // The framework's failure notice alone: one html item, its one element.
 function noticeOnly(answer) {
-  if (answer.items.length !== 1 || answer.items[0].kind !== 'html') return false
-  const markup = markupParse(answer.items[0].text)
-  return markup.document === null && markup.tops.length === 1 && markup.tops[0].id === failureId
+  const [item, second] = answer.items
+  if (item === undefined || second !== undefined || item.kind !== 'html') return false
+  const markup = markupParse(item.text)
+  const [top, other] = markup.tops
+  return markup.document === null && top !== undefined && other === undefined &&
+    dom.id(top) === failureId
 }
 
-function streamDrop(key, stream, call) {
-  clearTimeout(stream.timer)
+function streamDrop(stream, call) {
+  streamQuiet(stream)
   stream.stopped = true
-  if (state.streams[key].open) state = arrival.closed(state, key)
-  remember(record.decisions, { via: 'stream', op: call.op, order: call.order, key,
+  if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  remember(record.decisions, { via: 'stream', op: call.op, order: call.order, key: stream.key,
     reason: 'a live call answered with the notice: no stream opened' })
+  liveNotice()
 }
 
-// Ended (its lifetime, the server, a cut, a refusal for room): opened again
-// with the same request after the server's wait or a second, as a new
-// instance. A call riding on it waits through the retries until its time.
-function streamRetry(key, stream) {
-  if (stream.stopped || streams[key] !== stream || state.outOfDate) return
-  if (state.streams[key].open) state = arrival.closed(state, key)
-  if (stream.pending !== null && performance.now() > stream.pending.deadline) {
-    const pending = stream.pending
-    stream.pending = null
-    pending.reject(new NoReply(
-      `operation.${pending.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
+// How long before the stream is opened again (the numbers' reasons are
+// beside them, at the top).
+function streamWait(stream) {
+  const told = stream.told === null ? options.retryMinMs :
+    Math.min(Math.max(stream.told, options.retryMinMs), options.retryMaxMs)
+  if (stream.failures === 0) return told
+  const doubled = Math.min(options.backoffMaxMs,
+    options.retryMinMs * 2 ** Math.min(stream.failures - 1, 30))
+  const spread = 1 + (Math.random() * 2 - 1) * streamSpreadPercent / 100
+  return Math.max(told, options.retryMinMs, doubled * spread)
+}
+
+// Ended (its lifetime, the server, a cut, a refusal for room, silence, an
+// event that cannot be read): opened again with the same request, as a new
+// instance, after streamWait. A request that ended as the server ends one,
+// having given an event, worked; any other failed. A call riding on it
+// waits through the retries until its time.
+function streamRetry(stream, ended) {
+  if (stream.stopped) return
+  if (ended !== 'ended' || !stream.delivered) stream.failures++
+  stream.silentBefore = ended === 'silent'
+  liveNotice()
+  if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  const entry = riding(stream)
+  if (entry !== null && entry.expired) {
+    settle(entry, new NoReply(
+      `operation.${entry.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
   }
-  if (stream.paused) return
+  const wait = streamWait(stream)
+  remember(record.waits, { key: stream.key, ended, failures: stream.failures, wait })
   stream.timer = setTimeout(() => {
-    if (streams[key] !== stream || stream.stopped || stream.paused || hidden ||
-      state.outOfDate) return
-    stream.instance = streamOpened(key, {})
-    streamConnect(key, stream)
-  }, stream.retryMs ?? options.streamRetryMs)
-}
-
-function callLive(name, call, request) {
-  return new Promise((resolve, reject) => {
-    streamOpen(name, request,
-      { pending: { call, resolve, reject, deadline: performance.now() + options.replyBeginMs } })
-  })
+    stream.timer = null
+    stream.instance = streamOpened(stream.key, {})
+    streamConnect(stream)
+    callsCheck()
+  }, wait)
+  callsCheck()
 }
 
 export const operation = Object.freeze(Object.fromEntries(
@@ -852,8 +1160,12 @@ export const operation = Object.freeze(Object.fromEntries(
   const request = requestOf(name, id, data)
   if (order >= orderMax) throw new RangeError('this page has made its last call')
   order += 1
-  const call = { op: name, order, read: routes[name].read }
-  return routes[name].live ? callLive(name, call, request) : callPlain(name, call, request)
+  const { entry, promise } = callMake({ op: name, order, read: routes[name].read })
+  // A page that is out of date opens no stream: its call of a live
+  // operation goes as any call, and is answered with the notice.
+  if (routes[name].live && !state.outOfDate) streamOpen(name, request, { entry })
+  else callPlain(entry, request)
+  return promise
 }])))
 
 // The document's own operation, by its address: the key of its stream.
@@ -873,46 +1185,47 @@ function documentOperation() {
 function pageHide(event) {
   if (!event.persisted) return
   hidden = true
-  for (const [key, stream] of Object.entries(streams)) {
+  for (const stream of Object.values(streams)) {
     if (stream.stopped) continue
-    clearTimeout(stream.timer)
+    streamQuiet(stream)
     stream.paused = true
-    if (stream.controller !== null) stream.controller.abort()
-    if (state.streams[key].open) state = arrival.closed(state, key)
+    if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
   }
+  callsCheck()
 }
 
 function pageShow(event) {
   if (!event.persisted) return
   hidden = false
-  for (const [key, stream] of Object.entries(streams)) {
+  for (const stream of Object.values(streams)) {
     if (!stream.paused) continue
     stream.paused = false
-    stream.instance = streamOpened(key, {})
-    streamConnect(key, stream)
+    stream.instance = streamOpened(stream.key, {})
+    streamConnect(stream)
   }
+  callsCheck()
 }
 
 // --- the first fill --------------------------------------------------------
 
 function fatal(error) {
   failed('this page could not start', error)
-  const box = document.createElement('div')
-  box.id = 'kissly-error'
-  box.setAttribute('role', 'alert')
-  box.textContent = `This page could not start: ${error.message ?? error}`
-  document.body.prepend(box)
+  const box = dom.createElement(document, 'div')
+  dom.setAttribute(box, 'id', 'kissly-error')
+  dom.setAttribute(box, 'role', 'alert')
+  dom.textContentSet(box, `This page could not start: ${error.message ?? error}`)
+  dom.prepend(dom.body(document), box)
 }
 
 // The answer script the server appended: the document's last node, or none
 // (a script of that type anywhere else is not the server's).
 function answerScriptFind() {
-  const all = document.querySelectorAll('script[type="kissly-answer"]')
-  const script = all[all.length - 1]
-  if (script === undefined || script.namespaceURI !== htmlNamespace) return null
-  for (let node = script; node !== document.documentElement; node = node.parentNode)
-    if (node.nextSibling !== null) return null
-  try { return answerScriptRead(script.textContent) } catch (error) {
+  const all = [...dom.querySelectorAllOf(document, 'script[type="kissly-answer"]')]
+  const script = all.pop()
+  if (script === undefined || dom.namespaceURI(script) !== htmlNamespace) return null
+  for (let node = script; node !== dom.documentElement(document); node = dom.parentNode(node))
+    if (dom.nextSibling(node) !== null) return null
+  try { return answerScriptRead(dom.textContent(script)) } catch (error) {
     report('an answer script that does not parse', String(error)); return null
   }
 }
@@ -932,8 +1245,8 @@ function init() {
     if (answer !== null) for (const item of answer.items) effectRun(item)
     redraw()
     remember(record.applyMs, performance.now() - started)
-    document.documentElement.style.visibility = ''
-    if (development) unmarkedBraces(document.body)
+    dom.style(dom.documentElement(document)).visibility = ''
+    if (development) unmarkedBraces(dom.body(document))
     if (answer !== null && answer.live) {
       const key = documentOperation()
       const request = { url: location.pathname + location.search,
@@ -943,7 +1256,7 @@ function init() {
     }
   } catch (error) {
     fatal(error)
-    document.documentElement.style.visibility = ''
+    dom.style(dom.documentElement(document)).visibility = ''
   }
 }
 
@@ -951,7 +1264,7 @@ function init() {
 // each answer. A handler the build never marked is refused by the policy,
 // which the browser reports.
 function unmarkedBraces(top) {
-  const walker = document.createTreeWalker(top, NodeFilter.SHOW_TEXT)
+  const walker = dom.createTreeWalker(document, top, NodeFilter.SHOW_TEXT)
   for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
     const open = node.data.indexOf('{{')
     if (open >= 0 && node.data.indexOf('}}', open) > open)
@@ -963,28 +1276,38 @@ function policyViolation(event) {
   if (event.effectiveDirective === 'script-src-attr' ||
     (event.effectiveDirective === 'script-src-elem' && event.blockedURI === 'inline')) {
     report('markup with a handler the build never marked (the policy refused it)', {
-      element: event.target?.nodeName?.toLowerCase() ?? null, sample: event.sample,
+      element: event.target instanceof Node ? dom.nodeName(event.target).toLowerCase() : null,
+      sample: event.sample,
       directive: event.effectiveDirective })
   }
 }
 
 // Tests shorten the waiting policy, in development only.
-const options = { replyBeginMs, streamRetryMs }
+const options = { replyBeginMs, silenceMs: streamSilenceMs, retryMinMs: streamRetryMinMs,
+  retryMaxMs: streamRetryMaxMs, backoffMaxMs: streamBackoffMaxMs }
 
 if (!second) {
   // Hidden until the first fill (client-light-state.md, "The first load").
-  document.documentElement.style.visibility = 'hidden'
-  if (development) document.addEventListener('securitypolicyviolation', policyViolation, true)
+  dom.style(dom.documentElement(document)).visibility = 'hidden'
+  if (development)
+    dom.addEventListener(document, 'securitypolicyviolation', policyViolation, true)
   // Handlers on markup the developer's own code adds.
   new MutationObserver((mutations) => {
     for (const mutation of mutations) for (const node of mutation.addedNodes) wireTree(node)
   }).observe(document, { childList: true, subtree: true })
   addEventListener('pagehide', pageHide)
   addEventListener('pageshow', pageShow)
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
+  if (dom.readyState(document) === 'loading')
+    dom.addEventListener(document, 'DOMContentLoaded', init)
   else init()
+  globalThis[mark] = true
+  // A name of the page's, as `kissly` is: a handler, a signals script's
+  // function and an answer's js all read it bare, and a page's own
+  // `genId`, declared in any of them, is the one its code then means.
+  globalThis.genId = genId
   globalThis.kissly = {
     operation,
+    genId,
     get ready() { return ready },
     debug: !development ? null : {
       record, options, pageId,

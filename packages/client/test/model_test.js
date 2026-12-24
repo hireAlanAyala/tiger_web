@@ -97,7 +97,7 @@ function runOne(run) {
   // The model's own account, kept apart from the function's state.
   const drawn = new Set() // ids the stream drew
   let documentDrawn = false
-  let lastSumShown = null // the sum the stream last applied or skipped
+  let lastSumShown = null // the sum of the stream's last event, if all its markup was applied
   const newestRead = {} // read op -> the highest order the model applied
   let liveRemoved = false // a call removed the live element before the stream drew it
 
@@ -133,21 +133,17 @@ function runOne(run) {
     if (sum !== last) current.queue.push({ seq: ++current.seq, sum, call: null })
   }
 
-  // The facts, read off the abstract page the way the engine reads them
-  // off the DOM: from the function's own state.
-  function ownerFromState(id) {
-    for (const e of ancestry(id)) if (Object.hasOwn(state.owner, e)) return state.owner[e]
-    return state.documentOwner
+  // The facts, read off the abstract page by the function the engine reads
+  // them with (arrival.targetFacts): an element here is its id.
+  const page = {
+    byId: (id) => (present.has(id) ? id : null),
+    id: (element) => (element === 'body' ? '' : element),
+    parent: (element) => (element === 'body' ? null : parentOf[element]),
+    contains: (outer, inner) => outer === inner || descendantsOf(outer).includes(inner),
+    isBody: (element) => element === 'body',
   }
-  function heldFromState(id) {
-    return Object.entries(state.owner).filter(([d]) => d !== id && present.has(d) && (id === null || descendantsOf(id).includes(d))).map(([, key]) => key)
-  }
-  function targetFacts(target) {
-    if (target.kind === 'document') return { kind: 'document', holds: heldFromState(null) }
-    if (target.id === null) return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
-    if (!present.has(target.id)) return { kind: 'element', id: target.id, onPage: false, owner: null, holds: [] }
-    return { kind: 'element', id: target.id, onPage: true, owner: ownerFromState(target.id), holds: heldFromState(target.id) }
-  }
+  const targetFacts = (target) =>
+    arrival.targetFacts(state, page, target.kind === 'document' ? null : target.id ?? '', new Set())
   const factsOf = (sum, buildOf, call, stream, items) => ({
     build: buildOf, sum, call, stream,
     items: items.map((item) => (item.kind === 'html' ? { kind: 'html', targets: item.targets.map(targetFacts) } : { kind: item.kind })),
@@ -313,8 +309,10 @@ function runOne(run) {
     } else {
       if (!decision.apply) fail(step, `rule 4: the current stream's event not applied (${decision.reason})`)
       stepsCheck(step, items, decision, true, `event #${event.seq}`)
+      // Remembered as shown only when all of its markup was put in place.
+      const whole = items.every((item) => item.kind !== 'html' || item.targets.every((target) => expectedAction(target, true) === 'apply'))
       pageApply(step, items, decision, event.sum, true)
-      lastSumShown = event.sum
+      lastSumShown = whole ? event.sum : null
     }
     if (event.call !== null) {
       const call = calls.find((c) => c.order === event.call.order)

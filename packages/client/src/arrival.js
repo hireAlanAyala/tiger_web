@@ -11,7 +11,9 @@
 //      a stream instance that was replaced or closed is ignored.
 //   2. What a stream draws, nothing else touches: markup for an element a
 //      stream drew, for one inside it, or for one that holds it, is not
-//      applied unless it comes from that stream.
+//      applied unless it comes from that stream. Another stream's markup
+//      too: of two live operations, one drawing inside the other's
+//      element, the first to draw keeps it and the other draws nothing.
 //   3. Of two calls of one read operation, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
@@ -19,12 +21,17 @@
 // by its own check; then its signals and js in the list's order. Before
 // all of it, an answer of another build applies its notice alone, and a
 // stream's event whose sum is the last that stream's key applied repeats
-// nothing (section 5).
+// nothing (section 5). A sum is remembered only for what the page shows:
+// an event any of whose markup was not applied leaves no sum, so the same
+// render sent again (the stream's next opening) is applied again, not
+// taken for shown.
 //
 // The state:
 //   build         the build of the document the engine loaded with
 //   outOfDate     an answer of another build arrived: no stream opens again
-//   streams       key -> { instance, lastSum, open }. A key is a live
+//   streams       key -> { instance, lastSum, open }. lastSum: the sum of
+//                 the key's last event if all its markup was applied, else
+//                 null. A key is a live
 //                 operation's name: the server keys a stream by (visitor,
 //                 page, operation), and a document has one visitor and page.
 //   owner         element id -> the key of the stream that drew it. Ids, not
@@ -57,7 +64,8 @@
 //   reason       why, in words (development reports it; tests read it)
 //   steps        what to do, in order: { item, target, action } for each
 //                target of each html item ('apply', 'skip-no-id',
-//                'skip-missing', 'skip-drawn', 'skip-out-of-date'), then
+//                'skip-missing', 'skip-drawn', 'skip-nested' (a stream's
+//                markup where another stream drew), 'skip-out-of-date'), then
 //                { item, action: 'run' } for each js and signals item
 //   resolve      the call's promise resolves: every answer the engine
 //                finished with, an ignored one too, but an event of a
@@ -95,6 +103,53 @@ export function closed(state, key) {
   const next = copy(state)
   next.streams[key].open = false
   return next
+}
+
+// The facts of one top-level element of an answer's markup, read off the
+// page: of the element with the id `id` (null or '': it has none), or of a
+// whole document (`id` null and `whole`). The engine and the model test
+// read them with this one function, each through its own `page`:
+//   byId(id)          the element of that id on the page, or null
+//   id(element)       its id, '' for none
+//   parent(element)   its parent element, null above the root
+//   contains(a, b)    whether b is a or inside it
+//   isBody(element)   whether it is the page's <body>
+// `brought`: the ids an earlier item of the same answer brings.
+export function targetFacts(state, page, id, brought) {
+  if (id === null) return { kind: 'document', holds: heldBy(state, page, null) }
+  if (id === '') return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
+  const element = page.byId(id)
+  if (element === null)
+    return { kind: 'element', id, onPage: brought.has(id), owner: null, holds: [] }
+  return { kind: 'element', id, onPage: true, owner: ownerOf(state, page, element),
+    holds: heldBy(state, page, element) }
+}
+
+// The key of the stream that drew `element` or one of its ancestors.
+function ownerOf(state, page, element) {
+  for (let e = element; e !== null; e = page.parent(e)) {
+    if (page.isBody(e)) return state.documentOwner
+    const id = page.id(e)
+    if (id !== '' && Object.hasOwn(state.owner, id)) return state.owner[id]
+  }
+  return null
+}
+
+// The keys of the streams that drew elements inside `element` (null: on the
+// page at all).
+function heldBy(state, page, element) {
+  const keys = []
+  for (const [id, key] of Object.entries(state.owner)) {
+    const drawn = page.byId(id)
+    if (drawn === null || drawn === element) continue
+    if (element === null || page.contains(element, drawn)) keys.push(key)
+  }
+  return keys
+}
+
+// Whether the stream of `key` is open: its current instance's events count.
+export function isOpen(state, key) {
+  return state.streams[key].open
 }
 
 export function arrive(state, facts) {
@@ -135,7 +190,8 @@ export function arrive(state, facts) {
   if (key !== null && next.streams[key].lastSum === facts.sum) {
     return decided(next, false, 'the same sum as the last event of this stream', [], true, false)
   }
-  if (key !== null) next.streams[key].lastSum = facts.sum
+  if (key !== null)
+    next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
   facts.items.forEach((item, index) => {
     if (item.kind !== 'html') steps.push({ item: index, action: 'run' })
   })
@@ -151,8 +207,8 @@ function targetAction(state, target, key) {
   // stream's drawing (section 3).
   if (target.kind === 'element' && target.id === failureId) return 'apply'
   const owner = target.kind === 'document' ? state.documentOwner : target.owner
-  if (drawnByOther(owner)) return 'skip-drawn'
-  if (target.holds.some(drawnByOther)) return 'skip-drawn'
+  if (drawnByOther(owner) || target.holds.some(drawnByOther))
+    return key === null ? 'skip-drawn' : 'skip-nested'
   return 'apply'
 }
 

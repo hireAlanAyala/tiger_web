@@ -1001,6 +1001,27 @@ Seen on the way and left open:
   memory, not a slot's. Starts with replay of workers, which the
   decision refuses.
 
+## The browser engine (packages/client): left by its tenth review (2026-12-23)
+
+- **Trusted Types.** The engine has no policy. It makes markup from
+  text in three places: `DOMParser.parseFromString` (a whole
+  document), `template.innerHTML` (an answer's elements), both in
+  `src/engine.js`'s `markupParse`, and the swap's own
+  `innerHTML` (`src/vendor/morph.js`, `dom.innerHTMLSet`; line 516
+  when the review read it). On a page whose policy says
+  `require-trusted-types-for 'script'` each of them throws, so no
+  answer's markup can be applied there today: the call still settles
+  and the failure is logged (`browser_test.js`, section M). Owed: one
+  named policy the engine creates, and `trusted-types <name>` in the
+  policy the server sends.
+- **For the guide (client-travel.md, step 6), one sentence:** rows of
+  a list with no ids are matched by their place, so a row added above
+  moves what a person typed in a row's field to the row now in that
+  place; give each row an id.
+- **Not redone after the engine's changes:** the measurements of
+  `deployment_measure.js` (tabs, proxies) and the WebKitGTK run by
+  hand.
+
 ## After the per-project compile (2026-12-05)
 
 What `project-compile.md` and `runtime-topology.md` left open when they

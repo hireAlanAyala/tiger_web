@@ -40,6 +40,17 @@ export function render(ctx) {
 // The filter `replace` answers with a js item that calls the operation
 // again with the filter `a`: the stream is replaced while the engine is
 // still reading the events of the chunk that brought it.
+// A second live operation that draws the element the inventory is inside:
+// two live operations nested (client-travel.md, "Chosen here").
+export function renderShopLive(ctx) {
+  const inventory = ctx.prefetched.inventory
+  return [html(`<section id="shop-main" class="live" data-drawn-by="shop-live" data-version="${inventory.version}">
+  <h2 id="shop-h">Shop live</h2>
+  ${inventoryMarkup(inventory, '', 'shop-live')}
+  <p id="shop-message"><!--k:3--><!--/k--></p>
+</section>`)]
+}
+
 export function renderInventory(ctx) {
   const filter = ctx.prefetched.filter
   const items = [

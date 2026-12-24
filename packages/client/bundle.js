@@ -20,6 +20,7 @@ const source = path.join(import.meta.dirname, 'src')
 
 // Every module, after the ones it imports. The table is the build's.
 const modules = [
+  { name: './dom.js', file: path.join(source, 'dom.js') },
   { name: './vendor/morph.js', file: path.join(source, 'vendor', 'morph.js') },
   { name: './signals_script.js', file: path.join(source, 'signals_script.js') },
   { name: './wire.js', file: path.join(source, 'wire.js') },
@@ -53,9 +54,9 @@ function linked(text, name, scopes) {
   const lines = text.split('\n').map((line, number) => {
     const where = `${name}:${number + 1}`
     const named = importNamed.exec(line)
-    if (named !== null) return `const { ${named[1]} } = ${scopeOf(scopes, named[2], where)};`
+    if (named !== null) return `const { ${named[1]} } = ${scopeOf(scopes, from(name, named[2]), where)};`
     const all = importAll.exec(line)
-    if (all !== null) return `const ${all[1]} = ${scopeOf(scopes, all[2], where)};`
+    if (all !== null) return `const ${all[1]} = ${scopeOf(scopes, from(name, all[2]), where)};`
     const declared = exported.exec(line)
     if (declared !== null) {
       exports.push(declared[1])
@@ -67,6 +68,12 @@ function linked(text, name, scopes) {
   })
   if (exports.length === 0) throw new Error(`${name}: exports nothing`)
   return lines.join('\n') + `\nreturn { ${exports.join(', ')} };`
+}
+
+// What `importer` imports as `imported`, as the modules above are named:
+// from src/.
+function from(importer, imported) {
+  return './' + path.posix.join(path.posix.dirname(importer), imported)
 }
 
 function scopeOf(scopes, imported, where) {

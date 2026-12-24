@@ -5,6 +5,6 @@
   "description": "The browser engine: signals, {{ }}, operation calls, live streams and the arrival rules",
   "type": "module",
   "scripts": {
-    "test": "node test/vectors_test.js && node test/model_test.js && node test/browser_test.js"
+    "test": "node test/vectors_test.js && node test/model_test.js && node test/explore_test.js && node test/wire_test.js && node test/browser_test.js"
   }
 }

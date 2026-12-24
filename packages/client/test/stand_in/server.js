@@ -34,6 +34,7 @@ import * as shop from './pages/shop.js'
 import * as itemsPage from './pages/items.js'
 import * as misc from './pages/misc.js'
 import * as form from './pages/form.js'
+import * as edge from './pages/edge.js'
 
 export { policy }
 export const hostile = '</script><!--<script>  "\'`\\ ${x} </SCRIPT ' + 'x'.repeat(30 * 1024)
@@ -54,9 +55,11 @@ export function callSendWhole(res, event) {
   res.end()
 }
 // A navigation's document, with a new visitor's cookie when it has none.
-export function documentSendWhole(res, document, cookie = null) {
+export function documentSendWhole(res, document, cookie = null, policyOf = undefined) {
   res.sendDate = false
   const headers = documentHeaders(document.length)
+  // A route of the tests' under a policy of its own.
+  if (policyOf !== undefined) headers['Content-Security-Policy'] = policyOf
   if (cookie !== null) headers['Set-Cookie'] = cookie
   res.writeHead(200, headers)
   res.end(document)
@@ -82,6 +85,7 @@ export function streamRefusalSend(res, retryMs) {
 
 function database() {
   return {
+    things: [],
     board: { version: 1, cards: [{ id: 'c1', text: 'First card' }] },
     inventory: {
       version: 1,
@@ -90,6 +94,8 @@ function database() {
     big: { version: 0 },
     corpus: ['a', 'ab', 'abc', 'abcd', 'b', 'ba', 'bab', 'c'],
     notes: [],
+    // The names a page's markup gives its controls and images (section L).
+    clobber: { version: 1, qty: 5, form: ['id'], document: [] },
   }
 }
 
@@ -107,7 +113,9 @@ export function standIn(engineFile) {
   const engineBuild = digest(engineBytes)
   engineElementSet(engineBuild)
   const ctl = {
-    build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, refuseRetryMs: 500,
+    // The server's heartbeat (constants.zig, live_heartbeat_ms); the engine's
+    // silence timer is reasoned from it.
+    build: engineBuild, engineBuild, heartbeatMs: 30000, lifetimeMs: 600000, refuseRetryMs: 500,
     streamsPerVisitor: 4, keepReplacedUntilReleased: false, log: [], db: database(), references: 0,
     throwIn: new Set(), pollRetryMs: null,
   }
@@ -121,7 +129,13 @@ export function standIn(engineFile) {
     for (const route of routes) {
       if (route.method !== method) continue
       const found = new RegExp('^' + route.path.replace(':id', '([^/]+)') + '$').exec(pathname)
-      if (found !== null) return { route, id: found[1] === undefined ? null : decodeURIComponent(found[1]) }
+      if (found === null) continue
+      if (found[1] === undefined) return { route, id: null }
+      // The server's rule for a path's `:id` (src/framework/parse.zig,
+      // id_parse): 32 lowercase hex digits once its dashes are removed, read
+      // from the segment as it was sent. Anything else matches no route.
+      const digits = found[1].replace(/-/g, '')
+      if (/^[0-9a-f]{32}$/.test(digits)) return { route, id: digits.replace(/^0+(?=.)/, '') }
     }
     return null
   }
@@ -143,7 +157,7 @@ export function standIn(engineFile) {
       if (route.writes.length > 0) commitsPending.push(route.writes)
       const prefetched = route.prefetch ? { ...handled, ...route.prefetch(args) } : handled
       const items = itemsOf(route.render({ status: 'ok', id: args.id, prefetched }))
-      itemsCheck(items)
+      if (!route.unchecked) itemsCheck(items)
       return { items, failed: false }
     } catch (error) {
       if (!(error instanceof Error)) throw error
@@ -188,13 +202,16 @@ export function standIn(engineFile) {
     return rule
   }
 
-  // A call's answer (`callSendWhole`): headers and the event together, or
-  // the headers at once with `early`. A cut closes the connection mid-way:
-  // as the body has no length, the browser reads that as the body's end;
-  // with `reset` the connection is reset instead, which it reads as an
-  // error (a proxy or the network between).
+  // A call's answer (`callSendWhole`): headers and the event together.
+  // Held by a rule: with `early` the headers and the event's first line go
+  // at once, the rest when released; with `headersOnly` the headers alone.
+  // Released with `open`: the whole event, and the response left open
+  // until `entry.end()`. A cut closes the connection mid-way: as the body
+  // has no length, the browser reads that as the body's end; with `reset`
+  // the connection is reset instead, which it reads as an error (a proxy
+  // or the network between).
   function callSend(res, info, event) {
-    const entry = { id: gate.nextId++, info: { ...info, sum: event.sum }, kind: 'call' }
+    const entry = { id: gate.nextId++, info: { ...info, sum: event.sum }, kind: 'call', sent: 0 }
     entry.deliver = (options = {}) => {
       if (res.destroyed) return
       if (!res.headersSent) callHeadSend(res)
@@ -206,11 +223,16 @@ export function standIn(engineFile) {
       } else if (options.cutAfterEvent) {
         res.write(event.text)
         setTimeout(cut, 30)
-      } else callSendWhole(res, event.text)
+      } else if (options.open) {
+        res.write(event.text.slice(entry.sent))
+        entry.end = () => res.end()
+        entry.ended = () => res.writableEnded
+      } else callSendWhole(res, event.text.slice(entry.sent))
     }
     const rule = ruleFor(entry.info)
     if (rule === null) return entry.deliver()
-    if (rule.early) { callHeadSend(res); res.flushHeaders() }
+    if (rule.early) { callHeadSend(res); entry.sent = event.text.indexOf('\n') + 1; res.write(event.text.slice(0, entry.sent)) }
+    if (rule.headersOnly) { callHeadSend(res); res.flushHeaders() }
     if (rule.drop) { res.destroy(); return }
     held(entry)
   }
@@ -374,7 +396,7 @@ export function standIn(engineFile) {
       if (result.failed) return failureDocumentSend(req, res, result.reference)
       const sum = sumOf(result.items)
       const document = Buffer.from(documentOf(engineBuild, `${ctl.build} ${sum}`, found.route.live, result.items))
-      return documentSendWhole(res, document, cookies(req).kv === undefined ? visitorCookie() : null)
+      return documentSendWhole(res, document, cookies(req).kv === undefined ? visitorCookie() : null, found.route.policy)
     }
 
     const fields = /^([0-9a-f]{32}) (\d+)$/.exec(request)
@@ -437,6 +459,8 @@ export function standIn(engineFile) {
     },
     commit(tables, mutate) { mutate(ctl.db); rerender(tables) },
     streams: () => [...streams.values()].map((stream) => ({ key: stream.key, url: stream.url, op: stream.route.op, queue: stream.queue.length })),
+    // Bytes written to a stream as they are, outside its events.
+    raw(predicate, text) { for (const stream of [...streams.values()]) if (predicate(stream)) { const head = stream.headSent ? '' : streamHead; stream.headSent = true; stream.out.write(head + chunkOf(text)) } },
     kill(predicate = () => true) { for (const stream of [...streams.values()]) if (predicate(stream)) streamClose(stream, 'killed') },
   }
   return { server, control }
@@ -470,6 +494,8 @@ function routesOf(db) {
     return { q, hits: db().corpus.filter((word) => word.startsWith(q)) }
   }
   const items = ({ query }) => ({ shape: query.get('shape') ?? 'fragments', n: query.get('n') ?? '1', hostile })
+  const clobber = ({ query }) => ({ clobber: db().clobber, shape: query.get('shape') ?? 'div', root: query.get('root') ?? '' })
+  const clobberWrite = () => { const c = db().clobber; c.qty--; c.version++; return { qty: c.qty } }
   const noteSave = ({ body }) => { db().notes.push(String(body.body)); return { saved: String(body.body) } }
   return [
     route('get_board', 'GET', '/board', { live: true, reads: ['board'], prefetch: () => ({ board: db().board }), render: board.render }),
@@ -479,6 +505,7 @@ function routesOf(db) {
     route('get_inventory', 'GET', '/inventory', {
       live: true, reads: ['inventory'], prefetch: ({ query }) => ({ inventory: db().inventory, filter: query.get('filter') ?? '' }), render: shop.renderInventory,
     }),
+    route('get_shop_live', 'GET', '/shop/live', { live: true, reads: ['inventory'], prefetch: () => ({ inventory: db().inventory }), render: shop.renderShopLive }),
     route('buy', 'POST', '/buy/:id', { writes: ['inventory'], handle: buy, render: shop.renderBuy }),
     route('restock', 'POST', '/restock', { writes: ['inventory'], handle: restock, render: shop.renderRestock }),
     route('restyle_shop', 'POST', '/shop/restyle', { handle: ({ body }) => ({ keep: Boolean(body.keep) }), render: shop.renderRestyle }),
@@ -491,6 +518,16 @@ function routesOf(db) {
     route('get_live_big', 'GET', '/live-big', { live: true, reads: ['big'], prefetch: () => ({ big: db().big }), render: misc.renderLiveBig }),
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
+    // The shop under a policy that lets no string become markup.
+    route('get_trusted', 'GET', '/trusted', { prefetch: () => ({ inventory: db().inventory }), render: shop.render, policy: policy + "; require-trusted-types-for 'script'" }),
+    route('create_thing', 'POST', '/thing/create/:id', { handle: ({ id }) => { db().things.push(id); return { made: id } }, render: edge.renderMade }),
+    route('get_edge', 'GET', '/edge', { prefetch: ({ query }) => ({ assign: query.get('assign') === '1' }), render: edge.renderEdge }),
+    route('edge_answer', 'GET', '/edge/answer', { unchecked: true, prefetch: ({ query }) => ({ which: query.get('which') }), render: edge.renderEdgeAnswer }),
+    route('get_clobber', 'GET', '/clobber', { prefetch: clobber, render: edge.renderClobber }),
+    route('clobber_swap', 'GET', '/clobber/swap', { prefetch: clobber, render: edge.renderClobberSwap }),
+    route('clobber_document', 'GET', '/clobber/document', { prefetch: clobber, render: edge.renderClobberDocument }),
+    route('get_clobber_live', 'GET', '/clobber/live', { live: true, reads: ['clobber'], prefetch: clobber, render: edge.renderClobberLive }),
+    route('clobber_write', 'POST', '/clobber/write', { writes: ['clobber'], handle: clobberWrite, render: edge.renderClobberWrite }),
   ]
 }
 
