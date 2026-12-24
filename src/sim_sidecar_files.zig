@@ -364,6 +364,50 @@ test "files: requests pipelined behind a file are answered after it, in order" {
     }
 }
 
+test "files: a receive buffer full of file requests is answered whole, none of them waiting" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Read in one piece: every request is whole in the receive buffer
+    // when the first is answered, and each file is sent within the call
+    // that answers it, so the server takes them one after another in
+    // one loop (`Server.request_take`), not one a callback.
+    h.io.recv_whole = true;
+    const request = "GET " ++ file_empty.path ++ " HTTP/1.1\r\n\r\n";
+    const requests_count = comptime http.recv_buf_size(App.request_body_max) / request.len;
+    comptime assert(requests_count > 64);
+    comptime assert(requests_count <= http.requests_per_buffer_max(App.request_body_max));
+    for (0..requests_count) |_| h.io.inject_bytes(client, request);
+    // A request for a handler ends the buffer's chain: it is admitted
+    // after the last file, and answered.
+    h.inject_post();
+
+    var header_buffer: [files.header_size_max]u8 = undefined;
+    const want = expected(&header_buffer, file_empty, true);
+    var read = std.ArrayList(u8).init(std.testing.allocator);
+    defer read.deinit();
+
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try drain(&h, &read);
+        // A file's request is never queued, and never anyone's.
+        if (connection_of(&h)) |conn| {
+            if (conn.state == .sending_file) try std.testing.expect(conn.identity == null);
+        }
+        if (read.items.len > requests_count * want.len and receiving(&h)) break;
+    } else return error.TestUnexpectedResult;
+    for (0..requests_count) |index| {
+        try expect_same(want, read.items[index * want.len ..][0..want.len]);
+    }
+    const tail = read.items[requests_count * want.len ..];
+    try std.testing.expect(std.mem.startsWith(u8, tail, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, tail, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(h.server.suspended_head == null);
+}
+
 test "files: a request pipelined behind a handler's page is answered after it" {
     var h: TestHarness = undefined;
     try h.init();
@@ -373,7 +417,8 @@ test "files: a request pipelined behind a handler's page is answered after it" {
     h.connect_http();
     // Read in one piece, so that the second request is whole in the
     // receive buffer when the page's send ends, inside its dispatch
-    // (`Server.try_dispatch`: it waits for the dispatch's end).
+    // (`Server.responded`: it is taken there, a file's answered at once
+    // and any other admitted, to wait for the dispatch's end).
     h.io.recv_whole = true;
     var read = std.ArrayList(u8).init(std.testing.allocator);
     defer read.deinit();

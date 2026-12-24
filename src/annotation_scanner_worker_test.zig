@@ -5,8 +5,7 @@
 //! (`worker_reads_check`); the operations workers name
 //! (`worker_targets`) and what each may be (`worker_targets_check`);
 //! and the project file's tables of them (`worker_failures`,
-//! `worker_operations`) and the body limit they need
-//! (`body_max_check`). In a file of their own because the scanner's
+//! `worker_operations`). In a file of their own because the scanner's
 //! tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -1242,43 +1241,4 @@ test "worker tables: each worker's failure operation, and what it names in value
     try scanner.emit_manifest_worker(entry.writer(), charge, &targets);
     try std.testing.expectEqualStrings(", \"timeout_ms\": 30000, \"failed\": " ++
         "\"charge_failed\", \"operations\": [\"audited\", \"charged\"]", entry.items);
-}
-
-test "worker body limit: a project with a worker holds its failure operation's body" {
-    const files = [_]File{
-        .{ .path = "src/charge.ts", .content = "\n\n// [worker] .charge\n" },
-        .{ .path = "src/create.ts", .content = "// [handle] .create\n" },
-    };
-    const charge = test_phase(&files, 0, .worker, "charge", 3);
-    const handle = test_phase(&files, 1, .execute, "create", 1);
-
-    // No worker: any limit in the range, or none.
-    for ([_]?u32{ null, 1_024 }) |body_max| {
-        var diagnostics: Diagnostics = .{};
-        scanner.body_max_check(&diagnostics, &.{handle}, body_max);
-        try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
-    }
-    for ([_]?u32{ 4_208, 8_192 }) |body_max| {
-        var diagnostics: Diagnostics = .{};
-        scanner.body_max_check(&diagnostics, &.{ handle, charge }, body_max);
-        try build_diagnostic.expect_errors(&files, &diagnostics, &.{});
-    }
-
-    // At the worker's annotation, naming the limit; the default when
-    // `.tigerweb` sets none.
-    for ([_]struct { body_max: ?u32, name: []const u8 }{
-        .{ .body_max = null, .name = "4096 (the default)" },
-        .{ .body_max = 4_207, .name = "4207" },
-    }) |case| {
-        var diagnostics: Diagnostics = .{};
-        scanner.body_max_check(&diagnostics, &.{ handle, charge }, case.body_max);
-        try build_diagnostic.expect_errors(&files, &diagnostics, &.{.{
-            .kind = .body_max_too_small,
-            .path = "src/charge.ts",
-            .line = 3,
-            .column = 4,
-            .operation = "charge",
-        }});
-        try std.testing.expectEqualStrings(case.name, diagnostics.errors_slice()[0].name.slice());
-    }
 }

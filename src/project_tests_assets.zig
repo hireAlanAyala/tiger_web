@@ -20,6 +20,7 @@
 //! its binary.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
 const project_tests_client = @import("project_tests_client.zig");
@@ -188,13 +189,14 @@ test "scaffolded project: its assets/ files are served at the addresses of their
     );
     try std.testing.expectError(error.FileNotFound, dir.access("tigerweb/assets/.DS_Store", .{}));
 
-    const socket_path = try shell.fmt("/tmp/tigerweb-assets-{d}.sock", .{std.os.linux.getpid()});
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_assets", ".sock");
     defer std.fs.cwd().deleteFile(socket_path) catch {};
 
     const first = first: {
         var server = try ProjectServer.start_built(shell, project, socket_path, 0);
         defer server.stop();
-        defer project_tests.shared_memory_remove(shell, server.port);
+        defer paths.shared_memory_remove(server.port);
 
         try server.wait_until_body(.GET, "/styled", "Styled.");
         break :first try served_check(shell, server.port, &font_bytes);
@@ -213,7 +215,7 @@ test "scaffolded project: its assets/ files are served at the addresses of their
     {
         var server = try ProjectServer.start_built(shell, project, socket_path, 0);
         defer server.stop();
-        defer project_tests.shared_memory_remove(shell, server.port);
+        defer paths.shared_memory_remove(server.port);
 
         try server.wait_until_body(.GET, "/styled", "Styled.");
         const second = try served_check(shell, server.port, &font_bytes);

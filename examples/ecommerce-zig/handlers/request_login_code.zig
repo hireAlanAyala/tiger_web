@@ -38,6 +38,8 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     if (body.len == 0) return null;
     const email = t.parse.json_string_field(body, "email") orelse return null;
     if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
+    // The message holds `email_max` bytes: a longer one is no request.
+    if (email.len > t.message.email_max) return null;
 
     var req = std.mem.zeroes(t.LoginCodeRequest);
     stdx.copy_disjoint(.exact, u8, req.email[0..email.len], email);
@@ -66,4 +68,18 @@ pub fn render(ctx: Context) []const u8 {
     return "<form id=\"login-box\">" ++
         "<input name=\"code\" placeholder=\"Enter code\"/>" ++
         "<button>Verify</button></form>";
+}
+
+test "request_login_code route: an email over email_max is no request" {
+    // 129 bytes and an `@`: once copied into the message's 128, which
+    // stopped the server.
+    const long = "{\"email\":\"" ++ "a" ** (t.message.email_max - 1) ++ "@x\"}";
+    try std.testing.expect(route(.{}, long) == null);
+    const longest = "{\"email\":\"" ++ "a" ** (t.message.email_max - 2) ++ "@x\"}";
+    const msg = route(.{}, longest).?;
+    try std.testing.expectEqual(
+        @as(usize, t.message.email_max),
+        msg.body_as(t.message.LoginCodeRequest).email_len,
+    );
+    try std.testing.expect(route(.{}, "{\"email\":\"" ++ "a" ** 300 ++ "@x\"}") == null);
 }

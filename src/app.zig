@@ -49,8 +49,9 @@ pub const request_body_max: u32 = if (@hasDecl(project, "request_body_max"))
 else
     http.body_max;
 
-/// The largest body a `Message` carries. A project with Zig handlers
-/// gives the size of its largest body type. For a sidecar handler the
+/// The project's body limit: the largest body a route returns, and,
+/// with no worker, the largest a `Message` carries. A project with Zig
+/// handlers gives the size of its largest body type. For a sidecar handler the
 /// body is the request's own bytes on one trip and the JSON its `route`
 /// returned on two: without a limit of its own it is the request body
 /// limit. A two-trip route body over it is refused, and the request
@@ -62,7 +63,22 @@ else
 /// CALL's room for rows loses a byte per byte
 /// (`sidecar_dispatch.HandleRenderType`: 248,690 bytes at the default,
 /// 187,251 at the ceiling).
-pub const body_max: u32 = if (@hasDecl(project, "body_max")) project.body_max else request_body_max;
+pub const route_body_max: u32 = if (@hasDecl(project, "body_max"))
+    project.body_max
+else
+    request_body_max;
+
+/// The largest body a `Message` carries: the project's limit, or, for a
+/// project with a worker, the body of a worker's failure operation if
+/// that is larger (`protocol.worker_failure_body_max`: the dispatched
+/// data, the worker's name and how it ended, and what its run named).
+/// The framework keeps that room itself, so that no project changes a
+/// setting for it (the owner, 2026-12-23). An operation a worker names
+/// is given the worker's data, up to `worker_result_max`, which is less.
+pub const body_max: u32 = if (has_workers)
+    @max(route_body_max, protocol.worker_failure_body_max)
+else
+    route_body_max;
 
 comptime {
     // The range of the request body limit (`http.body_max_floor` and
@@ -240,26 +256,13 @@ comptime {
     }
     // A submitted operation is given its data as its message's body: a
     // worker's, up to `worker_result_max`, or the failure operation's,
-    // `{ "worker", "ended", "data" }` around the data the worker was
-    // dispatched with, up to `worker_failure_body_max`. A project with
-    // a worker holds both. The scanner refuses the same sooner, in
-    // `.tigerweb`'s terms (`body_max_check`); this holds a project file
-    // to it whoever wrote it.
-    if (has_workers and body_max < protocol.worker_failure_body_max) {
-        @compileError(std.fmt.comptimePrint(
-            "body_max ({d}) is less than {d}, the most a worker's failure operation is " ++
-                "given (the data it was dispatched with, its name and how it ended): set " ++
-                "`body_max = 8192` in .tigerweb",
-            .{ body_max, protocol.worker_failure_body_max },
-        ));
+    // up to `worker_failure_body_max`. A project with a worker holds
+    // both: the message is sized for them (`body_max`).
+    if (has_workers) {
+        assert(body_max >= protocol.worker_failure_body_max);
+        assert(body_max >= protocol.worker_result_max);
     }
-    if (has_workers and body_max < protocol.worker_result_max) {
-        @compileError(std.fmt.comptimePrint(
-            "body_max ({d}) is less than {d}, the most data a worker passes to the " ++
-                "operation it names: set `body_max = 8192` in .tigerweb",
-            .{ body_max, protocol.worker_result_max },
-        ));
-    }
+    assert(body_max >= route_body_max);
 }
 
 /// The operation the framework submits when a run of `worker_operation`
@@ -838,7 +841,7 @@ pub fn encode_response(
     }
     if (is_datastar_request) {
         var pos: usize = 0;
-        pos += sse.encode_headers(send_buf[pos..], set_cookie);
+        pos += sse.encode_headers(send_buf[pos..], set_cookie, null);
         if (html.len > 0) {
             const event_len = sse.encode_render_result(send_buf[pos..], html);
             // Pair: the size `response_page_fits` checked is the size
@@ -848,7 +851,7 @@ pub fn encode_response(
         }
         return .{
             .status = status,
-            .response = .{ .offset = 0, .len = @intCast(pos), .keep_alive = false },
+            .response = .{ .offset = 0, .len = @intCast(pos), .after = .close },
         };
     } else {
         // If `html` was already rendered directly into `send_buf` at

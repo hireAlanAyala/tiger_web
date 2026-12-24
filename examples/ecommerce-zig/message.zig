@@ -136,15 +136,23 @@ pub const OrderStatus = enum(u8) {
 /// Default timeout for pending orders (seconds).
 pub const order_timeout_seconds = 60;
 
-/// Maximum number of line items in a single order.
-pub const order_items_max = 20;
+/// Maximum number of line items in a single order. What it bounds:
+/// the items of an order request, and so the writes of its handle.
+/// Why 10: `create_order` makes two writes per item (the product's
+/// inventory, the order's line) and one more (the order), and a handle
+/// makes at most `protocol.writes_max` (21) writes: 10 × 2 + 1. The
+/// example's `create_order.ts` holds to the same number. What an excess
+/// gets: the request is invalid (`input_valid` of `create_order`).
+pub const order_items_max = 10;
 
-/// Maximum writes a single handle can produce. Used by the sidecar
-/// protocol for the wire format buffer size.
-pub const writes_max = 1 + order_items_max;
+/// The most writes a handle of the shop makes: `create_order`'s with
+/// the most items. Held to the framework's limit, which a native
+/// handle's writes are refused past (`WriteView` in `storage.zig`).
+pub const writes_max = 1 + 2 * order_items_max;
 
 comptime {
-    assert(writes_max == 21);
+    assert(writes_max <= tiger_web.protocol.writes_max);
+    assert(writes_max + 2 > tiger_web.protocol.writes_max);
 }
 
 /// A single line item in an order request.
@@ -397,7 +405,7 @@ pub const EventTag = enum {
 
 /// Maximum body size — largest extern struct body type.
 /// All body types are verified to fit at comptime.
-pub const body_max = @sizeOf(OrderRequest);
+pub const body_max = @max(@sizeOf(Product), @sizeOf(OrderRequest));
 
 comptime {
     // Every body type must fit in body_max.

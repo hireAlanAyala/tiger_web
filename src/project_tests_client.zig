@@ -23,6 +23,7 @@
 //! is in its binary.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const project_tests = @import("project_tests.zig");
@@ -83,13 +84,15 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
     const holds = [_][]const u8{
         "<head><script src=/kissly-",
         "<button data-k-h-click=\"0\">Clicked <!--k:0-->0<!--/k--> times</button>",
-        "<script type=\"kissly\">sig count = 0;",
+        // The signals script is the table's; the page keeps its place.
+        "<script type=application/json data-k-s=0>[",
     };
     for (holds) |text| {
         try std.testing.expect(std.mem.indexOf(u8, page.body, text) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, page.body, "onclick=") == null);
     try std.testing.expect(std.mem.indexOf(u8, page.body, "{{") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "sig count") == null);
 
     // The developer's file is as written; the copy runs.
     const source = try dir.readFileAlloc(shell.arena.allocator(), "src/counter.ts", 1 << 20);
@@ -399,8 +402,9 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
         const refused = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
         try std.testing.expect(refused.term == .Exited);
         try std.testing.expectEqual(@as(u8, 1), refused.term.Exited);
-        try expect_holds(refused.stderr, "error[engine_file_refused]");
-        try expect_holds(refused.stderr, "--> tigerweb/kissly.generated.js:");
+        // Said at the handler's piece it is in, not against the file.
+        try expect_holds(refused.stderr, "error[client_code_refused_by_browser]");
+        try expect_holds(refused.stderr, "--> src/unparsed.ts:");
         try expect_holds(refused.stderr, "Invalid regular expression flags");
         try expect_holds(refused.stderr, "/x/a.txt");
         try dir.deleteFile("src/unparsed.ts");
@@ -435,14 +439,15 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
     const build = std.fmt.bytesToHex(hash[0..16].*, .lower);
     const address = try shell.fmt("/kissly-{s}.js", .{&build});
 
-    const socket_path = try shell.fmt("/tmp/tigerweb-page-{d}.sock", .{std.os.linux.getpid()});
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_page", ".sock");
     defer std.fs.cwd().deleteFile(socket_path) catch {};
 
     var server = try ProjectServer.start_built(shell, project, socket_path, 0);
     defer server.stop();
 
     const port = server.port;
-    defer project_tests.shared_memory_remove(shell, port);
+    defer paths.shared_memory_remove(port);
 
     try server.wait_until_body(.GET, "/tally", "Nothing added yet.");
 
@@ -462,10 +467,10 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
         page.body,
         try shell.fmt("<head><script src={s}></script><title>", .{address}),
     );
-    try expect_holds(
-        page.body,
-        "<script type=\"kissly\">sig total = 0;\nsig state = \"idle\";",
-    );
+    // The signals script left the page for the table: the page holds
+    // its number and the server's values, and none of its code.
+    try expect_holds(page.body, "<script type=application/json data-k-s=0>[0]</script>");
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "sig total") == null);
     try expect_holds(
         page.body,
         "<button id=\"add\" data-k-h-click=\"0\">Add (<!--k:0--><!--/k--> " ++
@@ -543,11 +548,11 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
         stale_body.len, 2, "0" ** 32, stale_body,
     }));
     try expect_holds(stale.body, "This page is out of date.");
-    try server.wait_until_body(.GET, "/tally", "sig total = 1;");
+    try server.wait_until_body(.GET, "/tally", "data-k-s=0>[1]</script>");
 
     // The same page in a real browser, against this server.
     try shell.exec("node packages/client/test/project_page.js {base}", .{
         .base = try shell.fmt("http://127.0.0.1:{d}", .{port}),
     });
-    try server.wait_until_body(.GET, "/tally", "sig total = 3;");
+    try server.wait_until_body(.GET, "/tally", "data-k-s=0>[3]</script>");
 }

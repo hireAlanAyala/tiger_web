@@ -63,7 +63,7 @@ pub fn append_writes(
         buf,
     );
     const written = wal.commit_prepared(marker, buf);
-    assert(written);
+    assert(written == .written);
     wal.transaction_committed();
 }
 
@@ -81,7 +81,7 @@ pub fn append_writes_revoke(
 ) void {
     wal.prepare_writes(operation, timestamp, writes_data, write_count, "", 0, revoke, buf);
     const written = wal.commit_prepared(marker, buf);
-    assert(written);
+    assert(written == .written);
     wal.transaction_committed();
 }
 
@@ -113,7 +113,7 @@ pub fn append_completion(
         buf,
     );
     const written = wal.commit_prepared(marker, buf);
-    assert(written);
+    assert(written == .written);
     wal.transaction_committed();
 }
 
@@ -184,4 +184,42 @@ pub fn remove(path: [:0]const u8) void {
         if (!std.mem.startsWith(u8, entry.name[name.len..], wal_mod.aside_suffix)) continue;
         dir.deleteFile(entry.name) catch {};
     }
+}
+
+/// An entry of kind 2 (`dead_dispatch`), which no server of this
+/// version writes (`wal.DispatchEnd`): a log a server of version 4
+/// left, to be read. Appended as `append_dispatch_end` would, outside
+/// any transaction, in the chain of `wal`.
+pub fn append_dead_dispatch(
+    wal: anytype,
+    operation: @TypeOf(wal.*).EntryOperation,
+    timestamp: i64,
+    completes: pd.DispatchId,
+) void {
+    assert(completes.valid());
+    assert(completes.op < wal.op);
+    assert(!wal.disabled);
+    var hdr = wal_mod.EntryHeader{
+        .entry_len = @sizeOf(wal_mod.EntryHeader),
+        .checksum = 0,
+        .parent = wal.parent,
+        .op = wal.op,
+        .timestamp = timestamp,
+        .completes_op = completes.op,
+        .completes_index = completes.index,
+        .operation = @intFromEnum(operation),
+        .write_count = 0,
+        .dispatch_count = 0,
+        .entry_flags = .dead_dispatch,
+    };
+    const bytes = std.mem.asBytes(&hdr);
+    const checksum_offset = @offsetOf(wal_mod.EntryHeader, "checksum") + @sizeOf(u128);
+    hdr.checksum = checksum(bytes[checksum_offset..]);
+    assert(hdr.valid_checksum(bytes));
+    var written: usize = 0;
+    while (written < bytes.len) {
+        written += std.posix.write(wal.fd, bytes[written..]) catch unreachable;
+    }
+    wal.parent = hdr.checksum;
+    wal.op += 1;
 }

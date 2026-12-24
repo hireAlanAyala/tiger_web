@@ -78,6 +78,7 @@
 //! client has it.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -89,7 +90,7 @@ const auth = @import("framework/auth.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
 const revocations = @import("framework/revocations.zig");
-const App = @import("app.zig");
+pub const App = @import("app.zig");
 const sim_io = @import("sim_io.zig");
 const failure_page = @import("framework/failure_page.zig");
 const FailureOutcome = failure_page.Outcome;
@@ -105,30 +106,90 @@ const StateMachine = App.StateMachineWithType(Storage);
 
 const log = std.log.scoped(.fuzz);
 
+const fuzz_streams = @import("sidecar_answer_fuzz_streams.zig");
+const fuzz_answers = @import("sidecar_answer_fuzz_answers.zig");
+const cookie_planned = fuzz_streams.cookie_planned;
+const headers_planned = fuzz_streams.headers_planned;
+const native_page = fuzz_streams.native_page;
+const park_answer = fuzz_streams.park_answer;
+const park_of_fd = fuzz_streams.park_of_fd;
+const park_release = fuzz_streams.park_release;
+const park_start = fuzz_streams.park_start;
+const parks_large = fuzz_streams.parks_large;
+const parks_release_all = fuzz_streams.parks_release_all;
+const pipeline_answer = fuzz_streams.pipeline_answer;
+const pipeline_run = fuzz_streams.pipeline_run;
+const stream_adopt = fuzz_streams.stream_adopt;
+const stream_client_close = fuzz_streams.stream_client_close;
+const stream_client_end = fuzz_streams.stream_client_end;
+const stream_end_expect = fuzz_streams.stream_end_expect;
+const stream_ended = fuzz_streams.stream_ended;
+const stream_first_keep = fuzz_streams.stream_first_keep;
+const stream_place_check = fuzz_streams.stream_place_check;
+const stream_plan_make = fuzz_streams.stream_plan_make;
+const stream_rerender_answer = fuzz_streams.stream_rerender_answer;
+const stream_response_check = fuzz_streams.stream_response_check;
+const stream_response_read = fuzz_streams.stream_response_read;
+const stream_room_refused = fuzz_streams.stream_room_refused;
+const streams_close_all = fuzz_streams.streams_close_all;
+const streams_live_out = fuzz_streams.streams_live_out;
+const streams_poll = fuzz_streams.streams_poll;
+const streams_visitor_end = fuzz_streams.streams_visitor_end;
+const handle_make = fuzz_answers.handle_make;
+const handle_valid_only = fuzz_answers.handle_valid_only;
+const route_make = fuzz_answers.route_make;
+const route_valid_only = fuzz_answers.route_valid_only;
+const script_shape = fuzz_answers.script_shape;
+const scripts_check = fuzz_answers.scripts_check;
+
 /// The example's tables: a project without Zig code gives the server no
 /// schema, so the database is made from the example's file.
 const project_schema: [:0]const u8 = @embedFile("project_schema");
 
-const test_key: *const [auth.key_length]u8 = "tiger-web-fuzz-key-0123456789ab!";
+pub const test_key: *const [auth.key_length]u8 = "tiger-web-fuzz-key-0123456789ab!";
 
 /// Comptime: the checksum walks the operations' names.
 const registry_checksum = protocol.registry_checksum(App.Operation);
 
 const sidecar_client: usize = 0;
-const http_client: usize = 1;
+pub const http_client: usize = 1;
 /// The worker process: the server gives it the runs, and it answers
 /// each with what the run came to (`worker_answer_maybe`).
 const worker_client: usize = 2;
+/// The clients whose streams are kept open across requests
+/// (`StreamClient`): large ones, which hold a stream's first event.
+pub const stream_client_first: usize = 3;
+pub const stream_clients_count = 5;
+/// The clients a request is parked on (`park_start`): small ones that
+/// stop reading, so that a large response is never sent and its buffer
+/// is held. One more than the large buffers, for a park that finds
+/// none.
+pub const park_client_first: usize = SimIO.client_small_first;
+pub const parks_max = constants.response_large_buffers_max + 1;
 const http_listen_fd: SimIO.fd_t = 1;
+
+comptime {
+    assert(stream_client_first > worker_client);
+    assert(stream_client_first + stream_clients_count <= SimIO.clients_large);
+    // One more client than a visitor's places: the request a visitor's
+    // full places refuse (`stream_room_refused`).
+    assert(stream_clients_count > constants.live_streams_per_visitor_max);
+}
+
+/// The visitors the kept streams' requests are made by, and the pages
+/// of the engine they name: few, so that one visitor fills its places
+/// and asks for the key of a stream it holds.
+pub const visitors_pool = [_]u128{ 0xa1a1, 0xb2b2 };
+pub const pages_pool = [_]u128{ 0x5a01, 0x5a02, 0x5a03 };
 const sidecar_listen_fd: SimIO.fd_t = 2;
 
 /// The most data a RESULT carries: a frame less its tag, id and flag.
-const answer_max: u32 = Server.handle_answer_max;
+pub const answer_max: u32 = Server.handle_answer_max;
 
 /// What one request may take, in ticks, before the server is stuck: a
 /// sidecar response timeout, which an answer the server ignores waits
 /// out, and as long again for the rest.
-const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 200;
+pub const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 200;
 
 /// The most bytes of page a response carries, worked out here as the
 /// simulation's tests work it out, and checked against the server's
@@ -136,30 +197,108 @@ const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 20
 /// one (131,072), less the full page's header reserve (512), or less the
 /// event stream's headers with room for a cookie (352) and one patch
 /// event's framing (48).
-fn page_max(buffer: Buffer, datastar: bool) u32 {
+pub fn page_max(buffer: Buffer, datastar: bool) u32 {
     return if (datastar) buffer_size(buffer) - 352 - 48 else buffer_size(buffer) - 512;
 }
 
-const Buffer = enum { connection, large };
+pub const Buffer = enum { connection, large };
 
-fn buffer_size(buffer: Buffer) u32 {
+pub fn buffer_size(buffer: Buffer) u32 {
     return switch (buffer) {
         .connection => 65_536,
         .large => 131_072,
     };
 }
 
-/// The forms of a request: a navigation, a Datastar request, or a call
-/// of the browser's engine.
-const RequestForm = enum { page, datastar, engine };
+/// The clients a request can be: a navigation, a Datastar request, or a
+/// call of the browser's engine. Never drawn: the model derives it from
+/// the headers the request carries (`client_model`).
+pub const RequestForm = enum { page, datastar, engine };
+
+/// The headers that say which client a request is, each drawn on its
+/// own (`headers_draw`), so that every combination is sent, the
+/// contradictory ones too.
+pub const Headers = struct {
+    /// `Datastar-Request: true`.
+    datastar: bool,
+    /// `Kissly-Request: <page> <order>`: its order may be 0 (a page's
+    /// stream, or its reopening: not a call).
+    kissly: ?struct { page: u128, order: u32 },
+    build: BuildMode,
+    /// `Kissly-Stream: 1`, sent with or without `Kissly-Request`
+    /// (meaningless without it).
+    stream: bool,
+    /// `Connection`: not sent, `close` or `keep-alive`.
+    connection: ConnectionAsk = .unstated,
+};
+
+/// What a request's `Connection` header says, if it has one.
+pub const ConnectionAsk = enum { unstated, close, keep_alive };
+
+/// Whether the request asks its connection closed after its answer, as
+/// the server must read it, written here from the rule: its
+/// `Connection` header when it has one, else its version (HTTP/1.0
+/// closes, HTTP/1.1 keeps).
+fn close_asked_model(headers: Headers, http_1_0: bool) bool {
+    return switch (headers.connection) {
+        .close => true,
+        .keep_alive => false,
+        .unstated => http_1_0,
+    };
+}
+
+/// `Kissly-Build`: the server's, another (another value, or the
+/// server's in capitals, a shape no build has), or none.
+const BuildMode = enum { right, wrong, absent };
+
+/// Which client the request is, as the server must decide it, written
+/// here from the rule and not with `server_answers.client_of`: with an
+/// engine (every server of this binary has one), a request carrying
+/// `Kissly-Request` is the engine's, whatever else it says, a
+/// `Datastar-Request` beside it ignored; otherwise Datastar's when it
+/// says so; otherwise a navigation.
+fn client_model(headers: Headers) RequestForm {
+    comptime assert(App.engine_build != 0);
+    if (headers.kissly != null) return .engine;
+    if (headers.datastar) return .datastar;
+    return .page;
+}
+
+/// The order of dispatch every CALL of the request must carry: the
+/// page and order `Kissly-Request` states when its order is not 0,
+/// none otherwise.
+fn dispatch_model(headers: Headers) @import("framework/http.zig").Dispatch {
+    const stated = headers.kissly orelse return .none;
+    if (stated.order == 0) return .none;
+    assert(stated.page != 0);
+    return .{ .page = stated.page, .order = stated.order };
+}
 
 /// The forms of an answer, as the server chooses them
 /// (`server_answers.Form`), modelled here: a call's is the engine's
 /// event whatever it is routed to; a navigation's is the engine's
-/// document when its operation's page uses the engine.
-const AnswerForm = enum { page, datastar, engine_event, engine_document };
+/// document when its operation's page uses the engine. A request that
+/// holds a stream's place and is routed to a live operation is answered
+/// with its stream's first event: the engine's or Datastar's, sent from
+/// a connection's own buffer, within a stream's event.
+pub const AnswerForm = enum {
+    page,
+    datastar,
+    engine_event,
+    engine_document,
+    stream_engine,
+    stream_datastar,
+};
 
-fn answer_form_of(form: RequestForm, operation: App.Operation) AnswerForm {
+pub fn answer_form_of(form: RequestForm, operation: App.Operation, stream: bool) AnswerForm {
+    if (stream) {
+        assert(App.is_live(operation));
+        return switch (form) {
+            .page => unreachable,
+            .datastar => .stream_datastar,
+            .engine => .stream_engine,
+        };
+    }
     return switch (form) {
         .page => if (App.engine_page(operation)) .engine_document else .page,
         .datastar => .datastar,
@@ -167,9 +306,20 @@ fn answer_form_of(form: RequestForm, operation: App.Operation) AnswerForm {
     };
 }
 
-fn answer_form_engine(form: AnswerForm) bool {
-    return form == .engine_event or form == .engine_document;
+/// The forms that keep the list whole: the engine's.
+pub fn answer_form_engine(form: AnswerForm) bool {
+    return form == .engine_event or form == .engine_document or form == .stream_engine;
 }
+
+pub fn answer_form_stream(form: AnswerForm) bool {
+    return form == .stream_engine or form == .stream_datastar;
+}
+
+/// The most bytes of page a Datastar stream's first event carries, of
+/// one line: a connection's buffer (65,536) less a stream's headers and
+/// its chunk's size line (391), its CR LF (2) and the patch event's
+/// framing (48). Checked against the server's in `main`.
+pub const stream_datastar_page_max = 65_536 - 391 - 2 - 48;
 
 /// The engine's limits, worked out here as `page_max` works out a
 /// page's, and checked against the server's in `engine_budgets_check`:
@@ -179,7 +329,7 @@ fn answer_form_engine(form: AnswerForm) bool {
 /// CR LF (2).
 const engine_event_headers = 352;
 const engine_document_headers = 512;
-const engine_stream_event_max = 65_536 - 391 - 2;
+pub const engine_stream_event_max = 65_536 - 391 - 2;
 
 /// The bytes the engine's forms add to one html item of letters, at
 /// least one: an event's name, stamp and end (90) and the item's one
@@ -194,8 +344,12 @@ fn engine_document_one_overhead(live: bool) u32 {
 /// The most bytes of page an answer in `form` carries in `buffer`, as
 /// one html item of letters for the engine's forms (the limit cases are
 /// built so). A live page's document is held to a stream's event too.
-fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
+/// A stream's first event is sent from the connection's own buffer,
+/// whichever `buffer` is asked.
+pub fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
     return switch (form) {
+        .stream_datastar => stream_datastar_page_max,
+        .stream_engine => engine_stream_event_max - engine_event_one_overhead,
         .page => page_max(buffer, false),
         .datastar => page_max(buffer, true),
         .engine_event => buffer_size(buffer) - engine_event_headers - engine_event_one_overhead,
@@ -210,27 +364,35 @@ fn page_budget(form: AnswerForm, buffer: Buffer, live: bool) u32 {
     };
 }
 
-/// The SDK's `page_max`: the larger of the two budgets in a large
-/// buffer, Datastar's (the CALL does not say which a request is).
-fn sdk_page_max() u32 {
-    return @max(page_max(.large, false), page_max(.large, true));
+/// The SDK's `page_max`: the page of one line every form of answer
+/// delivers from a large buffer, the smallest of their budgets (the
+/// CALL does not say which form a request is answered in): a full
+/// page's, Datastar's, the engine's event's, and a live page's document
+/// (the longest script), not held to a stream's event here.
+pub fn sdk_page_max() u32 {
+    const document = buffer_size(.large) - engine_document_headers -
+        engine_document_one_overhead(true);
+    return @min(
+        @min(page_max(.large, false), page_max(.large, true)),
+        @min(page_budget(.engine_event, .large, false), document),
+    );
 }
 
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
 const datastar_event_tail = "\n\n";
-const sse = @import("framework/sse.zig");
-const json_validate = @import("framework/json_validate.zig");
+pub const sse = @import("framework/sse.zig");
+pub const json_validate = @import("framework/json_validate.zig");
 const unmapped_body = "invalid request\n";
 
 /// The write every built answer makes: one row of `login_codes`, whose
 /// email is the primary key. `taken` is there from the start, so a
 /// write of it fails.
-const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
-const taken_email = "taken";
+pub const insert_sql = "INSERT INTO login_codes (email, code, expires_at) VALUES (?1, ?2, 1);";
+pub const taken_email = "taken";
 
 /// The same row, from a statement of `parameters_max` placeholders: the
 /// email, the code, and 253 nulls the statement reads.
-const insert_sql_parameters_max = sql: {
+pub const insert_sql_parameters_max = sql: {
     @setEvalBranchQuota(100_000);
     var sql: []const u8 = "INSERT INTO login_codes (email, code, expires_at) " ++
         "SELECT ?1, ?2, 1 WHERE coalesce(?3";
@@ -245,11 +407,11 @@ comptime {
 
 /// A prefetch query a two-trip declaration makes: rows of `login_codes`,
 /// one text parameter.
-const declaration_sql = "SELECT email FROM login_codes WHERE email = ?1";
+pub const declaration_sql = "SELECT email FROM login_codes WHERE email = ?1";
 
 /// The operations a sidecar's `route` may name: those of a route, but
 /// the one this project gives a native handler.
-const route_operations = operations: {
+pub const route_operations = operations: {
     var list: []const App.Operation = &.{};
     for (App.routes) |route| {
         if (route.operation == @import("project").native_operation) continue;
@@ -260,7 +422,7 @@ const route_operations = operations: {
     break :operations list;
 };
 
-const worker_operations = operations: {
+pub const worker_operations = operations: {
     var list: []const App.Operation = &.{};
     for (std.enums.values(App.Operation)) |operation| {
         if (operation.is_worker()) list = list ++ .{operation};
@@ -270,7 +432,7 @@ const worker_operations = operations: {
 
 /// The operations a route may name whose pages use the engine: a
 /// navigation routed to one is answered with the engine's document.
-const engine_page_operations = operations: {
+pub const engine_page_operations = operations: {
     var list: []const App.Operation = &.{};
     for (route_operations) |operation| {
         if (App.engine_page(operation)) list = list ++ .{operation};
@@ -284,7 +446,7 @@ comptime {
     assert(engine_page_operations.len > 0);
 }
 
-fn route_operation(value: u16) bool {
+pub fn route_operation(value: u16) bool {
     for (route_operations) |operation| {
         if (@intFromEnum(operation) == value) return true;
     }
@@ -296,7 +458,7 @@ fn route_operation(value: u16) bool {
 // =====================================================================
 
 /// What the server must do with a RESULT, as its construction says.
-const Verdict = enum {
+pub const Verdict = enum {
     accept,
     /// Refused whole as a protocol violation: not readable, or over a
     /// limit the SDK refuses at the call. The failure page, `.failed`,
@@ -324,7 +486,11 @@ const Verdict = enum {
     either,
 };
 
-const RequestKind = enum { one_trip_mutation, one_trip_read, two_trip };
+/// `live_read`: a GET of a collection, routed by the server to a live
+/// operation whose page uses the engine (`live_route_path`) and run in
+/// two trips; with Datastar's header, or the engine's with
+/// `Kissly-Stream`, a stream's request.
+const RequestKind = enum { one_trip_mutation, one_trip_read, two_trip, live_read };
 
 const FlagMode = enum {
     success,
@@ -337,11 +503,11 @@ const FlagMode = enum {
     unreadable,
 };
 
-const AnswerMode = enum { valid, mutated, limit, truncated, random, write_fails };
+pub const AnswerMode = enum { valid, mutated, limit, truncated, random, write_fails };
 
-const RouteMode = enum { valid, mutated, limit, truncated, random };
+pub const RouteMode = enum { valid, mutated, limit, truncated, random };
 
-const HandleLimit = enum {
+pub const HandleLimit = enum {
     writes_at,
     writes_over,
     sql_at,
@@ -404,7 +570,7 @@ const HandleLimit = enum {
     item_script_valid,
 };
 
-const RouteLimit = enum {
+pub const RouteLimit = enum {
     queries_at,
     queries_over,
     declarations_at,
@@ -421,7 +587,7 @@ const RouteLimit = enum {
     no_query_count,
 };
 
-const HandleField = enum {
+pub const HandleField = enum {
     status_len,
     write_count,
     sql_len,
@@ -441,7 +607,7 @@ const HandleField = enum {
     item_byte,
 };
 
-const RouteField = enum {
+pub const RouteField = enum {
     operation,
     body_len,
     query_count,
@@ -457,7 +623,11 @@ const RouteField = enum {
 
 const Weights = struct {
     request: PRNG.EnumWeightsType(RequestKind),
-    form: PRNG.EnumWeightsType(RequestForm),
+    /// How often each header is sent (`headers_draw`).
+    datastar: PRNG.Ratio,
+    kissly: PRNG.Ratio,
+    stream: PRNG.Ratio,
+    build: PRNG.EnumWeightsType(BuildMode),
     flag: PRNG.EnumWeightsType(FlagMode),
     answer: PRNG.EnumWeightsType(AnswerMode),
     route: PRNG.EnumWeightsType(RouteMode),
@@ -473,7 +643,10 @@ const Weights = struct {
     fn init(prng: *PRNG) Weights {
         var weights: Weights = .{
             .request = fuzz.random_enum_weights(prng, RequestKind),
-            .form = fuzz.random_enum_weights(prng, RequestForm),
+            .datastar = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .kissly = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .stream = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
+            .build = fuzz.random_enum_weights(prng, BuildMode),
             .flag = fuzz.random_enum_weights(prng, FlagMode),
             .answer = fuzz.random_enum_weights(prng, AnswerMode),
             .route = fuzz.random_enum_weights(prng, RouteMode),
@@ -488,6 +661,11 @@ const Weights = struct {
         // answer taken (seed 12, 2026-12-10).
         weights.answer.valid = @max(weights.answer.valid, 10);
         weights.route.valid = @max(weights.route.valid, 10);
+        // A call of another build is told so before any CALL: kept to
+        // about one in ten, or the engine's answers go unchecked.
+        weights.build.right = @max(weights.build.right, 100);
+        weights.build.wrong = @min(weights.build.wrong, 5);
+        weights.build.absent = @min(weights.build.absent, 5);
         return weights;
     }
 };
@@ -496,36 +674,36 @@ const Weights = struct {
 // Encoding.
 // =====================================================================
 
-const Encoder = struct {
+pub const Encoder = struct {
     buf: []u8,
     len: u32 = 0,
 
-    fn int(encoder: *Encoder, comptime T: type, value: T) void {
+    pub fn int(encoder: *Encoder, comptime T: type, value: T) void {
         std.mem.writeInt(T, encoder.buf[encoder.len..][0..@sizeOf(T)], value, .big);
         encoder.len += @sizeOf(T);
     }
 
-    fn bytes(encoder: *Encoder, value: []const u8) void {
+    pub fn bytes(encoder: *Encoder, value: []const u8) void {
         stdx.copy_disjoint(.exact, u8, encoder.buf[encoder.len..][0..value.len], value);
         encoder.len += @intCast(value.len);
     }
 
     /// `count` letters, which a test can tell apart from any framing.
-    fn letters(encoder: *Encoder, prng: *PRNG, count: u32) void {
+    pub fn letters(encoder: *Encoder, prng: *PRNG, count: u32) void {
         for (encoder.buf[encoder.len..][0..count]) |*byte| {
             byte.* = 'a' + prng.int_inclusive(u8, 25);
         }
         encoder.len += count;
     }
 
-    fn room(encoder: *const Encoder) u32 {
+    pub fn room(encoder: *const Encoder) u32 {
         return @intCast(encoder.buf.len - encoder.len);
     }
 };
 
 /// The handle answer a request or a submitted operation is given, as
 /// far as its verdict depends on them.
-const HandleContext = struct {
+pub const HandleContext = struct {
     mutation: bool,
     /// The form of the request's answer; null for a submitted operation
     /// or a cron's run, which have no page.
@@ -534,12 +712,16 @@ const HandleContext = struct {
     /// stream's event too.
     live: bool = false,
     pool_free: u8,
+    /// An operation a worker's run submitted: it dispatches at most
+    /// `submitted_dispatches_max`, in the place of the dispatch it
+    /// resolves, and is never refused for room.
+    submitted: bool,
     /// The dispatches the pending index has room for.
     dispatch_room: u8,
 };
 
 /// How a built handle answer is made: valid but for what is named.
-const HandleShape = struct {
+pub const HandleShape = struct {
     writes: u8 = 0,
     /// One write whose SQL is this many bytes (spaces after the insert;
     /// zero is none at all).
@@ -571,11 +753,14 @@ const HandleShape = struct {
     items: u8 = 0,
     /// What is wrong with the list, when something is.
     items_fault: ItemsFault = .none,
+    /// Line breaks among the html items' letters (a short page's: its
+    /// budgets are one line's).
+    line_breaks: bool = false,
 };
 
 /// What is wrong with a built render's list (`HandleLimit`'s cases of
 /// items). Each but `script_valid` is a violation.
-const ItemsFault = enum {
+pub const ItemsFault = enum {
     none,
     kind_unknown,
     cut_short,
@@ -588,23 +773,23 @@ const ItemsFault = enum {
     script_json,
     script_valid,
 
-    fn script(fault: ItemsFault) bool {
+    pub fn script(fault: ItemsFault) bool {
         return fault == .script_byte or fault == .script_json or fault == .script_valid;
     }
 };
 
 /// The most items a built list holds: one past the limit.
-const items_built_max = protocol.items_max + 1;
+pub const items_built_max = protocol.items_max + 1;
 
 /// The room a list with a fault is kept beside its page: a script item
 /// and its header, or the bytes a fault appends.
-const items_fault_room = 256;
+pub const items_fault_room = 256;
 
 /// A built list as the server must count it: the count byte it carries
 /// and the length of its html items joined; for the engine's forms, the
 /// bytes its answer takes in its buffer and whether it fits (its buffer,
 /// and for a live page's document a stream's event), when it reads.
-const List = struct {
+pub const List = struct {
     count: u8,
     page_len: u32,
     engine_size: usize = 0,
@@ -615,7 +800,7 @@ const List = struct {
 /// user not zero), a sign-out, a revoke of a user of the pool, or a
 /// revoke with a sign-in as it; or one the server refuses, a byte that
 /// is none of them or one that names user zero.
-const SessionShape = enum {
+pub const SessionShape = enum {
     none,
     sign_in,
     sign_out,
@@ -627,17 +812,17 @@ const SessionShape = enum {
 };
 
 /// The users cookies and revokes name, few so that they meet.
-const users_pool = [_]u128{ 0x11, 0x22, 0x33, 0x44 };
+pub const users_pool = [_]u128{ 0x11, 0x22, 0x33, 0x44 };
 
 const writes_built_max = protocol.writes_max + 1;
 const dispatches_built_max = constants.dispatches_per_handle_max + 1;
 
 /// A row a taken answer must leave in the database: its email and code,
 /// where they are in the answer.
-const Row = struct { email_at: u32, email_len: u32, code_at: u32, code_len: u32 };
+pub const Row = struct { email_at: u32, email_len: u32, code_at: u32, code_len: u32 };
 
 /// Where the sections of a built handle answer are.
-const HandleRecord = struct {
+pub const HandleRecord = struct {
     verdict: Verdict,
     len: u32,
     /// The write count's byte; the rows each write expects follow it,
@@ -664,7 +849,7 @@ const HandleRecord = struct {
 };
 
 /// Where the sections of a built route result are.
-const RouteRecord = struct {
+pub const RouteRecord = struct {
     verdict: Verdict,
     len: u32,
     operation: u16,
@@ -676,11 +861,11 @@ const RouteRecord = struct {
     key_at: [queries_built_max]u32 = undefined,
 };
 
-const queries_built_max = protocol.queries_max + 1;
+pub const queries_built_max = protocol.queries_max + 1;
 
-const route_body_at = 2 + 16 + 2;
+pub const route_body_at = 2 + 16 + 2;
 
-const RouteShape = struct {
+pub const RouteShape = struct {
     operation: u16,
     body_len: u32,
     queries: u8,
@@ -728,13 +913,96 @@ const Expect = enum {
     /// A call of the engine of another build, or of none: the engine's
     /// notice, before any CALL.
     out_of_date,
+    /// A write from another site (`Sec-Fetch-Site`, or an `Origin` not
+    /// its `Host`'s): refused before anyone is resolved, before the
+    /// build is read and before any CALL; the failure page, `.failed`,
+    /// or the engine's notice; no cookie; the connection closed.
+    cross_site,
+    /// Not HTTP the server reads (a malformed `Kissly-Request`, an
+    /// engine's header twice): the connection closed with no response.
+    invalid,
+    /// The operation with a Zig handler: no CALL; its page in the
+    /// request's form, or, with no room for its worker's dispatch, the
+    /// failure page.
+    native,
+};
+
+/// A response in a stream's form: its headers, then its first chunk,
+/// the first event (`event`), the retry a refused stream request is
+/// told (`retry`, then for the engine the terminating chunk), or, to
+/// the engine's stream request that is a call (an order not zero) whose
+/// handler failed, the failure notice and the terminating chunk
+/// (`notice`).
+const StreamResponse = enum { none, event, retry, notice };
+
+/// A stream request the driver makes on a stream client, to keep its
+/// stream (`stream_plan_make`): its visitor and, for the engine, the
+/// page that asks (its key with the visitor and the operation).
+pub const StreamPlan = struct {
+    client: usize,
+    visitor: u128,
+    form: RequestForm,
+    page: u128,
+    order: u32,
 };
 
 /// The request in flight, and what its response must be.
-const Request = struct {
+pub const Request = struct {
     active: bool = false,
     kind: RequestKind = undefined,
+    /// The client it is sent on: the HTTP client, or a stream client
+    /// for a planned stream request.
+    client: usize = http_client,
+    /// A stream request made to keep its stream: kept when it is given
+    /// its first event (`stream_adopt`). Its answers are valid, but now
+    /// and then.
+    plan: ?StreamPlan = null,
+    valid_only: bool = false,
+    /// Its visitor holds its places, and no stream of its key: refused
+    /// for no place, before any CALL (`stream_room_refused`).
+    room_refused: bool = false,
+    /// HTTP/1.0: answered once, never a stream.
+    http_1_0: bool = false,
+    /// The engine's stream request over HTTP/1.0: its one answer,
+    /// whatever it is, begins with the `retry` that makes the engine a
+    /// slow poll (`poll_retry_take`).
+    polls: bool = false,
+    /// It asks its connection closed after its answer
+    /// (`close_asked_model`).
+    close_asked: bool = false,
+    /// The first chunk of its stream response, with the head: the bytes
+    /// the stream client drops when it keeps the stream.
+    stream_consumed: u32 = 0,
+    /// The list of the first event, when it was sent: what a re-render
+    /// of the same page repeats.
+    stream_list_len: u32 = 0,
+    /// A request of the operation with a Zig handler; it found no room
+    /// for its dispatch when it started.
+    native: bool = false,
+    native_room_none: bool = false,
+    /// A kept stream of its key ended while its first event was on its
+    /// way (`replace_pending`); its place ended by the server while it
+    /// rendered (`stream_place_check`).
+    replaced_early: bool = false,
+    stream_ended: bool = false,
+    /// Its response says the connection closes: the server closes it
+    /// once the response is sent (`request_end` waits for it).
+    close_expected: bool = false,
+    /// The client the model says it is (`client_model`).
     form: RequestForm = .page,
+    /// It asks for a stream (`stream_model`): it is answered with a
+    /// stream's first event or told to ask again (`retry`), never with
+    /// the failure page, while it holds its place.
+    stream: bool = false,
+    /// It holds a stream's place, as the model says: from its first
+    /// CALL on, while every route result taken named a live operation.
+    /// Paired with the server's at each CALL (`stream_place_check`).
+    stream_held: bool = false,
+    /// A route result either way named an operation that is not live:
+    /// taken, the place is let go; refused, it is held.
+    stream_ambiguous: bool = false,
+    /// What its response turned out to be, when it is a stream's.
+    stream_response: StreamResponse = .none,
     /// The form of the answer of its last handle_render CALL, and
     /// whether that operation's page is live.
     answer_form: AnswerForm = .page,
@@ -777,6 +1045,10 @@ const Request = struct {
 };
 
 const Stats = struct {
+    /// Failure operations refused and held.
+    held: u64 = 0,
+    /// Deploys that released held dispatches (`deploy`).
+    deploys: u64 = 0,
     requests: u64 = 0,
     results: u64 = 0,
     accepted: u64 = 0,
@@ -801,6 +1073,64 @@ const Stats = struct {
     engine_events: u64 = 0,
     engine_documents: u64 = 0,
     out_of_date: u64 = 0,
+    /// Requests that carried both clients' headers, and those whose
+    /// `Kissly-Request` stated order 0.
+    both_headers: u64 = 0,
+    order_zero: u64 = 0,
+    /// Streams' first events checked (the engine's, Datastar's), and
+    /// stream requests told to ask again.
+    stream_events_engine: u64 = 0,
+    stream_events_datastar: u64 = 0,
+    stream_retries: u64 = 0,
+    /// A stream's re-render CALLs answered; its pages sent (each event
+    /// checked), answered the same as the last sent (none sent), and
+    /// failed.
+    stream_rerenders: u64 = 0,
+    rerenders_sent: u64 = 0,
+    rerenders_unchanged: u64 = 0,
+    /// Re-renders answered with a page that is not the last one sent.
+    rerenders_another: u64 = 0,
+    rerenders_failed: u64 = 0,
+    /// Kept streams: opened, refused for no place, ended by the server
+    /// (and of those, replaced by a request of their key, by a session
+    /// change or a revoke, after re-renders that failed, after their
+    /// lifetime), and heartbeats read.
+    streams_kept: u64 = 0,
+    streams_room_refused: u64 = 0,
+    streams_server_ended: u64 = 0,
+    streams_replaced: u64 = 0,
+    streams_ended_session: u64 = 0,
+    streams_ended_failing: u64 = 0,
+    streams_ended_lifetime: u64 = 0,
+    heartbeats: u64 = 0,
+    /// The engine's stream requests that are calls, told their failure
+    /// with the notice and the terminating chunk.
+    stream_notices: u64 = 0,
+    /// Requests of HTTP/1.0, writes refused as cross-site, requests the
+    /// server could not read, and requests of the operation with a Zig
+    /// handler answered with its page.
+    http_1_0: u64 = 0,
+    polls: u64 = 0,
+    /// Documents sent with `Connection: close` because their request
+    /// asked it, and those kept.
+    documents_closed: u64 = 0,
+    documents_kept: u64 = 0,
+    cross_site: u64 = 0,
+    invalid: u64 = 0,
+    native: u64 = 0,
+    /// Requests parked holding a large buffer; parked or not, those
+    /// refused for no large buffer.
+    parked: u64 = 0,
+    large_exhausted: u64 = 0,
+    /// Batches of requests written at once, and their responses read.
+    pipelines: u64 = 0,
+    pipelined: u64 = 0,
+    /// Those responses by the client its request's headers made it,
+    /// and the batches an answer that closes its connection cut short.
+    pipelined_page: u64 = 0,
+    pipelined_datastar: u64 = 0,
+    pipelined_engine: u64 = 0,
+    pipelines_cut: u64 = 0,
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
@@ -814,7 +1144,85 @@ const Stats = struct {
     sessions_ended: u64 = 0,
 };
 
-const Env = struct {
+/// The bytes a kept stream's list is held in: the list of its first
+/// event (one item's page within a stream's event, and the headers of
+/// every item), or of a re-render's.
+pub const stream_list_max = 72 * 1024;
+
+comptime {
+    assert(stream_list_max >= 1 + protocol.items_max * protocol.item_header_size +
+        @max(stream_datastar_page_max, engine_stream_event_max));
+}
+
+/// A stream the driver keeps open on a stream client after its first
+/// event: re-rendered when what its page read is written, its events
+/// read and checked, ended by its client or by the server.
+pub const StreamClient = struct {
+    state: enum { idle, open } = .idle,
+    form: RequestForm = .datastar,
+    visitor: u128 = 0,
+    /// The user its CALLs named: a revoke of it ends the stream.
+    user: u128 = 0,
+    page: u128 = 0,
+    /// The list of the page sent last: the server sends a re-render's
+    /// page only when its list is another (`Streams.render_end`).
+    last: []u8 = &.{},
+    last_len: u32 = 0,
+    /// A re-render's page taken and not yet read: its list.
+    pending: []u8 = &.{},
+    pending_len: ?u32 = null,
+    /// The server may end it now, or must have (`end_must_tick` on):
+    /// why, for the counters.
+    end_may: bool = false,
+    end_must: bool = false,
+    end_must_tick: u32 = 0,
+    end_reason: EndReason = .none,
+    /// Its re-renders that failed in a row: at least, and at most (a
+    /// render the sidecar's end cut counts, unseen here).
+    failures_min: u32 = 0,
+    failures_max: u32 = 0,
+    /// Every re-render of it fails, until the server ends it.
+    doomed: bool = false,
+    /// The tick it was kept, and the last its client read bytes.
+    kept_tick: u32 = 0,
+    active_tick: u32 = 0,
+};
+
+pub const EndReason = enum { none, replaced, session, failing, lifetime };
+
+/// A request parked on a small client that does not read
+/// (`park_start`): its large response, or its failure page, waits to be
+/// sent.
+const Park = struct {
+    active: bool = false,
+    /// Its response holds a large buffer.
+    large: bool = false,
+};
+
+/// The requests written together on the HTTP client (`pipeline_run`),
+/// each answered in turn: the page each must be given.
+pub const pipeline_max = 4;
+const PipelineEntry = struct {
+    /// What its headers decide (`request_modelled`), as a request sent
+    /// alone is modelled; then what its CALL carried, and the answer
+    /// its CALL was given (`expect` is `.page`).
+    request: Request,
+    /// The list its CALL was answered with: one html item.
+    list: [pipeline_list_max]u8 = undefined,
+    list_len: u8 = 0,
+};
+
+pub const pipeline_list_max = 1 + protocol.item_header_size + 64;
+
+pub const Pipeline = struct {
+    active: bool = false,
+    entries: [pipeline_max]PipelineEntry = undefined,
+    count: u8 = 0,
+    /// The responses read, in the order the requests were written.
+    read: u8 = 0,
+};
+
+pub const Env = struct {
     allocator: std.mem.Allocator,
     prng: PRNG,
     weights: Weights,
@@ -841,6 +1249,10 @@ const Env = struct {
     seen: [Server.pipeline_slots_max]u32,
     /// The simulated worker process's id: a new one each time it starts.
     worker_process: u64,
+    /// The handlers' fingerprint the sidecar process states in READY: a
+    /// new one stands for a deploy, which releases the dispatches held
+    /// (`deploy`).
+    handlers_fingerprint: u128,
 
     answer: []u8,
     saved: []u8,
@@ -852,6 +1264,13 @@ const Env = struct {
     /// The page an `either` answer taken gives: its html items joined.
     page_buf: []u8,
     request: Request,
+    streams: [stream_clients_count]StreamClient,
+    /// The streams' lists (`StreamClient.last`, `.pending`), and a
+    /// re-render's answer.
+    stream_lists: []u8,
+    stream_answer: []u8,
+    parks: [parks_max]Park,
+    pipeline: Pipeline,
     /// The model of `tiger_web_revoked` for the pool's users (zero for
     /// none), from the log entries the revokes made, and the newest
     /// cutoff of any user.
@@ -861,7 +1280,7 @@ const Env = struct {
     post_next: u32,
     stats: Stats,
 
-    dir_buf: [128]u8,
+    dir_buf: [paths.path_max]u8,
     dir_len: usize,
     wal_path_buf: [160]u8,
 };
@@ -882,6 +1301,11 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     worker_connect(env);
     while (env.stats.results < events_max) step(env);
     request_finish(env);
+    // A long run keeps its streams to their lifetime's end, so the end
+    // by lifetime is reached; a short one ends them itself.
+    if (events_max >= 10_000) streams_live_out(env);
+    streams_close_all(env);
+    parks_release_all(env);
     drain(env);
 
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
@@ -890,7 +1314,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "pages_large={d} engine_events={d} engine_documents={d} out_of_date={d} " ++
         "timeouts={d} violations={d} kills={d} sessions={d} " ++
         "new_visitors={d} revokes={d} sessions_ended={d} runs_none={d} runs_named={d} " ++
-        "runs_threw={d} runs_stopped={d} worker_kills={d}", .{
+        "runs_threw={d} runs_stopped={d} worker_kills={d} held={d} deploys={d}", .{
         env.stats.requests,
         env.stats.results,
         env.stats.accepted,
@@ -919,8 +1343,94 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.runs_threw,
         env.stats.runs_stopped,
         env.stats.worker_kills,
+        env.stats.held,
+        env.stats.deploys,
+    });
+    log.info("sidecar answer fuzz: clients: both_headers={d} order_zero={d} " ++
+        "stream_events_engine={d} stream_events_datastar={d} stream_retries={d} " ++
+        "stream_rerenders={d}", .{
+        env.stats.both_headers,
+        env.stats.order_zero,
+        env.stats.stream_events_engine,
+        env.stats.stream_events_datastar,
+        env.stats.stream_retries,
+        env.stats.stream_rerenders,
+    });
+    log.info("sidecar answer fuzz: kept: rerenders_sent={d} rerenders_unchanged={d} " ++
+        "rerenders_failed={d} streams_kept={d} streams_room_refused={d} " ++
+        "streams_server_ended={d} streams_replaced={d} streams_ended_session={d} " ++
+        "streams_ended_failing={d} streams_ended_lifetime={d} heartbeats={d} " ++
+        "stream_notices={d} http_1_0={d} cross_site={d} invalid={d} native={d} " ++
+        "parked={d} large_exhausted={d} pipelines={d} pipelined={d} " ++
+        "documents_closed={d} documents_kept={d} polls={d} pipelined_page={d} " ++
+        "pipelined_datastar={d} pipelined_engine={d} pipelines_cut={d}", .{
+        env.stats.rerenders_sent,
+        env.stats.rerenders_unchanged,
+        env.stats.rerenders_failed,
+        env.stats.streams_kept,
+        env.stats.streams_room_refused,
+        env.stats.streams_server_ended,
+        env.stats.streams_replaced,
+        env.stats.streams_ended_session,
+        env.stats.streams_ended_failing,
+        env.stats.streams_ended_lifetime,
+        env.stats.heartbeats,
+        env.stats.stream_notices,
+        env.stats.http_1_0,
+        env.stats.cross_site,
+        env.stats.invalid,
+        env.stats.native,
+        env.stats.parked,
+        env.stats.large_exhausted,
+        env.stats.pipelines,
+        env.stats.pipelined,
+        env.stats.documents_closed,
+        env.stats.documents_kept,
+        env.stats.polls,
+        env.stats.pipelined_page,
+        env.stats.pipelined_datastar,
+        env.stats.pipelined_engine,
+        env.stats.pipelines_cut,
     });
     assert(env.stats.results >= events_max);
+    if (events_max >= 10_000) {
+        // A long run reached each of the server's paths it is for.
+        // A stream rendered again: the first page a re-render gives
+        // is the last one, and the next ones another until one is sent
+        // (`stream_rerender_answer`), so a seed with re-renders
+        // reaches both. Not every seed has them: in some no write
+        // touches a table a kept stream read (seed 95 after the
+        // submitted operations joined the draw: none in 10,000
+        // events), and the asserts here held by the seeds tried.
+        if (env.stats.rerenders_another > 0) assert(env.stats.rerenders_unchanged > 0);
+        if (env.stats.rerenders_another >= 8) assert(env.stats.rerenders_sent > 0);
+        assert(env.stats.streams_replaced > 0);
+        assert(env.stats.streams_server_ended > 0);
+        assert(env.stats.streams_room_refused > 0);
+        assert(env.stats.stream_events_engine > 0);
+        assert(env.stats.engine_events > 0);
+        assert(env.stats.out_of_date > 0);
+        assert(env.stats.http_1_0 > 0);
+        // Where a seed's weights send documents at all (some send only
+        // Datastar's or the engine's requests): both ways.
+        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
+            assert(env.stats.documents_closed > 0);
+            assert(env.stats.documents_kept > 0);
+        }
+        assert(env.stats.cross_site > 0);
+        assert(env.stats.native > 0);
+        assert(env.stats.stream_notices > 0);
+        assert(env.stats.invalid > 0);
+        assert(env.stats.parked > 0);
+        assert(env.stats.pipelined > 0);
+        // Written together, every client, and a batch cut short by an
+        // answer that closes its connection.
+        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
+            assert(env.stats.pipelined_page > 0);
+        }
+        assert(env.stats.pipelined_datastar + env.stats.pipelined_engine > 0);
+        assert(env.stats.pipelines_cut > 0);
+    }
     if (events_max >= 500) {
         // The run reached both halves of the property.
         assert(env.stats.accepted > 0);
@@ -940,6 +1450,7 @@ fn comptime_check_budgets() void {
     assert(engine_event_headers == sse.headers_max);
     assert(engine_document_headers == http_response.header_reserve);
     assert(engine_stream_event_max == http_response.engine_stream_event_max);
+    assert(stream_datastar_page_max == http_response.stream_page_max);
     assert(buffer_size(.connection) == @import("framework/http.zig").send_buf_max);
     assert(buffer_size(.large) == @import("framework/http.zig").response_large_max);
 }
@@ -976,6 +1487,21 @@ fn engine_budgets_check(env: *Env) void {
             }
         }
     }
+    // A stream's first event: one item at its budget fits, one more
+    // byte does not, in this file's model and in the server's.
+    const budget = page_budget(.stream_engine, .connection, true);
+    for ([_]u32{ budget, budget + 1 }) |len| {
+        const items = [_]ModelItem{.{ .kind = .html, .bytes = letters[0..len] }};
+        const kissly_items = [_]kissly.Item{.{ .kind = .html, .bytes = letters[0..len] }};
+        const sizes = engine_sizes(.stream_engine, true, &items);
+        assert(sizes.event == kissly.event_size(&kissly_items));
+        const fits = http_response.engine_stream_event_fits(&kissly_items);
+        assert(fits == (sizes.event <= engine_stream_event_max));
+        assert(fits == (len == budget));
+    }
+    // A Datastar stream's page of one line, by the server's own rule.
+    assert(http_response.stream_page_fits(letters[0..stream_datastar_page_max]));
+    assert(!http_response.stream_page_fits(letters[0 .. stream_datastar_page_max + 1]));
 }
 
 fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
@@ -996,6 +1522,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.post_next = 0;
     env.stats = .{};
     env.process = 0x5100;
+    env.handlers_fingerprint = 0;
     env.seen = @splat(0);
     env.worker_process = 0x7100;
 
@@ -1011,11 +1538,18 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     errdefer allocator.free(env.expected_buf);
     env.page_buf = try allocator.alloc(u8, answer_max);
     errdefer allocator.free(env.page_buf);
+    env.stream_lists = try allocator.alloc(u8, 2 * stream_clients_count * stream_list_max);
+    errdefer allocator.free(env.stream_lists);
+    env.stream_answer = try allocator.alloc(u8, stream_list_max + 64);
+    errdefer allocator.free(env.stream_answer);
+    for (&env.streams, 0..) |*stream, index| {
+        const lists = env.stream_lists[2 * index * stream_list_max ..][0 .. 2 * stream_list_max];
+        stream.* = .{ .last = lists[0..stream_list_max], .pending = lists[stream_list_max..] };
+    }
+    env.parks = @splat(.{});
+    env.pipeline = .{};
 
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_sidecar_answer_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = paths.temporary_seeded(&env.dir_buf, "sidecar_answer_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
@@ -1048,10 +1582,47 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.server.wire_connections();
     try env.server.wire_sidecar_test(allocator);
     env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    // The fuzzer is the server's owner: it tells the server of each
+    // process it starts (`supervised_tell`), and the server pairs no
+    // other, and asks each kill by its id.
+    Server.Processes.supervised_enable(&env.server);
     client_connect(env);
 }
 
+/// The places of the fuzzer's two processes among those it tells the
+/// server of, as a supervisor's.
+const place_requests: u8 = 0;
+const place_worker: u8 = 1;
+
+/// Tell the server that the process `process` of `role` was started in
+/// `place`, the one before it there reaped, its group the one the
+/// kernel gives for `client`'s connection (`SimIO.client_peer_group`).
+fn supervised_tell(
+    env: *Env,
+    place: u8,
+    process: u64,
+    role: protocol.ProcessRole,
+    client: usize,
+) void {
+    if (env.server.supervised.places[place] != null) {
+        Server.Processes.supervised_reaped(&env.server, place);
+    }
+    Server.Processes.supervised_started(&env.server, place, .{
+        .id = process,
+        .role = role,
+        .group = env.io.client_peer_group(client),
+    });
+}
+
 fn env_deinit(env: *Env) void {
+    for (0..stream_clients_count) |index| {
+        const client = stream_client_first + index;
+        if (env.io.clients[client].connected) env.io.disconnect_client(client);
+    }
+    for (0..parks_max) |index| {
+        const client = park_client_first + index;
+        if (env.io.clients[client].connected) env.io.disconnect_client(client);
+    }
     if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
     if (env.io.clients[worker_client].connected) env.io.disconnect_client(worker_client);
     for (0..request_ticks_max) |_| {
@@ -1064,6 +1635,8 @@ fn env_deinit(env: *Env) void {
     env.wal.deinit();
     env.storage.deinit();
     std.fs.cwd().deleteTree(env.dir_buf[0..env.dir_len]) catch {};
+    env.allocator.free(env.stream_answer);
+    env.allocator.free(env.stream_lists);
     env.allocator.free(env.page_buf);
     env.allocator.free(env.expected_buf);
     env.allocator.free(env.read_buf);
@@ -1079,7 +1652,7 @@ fn bus_connections_closed(env: *Env) bool {
     return true;
 }
 
-fn tick(env: *Env) void {
+pub fn tick(env: *Env) void {
     env.server.tick();
     _ = kills_take(env);
     env.io.run_for_ns(constants.tick_ms * std.time.ns_per_ms);
@@ -1087,28 +1660,28 @@ fn tick(env: *Env) void {
 }
 
 /// Take the kills the server asked for, as main.zig does after each
-/// call into the server, by the pid each connection was accepted with:
+/// call into the server, by the id of each process:
 /// of the request process, for an answer that broke the protocol; or
 /// of the worker process, for a stopped run it did not say it was free
 /// of within the grace, or after a run that did not end cleanly (it
 /// threw, or was stopped), which replaces it (`worker_ensure` starts
 /// another); or of a worker process whose connection closed with no
 /// word of the server's, which the fuzzer closed itself, at its end:
-/// gone already (`Server.sidecar_worker_closed`).
+/// gone already (`Server.Processes.sidecar_worker_closed`).
 /// True when the request process's was one.
-fn kills_take(env: *Env) bool {
+pub fn kills_take(env: *Env) bool {
     var killed = false;
     for (0..2 + 1) |_| {
-        const pid = env.server.sidecar_kill_take() orelse return killed;
+        const process = env.server.sidecar_kill_take() orelse return killed;
         const worker = &env.io.clients[worker_client];
-        if (worker.fd > 0 and pid == env.io.client_peer_pid(worker_client)) {
+        if (process == env.worker_process) {
             if (worker.connected) {
                 env.io.disconnect_client(worker_client);
                 env.stats.worker_kills += 1;
             }
             continue;
         }
-        assert(pid == env.io.client_peer_pid(sidecar_client));
+        assert(process == env.process);
         // One request process: one kill at a time.
         assert(!killed);
         killed = true;
@@ -1127,13 +1700,32 @@ fn connection_closed(env: *Env, client: usize) bool {
     return true;
 }
 
-fn client_connect(env: *Env) void {
-    env.io.connect_client(http_client, http_listen_fd);
+pub fn client_connect(env: *Env) void {
+    client_connect_index(env, http_client);
+}
+
+pub fn client_connect_index(env: *Env, client: usize) void {
+    env.io.connect_client(client, http_listen_fd);
     for (0..request_ticks_max) |_| {
         tick(env);
-        if (env.io.clients[http_client].accepted) return;
+        if (env.io.clients[client].accepted) return;
     }
     @panic("sidecar answer fuzz: the client's connection was not accepted");
+}
+
+/// The client goes, and once the server has let go of its connection
+/// (and the stream's place with it), the driver goes on. Answering what
+/// comes meanwhile, as a step does.
+pub fn client_close_wait(env: *Env, client: usize) void {
+    if (env.io.clients[client].connected) env.io.disconnect_client(client);
+    for (0..request_ticks_max) |_| {
+        if (client_connection(env, client) == null) return;
+        tick(env);
+        sidecar_ensure(env);
+        worker_ensure(env);
+        calls_answer(env);
+    }
+    @panic("sidecar answer fuzz: a client's connection did not close");
 }
 
 /// A sidecar process connects and says READY. A new process each time:
@@ -1142,18 +1734,24 @@ fn sidecar_connect(env: *Env) void {
     assert(!env.server.sidecar_any_ready());
     env.process += 0x1_0000;
     env.seen = @splat(0);
+    // The process before went: a re-render in flight on it was cut,
+    // which counts as a failure of its stream, unseen here.
+    for (&env.streams) |*stream| {
+        if (stream.state == .open) stream.failures_max += 1;
+    }
     env.io.connect_client(sidecar_client, sidecar_listen_fd);
     for (0..request_ticks_max) |_| {
         tick(env);
         if (env.io.clients[sidecar_client].accepted) break;
     } else @panic("sidecar answer fuzz: the sidecar's connection was not accepted");
+    supervised_tell(env, place_requests, env.process, .requests, sidecar_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
         &ready,
         registry_checksum,
         env.process,
-        0,
+        env.handlers_fingerprint,
         App.build_digest,
         .requests,
     );
@@ -1169,7 +1767,7 @@ fn sidecar_connect(env: *Env) void {
 /// The server closed the sidecar's connection (it waited out a RESULT
 /// it could not read, or one broke the protocol): the process is gone,
 /// and another starts.
-fn sidecar_ensure(env: *Env) void {
+pub fn sidecar_ensure(env: *Env) void {
     if (env.server.sidecar_any_ready()) return;
     if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
     for (0..request_ticks_max) |_| {
@@ -1189,6 +1787,7 @@ fn worker_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[worker_client].accepted) break;
     } else @panic("sidecar answer fuzz: the worker's connection was not accepted");
+    supervised_tell(env, place_worker, env.worker_process, .worker, worker_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
@@ -1220,7 +1819,7 @@ fn worker_ready(env: *const Env) bool {
 
 /// The server killed the worker process (`kills_take`): once it has
 /// seen it close, another starts.
-fn worker_ensure(env: *Env) void {
+pub fn worker_ensure(env: *Env) void {
     if (env.io.clients[worker_client].connected) return;
     for (0..request_ticks_max) |_| {
         if (connection_closed(env, worker_client)) break;
@@ -1237,16 +1836,41 @@ fn step(env: *Env) void {
     // First: a violation answered in the last step closed the sidecar,
     // and a request sent before another starts would find none.
     sidecar_ensure(env);
-    if (!env.request.active) request_start(env);
+    if (!env.request.active) {
+        scenario_run(env);
+        sidecar_ensure(env);
+        if (!env.request.active) request_start(env, null);
+    }
     tick(env);
     sidecar_ensure(env);
     worker_ensure(env);
     calls_answer(env);
     worker_answer_maybe(env);
     request_poll(env);
+    streams_poll(env);
 }
 
-fn calls_answer(env: *Env) void {
+/// Between requests, now and then, at a rate no seed's weights change:
+/// a stream request whose stream is kept, a kept stream its client
+/// ends, a request parked or let go, or requests written together.
+fn scenario_run(env: *Env) void {
+    const prng = &env.prng;
+    if (!prng.chance(PRNG.ratio(1, 4))) return;
+    switch (prng.int_inclusive(u8, 11)) {
+        0...5 => {
+            const plan = stream_plan_make(env);
+            sidecar_ensure(env);
+            request_start(env, plan);
+        },
+        6 => stream_client_end(env),
+        7 => park_start(env),
+        8 => park_release(env),
+        9...11 => pipeline_run(env),
+        else => unreachable,
+    }
+}
+
+pub fn calls_answer(env: *Env) void {
     // Each answer may bring the next CALL (a route result's
     // handle_render, a submitted operation's): at most one per slot,
     // twice over, in one step.
@@ -1258,7 +1882,7 @@ fn calls_answer(env: *Env) void {
 
 /// The request in flight is done when its client has the response: then
 /// it is checked.
-fn request_poll(env: *Env) void {
+pub fn request_poll(env: *Env) void {
     if (!env.request.active) return;
     env.request.ticks += 1;
     if (env.request.ticks > request_ticks_max) {
@@ -1269,67 +1893,353 @@ fn request_poll(env: *Env) void {
             @tagName(env.request.expect),
         });
     }
+    if (env.request.expect == .invalid) {
+        // Closed, and nothing sent: no response, no CALL.
+        const client = &env.io.clients[env.request.client];
+        if (!client.server_closed) return;
+        assert(client.recv_len == 0);
+        assert(env.request.context == null);
+        env.stats.invalid += 1;
+        return request_end(env);
+    }
     const response = response_complete(env) orelse return;
     response_check(env, response);
     request_end(env);
 }
 
-fn request_start(env: *Env) void {
-    const kind = env.prng.enum_weighted(RequestKind, env.weights.request);
-    const form = env.prng.enum_weighted(RequestForm, env.weights.form);
-    env.request = .{ .active = true, .kind = kind, .form = form };
-    env.stats.requests += 1;
-    cookie_choose(env);
-    var headers_buf: [128]u8 = undefined;
-    const headers: []const u8 = switch (form) {
-        .page => "",
-        // As `SimIO.inject_post_datastar` sends it.
-        .datastar => "Datastar-Request: true\r\nConnection: close\r\n",
-        .engine => engine_headers(env, &headers_buf),
+/// What a request's headers and version decide, whatever its route and
+/// however it is sent, alone or written with others (`pipeline_run`):
+/// which client it is, the order of dispatch it states, whether it asks
+/// its connection closed, and the answers given before any CALL (the
+/// Zig handler's, which has none; a call of another build, or of none,
+/// told so whatever else it says).
+pub fn request_modelled(headers: Headers, http_1_0: bool, native: bool) Request {
+    var request: Request = .{
+        .form = client_model(headers),
+        .dispatch = dispatch_model(headers),
+        .http_1_0 = http_1_0,
+        .native = native,
+        .close_asked = close_asked_model(headers, http_1_0),
+        .polls = http_1_0 and headers.kissly != null and headers.stream,
     };
+    if (native) request.expect = .native;
+    if (headers.kissly != null and headers.build != .right) request.expect = .out_of_date;
+    return request;
+}
+
+/// Start a request: drawn, or the stream request `plan` names. Besides
+/// its kind and its headers, at rates no seed's weights change: HTTP/1.0,
+/// the operation with a Zig handler, a write's headers of another site
+/// (or of its own), and a malformed `Kissly-Request`.
+fn request_start(env: *Env, plan: ?StreamPlan) void {
+    const prng = &env.prng;
+    const kind = if (plan != null)
+        RequestKind.live_read
+    else
+        prng.enum_weighted(RequestKind, env.weights.request);
+    const headers = if (plan) |planned| headers_planned(planned) else headers_draw(env);
+    const form = client_model(headers);
+    const valid_only = plan != null and prng.chance(PRNG.ratio(3, 4));
+    const http_1_0 = plan == null and prng.chance(PRNG.ratio(1, 24));
+    const native = plan == null and prng.chance(PRNG.ratio(1, 24));
+    env.request = request_modelled(headers, http_1_0, native);
+    const request = &env.request;
+    request.active = true;
+    request.kind = kind;
+    request.client = if (plan) |planned| planned.client else http_client;
+    request.plan = plan;
+    request.valid_only = valid_only;
+    const malformed = plan == null and prng.chance(PRNG.ratio(1, 40));
+    const write = request.native or kind == .one_trip_mutation or kind == .two_trip;
+    const site = site_draw(prng, write);
+    // In the order the server reads them: the request (`.invalid`), the
+    // write's site, the build, the route.
+    if (request.native) request.native_room_none = dispatch_room(env) == 0;
+    if (write and site == .cross) request.expect = .cross_site;
+    if (malformed) request.expect = .invalid;
+    request.stream = !request.native and !request.http_1_0 and !malformed and
+        stream_model(kind, headers, form);
+    if (plan) |planned| {
+        assert(request.stream);
+        request.room_refused = stream_room_refused(env, planned);
+    }
+    if (headers.datastar and headers.kissly != null) env.stats.both_headers += 1;
+    if (headers.kissly) |stated| {
+        if (stated.order == 0) env.stats.order_zero += 1;
+    }
+    env.stats.requests += 1;
+    if (plan) |planned| cookie_planned(env, planned.visitor) else cookie_choose(env);
+
+    var headers_buf: [256]u8 = undefined;
+    var extra_buf: [256]u8 = undefined;
+    const parts = [_][]const u8{
+        headers_write(headers, &headers_buf),
+        headers_extra_write(prng, site, malformed, headers, &extra_buf),
+    };
+    var path_buf: [64]u8 = undefined;
+    var body_buf: [128]u8 = undefined;
+    if (request.native) {
+        const path = std.fmt.bufPrint(&path_buf, "/orders/{x:0>32}/cancel", .{
+            prng.int(u128) | 1,
+        }) catch unreachable;
+        return request_write(env, "POST", path, "", &parts);
+    }
     switch (kind) {
         .one_trip_mutation => {
             env.post_next += 1;
-            var body_buf: [128]u8 = undefined;
             const body = std.fmt.bufPrint(
                 &body_buf,
                 "{{\"id\":\"{x:0>32}\",\"name\":\"Widget\",\"price_cents\":100}}",
                 .{@as(u128, env.post_next)},
             ) catch unreachable;
-            env.io.inject_post_with_headers(http_client, "/products", body, headers);
+            request_write(env, "POST", "/products", body, &parts);
         },
         // `list_collections`: the server runs its query, one trip.
-        .one_trip_read => env.io.inject_get_with_headers(http_client, "/collections", headers),
-        .two_trip => env.io.inject_post_with_headers(http_client, "/orders", "{}", headers),
+        .one_trip_read => request_write(env, "GET", "/collections", null, &parts),
+        .two_trip => request_write(env, "POST", "/orders", "{}", &parts),
+        .live_read => {
+            const path = std.fmt.bufPrint(&path_buf, live_route_path ++ "{x:0>32}", .{
+                prng.int(u128) | 1,
+            }) catch unreachable;
+            request_write(env, "GET", path, null, &parts);
+        },
     }
 }
 
-/// A call's headers: its page and order (`Kissly-Request`), and the
-/// server's build; now and then another build, or none, and then the
-/// call is told it is out of date before any CALL.
-fn engine_headers(env: *Env, buf: *[128]u8) []const u8 {
-    const prng = &env.prng;
+/// The request's bytes, as a browser writes them, on its client: the
+/// request line (HTTP/1.0 or 1.1), the cookie, the headers, a body's
+/// length and the body.
+fn request_write(
+    env: *Env,
+    method: []const u8,
+    path: []const u8,
+    body: ?[]const u8,
+    parts: []const []const u8,
+) void {
     const request = &env.request;
-    request.dispatch = .{
-        .page = prng.int(u128) | 1,
-        .order = prng.range_inclusive(u32, 1, std.math.maxInt(u32)),
+    const client = &env.io.clients[request.client];
+    if (!client.connected or client.server_closed) {
+        // A stream client's connection the server let go of, or its
+        // own: a new one.
+        assert(request.client != http_client);
+        client_close_wait(env, request.client);
+        client_connect_index(env, request.client);
+    }
+    assert(client.recv_len == 0);
+    var buf: [request_bytes_max]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    var cookie_buf: [512]u8 = undefined;
+    const cookie_len = sim_io.write_cookie_header(env.io.cookie, &cookie_buf);
+    const cookie = cookie_buf[0..cookie_len];
+    request_bytes_write(stream.writer(), method, path, request.http_1_0, cookie, parts, body);
+    env.io.inject_bytes(request.client, stream.getWritten());
+}
+
+/// The most bytes one request of this fuzzer is.
+pub const request_bytes_max = 2048;
+
+/// One request's bytes, the one place they are written, for a request
+/// sent alone and for each of those written together: the request line,
+/// the cookie's header (or none), the headers, a body's length and the
+/// body.
+pub fn request_bytes_write(
+    writer: anytype,
+    method: []const u8,
+    path: []const u8,
+    http_1_0: bool,
+    cookie: []const u8,
+    parts: []const []const u8,
+    body: ?[]const u8,
+) void {
+    const version = if (http_1_0) "HTTP/1.0" else "HTTP/1.1";
+    writer.print("{s} {s} {s}\r\n", .{ method, path, version }) catch unreachable;
+    writer.writeAll(cookie) catch unreachable;
+    for (parts) |part| writer.writeAll(part) catch unreachable;
+    if (body) |bytes| writer.print("Content-Length: {d}\r\n", .{bytes.len}) catch unreachable;
+    writer.writeAll("\r\n") catch unreachable;
+    if (body) |bytes| writer.writeAll(bytes) catch unreachable;
+}
+
+/// What a request says of the site it comes from: nothing, its own
+/// (`Sec-Fetch-Site` of `same-origin` or `none`, or an `Origin` that is
+/// its `Host`'s), or another (`cross-site`, `same-site`, `null`, an
+/// `Origin` of another host). Another is drawn only for a write; a GET
+/// is let through whatever it says, so it is sent any.
+const Site = enum { none, own, cross };
+
+fn site_draw(prng: *PRNG, write: bool) Site {
+    if (write and prng.chance(PRNG.ratio(1, 12))) return .cross;
+    return switch (prng.int_inclusive(u8, 7)) {
+        0, 1 => .own,
+        2 => .cross,
+        else => .none,
     };
-    const stale = prng.chance(PRNG.ratio(1, 32));
-    const build: ?u128 = if (!stale)
-        App.engine_build
-    else if (prng.boolean())
-        App.engine_build ^ (prng.int(u128) | 1)
+}
+
+const site_host = "shop.example";
+
+fn headers_extra_write(
+    prng: *PRNG,
+    site: Site,
+    malformed: bool,
+    headers: Headers,
+    buf: *[256]u8,
+) []const u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const writer = stream.writer();
+    switch (site) {
+        .none => {},
+        .own => writer.writeAll(switch (prng.int_inclusive(u8, 2)) {
+            0 => "Sec-Fetch-Site: same-origin\r\n",
+            1 => "Sec-Fetch-Site: none\r\n",
+            2 => "Origin: https://" ++ site_host ++ "\r\nHost: " ++ site_host ++ "\r\n",
+            else => unreachable,
+        }) catch unreachable,
+        .cross => writer.writeAll(switch (prng.int_inclusive(u8, 3)) {
+            0 => "Sec-Fetch-Site: cross-site\r\n",
+            1 => "Sec-Fetch-Site: same-site\r\n",
+            2 => "Origin: null\r\n",
+            3 => "Origin: https://evil.example\r\nHost: " ++ site_host ++ "\r\n",
+            else => unreachable,
+        }) catch unreachable,
+    }
+    if (malformed) {
+        // A second `Kissly-Request` when there is one; otherwise one the
+        // server does not read (`http.zig`'s refused values).
+        const values = [_][]const u8{
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef 00",
+            "0123456789abcdef0123456789abcdef 01",
+            "0123456789abcdef0123456789abcdef 4294967296",
+            "0123456789abcdef0123456789abcdef +1",
+            "00000000000000000000000000000000 1",
+            "0123456789ABCDEF0123456789abcdef 1",
+            "0123456789abcdef0123456789abcde 1",
+        };
+        const value = if (headers.kissly != null and prng.boolean())
+            "0123456789abcdef0123456789abcdef 1"
+        else
+            values[prng.index(&values)];
+        writer.print("Kissly-Request: {s}\r\n", .{value}) catch unreachable;
+    }
+    return stream.getWritten();
+}
+
+/// The path of `live_read` (an id follows): the server routes it to a
+/// live operation whose page uses the engine, a sidecar's, with no
+/// prefetch of the server's, so its first CALL is a route_prefetch.
+const live_route_path = "/collections/";
+
+pub const live_route_operation: App.Operation = operation: {
+    var found: ?App.Operation = null;
+    for (App.routes) |route| {
+        if (!std.mem.eql(u8, route.pattern, live_route_path ++ ":id")) continue;
+        if (route.method != .get) continue;
+        assert(App.is_live(route.operation));
+        assert(App.engine_page(route.operation));
+        assert(!route.operation.is_mutation());
+        assert(found == null);
+        found = route.operation;
+    }
+    break :operation found.?;
+};
+
+comptime {
+    assert(route_operation(@intFromEnum(live_route_operation)));
+}
+
+/// Each header drawn on its own: Datastar's; the engine's request, with
+/// a random page and an order that may be 0; the build, right, wrong or
+/// absent; `Kissly-Stream`.
+pub fn headers_draw(env: *Env) Headers {
+    const prng = &env.prng;
+    const weights = &env.weights;
+    // At a rate no seed's weights change: the engine's call, half of
+    // them of another build, or a seed with no `Kissly-Request` (or no
+    // wrong build) never reaches the engine's answers.
+    const engine = prng.chance(PRNG.ratio(1, 16));
+    const build = if (engine)
+        (if (prng.chance(PRNG.ratio(1, 4))) BuildMode.wrong else BuildMode.right)
     else
-        null;
-    if (stale) request.expect = .out_of_date;
-    const head = std.fmt.bufPrint(buf, "Kissly-Request: {x:0>32} {d}\r\n", .{
-        request.dispatch.page,
-        request.dispatch.order,
-    }) catch unreachable;
-    const value = build orelse return head;
-    const tail = std.fmt.bufPrint(buf[head.len..], "Kissly-Build: {x:0>32}\r\n", .{value}) catch
-        unreachable;
-    return buf[0 .. head.len + tail.len];
+        prng.enum_weighted(BuildMode, weights.build);
+    return .{
+        .datastar = prng.chance(weights.datastar),
+        .kissly = if (engine or prng.chance(weights.kissly)) .{
+            .page = prng.int(u128) | 1,
+            .order = switch (prng.int_inclusive(u8, 3)) {
+                0 => 0,
+                1 => std.math.maxInt(u32),
+                2, 3 => prng.range_inclusive(u32, 1, std.math.maxInt(u32)),
+                else => unreachable,
+            },
+        } else null,
+        .build = build,
+        .stream = prng.chance(weights.stream),
+        // At a rate no seed's weights change, as HTTP/1.0 is.
+        .connection = switch (prng.int_inclusive(u8, 11)) {
+            0, 1 => .close,
+            2 => .keep_alive,
+            else => .unstated,
+        },
+    };
+}
+
+/// The headers as a client sends them. A wrong build is another value,
+/// or the server's in capitals (no build of that shape).
+pub fn headers_write(headers: Headers, buf: *[256]u8) []const u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const writer = stream.writer();
+    if (headers.datastar) writer.writeAll("Datastar-Request: true\r\n") catch unreachable;
+    switch (headers.connection) {
+        .unstated => {},
+        .close => writer.writeAll("Connection: close\r\n") catch unreachable,
+        .keep_alive => writer.writeAll("Connection: keep-alive\r\n") catch unreachable,
+    }
+    if (headers.kissly) |stated| {
+        writer.print("Kissly-Request: {x:0>32} {d}\r\n", .{ stated.page, stated.order }) catch
+            unreachable;
+    }
+    switch (headers.build) {
+        .right => writer.print("Kissly-Build: {x:0>32}\r\n", .{App.engine_build}) catch
+            unreachable,
+        .wrong => if (kissly_page_parity(headers)) {
+            writer.print("Kissly-Build: {X:0>32}\r\n", .{App.engine_build}) catch unreachable;
+        } else {
+            const other = App.engine_build ^ (headers_other_bits(headers) | 1);
+            writer.print("Kissly-Build: {x:0>32}\r\n", .{other}) catch unreachable;
+        },
+        .absent => {},
+    }
+    if (headers.stream) writer.writeAll("Kissly-Stream: 1\r\n") catch unreachable;
+    return stream.getWritten();
+}
+
+/// Which wrong build a request sends, from its page so that it needs no
+/// draw of its own: the capitals need a digit that is a letter.
+fn kissly_page_parity(headers: Headers) bool {
+    comptime {
+        const digits = std.fmt.comptimePrint("{x:0>32}", .{App.engine_build});
+        assert(std.mem.indexOfAny(u8, digits, "abcdef") != null);
+    }
+    const stated = headers.kissly orelse return false;
+    return stated.page & 2 == 0;
+}
+
+fn headers_other_bits(headers: Headers) u128 {
+    const stated = headers.kissly orelse return 0x5a5a;
+    return stated.page;
+}
+
+/// The request asks for a stream, as the server must decide it
+/// (`stream_open`): a GET routed to a live operation, of HTTP/1.1, from
+/// Datastar, or from the engine with `Kissly-Stream: 1` and its build.
+fn stream_model(kind: RequestKind, headers: Headers, form: RequestForm) bool {
+    if (kind != .live_read) return false;
+    return switch (form) {
+        .page => false,
+        .datastar => true,
+        .engine => headers.stream and headers.build == .right,
+    };
 }
 
 /// The cookie the request sends: signed for a visitor, signed in or
@@ -1343,8 +2253,14 @@ fn cookie_choose(env: *Env) void {
         3 => prng.int(u128) | 1,
         else => unreachable,
     };
+    // Now and then a visitor of the kept streams': its session change
+    // ends them.
+    const visitor = if (prng.chance(PRNG.ratio(1, 8)))
+        visitors_pool[prng.index(&visitors_pool)]
+    else
+        prng.int(u128) | 1;
     const identity: auth.CookieIdentity = .{
-        .visitor = prng.int(u128) | 1,
+        .visitor = visitor,
         .user = user,
         .issued_ms = issued_choose(env, user),
     };
@@ -1372,7 +2288,7 @@ fn cookie_choose(env: *Env) void {
 /// clock, or at, before or after its user's cutoff. Away from the
 /// bounds by more than a request's ticks, so that the clock moving
 /// while the request waits does not change what the session is.
-fn issued_choose(env: *Env, user: u128) i64 {
+pub fn issued_choose(env: *Env, user: u128) i64 {
     const prng = &env.prng;
     const now_ms = env.server.state_machine.now_ms;
     assert(now_ms > constants.session_lifetime_ms);
@@ -1392,7 +2308,7 @@ fn issued_choose(env: *Env, user: u128) i64 {
 
 /// The session a cookie names is valid now, as the model says: within
 /// its lifetime, not ahead of the clock, after its user's cutoff.
-fn session_valid(env: *const Env, cookie: auth.CookieIdentity) bool {
+pub fn session_valid(env: *const Env, cookie: auth.CookieIdentity) bool {
     if (cookie.user == 0) return true;
     const now_ms = env.server.state_machine.now_ms;
     if (cookie.issued_ms > now_ms + constants.session_issued_ahead_max_ms) return false;
@@ -1414,13 +2330,20 @@ fn revoke_observe(env: *Env, call: Call, entry: ?[]const u8) void {
         const header = entry_header(bytes);
         assert(header.revoke <= 1);
         if (header.revoke == 1) {
-            assert(header.entry_flags != .dead_dispatch);
+            assert(header.entry_flags != .run_ended);
             const cutoff = header.revocation(bytes).?;
             assert(cutoff.before_ms >= call.context.now_ms);
             assert(cutoff.before_ms >= env.cutoff_newest_ms);
             assert(env.storage.revoked_read(cutoff.user).? == cutoff.before_ms);
             env.cutoff_newest_ms = cutoff.before_ms;
             if (pool_index(cutoff.user)) |index| env.revoked_ms[index] = cutoff.before_ms;
+            // Every stream whose cookie named the user ends
+            // (`ServerStreams.user_end`).
+            for (&env.streams) |*stream| {
+                if (stream.state == .open and stream.user == cutoff.user) {
+                    stream_end_expect(env, stream, .session, true);
+                }
+            }
             if (env.request.active) {
                 if (env.request.cookie) |cookie| {
                     if (cookie.user == cutoff.user) env.request.user_ambiguous = true;
@@ -1438,12 +2361,58 @@ fn revoke_observe(env: *Env, call: Call, entry: ?[]const u8) void {
 fn request_end(env: *Env) void {
     assert(env.request.active);
     env.request.active = false;
-    const client = &env.io.clients[http_client];
-    client.recv_len = 0;
-    // Every large buffer is back: the response is sent, and no other
-    // response is being sent.
-    assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
-    if (client.server_closed) client_connect(env);
+    const request = &env.request;
+    const client = &env.io.clients[request.client];
+    if (request.close_expected) {
+        server_close_wait(env, request.client);
+    } else if (request.stream_response == .none and request.expect != .invalid) {
+        // Kept: the server is reading its next request.
+        assert(!client.server_closed);
+        assert(client_connection(env, request.client).?.state == .receiving);
+    }
+    if (request.plan) |plan| {
+        // A stream ended for its key while this request's first event was
+        // on its way: it was given it.
+        if (request.replaced_early) assert(request.stream_response == .event);
+        if (request.stream_response == .event) {
+            stream_adopt(env);
+        } else {
+            // A refusal the server holds or is ending, or any other
+            // answer: the client goes.
+            client.recv_len = 0;
+            client_close_wait(env, plan.client);
+        }
+    } else {
+        assert(request.client == http_client);
+        client.recv_len = 0;
+        // A stream, or a refusal the server holds: the client goes.
+        if (request.stream_response != .none) stream_client_close(env);
+    }
+    // Every large buffer is back but the parked requests': the response
+    // is sent, and no other response is being sent.
+    assert(env.server.response_pool.free_count() ==
+        constants.response_large_buffers_max - parks_large(env));
+    if (env.io.clients[http_client].server_closed) client_connect(env);
+}
+
+/// The server closes `client_index`'s connection, its response sent,
+/// within a request's time.
+fn server_close_wait(env: *Env, client_index: usize) void {
+    const client = &env.io.clients[client_index];
+    for (0..request_ticks_max) |_| {
+        if (client.server_closed) return;
+        tick(env);
+        sidecar_ensure(env);
+        worker_ensure(env);
+        calls_answer(env);
+        worker_answer_maybe(env);
+        streams_poll(env);
+    } else std.debug.panic("sidecar answer fuzz: a response that closes its connection, " ++
+        "left open (expect={s} http_1_0={} state={s})", .{
+        @tagName(env.request.expect),
+        env.request.http_1_0,
+        if (client_connection(env, client_index)) |c| @tagName(c.state) else "none",
+    });
 }
 
 /// Finish the request in flight, answering what comes, but with no new
@@ -1457,6 +2426,7 @@ fn request_finish(env: *Env) void {
         calls_answer(env);
         worker_answer_maybe(env);
         request_poll(env);
+        streams_poll(env);
     }
     unreachable;
 }
@@ -1465,10 +2435,15 @@ fn request_finish(env: *Env) void {
 /// end: then nothing is pending, no slot is held, no buffer is out.
 fn drain(env: *Env) void {
     assert(!env.request.active);
+    assert(parks_large(env) == 0);
+    for (&env.streams) |*stream| assert(stream.state == .idle);
     env.worker_answer = PRNG.ratio(1, 1);
     const ticks_max = 8 * constants.worker_timeout_max_ticks;
     for (0..ticks_max) |_| {
         if (drained(env)) break;
+        // A failure operation refused is held until other code pairs:
+        // deployed, it is sent again, and may be refused again.
+        if (only_held(env)) deploy(env);
         tick(env);
         sidecar_ensure(env);
         worker_ensure(env);
@@ -1477,6 +2452,36 @@ fn drain(env: *Env) void {
     } else @panic("sidecar answer fuzz: the workers did not drain");
     assert(env.server.mutation_turn == null);
     assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
+}
+
+/// What is left is held: nothing runs, nothing is in a slot.
+fn only_held(env: *Env) bool {
+    const index = &env.server.pending_index;
+    if (index.len == 0) return false;
+    for (index.entries[0..index.len]) |*dispatch| {
+        if (!dispatch.held) return false;
+    }
+    for (&env.server.worker_dispatch.entries) |*entry| {
+        if (entry.state != .free) return false;
+    }
+    return pipeline_idle(env);
+}
+
+/// The sidecar process is replaced by one with other code: the
+/// dispatches held are released (`Workers.held_release`).
+fn deploy(env: *Env) void {
+    assert(!env.request.active);
+    const held = env.server.pending_index.held_count();
+    assert(held > 0);
+    env.handlers_fingerprint +%= 1;
+    if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
+    for (0..request_ticks_max) |_| {
+        if (connection_closed(env, sidecar_client)) break;
+        tick(env);
+    } else @panic("sidecar answer fuzz: the sidecar's connection did not close");
+    sidecar_connect(env);
+    assert(env.server.pending_index.held_count() == 0);
+    env.stats.deploys += 1;
 }
 
 fn drained(env: *Env) bool {
@@ -1497,9 +2502,15 @@ fn pipeline_idle(env: *Env) bool {
 /// The response, once the client has all of it and the server is done
 /// with the connection: closed, or waiting for the next request.
 fn response_complete(env: *Env) ?SimIO.HttpResponse {
-    const client = &env.io.clients[http_client];
-    if (client.server_closed) return env.io.read_close_response(http_client);
-    const response = env.io.read_response(http_client) orelse return null;
+    const client_index = env.request.client;
+    const client = &env.io.clients[client_index];
+    const bytes = client.recv_buf[0..client.recv_len];
+    const stream_head = sse.stream_status_and_headers;
+    if (std.mem.startsWith(u8, bytes, stream_head)) return stream_response_read(env);
+    // Not yet told apart from a stream's.
+    if (bytes.len < stream_head.len and std.mem.startsWith(u8, stream_head, bytes)) return null;
+    if (client.server_closed) return env.io.read_close_response(client_index);
+    const response = env.io.read_response(client_index) orelse return null;
     for (env.server.connections) |*connection| {
         if (connection.fd == client.fd) {
             return if (connection.state == .receiving) response else null;
@@ -1508,13 +2519,24 @@ fn response_complete(env: *Env) ?SimIO.HttpResponse {
     return null;
 }
 
+/// The `__Host-tiger_id` value a response's headers set, or null; at
+/// most one.
+pub fn set_cookie_of(head: []const u8) ?[]const u8 {
+    const marker = "\r\nSet-Cookie: " ++ auth.cookie_name ++ "=";
+    const at = std.mem.indexOf(u8, head, marker) orelse return null;
+    assert(std.mem.lastIndexOf(u8, head, marker).? == at);
+    const start = at + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, head, start, ';').?;
+    return head[start..end];
+}
+
 // =====================================================================
 // The sidecar: CALLs in, RESULTs out.
 // =====================================================================
 
 const CallKind = enum { handle_render, route_prefetch, submitted_prefetch };
 
-const Call = struct {
+pub const Call = struct {
     slot: u8,
     server_seq: u32,
     request_id: u64,
@@ -1533,7 +2555,7 @@ fn call_next(env: *Env) ?Call {
     const region = env.server.shm_bus.region orelse return null;
     for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
         const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (server_seq <= seen.*) continue;
+        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
         seen.* = server_seq;
         if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
         // A CRC of zero: no CALL here, or one withdrawn.
@@ -1567,7 +2589,7 @@ fn call_next(env: *Env) ?Call {
 
 /// Write a RESULT into the CALL's slot: `[tag][request_id][flag][data]`,
 /// or, for `frame`, exactly these bytes.
-fn result_write(env: *Env, call: Call, flag: u8, data: []const u8) void {
+pub fn result_write(env: *Env, call: Call, flag: u8, data: []const u8) void {
     const slot = &env.server.shm_bus.region.?.slots[call.slot];
     slot.response[0] = @intFromEnum(protocol.CallTag.result);
     std.mem.writeInt(u64, slot.response[1..9], call.request_id, .big);
@@ -1582,7 +2604,7 @@ fn result_publish(slot: anytype, response_len: u32) void {
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
     slot.header.slot_state = .result_written;
     const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, current +% 1, .release);
+    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
 }
 
 /// A frame the server reads and cannot use: it is not waited for again,
@@ -1615,7 +2637,7 @@ fn result_write_unreadable(env: *Env, call: Call) void {
 /// taken in a poll that checks another: a run that named nothing is
 /// resolved by an entry of its own, and the others submit an operation,
 /// whose CALLs come to the request process.
-fn worker_answer_maybe(env: *Env) void {
+pub fn worker_answer_maybe(env: *Env) void {
     if (!env.prng.chance(env.worker_answer)) return;
     if (!worker_ready(env)) return;
     const dispatch = &env.server.worker_dispatch;
@@ -1684,8 +2706,10 @@ fn worker_answer_run(env: *Env, index: u8) void {
     const appended = entry_appended(env, before, after);
     entry_released(entry, id);
     assert(after.rows == before.rows);
-    // Nothing but entries 3: a RESULT of a run commits nothing.
+    // Nothing but entries 3 and 5: a RESULT of a run commits nothing,
+    // and its end, if it named or failed, is recorded.
     assert(appended == null);
+    if (result != .none) assert(after.run_ended >= 1);
     assert(after.pending == before.pending);
     // Ended: resolved, or waiting behind an older dispatch that waits
     // for a slot (`Workers.submitted_start`, oldest first).
@@ -1694,7 +2718,7 @@ fn worker_answer_run(env: *Env, index: u8) void {
         switch (result) {
             .none => assert(pending.end == .none),
             .named => assert(pending.end == .named),
-            .threw => assert(pending.end == .failed and pending.end.failed == .threw),
+            .threw => assert(pending.end == .failed and pending.end.failed.ended == .threw),
         }
     } else {
         // Resolved by its own entry 3, which names it: only a run that
@@ -1748,6 +2772,17 @@ const Answered = struct {
 
 fn call_answer(env: *Env, call: Call) void {
     if (call.kind == .submitted_prefetch) return submitted_prefetch_answer(env, call);
+    const slot = &env.server.pipeline_slots[call.slot];
+    if (slot.kind == .stream) return stream_rerender_answer(env, call);
+    if (slot.kind == .request) {
+        // A parked request's, or one of the requests written together:
+        // not the request in flight.
+        const fd = slot.connection.?.fd;
+        if (park_of_fd(env, fd)) |index| return park_answer(env, call, index);
+        if (env.pipeline.active and fd == env.io.clients[http_client].fd) {
+            return pipeline_answer(env, call);
+        }
+    }
     if (call.kind == .handle_render) {
         const operation: App.Operation = @enumFromInt(std.mem.readInt(u16, call.args[0..2], .big));
         if (App.is_cron(operation)) return cron_answer(env, call);
@@ -1760,8 +2795,16 @@ fn call_answer(env: *Env, call: Call) void {
     // carries the one time and identity it was given, on one trip or
     // two: its cookie's, or a new visitor with no user.
     assert(env.request.active);
-    // A call of another build is told so before any CALL.
+    assert(env.server.pipeline_slots[call.slot].connection.?.fd ==
+        env.io.clients[env.request.client].fd);
+    // A call of another build is told so before any CALL, a write from
+    // another site, a request not read, and the operation with a Zig
+    // handler has none.
     assert(env.request.expect != .out_of_date);
+    assert(env.request.expect != .cross_site);
+    assert(env.request.expect != .invalid);
+    assert(env.request.expect != .native);
+    assert(!env.request.room_refused);
     if (env.request.context == null) {
         // The order of dispatch a call stated, none for any other.
         assert(std.meta.eql(call.context.dispatch, env.request.dispatch));
@@ -1779,8 +2822,20 @@ fn call_answer(env: *Env, call: Call) void {
             assert(call.context.user == 0);
         }
         env.request.context = call.context;
+        // A stream's request took its place before its first CALL.
+        env.request.stream_held = env.request.stream;
     }
     assert(std.meta.eql(call.context, env.request.context.?));
+    if (call.kind == .handle_render and env.request.stream_ambiguous) {
+        // The route result was taken: it named an operation that is not
+        // live, and the place was let go.
+        const operation: App.Operation =
+            @enumFromInt(std.mem.readInt(u16, call.args[0..2], .big));
+        assert(!App.is_live(operation));
+        env.request.stream_held = false;
+        env.request.stream_ambiguous = false;
+    }
+    if (!env.request.stream_ambiguous) stream_place_check(env);
     switch (call.kind) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
@@ -1788,16 +2843,33 @@ fn call_answer(env: *Env, call: Call) void {
     }
 }
 
+const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
+
+/// The server's connection of the HTTP client, while it has one.
+pub fn request_connection(env: *Env) ?*Connection {
+    return client_connection(env, env.request.client);
+}
+
+/// The server's connection of `client`, while it has one.
+pub fn client_connection(env: *Env, client: usize) ?*Connection {
+    const fd = env.io.clients[client].fd;
+    if (fd == 0) return null;
+    for (env.server.connections) |*connection| {
+        if (connection.state != .free and connection.fd == fd) return connection;
+    }
+    return null;
+}
+
 /// The handle_render CALL's operation, route section and body:
 ///   [operation u16][id 16][route_len u16][route][params_len u16]
 ///   [params][body_len u16][body][row_set_count u8][rows]
-const HandleRenderSeen = struct {
+pub const HandleRenderSeen = struct {
     operation: u16,
     routed: bool,
     body: []const u8,
     row_set_count: u8,
 
-    fn parse(args: []const u8) HandleRenderSeen {
+    pub fn parse(args: []const u8) HandleRenderSeen {
         const operation = std.mem.readInt(u16, args[0..2], .big);
         const route_len = std.mem.readInt(u16, args[18..20], .big);
         const params_at = 20 + @as(usize, route_len);
@@ -1823,17 +2895,27 @@ fn handle_render_answer(env: *Env, call: Call) void {
     // any bytes: no request's CALL names one.
     assert(!operation.is_worker());
     // The form of the answer is the operation's, as this CALL names it
-    // (a route result or a reroute may have named another).
-    env.request.answer_form = answer_form_of(env.request.form, operation);
+    // (a route result or a reroute may have named another), and a
+    // stream's first event while the request holds its place, which
+    // only a route to a live operation keeps (`route_checked`).
     env.request.live = App.is_live(operation);
+    if (env.request.stream_held) assert(env.request.live);
+    env.request.answer_form =
+        answer_form_of(env.request.form, operation, env.request.stream_held);
 
-    const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    const flag = if (env.request.valid_only)
+        FlagMode.success
+    else
+        env.prng.enum_weighted(FlagMode, env.weights.flag);
     var answered: Answered = .{ .verdict = .refuse, .operation = seen.operation };
     var data: []const u8 = &.{};
     switch (flag) {
         .success => {
             const context = request_context(env, operation);
-            const record = handle_make(env, context);
+            const record = if (env.request.valid_only)
+                handle_valid_only(env, context)
+            else
+                handle_make(env, context);
             answered.verdict = record.verdict;
             answered.handle = record;
             data = env.answer[0..record.len];
@@ -1860,12 +2942,15 @@ fn handle_render_answer(env: *Env, call: Call) void {
 }
 
 fn route_prefetch_answer(env: *Env, call: Call) void {
-    const flag = env.prng.enum_weighted(FlagMode, env.weights.flag);
+    const flag = if (env.request.valid_only)
+        FlagMode.success
+    else
+        env.prng.enum_weighted(FlagMode, env.weights.flag);
     var answered: Answered = .{ .verdict = .refuse, .operation = 0 };
     var data: []const u8 = &.{};
     switch (flag) {
         .success => {
-            const record = route_make(env);
+            const record = if (env.request.valid_only) route_valid_only(env) else route_make(env);
             answered.verdict = record.verdict;
             answered.route = record;
             data = env.answer[0..record.len];
@@ -1914,18 +2999,20 @@ fn submitted_prefetch_answer(env: *Env, call: Call) void {
     const entry = entry_appended(env, before, after);
     assert(after.rows == before.rows);
     if (threw) {
-        submitted_not_committed(completes, failure, before, after, entry);
+        submitted_not_committed(env, completes, failure, before, after, entry);
     } else {
         assert(entry == null);
         assert(after.pending == before.pending);
     }
 }
 
-/// An operation a run submitted did not commit. The one the run named:
-/// its failure operation is submitted in its place, later, and nothing
-/// is in the log yet. The failure operation: the dispatch is resolved
-/// dead (entry 2).
+/// An operation a run submitted did not commit: nothing of it is in
+/// the log, and its dispatch stays (`Workers.submitted_let_go`). Lost,
+/// it is sent again; refused, the one the run named gives way to its
+/// failure operation (a new end, an entry 5, set aside by
+/// `snapshot_after`), and a failure operation is held.
 fn submitted_not_committed(
+    env: *Env,
     completes: @import("framework/pending_dispatch.zig").DispatchId,
     failure: bool,
     before: Snapshot,
@@ -1933,16 +3020,15 @@ fn submitted_not_committed(
     entry: ?[]const u8,
 ) void {
     assert(after.rows == before.rows);
-    if (failure) {
-        const header = entry_header(entry.?);
-        assert(header.entry_flags == .dead_dispatch);
-        assert(header.completes_op == completes.op);
-        assert(header.completes_index == completes.index);
-        assert(after.pending + 1 == before.pending);
-    } else {
-        assert(entry == null);
-        assert(after.pending == before.pending);
+    assert(entry == null);
+    assert(after.pending == before.pending);
+    const pending = env.server.pending_index.find(completes).?;
+    assert(pending.state == .ended);
+    if (!failure and pending.end == .failed) {
+        assert(pending.end.failed.ended == .operation_failed);
+        assert(after.run_ended >= 1);
     }
+    if (pending.held) env.stats.held += 1;
 }
 
 /// The handle_render of an operation a run submitted: its handle's
@@ -1983,7 +3069,8 @@ fn submitted_answer(env: *Env, call: Call) void {
             .mutation = true,
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 1),
+            .submitted = true,
+            .dispatch_room = constants.submitted_dispatches_max,
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -2025,7 +3112,8 @@ fn cron_answer(env: *Env, call: Call) void {
             .mutation = operation.is_mutation(),
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 0),
+            .submitted = false,
+            .dispatch_room = dispatch_room(env),
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -2076,22 +3164,27 @@ fn cron_checked(
 }
 
 fn request_context(env: *Env, operation: App.Operation) HandleContext {
-    assert(env.request.answer_form == answer_form_of(env.request.form, operation));
+    assert(env.request.answer_form ==
+        answer_form_of(env.request.form, operation, env.request.stream_held));
     return .{
         .mutation = operation.is_mutation(),
         .form = env.request.answer_form,
         .live = env.request.live,
         .pool_free = env.server.response_pool.free_count(),
-        .dispatch_room = dispatch_room(env, 0),
+        .submitted = false,
+        .dispatch_room = dispatch_room(env),
     };
 }
 
-/// The dispatches the pending index takes, once `completes` of those
-/// waiting have ended.
-fn dispatch_room(env: *Env, completes: u8) u8 {
+/// The dispatches the pending index takes from a request's or a cron's
+/// handle: held dispatches have places of their own, up to
+/// `constants.held_max` (`pending_has_room` in `server_workers.zig`).
+pub fn dispatch_room(env: *Env) u8 {
     const index = &env.server.pending_index;
-    assert(index.len >= completes);
-    return @intCast(index.entries.len - (index.len - completes));
+    const held = index.held_count();
+    const counted = index.len - @min(held, constants.held_max);
+    if (counted >= constants.in_flight_workers_max) return 0;
+    return constants.in_flight_workers_max - counted;
 }
 
 /// Bytes for a RESULT the server reads no data of: a failure's reason,
@@ -2123,11 +3216,38 @@ const Snapshot = struct {
     entry_len: u32 = 0,
     /// After a poll: the entries 3 it appended.
     named_none: u8 = 0,
+    /// After a poll: the entries of the operation with a Zig handler it
+    /// appended. That request waits for the mutation turn, or behind
+    /// another request of its connection, and runs in the poll that
+    /// frees it, whatever RESULT that took. Its dispatches are taken
+    /// out of `pending`.
+    native: u8 = 0,
+    /// The rows the Zig handle's statements changed so far, counted by
+    /// the handle (`native_changes`), committed or not: a dispatch
+    /// refused for room rolls its row back, and `total_changes()` keeps
+    /// it.
+    native_changes: u64 = 0,
+    /// After a poll: those of `native` that dispatched.
+    native_marked: u8 = 0,
+    /// After a poll: the entries 5 it appended (how runs ended; they
+    /// resolve nothing).
+    run_ended: u8 = 0,
 };
+
+/// What the poll changed, as `total_changes()` counts, beside what the
+/// Zig handler's requests changed in it (their statements' rows and
+/// their commits' marker): exact, whatever ran.
+fn changes_delta(before: Snapshot, after: Snapshot) i64 {
+    assert(after.native_changes >= before.native_changes);
+    const native: i64 = @intCast(after.native_changes - before.native_changes);
+    // A transaction that dispatches moves the log's marker: one row
+    // more, for each of the Zig handler's that committed.
+    return after.changes - before.changes - native - after.native_marked;
+}
 
 const Count = struct { n: i64 };
 
-fn snapshot(env: *Env) Snapshot {
+pub fn snapshot(env: *Env) Snapshot {
     const changes = env.storage.query(Count, "SELECT total_changes() AS n;", .{}).?.n;
     const rows = env.storage.query(Count, "SELECT count(*) AS n FROM login_codes;", .{}).?.n;
     const stat = std.posix.fstat(env.wal_read_fd) catch unreachable;
@@ -2136,22 +3256,24 @@ fn snapshot(env: *Env) Snapshot {
         .rows = rows,
         .wal_size = @intCast(stat.size),
         .pending = env.server.pending_index.len,
+        .native_changes = @import("project").native_changes,
     };
 }
 
 /// The state after a poll, from `before` on: the entries 3 it appended
-/// set aside (each resolved a dispatch whose run named none), and the
-/// one other entry it may have appended (what one RESULT appends) read
-/// into `env.entry`.
-fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
+/// set aside (each resolved a dispatch whose run named none), the
+/// entries 5 (each how a run ended, or its named operation's failure),
+/// and the one other entry it may have appended (what one RESULT
+/// appends) read into `env.entry`.
+pub fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
     var after = snapshot(env);
     assert(after.wal_size >= before.wal_size);
     var offset = before.wal_size;
     const header_size = @sizeOf(wal_mod.EntryHeader);
     var header_bytes: [header_size]u8 = undefined;
-    // Bounded: an entry 3 for each pending dispatch at most, and one
-    // other.
-    for (0..env.server.pending_index.entries.len + 2) |_| {
+    // Bounded: an entry 3 or two entries 5 for each pending dispatch at
+    // most, one other, and one for each request written together.
+    for (0..2 * env.server.pending_index.entries.len + 2 + pipeline_max) |_| {
         if (offset == after.wal_size) break;
         assert(offset + header_size <= after.wal_size);
         const read = std.posix.pread(env.wal_read_fd, &header_bytes, offset) catch unreachable;
@@ -2159,12 +3281,23 @@ fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
         const header = entry_header(&header_bytes);
         assert(header.entry_len >= header_size);
         assert(offset + header.entry_len <= after.wal_size);
-        if (header.entry_flags == .run_named_none) {
+        if (entry_native(env, header, offset)) {
+            assert(after.pending >= header.dispatch_count);
+            after.pending -= header.dispatch_count;
+            after.native += 1;
+            if (header.dispatch_count > 0) after.native_marked += 1;
+        } else if (header.entry_flags == .run_named_none) {
             assert(header.write_count == 0);
             assert(header.dispatch_count == 0);
             // Resolved: no longer pending.
             assert(env.server.pending_index.find(header.completes()) == null);
             after.named_none += 1;
+        } else if (header.entry_flags == .run_ended) {
+            assert(header.write_count == 0);
+            assert(header.dispatch_count == 0);
+            // Resolves nothing: still pending.
+            assert(env.server.pending_index.find(header.completes()) != null);
+            after.run_ended += 1;
         } else {
             assert(after.entry_len == 0);
             assert(header.entry_len <= env.entry.len);
@@ -2180,9 +3313,24 @@ fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
     return after;
 }
 
+/// The entry at `offset` is one the Zig handler wrote: of its operation,
+/// with its row (`native_insert_sql`), which no answer of this fuzzer
+/// writes. A route result may name its operation, and the sidecar's
+/// answer to it is logged under it too.
+fn entry_native(env: *Env, header: wal_mod.EntryHeader, offset: u64) bool {
+    const project = @import("project");
+    if (header.operation != @intFromEnum(project.native_operation)) return false;
+    if (header.entry_flags != .normal) return false;
+    var bytes: [1024]u8 = undefined;
+    const len = @min(header.entry_len, bytes.len);
+    const read = std.posix.pread(env.wal_read_fd, bytes[0..len], offset) catch unreachable;
+    assert(read == len);
+    return std.mem.indexOf(u8, bytes[0..len], project.native_insert_sql) != null;
+}
+
 /// The entry the poll appended, other than entries 3: none, or one,
 /// whole (`snapshot_after`).
-fn entry_appended(env: *Env, before: Snapshot, after: Snapshot) ?[]const u8 {
+pub fn entry_appended(env: *Env, before: Snapshot, after: Snapshot) ?[]const u8 {
     assert(after.wal_size >= before.wal_size);
     if (after.entry_len == 0) return null;
     return env.entry[0..after.entry_len];
@@ -2224,17 +3372,13 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     const after = snapshot_after(env, before);
     const entry = entry_appended(env, before, after);
     // An entry is stamped in seconds, the log's unit. The operation's
-    // entry with the operation's time, which its CALL carried; a dead
-    // dispatch's, which the server writes on its own account
-    // (`Workers.submitted_not_committed`), with the server's time, which may have
-    // moved past the operation's into the next second.
+    // entry with the operation's time, which its CALL carried. (Entries
+    // 3 and 5, which the server writes on its own account, with its own
+    // time, are set aside: `snapshot_after`.)
     if (entry) |bytes| {
         const header = entry_header(bytes);
-        const stamped_ms = if (header.entry_flags == .dead_dispatch)
-            server_now_ms
-        else
-            call.context.now_ms;
-        assert(header.timestamp == @divFloor(stamped_ms, std.time.ms_per_s));
+        assert(header.entry_flags != .run_ended);
+        assert(header.timestamp == @divFloor(call.context.now_ms, std.time.ms_per_s));
     }
     revoke_observe(env, call, entry);
     if (answered.route != null) {
@@ -2278,7 +3422,9 @@ fn close_check(env: *Env, verdict: Verdict, killed: bool) void {
 /// The request's connection is in the pipeline: not yet answered.
 fn request_in_pipeline(env: *Env) bool {
     for (env.server.connections) |*connection| {
-        if (connection.fd == env.io.clients[http_client].fd) return connection.state == .ready;
+        if (connection.fd == env.io.clients[env.request.client].fd) {
+            return connection.state == .ready;
+        }
     }
     return false;
 }
@@ -2298,12 +3444,15 @@ fn route_checked(
     entry: ?[]const u8,
 ) void {
     assert(entry == null);
-    assert(after.changes == before.changes);
+    assert(changes_delta(before, after) == 0);
     assert(after.pending == before.pending);
     const record = answered.route.?;
     switch (answered.verdict) {
         .accept => {
             env.stats.routes_accepted += 1;
+            // Routed to an operation that is not live: a stream's
+            // request lets its place go, and is answered once.
+            if (!App.is_live(@enumFromInt(record.operation))) env.request.stream_held = false;
             request_expect(env, .pending);
             env.request.route_follows = true;
             // The route result, to hold the handle_render CALL to.
@@ -2312,6 +3461,11 @@ fn route_checked(
         },
         .refuse, .refuse_kept => request_expect(env, .refused),
         .either => {
+            if (env.request.stream_held) {
+                const live = route_operation(record.operation) and
+                    App.is_live(@enumFromInt(record.operation));
+                if (!live) env.request.stream_ambiguous = true;
+            }
             request_expect(env, .either_route);
             env.request.route_follows = true;
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
@@ -2366,6 +3520,11 @@ fn handle_checked(
             env.request.saved_len = @intCast(list.len);
             env.request.session = record.session;
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
+            // A session change committed: its visitor's streams end
+            // (`ServerStreams.visitor_end`).
+            if (record.session.changes_browser()) {
+                streams_visitor_end(env, env.request.context.?.visitor, true);
+            }
             if (record.page_len > page_budget(form, .connection, env.request.live)) {
                 env.stats.pages_large += 1;
             }
@@ -2387,6 +3546,8 @@ fn handle_checked(
             request_expect(env, .failed);
         },
         .either => {
+            // Taken, it may have changed the session.
+            streams_visitor_end(env, env.request.context.?.visitor, false);
             stdx.copy_disjoint(.exact, u8, env.saved[0..data.len], data);
             env.request.saved_len = @intCast(data.len);
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
@@ -2401,16 +3562,16 @@ fn handle_checked(
                 entry_account(answered, data, bytes);
             }
             env.request.either_rows_delta = after.rows - before.rows;
-            env.request.either_changes_delta = after.changes - before.changes;
+            env.request.either_changes_delta = changes_delta(before, after);
             assert(after.pending >= before.pending);
             request_expect(env, .either_handle);
         },
     }
 }
 
-fn nothing_changed(before: Snapshot, after: Snapshot, entry: ?[]const u8) void {
+pub fn nothing_changed(before: Snapshot, after: Snapshot, entry: ?[]const u8) void {
     assert(entry == null);
-    assert(after.changes == before.changes);
+    assert(changes_delta(before, after) == 0);
     assert(after.rows == before.rows);
     assert(after.pending == before.pending);
 }
@@ -2494,8 +3655,7 @@ fn submitted_checked(
     entry: ?[]const u8,
 ) void {
     const completes = answered.completes.?;
-    var committed = false;
-    if (entry) |bytes| committed = entry_header(bytes).entry_flags != .dead_dispatch;
+    const committed = entry != null;
     switch (answered.verdict) {
         .accept => {
             const record = answered.handle.?;
@@ -2513,7 +3673,7 @@ fn submitted_checked(
         .refuse_kept,
         .refuse_any,
         .fail,
-        => submitted_not_committed(completes, answered.failure, before, after, entry),
+        => submitted_not_committed(env, completes, answered.failure, before, after, entry),
         .either => if (committed) {
             const header = entry_header(entry.?);
             assert(header.entry_flags ==
@@ -2523,7 +3683,7 @@ fn submitted_checked(
             entry_account(answered, data, entry.?);
             env.stats.submitted_accepted += 1;
         } else {
-            submitted_not_committed(completes, answered.failure, before, after, entry);
+            submitted_not_committed(env, completes, answered.failure, before, after, entry);
         },
     }
 }
@@ -2544,8 +3704,57 @@ fn entry_body_check(env: *Env, record: HandleRecord, entry: []const u8) void {
     assert(std.mem.eql(u8, body[writes.len..], dispatches));
 }
 
-fn response_check(env: *Env, response: SimIO.HttpResponse) void {
+/// The answer to a request that polls (`http.Request.polls`) begins
+/// with one `retry` event, a refusal's wait, before the answer every
+/// other check reads: taken off here. No other request's answer, a
+/// stream's refusal aside, begins with one.
+fn poll_retry_take(env: *Env, response: SimIO.HttpResponse) SimIO.HttpResponse {
+    const field = "retry: ";
+    if (!env.request.polls) {
+        if (env.request.stream_response == .none) {
+            assert(!std.mem.startsWith(u8, response.body, field));
+        }
+        return response;
+    }
+    assert(env.request.stream_response == .none);
+    assert(std.mem.startsWith(u8, response.body, field));
+    const end = std.mem.indexOf(u8, response.body, "\n\n").?;
+    const digits = response.body[field.len..end];
+    assert(digits.len > 0);
+    assert(digits[0] != '0');
+    const retry_ms = std.fmt.parseInt(u32, digits, 10) catch unreachable;
+    const spread_percent = constants.live_spread_percent;
+    assert(retry_ms >= constants.live_retry_min_ms * (100 - spread_percent) / 100);
+    assert(retry_ms <= constants.live_retry_max_ms * (100 + spread_percent) / 100);
+    env.stats.polls += 1;
+    var rest = response;
+    rest.body = response.body[end + "\n\n".len ..];
+    return rest;
+}
+
+fn response_check(env: *Env, response_sent: SimIO.HttpResponse) void {
     const request = &env.request;
+    const response = poll_retry_take(env, response_sent);
+    if (request.room_refused) {
+        // Its visitor's places are full: told to ask again, before any
+        // CALL.
+        assert(request.stream_response == .retry);
+        assert(request.context == null);
+        env.stats.streams_room_refused += 1;
+    }
+    if (request.http_1_0) {
+        // Answered once, never as a stream.
+        assert(request.stream_response == .none);
+        env.stats.http_1_0 += 1;
+    }
+    if (request.stream_response != .none) return stream_response_check(env, response);
+    connection_check(env, response);
+    // A stream's request that holds its place, or that was refused or
+    // failed before any CALL, is told to ask again, or given its first
+    // event; any other response only when no route takes it.
+    if (request.stream and !request.stream_ambiguous) {
+        if (request.context == null or request.stream_held) assert(request.expect == .unmapped);
+    }
     // The session change the response shows: a taken answer's, when its
     // page is sent.
     const session: App.SessionAction = switch (request.expect) {
@@ -2608,15 +3817,84 @@ fn response_check(env: *Env, response: SimIO.HttpResponse) void {
             failure_check(env, response, .failed);
             env.stats.refused += 1;
         },
+        .cross_site => {
+            assert(request.context == null);
+            request.close_expected = true;
+            failure_check(env, response, .failed);
+            env.stats.cross_site += 1;
+        },
+        // Answered in `request_poll`: no response.
+        .invalid => unreachable,
+        .native => native_check(env, response),
     }
+}
+
+/// What the response says of its connection is what was asked and what
+/// the server does. A document sent with its length (a page, the
+/// engine's document; never a failure's page) is kept, unless its
+/// request asked the connection closed; every other answer closes it.
+/// It says one of the two, never both, and `request_end` holds the
+/// server to it: closed once the response is sent, or left open.
+pub fn connection_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    const head = response_head(env);
+    const says_close = std.mem.indexOf(u8, head, "\r\nConnection: close\r\n") != null;
+    const says_keep = std.mem.indexOf(u8, head, "\r\nConnection: keep-alive\r\n") != null;
+    assert(says_close != says_keep);
+    const document = response.failure() == null and
+        std.mem.indexOf(u8, head, "\r\nContent-Type: text/html") != null;
+    if (says_keep != (document and !request.close_asked)) {
+        std.debug.panic("sidecar answer fuzz: a response that says keep={} of its connection " ++
+            "(document={} close_asked={} http_1_0={} expect={s})", .{
+            says_keep,
+            document,
+            request.close_asked,
+            request.http_1_0,
+            @tagName(request.expect),
+        });
+    }
+    request.close_expected = says_close;
+    if (document) {
+        if (says_close) env.stats.documents_closed += 1 else env.stats.documents_kept += 1;
+    }
+}
+
+/// The operation with a Zig handler, which makes no CALL: its page, as
+/// its one html item in the request's form (a call's is the engine's
+/// event); or, when its dispatch found no room, the failure page.
+pub fn native_check(env: *Env, response: SimIO.HttpResponse) void {
+    const request = &env.request;
+    assert(request.context == null);
+    assert(response.status_code == 200);
+    if (response.failure()) |outcome| {
+        assert(request.native_room_none);
+        failure_check(env, response, outcome);
+        env.stats.refused += 1;
+        return;
+    }
+    const operation = @import("project").native_operation;
+    request.answer_form = answer_form_of(request.form, operation, false);
+    request.live = false;
+    var list: [1 + protocol.item_header_size + native_page.len]u8 = undefined;
+    list[0] = 1;
+    list[1] = @intFromEnum(protocol.ItemKind.html);
+    std.mem.writeInt(u32, list[2..6], native_page.len, .big);
+    stdx.copy_disjoint(.exact, u8, list[6..], native_page);
+    answer_check(env, response, &list);
+    env.stats.native += 1;
 }
 
 /// The response's cookie: none for a request answered as unmapped;
 /// otherwise sent exactly when the session changes or the visitor is
 /// new, signed with the key, naming the visitor every CALL named (the
 /// request's cookie's, or a new one) and the user after the change.
-fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAction) void {
+pub fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAction) void {
     const request = &env.request;
+    // Refused before anyone was resolved: no cookie.
+    if (request.expect == .cross_site) {
+        assert(response.set_cookie == null);
+        return;
+    }
     // The plain answer to a request no route takes; a call's notice
     // carries a cookie as a failure's does.
     if (request.expect == .unmapped and request.form != .engine) {
@@ -2697,13 +3975,19 @@ fn answer_session(answer: []const u8) App.SessionAction {
 /// the request is: a whole document, one event for Datastar, or the
 /// engine's notice for a call (`failure_page.write_engine`), whatever
 /// page its operation is.
-fn failure_check(
+pub fn failure_check(
     env: *const Env,
     response: SimIO.HttpResponse,
     outcome: FailureOutcome,
 ) void {
     assert(response.status_code == 200);
     assert(response.failure() == outcome);
+    // A stream's request is told to ask again while it holds its place
+    // (`request_failure_respond`), and never before its first CALL.
+    if (env.request.stream and !env.request.stream_ambiguous) {
+        assert(env.request.context != null);
+        assert(!env.request.stream_held);
+    }
     const event = "event: datastar-patch-elements\n";
     const datastar = env.request.form == .datastar;
     assert(std.mem.startsWith(u8, response.body, event) == datastar);
@@ -2715,7 +3999,7 @@ fn failure_check(
 }
 
 /// The engine's notice: one `kissly` event, its element the engine's.
-fn notice_check(response: SimIO.HttpResponse, notice: failure_page.Notice) void {
+pub fn notice_check(response: SimIO.HttpResponse, notice: failure_page.Notice) void {
     assert(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
     assert(std.mem.endsWith(u8, response.body, "</div>\n\n"));
     assert(failure_page.notice_of(response.body) == notice);
@@ -2727,7 +4011,7 @@ fn notice_check(response: SimIO.HttpResponse, notice: failure_page.Notice) void 
 /// every item apart, under the build and the list's sum, every byte as
 /// this file's model writes it. A document of the engine is sent with
 /// its policy header, and no other answer is.
-fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void {
+pub fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void {
     const head = response_head(env);
     const policy = std.mem.indexOf(u8, head, engine_policy_header) != null;
     assert(policy == (env.request.answer_form == .engine_document));
@@ -2737,6 +4021,23 @@ fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void 
             const page_len = items_page(list, env.page_buf).?;
             if (env.request.answer_form == .page) assert(response.body.len == page_len);
             page_check(env, response.body, env.page_buf[0..page_len]);
+        },
+        .stream_datastar => {
+            // The first event of a Datastar stream: the page in one patch
+            // event, an empty page too.
+            const page_len = items_page(list, env.page_buf).?;
+            datastar_event_check(env, response.body, env.page_buf[0..page_len]);
+            env.stats.stream_events_datastar += 1;
+            stream_first_keep(env, list);
+        },
+        .stream_engine => {
+            var items_buf: [protocol.items_max]ModelItem = undefined;
+            const items = items_parse(list, &items_buf).?;
+            var out: ModelOut = .{ .buf = env.expected_buf };
+            engine_event_model(&out, checksum(list), items);
+            assert(std.mem.eql(u8, response.body, env.expected_buf[0..out.len]));
+            env.stats.stream_events_engine += 1;
+            stream_first_keep(env, list);
         },
         .engine_event, .engine_document => {
             var items_buf: [protocol.items_max]ModelItem = undefined;
@@ -2759,7 +4060,7 @@ fn answer_check(env: *Env, response: SimIO.HttpResponse, list: []const u8) void 
 
 /// The head of the response the client has, to its last header's CR LF.
 fn response_head(env: *const Env) []const u8 {
-    const client = &env.io.clients[http_client];
+    const client = &env.io.clients[env.request.client];
     const bytes = client.recv_buf[0..client.recv_len];
     const end = std.mem.indexOf(u8, bytes, "\r\n\r\n").?;
     return bytes[0 .. end + 2];
@@ -2777,6 +4078,12 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
         assert(body.len == 0);
         return;
     }
+    datastar_event_check(env, body, page);
+}
+
+/// One Datastar patch event holding `page`, every byte: a data line for
+/// each of its lines.
+fn datastar_event_check(env: *Env, body: []const u8, page: []const u8) void {
     const head = datastar_event_head;
     const tail = datastar_event_tail;
     if (std.mem.indexOfAny(u8, page, "\r\n") == null) {
@@ -2806,7 +4113,7 @@ fn page_check(env: *Env, body: []const u8, page: []const u8) void {
 /// header, the writes and dispatches the log entry holds
 /// (`entry_account`, checked when it was taken), and the dispatch
 /// count; none of it cut.
-fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
+pub fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
     const request = &env.request;
     const answer = env.saved[0..request.saved_len];
     assert(response.status_code == 200);
@@ -2853,7 +4160,7 @@ fn either_handle_check(env: *Env, response: SimIO.HttpResponse) void {
 /// holds a control byte but TAB, LF and CR), or one holding a js or
 /// signals item, which a form that joins the list fails whether or not
 /// it is valid (the engine's forms read it with `items_parse`).
-fn items_page(list: []const u8, page: []u8) ?u32 {
+pub fn items_page(list: []const u8, page: []u8) ?u32 {
     assert(page.len >= list.len);
     if (list.len == 0) return null;
     const count = list[0];
@@ -2890,7 +4197,7 @@ fn items_page(list: []const u8, page: []u8) ?u32 {
 
 /// One item of a list the engine keeps: its kind and its bytes, a slice
 /// of the list.
-const ModelItem = struct { kind: protocol.ItemKind, bytes: []const u8 };
+pub const ModelItem = struct { kind: protocol.ItemKind, bytes: []const u8 };
 
 /// The policy a document of the engine is sent with.
 const engine_policy_header = "Content-Security-Policy: script-src 'self'; " ++
@@ -2902,7 +4209,7 @@ const engine_policy_header = "Content-Security-Policy: script-src 'self'; " ++
 /// no control byte but TAB, LF and CR, a js or signals item with no
 /// control byte and no `<`, and JSON of its shape. Null when the server
 /// must refuse it.
-fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]const ModelItem {
+pub fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]const ModelItem {
     if (list.len == 0) return null;
     const count = list[0];
     if (count > protocol.items_max) return null;
@@ -2934,23 +4241,23 @@ fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]const M
 }
 
 /// Where the model writes, or, with no buffer, only counts.
-const ModelOut = struct {
+pub const ModelOut = struct {
     buf: ?[]u8,
     len: usize = 0,
 
-    fn raw(out: *ModelOut, bytes: []const u8) void {
+    pub fn raw(out: *ModelOut, bytes: []const u8) void {
         if (out.buf) |buf| stdx.copy_disjoint(.exact, u8, buf[out.len..][0..bytes.len], bytes);
         out.len += bytes.len;
     }
 
     /// 32 lowercase hex digits.
-    fn hex(out: *ModelOut, value: u128) void {
+    pub fn hex(out: *ModelOut, value: u128) void {
         var digits: [32]u8 = undefined;
         assert((std.fmt.bufPrint(&digits, "{x:0>32}", .{value}) catch unreachable).len == 32);
         out.raw(&digits);
     }
 
-    fn stamp(out: *ModelOut, sum: u128) void {
+    pub fn stamp(out: *ModelOut, sum: u128) void {
         out.hex(App.engine_build);
         out.raw(" ");
         out.hex(sum);
@@ -2963,7 +4270,7 @@ const ModelOut = struct {
 /// item, `+` continues it, the line after one space, none for an empty
 /// line), a js or signals item one data line of its kind and bytes;
 /// then the blank line.
-fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) void {
+pub fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) void {
     out.raw("event: kissly\ndata: at ");
     out.stamp(sum);
     out.raw("\n");
@@ -3053,7 +4360,7 @@ fn engine_document_wraps(items: []const ModelItem) bool {
 /// The bytes an answer in the engine's `form` takes in its buffer (its
 /// headers' room, then its event or document), and its event's bytes,
 /// which a live page's document is held to as a stream's.
-fn engine_sizes(form: AnswerForm, live: bool, items: []const ModelItem) struct {
+pub fn engine_sizes(form: AnswerForm, live: bool, items: []const ModelItem) struct {
     size: usize,
     event: usize,
 } {
@@ -3066,1392 +4373,7 @@ fn engine_sizes(form: AnswerForm, live: bool, items: []const ModelItem) struct {
             engine_document_model(&document, 0, live, items);
             return .{ .size = engine_document_headers + document.len, .event = event.len };
         },
-        .page, .datastar => unreachable,
-    }
-}
-
-// =====================================================================
-// Handle answers.
-// =====================================================================
-
-fn handle_make(env: *Env, context: HandleContext) HandleRecord {
-    const mode = env.prng.enum_weighted(AnswerMode, env.weights.answer);
-    var encoder: Encoder = .{ .buf = env.answer };
-    return switch (mode) {
-        .valid => handle_build(env, &encoder, context, handle_shape_valid(env, context)),
-        .write_fails => handle_build(env, &encoder, context, handle_shape_fails(env, context)),
-        .limit => handle_build(env, &encoder, context, handle_shape_limit(env, context)),
-        .mutated => handle_mutate(env, &encoder, context),
-        .truncated => handle_truncate(env, &encoder, context),
-        .random => handle_random(env, &encoder),
-    };
-}
-
-fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
-    const prng = &env.prng;
-    var shape: HandleShape = .{ .page_len = page_len_random(env, context) };
-    // A request's answer signs in or out now and then; a submitted
-    // operation's or a cron's does not (`.session_no_browser`). A mutation's, any
-    // of them, revokes now and then (`.session_revoke_read`).
-    if (prng.chance(PRNG.ratio(1, 4))) {
-        const browser = context.form != null;
-        shape.session = switch (prng.int_inclusive(u8, 3)) {
-            0 => if (browser) .sign_in else .none,
-            1 => if (browser) .sign_out else .none,
-            2 => if (context.mutation) .revoke else .none,
-            3 => if (context.mutation and browser) .revoke_sign_in else .none,
-            else => unreachable,
-        };
-    }
-    if (context.mutation) {
-        if (!prng.chance(PRNG.ratio(1, 4))) {
-            shape.writes = if (prng.chance(PRNG.ratio(1, 8)))
-                prng.range_inclusive(u8, 1, protocol.writes_max)
-            else
-                prng.range_inclusive(u8, 1, 4);
-        }
-        const room = @min(context.dispatch_room, constants.dispatches_per_handle_max);
-        if (room > 0 and prng.chance(PRNG.ratio(1, 4))) {
-            shape.dispatches = prng.range_inclusive(u8, 1, room);
-        }
-    }
-    // A refusal now and then, keeping its writes when it has some
-    // (`.refusal_unkept` is the one that does not).
-    if (prng.chance(PRNG.ratio(1, 8))) {
-        shape.status_unknown = true;
-        if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
-    }
-    items_settle(prng, &shape, context.form != null);
-    return shape;
-}
-
-/// The html items a page is split into, unless the shape named them: one
-/// to four for a page; for none, none at all (a submitted operation or a
-/// cron has no render) or, for a request, up to two empty ones.
-fn items_settle(prng: *PRNG, shape: *HandleShape, browser: bool) void {
-    if (shape.items > 0) return;
-    if (shape.page_len > 0) {
-        shape.items = prng.range_inclusive(u8, 1, 4);
-    } else if (browser) {
-        shape.items = prng.int_inclusive(u8, 2);
-    }
-    assert(shape.items <= 4);
-    if (shape.page_len > 0) assert(shape.items > 0);
-}
-
-fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
-    var shape = handle_shape_valid(env, context);
-    shape.writes = @max(shape.writes, 1);
-    shape.fails_index = env.prng.int_inclusive(u8, shape.writes - 1);
-    // Now and then with a page in a large buffer, which the failure
-    // must give back.
-    if (context.form) |form| {
-        if (env.prng.boolean()) {
-            shape.page_len = env.prng.range_inclusive(
-                u32,
-                page_budget(form, .connection, context.live) + 1,
-                page_budget(form, .large, context.live),
-            );
-        }
-    }
-    items_settle(&env.prng, &shape, context.form != null);
-    return shape;
-}
-
-/// A page under the response's budgets, mostly short, now and then at
-/// or past what a connection's own buffer holds.
-fn page_len_random(env: *Env, context: HandleContext) u32 {
-    const prng = &env.prng;
-    // A submitted operation and a cron have no render: no page
-    // (`.page_no_browser`).
-    const form = context.form orelse return 0;
-    const connection_max = page_budget(form, .connection, context.live);
-    const large_max = page_budget(form, .large, context.live);
-    return switch (prng.int_inclusive(u8, 9)) {
-        0 => 0,
-        1...5 => prng.int_inclusive(u32, 300),
-        6 => connection_max,
-        7 => prng.range_inclusive(u32, connection_max - 16, connection_max + 16),
-        8 => prng.range_inclusive(u32, connection_max + 1, large_max),
-        9 => large_max,
-        else => unreachable,
-    };
-}
-
-fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
-    const prng = &env.prng;
-    const limit = prng.enum_weighted(HandleLimit, env.weights.handle_limit);
-    // A submitted operation's or a cron's page is refused: none, but where the
-    // limit is a page's.
-    var shape: HandleShape = .{
-        .page_len = if (context.form == null) 0 else prng.int_inclusive(u32, 64),
-    };
-    // With no browser, a budget of either form of a page.
-    const form = context.form orelse if (prng.boolean()) AnswerForm.datastar else .page;
-    switch (limit) {
-        .writes_at => shape.writes = protocol.writes_max,
-        .writes_over => shape.writes = protocol.writes_max + 1,
-        .sql_at, .sql_over, .sql_empty => {
-            shape.writes = prng.range_inclusive(u8, 1, 3);
-            shape.sql_len_index = prng.int_inclusive(u8, shape.writes - 1);
-            shape.sql_len = switch (limit) {
-                .sql_at => protocol.sql_max,
-                .sql_over => protocol.sql_max + 1,
-                .sql_empty => 0,
-                else => unreachable,
-            };
-        },
-        .parameters_max => {
-            shape.writes = prng.range_inclusive(u8, 1, 3);
-            shape.parameters_max_index = prng.int_inclusive(u8, shape.writes - 1);
-        },
-        .cell_value_max => {
-            shape.writes = prng.range_inclusive(u8, 1, 3);
-            shape.code_len_index = prng.int_inclusive(u8, shape.writes - 1);
-            shape.code_len = protocol.cell_value_max;
-        },
-        .dispatches_at => shape.dispatches = constants.dispatches_per_handle_max,
-        .dispatches_over => shape.dispatches = constants.dispatches_per_handle_max + 1,
-        .page_connection_at, .page_connection_over, .page_large_at, .page_large_over => {
-            const buffer: Buffer = switch (limit) {
-                .page_connection_at, .page_connection_over => .connection,
-                else => .large,
-            };
-            const over = limit == .page_connection_over or limit == .page_large_over;
-            shape.page_len = page_budget(form, buffer, context.live) + @intFromBool(over);
-            // The engine's budgets are of one item: split, each item
-            // adds its own line.
-            if (answer_form_engine(form)) shape.items = 1;
-        },
-        .session_unknown => shape.session = .unknown_byte,
-        .session_user_zero => shape.session = .sign_in_zero,
-        .session_revoke_zero => shape.session = .revoke_zero,
-        .session_no_browser => shape.session = switch (prng.int_inclusive(u8, 2)) {
-            0 => .sign_in,
-            1 => .sign_out,
-            2 => .revoke_sign_in,
-            else => unreachable,
-        },
-        .session_revoke_read => shape.session = .revoke,
-        .page_no_browser => {
-            shape.page_len = prng.range_inclusive(u32, 1, 64);
-            shape.items = 1;
-        },
-        .keep_byte_unknown => {
-            shape.status_unknown = prng.boolean();
-            shape.keep = prng.range_inclusive(u8, 2, 255);
-        },
-        .keep_beside_ok => shape.keep = 1,
-        .rows_kind_unknown => {
-            shape.writes = prng.range_inclusive(u8, 1, 3);
-            shape.rows_kind = prng.range_inclusive(u8, 3, 255);
-        },
-        .rows_mismatch => {
-            shape.writes = prng.range_inclusive(u8, 1, 3);
-            shape.rows_wrong_index = prng.int_inclusive(u8, shape.writes - 1);
-        },
-        .refusal_unkept => {
-            shape.status_unknown = true;
-            shape.writes = prng.int_inclusive(u8, 2);
-            if (shape.writes == 0) shape.dispatches = 1;
-        },
-        .frame_full => {
-            // A mutation's rows fill the frame; a read's page does,
-            // over every budget.
-            shape.frame_full = true;
-            shape.writes = if (context.mutation) 4 else 0;
-            shape.page_len = if (context.mutation)
-                prng.range_inclusive(u32, 1_000, 2_000)
-            else
-                answer_max;
-        },
-        else => handle_shape_limit_items(prng, &shape, limit),
-    }
-    items_settle(prng, &shape, context.form != null);
-    if (shape.items_fault == .kind_unknown) shape.items = @max(shape.items, 1);
-    return shape;
-}
-
-/// The limits of the render's list (protocol 19).
-fn handle_shape_limit_items(prng: *PRNG, shape: *HandleShape, limit: HandleLimit) void {
-    switch (limit) {
-        .items_at => shape.items = protocol.items_max,
-        .items_over => shape.items = protocol.items_max + 1,
-        .item_kind_unknown => shape.items_fault = .kind_unknown,
-        .item_cut_short => shape.items_fault = .cut_short,
-        .items_trailing => shape.items_fault = .trailing,
-        .item_html_control, .item_utf8_invalid => {
-            // A byte of the page is the fault: a page of one at least.
-            shape.page_len = prng.range_inclusive(u32, 1, 64);
-            shape.items_fault = if (limit == .item_html_control) .html_control else .utf8_invalid;
-        },
-        .item_script_byte => shape.items_fault = .script_byte,
-        .item_script_json => shape.items_fault = .script_json,
-        .item_script_valid => shape.items_fault = .script_valid,
-        else => unreachable,
-    }
-}
-
-/// What the server must do with an answer built from `shape`, with the
-/// list `list`: the limits, in the order the server reads them, then
-/// what the request can take.
-fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Verdict {
-    switch (shape.session) {
-        .none, .revoke => {},
-        .sign_in, .sign_out, .revoke_sign_in => if (context.form == null) return .refuse,
-        .unknown_byte, .sign_in_zero, .revoke_zero => return .refuse,
-    }
-    if (shape.keep > 1) return .refuse;
-    if (shape.keep == 1 and !shape.status_unknown) return .refuse;
-    if (shape.writes > protocol.writes_max) return .refuse;
-    if (shape.rows_kind != 0) return .refuse;
-    if (shape.sql_len_index != null) {
-        if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
-    }
-    if (shape.dispatches > constants.dispatches_per_handle_max) return .refuse;
-    // The list is read with the answer, before what it asks is weighed.
-    if (list.count > protocol.items_max) return .refuse;
-    switch (shape.items_fault) {
-        .none, .script_valid => {},
-        .kind_unknown,
-        .cut_short,
-        .trailing,
-        .html_control,
-        .utf8_invalid,
-        .script_byte,
-        .script_json,
-        => return .refuse,
-    }
-    const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
-    if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
-        return .refuse_kept;
-    }
-    // A refusal that writes or dispatches and does not keep them.
-    if (shape.status_unknown and shape.keep == 0 and (shape.writes > 0 or shape.dispatches > 0)) {
-        return .refuse_kept;
-    }
-    // A js or signals item: failed, the sidecar kept, whatever the page,
-    // but to the engine's forms, which keep the list whole.
-    const engine = if (context.form) |form| answer_form_engine(form) else false;
-    if (shape.items_fault == .script_valid and !engine) return .refuse_kept;
-    const page_len = list.page_len;
-    if (context.form) |form| {
-        // Over its budget, as the SDK refuses it, a violation; within
-        // the SDK's and over the request's, the render's failure.
-        if (engine) {
-            if (!list.engine_fits) return if (page_len > sdk_page_max()) .refuse else .refuse_kept;
-        } else {
-            if (page_len > sdk_page_max()) return .refuse;
-            if (page_len > page_max(.large, form == .datastar)) return .refuse_kept;
-        }
-    } else if (list.count > 0) {
-        // A submitted operation's or a cron's: no browser, no render,
-        // and so no item, empty or not.
-        return .refuse;
-    }
-    if (shape.dispatches > context.dispatch_room) return .nothing_applied;
-    if (context.form) |form| {
-        // Over a connection's own buffer: a large one, or none free.
-        const large = if (engine)
-            list.engine_size > buffer_size(.connection)
-        else
-            page_len > page_max(.connection, form == .datastar);
-        if (large and context.pool_free == 0) return .nothing_applied;
-    }
-    if (shape.fails_index != null) return .fail;
-    if (shape.rows_wrong_index != null) return .fail;
-    return .accept;
-}
-
-fn handle_build(
-    env: *Env,
-    encoder: *Encoder,
-    context: HandleContext,
-    shape: HandleShape,
-) HandleRecord {
-    const prng = &env.prng;
-    // The status: "ok", or one the project does not have, which the
-    // server takes as `storage_error`.
-    const status: []const u8 = if (shape.status_unknown) "zz" else "ok";
-    encoder.int(u16, @intCast(status.len));
-    encoder.bytes(status);
-    const session = session_build(prng, encoder, shape.session);
-    encoder.int(u8, shape.keep);
-    const write_count_at = encoder.len;
-    encoder.int(u8, shape.writes);
-    rows_build(prng, encoder, shape);
-    var record: HandleRecord = .{
-        .verdict = undefined,
-        .len = 0,
-        .write_count_at = write_count_at,
-        .writes_start = encoder.len,
-        .write_count = shape.writes,
-        .dispatch_count_at = 0,
-        .dispatch_count = shape.dispatches,
-        .items_at = 0,
-        .session = session,
-    };
-    for (0..shape.writes) |index| {
-        record.write_at[index] = encoder.len;
-        record.rows[index] = write_build(env, encoder, shape, @intCast(index));
-    }
-    record.dispatch_count_at = encoder.len;
-    encoder.int(u8, shape.dispatches);
-    for (0..shape.dispatches) |index| {
-        record.dispatch_at[index] = encoder.len;
-        dispatch_build(env, encoder);
-    }
-    var list = items_build(env, encoder, shape, &record);
-    if (shape.frame_full) assert(encoder.len == answer_max);
-    record.len = encoder.len;
-    if (context.form) |form| {
-        if (answer_form_engine(form)) {
-            engine_measure(&list, encoder.buf[record.items_at..record.len], form, context.live);
-        }
-    }
-    record.verdict = handle_verdict(context, shape, list);
-    return record;
-}
-
-/// The bytes the engine's answer of a built list takes, and whether it
-/// fits: its buffer, a large one at most; for a live page's document,
-/// its event within a stream's too. A list the server refuses on sight
-/// is measured as nothing: its verdict says so first.
-fn engine_measure(list: *List, bytes: []const u8, form: AnswerForm, live: bool) void {
-    var items_buf: [protocol.items_max]ModelItem = undefined;
-    const items = items_parse(bytes, &items_buf) orelse {
-        assert(list.engine_size == 0);
-        return;
-    };
-    const sizes = engine_sizes(form, live, items);
-    list.engine_size = sizes.size;
-    const fits_buffer = sizes.size <= buffer_size(.large);
-    const fits_stream = form != .engine_document or !live or
-        sizes.event <= engine_stream_event_max;
-    list.engine_fits = fits_buffer and fits_stream;
-}
-
-/// The render's list (protocol 19): `shape.items` html items of letters
-/// whose join is the page, `shape.page_len` bytes (less what the frame
-/// has no room for), split at random; a script item among them for a
-/// script fault; then the shape's fault made.
-fn items_build(env: *Env, encoder: *Encoder, shape: HandleShape, record: *HandleRecord) List {
-    const prng = &env.prng;
-    const html_count = shape.items;
-    const script = shape.items_fault.script();
-    const count: u8 = html_count + @intFromBool(script);
-    assert(count <= items_built_max);
-    if (shape.page_len > 0) assert(html_count > 0);
-    record.items_at = encoder.len;
-    encoder.int(u8, count);
-    const headers = @as(u32, html_count) * protocol.item_header_size;
-    const reserve: u32 = if (shape.items_fault == .none) 0 else items_fault_room;
-    assert(encoder.room() >= headers + reserve);
-    const page_len = @min(shape.page_len, encoder.room() - headers - reserve);
-    if (shape.items_fault != .none) assert(page_len == shape.page_len);
-
-    const script_index: ?u8 = if (script) prng.int_inclusive(u8, html_count) else null;
-    var left = page_len;
-    var html_index: u8 = 0;
-    for (0..count) |index| {
-        record.item_at[index] = encoder.len;
-        if (script_index != null and script_index.? == index) {
-            item_script_build(prng, encoder, shape.items_fault);
-            continue;
-        }
-        const len = if (html_index + 1 == html_count)
-            left
-        else if (prng.boolean())
-            prng.int_inclusive(u32, left)
-        else
-            left / (html_count - html_index);
-        encoder.int(u8, @intFromEnum(protocol.ItemKind.html));
-        encoder.int(u32, len);
-        encoder.letters(prng, len);
-        left -= len;
-        html_index += 1;
-    }
-    assert(left == 0);
-    assert(html_index == html_count);
-    record.item_count = count;
-    record.page_len = page_len;
-    items_fault_make(prng, encoder, shape.items_fault, record);
-    return .{ .count = encoder.buf[record.items_at], .page_len = page_len };
-}
-
-/// A list's fault, made on the list written: an item's kind, one item
-/// more than there are (with none of it or part of its header) or the
-/// last item's length past the end, bytes after the last item, or a
-/// byte of an html item that is a control byte or not UTF-8.
-fn items_fault_make(
-    prng: *PRNG,
-    encoder: *Encoder,
-    fault: ItemsFault,
-    record: *const HandleRecord,
-) void {
-    const buf = encoder.buf;
-    switch (fault) {
-        .none, .script_byte, .script_json, .script_valid => {},
-        .kind_unknown => {
-            const at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)];
-            buf[at] = if (prng.boolean()) 0 else prng.range_inclusive(u8, 4, 255);
-        },
-        .cut_short => switch (prng.int_inclusive(u8, 2)) {
-            0 => buf[record.items_at] += 1,
-            1 => {
-                buf[record.items_at] += 1;
-                const part = prng.range_inclusive(u32, 1, protocol.item_header_size - 1);
-                prng.fill(buf[encoder.len..][0..part]);
-                encoder.len += part;
-            },
-            2 => if (record.item_count == 0) {
-                buf[record.items_at] += 1;
-            } else {
-                const len_at = record.item_at[record.item_count - 1] + 1;
-                const len = std.mem.readInt(u32, buf[len_at..][0..4], .big);
-                const over = prng.range_inclusive(u32, 1, 8);
-                std.mem.writeInt(u32, buf[len_at..][0..4], len + over, .big);
-            },
-            else => unreachable,
-        },
-        .trailing => {
-            const extra = prng.range_inclusive(u32, 1, 8);
-            prng.fill(buf[encoder.len..][0..extra]);
-            encoder.len += extra;
-        },
-        .html_control, .utf8_invalid => {
-            // An html item with bytes: the page has one at least.
-            assert(record.page_len > 0);
-            const first = prng.int_inclusive(u8, record.item_count - 1);
-            for (0..record.item_count) |offset| {
-                const at = record.item_at[(first + offset) % record.item_count];
-                assert(buf[at] == @intFromEnum(protocol.ItemKind.html));
-                const len = std.mem.readInt(u32, buf[at + 1 ..][0..4], .big);
-                if (len == 0) continue;
-                const byte_at = at + protocol.item_header_size + prng.int_inclusive(u32, len - 1);
-                buf[byte_at] = if (fault == .html_control)
-                    control_forbidden(prng)
-                else if (prng.boolean())
-                    // A continuation byte after a letter, or first.
-                    prng.range_inclusive(u8, 0x80, 0xbf)
-                else
-                    // Never in UTF-8.
-                    prng.range_inclusive(u8, 0xf8, 0xff);
-                return;
-            } else unreachable;
-        },
-    }
-}
-
-/// A control byte an html item may not hold: below 0x20 but TAB, LF
-/// and CR, or DEL.
-fn control_forbidden(prng: *PRNG) u8 {
-    const byte = prng.int_inclusive(u8, 0x20);
-    const forbidden = switch (byte) {
-        '\t', '\n', '\r' => 0x00,
-        0x20 => 0x7f,
-        else => byte,
-    };
-    assert(forbidden < 0x20 or forbidden == 0x7f);
-    assert(forbidden != '\t' and forbidden != '\n' and forbidden != '\r');
-    return forbidden;
-}
-
-const ScriptItem = struct { kind: protocol.ItemKind, json: []const u8 };
-
-/// A js item's values nested `depth` deep in all, the outermost object
-/// counted: at `json_validate.depth_max` valid, one more refused. The
-/// outer object is one, so `values` is `depth - 1` objects.
-fn script_nested(comptime depth: u32) []const u8 {
-    comptime {
-        assert(depth >= 2);
-        var values: []const u8 = "1";
-        for (1..depth) |_| values = "{\"a\":" ++ values ++ "}";
-        return "{\"code\":\"f(a)\",\"values\":" ++ values ++ "}";
-    }
-}
-
-/// js and signals items the server must find valid: JSON of their shape,
-/// no control byte and no `<` (written `\u003c`, as every SDK does).
-const scripts_valid = [_]ScriptItem{
-    .{ .kind = .js, .json = "{\"code\":\"x()\",\"values\":{}}" },
-    .{ .kind = .js, .json = "{\"values\":{\"n\":[1,2.5,\"s\",null]},\"code\":\"f(n)\"}" },
-    .{ .kind = .js, .json = " { \"code\" : \"a \\u003c b\" , \"values\" : { } } " },
-    .{ .kind = .js, .json = script_nested(json_validate.depth_max) },
-    .{ .kind = .signals, .json = "{\"a\":1}" },
-    .{ .kind = .signals, .json = "{}" },
-    .{ .kind = .signals, .json = "{\"a\":true,\"b\":\"\\u003cs\",\"c\":-1.5e3,\"a\":false}" },
-};
-
-/// js and signals items that are not JSON of their shape, with no
-/// control byte and no `<`.
-const scripts_invalid = [_]ScriptItem{
-    .{ .kind = .js, .json = "{\"code\":\"x()\"}" },
-    .{ .kind = .js, .json = "{\"code\":1,\"values\":{}}" },
-    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":[]}" },
-    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{},\"z\":1}" },
-    .{ .kind = .js, .json = "{\"code\":\"x\",\"code\":\"y\",\"values\":{}}" },
-    .{ .kind = .js, .json = "{\"c\\u006fde\":\"x\",\"values\":{}}" },
-    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{}" },
-    .{ .kind = .js, .json = "{\"code\":\"x\",\"values\":{}} x" },
-    .{ .kind = .js, .json = script_nested(json_validate.depth_max + 1) },
-    .{ .kind = .js, .json = "" },
-    .{ .kind = .signals, .json = "{\"a\":null}" },
-    .{ .kind = .signals, .json = "{\"a\":{}}" },
-    .{ .kind = .signals, .json = "{\"a\":[1]}" },
-    .{ .kind = .signals, .json = "[1]" },
-    .{ .kind = .signals, .json = "{\"a\":1,}" },
-    .{ .kind = .signals, .json = "\"a\"" },
-    .{ .kind = .signals, .json = "{a:1}" },
-    .{ .kind = .signals, .json = "{\"a\":01}" },
-    .{ .kind = .signals, .json = "{\"a\":\"\\x\"}" },
-    .{ .kind = .signals, .json = "{\"a\":\"\\udc00\"}" },
-};
-
-comptime {
-    @setEvalBranchQuota(10_000);
-    for (scripts_valid ++ scripts_invalid) |item| {
-        assert(item.json.len < items_fault_room - protocol.item_header_size - 1);
-        for (item.json) |byte| assert(byte >= 0x20 and byte != 0x7f and byte != '<');
-    }
-}
-
-/// The tables above against the validator the server runs, at every
-/// start: a table that says "invalid" of an item the server finds valid
-/// makes the model expect a refusal the server never gives (seed 92,
-/// a depth one short of its doc).
-fn scripts_check() void {
-    for (scripts_valid) |item| {
-        assert(json_validate.validate(item.json, script_shape(item.kind)) == null);
-    }
-    for (scripts_invalid) |item| {
-        assert(json_validate.validate(item.json, script_shape(item.kind)) != null);
-    }
-}
-
-fn script_shape(kind: protocol.ItemKind) json_validate.Shape {
-    return switch (kind) {
-        .html => unreachable,
-        .js => .js,
-        .signals => .signals,
-    };
-}
-
-/// A js or signals item, with its header: a valid one, one that is not
-/// JSON of its shape, or a valid one with `<` or a control byte put in
-/// at random (in a string, between tokens, or anywhere: refused for the
-/// byte, whether or not it leaves the JSON valid).
-fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) void {
-    const item = switch (fault) {
-        .script_valid, .script_byte => scripts_valid[prng.index(&scripts_valid)],
-        .script_json => scripts_invalid[prng.index(&scripts_invalid)],
-        else => unreachable,
-    };
-    encoder.int(u8, @intFromEnum(item.kind));
-    if (fault != .script_byte) {
-        encoder.int(u32, @intCast(item.json.len));
-        encoder.bytes(item.json);
-        return;
-    }
-    const at = prng.int_inclusive(usize, item.json.len);
-    const byte: u8 = if (prng.boolean()) '<' else switch (prng.int_inclusive(u8, 0x20)) {
-        0x20 => 0x7f,
-        else => |control| control,
-    };
-    encoder.int(u32, @intCast(item.json.len + 1));
-    encoder.bytes(item.json[0..at]);
-    encoder.int(u8, byte);
-    encoder.bytes(item.json[at..]);
-}
-
-/// The session part, `[byte]` or `[byte][user 16 LE]`; returns the
-/// change the server takes from it (none for one it refuses). A revoke
-/// names a user of the pool; a sign-in now and then one too.
-fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.SessionAction {
-    const unknown_min = @intFromEnum(protocol.SessionByte.revoke_sign_in) + 1;
-    switch (shape) {
-        .none, .sign_out, .unknown_byte => {
-            encoder.int(u8, switch (shape) {
-                .none => @intFromEnum(protocol.SessionByte.none),
-                .sign_out => @intFromEnum(protocol.SessionByte.sign_out),
-                .unknown_byte => prng.range_inclusive(u8, unknown_min, 255),
-                else => unreachable,
-            });
-            return if (shape == .sign_out) .sign_out else .none;
-        },
-        .sign_in, .sign_in_zero, .revoke, .revoke_sign_in, .revoke_zero => {
-            const byte: protocol.SessionByte = switch (shape) {
-                .sign_in, .sign_in_zero => .sign_in,
-                .revoke, .revoke_zero => .revoke,
-                .revoke_sign_in => .revoke_sign_in,
-                else => unreachable,
-            };
-            const pool_user = users_pool[prng.index(&users_pool)];
-            const user: u128 = switch (shape) {
-                .sign_in_zero, .revoke_zero => 0,
-                .sign_in => if (prng.boolean()) pool_user else prng.int(u128) | 1,
-                .revoke, .revoke_sign_in => pool_user,
-                else => unreachable,
-            };
-            encoder.int(u8, @intFromEnum(byte));
-            encoder.int(u128, @byteSwap(user));
-            if (user == 0) return .none;
-            return switch (byte) {
-                .sign_in => .{ .sign_in = user },
-                .revoke => .{ .revoke = user },
-                .revoke_sign_in => .{ .revoke_sign_in = user },
-                else => unreachable,
-            };
-        },
-    }
-}
-
-/// The rows each write expects: each insert changes its one row, so
-/// unstated, `any` or exactly 1 is taken; the one `rows_wrong_index`
-/// names expects 2, and its write fails, rolled back
-/// (`.rows_mismatch`); `rows_kind` other than 0 is a byte past the kinds
-/// (`.rows_kind_unknown`), a violation.
-fn rows_build(prng: *PRNG, encoder: *Encoder, shape: HandleShape) void {
-    for (0..shape.writes) |index| {
-        if (shape.rows_kind != 0 and index == 0) {
-            encoder.int(u8, shape.rows_kind);
-            encoder.int(u32, 0);
-            continue;
-        }
-        if (shape.rows_wrong_index == @as(u8, @intCast(index))) {
-            encoder.int(u8, @intFromEnum(protocol.RowsKind.exactly));
-            encoder.int(u32, 2);
-            continue;
-        }
-        const kind = prng.enum_uniform(protocol.RowsKind);
-        encoder.int(u8, @intFromEnum(kind));
-        encoder.int(u32, if (kind == .exactly) 1 else 0);
-    }
-}
-
-/// `[sql_len][sql][param_count][params]`: the insert of one row, its
-/// email new (or taken, for the write that fails).
-fn write_build(env: *Env, encoder: *Encoder, shape: HandleShape, index: u8) Row {
-    const prng = &env.prng;
-    const parameters_max = shape.parameters_max_index == index;
-    const sql: []const u8 = if (parameters_max) insert_sql_parameters_max else insert_sql;
-    const sql_len: usize = if (shape.sql_len_index == index) shape.sql_len else sql.len;
-    encoder.int(u16, @intCast(sql_len));
-    if (sql_len >= sql.len) {
-        encoder.bytes(sql);
-        @memset(encoder.buf[encoder.len..][0 .. sql_len - sql.len], ' ');
-        encoder.len += @intCast(sql_len - sql.len);
-    } else {
-        // Shorter than the insert: none at all.
-        assert(sql_len == 0);
-    }
-    const parameters: u8 = if (parameters_max) protocol.parameters_max else 2;
-    encoder.int(u8, parameters);
-
-    var email_buf: [16]u8 = undefined;
-    const email = if (shape.fails_index == index)
-        taken_email
-    else
-        std.fmt.bufPrint(&email_buf, "f{d}", .{env.email_next}) catch unreachable;
-    env.email_next += 1;
-    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
-    encoder.int(u16, @intCast(email.len));
-    const email_at = encoder.len;
-    encoder.bytes(email);
-
-    const code_len: u32 = if (shape.code_len_index == index)
-        shape.code_len
-    else if (shape.frame_full and index + 1 == shape.writes)
-        frame_full_code_len(encoder, shape, index)
-    else if (shape.frame_full)
-        65_300
-    else
-        prng.int_inclusive(u32, 24);
-    assert(code_len <= protocol.cell_value_max);
-    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
-    encoder.int(u16, @intCast(code_len));
-    const code_at = encoder.len;
-    encoder.letters(prng, code_len);
-    if (parameters_max) {
-        for (2..protocol.parameters_max) |_| encoder.int(u8, @intFromEnum(protocol.TypeTag.null));
-    }
-    return .{
-        .email_at = email_at,
-        .email_len = @intCast(email.len),
-        .code_at = code_at,
-        .code_len = code_len,
-    };
-}
-
-/// The code of the last write of a full frame: what is left once the
-/// dispatch count and the list are kept room for.
-fn frame_full_code_len(encoder: *const Encoder, shape: HandleShape, index: u8) u32 {
-    _ = index;
-    // Written so far of this write: SQL length, SQL, parameter count,
-    // the email's tag, length and bytes; to come: the code's tag and
-    // length, then the dispatch count and the list: its count, each
-    // item's header, and the page.
-    const headers = @as(u32, shape.items) * protocol.item_header_size;
-    const after = 1 + 2 + 1 + 1 + headers + shape.page_len;
-    assert(encoder.room() >= after);
-    return encoder.room() - after;
-}
-
-/// `[name_len][name][args_len][args]`: a worker of this project, with an
-/// id and a JSON body.
-fn dispatch_build(env: *Env, encoder: *Encoder) void {
-    const prng = &env.prng;
-    const name = @tagName(worker_operations[prng.index(worker_operations)]);
-    encoder.int(u8, @intCast(name.len));
-    encoder.bytes(name);
-    const body = "{\"n\":1}";
-    encoder.int(u16, 16 + body.len);
-    var id: [16]u8 = undefined;
-    prng.fill(&id);
-    encoder.bytes(&id);
-    encoder.bytes(body);
-}
-
-fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
-    const prng = &env.prng;
-    const len = switch (prng.int_inclusive(u8, 9)) {
-        0...4 => prng.int_inclusive(u32, 16),
-        5...7 => prng.int_inclusive(u32, 256),
-        8 => prng.int_inclusive(u32, 8_192),
-        9 => prng.int_inclusive(u32, answer_max),
-        else => unreachable,
-    };
-    prng.fill(encoder.buf[0..len]);
-    // Now and then a header the server reads past: a short status, no
-    // session action, keep now and then, a few writes.
-    if (len >= 7 and prng.boolean()) {
-        const status_len = prng.int_inclusive(u16, 2);
-        std.mem.writeInt(u16, encoder.buf[0..2], status_len, .big);
-        encoder.buf[2 + status_len] = 0;
-        encoder.buf[3 + status_len] = prng.int_inclusive(u8, 1);
-        encoder.buf[4 + status_len] = prng.int_inclusive(u8, 3);
-        // Now and then no writes, no dispatches, and a list that fills
-        // the rest: one the server may take.
-        const dispatch_count_at = 5 + @as(u32, status_len);
-        if (dispatch_count_at < len and prng.boolean()) {
-            encoder.buf[4 + status_len] = 0;
-            encoder.buf[dispatch_count_at] = 0;
-            items_random(prng, encoder.buf[dispatch_count_at + 1 .. len]);
-        }
-    }
-    encoder.len = len;
-    return .{
-        .verdict = .either,
-        .len = len,
-        .write_count_at = 0,
-        .writes_start = 0,
-        .write_count = 0,
-        .dispatch_count_at = 0,
-        .dispatch_count = 0,
-        .items_at = len,
-    };
-}
-
-/// A list of items that fills `list` exactly, when it can: up to four,
-/// their lengths at random, mostly html, of letters and the bytes a
-/// page may hold (TAB, LF, CR, `<`), now and then random bytes or a
-/// random kind.
-fn items_random(prng: *PRNG, list: []u8) void {
-    if (list.len == 0) return;
-    const header = protocol.item_header_size;
-    const count: u8 = @intCast(@min(prng.int_inclusive(u8, 4), (list.len - 1) / header));
-    list[0] = count;
-    var pos: usize = 1;
-    for (0..count) |index| {
-        const after = (count - index - 1) * header;
-        const room = list.len - pos - header - after;
-        const len = if (index + 1 == count) room else prng.int_inclusive(usize, room);
-        list[pos] = if (prng.chance(PRNG.ratio(1, 8)))
-            prng.int(u8)
-        else
-            @intFromEnum(protocol.ItemKind.html);
-        std.mem.writeInt(u32, list[pos + 1 ..][0..4], @intCast(len), .big);
-        pos += header;
-        // Random bytes, as the buffer holds them, now and then.
-        if (!prng.chance(PRNG.ratio(1, 4))) {
-            for (list[pos..][0..len]) |*byte| {
-                byte.* = if (prng.chance(PRNG.ratio(1, 16)))
-                    "\t\n\r<"[prng.int_inclusive(u8, 3)]
-                else
-                    'a' + prng.int_inclusive(u8, 25);
-            }
-        }
-        pos += len;
-    }
-    // A count of none leaves the rest: bytes after the list.
-    if (count > 0) assert(pos == list.len);
-}
-
-/// A valid answer cut at one byte: refused wherever it is cut (a header,
-/// write or dispatch cut short, no dispatch count or item count, or an
-/// item cut short: the list runs to the answer's end).
-fn handle_truncate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRecord {
-    const prng = &env.prng;
-    const shape = handle_shape_valid(env, context);
-    var record = handle_build(env, encoder, context, shape);
-    if (record.len == 0) return record;
-    // Mostly at or around a section's edge.
-    const edges = [_]u32{
-        0,
-        2,
-        record.write_count_at + 1,
-        record.writes_start,
-        record.dispatch_count_at,
-        record.items_at,
-        record.items_at + 1,
-        if (record.item_count > 0) record.item_at[record.item_count - 1] else record.items_at,
-    };
-    const cut = if (prng.boolean())
-        prng.int_inclusive(u32, record.len - 1)
-    else
-        @min(record.len - 1, edges[prng.index(&edges)] +| prng.int_inclusive(u32, 2) -| 1);
-    assert(cut < record.len);
-    record.len = cut;
-    record.verdict = .refuse;
-    return record;
-}
-
-/// A valid answer with one field changed. The verdict is the server's
-/// to choose unless the change refuses the answer whatever follows it.
-fn handle_mutate(env: *Env, encoder: *Encoder, context: HandleContext) HandleRecord {
-    const prng = &env.prng;
-    var shape = handle_shape_valid(env, context);
-    if (context.mutation) {
-        shape.writes = @max(shape.writes, 1);
-        if (context.dispatch_room > 0) shape.dispatches = @max(shape.dispatches, 1);
-    }
-    var record = handle_build(env, encoder, context, shape);
-    var field = prng.enum_weighted(HandleField, env.weights.handle_field);
-    const writes_fields = field == .sql_len or field == .param_count or
-        field == .param_tag or field == .param_len;
-    if (writes_fields and record.write_count == 0) field = .write_count;
-    const dispatch_fields = field == .name_len or field == .args_len;
-    if (dispatch_fields and record.dispatch_count == 0) field = .dispatch_count;
-    const item_fields = field == .item_kind or field == .item_len;
-    if (item_fields and record.item_count == 0) field = .item_count;
-    record.verdict = handle_field_mutate(env, encoder, context, &record, field);
-    record.len = encoder.len;
-    return record;
-}
-
-fn handle_field_mutate(
-    env: *Env,
-    encoder: *Encoder,
-    context: HandleContext,
-    record: *HandleRecord,
-    field: HandleField,
-) Verdict {
-    const prng = &env.prng;
-    const buf = encoder.buf;
-    const len = record.len;
-    switch (field) {
-        .status_len => {
-            const value = value_mutate(prng, 2, u16, len);
-            std.mem.writeInt(u16, buf[0..2], value, .big);
-            if (value == 2) return record.verdict;
-            return if (2 + @as(u32, value) + 3 > len) .refuse else .either;
-        },
-        .write_count => {
-            const at = record.write_count_at;
-            const value = value_mutate(prng, record.write_count, u8, 255);
-            buf[at] = value;
-            if (value == record.write_count) return record.verdict;
-            if (value > protocol.writes_max) return .refuse;
-            if (!context.mutation and value > 0) return .refuse_any;
-            return .either;
-        },
-        .sql_len => {
-            const at = record.write_at[prng.int_inclusive(u8, record.write_count - 1)];
-            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
-            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
-            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
-            if (value == actual) return record.verdict;
-            if (value == 0 or value > protocol.sql_max) return .refuse;
-            return if (at + 2 + @as(u32, value) + 1 > len) .refuse else .either;
-        },
-        .param_count => {
-            const at = record.write_at[prng.int_inclusive(u8, record.write_count - 1)];
-            const count_at = at + 2 + std.mem.readInt(u16, buf[at..][0..2], .big);
-            buf[count_at] = value_mutate(prng, buf[count_at], u8, 255);
-            return if (buf[count_at] == 2) record.verdict else .either;
-        },
-        .param_tag => {
-            const row = record.rows[prng.int_inclusive(u8, record.write_count - 1)];
-            const tag_at = (if (prng.boolean()) row.email_at else row.code_at) - 3;
-            buf[tag_at] = prng.int(u8);
-            if (buf[tag_at] == @intFromEnum(protocol.TypeTag.text)) return record.verdict;
-            _ = std.meta.intToEnum(protocol.TypeTag, buf[tag_at]) catch return .refuse;
-            return .either;
-        },
-        .param_len => {
-            const row = record.rows[prng.int_inclusive(u8, record.write_count - 1)];
-            const len_at = (if (prng.boolean()) row.email_at else row.code_at) - 2;
-            const actual = std.mem.readInt(u16, buf[len_at..][0..2], .big);
-            const value = value_mutate(prng, actual, u16, len - len_at);
-            std.mem.writeInt(u16, buf[len_at..][0..2], value, .big);
-            return if (value == actual) record.verdict else .either;
-        },
-        .item_count, .item_kind, .item_len, .item_byte => {
-            return handle_items_mutate(env, encoder, record, field);
-        },
-        else => return handle_dispatch_mutate(env, encoder, context, record, field),
-    }
-}
-
-/// The render's list of a valid answer, html items of letters, changed.
-/// Its count changed, the list is refused: fewer items leave bytes after
-/// the last, more are cut short. An item's kind changed to any other is
-/// refused: none of `ItemKind`, or js or signals that are letters, not
-/// JSON. Its length or any byte changed: the server's to choose.
-fn handle_items_mutate(
-    env: *Env,
-    encoder: *Encoder,
-    record: *HandleRecord,
-    field: HandleField,
-) Verdict {
-    const prng = &env.prng;
-    const buf = encoder.buf;
-    const len = record.len;
-    assert(record.items_at < len);
-    switch (field) {
-        .item_count => {
-            const actual = buf[record.items_at];
-            assert(actual == record.item_count);
-            buf[record.items_at] = value_mutate(prng, actual, u8, 255);
-            return if (buf[record.items_at] == actual) record.verdict else .refuse;
-        },
-        .item_kind => {
-            const at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)];
-            assert(buf[at] == @intFromEnum(protocol.ItemKind.html));
-            buf[at] = prng.int(u8);
-            if (buf[at] == @intFromEnum(protocol.ItemKind.html)) return record.verdict;
-            return .refuse;
-        },
-        .item_len => {
-            const len_at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)] + 1;
-            const actual = std.mem.readInt(u32, buf[len_at..][0..4], .big);
-            const value = value_mutate(prng, actual, u32, len - len_at);
-            std.mem.writeInt(u32, buf[len_at..][0..4], value, .big);
-            return if (value == actual) record.verdict else .either;
-        },
-        .item_byte => {
-            const at = prng.range_inclusive(u32, record.items_at, len - 1);
-            const actual = buf[at];
-            buf[at] = prng.int(u8);
-            return if (buf[at] == actual) record.verdict else .either;
-        },
-        else => unreachable,
-    }
-}
-
-fn handle_dispatch_mutate(
-    env: *Env,
-    encoder: *Encoder,
-    context: HandleContext,
-    record: *HandleRecord,
-    field: HandleField,
-) Verdict {
-    const prng = &env.prng;
-    const buf = encoder.buf;
-    const len = record.len;
-    switch (field) {
-        .dispatch_count => {
-            const at = record.dispatch_count_at;
-            const value = value_mutate(prng, record.dispatch_count, u8, 255);
-            buf[at] = value;
-            if (value == record.dispatch_count) return record.verdict;
-            if (value > constants.dispatches_per_handle_max) return .refuse;
-            if (!context.mutation and value > 0) return .refuse_any;
-            return .either;
-        },
-        .name_len => {
-            const at = record.dispatch_at[prng.int_inclusive(u8, record.dispatch_count - 1)];
-            const actual = buf[at];
-            buf[at] = value_mutate(prng, actual, u8, 255);
-            if (buf[at] == actual) return record.verdict;
-            if (buf[at] == 0 or buf[at] > constants.worker_name_max) return .refuse;
-            return .either;
-        },
-        .args_len => {
-            const at = record.dispatch_at[prng.int_inclusive(u8, record.dispatch_count - 1)];
-            const args_at = at + 1 + buf[at];
-            const actual = std.mem.readInt(u16, buf[args_at..][0..2], .big);
-            const value = value_mutate(prng, actual, u16, len - args_at);
-            std.mem.writeInt(u16, buf[args_at..][0..2], value, .big);
-            if (value == actual) return record.verdict;
-            if (value < 16 or value > constants.worker_args_max) return .refuse;
-            return if (args_at + 2 + @as(u32, value) > len) .refuse else .either;
-        },
-        .count_dropped => {
-            // The dispatch count's byte taken out: the writes run on
-            // into the dispatches.
-            const at = record.dispatch_count_at;
-            stdx.copy_left(.inexact, u8, buf[at .. len - 1], buf[at + 1 .. len]);
-            encoder.len = len - 1;
-            return .either;
-        },
-        .byte_inserted => {
-            if (len == answer_max) return record.verdict;
-            const edges = [_]u32{
-                record.write_count_at + 1,
-                record.writes_start,
-                record.dispatch_count_at,
-                record.items_at,
-                record.items_at + 1,
-            };
-            const at = edges[prng.index(&edges)];
-            stdx.copy_right(.inexact, u8, buf[at + 1 .. len + 1], buf[at..len]);
-            buf[at] = prng.int(u8);
-            encoder.len = len + 1;
-            return .either;
-        },
-        else => unreachable,
-    }
-}
-
-/// A length or count changed as the generator's modes say: one off
-/// either way, zero, the type's most, past the end of what is there,
-/// or any value.
-fn value_mutate(prng: *PRNG, actual: anytype, comptime T: type, left: u32) T {
-    const max = std.math.maxInt(T);
-    return switch (prng.int_inclusive(u8, 5)) {
-        0 => actual +| 1,
-        1 => actual -| 1,
-        2 => 0,
-        3 => max,
-        4 => @intCast(@min(max, left +| 1)),
-        5 => prng.int(T),
-        else => unreachable,
-    };
-}
-
-// =====================================================================
-// Route results.
-// =====================================================================
-
-fn route_make(env: *Env) RouteRecord {
-    const mode = env.prng.enum_weighted(RouteMode, env.weights.route);
-    var encoder: Encoder = .{ .buf = env.answer };
-    return switch (mode) {
-        .valid => route_build(env, &encoder, route_shape_valid(env)),
-        .limit => route_build(env, &encoder, route_shape_limit(env)),
-        .mutated => route_mutate(env, &encoder),
-        .truncated => route_truncate(env, &encoder),
-        .random => route_random(env, &encoder),
-    };
-}
-
-fn route_shape_valid(env: *Env) RouteShape {
-    const prng = &env.prng;
-    const queries = if (prng.chance(PRNG.ratio(1, 8)))
-        prng.int_inclusive(u8, protocol.queries_max)
-    else
-        prng.int_inclusive(u8, 3);
-    // Now and then a page of the engine: two of the many operations,
-    // too rare otherwise for a navigation to reach its document.
-    const operations = if (prng.chance(PRNG.ratio(1, 4)))
-        engine_page_operations
-    else
-        route_operations;
-    return .{
-        .operation = @intFromEnum(operations[prng.index(operations)]),
-        .body_len = if (prng.chance(PRNG.ratio(1, 8)))
-            prng.int_inclusive(u32, App.body_max)
-        else
-            prng.int_inclusive(u32, 64),
-        .queries = queries,
-        .text_len = prng.int_inclusive(u32, 32),
-    };
-}
-
-fn route_shape_limit(env: *Env) RouteShape {
-    const prng = &env.prng;
-    var shape = route_shape_valid(env);
-    shape.body_len = prng.int_inclusive(u32, 16);
-    shape.queries = @max(shape.queries, 1);
-    switch (prng.enum_weighted(RouteLimit, env.weights.route_limit)) {
-        .queries_at => shape.queries = protocol.queries_max,
-        .queries_over => shape.queries = protocol.queries_max + 1,
-        .declarations_at => return route_shape_declarations(shape, false),
-        .declarations_over => return route_shape_declarations(shape, true),
-        .body_at => shape.body_len = App.body_max,
-        .body_over => shape.body_len = App.body_max + 1,
-        .sql_at, .sql_over, .sql_empty => |limit| {
-            shape.sql_len_index = prng.int_inclusive(u8, shape.queries - 1);
-            shape.sql_len = switch (limit) {
-                .sql_at => protocol.sql_max,
-                .sql_over => protocol.sql_max + 1,
-                .sql_empty => 0,
-                else => unreachable,
-            };
-        },
-        .keys_fewer => shape.keys_delta = -1,
-        .keys_more => shape.keys_delta = 1,
-        .key_mode => shape.key_mode_wrong_index = prng.int_inclusive(u8, shape.queries - 1),
-        .trailing => shape.trailing = prng.range_inclusive(u8, 1, 8),
-        .no_query_count => shape.no_query_count = true,
-    }
-    return shape;
-}
-
-/// Three queries whose text parameters make the declarations exactly
-/// `declarations_max` bytes, or one more:
-///   [query_count] 3 × ([mode][sql_len][sql][param_count][tag][len][text])
-///   [key_count] 3 × ([key_len][key][mode]), keys of one byte.
-fn route_shape_declarations(shape_in: RouteShape, over: bool) RouteShape {
-    var shape = shape_in;
-    const query_fixed = 1 + 2 + declaration_sql.len + 1 + 1 + 2;
-    const fixed = 1 + 3 * query_fixed + 1 + 3 * (1 + 1 + 1);
-    const texts: u32 = protocol.declarations_max + @as(u32, @intFromBool(over)) - @as(u32, fixed);
-    shape.queries = 3;
-    shape.keys_delta = 0;
-    shape.text_lens = .{ texts / 3, texts / 3, texts - 2 * (texts / 3) };
-    for (shape.text_lens.?) |text_len| assert(text_len <= protocol.cell_value_max);
-    return shape;
-}
-
-/// What the server must do with a route result built from `shape`, its
-/// declarations `declarations_len` bytes.
-fn route_verdict(shape: RouteShape, declarations_len: u32) Verdict {
-    if (shape.no_query_count) return .refuse;
-    if (shape.body_len > App.body_max) return .refuse_kept;
-    if (declarations_len > protocol.declarations_max) return .refuse;
-    if (shape.queries > protocol.queries_max) return .refuse;
-    if (shape.sql_len_index != null) {
-        if (shape.sql_len == 0 or shape.sql_len > protocol.sql_max) return .refuse;
-    }
-    if (shape.keys_delta != 0) return .refuse;
-    if (shape.key_mode_wrong_index != null) return .refuse;
-    if (shape.trailing > 0) return .refuse;
-    return .accept;
-}
-
-fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord {
-    const prng = &env.prng;
-    encoder.int(u16, shape.operation);
-    var id: [16]u8 = undefined;
-    prng.fill(&id);
-    encoder.bytes(&id);
-    encoder.int(u16, @intCast(shape.body_len));
-    encoder.letters(prng, shape.body_len);
-    var record: RouteRecord = .{
-        .verdict = undefined,
-        .len = 0,
-        .operation = shape.operation,
-        .body_len = shape.body_len,
-        .query_count = shape.queries,
-        .key_count_at = 0,
-    };
-    const declarations_at = encoder.len;
-    if (!shape.no_query_count) {
-        encoder.int(u8, shape.queries);
-        var modes: [queries_built_max]protocol.QueryMode = undefined;
-        for (modes[0..shape.queries], 0..) |*mode, index| {
-            record.query_at[index] = encoder.len;
-            mode.* = if (prng.boolean()) .query else .query_all;
-            declaration_build(env, encoder, shape, @intCast(index), mode.*);
-        }
-        record.key_count_at = encoder.len;
-        const keys: u8 = @intCast(@as(i16, shape.queries) + shape.keys_delta);
-        encoder.int(u8, keys);
-        for (0..keys) |index| {
-            record.key_at[index] = encoder.len;
-            const mode: protocol.QueryMode = if (index < shape.queries) modes[index] else .query;
-            const wrong = shape.key_mode_wrong_index == @as(u8, @intCast(index));
-            encoder.int(u8, 1);
-            encoder.bytes("k");
-            encoder.int(u8, @intFromEnum(mode) ^ @intFromBool(wrong));
-        }
-        encoder.letters(prng, shape.trailing);
-    }
-    record.len = encoder.len;
-    record.verdict = route_verdict(shape, encoder.len - declarations_at);
-    return record;
-}
-
-/// `[mode][sql_len][sql][param_count][params]`: a query of
-/// `login_codes` by one text parameter.
-fn declaration_build(
-    env: *Env,
-    encoder: *Encoder,
-    shape: RouteShape,
-    index: u8,
-    mode: protocol.QueryMode,
-) void {
-    encoder.int(u8, @intFromEnum(mode));
-    const sql_len: u32 = if (shape.sql_len_index == index) shape.sql_len else declaration_sql.len;
-    encoder.int(u16, @intCast(sql_len));
-    if (sql_len > 0) {
-        assert(sql_len >= declaration_sql.len);
-        encoder.bytes(declaration_sql);
-        @memset(encoder.buf[encoder.len..][0 .. sql_len - declaration_sql.len], ' ');
-        encoder.len += sql_len - @as(u32, declaration_sql.len);
-    }
-    encoder.int(u8, 1);
-    const text_len = if (shape.text_lens) |lens| lens[index] else shape.text_len;
-    encoder.int(u8, @intFromEnum(protocol.TypeTag.text));
-    encoder.int(u16, @intCast(text_len));
-    encoder.letters(&env.prng, text_len);
-}
-
-/// A valid route result cut at one byte: refused, wherever the cut is
-/// (nothing may follow the keys, so nothing may be missing either).
-fn route_truncate(env: *Env, encoder: *Encoder) RouteRecord {
-    var record = route_build(env, encoder, route_shape_valid(env));
-    assert(record.verdict == .accept);
-    const prng = &env.prng;
-    const edges = [_]u32{
-        2,
-        18,
-        route_body_at,
-        route_body_at + record.body_len,
-        record.key_count_at,
-    };
-    record.len = if (prng.boolean())
-        prng.int_inclusive(u32, record.len - 1)
-    else
-        @min(record.len - 1, edges[prng.index(&edges)] +| prng.int_inclusive(u32, 2) -| 1);
-    record.verdict = .refuse;
-    return record;
-}
-
-fn route_random(env: *Env, encoder: *Encoder) RouteRecord {
-    const prng = &env.prng;
-    const len = switch (prng.int_inclusive(u8, 3)) {
-        0, 1 => prng.int_inclusive(u32, 64),
-        2 => prng.int_inclusive(u32, 1_024),
-        3 => prng.int_inclusive(u32, 140_000),
-        else => unreachable,
-    };
-    prng.fill(encoder.buf[0..len]);
-    // Now and then an operation and a short body the server reads past.
-    if (len >= route_body_at and prng.boolean()) {
-        const operation = route_operations[prng.index(route_operations)];
-        std.mem.writeInt(u16, encoder.buf[0..2], @intFromEnum(operation), .big);
-        std.mem.writeInt(u16, encoder.buf[18..20], prng.int_inclusive(u16, 8), .big);
-    }
-    encoder.len = len;
-    return .{
-        .verdict = .either,
-        .len = len,
-        .operation = 0,
-        .body_len = 0,
-        .query_count = 0,
-        .key_count_at = 0,
-    };
-}
-
-/// A valid route result with one field changed. Refused whatever follows
-/// when the change is to a value the server refuses on sight, or to a
-/// mode or a key count, which the keys must repeat; otherwise the
-/// server's to choose.
-fn route_mutate(env: *Env, encoder: *Encoder) RouteRecord {
-    const prng = &env.prng;
-    var shape = route_shape_valid(env);
-    shape.queries = @max(shape.queries, 1);
-    var record = route_build(env, encoder, shape);
-    assert(record.verdict == .accept);
-    const field = prng.enum_weighted(RouteField, env.weights.route_field);
-    record.verdict = route_field_mutate(env, encoder, &record, field);
-    record.len = encoder.len;
-    return record;
-}
-
-fn route_field_mutate(
-    env: *Env,
-    encoder: *Encoder,
-    record: *RouteRecord,
-    field: RouteField,
-) Verdict {
-    const prng = &env.prng;
-    const buf = encoder.buf;
-    const len = record.len;
-    const query = prng.int_inclusive(u8, record.query_count - 1);
-    switch (field) {
-        .operation => {
-            const value: u16 = switch (prng.int_inclusive(u8, 2)) {
-                0 => prng.int(u16),
-                1 => @intFromEnum(prng.enum_uniform(App.Operation)),
-                2 => @intFromEnum(App.Operation.root),
-                else => unreachable,
-            };
-            std.mem.writeInt(u16, buf[0..2], value, .big);
-            const operation = std.meta.intToEnum(App.Operation, value) catch return .refuse;
-            if (operation == .root) return .refuse;
-            // No request runs a worker's function, nor a cron's
-            // handle.
-            if (operation.is_worker()) return .refuse;
-            if (App.is_cron(operation)) return .refuse;
-            return if (route_operation(value)) .accept else .either;
-        },
-        .body_len => {
-            const actual: u16 = @intCast(record.body_len);
-            const value = value_mutate(prng, actual, u16, len - route_body_at);
-            std.mem.writeInt(u16, buf[18..20], value, .big);
-            if (value == record.body_len) return .accept;
-            if (route_body_at + @as(u32, value) > len) return .refuse;
-            if (value > App.body_max) return .refuse_kept;
-            return .either;
-        },
-        .query_count => {
-            const at = route_body_at + record.body_len;
-            buf[at] = value_mutate(prng, record.query_count, u8, 255);
-            if (buf[at] == record.query_count) return .accept;
-            if (buf[at] > protocol.queries_max) return .refuse;
-            return .either;
-        },
-        .query_mode => {
-            const at = record.query_at[query];
-            const actual = buf[at];
-            buf[at] = value_mutate(prng, actual, u8, 255);
-            return if (buf[at] == actual) .accept else .refuse;
-        },
-        .sql_len => {
-            const at = record.query_at[query] + 1;
-            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
-            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
-            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
-            if (value == actual) return .accept;
-            if (value == 0 or value > protocol.sql_max) return .refuse;
-            return .either;
-        },
-        .param_count => {
-            const at = record.query_at[query] + 1 + 2 + declaration_sql.len;
-            buf[at] = value_mutate(prng, buf[at], u8, 255);
-            return if (buf[at] == 1) .accept else .either;
-        },
-        .param_len => {
-            const at = record.query_at[query] + 1 + 2 + declaration_sql.len + 1 + 1;
-            const actual = std.mem.readInt(u16, buf[at..][0..2], .big);
-            const value = value_mutate(prng, actual, u16, len - @as(u32, @intCast(at)));
-            std.mem.writeInt(u16, buf[at..][0..2], value, .big);
-            return if (value == actual) .accept else .either;
-        },
-        .key_count => {
-            const at = record.key_count_at;
-            buf[at] = value_mutate(prng, record.query_count, u8, 255);
-            return if (buf[at] == record.query_count) .accept else .refuse;
-        },
-        .key_len => {
-            const at = record.key_at[query];
-            buf[at] = value_mutate(prng, buf[at], u8, 255);
-            return if (buf[at] == 1) .accept else .either;
-        },
-        .key_mode => {
-            const at = record.key_at[query] + 2;
-            const actual = buf[at];
-            buf[at] = value_mutate(prng, actual, u8, 255);
-            return if (buf[at] == actual) .accept else .refuse;
-        },
-        .trailing => {
-            const count = prng.range_inclusive(u32, 1, 16);
-            encoder.letters(prng, count);
-            return .refuse;
-        },
+        .stream_engine => return .{ .size = event.len, .event = event.len },
+        .page, .datastar, .stream_datastar => unreachable,
     }
 }

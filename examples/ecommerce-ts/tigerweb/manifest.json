@@ -1,5 +1,6 @@
 {
-  "build_digest": "ddc931f78b8caa7a384f87fee1f2f758",
+  "build_digest": "fa65810654807759a067355b0d209b74",
+  "run": "tigerweb/run",
   "body_max": 8192,
   "annotations": [
     { "phase": "translate", "operation": "add_collection_member", "file": "handlers/add_collection_member.ts", "runtime": "sidecar", "has_body": true, "function": "route", "route_match": { "method": "post", "pattern": "/collections/:id/members" }, "live": false },

@@ -104,18 +104,22 @@ const Fuzzer = enum {
     call_text,
     json_validate,
     client_markup,
+    client_page,
+    json_check,
+    prefetch_params,
     sidecar_answer,
     mutation_turn,
     streams,
     worker_lifecycle,
     files,
+    supervisor,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
     const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
 
     comptime {
         // Two nested loops over every fuzzer, twice.
-        @setEvalBranchQuota(4_000);
+        @setEvalBranchQuota(10_000);
         // Cross-check against fuzzers.zig. Drift in either direction
         // breaks the build instead of silently dropping coverage.
         outer1: for (names_all) |name| {
@@ -175,6 +179,20 @@ const Fuzzer = enum {
         // test of where the build reads a server value against where
         // the browser does.
         .client_markup = 2,
+        // Pages as bytes through the client's build. Here it checks
+        // only that the build returns and reads every file; what a
+        // browser makes of the pages is `zig build test-client`'s
+        // (parse5), a seed a run.
+        .client_page = 1,
+        // A worker's data and a dispatched body checked as JSON against
+        // the standard library's parser: cheap per event, and the one
+        // test of the boundary that keeps a failure operation's body
+        // parseable.
+        .json_check = 1,
+        // Any bytes of body, query and path through the readers a
+        // native prefetch runs before any handler: cheap per event,
+        // and the one test of them against what a client may send.
+        .prefetch_params = 2,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.
@@ -198,6 +216,12 @@ const Fuzzer = enum {
         // randomized test of the file send path and what is pipelined
         // behind it.
         .files = 2,
+        // The sidecar processes' lives against a machine that reuses
+        // pids at once, through the server, its supervisor and the
+        // wiring between them: whether a kill can reach a process
+        // other than the one meant, or a worker's slot be freed while
+        // its process runs. As slow per event as the lifecycle's.
+        .supervisor = 3,
     });
 
     // Fuzzers go through two binaries, both built from fuzz_tests.zig:

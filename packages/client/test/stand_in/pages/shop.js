@@ -18,18 +18,14 @@ export function render(ctx) {
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Shop</title></head>
 <body>
-<script type="kissly">
-  sig message = "";
-  sig resultsFor = "";
-  sig q = "";
-</script>
+<script type=application/json data-k-s=3>[]</script>
 <section id="shop-main" class="v1">
   <h2 id="shop-h">Shop</h2>
   ${inventoryMarkup(ctx.prefetched.inventory, '', 'page')}
   <p id="shop-message"><!--k:3--><!--/k--></p>
 </section>
 <p id="buy-note">none</p>
-<input id="q" data-k-h-input="1" value="" data-k-a-1>
+<input id="q" data-k-h-input="1" value="" data-k-a-1=1 >
 <p id="results-for"><!--k:5--><!--/k--></p>
 <ul id="results"></ul>
 <div id="detail">none</div>
@@ -40,6 +36,17 @@ export function render(ctx) {
 // The filter `replace` answers with a js item that calls the operation
 // again with the filter `a`: the stream is replaced while the engine is
 // still reading the events of the chunk that brought it.
+// A second live operation that draws the element the inventory is inside:
+// two live operations nested (client-travel.md, "Chosen here").
+export function renderShopLive(ctx) {
+  const inventory = ctx.prefetched.inventory
+  return [html(`<section id="shop-main" class="live" data-drawn-by="shop-live" data-version="${inventory.version}">
+  <h2 id="shop-h">Shop live</h2>
+  ${inventoryMarkup(inventory, '', 'shop-live')}
+  <p id="shop-message"><!--k:3--><!--/k--></p>
+</section>`)]
+}
+
 export function renderInventory(ctx) {
   const filter = ctx.prefetched.filter
   const items = [

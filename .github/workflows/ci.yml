@@ -113,6 +113,9 @@ jobs:
       - run: sh zig/download.sh
       - uses: actions/setup-node@v5
         with: { node-version: '${{ matrix.node }}' }
+      # test-client's pages test reads pages with the parse5 this
+      # lockfile pins.
+      - run: npm ci
       - run: ./zig/zig build ci -- clients
 
   # Phase F of docs/plans/benchmark-tracking.md.

@@ -164,6 +164,23 @@ goes too; every worker names the operation a failed run runs
 `decision-worker-api.md`. Detail and what was recovered of the original
 design: `syntax-audit.md`, piece 3, "Workers and crons".
 
+~~**Two gaps PR #19 left in workers.**~~ **Done** (2026-12-23,
+sidecar protocol 21, log format 5; `worker-gaps` design, PR B): a
+failure operation whose request process died under it was not sent
+again, and one that did not commit ended its dispatch dead, so the
+application never learned of the failure; and `operation_failed` did
+not carry what the run named. Now each run's end is in the log (entry
+5); a lost operation is sent again (twice at most); a refused failure
+operation is held until other code pairs or a restart; the failure
+body carries `named`; and nothing worker-related commits without its
+entry. `docs/internal/lifecycles.md`. The third gap (a kill that can
+reach a reused pid) is closed by PR C: the supervisor issues each
+process its id, the server pairs a process only if the kernel puts it
+in that process's group and asks a kill by the id, and only the
+supervisor signals, the group of a child it has not reaped
+(`decision-sidecar-fault-model.md`, "Killing a sidecar: only its parent
+signals it").
+
 ## The plans
 
 1. **Simulation testing** — Phase 1 DONE, Phase 2-3 pending
@@ -453,9 +470,9 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
    Copy via `cp` when >128 connections is needed. Connections would
    hold pool buffer pointers instead of embedded arrays.
 
-16. **Extract admin socket from main.zig** — cleanup (trigger: second admin command)
-   AdminSocket struct + trace toggle logic inline in main.zig.
-   Fine for one command. Extract when a second admin command is added.
+16. **Extract admin socket from main.zig** — DONE (2026-12-23)
+   The second command, `sidecars-restart` (`tiger-web dev`'s reload),
+   came with worker gaps PR D: `src/framework/admin.zig`.
 
 21. **build.zig: extract per-artifact builder functions** — DONE / promoted
    Done as a prerequisite of the per-operation dispatch work
@@ -617,6 +634,118 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
    deleted. Op enums cleaned up across IO, SimIO, TestIO.
 
 ---
+
+## The client's build: found by its second review (2026-12-23)
+
+Fixed in that round: `src/client_build_review_test.zig`. Left:
+
+- **What the import closure leaves** (`src/client_closure.zig`; the
+  build now reads every file the handlers import by a relative path,
+  in or out of the handlers' directory, and the copy that runs holds
+  those files and no other code):
+  - `tiger-web dev` watches the handlers' directory only: a change to
+    a helper outside it (`lib/layout.ts`) is built at the next change
+    inside it. Wanted: the watcher given the closure's directories.
+  - A file that is not code and is outside the handlers' directory is
+    not in the copy: a helper in `lib/` that reads `lib/mail.txt` by a
+    path relative to itself does not find it. Such a file belongs in
+    the handlers' directory, which is copied whole apart from code the
+    build did not read.
+  - A `tsconfig.json` that extends a package's (`@tsconfig/node22`) is
+    not followed into the package: its `paths` would name the
+    package's files. A link in the project that leads to code outside
+    it is followed as the file system follows it.
+  - `.tsx` and `.jsx` are refused by name (`client_import_no_grammar`):
+    the grammar exists and is not linked, and markup in JSX is not
+    what the build reads.
+- **The URL a hole writes is the developer's to check.** The guide for
+  the client (step 6) must say that a hole in `href`, `src` or `action`
+  takes any URL scheme through `esc`; whether `esc`'s URL places should
+  refuse a `javascript:` scheme is an open question for the owner.
+- **The pages test's parser is parse5, not a browser, and CFO does
+  not run it.** `client_page_fuzz.zig` writes pages as bytes and
+  `packages/client/test/pages_test.js` has parse5 read every page the
+  build accepted (`zig build test-client`, one random seed a run: no
+  visitor's attribute on an element, no marker the build did not
+  write, none it wrote read as text). parse5 implements the standard's
+  tree builder; a browser that differs from the standard is not seen.
+  CFO runs the fuzzer without the test (it has no node), so only the
+  gates' and CI's seeds are read by parse5. Wanted: the test in CFO's
+  loop, and a slower run in Chromium.
+- **A tag the browser drops takes its handler or binding with it,
+  silently.** A start tag the tree builder ignores where it stands (a
+  `<caption>`, `<tr>` or `<td>` outside a table, a `<head>`, `<body>`
+  or `<frameset>` in the body) is not in the page, and neither is the
+  `on<event>` or bound attribute written on it: nothing runs and
+  nothing is reported. The pages test counts
+  these (about one accepted page in a hundred of its pages) and does
+  not fail on them: nothing of a visitor's takes the marker's place.
+  The build cannot know: it reads one literal, and whether a `<tr>` is
+  in a table is said by another. Wanted, to be decided: in development
+  the engine told how many markers the page was sent with (a count the
+  render would have to carry), or the build refusing a handler on a
+  table part whose table is not in the same literal (which refuses rows
+  written in a function of their own, the common way to write them).
+- **The markers are not authenticated.** Markup that reaches a page
+  with `data-k-` attributes or `<!--k:N-->` comments kept (a
+  sanitiser that keeps `data-` attributes, text written without the
+  encoder) fires the page's own compiled handlers and texts, never
+  other code. Said in `client-light-state.md`, "Left to the developer";
+  the guide for the client must say it when it is written. Wanted, to
+  be costed: a per-build or per-answer token in the markers.
+- **The scanner still reads TypeScript by hand, in two places.** The
+  client's build reads a handler file from tree-sitter's tree
+  (`client_literals.zig`): what is a string, a template, a hole, a
+  regular expression or a comment is the grammar's word. The scanner's
+  checks of a handler's body do not. `annotation_body_checks.zig`
+  (`CodeTokenIterator`, `skip_string_literal`, `function_body`) and,
+  over it, `annotation_sql.zig` (`CallIterator`, `call_open`,
+  `argument_read`, `literal_read`, `space_skip`) walk the bytes of a
+  body, for Zig and TypeScript alike, telling code from strings and
+  comments themselves (`annotation_handle_checks.zig` has a third such
+  reader, with its own guess at where a regular expression begins).
+  The first two know no regular expression: one that holds
+  a quote, a backtick or `//` (`/"/.test(v)`) is read as the start of
+  a string or a comment, and the code after it on that line, or to the
+  next such character, is not seen. Their headers say so and say each
+  check errs towards refusing; that is argued per check, not built in.
+  What they decide: which calls run SQL and with what literal
+  (`calls_check`, the read and write sets), a worker's outcomes and
+  uses, `async`, the nondeterminism globals, what a sidecar's
+  `prefetch` declares. The two readers agree on a literal's value
+  (both decode with `part_decode`) and can disagree on where one is:
+  `client_literals.zig` marks a literal as SQL (`Literal.sql`) from the
+  tree's `db.query(...)` call, the scanner checks the SQL it found by
+  bytes. Wanted: for a sidecar file the scanner takes the function
+  bodies, the calls and their argument literals from the same tree
+  (the tree is already parsed once a build, per file), and the byte
+  reader stays for Zig handlers only, where `std.zig.Ast` is the
+  primitive. Not small: every body check and its tests name byte
+  offsets of tokens.
+- **tree-sitter-typescript reads `f<T>`x`` as two comparisons**, not as
+  a tag function given a type: such a template is read as an untagged
+  one (checked as markup and rewritten, where a tagged one is left
+  alone). No project file writes it today.
+
+- **Markers, left by the third round** (2026-12-23):
+  - A handler in a `<template>`'s content is not refused by the build
+    (a `{{ }}` there is): the engine listens to nothing in a template,
+    and development reports the marker as missing when the template
+    arrives in an answer.
+  - An attribute written plainly in one hole of a tag and bound in
+    another (`<p ${a ? ` title="x"` : ``} ${b ? ` title="{{n}}"` :
+    ``}>`) is not seen as twice: the browser keeps the plain one and
+    the engine then writes the bound value over it.
+  - The page a navigation loads is not counted for missing markers
+    (the engine has its tree, never its text); answers are.
+  - A signal's literal first value is still JSON only
+    (`client_sig_not_json`). The engine no longer reads it (the build
+    copies it into the table), so `'x'`, `.5` or `0x10` could be let
+    through as JavaScript; left as it was because the same value in a
+    template literal has a second layer of escapes the build would
+    have to decode exactly.
+  - A `sig` after the script's code is still refused
+    (`client_sig_not_first`), though no reader needs the order now.
 
 ## Review of the month's decisions (2026-12-11)
 
@@ -841,8 +970,11 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   (the recovery fuzzer drives the log and storage, not the server); a
   server simulation that steps the wall clock (`TimeSim` can; only
   `time.zig`'s own tests do).
-- [ ] **Kill by `pidfd`**, closing the window in which a pid is reused
-  between the server recording a kill and carrying it out.
+- [x] **Kill by `pidfd`**, closing the window in which a pid is reused
+  between the server recording a kill and carrying it out. Not by
+  pidfd (Linux 6.5 and 6.9 for a socket's and a group's; macOS has
+  none): no pid is a kill target any more, and only the supervisor
+  signals its unreaped child's group (worker gap 3, PR C).
 - [ ] **Rebuild time** (the chat): 16 s for a rebuild of a project's
   server is long for a web framework's loop.
 - [ ] **What nothing closes today** (measured 2026-12-11,
@@ -875,6 +1007,46 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   promise is now refused.
 - **A session table now** (the chat). Not for the MVP: live streams
   are in the one process's memory, so a sign-out closes them directly.
+
+## The server's engine answers: structural work left (2026-12-23)
+
+Left out of the structural round on the server's answers (one admission
+of a request, one parsed request, a stream decided then carried out).
+Each is the same kind of change: a rule written once where it is now
+written twice. What each would delete is said with it.
+
+- **The streams' rules as a table in the vectors.** What ends a stream,
+  what replaces one, when a refused one is told to ask again and with
+  what wait are written in `live.zig`, again in the engine
+  (`packages/client/src`) and a third time in the stand-in server the
+  browser checks run against. One table in `packages/vectors/`, written
+  by `live.zig` under `TIGER_WEB_VECTORS_WRITE` (`framework/vectors.zig`)
+  and read by the engine's tests and the stand-in. It would delete: the
+  stand-in's own copy of the rules (`stand_in/server.js`: its `retry`
+  values, its replace and end cases) and the constants the engine's
+  tests restate.
+
+- **A dozen of the engine's browser checks against the real server.**
+  `test-client` runs the engine against the stand-in; `test-project`
+  runs the real server with no browser. The checks that are about the
+  wire (a stream opened, replaced, refused and reopened; a call's
+  notice; a build out of date; a poll over HTTP/1.0) run in
+  `test-project` against the example's server. It would delete: the
+  stand-in's answers for those cases, and with them the question of
+  whether the stand-in still answers as the server does (it has
+  drifted once: `eventSizeMax`, now asserted against the vectors).
+
+- **A stream takes its entry only when its first page is sent.** A
+  stream's request holds its place from its decision
+  (`Streams.open_decide`, `open_commit`) through its first render; a
+  render that fails gives the place back. If the entry were made when
+  the first event is written, a request that never renders would never
+  have held a place. It would delete: the place's state between the
+  decision and the first event (`pending` and its end-before-first-event
+  cases in `live.zig` and `server_stream_renders.zig`), the answer
+  fuzzer's `replaced_early` and `stream_ended` request fields, and the
+  per-visitor count of streams still opening
+  (`live_streams_per_visitor_open_max`).
 
 ## Found while fixing the example's bugs (2026-12-11)
 
@@ -940,6 +1112,27 @@ Seen on the way and left open:
   `--failures-inputs`: its CALL and RESULT are in the workers' shared
   memory, not a slot's. Starts with replay of workers, which the
   decision refuses.
+
+## The browser engine (packages/client): left by its tenth review (2026-12-23)
+
+- **Trusted Types.** The engine has no policy. It makes markup from
+  text in three places: `DOMParser.parseFromString` (a whole
+  document), `template.innerHTML` (an answer's elements), both in
+  `src/engine.js`'s `markupParse`, and the swap's own
+  `innerHTML` (`src/vendor/morph.js`, `dom.innerHTMLSet`; line 516
+  when the review read it). On a page whose policy says
+  `require-trusted-types-for 'script'` each of them throws, so no
+  answer's markup can be applied there today: the call still settles
+  and the failure is logged (`browser_test.js`, section M). Owed: one
+  named policy the engine creates, and `trusted-types <name>` in the
+  policy the server sends.
+- **For the guide (client-travel.md, step 6), one sentence:** rows of
+  a list with no ids are matched by their place, so a row added above
+  moves what a person typed in a row's field to the row now in that
+  place; give each row an id.
+- **Not redone after the engine's changes:** the measurements of
+  `deployment_measure.js` (tabs, proxies) and the WebKitGTK run by
+  hand.
 
 ## After the per-project compile (2026-12-05)
 
@@ -1395,7 +1588,9 @@ An item ticked off was fixed after; how is said at its end.
   under `dev`; no worker is sent while a kill is not yet done
   (`decision-sidecar-fault-model.md`, "Killing a sidecar the server
   gave up on"). Held by `sim_sidecar_lifecycle.zig` and by two
-  `test-project` tests with a handler in `for (;;) {}`.
+  `test-project` tests with a handler in `for (;;) {}`. Since
+  2026-12-23 by the id the supervisor started the process with, not a
+  pid ("Killing a sidecar: only its parent signals it").
 - [ ] **The request that timed out is told "try again", like the ones
   queued behind it on the same sidecar** (read, 2026-12-10). Every
   request waiting on a sidecar that is given up on gets the failure

@@ -6,6 +6,23 @@
 //! `annotation_sql.zig`'s (`part_decode`), so a page and a query are
 //! decoded alike.
 //!
+//! Where a literal begins and ends, what is a hole of a template, what
+//! is a regular expression or a comment and so holds no literal: none
+//! of that is decided here. The file is parsed by the language's own
+//! grammar (tree-sitter's TypeScript for a `.ts` file, its JavaScript
+//! for a `.js` one, pinned by hash in `build.zig.zon`), and the
+//! literals are the tree's `string` and `template_string` nodes, the
+//! holes its `template_substitution` nodes. A file whose tree has an
+//! error or a missing node is not read at all (`Failure.syntax`, at
+//! the node): a reading that guessed its way past the error is how a
+//! page went unseen. What the build needs of the code around a literal
+//! is read off the same tree, never off the bytes beside it: the call
+//! it is an argument of (`js`, `signals`, a call that runs SQL, a tag
+//! function), the comparison or `case` it stands in (`lone`), the
+//! import it names (`specifier`), what a hole's expression is
+//! (`Hole.choice`, `Hole.value`), the keys of the object given to
+//! `js` and `signals` (`Call.object`).
+//!
 //! Per literal: its value, with each `${...}` a placeholder the markup
 //! reader treats as opaque (`Hole`); the offset in the file of every
 //! byte of it, and of its closing delimiter; its holes' expressions;
@@ -16,32 +33,41 @@
 //! break that adds nothing to the value (`line_break`), so that a
 //! rewrite keeps every line where it was.
 //!
-//! The file is read as code, its comments, strings, templates and
-//! regular expressions skipped as the language skips them. A regular
-//! expression is told from a division by what comes before the `/`,
-//! as tokenizers of the language without a parser do: after a name
-//! (not a keyword that ends no expression), a number, a literal, `)`
-//! or `]` it divides; anywhere else it begins a regular expression.
-//! Type annotations are code to this reader: a string in a type is a
-//! literal, which holds no markup.
+//! A string in a type (`type A = "<p>"`) is a literal to this reader,
+//! and a template in one a template: neither reaches a page, and
+//! reading them costs nothing.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 const sql = @import("annotation_sql.zig");
 const diagnostic = @import("build_diagnostic.zig");
+const ts = @import("tree_sitter.zig");
 const Span = diagnostic.Span;
 
 /// The most templates open inside one another's holes: a page, a list
 /// in it, an item of the list, an attribute of an item, with room to
 /// spare. A file nested deeper is refused (`Failure.nesting`), never
-/// read wrong. Bounds the reader's recursion.
+/// read wrong. Bounds the recursion of the passes that follow a
+/// literal into its holes.
 pub const nesting_max = 16;
 
 /// A line break in the file that adds nothing to the value of a string
 /// or a template: a backslash before it. What a rewrite pads with to
 /// keep the lines of a span it replaced.
 pub const line_break = "\\\n";
+
+/// The grammar a file is parsed by.
+pub const Language = enum {
+    typescript,
+    javascript,
+
+    /// By the file's extension: the sidecar adapter's (`.ts`, `.js`).
+    pub fn of_path(path: []const u8) Language {
+        if (std.mem.endsWith(u8, path, ".js")) return .javascript;
+        return .typescript;
+    }
+};
 
 /// A hole: a `${...}` of a template. Its placeholder in the value is
 /// `name`, at `start..end`; its expression is `expression` in the file.
@@ -50,6 +76,22 @@ pub const Hole = struct {
     end: u32,
     expression: Span,
     name: []const u8,
+    /// The expression only chooses between literals: `c ? `a` : `b``
+    /// (each side a string or a template that is not tagged), or
+    /// `c && `a``, in brackets or not.
+    choice: bool = false,
+    /// What the expression has to do with `value`, the encoder for a
+    /// script.
+    value: Value = .none,
+
+    pub const Value = enum {
+        /// No call of `value` outside a template nested in it.
+        none,
+        /// A call of `value` somewhere in it.
+        call,
+        /// The whole of it is `value(<one argument>)`.
+        one,
+    };
 };
 
 pub const Parent = struct { literal: u32, hole: u32 };
@@ -66,17 +108,32 @@ pub const Literal = struct {
     /// The closing delimiter's offset.
     end_offset: u32,
     holes: []const Hole,
+    /// A template after a tag function other than `String.raw`: the
+    /// function is given the parts and returns what it likes, so the
+    /// pieces in it are not compiled and it is not rewritten.
     tagged: bool,
+    /// A `String.raw` template: its value is the text as written, a
+    /// backslash a backslash (`text` is that text). A rewrite cannot pad
+    /// it with `line_break`, which would be part of the value.
+    raw: bool = false,
     /// The first argument of `js(code, values)`.
     js_code: bool,
-    /// In the arguments of `db.query`, `db.queryAll`, `db.execute` or
-    /// `ctx.write`: SQL or the values bound to it, never markup. The
-    /// calls are `annotation_sql.zig`'s (`call_open`), read here as the
-    /// literals are: a member call of the name `db` or `ctx`, up to the
-    /// `)` that closes it. Set by `code` once the literal is read; a
-    /// literal in a hole of one is SQL too, which the markup pass
-    /// follows from the parent.
+    /// In a call of `db.query`, `db.queryAll`, `db.execute` or
+    /// `ctx.write` (`annotation_sql.zig`'s calls): SQL or the values
+    /// bound to it, never markup. A literal in a hole of one is SQL
+    /// too, which the markup pass follows from the parent.
     sql: bool = false,
+    /// The code around it shows it never reaches a page: an operand of
+    /// `===`, `!==`, `==` or `!=`, a `case` label, or the first
+    /// argument of a string method that only reads it (`s.split("<")`,
+    /// `methods_reading`). Anything else may be glued into a page: with
+    /// `+`, in an array that is joined, by a function it is given to or
+    /// returned from, through a name it is kept in.
+    lone: bool = false,
+    /// What a module is loaded by when the file runs: the source of an
+    /// `import` or an `export ... from` (not of an `import type` or an
+    /// `export type`), or the argument of `import(` or `require(`.
+    specifier: bool = false,
     parent: ?Parent,
 
     /// The offset in the file of the value's byte at `index`, or of the
@@ -91,8 +148,12 @@ pub const Failure = struct {
     reason: enum {
         /// Templates nested past `nesting_max`.
         nesting,
-        /// A literal that does not end, or an escape the language
-        /// refuses: the file does not load, and its compiler says so.
+        /// The file's tree has an error or a missing node, at `offset`:
+        /// it does not parse, or it is written in syntax the pinned
+        /// grammar does not know.
+        syntax,
+        /// A literal with an escape the language refuses, or one the
+        /// tree and the decoder end differently.
         unreadable,
     },
     offset: u32,
@@ -108,80 +169,165 @@ pub const Call = struct {
     /// Its first argument, when that is a literal: an index into
     /// `Literals.items`.
     literal: ?u32,
+    /// The object the call is given: the second argument of `js`, the
+    /// first of `signals`.
+    object: Object,
 };
 
 pub const CallName = enum { js, signals };
 
+pub const Object = union(enum) {
+    /// `js(code)`: no values.
+    none,
+    /// An object written in place: each member a name, a string, `name:
+    /// value` or a shorthand.
+    keys: []const Key,
+    /// Anything else there: a name, a call, an object with a spread, a
+    /// computed key or a method; or more arguments than the function
+    /// takes.
+    other,
+};
+
+pub const Key = struct { name: []const u8, span: Span, bare: bool };
+
+/// An import the file names: the string of an `import`, an `export
+/// ... from`, an `import()` or a `require()`, never of an `import
+/// type`.
+pub const Import = struct {
+    /// The specifier, or the call's arguments when they are not one
+    /// plain string.
+    span: Span,
+    /// The specifier's text. Null: the file is given by something the
+    /// build cannot read (a name, a template with a hole, a sum).
+    text: ?[]const u8,
+};
+
 pub const Literals = struct {
     items: []const Literal,
     calls: []const Call,
-    /// Where the reading stopped, when it did: the literals before it
-    /// are read, none after.
+    /// In no order.
+    imports: []const Import = &.{},
+    /// Why the file was not read, when it was not: `items` and `calls`
+    /// are then empty.
     failure: ?Failure,
+};
+
+/// The string methods whose first argument is only read: one there is
+/// data the method searches or splits by, never part of a page.
+const methods_reading = [_][]const u8{
+    "split", "startsWith", "endsWith", "includes", "indexOf",    "lastIndexOf",
+    "match", "matchAll",   "search",   "replace",  "replaceAll",
 };
 
 /// Every string and template literal of `content`, in the order they
 /// begin. Allocates in `arena`, which owns the result.
-pub fn read(arena: std.mem.Allocator, content: []const u8, line_comment: []const u8) !Literals {
-    assert(line_comment.len > 0);
+pub fn read(arena: std.mem.Allocator, content: []const u8, language: Language) !Literals {
     assert(content.len < std.math.maxInt(u32));
-    var reader: Reader = .{ .arena = arena, .content = content, .line_comment = line_comment };
-    if (reader.code(0, null, 0)) |stop| {
-        assert(stop == null);
-    } else |err| switch (err) {
-        error.Stop => assert(reader.failure != null),
+    const tree = ts.parse(switch (language) {
+        .typescript => ts.typescript(),
+        .javascript => ts.javascript(),
+    }, content) orelse return error.OutOfMemory;
+    defer tree.deinit();
+
+    const failed: Literals = .{ .items = &.{}, .calls = &.{}, .failure = null };
+    if (error_first(tree.root())) |offset| {
+        var result = failed;
+        result.failure = .{ .reason = .syntax, .offset = offset };
+        return result;
+    }
+    var reader: Reader = .{
+        .arena = arena,
+        .content = content,
+        .scratch_bytes = try arena.alloc(u8, content.len),
+        .scratch_offsets = try arena.alloc(u32, content.len),
+    };
+    reader.walk(tree.root()) catch |err| switch (err) {
+        error.Stop => {
+            var result = failed;
+            result.failure = reader.failure.?;
+            return result;
+        },
         error.OutOfMemory => return error.OutOfMemory,
-    }
-    // A template whose reading stopped holds no value: those before it
-    // are whole.
-    var whole = reader.literals.items.len;
-    for (reader.literals.items, 0..) |literal, index| {
-        if (literal.text.len == 0 and literal.span.end == 0) {
-            whole = index;
-            break;
-        }
-    }
-    const items = reader.literals.items[0..whole];
-    // The calls read before the reading stopped, whose literal is whole.
-    const stopped: u32 = if (reader.failure) |failure| failure.offset else std.math.maxInt(u32);
-    var calls_whole: usize = 0;
-    for (reader.calls.items) |call| {
-        if (call.open >= stopped) break;
-        if (call.literal) |literal| {
-            if (literal >= whole) break;
-        }
-        calls_whole += 1;
+    };
+    assert(reader.frames.items.len == 0);
+    for (reader.literals.items) |literal| {
+        if (!literal.specifier) continue;
+        const plain = literal.holes.len == 0 and literal.parent == null;
+        try reader.imports.append(arena, .{
+            .span = literal.span,
+            .text = if (plain) literal.text else null,
+        });
     }
     return .{
-        .items = items,
-        .calls = reader.calls.items[0..calls_whole],
-        .failure = reader.failure,
+        .items = reader.literals.items,
+        .calls = reader.calls.items,
+        .imports = reader.imports.items,
+        .failure = null,
     };
 }
 
-const keywords_before_expression = [_][]const u8{
-    "return", "typeof", "case",  "else",  "in", "of",         "new",     "delete",
-    "void",   "throw",  "yield", "await", "do", "instanceof", "extends",
+/// Where the first error or missing node of the tree under `root`
+/// begins; null when the tree has none.
+fn error_first(root: ts.Node) ?u32 {
+    if (!root.has_error()) return null;
+    var node = root;
+    // Down to the first node that is itself the error: a node "has an
+    // error" when it or one under it is one.
+    descend: while (true) {
+        if (node.is_error() or node.missing()) return node.start();
+        for (0..node.child_count()) |index| {
+            const child = node.child(@intCast(index));
+            if (child.has_error() or child.missing()) {
+                node = child;
+                continue :descend;
+            }
+        }
+        return node.start();
+    }
+}
+
+/// What the walk is inside of, innermost last. A frame is left when the
+/// walk leaves the node it was entered at (`depth`).
+const Frame = struct {
+    depth: u32,
+    what: union(enum) {
+        template: Template,
+        /// A hole of the template in the frame below.
+        hole: Parent,
+        /// A call that runs SQL.
+        sql,
+    },
 };
 
-/// What the code before a `/` or a backtick was: after a value (a
-/// name, a number, a literal, `)` or `]`) a `/` divides and a backtick
-/// begins a tagged template.
-const Previous = enum { start, operator, value, keyword };
+const Template = struct {
+    slot: u32,
+    /// The template's node ends at `end`; its value is decoded up to
+    /// `pos` so far.
+    end: u32,
+    pos: u32,
+    text: std.ArrayListUnmanaged(u8) = .{},
+    offsets: std.ArrayListUnmanaged(u32) = .{},
+    holes: std.ArrayListUnmanaged(Hole) = .{},
+};
 
 const Reader = struct {
     arena: std.mem.Allocator,
     content: []const u8,
-    line_comment: []const u8,
     /// In the order they begin: a template takes its place when it
-    /// begins (`text` empty and `span.end` 0 until it ends), before the
-    /// literals in its holes.
+    /// begins, before the literals in its holes, and its value when it
+    /// ends.
     literals: std.ArrayListUnmanaged(Literal) = .{},
-    failure: ?Failure = null,
     calls: std.ArrayListUnmanaged(Call) = .{},
+    imports: std.ArrayListUnmanaged(Import) = .{},
+    frames: std.ArrayListUnmanaged(Frame) = .{},
+    failure: ?Failure = null,
     holes_named: u32 = 0,
-    scratch_bytes: []u8 = &.{},
-    scratch_offsets: []u32 = &.{},
+    templates_open: u32 = 0,
+    /// A part is decoded here before it is copied out: its value is
+    /// never longer than the file (an escape decodes to no more bytes
+    /// than it is).
+    scratch_bytes: []u8,
+    scratch_offsets: []u32,
 
     const Error = error{ Stop, OutOfMemory };
 
@@ -190,332 +336,569 @@ const Reader = struct {
         return error.Stop;
     }
 
-    /// Code from `from`: to the end of the file (null), or, in a hole
-    /// (`parent`), to the `}` that closes it, whose offset it returns.
-    fn code(reader: *Reader, from: usize, parent: ?Parent, depth: u32) Error!?usize {
-        const content = reader.content;
-        var pos = from;
-        var braces: u32 = 0;
-        var previous: Previous = .start;
-        // The last name, and whether a `.` came before it.
-        var name: ?Span = null;
-        var name_member = false;
-        var dot = false;
-        // Just past `js(` or `signals(`: the call the next literal is
-        // the first argument of.
-        var call_open: ?u32 = null;
-        // The name before the last `.` (`db` of `db.query`), and the
-        // object of the last name when it is a member's.
-        var member_object: ?Span = null;
-        var object: ?Span = null;
-        // `(` and `[` open; and, inside the arguments of a call that
-        // runs SQL, how many were open at their start.
-        var brackets: u32 = 0;
-        var sql_depth: ?u32 = null;
-        while (pos < content.len) {
-            const char = content[pos];
-            const rest = content[pos..];
-            if (std.ascii.isWhitespace(char)) {
-                pos += 1;
+    /// Every node under `root`, parents before children, in the file's
+    /// order. A loop and not a recursion: a tree is as deep as the code
+    /// (`a + b + c + ...` is one level a term).
+    fn walk(reader: *Reader, root: ts.Node) Error!void {
+        var cursor = ts.Cursor.init(root);
+        defer cursor.deinit();
+
+        var depth: u32 = 0;
+        while (true) {
+            try reader.enter(cursor.current(), depth);
+            if (cursor.child_first()) {
+                depth += 1;
                 continue;
             }
-            if (std.mem.startsWith(u8, rest, reader.line_comment)) {
-                pos = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
-                continue;
+            while (true) {
+                try reader.leave(depth);
+                if (cursor.sibling_next()) break;
+                if (!cursor.parent()) return;
+                depth -= 1;
             }
-            if (std.mem.startsWith(u8, rest, "/*")) {
-                const close = std.mem.indexOfPos(u8, content, pos + 2, "*/") orelse
-                    return reader.stop(.unreadable, pos);
-                pos = close + 2;
-                continue;
-            }
-            const call = call_open;
-            call_open = null;
-            if (call) |index| {
-                const literal: u32 = @intCast(reader.literals.items.len);
-                if (char == '"' or char == '\'' or char == '`') {
-                    reader.calls.items[index].literal = literal;
-                }
-            }
-            const js_code = call != null and reader.calls.items[call.?].name == .js and
-                (char == '"' or char == '\'' or char == '`');
-            if (char == '"' or char == '\'') {
-                const index = reader.literals.items.len;
-                pos = try reader.string(pos, parent, js_code);
-                reader.literals.items[index].sql = sql_depth != null;
-                previous = .value;
-                dot = false;
-                continue;
-            }
-            if (char == '`') {
-                const tagged = previous == .value;
-                const index = reader.literals.items.len;
-                pos = try reader.template(pos, parent, depth, tagged, js_code);
-                reader.literals.items[index].sql = sql_depth != null;
-                previous = .value;
-                dot = false;
-                continue;
-            }
-            if (char == '/' and previous != .value) {
-                pos = try reader.regular_expression(pos);
-                previous = .value;
-                dot = false;
-                continue;
-            }
-            if (identifier_char(char)) {
-                const start = pos;
-                while (pos < content.len and identifier_char(content[pos])) pos += 1;
-                const text = content[start..pos];
-                previous = if (!std.ascii.isDigit(char) and keyword(text)) .keyword else .value;
-                name = .{ .start = @intCast(start), .end = @intCast(pos) };
-                name_member = dot;
-                object = if (dot) member_object else null;
-                dot = false;
-                continue;
-            }
-            // After a value, `!` is TypeScript's non-null assertion
-            // (`total!`) and `++`/`--` the postfix update (`i++`): what
-            // follows is still after a value, so a `/` there divides. A
-            // `!=` goes on to its `=`, an operator. Before an operand
-            // `++` is never followed by a `/` in code that parses.
-            if (previous == .value) {
-                const postfix: usize = if (char == '!')
-                    1
-                else if (std.mem.startsWith(u8, rest, "++") or std.mem.startsWith(u8, rest, "--"))
-                    2
-                else
-                    0;
-                if (postfix > 0) {
-                    dot = false;
-                    pos += postfix;
-                    continue;
-                }
-            }
-            switch (char) {
-                '{' => braces += 1,
-                '}' => {
-                    if (braces > 0) {
-                        braces -= 1;
-                    } else if (parent != null) {
-                        return pos;
-                    }
-                },
-                '(' => {
-                    call_open = try reader.call_add(previous, name, name_member, pos);
-                    brackets += 1;
-                    const runs_sql = previous == .value and name_member and
-                        name.?.end == pos_before_space(content, pos) and
-                        sql_call(content, object, name.?);
-                    if (runs_sql and sql_depth == null) sql_depth = brackets;
-                },
-                '[' => brackets += 1,
-                ')', ']' => {
-                    brackets -|= 1;
-                    if (sql_depth) |at| {
-                        if (brackets < at) sql_depth = null;
-                    }
-                },
-                else => {},
-            }
-            member_object = if (char == '.' and previous == .value) name else null;
-            previous = if (char == ')' or char == ']') .value else .operator;
-            dot = char == '.';
-            pos += 1;
         }
-        if (parent != null) return reader.stop(.unreadable, from);
-        return null;
     }
 
-    /// The scratch a part is decoded into before it is copied out: a
-    /// part's value is never longer than the rest of the file it is
-    /// read from (an escape decodes to no more bytes than it is), so
-    /// one buffer the file's size serves every part. Parts of nested
-    /// templates are copied out before their holes are read.
-    fn scratch(reader: *Reader) Error!void {
-        if (reader.scratch_bytes.len > 0) return;
-        reader.scratch_bytes = try reader.arena.alloc(u8, reader.content.len);
-        reader.scratch_offsets = try reader.arena.alloc(u32, reader.content.len);
+    fn enter(reader: *Reader, node: ts.Node, depth: u32) Error!void {
+        // A word of the language is a node of its own kind, and the
+        // type `string` is one: not the literal's.
+        if (!node.named()) return;
+        const kind = node.kind();
+        if (std.mem.eql(u8, kind, "string")) return reader.string(node);
+        if (std.mem.eql(u8, kind, "template_string") or
+            std.mem.eql(u8, kind, "template_literal_type"))
+        {
+            return reader.template_open(node, depth);
+        }
+        if (std.mem.eql(u8, kind, "template_substitution") or
+            std.mem.eql(u8, kind, "template_type"))
+        {
+            return reader.hole_open(node, depth);
+        }
+        if (std.mem.eql(u8, kind, "call_expression")) return reader.call(node, depth);
     }
 
-    /// A literal as the markup reader takes it (`normalise`); the code
-    /// of `js` as the program has it, which is the table's key.
+    fn leave(reader: *Reader, depth: u32) Error!void {
+        while (reader.frames.items.len > 0) {
+            const frame = &reader.frames.items[reader.frames.items.len - 1];
+            assert(frame.depth <= depth);
+            if (frame.depth != depth) return;
+            switch (frame.what) {
+                .template => |*template| try reader.template_close(template),
+                .hole, .sql => {},
+            }
+            _ = reader.frames.pop();
+        }
+    }
+
+    /// The hole a literal that begins now is in, and whether it is in
+    /// the arguments of a call that runs SQL (a hole of a template
+    /// there begins code again).
+    fn place(reader: *const Reader) struct { parent: ?Parent, sql: bool } {
+        var index = reader.frames.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (reader.frames.items[index].what) {
+                .template => {},
+                .hole => |parent| return .{ .parent = parent, .sql = false },
+                .sql => {
+                    const parent = while (index > 0) {
+                        index -= 1;
+                        switch (reader.frames.items[index].what) {
+                            .hole => |parent| break parent,
+                            .template, .sql => {},
+                        }
+                    } else null;
+                    return .{ .parent = parent, .sql = true };
+                },
+            }
+        }
+        return .{ .parent = null, .sql = false };
+    }
+
+    /// A literal as the markup reader takes it (`normalise_line_breaks`);
+    /// the code of `js` as the program has it, which is the table's key.
     fn normalise(reader: *Reader, literal: Literal) Error!Literal {
         if (literal.js_code) return literal;
         return normalise_line_breaks(reader.arena, literal);
     }
 
-    /// A `(` after the name `js` or `signals`, not a member's: the call
-    /// is recorded, and its index returned.
-    fn call_add(
-        reader: *Reader,
-        previous: Previous,
-        name: ?Span,
-        name_member: bool,
-        pos: usize,
-    ) Error!?u32 {
-        if (previous != .value or name_member) return null;
-        const callee = name orelse return null;
-        if (callee.end != pos_before_space(reader.content, pos)) return null;
-        const call_name: CallName = if (std.mem.eql(u8, callee.text(reader.content), "js"))
-            .js
-        else if (std.mem.eql(u8, callee.text(reader.content), "signals"))
-            .signals
-        else
-            return null;
-        try reader.calls.append(reader.arena, .{
-            .name = call_name,
-            .open = @intCast(pos),
-            .literal = null,
-        });
-        return @intCast(reader.calls.items.len - 1);
+    /// The call whose first argument the node is, when it is one of
+    /// `js` or `signals`: the last call recorded, since a call is
+    /// entered before its arguments and nothing is between them.
+    fn call_of(reader: *const Reader, node: ts.Node) ?u32 {
+        if (reader.calls.items.len == 0) return null;
+        const arguments = node.parent() orelse return null;
+        if (!std.mem.eql(u8, arguments.kind(), "arguments")) return null;
+        const index: u32 = @intCast(reader.calls.items.len - 1);
+        if (reader.calls.items[index].open != arguments.start()) return null;
+        const first = argument(arguments, 0) orelse return null;
+        if (first.start() != node.start()) return null;
+        return index;
     }
 
-    fn string(reader: *Reader, start: usize, parent: ?Parent, js_code: bool) Error!usize {
+    fn string(reader: *Reader, node: ts.Node) Error!void {
         const content = reader.content;
+        const start = node.start();
+        const end = node.end();
+        assert(end - start >= 2);
         const quote = content[start];
-        try reader.scratch();
+        assert(quote == '"' or quote == '\'');
         const part = sql.part_decode(
             content,
             start + 1,
-            content.len,
+            end,
             quote,
             reader.scratch_bytes,
             reader.scratch_offsets,
         ) catch return reader.stop(.unreadable, start);
-        assert(!part.substitution);
-        const end = part.stop + 1;
-        const literal = try reader.normalise(.{
-            .span = .{ .start = @intCast(start), .end = @intCast(end) },
+        if (part.substitution or part.stop != end - 1) return reader.stop(.unreadable, start);
+        const index: u32 = @intCast(reader.literals.items.len);
+        const call_index = reader.call_of(node);
+        if (call_index) |at| reader.calls.items[at].literal = index;
+        const at = reader.place();
+        const around = Around.of(node, content);
+        try reader.literals.append(reader.arena, try reader.normalise(.{
+            .span = .{ .start = start, .end = end },
             .template = false,
             .text = try reader.arena.dupe(u8, reader.scratch_bytes[0..part.len]),
             .offsets = try reader.arena.dupe(u32, reader.scratch_offsets[0..part.len]),
-            .end_offset = @intCast(part.stop),
+            .end_offset = end - 1,
             .holes = &.{},
             .tagged = false,
-            .js_code = js_code,
-            .parent = parent,
-        });
-        try reader.literals.append(reader.arena, literal);
-        return end;
+            .js_code = call_index != null and reader.calls.items[call_index.?].name == .js,
+            .sql = at.sql,
+            .lone = around.lone,
+            .specifier = around.specifier,
+            .parent = at.parent,
+        }));
     }
 
-    fn template(
-        reader: *Reader,
-        start: usize,
-        parent: ?Parent,
-        depth: u32,
-        tagged: bool,
-        js_code: bool,
-    ) Error!usize {
-        if (depth == nesting_max) return reader.stop(.nesting, start);
-        const content = reader.content;
-        try reader.scratch();
+    fn template_open(reader: *Reader, node: ts.Node, depth: u32) Error!void {
+        const start = node.start();
+        if (reader.templates_open == nesting_max) return reader.stop(.nesting, start);
+        assert(reader.content[start] == '`');
         const slot: u32 = @intCast(reader.literals.items.len);
+        const call_index = reader.call_of(node);
+        if (call_index) |at| reader.calls.items[at].literal = slot;
+        const at = reader.place();
+        const tag = Tag.of(node, reader.content);
+        const around = Around.of(node, reader.content);
         try reader.literals.append(reader.arena, .{
-            .span = .{ .start = @intCast(start), .end = 0 },
+            .span = .{ .start = start, .end = node.end() },
             .template = true,
             .text = "",
             .offsets = &.{},
-            .end_offset = 0,
+            .end_offset = node.end() - 1,
             .holes = &.{},
-            .tagged = tagged,
-            .js_code = js_code,
-            .parent = parent,
+            .tagged = tag == .tagged,
+            .raw = tag == .raw,
+            .js_code = call_index != null and reader.calls.items[call_index.?].name == .js,
+            .sql = at.sql,
+            .lone = around.lone,
+            .specifier = false,
+            .parent = at.parent,
         });
-        var text: std.ArrayListUnmanaged(u8) = .{};
-        var offsets: std.ArrayListUnmanaged(u32) = .{};
-        var holes: std.ArrayListUnmanaged(Hole) = .{};
-        var pos = start + 1;
-        while (true) {
-            const part = sql.part_decode(
-                content,
-                pos,
-                content.len,
-                '`',
-                reader.scratch_bytes,
-                reader.scratch_offsets,
-            ) catch return reader.stop(.unreadable, start);
-            try text.appendSlice(reader.arena, reader.scratch_bytes[0..part.len]);
-            try offsets.appendSlice(reader.arena, reader.scratch_offsets[0..part.len]);
-            if (!part.substitution) {
-                const end = part.stop + 1;
-                reader.literals.items[slot] = try reader.normalise(.{
-                    .span = .{ .start = @intCast(start), .end = @intCast(end) },
-                    .template = true,
-                    .text = text.items,
-                    .offsets = offsets.items,
-                    .end_offset = @intCast(part.stop),
-                    .holes = holes.items,
-                    .tagged = tagged,
-                    .js_code = js_code,
-                    .parent = parent,
+        try reader.frames.append(reader.arena, .{ .depth = depth, .what = .{ .template = .{
+            .slot = slot,
+            .end = node.end(),
+            .pos = start + 1,
+        } } });
+        reader.templates_open += 1;
+    }
+
+    /// The template's text from where it is decoded to, up to the hole
+    /// or the closing backtick the tree has at `stop`: the decoder and
+    /// the tree end the part at the same byte, or the file is not read.
+    fn part_read(
+        reader: *Reader,
+        template: *Template,
+        stop_at: u32,
+        substitution: bool,
+    ) Error!void {
+        const content = reader.content;
+        const slot = &reader.literals.items[template.slot];
+        const decoded = if (slot.raw) raw_part(
+            content,
+            template.pos,
+            template.end,
+            reader.scratch_bytes,
+            reader.scratch_offsets,
+        ) catch return reader.stop(.unreadable, slot.span.start) else sql.part_decode(
+            content,
+            template.pos,
+            template.end,
+            '`',
+            reader.scratch_bytes,
+            reader.scratch_offsets,
+        ) catch return reader.stop(.unreadable, slot.span.start);
+        if (decoded.stop != stop_at or decoded.substitution != substitution) {
+            return reader.stop(.unreadable, slot.span.start);
+        }
+        try template.text.appendSlice(reader.arena, reader.scratch_bytes[0..decoded.len]);
+        try template.offsets.appendSlice(reader.arena, reader.scratch_offsets[0..decoded.len]);
+    }
+
+    fn hole_open(reader: *Reader, node: ts.Node, depth: u32) Error!void {
+        assert(reader.frames.items.len > 0);
+        const frame = &reader.frames.items[reader.frames.items.len - 1];
+        assert(frame.depth + 1 == depth);
+        const template = &frame.what.template;
+        const start = node.start();
+        const end = node.end();
+        assert(end - start >= 3);
+        assert(reader.content[start] == '$');
+        assert(reader.content[end - 1] == '}');
+        try reader.part_read(template, start, true);
+
+        // Holes are numbered in the order they open in the file.
+        const name = try std.fmt.allocPrint(reader.arena, "__kh{d}__", .{reader.holes_named});
+        reader.holes_named += 1;
+        const name_start: u32 = @intCast(template.text.items.len);
+        try template.text.appendSlice(reader.arena, name);
+        // The placeholder's bytes stand where the `${` is.
+        try template.offsets.appendNTimes(reader.arena, start, name.len);
+        const expression = argument(node, 0);
+        const hole: u32 = @intCast(template.holes.items.len);
+        try template.holes.append(reader.arena, .{
+            .start = name_start,
+            .end = @intCast(template.text.items.len),
+            .expression = .{ .start = start + 2, .end = end - 1 },
+            .name = name,
+            .choice = if (expression) |given| choice(given) else false,
+            .value = if (expression) |given| value_whole(given, reader.content) else .none,
+        });
+        template.pos = end;
+        const slot = template.slot;
+        try reader.frames.append(reader.arena, .{
+            .depth = depth,
+            .what = .{ .hole = .{ .literal = slot, .hole = hole } },
+        });
+    }
+
+    fn template_close(reader: *Reader, template: *Template) Error!void {
+        try reader.part_read(template, template.end - 1, false);
+        var literal = reader.literals.items[template.slot];
+        literal.text = template.text.items;
+        literal.offsets = template.offsets.items;
+        literal.holes = template.holes.items;
+        reader.literals.items[template.slot] = try reader.normalise(literal);
+        reader.templates_open -= 1;
+    }
+
+    /// A call: one of `js` or `signals` is recorded with the object it
+    /// is given; one that runs SQL opens its frame; one of `value`
+    /// marks the hole it is in.
+    fn call(reader: *Reader, node: ts.Node, depth: u32) Error!void {
+        const content = reader.content;
+        const function = node.child_by_field("function") orelse return;
+        const arguments = node.child_by_field("arguments") orelse return;
+        if (!std.mem.eql(u8, arguments.kind(), "arguments")) return;
+        if (sql_call(function, content)) {
+            try reader.frames.append(reader.arena, .{ .depth = depth, .what = .sql });
+            return;
+        }
+        const importing = std.mem.eql(u8, function.kind(), "import") or
+            text_is(function, content, "identifier", "require");
+        if (importing) {
+            // One plain string, written as a string and nothing around
+            // it, is a literal with `specifier`, found as every literal
+            // is; anything else (a template, a sum, a name, a string in
+            // parentheses) is no file the build names.
+            const first = argument(arguments, 0);
+            if (first == null or !std.mem.eql(u8, first.?.kind(), "string")) {
+                try reader.imports.append(reader.arena, .{
+                    .span = .{ .start = arguments.start(), .end = arguments.end() },
+                    .text = null,
                 });
-                return end;
             }
-            const expression_start = part.stop + 2;
-            const hole: u32 = @intCast(holes.items.len);
-            // Holes are numbered in the order they open in the file.
-            const name = try std.fmt.allocPrint(reader.arena, "__kh{d}__", .{reader.holes_named});
-            reader.holes_named += 1;
-            const close = (try reader.code(
-                expression_start,
-                .{ .literal = slot, .hole = hole },
-                depth + 1,
-            )).?;
-            const name_start: u32 = @intCast(text.items.len);
-            try text.appendSlice(reader.arena, name);
-            // The placeholder's bytes stand where the `${` is.
-            try offsets.appendNTimes(reader.arena, @intCast(part.stop), name.len);
-            try holes.append(reader.arena, .{
-                .start = name_start,
-                .end = @intCast(text.items.len),
-                .expression = .{ .start = @intCast(expression_start), .end = @intCast(close) },
-                .name = name,
-            });
-            pos = close + 1;
+            return;
+        }
+        if (!std.mem.eql(u8, function.kind(), "identifier")) return;
+        const name = content[function.start()..function.end()];
+        if (std.mem.eql(u8, name, "value")) return reader.value_mark();
+        const call_name: CallName = if (std.mem.eql(u8, name, "js"))
+            .js
+        else if (std.mem.eql(u8, name, "signals"))
+            .signals
+        else
+            return;
+        try reader.calls.append(reader.arena, .{
+            .name = call_name,
+            .open = arguments.start(),
+            .literal = null,
+            .object = try reader.object_of(call_name, arguments),
+        });
+    }
+
+    /// The hole the walk is in holds a call of `value`.
+    fn value_mark(reader: *Reader) void {
+        var index = reader.frames.items.len;
+        while (index > 0) {
+            index -= 1;
+            const parent = switch (reader.frames.items[index].what) {
+                .hole => |parent| parent,
+                .template, .sql => continue,
+            };
+            // A hole's frame stands on its template's.
+            const template = &reader.frames.items[index - 1].what.template;
+            assert(template.slot == parent.literal);
+            const hole = &template.holes.items[parent.hole];
+            if (hole.value == .none) hole.value = .call;
+            return;
         }
     }
 
-    fn regular_expression(reader: *Reader, start: usize) Error!usize {
-        const content = reader.content;
-        var pos = start + 1;
-        var class = false;
-        while (true) : (pos += 1) {
-            if (pos >= content.len) return reader.stop(.unreadable, start);
-            switch (content[pos]) {
-                '\\' => pos += 1,
-                '[' => class = true,
-                ']' => class = false,
-                '\n' => return reader.stop(.unreadable, start),
-                '/' => if (!class) break,
-                else => {},
+    fn object_of(reader: *Reader, name: CallName, arguments: ts.Node) Error!Object {
+        const given = switch (name) {
+            .js => given: {
+                if (argument(arguments, 2) != null) return .other;
+                break :given argument(arguments, 1) orelse return .none;
+            },
+            .signals => argument(arguments, 0) orelse return .other,
+        };
+        if (!std.mem.eql(u8, given.kind(), "object")) return .other;
+        var keys: std.ArrayListUnmanaged(Key) = .{};
+        for (0..given.named_count()) |index| {
+            const member = given.named_child(@intCast(index));
+            const kind = member.kind();
+            if (std.mem.eql(u8, kind, "comment")) continue;
+            if (std.mem.eql(u8, kind, "shorthand_property_identifier")) {
+                try keys.append(reader.arena, reader.key_bare(member));
+                continue;
             }
+            if (!std.mem.eql(u8, kind, "pair")) return .other;
+            const key = member.child_by_field("key") orelse return .other;
+            if (std.mem.eql(u8, key.kind(), "property_identifier")) {
+                try keys.append(reader.arena, reader.key_bare(key));
+                continue;
+            }
+            if (!std.mem.eql(u8, key.kind(), "string")) return .other;
+            const start = key.start();
+            const decoded = sql.part_decode(
+                reader.content,
+                start + 1,
+                key.end(),
+                reader.content[start],
+                reader.scratch_bytes,
+                null,
+            ) catch return reader.stop(.unreadable, start);
+            if (decoded.stop != key.end() - 1) return reader.stop(.unreadable, start);
+            try keys.append(reader.arena, .{
+                .name = try reader.arena.dupe(u8, reader.scratch_bytes[0..decoded.len]),
+                .span = .{ .start = start, .end = key.end() },
+                .bare = false,
+            });
         }
-        pos += 1;
-        while (pos < content.len and identifier_char(content[pos])) pos += 1;
-        return pos;
+        return .{ .keys = keys.items };
+    }
+
+    fn key_bare(reader: *const Reader, node: ts.Node) Key {
+        return .{
+            .name = reader.content[node.start()..node.end()],
+            .span = .{ .start = node.start(), .end = node.end() },
+            .bare = true,
+        };
     }
 };
 
-/// The end of the code before `pos`, past white space.
+/// The argument at `index` of an `arguments` node, or the expression
+/// of a hole: its named children that are no comment.
+fn argument(arguments: ts.Node, index: u32) ?ts.Node {
+    var seen: u32 = 0;
+    for (0..arguments.named_count()) |at| {
+        const child = arguments.named_child(@intCast(at));
+        if (std.mem.eql(u8, child.kind(), "comment")) continue;
+        if (seen == index) return child;
+        seen += 1;
+    }
+    return null;
+}
+
+fn text_is(node: ts.Node, content: []const u8, kind: []const u8, text: []const u8) bool {
+    return std.mem.eql(u8, node.kind(), kind) and
+        std.mem.eql(u8, content[node.start()..node.end()], text);
+}
+
+/// `object.property`, both plain names.
+fn member_is(
+    node: ts.Node,
+    content: []const u8,
+    object: []const u8,
+    properties: []const []const u8,
+) bool {
+    if (!std.mem.eql(u8, node.kind(), "member_expression")) return false;
+    const of = node.child_by_field("object") orelse return false;
+    const property = node.child_by_field("property") orelse return false;
+    if (!text_is(of, content, "identifier", object)) return false;
+    for (properties) |name| {
+        if (text_is(property, content, "property_identifier", name)) return true;
+    }
+    return false;
+}
+
 /// `db.query`, `db.queryAll`, `db.execute` or `ctx.write`: a call whose
 /// arguments are SQL and the values bound to it (`annotation_sql.zig`'s
 /// `call_open`).
-fn sql_call(content: []const u8, object: ?Span, name: Span) bool {
-    const of = object orelse return false;
-    const word = of.text(content);
-    const method = name.text(content);
-    if (std.mem.eql(u8, word, "db")) {
-        return std.mem.eql(u8, method, "query") or std.mem.eql(u8, method, "queryAll") or
-            std.mem.eql(u8, method, "execute");
-    }
-    return std.mem.eql(u8, word, "ctx") and std.mem.eql(u8, method, "write");
+fn sql_call(function: ts.Node, content: []const u8) bool {
+    return member_is(function, content, "db", &.{ "query", "queryAll", "execute" }) or
+        member_is(function, content, "ctx", &.{"write"});
 }
 
-fn pos_before_space(content: []const u8, pos: usize) usize {
-    var at = pos;
-    while (at > 0 and std.ascii.isWhitespace(content[at - 1])) at -= 1;
-    return at;
+/// What stands before a template.
+const Tag = enum {
+    none,
+    /// `String.raw`, the one tag function whose result the build knows:
+    /// the text as written.
+    raw,
+    tagged,
+
+    fn of(node: ts.Node, content: []const u8) Tag {
+        const parent = node.parent() orelse return .none;
+        if (!std.mem.eql(u8, parent.kind(), "call_expression")) return .none;
+        const arguments = parent.child_by_field("arguments") orelse return .none;
+        if (arguments.start() != node.start() or arguments.end() != node.end()) return .none;
+        const function = parent.child_by_field("function") orelse return .tagged;
+        if (parent.child_by_field("type_arguments") != null) return .tagged;
+        return if (member_is(function, content, "String", &.{"raw"})) .raw else .tagged;
+    }
+};
+
+/// What the code a literal stands in says of it (`Literal.lone`,
+/// `Literal.specifier`).
+const Around = struct {
+    lone: bool = false,
+    specifier: bool = false,
+
+    fn of(node: ts.Node, content: []const u8) Around {
+        const parent = node.parent() orelse return .{};
+        const kind = parent.kind();
+        if (std.mem.eql(u8, kind, "binary_expression")) {
+            const operator = parent.child_by_field("operator") orelse return .{};
+            const text = content[operator.start()..operator.end()];
+            for ([_][]const u8{ "===", "!==", "==", "!=" }) |equality| {
+                if (std.mem.eql(u8, text, equality)) return .{ .lone = true };
+            }
+            return .{};
+        }
+        if (std.mem.eql(u8, kind, "switch_case")) {
+            const value = parent.child_by_field("value") orelse return .{};
+            return .{ .lone = value.start() == node.start() and value.end() == node.end() };
+        }
+        if (std.mem.eql(u8, kind, "import_require_clause")) return .{ .specifier = true };
+        if (std.mem.eql(u8, kind, "import_statement") or
+            std.mem.eql(u8, kind, "export_statement"))
+        {
+            const source = parent.child_by_field("source") orelse return .{};
+            if (source.start() != node.start()) return .{};
+            // `import type { A } from` and `export type { A } from` load
+            // nothing: their `type` is the statement's own word, where
+            // a value named `type` is inside the import's clause.
+            for (0..parent.child_count()) |index| {
+                const child = parent.child(@intCast(index));
+                if (!child.named() and std.mem.eql(u8, child.kind(), "type")) return .{};
+            }
+            return .{ .specifier = true };
+        }
+        if (!std.mem.eql(u8, kind, "arguments")) return .{};
+        const first = argument(parent, 0) orelse return .{};
+        if (first.start() != node.start()) return .{};
+        const call = parent.parent() orelse return .{};
+        if (!std.mem.eql(u8, call.kind(), "call_expression")) return .{};
+        const function = call.child_by_field("function") orelse return .{};
+        if (std.mem.eql(u8, function.kind(), "import")) return .{ .specifier = true };
+        if (text_is(function, content, "identifier", "require")) return .{ .specifier = true };
+        if (!std.mem.eql(u8, function.kind(), "member_expression")) return .{};
+        const property = function.child_by_field("property") orelse return .{};
+        for (methods_reading) |method| {
+            if (text_is(property, content, "property_identifier", method)) return .{ .lone = true };
+        }
+        return .{};
+    }
+};
+
+/// The expression without the brackets round it.
+fn unwrapped(expression: ts.Node) ts.Node {
+    var node = expression;
+    while (std.mem.eql(u8, node.kind(), "parenthesized_expression")) {
+        node = argument(node, 0) orelse return node;
+    }
+    return node;
+}
+
+/// A string, or a template that is not tagged.
+fn literal_node(expression: ts.Node) bool {
+    const node = unwrapped(expression);
+    if (std.mem.eql(u8, node.kind(), "string")) return true;
+    return std.mem.eql(u8, node.kind(), "template_string");
+}
+
+/// `Hole.choice`: `c ? <literal> : <literal>` or `c && <literal>`.
+fn choice(expression: ts.Node) bool {
+    const node = unwrapped(expression);
+    if (std.mem.eql(u8, node.kind(), "ternary_expression")) {
+        const consequence = node.child_by_field("consequence") orelse return false;
+        const alternative = node.child_by_field("alternative") orelse return false;
+        return literal_node(consequence) and literal_node(alternative);
+    }
+    if (!std.mem.eql(u8, node.kind(), "binary_expression")) return false;
+    const operator = node.child_by_field("operator") orelse return false;
+    if (!std.mem.eql(u8, operator.kind(), "&&")) return false;
+    const right = node.child_by_field("right") orelse return false;
+    return literal_node(right);
+}
+
+/// `Hole.value` of a hole whose whole expression is a call of `value`;
+/// a call deeper in it is found by the walk (`value_mark`).
+fn value_whole(expression: ts.Node, content: []const u8) Hole.Value {
+    if (!std.mem.eql(u8, expression.kind(), "call_expression")) return .none;
+    const function = expression.child_by_field("function") orelse return .none;
+    if (!text_is(function, content, "identifier", "value")) return .none;
+    const arguments = expression.child_by_field("arguments") orelse return .none;
+    if (!std.mem.eql(u8, arguments.kind(), "arguments")) return .call;
+    if (expression.child_by_field("type_arguments") != null) return .call;
+    const first = argument(arguments, 0) orelse return .call;
+    if (argument(arguments, 1) != null) return .call;
+    if (std.mem.eql(u8, first.kind(), "spread_element")) return .call;
+    return .one;
+}
+
+/// A part of a `String.raw` template, from `start` to its closing
+/// backtick or a `${`, read no further than `end`: the text as written,
+/// a backslash and the character after it both kept (so `\`` and `\${`
+/// end nothing), CR LF and CR each a line feed. `sql.part_decode`'s
+/// shape.
+fn raw_part(content: []const u8, start: usize, end: usize, buffer: []u8, offsets: []u32) !sql.Part {
+    assert(start <= end);
+    assert(end <= content.len);
+    assert(buffer.len >= content.len);
+    assert(offsets.len >= content.len);
+    var len: usize = 0;
+    var pos = start;
+    while (pos < end) {
+        const char = content[pos];
+        if (char == '`') return .{ .len = len, .stop = pos, .substitution = false };
+        if (char == '$' and pos + 1 < end and content[pos + 1] == '{') {
+            return .{ .len = len, .stop = pos, .substitution = true };
+        }
+        if (char == '\\' and pos + 1 < end and content[pos + 1] != '\r' and
+            content[pos + 1] != '\n')
+        {
+            buffer[len] = char;
+            offsets[len] = @intCast(pos);
+            buffer[len + 1] = content[pos + 1];
+            offsets[len + 1] = @intCast(pos + 1);
+            len += 2;
+            pos += 2;
+            continue;
+        }
+        const line_feed = char == '\r' or char == '\n';
+        buffer[len] = if (line_feed) '\n' else char;
+        offsets[len] = @intCast(pos);
+        len += 1;
+        pos += if (char == '\r' and pos + 1 < end and content[pos + 1] == '\n') 2 else 1;
+    }
+    return error.Unclosed;
 }
 
 /// HTML's input preprocessing: CR LF and CR are LF. Only an escape
@@ -550,32 +933,22 @@ fn normalise_line_breaks(arena: std.mem.Allocator, literal: Literal) !Literal {
     return normalised;
 }
 
-/// A byte of a name or a number. Bytes of a character past ASCII are
-/// taken as a name's: the language allows most of them in names, and a
-/// stray one outside a literal is the compiler's to refuse.
-fn identifier_char(char: u8) bool {
-    return std.ascii.isAlphanumeric(char) or char == '_' or char == '$' or char >= 0x80;
-}
-
-fn keyword(text: []const u8) bool {
-    for (keywords_before_expression) |candidate| {
-        if (std.mem.eql(u8, text, candidate)) return true;
-    }
-    return false;
-}
-
 // =====================================================================
 // Tests
 // =====================================================================
 
 const testing = std.testing;
 
+fn read_test(arena: std.mem.Allocator, content: []const u8) !Literals {
+    return read(arena, content, .typescript);
+}
+
 test "client_literals: strings and templates, their values and offsets, in order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
     const content = "const a = 'x\\ny'; // `not`\nconst b = `<p>${f(`<i>${c}</i>`)}</p>`;";
-    const literals = try read(arena.allocator(), content, "//");
+    const literals = try read_test(arena.allocator(), content);
     try testing.expect(literals.failure == null);
     try testing.expectEqual(@as(usize, 3), literals.items.len);
     const string = literals.items[0];
@@ -596,13 +969,13 @@ test "client_literals: strings and templates, their values and offsets, in order
     try testing.expectEqual(content[page.end_offset], '`');
 }
 
-test "client_literals: the first argument of a call that runs SQL" {
+test "client_literals: the arguments of a call that runs SQL" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
     const content = "db.query(\"a <\" + `b ${c ? \"d\" : \"e\"}`, \"f\"); " ++
         "ctx.write([\"g\", \"h\"]); x.query(\"i\"); db.execute((\"j\"), k(\"l\"));";
-    const literals = try read(arena.allocator(), content, "//");
+    const literals = try read_test(arena.allocator(), content);
     const expected = [_]struct { []const u8, bool }{
         .{ "a <", true }, .{ "b __kh0__", true }, .{ "d", false }, .{ "e", false },
         .{ "f", true },   .{ "g", true },         .{ "h", true },  .{ "i", false },
@@ -619,17 +992,23 @@ test "client_literals: a regular expression, a division, a tagged template, js(c
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const content = "x = a / b / c; y = /'`/g.test(s); z = html`<p>`; js('run()', {});";
-    const literals = try read(arena.allocator(), content, "//");
+    const content = "x = a / b / c; y = /'`/g.test(s); z = html`<p>`; js('run()', {});" ++
+        " w = String.raw`a\\n${b}`; v = a.String.raw`c`;";
+    const literals = try read_test(arena.allocator(), content);
     try testing.expect(literals.failure == null);
-    try testing.expectEqual(@as(usize, 2), literals.items.len);
+    try testing.expectEqual(@as(usize, 4), literals.items.len);
     try testing.expect(literals.items[0].tagged);
     try testing.expect(!literals.items[0].js_code);
     try testing.expect(literals.items[1].js_code);
     try testing.expectEqualStrings("run()", literals.items[1].text);
+    try testing.expect(literals.items[2].raw);
+    try testing.expect(!literals.items[2].tagged);
+    try testing.expectEqualStrings("a\\n__kh0__", literals.items[2].text);
+    try testing.expect(literals.items[3].tagged);
+    try testing.expect(!literals.items[3].raw);
 }
 
-test "client_literals: a division after a non-null assertion or a postfix update" {
+test "client_literals: what is a regular expression is the grammar's to say" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
@@ -642,37 +1021,160 @@ test "client_literals: a division after a non-null assertion or a postfix update
         "a !== b / 2 + 'x' + 1 / 2;",
     };
     for (divisions) |content| {
-        const literals = try read(arena.allocator(), content, "//");
+        const literals = try read_test(arena.allocator(), content);
         try testing.expect(literals.failure == null);
         try testing.expectEqual(@as(usize, 1), literals.items.len);
         try testing.expectEqualStrings("x", literals.items[0].text);
     }
-    // After an operator, `!` is a not and a `/` begins a regular expression.
+    // Each `/` begins a regular expression, whose quote opens no
+    // string: after an operator, and after the `)` of an `if`, a
+    // `while` or a `for`, where a reader that goes by the token before
+    // takes it for a division.
     const expressions = [_][]const u8{
         "ok = !/'/.test(s);",
         "ok = a != /'/.source;",
-        "return !/'/.test(s);",
+        "function f() { return !/'/.test(s); }",
+        "if (v) /\"/.test(v);",
+        "while (v) /'/.test(v);",
+        "for (;;) /`/.test(v);",
     };
     for (expressions) |content| {
-        const literals = try read(arena.allocator(), content, "//");
+        const literals = try read_test(arena.allocator(), content);
         try testing.expect(literals.failure == null);
         try testing.expectEqual(@as(usize, 0), literals.items.len);
     }
 }
 
-test "client_literals: CR LF is LF; nesting past the bound and an unclosed literal stop" {
+test "client_literals: the code around a literal" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const crlf = try read(arena.allocator(), "'a\\r\\nb'", "//");
+    const content =
+        \\import a from "./a";
+        \\import type { B } from "./b";
+        \\import type from "./c";
+        \\export { d } from "./d";
+        \\export type { E } from "./e";
+        \\const f = await import("./f");
+        \\const g = require("./g");
+        \\if (x === "h" || "i" != x) {}
+        \\switch (x) { case "j": break; }
+        \\const k = s.split("k").includes("l", "m");
+        \\const n = "n" + f("o");
+    ;
+    const literals = try read_test(arena.allocator(), content);
+    try testing.expect(literals.failure == null);
+    const expected = [_]struct { []const u8, enum { none, lone, specifier } }{
+        .{ "./a", .specifier }, .{ "./b", .none }, .{ "./c", .specifier },
+        .{ "./d", .specifier }, .{ "./e", .none }, .{ "./f", .specifier },
+        .{ "./g", .specifier }, .{ "h", .lone },   .{ "i", .lone },
+        .{ "j", .lone },        .{ "k", .lone },   .{ "l", .lone },
+        .{ "m", .none },        .{ "n", .none },   .{ "o", .none },
+    };
+    try testing.expectEqual(expected.len, literals.items.len);
+    for (expected, literals.items) |want, literal| {
+        try testing.expectEqualStrings(want[0], literal.text);
+        try testing.expectEqual(want[1] == .lone, literal.lone);
+        try testing.expectEqual(want[1] == .specifier, literal.specifier);
+    }
+}
+
+test "client_literals: what a hole's expression is" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const content = "const t = `${a ? `b` : \"\"}${(a && ` c`)}${a ? b : `d`}${a || `e`}" ++
+        "${value(f)}${value(f, g)}${\"\" + value(h)}${value(...i)}${`${value(j)}`}${k}`;";
+    const literals = try read_test(arena.allocator(), content);
+    try testing.expect(literals.failure == null);
+    const holes = literals.items[0].holes;
+    const expected = [_]struct { bool, Hole.Value }{
+        .{ true, .none },  .{ true, .none },  .{ false, .none }, .{ false, .none },
+        .{ false, .one },  .{ false, .call }, .{ false, .call }, .{ false, .call },
+        .{ false, .none }, .{ false, .none },
+    };
+    try testing.expectEqual(expected.len, holes.len);
+    for (expected, holes) |want, hole| {
+        try testing.expectEqual(want[0], hole.choice);
+        try testing.expectEqual(want[1], hole.value);
+    }
+}
+
+test "client_literals: the object js and signals are given" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const content = "js('a()'); js('b()', { c, d: 1, /* e */ 'f': g(`,`), }); js('h()', i);" ++
+        " js('j()', { ...k }); js('l()', {}, m); signals({ n: /}/, o }); signals(p);" ++
+        " js(q); x.js('r'); js('s()', { t() {} }); js('u()', { [v]: 1 });";
+    const literals = try read_test(arena.allocator(), content);
+    try testing.expect(literals.failure == null);
+    const calls = literals.calls;
+    try testing.expectEqual(@as(usize, 10), calls.len);
+    try testing.expect(calls[0].object == .none);
+    try testing.expectEqualStrings("a()", literals.items[calls[0].literal.?].text);
+    try testing.expectEqual(@as(usize, 3), calls[1].object.keys.len);
+    try testing.expectEqualStrings("c", calls[1].object.keys[0].name);
+    try testing.expectEqualStrings("d", calls[1].object.keys[1].name);
+    try testing.expectEqualStrings("f", calls[1].object.keys[2].name);
+    try testing.expect(calls[1].object.keys[0].bare);
+    try testing.expect(!calls[1].object.keys[2].bare);
+    try testing.expect(calls[2].object == .other);
+    try testing.expect(calls[3].object == .other);
+    try testing.expect(calls[4].object == .other);
+    try testing.expect(calls[5].name == .signals);
+    try testing.expectEqual(@as(usize, 2), calls[5].object.keys.len);
+    try testing.expectEqualStrings("o", calls[5].object.keys[1].name);
+    try testing.expect(calls[6].object == .other);
+    try testing.expect(calls[7].literal == null);
+    try testing.expect(calls[8].object == .other);
+    try testing.expect(calls[9].object == .other);
+    try testing.expectEqual(content[calls[1].open], '(');
+}
+
+test "client_literals: CR LF is LF; types; a JavaScript file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const crlf = try read_test(arena.allocator(), "const a = 'a\\r\\nb';");
     try testing.expectEqualStrings("a\nb", crlf.items[0].text);
 
-    const unclosed = try read(arena.allocator(), "a = 'x; b = `y`;", "//");
-    try testing.expect(unclosed.failure.?.reason == .unreadable);
+    const types = try read_test(
+        arena.allocator(),
+        "type A = \"a\" | `b${C}`; const d = <D>(e: D) => e as unknown as \"f\";",
+    );
+    try testing.expect(types.failure == null);
+    try testing.expectEqual(@as(usize, 3), types.items.len);
+    try testing.expectEqualStrings("b__kh0__", types.items[1].text);
+
+    // A type is no JavaScript.
+    const typed = "const a: string = `b`;";
+    try testing.expect((try read_test(arena.allocator(), typed)).failure == null);
+    const script = try read(arena.allocator(), typed, .javascript);
+    try testing.expect(script.failure.?.reason == .syntax);
+    const plain = try read(arena.allocator(), "const a = `b`;", .javascript);
+    try testing.expectEqualStrings("b", plain.items[0].text);
+}
+
+test "client_literals: a file that does not parse is not read; nesting past the bound" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const unclosed = try read_test(arena.allocator(), "a = `x`; b = 'y;\nc = `z`;");
+    try testing.expect(unclosed.failure.?.reason == .syntax);
     try testing.expectEqual(@as(usize, 0), unclosed.items.len);
 
+    const broken = "const a = `<p>`;\nconst b = ) => 1;\n";
+    const stray = try read_test(arena.allocator(), broken);
+    try testing.expect(stray.failure.?.reason == .syntax);
+    const at: u32 = @intCast(std.mem.indexOf(u8, broken, ")").?);
+    try testing.expectEqual(at, stray.failure.?.offset);
+
     var deep: std.ArrayListUnmanaged(u8) = .{};
+    try deep.appendSlice(arena.allocator(), "a = ");
     for (0..nesting_max + 1) |_| try deep.appendSlice(arena.allocator(), "`${");
-    const nested = try read(arena.allocator(), deep.items, "//");
+    try deep.appendSlice(arena.allocator(), "1");
+    for (0..nesting_max + 1) |_| try deep.appendSlice(arena.allocator(), "}`");
+    const nested = try read_test(arena.allocator(), deep.items);
     try testing.expect(nested.failure.?.reason == .nesting);
 }

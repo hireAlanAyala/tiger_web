@@ -203,12 +203,14 @@ fn response_head_len(comptime bytes: []const u8) usize {
 
 /// Where the reference's digits are in a response, after its head.
 fn reference_offset(comptime bytes: []const u8) usize {
-    @setEvalBranchQuota(16 * bytes.len);
-    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
-    // One reference in a page, and after the head.
-    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
-    assert(label > response_head_len(bytes));
-    return label + reference_label.len;
+    return comptime offset: {
+        @setEvalBranchQuota(16 * bytes.len);
+        const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+        // One reference in a page, and after the head.
+        assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+        assert(label > response_head_len(bytes));
+        break :offset label + reference_label.len;
+    };
 }
 
 /// The longest of the responses, with the longest cookie: what a
@@ -502,6 +504,9 @@ const refused_value_cut_note_max = 32;
 comptime {
     // Inside the record's section, which the response is sized by.
     assert(refused_section_size_max <= section_size_max);
+    // The engine's section opens with fewer bytes than a page's, so the
+    // bound holds for it.
+    assert(section_open_engine.len <= section_open.len);
     assert(std.fmt.count("{d}", .{http.max_header_size}) == 4);
 }
 
@@ -517,29 +522,12 @@ pub fn write_refused_development(
     headers: *const http.CrossSiteHeaders,
 ) u32 {
     assert(buffer.len >= development_response_size_max);
-    assert(cause.len > 0);
-    assert(cause.len <= name_max);
     var section_buffer: [refused_section_size_max]u8 = undefined;
     var section_out = Out{ .buffer = &section_buffer };
-    section_out.raw(section_open);
-    section_out.raw(section_preface);
-    section_out.raw("<p>This write was refused as cross-site (<code>");
-    section_out.escaped(cause);
-    section_out.raw("</code>) before it held a slot: no handler ran, nothing was " ++
-        "recorded, and it has no reference. A request that is not a GET passes when its " ++
-        "<code>Sec-Fetch-Site</code> is <code>same-origin</code> or <code>none</code>; " ++
-        "without that header, when its <code>Origin</code> names the request&#39;s " ++
-        "<code>Host</code> (host and port); with neither. Neither header may be sent " ++
-        "twice. A proxy in front of the server must pass <code>Host</code> on.</p>");
-    section_out.raw(pre_open ++ "Sec-Fetch-Site  ");
-    refused_value_write(&section_out, headers.sec_fetch_site, cross_site.sec_fetch_site_shown_max);
-    section_out.raw("&#10;Origin          ");
-    refused_value_write(&section_out, headers.origin, cross_site.origin_max);
-    section_out.raw("&#10;Host            ");
-    refused_value_write(&section_out, headers.host, cross_site.host_max);
-    section_out.raw("</pre></section>");
+    refused_section_write(&section_out, cause, headers, .page);
     const section = section_out.written();
-    // One line, as a Datastar event's data line must be.
+    // One line, as a Datastar event's data line must be: every value
+    // was escaped (`Out.escaped`). On a refusal, in development only.
     assert(std.mem.indexOfAny(u8, section, "\r\n") == null);
 
     const len = switch (is_datastar_request) {
@@ -555,6 +543,40 @@ pub fn write_refused_development(
     };
     assert(len <= development_response_size_max);
     return len;
+}
+
+/// The section of a cross-site write refused, for a page or for the
+/// engine's notice (`write_refused_development`,
+/// `write_engine_refused_development`): one writer, so that every
+/// client's refusal says the same.
+fn refused_section_write(
+    section_out: *Out,
+    cause: []const u8,
+    headers: *const http.CrossSiteHeaders,
+    host: SectionHost,
+) void {
+    assert(cause.len > 0);
+    assert(cause.len <= name_max);
+    section_out.raw(switch (host) {
+        .page => section_open,
+        .engine => section_open_engine,
+    });
+    section_out.raw(section_preface);
+    section_out.raw("<p>This write was refused as cross-site (<code>");
+    section_out.escaped(cause);
+    section_out.raw("</code>) before it held a slot: no handler ran, nothing was " ++
+        "recorded, and it has no reference. A request that is not a GET passes when its " ++
+        "<code>Sec-Fetch-Site</code> is <code>same-origin</code> or <code>none</code>; " ++
+        "without that header, when its <code>Origin</code> names the request&#39;s " ++
+        "<code>Host</code> (host and port); with neither. Neither header may be sent " ++
+        "twice. A proxy in front of the server must pass <code>Host</code> on.</p>");
+    section_out.raw(pre_open ++ "Sec-Fetch-Site  ");
+    refused_value_write(section_out, headers.sec_fetch_site, cross_site.sec_fetch_site_shown_max);
+    section_out.raw("&#10;Origin          ");
+    refused_value_write(section_out, headers.origin, cross_site.origin_max);
+    section_out.raw("&#10;Host            ");
+    refused_value_write(section_out, headers.host, cross_site.host_max);
+    section_out.raw("</pre></section>");
 }
 
 /// A header as the page shows it: not sent, sent twice, or its value
@@ -960,12 +982,16 @@ const engine_element_size_max: u32 = size_max: {
     break :size_max size + engine_element_after.len;
 };
 
+/// The longest notice event: the one `kissly` event of the longest
+/// element, its record in it (one line: `kissly.event_size`). A call
+/// answers it after the event stream's headers (`write_engine`), a live
+/// call as its stream's one chunk (`write_engine_event`).
+pub const engine_event_size_max: u32 = kissly.event_empty_size + kissly.html_line_overhead +
+    engine_element_size_max + section_size_max;
+
 /// The longest answer to the engine: the event stream's headers with
-/// the longest cookie (`sse.headers_max`), and the one event of the
-/// longest element, its record in it (one line: `kissly.event_size`).
-pub const engine_response_size_max: u32 = sse.headers_max +
-    kissly.event_empty_size + kissly.html_line_overhead + engine_element_size_max +
-    section_size_max;
+/// the longest cookie (`sse.headers_max`), and the notice's event.
+pub const engine_response_size_max: u32 = sse.headers_max + engine_event_size_max;
 
 comptime {
     // Written into a connection's own send buffer, as every failure page.
@@ -974,22 +1000,82 @@ comptime {
 }
 
 /// Write the engine's notice into `buffer`: the event stream's headers,
-/// with `set_cookie`, then one `kissly` event under `build`, whose one
-/// item is the element, with `reference` when the request held a slot.
-/// In development (`development` not null) a failure's element holds
-/// its record, as `write_development`'s pages do; the engine's own two
-/// notices have none. Returns the length. The caller sends it and
-/// closes the connection.
+/// with `set_cookie` and, for a request that polls, the `retry` it is
+/// told (`sse.encode_headers`), then its event (`write_engine_event`).
+/// Returns the length. The caller sends it and closes the connection.
 pub fn write_engine(
     buffer: []u8,
     notice: Notice,
     build: u128,
     set_cookie: ?[]const u8,
+    retry_ms: ?u32,
     reference: ?u128,
     development: ?*const Development,
 ) u32 {
     assert(buffer.len >= engine_response_size_max);
     if (set_cookie) |cookie_header| assert(cookie_header.len == auth.set_cookie_header_max);
+    const pos = sse.encode_headers(buffer, set_cookie, retry_ms);
+    const event_len = write_engine_event(buffer[pos..], notice, build, reference, development);
+    assert(pos + event_len <= engine_response_size_max);
+    return @intCast(pos + event_len);
+}
+
+/// The engine's notice of a cross-site write refused, in development:
+/// `write_engine`'s answer for `.failed`, with no cookie and no
+/// reference (refused before it was anyone's, or held a slot), and in
+/// its element the section the other clients' refusals show
+/// (`write_refused_development`): the cause and the three headers as
+/// they were sent.
+pub fn write_engine_refused_development(
+    buffer: []u8,
+    build: u128,
+    retry_ms: ?u32,
+    cause: []const u8,
+    headers: *const http.CrossSiteHeaders,
+) u32 {
+    assert(buffer.len >= engine_response_size_max);
+    const pos = sse.encode_headers(buffer, null, retry_ms);
+    const event_len = engine_event_write(buffer[pos..], .failed, build, null, .{
+        .refused = .{ .cause = cause, .headers = headers },
+    });
+    assert(pos + event_len <= engine_response_size_max);
+    return @intCast(pos + event_len);
+}
+
+/// What the notice's element holds under its words.
+const EngineSection = union(enum) {
+    /// Production: nothing.
+    none,
+    /// A failure's record, or that it has none (`section_write`).
+    record: *const Development,
+    /// A cross-site write refused (`refused_section_write`).
+    refused: struct { cause: []const u8, headers: *const http.CrossSiteHeaders },
+};
+
+/// Write the engine's notice as one `kissly` event under `build` at the
+/// start of `buffer`, whose one item is the element, with `reference`
+/// when the request held a slot. In development (`development` not
+/// null) a failure's element holds its record, as `write_development`'s
+/// pages do; the engine's own two notices have none. Returns the length.
+pub fn write_engine_event(
+    buffer: []u8,
+    notice: Notice,
+    build: u128,
+    reference: ?u128,
+    development: ?*const Development,
+) u32 {
+    const section: EngineSection = if (development) |value| .{ .record = value } else .none;
+    return engine_event_write(buffer, notice, build, reference, section);
+}
+
+fn engine_event_write(
+    buffer: []u8,
+    notice: Notice,
+    build: u128,
+    reference: ?u128,
+    section: EngineSection,
+) u32 {
+    assert(buffer.len >= engine_event_size_max);
     if (reference) |value| assert(value != 0);
     // The engine's own two are told before a slot is taken.
     if (notice.outcome_of_notice() == null) assert(reference == null);
@@ -1006,8 +1092,9 @@ pub fn write_engine(
             element.raw(comptime engine_element_before(notice_comptime, false));
         },
     }
-    if (development) |value| {
-        if (notice.outcome_of_notice()) |outcome| {
+    switch (section) {
+        .none => {},
+        .record => |value| if (notice.outcome_of_notice()) |outcome| {
             const shown: ?*const Shown = if (reference) |reference_value| shown: {
                 const shown = &value.shown.?;
                 // Pair: the record kept is this request's (`shown_set`).
@@ -1015,27 +1102,36 @@ pub fn write_engine(
                 break :shown shown;
             } else null;
             section_write(&element, outcome, shown, value.db_path(), .engine);
-        }
+        },
+        .refused => |refused| {
+            assert(notice == .failed);
+            assert(reference == null);
+            refused_section_write(&element, refused.cause, refused.headers, .engine);
+        },
     }
     element.raw(engine_element_after);
     const html = element.written();
-    // One line: every value of the record was escaped (`Out.escaped`).
-    assert(std.mem.indexOfAny(u8, html, "\r\n") == null);
+    assert(html.len > 0);
 
     const items = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
     const stamp: kissly.Stamp = .{ .build = build, .sum = kissly.sum(&items) };
-    var pos = sse.encode_headers(buffer, set_cookie);
-    pos += kissly.event_write(buffer[pos..], stamp, &items);
-    assert(pos <= engine_response_size_max);
-    return @intCast(pos);
+    const event_len = kissly.event_write(buffer, stamp, &items);
+    // One line: every value of the record was escaped (`Out.escaped`).
+    // Checked by length, not by a scan: a line break would have given
+    // the event a second data line, and a length past this one.
+    assert(event_len == kissly.event_empty_size + kissly.html_line_overhead + html.len);
+    assert(event_len <= engine_event_size_max);
+    return @intCast(event_len);
 }
 
 /// Where the reference's digits are in an element.
 fn reference_offset_in(comptime bytes: []const u8) usize {
-    @setEvalBranchQuota(64 * bytes.len);
-    const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
-    assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
-    return label + reference_label.len;
+    return comptime offset: {
+        @setEvalBranchQuota(64 * bytes.len);
+        const label = std.mem.indexOf(u8, bytes, reference_label ++ reference_placeholder).?;
+        assert(std.mem.lastIndexOf(u8, bytes, reference_label).? == label);
+        break :offset label + reference_label.len;
+    };
 }
 
 /// The notice an engine's answer holds, read back for tests and tools,
@@ -1487,6 +1583,7 @@ test "failure page: the record's section: the worst case fits" {
 
 test "failure page: a cross-site write refused, in development, names the cause and headers" {
     var buffer: [development_response_size_max]u8 = undefined;
+    var engine_buffer: [engine_response_size_max]u8 = undefined;
     // Each header at the parser's most, of the byte that grows most: cut
     // at its bound, escaped, and the whole inside the response.
     const long = "\"" ** (http.max_header_size - 64);
@@ -1504,6 +1601,14 @@ test "failure page: a cross-site write refused, in development, names the cause 
         },
     };
     for (cases, 0..) |headers, index| {
+        const expected: []const u8 = switch (index) {
+            0 => "Host            " ++ "&quot;" ** cross_site.host_max ++
+                "... (8128 bytes, cut)</pre>",
+            1 => "Sec-Fetch-Site  (not sent)&#10;Origin          (sent more than once)" ++
+                "&#10;Host            (empty)</pre>",
+            2 => "Origin          https://&lt;b&gt;&#13;&#10;.example&#10;",
+            else => unreachable,
+        };
         for ([_]bool{ false, true }) |is_datastar_request| {
             const len = write_refused_development(
                 &buffer,
@@ -1521,15 +1626,124 @@ test "failure page: a cross-site write refused, in development, names the cause 
                 try testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "\ndata:"));
                 try testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
             }
-            const expected: []const u8 = switch (index) {
-                0 => "Host            " ++ "&quot;" ** cross_site.host_max ++
-                    "... (8128 bytes, cut)</pre>",
-                1 => "Sec-Fetch-Site  (not sent)&#10;Origin          (sent more than once)" ++
-                    "&#10;Host            (empty)</pre>",
-                2 => "Origin          https://&lt;b&gt;&#13;&#10;.example&#10;",
-                else => unreachable,
-            };
             try testing.expect(std.mem.indexOf(u8, body, expected) != null);
         }
+        // The engine's notice holds the same section, in its element, on
+        // its one data line; with the retry of a request that polls
+        // before the event.
+        for ([_]?u32{ null, 1_500 }) |retry_ms| {
+            const build: u128 = 0x00000000000000000000000000c0ffee;
+            const len = write_engine_refused_development(
+                &engine_buffer,
+                build,
+                retry_ms,
+                "origin_other_host",
+                &headers,
+            );
+            try testing.expect(len <= engine_response_size_max);
+            var body = body_of(engine_buffer[0..len]);
+            if (retry_ms != null) {
+                try testing.expect(std.mem.startsWith(u8, body, "retry: 1500\n\n"));
+                body = body["retry: 1500\n\n".len..];
+            }
+            try testing.expectEqual(@as(?Notice, .failed), notice_of(body));
+            try testing.expect(std.mem.startsWith(u8, body, "event: kissly\ndata: at "));
+            try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "\n"));
+            try testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
+            try testing.expect(std.mem.endsWith(u8, body, "</pre></section></div>\n\n"));
+            try testing.expect(std.mem.indexOf(u8, body, section_open_engine) != null);
+            try testing.expect(std.mem.indexOf(u8, body, "onclick") == null);
+            try testing.expect(std.mem.indexOf(u8, body, "<code>origin_other_host</code>") != null);
+            try testing.expect(std.mem.indexOf(u8, body, expected) != null);
+        }
+    }
+}
+
+test "failure page: the engine's notice in development holds its record, on one line" {
+    // `write_engine` (a call's answer) and `write_engine_event` (a live
+    // call's chunk) with `development`: the failure's record inside the
+    // notice's element, escaped onto its one data line, for each outcome;
+    // "no record" without a reference; and nothing added to the engine's
+    // own two notices, which no failure made.
+    const buffer = try testing.allocator.alloc(u8, engine_response_size_max);
+    defer testing.allocator.free(buffer);
+
+    const production_buffer = try testing.allocator.alloc(u8, engine_response_size_max);
+    defer testing.allocator.free(production_buffer);
+
+    const event_buffer = try testing.allocator.alloc(u8, engine_event_size_max);
+    defer testing.allocator.free(event_buffer);
+
+    const build: u128 = 0x00000000000000000000000000c0ffee;
+    // HTML, a line break and an event of its own: they stay in the text.
+    const hostile = "</pre></section></div><script>alert('x')</script>\n\n" ++
+        "event: kissly\ndata: html <p>owned</p>\n\n";
+    var development = Development.init("tiger_web.db");
+    const shown = test_shown(hostile);
+    development.shown_set(shown);
+    for ([_]Notice{ .nothing_applied, .failed, .saved_not_shown }) |notice| {
+        for ([_]?u128{ shown.reference, null }) |reference| {
+            const len = write_engine(buffer, notice, build, null, null, reference, &development);
+            const bytes = buffer[0..len];
+            try testing.expect(std.mem.startsWith(u8, bytes, sse.status_and_headers));
+            const body = body_of(bytes);
+            try testing.expectEqual(@as(?Notice, notice), notice_of(body));
+            // One event: its name, its stamp, one html line, the blank line.
+            try testing.expect(std.mem.startsWith(u8, body, "event: kissly\ndata: at "));
+            try testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "\n"));
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\ndata: html "));
+            try testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
+            try testing.expect(std.mem.endsWith(u8, body, "</section></div>\n\n"));
+            try testing.expect(std.mem.indexOf(u8, body, section_open_engine) != null);
+            // The engine's section has no handler: the policy runs none.
+            try testing.expect(std.mem.indexOf(u8, body, "onclick") == null);
+            if (reference) |value| {
+                try testing.expectEqual(@as(?u128, value), reference_of(body));
+                const parts = [_][]const u8{
+                    "operation  .create_order&#10;stage      handle_pending&#10;",
+                    "tiger-web failures tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
+                    "tiger-web replay tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
+                    "&lt;/pre&gt;&lt;/section&gt;&lt;/div&gt;&lt;script&gt;alert(&#39;x&#39;)" ++
+                        "&lt;/script&gt;&#10;&#10;event: kissly&#10;data: html &lt;p&gt;owned",
+                };
+                for (parts) |part| {
+                    if (std.mem.indexOf(u8, body, part) == null) {
+                        std.debug.print("not found: {s}\nin: {s}\n", .{ part, body });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+                try testing.expect(std.mem.indexOf(u8, body, "<script") == null);
+                try testing.expect(std.mem.indexOf(u8, body, "<p>owned") == null);
+            } else {
+                try testing.expectEqual(@as(?u128, null), reference_of(body));
+                try testing.expect(std.mem.indexOf(u8, body, "<p>No record: ") != null);
+            }
+            // A live call's chunk is the same event.
+            const event_len =
+                write_engine_event(event_buffer, notice, build, reference, &development);
+            try testing.expectEqualStrings(body, event_buffer[0..event_len]);
+            // The production notice is these bytes, the section taken out
+            // (the stamp's sum aside: it is the element's).
+            const production_len =
+                write_engine(production_buffer, notice, build, null, null, reference, null);
+            const production = body_of(production_buffer[0..production_len]);
+            try testing.expect(std.mem.indexOf(u8, production, "<section") == null);
+            const element = "data: html ";
+            const start = std.mem.indexOf(u8, body, element).?;
+            const section_start = std.mem.indexOf(u8, body, "<section ").?;
+            const production_start = std.mem.indexOf(u8, production, element).?;
+            try testing.expectEqualStrings(
+                production[production_start .. production.len - "</div>\n\n".len],
+                body[start..section_start],
+            );
+        }
+    }
+    // The engine's own notices: no failure, no record, in development too.
+    for ([_]Notice{ .out_of_date, .not_done }) |notice| {
+        const len = write_engine(buffer, notice, build, null, null, null, &development);
+        const production_len =
+            write_engine(production_buffer, notice, build, null, null, null, null);
+        try testing.expectEqualStrings(production_buffer[0..production_len], buffer[0..len]);
+        try testing.expect(std.mem.indexOf(u8, buffer[0..len], "<section") == null);
     }
 }

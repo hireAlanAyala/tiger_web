@@ -24,31 +24,21 @@ The last line says how many errors there are, in how many files. The
 build shows the first 64 and counts the rest. Every kind is an error:
 the build has no warnings.
 
-## What the build does not catch in the browser's JavaScript
+## The browser's JavaScript: what the build catches and what it does not
 
 All of a project's client code (signals scripts, handlers, `{{ }}` and
 the code of `js`) is compiled into one JavaScript module. A browser
-refuses a module with an early error in it as a whole: then no code of
-any page runs. The build reads client code with a parser that accepts
-some of these errors. It refuses the two most often written, a name
-declared twice in one scope (`client_declared_twice`) and `await`
-outside an async function (`client_await_not_async`), but not the
-others, among them:
+refuses a module with an error of syntax in it as a whole: then no code
+of any page runs. So every build gives the whole module to node's
+parser, which is a browser's, and what it refuses is a build error at
+the handler, the `{{ }}`, the signals script or the `js` it is in, in
+the parser's own words (`client_code_refused_by_browser`): a name
+declared twice in one scope, `await` outside an async function, `yield`
+outside a generator, a regular expression that does not compile, what
+strict mode refuses (`delete` of a bare name, an octal literal, a
+reserved name as a variable).
 
-- `yield` outside a generator, `break` or `continue` with nowhere to
-  go, a label inside a label of the same name;
-- a regular expression the browser cannot compile, such as `/(/`;
-- what strict mode refuses: assigning to a call or a literal
-  (`f() = 1`), `delete` of a bare name, an octal literal (`010`), a
-  reserved name as a variable (`let`, `static`, `implements`);
-- `super` outside a method, `new.target` outside a function, two
-  `__proto__` in one object literal, a `#name` its class does not
-  declare.
-
-The browser's console names the error and its line in the client file,
-where a comment above each function gives the handler's file and line.
-
-Nor does the build catch what fails while the code runs: a name that
+The build does not catch what fails while the code runs: a name that
 is not defined, a call of what is not a function, a property of `null`
 or `undefined`, an error thrown, a loop that does not end. Those fail
 in the browser one handler or `{{ }}` at a time, and the console shows
@@ -329,7 +319,7 @@ error[operation_name_too_long]: an operation's name is longer than 255 character
  --> src/orders.ts:1:4
   |
 1 | // [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_plac...
-  |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `place_order_place_order_place_order_place_order_place_order_plac...` is longer than 255 characters
+  |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_or...` is longer than 255 characters
   |
   = in: [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_o...
   = why: a server checks that its sidecar was built with the same operations by a checksum of their names, which holds each name's length in one byte
@@ -1089,22 +1079,6 @@ error[worker_failed_not_one_name]: a worker's `// failed` is not one operation's
   = in: [worker] .charge_payment
   = why: a worker has one operation that runs when it fails
   = help: write one name with its dot and nothing after it: `// failed .payment_failed`
-```
-
-## `body_max_too_small`
-
-the project's body limit is smaller than a worker's failure operation is given.
-
-```
-error[body_max_too_small]: the project's body limit is smaller than a worker's failure operation is given
- --> src/orders.ts:1:4
-  |
-1 | // [worker] .charge_payment
-  |    ^^^^^^^^^^^^^^^^^^^^^^^^ a worker, and a body limit of 4096 (the default)
-  |
-  = in: [worker] .charge_payment
-  = why: a worker's failure operation is given the data the worker was dispatched with, its name and how it ended, as its `data`
-  = help: set `body_max = 4208` or more in `.tigerweb`
 ```
 
 ## `cron_every_missing`
@@ -2237,32 +2211,17 @@ error[write_replace]: a write replaces rows (REPLACE)
 
 ## `client_tagged_template`
 
-a handler or `{{ }}` in a tagged template.
+a handler, a signals script or `{{ }}` in a tagged template.
 
 ```
-error[client_tagged_template]: a handler or `{{ }}` in a tagged template
- --> src/notes.ts:1:26
+error[client_tagged_template]: a handler, a signals script or `{{ }}` in a tagged template
+ --> src/notes.ts:1:34
   |
 1 | export const page = html`<button onclick="save()">Save</button>`;
-  |                          ^^^^^^^ a tagged template
+  |                                  ^^^^^^^ a tagged template's markup is not read
   |
-  = why: the tag function receives the raw text too, so the build cannot rewrite it without changing what the program sees
-  = help: write the page in an untagged template literal
-```
-
-## `client_handler_outside_markup`
-
-a handler attribute in a string that holds no tag.
-
-```
-error[client_handler_outside_markup]: a handler attribute in a string that holds no tag
- --> src/notes.ts:1:17
-  |
-1 | const extra = ' onclick="save()"';
-  |                 ^^^^^^^^^ `onclick` outside markup
-  |
-  = why: the build reads a literal as markup when it holds a tag; this one does not, so the build cannot tell whether this is an attribute, and it would reach the browser as written, where the page's policy refuses it
-  = help: write `onclick` in the literal that holds its tag; to choose it, choose between whole literals: `${cond ? ` onclick="..."` : ""}`
+  = why: the tag function is given the template's parts and returns what it likes, so the build cannot compile or rewrite what is in them: it checks only where the template's server values go
+  = help: write the page in an untagged template literal (`String.raw` is read as one)
 ```
 
 ## `client_literal_starts_in_tag`
@@ -2322,7 +2281,7 @@ error[client_text_lt_starts_tag]: a `<` in a string the build cannot tell is not
   |                 ^^^ ends right after `<`
   |
   = why: the build reads every string as a piece of a page unless the code shows it is not (compared with `===`, a `case`, searched or split by): glued before more text (with `+`, by a function, in an array that is joined), a `<` here is the start of a tag to the browser, and the letters, spaces and `=` after it, a server value's among them, which the markup encoder leaves as they are, are its name and attributes
-  = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`) or write the character as `"\x3c"`; a server value never goes right after a `<`: put it in text or a quoted attribute
+  = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`), however the character is written (`"\x3c"` is the same `<`); a server value never goes right after a `<`: put it in text or a quoted attribute
 ```
 
 ## `client_nested_literal_changes_context`
@@ -2355,6 +2314,22 @@ error[client_hole_in_script_attribute]: a server value in an attribute of a `<sc
   |
   = why: a script's type and address decide what runs; the build reads them, so they are written in the literal
   = help: write the attribute without `${}`
+```
+
+## `client_hole_in_plain_script`
+
+a server value in a script that is not a signals script.
+
+```
+error[client_hole_in_plain_script]: a server value in a script that is not a signals script
+ --> src/notes.ts:2:51
+  |
+1 | export function render() {
+2 |   return `<script type="application/json">{"who":"${customer}"}</script>`;
+  |                                                   ^^^^^^^^^^^ a server value here
+  |
+  = why: a script's text is code, or data its reader parses, and the markup encoder writes neither: in a plain script the value runs as code, and in a data script (`application/json`) a quote in it ends the string
+  = help: send it as a signal's first value, `sig name = ${value(...)};` in a `<script type="kissly">`, or in a `data-` attribute through the markup encoder
 ```
 
 ## `client_hole_unquoted`
@@ -2421,20 +2396,52 @@ error[client_marker_comment]: a comment in the engine's own form
   = help: write the comment another way
 ```
 
-## `client_raw_text_in_foreign`
+## `client_markup_declaration`
+
+a `<!...>`, `<?...>` or `</...>` that is neither a comment, the doctype nor a tag.
+
+```
+error[client_markup_declaration]: a `<!...>`, `<?...>` or `</...>` that is neither a comment, the doctype nor a tag
+ --> src/notes.ts:2:16
+  |
+1 | export function render() {
+2 |   return `<svg><![CDATA[ a < b ]]></svg>`;
+  |                ^^^^^^^^^ a CDATA section
+  |
+  = why: a browser reads `<![CDATA[` as a section that runs to `]]>` inside <svg> and <math> and as a comment that ends at the first `>` everywhere else, so what follows it, a server value among it, is markup in one reading and text in the other; the other forms are comments to today's browsers and may be more to the next. The build does not guess which reading a browser takes
+  = help: in an svg pasted from a file, delete the first line (`<?xml ... ?>`) and every `<![CDATA[` and `]]>` (keep what is between them, with `<` as `&lt;` and `&` as `&amp;`): a browser needs none of them in a page. Elsewhere, write a comment as `<!-- ... -->`, and a `<` that is text as `&lt;`
+```
+
+## `client_plaintext`
+
+a <plaintext> element.
+
+```
+error[client_plaintext]: a <plaintext> element
+ --> src/notes.ts:2:26
+  |
+1 | export function render() {
+2 |   return `<p>The log:</p><plaintext>`;
+  |                          ^^^^^^^^^^ nothing after it is markup
+  |
+  = why: after <plaintext> a browser reads the rest of the page as text, or as markup inside <svg> and <math>: the build cannot place anything that follows it
+  = help: show text in a <pre>, with `<` written `&lt;`
+```
+
+## `client_raw_text_read_two_ways`
 
 an element whose content is read two ways.
 
 ```
-error[client_raw_text_in_foreign]: an element whose content is read two ways
- --> src/notes.ts:2:16
+error[client_raw_text_read_two_ways]: an element whose content is read two ways
+ --> src/notes.ts:2:19
   |
 1 | export function render() {
-2 |   return `<svg><style><b onclick="go()">x</b></style></svg>`;
-  |                ^^^^^^^ inside <svg>
+2 |   return `<select><xmp><option title="</xmp>${esc(name)}</option></select>`;
+  |                   ^^^^^ the content of <xmp>
   |
-  = why: inside <svg> and <math> the browser reads the content of <style>, <textarea>, <title> and the like as markup, where the build reads it as text: a handler, `{{ }}`, script or marker there would be neither rewritten nor refused
-  = help: keep handlers, `{{ }}`, scripts and markers out of it and close every tag, comment and quote in it, or close the <svg> first
+  = why: a browser reads the content of <style>, <script>, <textarea>, <title>, <xmp>, <iframe>, <noembed>, <noframes> and <noscript> as text in most places and as markup in others (inside <svg> and <math>, in a <select>, a <noscript> read without scripts). The build does not guess where this one stands: its content must be safe read both ways, and read as markup this one holds a handler, a script or a marker, does not end where its text ends, or puts a server value where markup's rules do not allow one
+  = help: keep handlers, scripts and markers out of it, close every tag, comment and quote in it, put server values in its text or in quoted values, and write a `<` that is text as `&lt;` (in <textarea> and <title>) or leave it out
 ```
 
 ## `client_live_in_noscript`
@@ -2451,22 +2458,6 @@ error[client_live_in_noscript]: a handler, `{{ }}`, script or marker inside <nos
   |
   = why: its content shows only where no script runs, and the engine reads it as markup in an arriving page but the browser as text in the document
   = help: put the live part outside the <noscript>
-```
-
-## `client_noscript_read_two_ways`
-
-the content of <noscript> is not plain markup.
-
-```
-error[client_noscript_read_two_ways]: the content of <noscript> is not plain markup
- --> src/notes.ts:2:21
-  |
-1 | export function render() {
-2 |   return `<noscript><p title="x</noscript>`;
-  |                     ^^^^^^^^ read two ways
-  |
-  = why: read as markup (as the engine reads an arriving page) it does not end where its text ends, or it puts a server value inside a tag or comment
-  = help: close every tag, comment and quote inside the <noscript>, and put server values in text or quoted values
 ```
 
 ## `client_framework_attribute`
@@ -2497,7 +2488,7 @@ error[client_script_type_encoded]: a character reference in a script's type
 2 |   return `<script type="&#107;issly">sig n = 1;</script>`;
   |                         ^^^^^^ encoded
   |
-  = why: the browser decodes it (`&#107;issly` is `kissly`) and the engine would take the script for a signals script the build never read
+  = why: the browser decodes it (`&#107;issly` is `kissly`); the build takes a signals script by its type as written, and would leave this one in the page unread
   = help: write the type as plain text
 ```
 
@@ -2555,13 +2546,13 @@ an inline <script> the page's policy refuses.
 
 ```
 error[client_inline_script]: an inline <script> the page's policy refuses
- --> src/notes.ts:2:11
+ --> src/notes.ts:2:51
   |
 1 | export function render() {
-2 |   return `<script>start()</script>`;
-  |           ^^^^^^^^ runs nowhere
+2 |   return `<button onclick="start()">Start</button><script>function start() {}</script>`;
+  |                                                   ^^^^^^^^ runs nowhere
   |
-  = why: every page with the client is sent with a strict content security policy (no inline script): the browser will not run this and logs an error at every load
+  = why: this project writes the client's syntax (a handler, a `{{ }}`, a signals script or `js`), so its pages load the engine and are sent with a strict content security policy (no inline script): the browser will not run this and logs an error at every load
   = help: move it to a file of `assets/` and load it with `<script src="/assets/...">`, or write it as a signals script, `<script type="kissly">`
 ```
 
@@ -2593,8 +2584,164 @@ error[client_script_not_closed]: a signals script is not closed in its literal
 2 |   return `<script type="kissly">sig n = 1;`;
   |           ^^^^^^^ ends before `</script>`
   |
-  = why: the build compiles a signals script from one literal; the rest is glued on with `+` or comes from another function, so the engine would find code the build never read
+  = why: the build compiles a signals script from one literal; the rest is glued on with `+` or comes from another function, so the build cannot take the script out of the page
   = help: open and close the script in one string or template literal; glue the page around it, not through it
+```
+
+## `client_value_outside_sig`
+
+`value(...)` in an attribute.
+
+```
+error[client_value_outside_sig]: `value(...)` in an attribute
+ --> src/notes.ts:2:21
+  |
+1 | export function render() {
+2 |   return `<p title="${value(title)}">x</p>`;
+  |                     ^^^^^^^^^^^^^^^ the encoder for a script
+  |
+  = why: `value` writes JSON for a `sig`'s first value: a string's own `"` ends the attribute, and the rest of it is read as attributes
+  = help: encode an attribute's value with the markup encoder (`esc`); `value` is for `sig x = ${value(x)};`
+```
+
+## `client_srcdoc`
+
+a server value or `{{ }}` in `srcdoc`.
+
+```
+error[client_srcdoc]: a server value or `{{ }}` in `srcdoc`
+ --> src/notes.ts:2:27
+  |
+1 | export function render() {
+2 |   return `<iframe srcdoc="${esc(preview)}"></iframe>`;
+  |                           ^^^^^^^^^^^^^^^ a server value in a page of its own
+  |
+  = why: `srcdoc` is a whole page of the same origin: the browser decodes the attribute and reads its text as markup again, so a visitor's text there is tags and scripts the build never read
+  = help: write `srcdoc` as fixed text, or serve the page from a route and name it in `src`
+```
+
+## `client_script_type_not_exact`
+
+a signals script whose type is not exactly `kissly`.
+
+```
+error[client_script_type_not_exact]: a signals script whose type is not exactly `kissly`
+ --> src/notes.ts:2:25
+  |
+1 | export function render() {
+2 |   return `<script type="Kissly">sig n = 1;</script>`;
+  |                         ^^^^^^ not `type="kissly"`
+  |
+  = why: the build takes a signals script by its type as written, lower case and without spaces; this one it would leave in the page, and its signals would not exist
+  = help: write `<script type="kissly">`
+```
+
+## `client_script_comment_open`
+
+`<!--` inside a script.
+
+```
+error[client_script_comment_open]: `<!--` inside a script
+ --> src/notes.ts:2:43
+  |
+1 | export function render() {
+2 |   return `<script type="application/json"><!-- {"a": 1} --></script>`;
+  |                                           ^^^^ `<!--` in a script's content
+  |
+  = why: after `<!--` a browser reads a script otherwise than the build does: a later `<script` there makes the next `</script>` part of the script's text, so the script goes on past where the build read its end, and the markup after it, a server value's place among it, is read as something else. The build does not follow that reading; it refuses what begins it, in a script of any type, with or without `src`
+  = help: delete the `<!--` (and its `-->`): no browser needs a script's content hidden in a comment; in a string or in JSON, write the `<` as `\u003c`
+```
+
+## `client_import_leaves_project`
+
+an import of a file that is not the project's own.
+
+```
+error[client_import_leaves_project]: an import of a file that is not the project's own
+ --> src/notes.ts:1:24
+  |
+1 | import { layout } from "../../shared/layout.ts";
+  |                        ^^^^^^^^^^^^^ outside the project
+  |
+  = why: the build reads every file the handlers import, and the handlers that run are a copy under `tigerweb/run/` of exactly the files it read; a file outside the project's directory, in `node_modules/` or in `tigerweb/` is not one of them, and the import would fail when the server starts
+  = help: import it by a package's name (`node_modules` is found from the copy), or keep the file inside the project's directory
+```
+
+## `client_import_alias`
+
+an import the build cannot follow.
+
+```
+error[client_import_alias]: an import the build cannot follow
+ --> src/notes.ts:1:24
+  |
+1 | import { layout } from "#lib/layout";
+  |                        ^^^^^ a `#` import
+  |
+  = why: the build follows each import to the file and reads it, so that every page's code is code it checked; this name is resolved from configuration (a `package.json`'s `imports`, a URL, the file system's root), which the build does not read
+  = help: import the project's own file by its relative path (`./lib/layout.ts`), and a package by its name
+```
+
+## `client_import_not_found`
+
+an import of a file that is not there.
+
+```
+error[client_import_not_found]: an import of a file that is not there
+ --> src/notes.ts:1:24
+  |
+1 | import { layout } from "./layuot.ts";
+  |                        ^^^^^^^^^ no file for `src/layuot.ts`
+  |
+  = why: the build tried the names the loader tries (the path as written, `x.ts` for `x.js`, `.ts` and `.js` added to a path without one, a directory's `index`) and none is a file
+  = help: check the path against the file's name; an import is relative to the file it is written in
+```
+
+## `client_import_no_grammar`
+
+an import of a file the build does not read.
+
+```
+error[client_import_no_grammar]: an import of a file the build does not read
+ --> src/notes.ts:1:23
+  |
+1 | import { chart } from "./chart.tsx";
+  |                       ^^^^^^^^ `src/chart.tsx`
+  |
+  = why: the build reads TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`) and copies what it read to where the handlers run; a `.tsx`, a `.jsx`, a `.json` or any other file it does not read, and code or text from it would reach a page unchecked
+  = help: write the file as `.ts` (markup is written in template literals, not JSX); data goes in a `.ts` file as `export const`, or is read from the database
+```
+
+## `client_import_not_literal`
+
+an `import()` or `require()` of a path worked out when the code runs.
+
+```
+error[client_import_not_literal]: an `import()` or `require()` of a path worked out when the code runs
+ --> src/notes.ts:2:22
+  |
+1 | export async function report(name: string) {
+2 |   return await import("./reports/" + name + ".ts");
+  |                      ^^^^^^^^^^^^ not one plain string
+  |
+  = why: the build follows each import to the file and reads it; a path made when the code runs can name a file the build never read
+  = help: write the path as one string (`await import("./report.ts")`); to choose between files, write one `import()` for each and choose between those
+```
+
+## `client_tsconfig_paths`
+
+`paths` or `baseUrl` in a `tsconfig.json`.
+
+```
+error[client_tsconfig_paths]: `paths` or `baseUrl` in a `tsconfig.json`
+ --> tsconfig.json:3:5
+  |
+2 |   "compilerOptions": {
+3 |     "paths": { "@lib/*": ["./src/lib/*"] }
+  |     ^^^^^^^ `paths` gives imports other meanings
+  |
+  = why: with it the loader finds a project file under a name that reads as a package's (`@lib/layout`), and the build, which follows relative paths only, would never read that file
+  = help: delete `paths` and import the project's files by their relative paths
 ```
 
 ## `client_attribute_duplicate`
@@ -2609,8 +2756,8 @@ error[client_attribute_duplicate]: an attribute twice on one tag
 2 |   return `<button onclick="a()" onclick="b()">x</button>`;
   |                   ^^^^^^^ `onclick` again
   |
-  = why: the browser keeps the first and drops the rest; the build would mark both
-  = help: write `onclick` once
+  = why: the browser keeps the first and drops the rest; the build would mark both. Across literals too: an attribute in a `${...}` of a tag is on that tag
+  = help: write `onclick` once; choose between two values inside the one attribute, or between two literals in one `${...}`
 ```
 
 ## `client_handler_unquoted`
@@ -2914,6 +3061,70 @@ error[client_mirror_unchecked]: a control that sets a signal is not whole in its
   = help: write the whole control, with `value="{{draft}}"`, in one literal
 ```
 
+## `client_binding_reads_no_signal`
+
+a `{{ }}` that reads no signal.
+
+```
+error[client_binding_reads_no_signal]: a `{{ }}` that reads no signal
+ --> src/notes.ts:2:20
+  |
+1 | export function render() {
+2 |   return `<p>Hello {{first_name}}</p>`;
+  |                    ^^^^^^^^^^^^^^ no `sig` or script's function is read here
+  |
+  = why: a `{{ }}` is worked out again when a signal it reads changes, and the build replaces it with a marker for the engine: one that reads no signal and no function of a signals script never changes, and braces meant for another program (a mail merge, a template shown as text) would be erased
+  = help: declare the signal in this file (`sig name = ...;` in a `<script type="kissly">`). A page that is not for a browser (a mail a worker sends) belongs in a file no render imports, which the build does not read as a page. For braces a browser is to show as text, write `&#123;&#123;` and `&#125;&#125;`. Braces another program must find as they are (a mail's merge tag) cannot be written that way: keep them in a string of their own with no tag in it, which the build leaves as it is, and join it to the markup (`${merge}` where `const merge = "{{first_name}}"`)
+```
+
+## `client_binding_text_moved`
+
+a `{{ }}` in text where a browser keeps no text.
+
+```
+error[client_binding_text_moved]: a `{{ }}` in text where a browser keeps no text
+ --> src/notes.ts:2:63
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig total = 0;</script><table>{{total}}<tr><td>x</td></tr></table>`;
+  |                                                               ^^^^^^^^^ a browser moves text out of <table>
+  |
+  = why: text is not allowed directly inside this element: the browser moves it elsewhere and leaves the build's markers behind, so the engine would find no text to change
+  = help: put the `{{ }}` in an element that holds text: a cell (`<td>`), an `<option>`, or after the element
+```
+
+## `client_binding_in_template`
+
+a `{{ }}` inside a <template>.
+
+```
+error[client_binding_in_template]: a `{{ }}` inside a <template>
+ --> src/notes.ts:2:65
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 0;</script><template><p>{{n}}</p></template>`;
+  |                                                                 ^^^^^ in a template's content
+  |
+  = why: a template's content is no part of the page: a browser shows none of it and the engine fills nothing there, so the `{{ }}` would never change, there or in a copy of the content
+  = help: write the markup where it is shown; to show it only at times, bind `hidden`: `<div hidden="{{!open}}">`
+```
+
+## `client_handler_async_returns_false`
+
+`return false` in a handler that awaits.
+
+```
+error[client_handler_async_returns_false]: `return false` in a handler that awaits
+ --> src/notes.ts:2:64
+  |
+1 | export function render() {
+2 |   return `<form onsubmit="await operation.save_note(null, {}); return false">x</form>`;
+  |                                                                ^^^^^^^^^^^^ returned after the event is over
+  |
+  = why: a handler that uses `await` is an async function: what it returns is a promise, and by the time it settles the browser has already done the event's default
+  = help: call `event.preventDefault()` before the first `await`
+```
+
 ## `client_sig_not_first`
 
 a `sig` after the script's code, or inside it.
@@ -2926,7 +3137,7 @@ error[client_sig_not_first]: a `sig` after the script's code, or inside it
 3 | sig n = 1;</script>`;
   | ^^^^^ not in the first values
   |
-  = why: the engine reads a script's first values with a few lines and no parser, so every `sig` comes first, at the top level, with only space between them
+  = why: a script declares its signals, then its code: the build takes the `sig`s out of the page and every signal has its first value before any of the code runs
   = help: move the `sig` to the top of the script; use `let` for a function's own variable
 ```
 
@@ -2944,22 +3155,6 @@ error[client_sig_not_one_name]: a `sig` declares something other than one name
   |
   = why: a signal is a name and a primitive value
   = help: write one `sig name = value;` per signal
-```
-
-## `client_sig_without_semicolon`
-
-a `sig` does not end with `;`.
-
-```
-error[client_sig_without_semicolon]: a `sig` does not end with `;`
- --> src/notes.ts:2:33
-  |
-1 | export function render() {
-2 |   return `<script type="kissly">sig n = 1
-  |                                 ^^^^^ `n` has no `;`
-  |
-  = why: the engine finds the end of a first value at its `;`
-  = help: write `sig n = value;`
 ```
 
 ## `client_sig_declared_twice`
@@ -3006,7 +3201,7 @@ error[client_sig_encoder_required]: a signal's first value is a server value not
 2 |   return `<script type="kissly">sig body = ${note.body};</script>`;
   |                                            ^^^^^^^^^^^^ `body` is not `value(...)`
   |
-  = why: the engine reads a first value as JSON; only `value()` writes the server's value as JSON a script can hold (a `</script>`, a quote or a line break in the data would end the script, end the string or run as code)
+  = why: the server's first values travel in the page as a JSON list; only `value()` writes a value as JSON a script element can hold (a `</script>` or a quote in the data would end the element or the string)
   = help: write `sig body = ${value(...)};`
 ```
 
@@ -3038,8 +3233,40 @@ error[client_sig_not_json]: a signal's first value is not written as JSON
 2 |   return `<script type="kissly">sig s = 'hi';</script>`;
   |                                         ^^^^ `s` is not JSON
   |
-  = why: the engine reads first values with `JSON.parse`: single quotes, a leading `.`, `+`, `_` separators, hex and JavaScript's own escapes are not JSON
+  = why: a first value is data, written one way whether it is a literal or the server's: single quotes, a leading `.`, `+`, `_` separators, hex and JavaScript's own escapes are not JSON
   = help: write the first value of `s` as JSON: `"text"`, `12`, `true`
+```
+
+## `client_sig_not_finite`
+
+a `sig`'s first value is a number a signal cannot hold.
+
+```
+error[client_sig_not_finite]: a `sig`'s first value is a number a signal cannot hold
+ --> src/notes.ts:2:43
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig big = 1e999;</script>`;
+  |                                           ^^^^^ `big` would be Infinity
+  |
+  = why: a signal holds a boolean, a finite number or a string; this number is past what JavaScript's numbers hold, and the engine would refuse the page
+  = help: write a number below 1.8e308, or a string
+```
+
+## `client_script_return`
+
+`return` at the top of a signals script.
+
+```
+error[client_script_return]: `return` at the top of a signals script
+ --> src/notes.ts:3:12
+  |
+2 |   return `<script type="kissly">sig n = 1;
+3 | if (n > 1) return;
+  |            ^^^^^^ ends the script
+  |
+  = why: a signals script's code is compiled as the body of a function that gives the engine the script's functions at its end: a `return` before it would leave the page without them
+  = help: write the rest in an `if`, or in a function
 ```
 
 ## `client_sig_reads_signal`
@@ -3056,22 +3283,6 @@ error[client_sig_reads_signal]: a signal's first value reads a signal
   |
   = why: a `sig` is a value, set once: not a formula, and not a copy taken once in silence
   = help: show the formula with `{{...}}`, or write a function and show `{{f()}}`; `a` itself is shown with `{{a}}`
-```
-
-## `client_sig_unreadable`
-
-the engine would read these first values otherwise.
-
-```
-error[client_sig_unreadable]: the engine would read these first values otherwise
- --> src/notes.ts:2:33
-  |
-1 | export function render() {
-2 |   return `<script type="kissly">sig s = "a" ;</script>`;
-  |                                 ^^^^^ read otherwise by the engine
-  |
-  = why: the engine reads each `sig name = <JSON>;` with a few lines and no parser: a value spread over lines, or space before its `;` after a string, is read otherwise than the build read it
-  = help: write each `sig` on one line, its `;` right after its value
 ```
 
 ## `client_name_collides`
@@ -3201,20 +3412,36 @@ error[client_literals_too_deep]: templates nest too deep
   = help: build the inner part in a function of its own
 ```
 
-## `client_literals_unreadable`
+## `client_file_not_parsed`
 
-the build cannot read this file's strings.
+the build cannot read this file.
 
 ```
-error[client_literals_unreadable]: the build cannot read this file's strings
+error[client_file_not_parsed]: the build cannot read this file
+ --> src/notes.ts:2:1
+  |
+1 | const a = `<p>hello</p>`;
+2 | const b = "unclosed;
+  | ^^^^^^^ not read as TypeScript from here
+  |
+  = why: the build finds a file's strings and templates in its syntax tree, never by guessing where one ends, and this file has no whole tree: a syntax error here, or syntax newer than the build's parser (tree-sitter-typescript)
+  = help: fix what the TypeScript compiler reports here; if it reports nothing, write this statement in older syntax
+```
+
+## `client_literals_unreadable`
+
+the build cannot read this literal.
+
+```
+error[client_literals_unreadable]: the build cannot read this literal
  --> src/notes.ts:2:11
   |
 1 | const a = `<p>{{1}}</p>`;
-2 | const b = "unclosed;
-  |           ^^^^^^^^^ reading stopped here
+2 | const b = "\u{110000}";
+  |           ^^^^^^^^^^^ this string or template
   |
-  = why: the build reads every string and template of a file that writes the client, and this literal does not end, or has an escape the language refuses
-  = help: fix the literal; the TypeScript compiler says what is wrong with it
+  = why: it has an escape the language refuses (`\u{110000}`, `\x4`), so its value is not known to the build
+  = help: fix the escape; the TypeScript compiler says what is wrong with it
 ```
 
 ## `client_operation_computed`
@@ -3319,16 +3546,16 @@ the same text compiled two ways.
 
 ```
 error[client_same_text_two_ways]: the same text compiled two ways
- --> src/orders.ts:2:14
+ --> src/orders.ts:2:59
   |
 1 | export function render() {
-2 |   return `<p>{{label}}</p>`;
-  |              ^^^^^^^^^ `label` is another kind of name here
- --> src/notes.ts:2:65
+2 |   return `<script type="kissly">sig count = 0;</script><p>{{label + count}}</p>`;
+  |                                                           ^^^^^^^ `label` is another kind of name here
+ --> src/notes.ts:2:80
   |
 1 | export function render() {
-2 |   return `<script type="kissly">sig label = "Notes";</script><p>{{label}}</p>`;
-  |                                                                 ^^^^^^^^^ here it is another
+2 |   return `<script type="kissly">sig label = "Notes"; sig count = 0;</script><p>{{label + count}}</p>`;
+  |                                                                                ^^^^^^^ here it is another
   |
   = why: the engine finds a piece's function by its text: in one file this name is a signal or a script's function, in the other something else, so one text would need two functions
   = help: rename `label` in one of the two files, or make it the same kind of name in both
@@ -3415,36 +3642,20 @@ error[client_js_code_two_ways]: the same code of `js` with other values
   = help: give both the same names, or write the two codes apart
 ```
 
-## `client_declared_twice`
+## `client_code_refused_by_browser`
 
-a name is declared twice in one scope.
+client code a browser refuses to load.
 
 ```
-error[client_declared_twice]: a name is declared twice in one scope
- --> src/notes.ts:2:47
+error[client_code_refused_by_browser]: client code a browser refuses to load
+ --> src/notes.ts:2:28
   |
 1 | export function render() {
-2 |   return `<button onclick="let total = 1; let total = 2; go(total)">x</button>`;
-  |                                               ^^^^^ `total` again
+2 |   return `<button onclick="x = a ?? b || c">x</button>`;
+  |                            ^^^^^ Unexpected token '||'
   |
-  = why: the client file is one JavaScript module, and a browser refuses a module that declares a name twice with `let`, `const`, `class` or a block's function, or twice as a parameter: no page would run any of its code
-  = help: rename one of the two, or assign the first (`total = ...`) instead of declaring it again; a handler's code is the body of a function of `$ks`, `$kf`, `operation` and `event`, a signals script's of `$ks`, `$kf` and `operation`
-```
-
-## `client_await_not_async`
-
-`await` outside an async function.
-
-```
-error[client_await_not_async]: `await` outside an async function
- --> src/notes.ts:2:16
-  |
-1 | export function render() {
-2 |   return `<p>{{await count()}}</p>`;
-  |                ^^^^^ not in an async function
-  |
-  = why: the client file is one JavaScript module, where `await` is only an operator of an async function and a browser refuses the module otherwise: no page would run any of its code. A handler is an async function; a `{{ }}`, the top of a signals script and the code of `js` are not: they run to their end at once
-  = help: await in a handler, or in an `async function` of the signals script that a handler calls: `async function save() { await operation.save_note(id, data); }`
+  = why: the client file is one JavaScript file, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets many such errors through (a name declared twice, `await` outside an async function, an octal literal), so it gives the whole file to node's, which is a browser's
+  = help: fix the code here; the words are the JavaScript parser's own
 ```
 
 ## `asset_not_found`
@@ -3722,5 +3933,5 @@ error[engine_file_refused]: the browser's file does not parse
   |                         ^ a browser stops here: Invalid regular expression flags
   |
   = why: every page of the project loads one file, the engine and the project's handlers, bindings and scripts in it, and a browser that cannot parse it runs none of it; the build parses the file as it is served, whole, before it serves it
-  = help: the line shown is the build's copy of code a page wrote, and the comment above it in `tigerweb/kissly.generated.js` names the handler file, line and column it came from: correct the code there
+  = help: the place is in no piece of the project's code that the build can name (an error in a piece is said at its handler file): read the line in `tigerweb/kissly.generated.js`; a comment above it, if there is one, names the handler file, line and column it came from
 ```

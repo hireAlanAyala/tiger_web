@@ -55,7 +55,7 @@ fn example_check(kind: Kind) !void {
     const example = examples.example_of(kind);
     // A second place in a file of its own is where the text was first
     // written: that file is built before the example's.
-    var files_buffer: [3]File = undefined;
+    var files_buffer: [4]File = undefined;
     var files_count: u16 = 0;
     var related_file: u16 = 0;
     if (example.related) |place| {
@@ -72,25 +72,22 @@ fn example_check(kind: Kind) !void {
     files_count += 1;
     files_buffer[files_count] = examples_client.beside;
     files_count += 1;
+    files_buffer[files_count] = examples_client.chart;
+    files_count += 1;
     const files = files_buffer[0..files_count];
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-
-    const sources = try arena.allocator().alloc(u16, files.len);
-    for (sources, 0..) |*source, index| source.* = @intCast(index);
     var renders_buffer: [1]client_build.Render = undefined;
-    var list: diagnostic.List = .{};
-    const output = try client_build.build(arena.allocator(), &list, .{
-        .files = files,
-        .sources = sources,
-        .operations = &operations,
-        .renders = renders_of(example.source, example_file, &renders_buffer),
-        .development = true,
-    });
-    // What the build compiled beside the refusal is still one module.
-    if (output.active) try client_build.table_check(output.table);
+    const result = try client_build.test_build_renders(
+        files,
+        &operations,
+        renders_of(example.source, example_file, &renders_buffer),
+    );
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
 
+    const list = &result.list;
     const span = examples.span_find(example.source, example.at, example.after);
     for (list.errors_slice()) |found| {
         if (found.kind != kind) continue;
@@ -140,26 +137,12 @@ test "client_build: every client kind's example is refused by the build as it sh
     try testing.expectEqual(@as(u32, 0), failed);
 }
 
-test "client_build: the file an example is built beside is refused nothing" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-
-    var list: diagnostic.List = .{};
-    const output = try client_build.build(arena.allocator(), &list, .{
-        .files = &.{examples_client.beside},
-        .sources = &.{0},
-        .operations = &operations,
-        .renders = &.{},
-        .development = true,
-    });
-    try testing.expect(output.active);
-    try testing.expectEqual(@as(u32, 0), list.errors_total);
-    try client_build.table_check(output.table);
-}
-
 test "client_build: the engine's address is the digest of what it serves, in every page" {
-    const source_a = "export const page = `<html><head></head><p>{{1}}</p></html>`;\n";
-    const source_b = "export const page = `<html><head></head><p>{{2}}</p></html>`;\n";
+    const signals = "<script type=\"kissly\">sig n = 1;</script>";
+    const source_a = "export const page = `<html><head></head>" ++ signals ++
+        "<p>{{n + 1}}</p></html>`;\n";
+    const source_b = "export const page = `<html><head></head>" ++ signals ++
+        "<p>{{n + 2}}</p></html>`;\n";
     var digests: [3][32]u8 = undefined;
     for ([_][]const u8{ source_a, source_b, source_a }, &digests) |source, *digest| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -173,8 +156,10 @@ test "client_build: the engine's address is the digest of what it serves, in eve
             .renders = &.{},
             .development = false,
         });
+        const stderr = std.io.getStdErr().writer();
+        var files = std.ArrayList(diagnostic.File).init(arena.allocator());
+        try client_build.module_check(arena.allocator(), &list, &files, &output, stderr);
         try testing.expectEqual(@as(u32, 0), list.errors_total);
-        try client_build.table_check(output.table);
         // What is served is the engine's file, the engine joined with
         // the table: the digest is its.
         const engine = output.engine.?;

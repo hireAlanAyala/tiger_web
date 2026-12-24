@@ -426,9 +426,7 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
         std.debug.print("{s}: {s}\n", .{ @tagName(found.kind), found.name.slice() });
     }
     try testing.expectEqual(@as(u32, 0), page.list.errors_total);
-    // No client syntax: no engine, and still a copy.
-    try testing.expect(!page.output.active);
-    try testing.expect(page.output.copied);
+    // No client syntax: no engine.
     try testing.expect(page.output.engine == null);
     const expected = try std.fmt.allocPrint(arena,
         \\export function render(ctx) {{
@@ -456,21 +454,23 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
     , .{ .css = css, .logo = logo });
     try testing.expectEqualStrings(expected, page.output.copies[0]);
 
-    // A project that names no file is built as before: its own files run.
+    // A file that names no file of the project's is copied as it is.
     const plain = "export const page = `<p>/assets/app.css</p>`;\n";
     const untouched = try page_build(arena, &project.table, plain);
-    try testing.expect(!untouched.output.copied);
-    try testing.expect(untouched.output.copies[0].ptr == plain.ptr);
+    try testing.expectEqualStrings(plain, untouched.output.copies[0]);
 
     // Beside the client's syntax: both are rewritten, and an attribute
     // the client's build rewrites whole is the client's.
     const client = "export const page = `<html><head><link href=\"/assets/app.css\"></head>" ++
-        "<img src=\"/assets/img/logo.png\" title=\"{{1}}\" " ++
-        "onclick=\"go( 1 / assets / 2 )\"><p>{{2}}</p></html>`;\n";
+        "<script type=\"kissly\">sig n = 1;</script>" ++
+        "<img src=\"/assets/img/logo.png\" title=\"{{n}}\" " ++
+        "onclick=\"n = ( 1 / assets / 2 )\"><p>{{n + 1}}</p></html>`;\n";
     const both = try page_build(arena, &project.table, client);
+    for (both.list.errors_slice()) |found| {
+        std.debug.print("{s}: {s}\n", .{ @tagName(found.kind), found.name.slice() });
+    }
     try testing.expectEqual(@as(u32, 0), both.list.errors_total);
-    try testing.expect(both.output.active);
-    try testing.expect(both.output.copied);
+    try testing.expect(both.output.engine != null);
     const copy = both.output.copies[0];
     try testing.expect(std.mem.indexOf(u8, copy, css) != null);
     try testing.expect(std.mem.indexOf(u8, copy, logo) != null);

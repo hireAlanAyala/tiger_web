@@ -37,6 +37,7 @@
 //! `sim_sidecar_workers.zig` tests.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const constants = @import("framework/constants.zig");
@@ -71,7 +72,7 @@ const Wal = wal_mod.WalType(Operation);
 
 const lineage: u128 = 0x6c696e65616765;
 const lineage_foreign: u128 = 0x666f726569676e;
-const pending_max = constants.in_flight_workers_max;
+const pending_max = constants.pending_dispatches_max;
 const snapshots_max = 3;
 
 /// One thing the schedule did that could be in the log.
@@ -90,6 +91,8 @@ const Tx = struct {
     /// Where its entry ends in the log file; 0 when the log does not
     /// hold it (never written, cut, or lost).
     log_end: u64,
+    /// With `run_ended`: the end it records (`EndKind`).
+    end: EndKind = .none,
 
     /// The four terminal kinds, by `wal.EntryFlags`: 1 and 4 are written
     /// in the transaction of the operation submitted for the dispatch;
@@ -106,14 +109,16 @@ const Tx = struct {
         run_named_none,
         /// 4: the worker's failure operation committed.
         completion_failure,
+        /// 5: how the run of a dispatch ended. Resolves nothing.
+        run_ended,
     };
 
     fn in_transaction(kind: Kind) bool {
-        return kind != .dead_dispatch and kind != .run_named_none;
+        return kind != .dead_dispatch and kind != .run_named_none and kind != .run_ended;
     }
 
     fn terminal(kind: Kind) bool {
-        return kind != .plain and kind != .dispatch;
+        return kind != .plain and kind != .dispatch and kind != .run_ended;
     }
 
     fn worker(tx: *const Tx) bool {
@@ -124,6 +129,23 @@ const Tx = struct {
 
 const Death = enum { none, before_log, at_commit, after_commit };
 
+/// The end an entry 5 records, as this fuzzer writes them: the run
+/// named an operation; it threw; its named operation failed for good,
+/// what it named kept (only after a named end).
+const EndKind = enum(u8) { none, named, threw, operation_failed };
+
+const end_named_data = "{\"charge_id\":\"ch_1\"}";
+const end_named: pd.PendingDispatch.Named = .{ .operation = 1, .id = 0xc4a7 };
+
+fn end_of(kind: EndKind) pd.PendingDispatch.End {
+    return switch (kind) {
+        .none => unreachable,
+        .named => .{ .named = end_named },
+        .threw => .{ .failed = .{ .ended = .threw } },
+        .operation_failed => .{ .failed = .{ .ended = .operation_failed, .named = end_named } },
+    };
+}
+
 const Event = enum {
     plain,
     dispatch,
@@ -131,6 +153,7 @@ const Event = enum {
     complete_failure,
     dead,
     named_none,
+    run_ends,
     death,
     log_breaks,
     machine_fails,
@@ -148,6 +171,11 @@ const Stats = struct {
     missing_reported: u64 = 0,
     refused: u64 = 0,
     recoveries_interrupted: u64 = 0,
+    /// Worker entries the log could not take, rolled back.
+    log_off_refused: u64 = 0,
+    /// Entries 5 written, and dispatches started with the end one gave.
+    runs_ended: u64 = 0,
+    ends_recovered: u64 = 0,
 };
 
 const Env = struct {
@@ -160,14 +188,19 @@ const Env = struct {
     storage: Storage = undefined,
     wal: Wal = undefined,
     recovered: Wal.PendingIndex = .{},
-    /// The dispatches the running server holds pending, by op.
+    /// The dispatches the running server holds pending, by op, and the
+    /// end each has (from an entry 5), beside it.
     pending: [pending_max]u64 = undefined,
+    pending_ends: [pending_max]EndKind = undefined,
     pending_len: u8 = 0,
     txs: std.ArrayList(Tx),
     txid_next: u64 = 1,
     /// Copies of the database, oldest first, all of this history.
     snapshots: u8 = 0,
-    scratch: [1024]u8 = undefined,
+    scratch: [wal_mod.entry_max]u8 = undefined,
+    /// The log's file was swapped for one that takes no writes; the
+    /// log learns it at its next write.
+    log_broken: bool = false,
     stats: Stats = .{},
 
     fn path(env: *Env, buf: *[200]u8, comptime name: []const u8, n: usize) [:0]const u8 {
@@ -194,6 +227,7 @@ const Env = struct {
             if (held != op) continue;
             env.pending_len -= 1;
             env.pending[at] = env.pending[env.pending_len];
+            env.pending_ends[at] = env.pending_ends[env.pending_len];
             return;
         }
     }
@@ -203,11 +237,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     const events_max = args.events_max orelse 2_000;
     var prng = PRNG.from_seed(args.seed);
 
-    var dir_buf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/tiger_wal_recovery_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        args.seed,
-    });
+    var dir_buf: [paths.path_max]u8 = undefined;
+    const dir = paths.temporary_seeded(&dir_buf, "wal_recovery_fuzz", args.seed, "");
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
     defer std.fs.cwd().deleteTree(dir) catch {};
@@ -224,13 +255,17 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     stop(&env);
 
     log.info("wal recovery fuzz done: transactions={d} starts={d} set_aside={d} " ++
-        "missing_reported={d} refused={d} recoveries_interrupted={d}", .{
+        "missing_reported={d} refused={d} recoveries_interrupted={d} log_off_refused={d} " ++
+        "runs_ended={d} ends_recovered={d}", .{
         env.stats.transactions,
         env.stats.starts,
         env.stats.asides,
         env.stats.missing_reported,
         env.stats.refused,
         env.stats.recoveries_interrupted,
+        env.stats.log_off_refused,
+        env.stats.runs_ended,
+        env.stats.ends_recovered,
     });
     // Generator-coverage gate: a run of this length that never set an
     // entry aside, reported a hole or refused a log tested nothing.
@@ -238,6 +273,9 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.asides > 0);
         assert(env.stats.missing_reported > 0);
         assert(env.stats.refused > 0);
+        // Entries 5 were written and read back.
+        assert(env.stats.runs_ended > 0);
+        assert(env.stats.ends_recovered > 0);
         assert(env.stats.recoveries_interrupted > 0);
     }
 }
@@ -276,6 +314,7 @@ fn event(env: *Env) !void {
         .complete_failure = 6,
         .dead = 3,
         .named_none = 3,
+        .run_ends = 6,
         .death = 8,
         .log_breaks = 2,
         .machine_fails = 4,
@@ -291,6 +330,7 @@ fn event(env: *Env) !void {
         .complete_failure => try transact(env, .completion_failure, .none),
         .dead => try dispatch_end(env, .dead_dispatch),
         .named_none => try dispatch_end(env, .run_named_none),
+        .run_ends => try run_ended(env),
         .death => {
             const kind = prng.enum_uniform(Tx.Kind);
             const death = prng.enum_uniform(Death);
@@ -302,6 +342,7 @@ fn event(env: *Env) !void {
             defer std.posix.close(full);
 
             try std.posix.dup2(full, env.wal.fd);
+            env.log_broken = true;
         },
         .machine_fails => try machine_fails(env),
         .snapshot => try snapshot(env),
@@ -330,10 +371,12 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
     // index when it dispatches: there is room for it.
     const dispatches = kind == .dispatch or (terminal and env.prng.boolean());
     if (kind == .dispatch and env.pending_len == pending_max) return;
-    // The server refuses a handle that dispatches once its log is off
-    // (`dispatches_have_log` in `server.zig`): no such transaction is
-    // made. The one whose own write turns the log off still is.
-    if (dispatches and env.wal.disabled) return;
+    // While the log is off the server makes no worker transaction: it
+    // refuses a handle that dispatches (`dispatches_have_log`) and
+    // submits nothing for a run that ended (`Workers.submitted_start`).
+    // The one whose own write turns the log off is rolled back
+    // (`Wal.commit_prepared`, below).
+    if (env.wal.disabled and (dispatches or terminal)) return;
     const completes: u64 = if (terminal)
         env.pending[env.prng.index(env.pending[0..env.pending_len])]
     else
@@ -378,9 +421,21 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
             null,
             &env.scratch,
         ),
-        .dead_dispatch, .run_named_none => unreachable,
+        .dead_dispatch, .run_named_none, .run_ended => unreachable,
     }
-    assert(env.wal.commit_prepared(&env.storage, &env.scratch));
+    switch (env.wal.commit_prepared(&env.storage, &env.scratch)) {
+        .written => {},
+        // A worker entry whose own write failed: nothing of it commits.
+        .log_off => {
+            assert(dispatches or terminal);
+            assert(env.wal.disabled);
+            env.wal.transaction_rolled_back();
+            env.storage.rollback();
+            env.stats.log_off_refused += 1;
+            return;
+        },
+        .marker_refused => unreachable,
+    }
     try env.txs.append(.{
         .txid = txid,
         .op = op,
@@ -403,6 +458,7 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
     if (dispatches) {
         assert(env.pending_len < pending_max);
         env.pending[env.pending_len] = op;
+        env.pending_ends[env.pending_len] = .none;
         env.pending_len += 1;
     }
     if (death == .after_commit) {
@@ -417,20 +473,29 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
 fn dispatch_end(env: *Env, kind: Tx.Kind) !void {
     assert(!Tx.in_transaction(kind));
     if (env.pending_len == 0) return;
+    // While the log is off nothing is resolved (`Workers.submitted_start`).
+    if (env.wal.disabled) return;
     const completes = env.pending[env.prng.index(env.pending[0..env.pending_len])];
     const op = env.wal.op;
-    const flags: wal_mod.EntryFlags = switch (kind) {
-        .dead_dispatch => .dead_dispatch,
-        .run_named_none => .run_named_none,
+    // As a server of version 4 wrote it, which this log's writes no
+    // longer do: on a file that takes writes.
+    if (kind == .dead_dispatch and env.log_broken) return;
+    switch (kind) {
+        .dead_dispatch => wt.append_dead_dispatch(
+            &env.wal,
+            .fuzz_worker,
+            1,
+            .{ .op = completes, .index = 0 },
+        ),
+        .run_named_none => env.wal.append_dispatch_end(
+            .fuzz_worker,
+            1,
+            .{ .op = completes, .index = 0 },
+            .run_named_none,
+            &env.scratch,
+        ),
         else => unreachable,
-    };
-    env.wal.append_dispatch_end(
-        .fuzz_worker,
-        1,
-        .{ .op = completes, .index = 0 },
-        flags,
-        &env.scratch,
-    );
+    }
     try env.txs.append(.{
         .txid = 0,
         .op = op,
@@ -440,6 +505,40 @@ fn dispatch_end(env: *Env, kind: Tx.Kind) !void {
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
     });
     env.pending_remove(completes);
+}
+
+/// How the run of a pending dispatch ended, an entry of no transaction
+/// (entry 5): a first end, or, after a named one, its operation failing
+/// for good. Written while the log is off too: it takes its place
+/// unwritten.
+fn run_ended(env: *Env) !void {
+    if (env.pending_len == 0) return;
+    const at = env.prng.index(env.pending[0..env.pending_len]);
+    const end: EndKind = switch (env.pending_ends[at]) {
+        .none => if (env.prng.boolean()) .named else .threw,
+        .named => .operation_failed,
+        .threw, .operation_failed => return,
+    };
+    const op = env.wal.op;
+    const data: []const u8 = if (end == .threw) "" else end_named_data;
+    env.wal.append_run_ended(
+        .fuzz_worker,
+        1,
+        .{ .op = env.pending[at], .index = 0 },
+        .{ .reference = 0x7e5, .end = end_of(end), .data = data },
+        &env.scratch,
+    );
+    env.pending_ends[at] = end;
+    try env.txs.append(.{
+        .txid = 0,
+        .op = op,
+        .kind = .run_ended,
+        .completes = env.pending[at],
+        .dispatches = false,
+        .log_end = if (env.wal.disabled) 0 else env.log_size(),
+        .end = end,
+    });
+    env.stats.runs_ended += 1;
 }
 
 fn dispatch_section() [1 + 11 + 2 + pd.dispatch_args_id_size]u8 {
@@ -557,11 +656,18 @@ fn log_kind_unknown(env: *Env) !void {
     var keep_buf: [200]u8 = undefined;
     const keep = env.path(&keep_buf, "kept-{d}.wal", 1);
     try std.fs.cwd().copyFile(env.wal_path, std.fs.cwd(), keep, .{});
+    // Past the last kind of this version: `run_ended`, which version 5
+    // added, is not one (until then this drew it now and then, and the
+    // start took the entry as the kind it is).
     const flags = env.prng.range_inclusive(
         u8,
-        @intFromEnum(wal_mod.EntryFlags.completion_failure) + 1,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
         std.math.maxInt(u8),
     );
+    comptime assert(!wal_mod.entry_kind_known(
+        wal_mod.format_version,
+        @intFromEnum(wal_mod.EntryFlags.run_ended) + 1,
+    ));
     // Its checksum is made to match. The marker is not this log's
     // database's, and is not used.
     var marker = wt.Marker{};
@@ -600,6 +706,7 @@ fn start(env: *Env) !void {
     recovery_interrupt(env);
 
     env.recovered = .{};
+    env.log_broken = false;
     env.wal = Wal.open(env.wal_path, &env.recovered, &env.storage, lineage) catch |err| {
         std.debug.panic("files of one history were refused: {}", .{err});
     };
@@ -614,6 +721,12 @@ fn start(env: *Env) !void {
     env.pending_len = env.recovered.len;
     for (env.recovered.entries[0..env.recovered.len], 0..) |*held, at| {
         env.pending[at] = held.id.op;
+        env.pending_ends[at] = if (held.state == .ended) switch (held.end) {
+            .none => unreachable,
+            .named => .named,
+            .failed => |failed| if (failed.named == null) .threw else .operation_failed,
+        } else .none;
+        if (held.state == .ended) env.stats.ends_recovered += 1;
     }
     verify(env);
 }
@@ -656,6 +769,7 @@ fn verify(env: *Env) void {
     assert(env.wal.op > identity.marker_op);
 
     var expected: [pending_max]u64 = undefined;
+    var expected_ends: [pending_max]EndKind = undefined;
     var expected_len: u8 = 0;
     var missing = false;
     for (env.txs.items) |*tx| {
@@ -668,16 +782,30 @@ fn verify(env: *Env) void {
         if (!in_log) continue;
 
         assert(env.wal.op > tx.op);
+        if (tx.kind == .run_ended) {
+            // I3: the end the log holds, the last one kept: a first, or
+            // a named end failing for good.
+            const at = std.mem.indexOfScalar(u64, expected[0..expected_len], tx.completes).?;
+            switch (tx.end) {
+                .named, .threw => assert(expected_ends[at] == .none),
+                .operation_failed => assert(expected_ends[at] == .named),
+                .none => unreachable,
+            }
+            expected_ends[at] = tx.end;
+            continue;
+        }
         if (Tx.terminal(tx.kind)) {
             // I1: what it resolves is unresolved, its dispatch's entry
             // in the log before it.
             const at = std.mem.indexOfScalar(u64, expected[0..expected_len], tx.completes).?;
             expected_len -= 1;
             expected[at] = expected[expected_len];
+            expected_ends[at] = expected_ends[expected_len];
         }
         if (tx.dispatches) {
             assert(expected_len < pending_max);
             expected[expected_len] = tx.op;
+            expected_ends[expected_len] = .none;
             expected_len += 1;
         }
     }
@@ -686,8 +814,19 @@ fn verify(env: *Env) void {
     // Pending is exactly what those entries say: the dispatches with
     // no terminal entry.
     assert(env.pending_len == expected_len);
-    for (expected[0..expected_len]) |op| {
-        assert(std.mem.indexOfScalar(u64, env.pending[0..env.pending_len], op) != null);
+    for (expected[0..expected_len], expected_ends[0..expected_len]) |op, end| {
+        const at = std.mem.indexOfScalar(u64, env.pending[0..env.pending_len], op).?;
+        // Each pending dispatch with the end its last entry 5 kept.
+        assert(env.pending_ends[at] == end);
+        const held = env.recovered.find(.{ .op = op, .index = 0 }).?;
+        if (end == .none) {
+            assert(held.state == .pending);
+        } else {
+            const data: []const u8 = if (end == .threw) "" else end_named_data;
+            assert(held.state == .ended);
+            assert(std.mem.eql(u8, held.end_data_slice(), data));
+            assert(held.reference == 0x7e5);
+        }
     }
     for (env.pending[0..env.pending_len]) |op| {
         assert(std.mem.indexOfScalar(u64, expected[0..expected_len], op) != null);

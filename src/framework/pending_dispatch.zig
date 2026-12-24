@@ -1,10 +1,11 @@
 //! In-memory pending dispatch index — tracks unresolved worker dispatches.
 //!
-//! Rebuilt from WAL on startup. Updated on dispatch commit and on the
-//! one terminal entry that resolves a dispatch (`wal.EntryFlags`: the
-//! named operation committed, the failure operation committed, the run
-//! named none, or neither operation committed). Bounded by
-//! in_flight_workers_max (comptime constant, static allocation).
+//! Rebuilt from WAL on startup. Updated on dispatch commit, on the
+//! entry that says how its run ended (`run_ended`), and on the one
+//! terminal entry that resolves a dispatch (`wal.EntryFlags`: the
+//! named operation committed, the failure operation committed, or the
+//! run named none). Bounded by `constants.pending_dispatches_max`
+//! (in flight and held; comptime, static allocation).
 //!
 //! The WAL is the source of truth. This index is derived state — it can
 //! always be rebuilt by replaying the WAL. The server owns the index;
@@ -13,10 +14,19 @@
 //! A dispatch's life here (`PendingDispatch.State`): `pending` until a
 //! worker process runs it, `running` while it runs, `ended` once the run
 //! has come to its end (`End`), which waits here until the operation
-//! submitted for it commits, or the dispatch ends without one. A
-//! dispatch read from the log at start was not resolved before the
-//! server stopped: it is `recovered`, and goes from `pending` straight
-//! to `ended` with `no_answer` (its worker is never run again).
+//! submitted for it commits. A dispatch read from the log at start was
+//! not resolved before the server stopped: it is `recovered`, and ends
+//! as the log's entry 5 says, or goes from `pending` straight to
+//! `ended` with `no_answer` (its worker is never run again). An ended
+//! dispatch whose failure operation was refused is `held` until new
+//! handler code pairs or the server starts again.
+//!
+//! The index grows only by a request's or a cron's handle, admitted
+//! against the places of those in flight (`pending_has_room` in
+//! `server_workers.zig`). An operation submitted for a dispatch takes
+//! the place of the one it resolves, and dispatches at most one
+//! (`constants.submitted_dispatches_max`): it is never refused for room,
+//! so no dispatch waits for a place only another's end can free.
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -39,6 +49,15 @@ pub const DispatchId = struct {
         // Op 0 is the log's root entry, which dispatches nothing.
         return id.op > 0 and id.index < constants.dispatches_per_handle_max;
     }
+
+    /// Recorded before `b`: by the op of its entry, then its place
+    /// there. The order the server runs and submits in, oldest first.
+    pub fn older(a: DispatchId, b: DispatchId) bool {
+        assert(a.valid());
+        assert(b.valid());
+        assert(!a.eql(b));
+        return a.op < b.op or (a.op == b.op and a.index < b.index);
+    }
 };
 
 pub const PendingDispatch = struct {
@@ -56,13 +75,34 @@ pub const PendingDispatch = struct {
     recovered: bool = false,
     /// Valid when `state == .ended`.
     end: End = .none,
-    /// A named operation's data. `end_data_len` is 0 for other ends.
+    /// The data of the operation the run named: with an end that is
+    /// `named`, or `failed` with `named` (`end_fail_named` keeps it).
+    /// `end_data_len` is 0 for other ends.
     end_data: [constants.worker_result_max]u8 = undefined,
     end_data_len: u16 = 0,
     /// A pipeline slot is running the operation submitted for it.
     in_slot: bool = false,
     /// The run's reference, for the failure record of what follows it.
     reference: u128 = 0,
+    /// How many times the operation submitted for its present end was
+    /// lost: not its doing (its request process closed, the time
+    /// limit, its CALL not sent, the marker not written). At
+    /// `constants.submitted_lost_max` a failure operation is `held`,
+    /// and a named operation's run ends `operation_failed`. Zero after
+    /// every change of `end`, and after a release.
+    lost: u8 = 0,
+    /// Its failure operation was answered and refused, or lost
+    /// `submitted_lost_max` times: nothing more is submitted for it
+    /// until a request process with other code pairs, or the server
+    /// starts again (`release`). In memory only: a start submits it.
+    held: bool = false,
+    /// The handlers' fingerprint of the request process whose answer
+    /// held it (`SidecarChannel.handlers_fingerprint`; 0 unknown): a
+    /// process that pairs with another releases it.
+    held_fingerprint: u128 = 0,
+    /// The operations submitted for it by this server, counted from 1:
+    /// the failure record's `attempt`.
+    submissions: u32 = 0,
 
     pub const State = enum(u8) {
         /// Recorded; no worker process runs it yet.
@@ -74,14 +114,33 @@ pub const PendingDispatch = struct {
         ended = 2,
     };
 
+    /// An operation a run named, and the id it gave it. Its data is
+    /// the dispatch's `end_data`.
+    pub const Named = struct {
+        operation: protocol.OperationValue,
+        id: u128,
+
+        pub fn eql(a: Named, b: Named) bool {
+            return a.operation == b.operation and a.id == b.id;
+        }
+    };
+
+    /// How a run failed, and, when it named an operation that did not
+    /// commit (`operation_failed`), what it named.
+    pub const Failed = struct {
+        ended: protocol.WorkerEnded,
+        named: ?Named = null,
+    };
+
     /// What a run comes to: it returned having named one operation,
     /// or none, or it failed. Exactly one per dispatch; only `named`
-    /// is ever changed, to `failed(operation_failed)`, when the named
-    /// operation does not commit (`end_fail_named`).
+    /// is ever changed, to `failed(operation_failed)` with what it
+    /// named kept, when the named operation does not commit
+    /// (`end_fail_named`).
     pub const End = union(enum) {
         none,
-        named: struct { operation: protocol.OperationValue, id: u128 },
-        failed: protocol.WorkerEnded,
+        named: Named,
+        failed: Failed,
     };
 
     /// The entry for one dispatch read from a handler's RESULT or from
@@ -116,18 +175,44 @@ pub const PendingDispatch = struct {
         return dispatch;
     }
 
+    /// Whether `end`, with `data`, is one a run can come to and the
+    /// log can say (entry 5): read from disk, so checked. `none` is
+    /// never in the log (entry 3 resolves it), and only a named end
+    /// that did not commit is `operation_failed`, carrying what it
+    /// named.
+    pub fn end_valid(end: End, data: []const u8) bool {
+        switch (end) {
+            .none => return false,
+            .named => |named| return named.operation != 0 and named_data_valid(data),
+            .failed => |failed| {
+                if ((failed.ended == .operation_failed) != (failed.named != null)) return false;
+                if (failed.named) |named| {
+                    return named.operation != 0 and named_data_valid(data);
+                }
+                return data.len == 0;
+            },
+        }
+    }
+
+    fn named_data_valid(data: []const u8) bool {
+        return data.len >= 2 and data.len <= constants.worker_result_max;
+    }
+
     /// The run has come to its end: a RESULT, its deadline, its
-    /// process's close; or, for a dispatch read from the log at start,
-    /// the server that ran it stopping (`no_answer`). `data` is a
-    /// named operation's, and empty for any other end. Set once (I3):
-    /// only `end_fail_named` changes it afterwards.
+    /// process's close; or, for a dispatch read from the log at start
+    /// with no end there, the server that ran it stopping
+    /// (`no_answer`). `data` is a named operation's, and empty for any
+    /// other end. Set once (I3): only `end_fail_named` changes it
+    /// afterwards.
     pub fn end_set(self: *PendingDispatch, end: End, data: []const u8) void {
         assert(!self.in_slot);
         assert(self.end_data_len == 0);
+        assert(self.lost == 0);
+        assert(!self.held);
         if (self.recovered) {
             assert(self.state == .pending);
             assert(end == .failed);
-            assert(end.failed == .no_answer);
+            assert(end.failed.ended == .no_answer);
         } else {
             assert(self.state == .running);
         }
@@ -138,38 +223,116 @@ pub const PendingDispatch = struct {
                 assert(data.len > 0);
             },
             .none => assert(data.len == 0),
-            .failed => |ended| {
+            .failed => |failed| {
                 assert(data.len == 0);
                 // Only a named operation that did not commit is
                 // `operation_failed` (`end_fail_named`): a run never
                 // ends so.
-                assert(ended != .operation_failed);
+                assert(failed.ended != .operation_failed);
+                assert(failed.named == null);
             },
         }
+        self.end_write(end, data);
+    }
+
+    /// The end the log holds for a dispatch read back at start (entry
+    /// 5), in the order the entries were written: the first sets it;
+    /// a later one is taken only as the named end failing with what it
+    /// named (`end_fail_named`). False, with nothing changed, for any
+    /// other (`Recovery.resolves_unmatched`): read from disk, so
+    /// checked and not asserted.
+    pub fn end_recovered(self: *PendingDispatch, end: End, data: []const u8) bool {
+        assert(!self.recovered);
+        assert(!self.in_slot);
+        assert(self.state != .running);
+        if (!end_valid(end, data)) return false;
+        switch (self.state) {
+            .pending => {
+                assert(self.end_data_len == 0);
+                self.end_write(end, data);
+                return true;
+            },
+            .ended => {
+                if (self.end != .named) return false;
+                if (end != .failed) return false;
+                const named = end.failed.named orelse return false;
+                if (!named.eql(self.end.named)) return false;
+                if (!std.mem.eql(u8, data, self.end_data_slice())) return false;
+                self.end = end;
+                assert(self.lost == 0);
+                return true;
+            },
+            .running => unreachable,
+        }
+    }
+
+    fn end_write(self: *PendingDispatch, end: End, data: []const u8) void {
+        assert(data.len <= constants.worker_result_max);
         self.state = .ended;
         self.end = end;
+        self.lost = 0;
         stdx.copy_disjoint(.exact, u8, self.end_data[0..data.len], data);
         self.end_data_len = @intCast(data.len);
     }
 
-    /// The named operation was submitted and did not commit: the
-    /// dispatch is to be submitted again, once, as its worker's failure
-    /// operation, which is given the dispatched data and not the
-    /// worker's (rule 4).
+    /// The named operation did not commit, and will not be sent again
+    /// (it was answered and refused, or lost `submitted_lost_max`
+    /// times): the dispatch's failure operation is owed, given the
+    /// dispatched data and, as `named`, what the run named, which it
+    /// keeps (rule 4; the owner, 2026-12-23).
     pub fn end_fail_named(self: *PendingDispatch) void {
         assert(self.state == .ended);
         assert(self.end == .named);
         assert(!self.in_slot);
-        assert(!self.recovered);
-        self.end = .{ .failed = .operation_failed };
-        self.end_data_len = 0;
+        assert(!self.held);
+        assert(self.end_data_len > 0);
+        self.end = .{ .failed = .{ .ended = .operation_failed, .named = self.end.named } };
+        self.lost = 0;
+    }
+
+    /// Hold it: its failure operation is not submitted again until
+    /// `release`.
+    pub fn hold(self: *PendingDispatch, fingerprint: u128) void {
+        assert(self.state == .ended);
+        assert(self.end == .failed);
+        assert(!self.in_slot);
+        assert(!self.held);
+        self.held = true;
+        self.held_fingerprint = fingerprint;
+    }
+
+    /// Its failure operation is owed again, counted from no loss.
+    pub fn release(self: *PendingDispatch) void {
+        assert(self.held);
+        assert(!self.in_slot);
+        self.held = false;
+        self.held_fingerprint = 0;
+        self.lost = 0;
+    }
+
+    /// Owed: its operation may be submitted now, as far as the
+    /// dispatch is concerned. Nothing else keeps an ended dispatch
+    /// that is not held from being submitted: never room, as its
+    /// operation takes the place it resolves
+    /// (`protocol.submitted_dispatches_max`).
+    pub fn owed(self: *const PendingDispatch) bool {
+        return self.state == .ended and !self.in_slot and !self.held;
     }
 
     pub fn end_data_slice(self: *const PendingDispatch) []const u8 {
         assert(self.state == .ended);
         assert(self.end_data_len <= constants.worker_result_max);
-        if (self.end != .named) assert(self.end_data_len == 0);
+        if (!self.end_carries_data()) assert(self.end_data_len == 0);
         return self.end_data[0..self.end_data_len];
+    }
+
+    /// The end names an operation, whose data the dispatch keeps.
+    pub fn end_carries_data(self: *const PendingDispatch) bool {
+        return switch (self.end) {
+            .none => false,
+            .named => true,
+            .failed => |failed| failed.named != null,
+        };
     }
 
     pub fn name_slice(self: *const PendingDispatch) []const u8 {
@@ -195,72 +358,119 @@ pub const PendingDispatch = struct {
     }
 
     /// What holds of one entry whatever its state: the pair
-    /// assertions of `end_set`, `end_fail_named` and the server's
-    /// submission (`in_slot`).
+    /// assertions of `end_set`, `end_fail_named`, `hold`, and the
+    /// server's submission (`in_slot`).
     pub fn invariants(self: *const PendingDispatch) void {
         assert(self.id.valid());
         assert(self.name_len > 0);
         assert(self.name_len <= constants.worker_name_max);
         assert(self.args_len <= constants.worker_args_max);
         assert(self.end_data_len <= constants.worker_result_max);
-        if (self.in_slot) assert(self.state == .ended);
+        assert(self.lost <= constants.submitted_lost_max);
+        if (self.in_slot) {
+            assert(self.state == .ended);
+            assert(!self.held);
+        }
         if (self.recovered) assert(self.state != .running);
         if (self.state != .ended) {
             assert(self.end_data_len == 0);
             assert(!self.in_slot);
+            assert(!self.held);
+            assert(self.lost == 0);
+            return;
         }
-        if (self.state == .ended and self.end != .named) assert(self.end_data_len == 0);
-        if (self.state == .ended and self.end == .named) assert(self.end_data_len > 0);
-        if (self.recovered and self.state == .ended) {
+        assert((self.end_data_len > 0) == self.end_carries_data());
+        switch (self.end) {
+            .none => assert(self.lost == 0),
+            .named => assert(self.lost < constants.submitted_lost_max),
+            .failed => |failed| {
+                assert((failed.ended == .operation_failed) == (failed.named != null));
+            },
+        }
+        if (self.held) {
             assert(self.end == .failed);
-            assert(self.end.failed == .no_answer);
+        } else {
+            assert(self.held_fingerprint == 0);
+            // A loss at the most holds a failure operation.
+            assert(self.lost < constants.submitted_lost_max);
         }
     }
 };
 
-/// {"worker":"<name>","ended":"<tag>","data":<body>} into `buf`: the
-/// body of a worker's failure operation. `body` is the dispatched
-/// JSON, copied as it is: the server never parses it. Were it not JSON
-/// the failure operation's sidecar would fail to parse its body, and
-/// the dispatch would end by entry 2: contained, and recorded. `name`
-/// is an operation's name (`worker_operation`), so it needs no
-/// escaping.
+/// What a run named, as its failure operation is told when the named
+/// operation did not commit: `named` in the body.
+pub const FailureNamed = struct {
+    /// The operation's name (`@tagName`).
+    operation: []const u8,
+    id: u128,
+    data: []const u8,
+};
+
+/// The body of a worker's failure operation, into `buf`:
+///
+///   {"worker":"<name>","ended":"<tag>","data":<body>}
+///
+/// with, when `named` is given (`ended` is `operation_failed`),
+/// `,"named":{"operation":"<op>","id":"<32 hex>","data":<data>}`
+/// before the closing brace (`protocol.worker_failure_envelope`,
+/// `worker_failure_named_envelope`). `body` is the dispatched JSON and
+/// `named.data` the worker's, each copied as it is: both were checked
+/// to be JSON where they entered the server (`json_check.zig`), so the
+/// body parses. `name` and the named operation's name are operation
+/// names (`worker_operation`), so they need no escaping.
 pub fn failure_body_build(
     buf: []u8,
     name: []const u8,
     ended: protocol.WorkerEnded,
     body: []const u8,
+    named: ?FailureNamed,
 ) usize {
     assert(buf.len >= protocol.worker_failure_body_max);
     assert(name.len > 0);
     assert(name.len <= constants.worker_name_max);
     assert(body.len <= constants.worker_args_max - dispatch_args_id_size);
+    assert((ended == .operation_failed) == (named != null));
     if (constants.verify) {
         for (name) |byte| assert(byte != '"' and byte != '\\');
     }
     const tag = @tagName(ended);
     const parts = [_][]const u8{
-        "{\"worker\":\"", name, "\",\"ended\":\"", tag, "\",\"data\":", body, "}",
+        "{\"worker\":\"", name, "\",\"ended\":\"", tag, "\",\"data\":", body,
     };
     var pos: usize = 0;
     for (parts) |part| {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
         pos += part.len;
     }
-    assert(pos <= protocol.worker_failure_body_max);
-    assert(pos == name.len + tag.len + body.len + failure_body_envelope_size);
-    return pos;
-}
-
-/// The bytes `failure_body_build` adds to a name, a tag and a body.
-const failure_body_envelope_size = "{\"worker\":\"\",\"ended\":\"\",\"data\":}".len;
-
-comptime {
-    var longest: usize = 0;
-    for (std.enums.values(protocol.WorkerEnded)) |ended| {
-        longest = @max(longest, @tagName(ended).len);
+    var named_size: usize = 0;
+    if (named) |call| {
+        assert(call.operation.len > 0);
+        assert(call.operation.len <= protocol.operation_name_max);
+        assert(call.data.len >= 2);
+        assert(call.data.len <= constants.worker_result_max);
+        if (constants.verify) {
+            for (call.operation) |byte| assert(byte != '"' and byte != '\\');
+        }
+        var id_hex: [protocol.worker_failure_id_hex_size]u8 = undefined;
+        const id_written = std.fmt.bufPrint(&id_hex, "{x:0>32}", .{call.id}) catch unreachable;
+        assert(id_written.len == id_hex.len);
+        const named_parts = [_][]const u8{
+            ",\"named\":{\"operation\":\"", call.operation, "\",\"id\":\"", &id_hex,
+            "\",\"data\":",                 call.data,      "}",
+        };
+        for (named_parts) |part| {
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        named_size = protocol.worker_failure_named_envelope.len + call.operation.len +
+            id_hex.len + call.data.len;
     }
-    assert(failure_body_envelope_size + longest <= protocol.worker_failure_envelope_max);
+    buf[pos] = '}';
+    pos += 1;
+    assert(pos <= protocol.worker_failure_body_max);
+    assert(pos == name.len + tag.len + body.len + protocol.worker_failure_envelope.len +
+        named_size);
+    return pos;
 }
 
 pub fn PendingIndexType(comptime max_in_flight: u8) type {
@@ -297,7 +507,31 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             assert(self.len > 0);
             const index = self.index_of(id).?;
             assert(self.entries[index].state == .ended);
+            assert(!self.entries[index].held);
             self.remove_at(index);
+        }
+
+        /// The held dispatches.
+        pub fn held_count(self: *const PendingIndex) u8 {
+            assert(self.len <= max_in_flight);
+            var n: u8 = 0;
+            for (self.entries[0..self.len]) |*e| n += @intFromBool(e.held);
+            return n;
+        }
+
+        /// The end entry 5 gives a dispatch as recovery reads it back
+        /// (`PendingDispatch.end_recovered`). False when no unresolved
+        /// dispatch has the id, or the end is not one it can take:
+        /// counted by the log's recovery (`resolves_unmatched`).
+        pub fn end_recovered(
+            self: *PendingIndex,
+            id: DispatchId,
+            end: PendingDispatch.End,
+            data: []const u8,
+        ) bool {
+            assert(id.valid());
+            const index = self.index_of(id) orelse return false;
+            return self.entries[index].end_recovered(end, data);
         }
 
         /// Resolve a dispatch as recovery reads its terminal entry back.
@@ -311,9 +545,10 @@ pub fn PendingIndexType(comptime max_in_flight: u8) type {
             // Note: self.len may be 0 during WAL recovery.
             const index = self.index_of(id) orelse return false;
             // Recovery adds dispatches as they were recorded, and runs
-            // none of them.
-            assert(self.entries[index].state == .pending);
+            // none of them; an entry 5 may have given one its end.
+            assert(self.entries[index].state != .running);
             assert(!self.entries[index].recovered);
+            assert(!self.entries[index].in_slot);
             self.remove_at(index);
             return true;
         }
@@ -529,25 +764,39 @@ test "PendingDispatch: a run's end, and a named operation that did not commit" {
     try std.testing.expectEqualSlices(u8, "{\"ok\":true}", dispatch.end_data_slice());
 
     // Submitted and not committed: its failure operation is next, with
-    // the dispatched data and not the worker's.
+    // the dispatched data and, as `named`, what the run named.
     dispatch.in_slot = true;
     dispatch.invariants();
     dispatch.in_slot = false;
+    dispatch.lost = 1;
+    dispatch.invariants();
     dispatch.end_fail_named();
     dispatch.invariants();
-    try std.testing.expectEqual(
-        PendingDispatch.End{ .failed = .operation_failed },
-        dispatch.end,
-    );
-    try std.testing.expectEqual(@as(usize, 0), dispatch.end_data_slice().len);
+    try std.testing.expectEqual(PendingDispatch.End{ .failed = .{
+        .ended = .operation_failed,
+        .named = .{ .operation = 7, .id = 42 },
+    } }, dispatch.end);
+    try std.testing.expectEqual(@as(u8, 0), dispatch.lost);
+    try std.testing.expectEqualSlices(u8, "{\"ok\":true}", dispatch.end_data_slice());
+
+    // Held, then released: owed again, from no loss.
+    dispatch.lost = constants.submitted_lost_max;
+    dispatch.hold(0xabc);
+    dispatch.invariants();
+    try std.testing.expect(!dispatch.owed());
+    dispatch.release();
+    dispatch.invariants();
+    try std.testing.expect(dispatch.owed());
+    try std.testing.expectEqual(@as(u8, 0), dispatch.lost);
 
     // A run that threw, or never answered, carries no data.
     for ([_]protocol.WorkerEnded{ .threw, .no_answer }) |ended| {
         var failed = make_test_dispatch(11, "charge_payment");
         failed.state = .running;
-        failed.end_set(.{ .failed = ended }, "");
+        failed.end_set(.{ .failed = .{ .ended = ended } }, "");
         failed.invariants();
-        try std.testing.expectEqual(PendingDispatch.End{ .failed = ended }, failed.end);
+        const expected: PendingDispatch.End = .{ .failed = .{ .ended = ended } };
+        try std.testing.expectEqual(expected, failed.end);
     }
 }
 
@@ -555,7 +804,7 @@ test "PendingDispatch: a recovered dispatch ends with no answer, from pending" {
     var dispatch = make_test_dispatch(10, "charge_payment");
     dispatch.recovered = true;
     dispatch.invariants();
-    dispatch.end_set(.{ .failed = .no_answer }, "");
+    dispatch.end_set(.{ .failed = .{ .ended = .no_answer } }, "");
     dispatch.invariants();
     try std.testing.expectEqual(PendingDispatch.State.ended, dispatch.state);
 
@@ -564,37 +813,112 @@ test "PendingDispatch: a recovered dispatch ends with no answer, from pending" {
     assert(index.add(make_test_dispatch(10, "charge_payment")));
     const entry = index.find_mut(.{ .op = 10, .index = 0 }).?;
     entry.recovered = true;
-    entry.end_set(.{ .failed = .no_answer }, "");
+    entry.end_set(.{ .failed = .{ .ended = .no_answer } }, "");
     index.invariants();
     index.resolve(.{ .op = 10, .index = 0 });
     try std.testing.expectEqual(@as(u8, 0), index.len);
 }
 
+test "PendingDispatch: the end entry 5 gives, read back in the log's order" {
+    const named: PendingDispatch.Named = .{ .operation = 7, .id = 42 };
+    const data = "{\"charge_id\":\"ch_1\"}";
+    const failed_named: PendingDispatch.End = .{ .failed = .{
+        .ended = .operation_failed,
+        .named = named,
+    } };
+
+    // The first sets it: named, then failed with what it named.
+    var dispatch = make_test_dispatch(10, "charge_payment");
+    try std.testing.expect(dispatch.end_recovered(.{ .named = named }, data));
+    dispatch.invariants();
+    try std.testing.expectEqualSlices(u8, data, dispatch.end_data_slice());
+    // A second named, or a failure that names something else, is not
+    // taken.
+    try std.testing.expect(!dispatch.end_recovered(.{ .named = named }, data));
+    try std.testing.expect(!dispatch.end_recovered(.{ .failed = .{
+        .ended = .operation_failed,
+        .named = .{ .operation = 7, .id = 43 },
+    } }, data));
+    try std.testing.expect(!dispatch.end_recovered(failed_named, "{}"));
+    try std.testing.expect(!dispatch.end_recovered(.{ .failed = .{ .ended = .threw } }, ""));
+    try std.testing.expect(dispatch.end == .named);
+    try std.testing.expect(dispatch.end_recovered(failed_named, data));
+    dispatch.invariants();
+    try std.testing.expectEqual(failed_named, dispatch.end);
+    try std.testing.expectEqualSlices(u8, data, dispatch.end_data_slice());
+    // Nothing after the failure.
+    try std.testing.expect(!dispatch.end_recovered(failed_named, data));
+
+    // A failure sets it once.
+    var threw = make_test_dispatch(11, "charge_payment");
+    try std.testing.expect(threw.end_recovered(.{ .failed = .{ .ended = .threw } }, ""));
+    threw.invariants();
+    try std.testing.expect(!threw.end_recovered(.{ .failed = .{ .ended = .no_answer } }, ""));
+
+    // Ends no run comes to, or with data they cannot have, are refused
+    // and change nothing.
+    var other = make_test_dispatch(12, "charge_payment");
+    const refused = [_]struct { end: PendingDispatch.End, data: []const u8 }{
+        .{ .end = .none, .data = "" },
+        .{ .end = .{ .named = .{ .operation = 0, .id = 1 } }, .data = data },
+        .{ .end = .{ .named = named }, .data = "" },
+        .{ .end = .{ .named = named }, .data = "1" },
+        .{ .end = .{ .failed = .{ .ended = .threw } }, .data = "{}" },
+        .{ .end = .{ .failed = .{ .ended = .operation_failed } }, .data = "" },
+        .{ .end = .{ .failed = .{ .ended = .threw, .named = named } }, .data = data },
+    };
+    for (refused) |case| {
+        try std.testing.expect(!other.end_recovered(case.end, case.data));
+        try std.testing.expectEqual(PendingDispatch.State.pending, other.state);
+        other.invariants();
+    }
+}
+
 test "failure_body_build: the body at its largest fits" {
     var buf: [protocol.worker_failure_body_max]u8 = undefined;
     const name = [_]u8{'w'} ** constants.worker_name_max;
+    const operation = [_]u8{'o'} ** protocol.operation_name_max;
     const body_max = constants.worker_args_max - dispatch_args_id_size;
     const body = [_]u8{'1'} ** body_max;
+    const data = [_]u8{'2'} ** constants.worker_result_max;
 
-    // Every tag at the largest name and body.
+    // Every tag at the largest name and body; `operation_failed` with
+    // the largest named call, which is the largest body of all.
     for (std.enums.values(protocol.WorkerEnded)) |ended| {
-        const len = failure_body_build(&buf, &name, ended, &body);
+        const named: ?FailureNamed = if (ended == .operation_failed) .{
+            .operation = &operation,
+            .id = std.math.maxInt(u128),
+            .data = &data,
+        } else null;
+        const len = failure_body_build(&buf, &name, ended, &body, named);
         try std.testing.expect(len <= protocol.worker_failure_body_max);
         try std.testing.expect(std.mem.startsWith(u8, buf[0..len], "{\"worker\":\"www"));
-        try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "111}"));
+        if (named == null) {
+            try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "111}"));
+        } else {
+            try std.testing.expectEqual(@as(usize, protocol.worker_failure_body_max), len);
+            try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "222}}"));
+        }
     }
 
     // The layout, at its smallest.
-    const small = failure_body_build(&buf, "charge_payment", .threw, "{}");
+    const small = failure_body_build(&buf, "charge_payment", .threw, "{}", null);
     try std.testing.expectEqualSlices(
         u8,
         "{\"worker\":\"charge_payment\",\"ended\":\"threw\",\"data\":{}}",
         buf[0..small],
     );
-    const failed = failure_body_build(&buf, "a", .operation_failed, "[1]");
+    const failed = failure_body_build(&buf, "a", .operation_failed, "[1]", .{
+        .operation = "payment_charged",
+        .id = 0x0f0e0d0c0b0a09080706050403020100,
+        .data = "{\"charge_id\":\"ch_1\"}",
+    });
     try std.testing.expectEqualSlices(
         u8,
-        "{\"worker\":\"a\",\"ended\":\"operation_failed\",\"data\":[1]}",
+        "{\"worker\":\"a\",\"ended\":\"operation_failed\",\"data\":[1]," ++
+            "\"named\":{\"operation\":\"payment_charged\"," ++
+            "\"id\":\"0f0e0d0c0b0a09080706050403020100\"," ++
+            "\"data\":{\"charge_id\":\"ch_1\"}}}",
         buf[0..failed],
     );
 }
@@ -616,7 +940,7 @@ test "PendingIndex: the dispatches of one entry are separate" {
 
     const resolved = index.find_mut(.{ .op = 10, .index = 0 }).?;
     resolved.state = .running;
-    resolved.end_set(.{ .failed = .threw }, "");
+    resolved.end_set(.{ .failed = .{ .ended = .threw } }, "");
     index.resolve(.{ .op = 10, .index = 0 });
     try std.testing.expectEqual(@as(u8, 1), index.len);
     try std.testing.expect(index.find(.{ .op = 10, .index = 0 }) == null);

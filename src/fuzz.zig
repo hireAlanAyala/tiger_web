@@ -109,10 +109,16 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     // prerequisites must too. Otherwise the operation always returns null
     // (no entities to reference) and coverage assertion fires.
     // create_order, complete_order, cancel_order, get_order, list_orders → need products
+    // complete_order → needs orders: its message names an order created
+    // here (`gen_fuzz_message` in `complete_order.zig`), so it is never
+    // sent while create_order has no weight.
     // add/remove_collection_member → need products AND collections
     // get_product, delete_product, update_product, get_product_inventory,
     // transfer_inventory → need products.
     // get_collection, delete_collection → need collections
+    if (op_weights.complete_order > 0) {
+        op_weights.create_order = @max(op_weights.create_order, 1);
+    }
     if (op_weights.create_order > 0 or
         op_weights.complete_order > 0 or
         op_weights.cancel_order > 0 or
@@ -422,7 +428,12 @@ pub const FeatureCoverage = struct {
         const has_lists = op_counts.counts.get(.list_products) > 0 or
             op_counts.counts.get(.list_collections) > 0 or
             op_counts.counts.get(.list_orders) > 0;
-        const has_creates = op_counts.counts.get(.create_product) > 0;
+        // A product's name has a multibyte character with a chance of
+        // about one in five (`gen_utf8_text`: 3 in 10 names are mixed,
+        // and 2 in 3 of those hold one): 64 creates without one is a
+        // chance of one in a million, not a blind spot. Fewer happen
+        // when swarm testing gives create_product a weight of 1.
+        const has_creates = op_counts.counts.get(.create_product) >= 64;
 
         if (has_lists) {
             if (!self.list_with_name_prefix) {

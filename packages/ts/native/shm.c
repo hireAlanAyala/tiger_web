@@ -226,7 +226,11 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
     // after we observe the new server_seq value.
     uint32_t server_seq = __atomic_load_n((uint32_t *)(hdr + SHM_SERVER_SEQ), __ATOMIC_ACQUIRE);
 
-    if (server_seq <= last_seqs[i]) continue;
+    // A frame not taken yet: a number other than 0 and the last taken.
+    // Equality, never order: the server's number wraps past 2^32 and
+    // skips 0 (shm_layout.zig, sequence_next), and an order compare
+    // would stop this slot there for good.
+    if (server_seq == 0 || server_seq == last_seqs[i]) continue;
     last_seqs[i] = server_seq;
 
     // Whose CALL? The server names the process before it raises
@@ -336,7 +340,9 @@ static napi_value poll_dispatch(napi_env env, napi_callback_info info) {
     // all subsequent reads after this write becomes visible.
     uint32_t cur_seq;
     memcpy(&cur_seq, hdr + SHM_SIDECAR_SEQ, 4);
+    // One more, wrapping, and 0 skipped (shm_layout.zig, sequence_next).
     cur_seq++;
+    if (cur_seq == 0) cur_seq = 1;
     __atomic_store_n((uint32_t *)(hdr + SHM_SIDECAR_SEQ), cur_seq, __ATOMIC_RELEASE);
 
     found++;

@@ -48,9 +48,11 @@ const assets = @import("build_diagnostic_assets.zig");
 pub const errors_max = 64;
 
 /// The most bytes of a diagnostic's one name (an operation, a status, a
-/// function, a module). Longer is cut and shown with `...`: a name is
-/// there to be recognised, and the caret shows the place in full.
-pub const name_size_max = 64;
+/// function, a module, or what a JavaScript parser said of the client
+/// file: the longest of V8's syntax errors is 126 bytes). Longer is cut
+/// and shown with `...`: a name is there to be recognised, and the caret
+/// shows the place in full.
+pub const name_size_max = 128;
 
 /// The most characters of a source line shown. Longer is cut and shown
 /// with `...`, so that a minified or generated line cannot fill a
@@ -617,7 +619,6 @@ pub const Kind = enum(u8) {
     worker_failed_repeated,
     worker_failed_names_nothing,
     worker_failed_not_one_name,
-    body_max_too_small,
     // A cron's directive.
     cron_every_missing,
     cron_every_repeated,
@@ -694,20 +695,21 @@ pub const Kind = enum(u8) {
     write_replace,
     // A page's client pieces: where a literal is and what it holds.
     client_tagged_template,
-    client_handler_outside_markup,
     client_literal_starts_in_tag,
     client_literal_ends_in_tag,
     client_literal_ends_open,
     client_text_lt_starts_tag,
     client_nested_literal_changes_context,
     client_hole_in_script_attribute,
+    client_hole_in_plain_script,
     client_hole_unquoted,
     client_hole_in_tag,
     client_hole_in_comment,
     client_marker_comment,
-    client_raw_text_in_foreign,
+    client_markup_declaration,
+    client_plaintext,
+    client_raw_text_read_two_ways,
     client_live_in_noscript,
-    client_noscript_read_two_ways,
     client_framework_attribute,
     client_script_type_encoded,
     client_answer_script,
@@ -716,6 +718,16 @@ pub const Kind = enum(u8) {
     client_inline_script,
     client_sig_in_plain_script,
     client_script_not_closed,
+    client_value_outside_sig,
+    client_srcdoc,
+    client_script_type_not_exact,
+    client_script_comment_open,
+    client_import_leaves_project,
+    client_import_alias,
+    client_import_not_found,
+    client_import_no_grammar,
+    client_import_not_literal,
+    client_tsconfig_paths,
     // A handler attribute and a `{{ }}`.
     client_attribute_duplicate,
     client_handler_unquoted,
@@ -737,17 +749,21 @@ pub const Kind = enum(u8) {
     client_backslash,
     client_mirror_not_bound,
     client_mirror_unchecked,
+    client_binding_reads_no_signal,
+    client_binding_text_moved,
+    client_binding_in_template,
+    client_handler_async_returns_false,
     // A signals script.
     client_sig_not_first,
     client_sig_not_one_name,
-    client_sig_without_semicolon,
     client_sig_declared_twice,
     client_sig_without_value,
     client_sig_encoder_required,
     client_sig_not_a_value,
     client_sig_not_json,
+    client_sig_not_finite,
+    client_script_return,
     client_sig_reads_signal,
-    client_sig_unreadable,
     client_name_collides,
     client_script_name_not_function,
     client_signal_redeclared,
@@ -756,6 +772,7 @@ pub const Kind = enum(u8) {
     client_binding_syntax,
     client_code_too_deep,
     client_literals_too_deep,
+    client_file_not_parsed,
     client_literals_unreadable,
     // What client code calls and names; `js(code, values)`.
     client_operation_computed,
@@ -770,8 +787,7 @@ pub const Kind = enum(u8) {
     client_js_values_not_object,
     client_js_code_syntax,
     client_js_code_two_ways,
-    client_declared_twice,
-    client_await_not_async,
+    client_code_refused_by_browser,
     // A project's own files (`client_assets.zig`).
     asset_not_found,
     asset_path_query,
@@ -1350,15 +1366,6 @@ const texts_worker = .{
         "not one name",
         "a worker has one operation that runs when it fails",
         "write one name with its dot and nothing after it: `// failed .payment_failed`",
-    ),
-    .body_max_too_small = error_text(
-        "the project's body limit is smaller than a worker's failure operation is given",
-        "a worker, and a body limit of {name}",
-        "a worker's failure operation is given the data the worker was dispatched with, " ++
-            "its name and how it ended, as its `data`",
-        std.fmt.comptimePrint("set `body_max = {d}` or more in `.tigerweb`", .{
-            protocol.worker_failure_body_max,
-        }),
     ),
 };
 

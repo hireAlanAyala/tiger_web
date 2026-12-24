@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
 import { operation } from "../src/operation.ts";
-import { crcFrame } from "../src/shm_layout.ts";
+import { crcFrame, sequenceNext } from "../src/shm_layout.ts";
 import {
   buildCallFrame, ResultFlag, SlotHeader, worker_queries_max, worker_result_max,
 } from "../src/protocol_generated.ts";
@@ -144,10 +144,11 @@ function regionWithHost(): { buf: Buffer; host: WorkerHost } {
 
 const headerOf = (slot: number) => regionHeader + slot * slotPair;
 
-/** The server raises server_seq last: the frame is whole before it. */
+/** The server moves server_seq to its next number last: the frame is
+ *  whole before it. The number wraps past 2^32 - 1 to 1. */
 function serverSeqRaise(buf: Buffer, slot: number): void {
   const at = headerOf(slot) + serverSeqAt;
-  buf.writeUInt32LE(buf.readUInt32LE(at) + 1, at);
+  buf.writeUInt32LE(sequenceNext(buf.readUInt32LE(at)), at);
 }
 
 /** The server's frame in a slot's request area: its length, its CRC. */
@@ -367,6 +368,22 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     "db.query failed (the server's log says why)"), String(seen.refused));
 }
 
+// --- A run's queries are answered across the sequence number's wrap:
+// the CALL takes 2^32 - 1, the first QUERY_RESULT 1, skipping 0.
+{
+  console.log("queries across the wrap:");
+  const { buf, host } = regionWithHost();
+  const queries: string[] = [];
+  buf.writeUInt32LE(0xffff_fffe, headerOf(1) + serverSeqAt);
+  dispatch(buf, 1, mine, 55n, "reads", "{}");
+  const ended = await pump(host, () => !host.running && resultOf(buf, 1, 55n) !== null,
+    { buf, slot: 1, queries });
+  check("the run ended, its three queries answered", ended && queries.length === 3,
+    queries.join("|"));
+  check("the slot's number wrapped", buf.readUInt32LE(headerOf(1) + serverSeqAt) === 3,
+    String(buf.readUInt32LE(headerOf(1) + serverSeqAt)));
+}
+
 // --- A run makes at most worker_queries_max queries; the next is
 // refused here, before it is sent.
 {
@@ -480,6 +497,7 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   const start = (role: Record<string, string>) => {
     const env: Record<string, string | undefined> = { ...process.env, ...role };
     if (!("TIGERWEB_ROLE" in role)) delete env.TIGERWEB_ROLE;
+    if (!("TIGERWEB_PROCESS" in role)) delete env.TIGERWEB_PROCESS;
     return spawnSync(process.execPath, ["--import", "tsx", bin, "tiger-test", ""],
       { env, encoding: "utf8", timeout: 30_000 });
   };
@@ -490,6 +508,18 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   check("a value that is no role: an error", wrong.status === 1 &&
     wrong.stderr.includes("error: TIGERWEB_ROLE is \"workers\"; it is \"requests\" or \"worker\""),
     `${wrong.status} ${wrong.stderr}`);
+  // The id the server started it with: a worker process is started
+  // only so, and an id that is none is refused.
+  const unsetId = start({ TIGERWEB_ROLE: "worker" });
+  check("a worker process with no TIGERWEB_PROCESS: an error that names it", unsetId.status === 1 &&
+    unsetId.stderr.includes("error: TIGERWEB_PROCESS is not set"),
+    `${unsetId.status} ${unsetId.stderr}`);
+  for (const text of ["0", "01", "x1", "18446744073709551616", ""]) {
+    const noId = start({ TIGERWEB_ROLE: "requests", TIGERWEB_PROCESS: text });
+    check(`TIGERWEB_PROCESS ${JSON.stringify(text)}: an error`, noId.status === 1 &&
+      noId.stderr.includes(`error: TIGERWEB_PROCESS is ${JSON.stringify(text)}`),
+      `${noId.status} ${noId.stderr}`);
+  }
 }
 
 if (failed > 0) {

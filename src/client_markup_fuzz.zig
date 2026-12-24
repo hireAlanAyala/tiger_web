@@ -3,38 +3,45 @@
 //! value lands when a page is written in pieces.
 //!
 //! Each event writes a random document from a tree: elements of random
-//! names and of the names that matter (p, div, b, li; the raw text and
-//! RCDATA elements style, xmp, noscript, textarea, title, script; svg
-//! and math with children, their HTML integration points among them),
-//! comments, attributes in all three quotings, handler attributes,
-//! `{{ }}` in text and values, text, some of it with markup's
-//! characters in it. While it writes, it puts visitor holes
-//! (`${esc(ctx.v)}`) at random places and says where each is, as the
-//! browser reads the document (`Truth`): in text, in a "..." or '...'
+//! names and of the names that matter (p, div, b, li, svg, math and
+//! their children; the raw text and RCDATA elements style, xmp,
+//! noscript, textarea, title, script, anywhere, inside svg and math
+//! too), comments, attributes in all three quotings, handler
+//! attributes, `{{ }}` in text and values, text, some of it with
+//! markup's characters in it. While it writes, it puts visitor holes
+//! (`${esc(ctx.v)}`) at random places and says where each is, as HTML's
+//! tokenizer reads the document (`Truth`): in text, in a "..." or '...'
 //! value, in raw text (by its element), or anywhere else (a tag, a
 //! comment, an unquoted value, right after `<`), where a visitor's
-//! encoded text is markup. In svg and math every child is read as
-//! markup, whatever its name, but in an integration point.
+//! encoded text is markup. The generator follows no tree builder, as
+//! the build follows none: what a browser's reads another way (raw
+//! text inside svg, in a select) the build refuses wherever it stands,
+//! and the oracle for that is a real parser's (`client_page_fuzz.zig`).
 //!
 //! The document is then cut at random places into literals, each
 //! glued to the one before with `+` or nested in a hole of it
 //! (`${ctx.c ? `...` : ``}`, its text the document's when the choice is
 //! taken), and written as a handler file beside a page that writes the
-//! client's syntax (sometimes alone, without it).
+//! client's syntax (sometimes alone, without it). Beside the render the
+//! file holds strings that are no markup and look like the client's
+//! syntax (`decoys`): SQL and commands with `on<letters>='`, and, in a
+//! file alone, a mail's merge tags in `{{ }}`.
 //!
 //! Checked:
 //! - The build returns, whatever the input: it refuses or it builds.
 //! - A project that writes none of the client's syntax is refused
-//!   nothing.
+//!   nothing. The generator says whether it wrote any (a handler
+//!   attribute; `{{ }}` alone is none): when it wrote none in a file
+//!   alone, the build must find none, and when it wrote one in a tag of
+//!   a page in one literal, the build must find it.
+//! - No refusal is at a decoy.
 //! - When the build refuses nothing, every visitor hole is where the
 //!   build read it (its literal's `html.Place`, the literal read from
 //!   text when it is not markup): a place a visitor's encoded text may
-//!   go, and the place `Truth` says. Raw text in svg or math is read
-//!   again from text, as `client_markup.zig`'s foreign check reads it.
-//! - The generator's own word, against the tokenizer: outside raw text
-//!   in svg and math, the tokenizer's state at a hole, read from the
-//!   document's start with every hole before it filled with visitor
-//!   text, is the place `Truth` says.
+//!   go, and the place `Truth` says.
+//! - The generator's own word, against the tokenizer: the tokenizer's
+//!   state at a hole, read from the document's start with every hole
+//!   before it filled with visitor text, is the place `Truth` says.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -91,12 +98,7 @@ const Hole = struct {
     /// Where it is in the document's text: before the byte at `at`.
     at: u32,
     truth: Place,
-    /// Inside a raw text element's name in svg or math: the tokenizer
-    /// reads raw text there, the browser markup.
-    foreign_raw: bool,
 };
-
-const Mode = enum { html, foreign };
 
 /// A child of the document, from its first byte to past its last.
 const Wrap = struct { start: u32, end: u32 };
@@ -114,8 +116,6 @@ const Child = enum {
     comment,
     binding,
     hole,
-    foreign_root,
-    integration,
 };
 
 const AttributeKind = enum { plain, handler, binding, hole, unquoted, bare, hole_between };
@@ -130,6 +130,12 @@ const Stats = struct {
     holes_nested: u64 = 0,
     built_code_glued: u64 = 0,
     truth_checked: u64 = 0,
+    /// Files alone with decoys and no handler: not the client's.
+    inactive_decoys: u64 = 0,
+    /// Files alone, in one literal, with a handler in a tag: the client's.
+    active_agreed: u64 = 0,
+    /// Pages built with a decoy beside them.
+    built_decoys: u64 = 0,
 };
 
 pub fn main(gpa: std.mem.Allocator, args: FuzzArgs) !void {
@@ -145,10 +151,13 @@ pub fn main(gpa: std.mem.Allocator, args: FuzzArgs) !void {
     }
     log.info("client_markup fuzz: events={d} built={d} refused={d} inactive={d} " ++
         "holes_checked={d} holes_raw={d} holes_nested={d} built_code_glued={d} " ++
-        "truth_checked={d}", .{
-        stats.events,        stats.built,     stats.refused,      stats.inactive,
-        stats.holes_checked, stats.holes_raw, stats.holes_nested, stats.built_code_glued,
-        stats.truth_checked,
+        "truth_checked={d} inactive_decoys={d} active_agreed={d} built_decoys={d}", .{
+        stats.events,        stats.built,
+        stats.refused,       stats.inactive,
+        stats.holes_checked, stats.holes_raw,
+        stats.holes_nested,  stats.built_code_glued,
+        stats.truth_checked, stats.inactive_decoys,
+        stats.active_agreed, stats.built_decoys,
     });
     if (events_max >= 1_000) {
         // The events reached what they are for: pages built and refused,
@@ -160,6 +169,9 @@ pub fn main(gpa: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.holes_nested > 0);
         assert(stats.built_code_glued > 0);
         assert(stats.truth_checked > 0);
+        assert(stats.inactive_decoys > 0);
+        assert(stats.active_agreed > 0);
+        assert(stats.built_decoys > 0);
     }
 }
 
@@ -170,13 +182,13 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !void {
         .children = fuzz_lib.random_enum_weights(prng, Child),
         .attributes = fuzz_lib.random_enum_weights(prng, AttributeKind),
     };
-    try generator.children_write(.html, 0);
+    try generator.children_write(0);
     const document = generator.document.items;
     const holes = generator.holes.items;
     try truth_check(arena, document, holes, stats);
 
     const alone = prng.chance(PRNG.ratio(1, 4));
-    const file = try file_write(arena, prng, &generator, !alone);
+    const file = try file_write(arena, prng, &generator, alone);
     const files: []const diagnostic.File = if (alone)
         &.{.{ .path = "handlers/page.ts", .content = file.content }}
     else
@@ -191,11 +203,32 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !void {
         .renders = &.{},
         .development = true,
     });
-    if (!output.active) {
-        // A project that writes none of the client's syntax is built as
-        // it was: nothing refused, nothing rewritten.
+    // A page in one literal with a handler in a tag is never passed
+    // over in silence: the handler is compiled, or the build refuses
+    // something, in a project of this one file too.
+    if (alone and generator.handlers_in_tags > 0 and file.literals == 1) {
+        if (output.pieces.len == 0 and list.errors_total == 0) {
+            std.debug.print("a handler in a tag, and the build found none:\n{s}\n", .{
+                file.content,
+            });
+            @panic("client_markup fuzz: a handler the build did not find");
+        }
+        stats.active_agreed += 1;
+    }
+    for (list.errors_slice()) |found| {
+        if (found.file != 0) continue;
+        for (file.decoys) |decoy| {
+            if (found.span.start < decoy.start or found.span.start >= decoy.end) continue;
+            std.debug.print("refused at a string that is no markup ({s}):\n{s}\n", .{
+                @tagName(found.kind), file.content,
+            });
+            @panic("client_markup fuzz: a refusal at a string that is not markup");
+        }
+    }
+    if (list.errors_total == 0 and output.pieces.len == 0) {
+        // Nothing compiled and nothing refused: nothing rewritten.
         stats.inactive += 1;
-        assert(list.errors_total == 0);
+        if (file.decoys_total > 0) stats.inactive_decoys += 1;
         for (files, output.copies) |source, copy| assert(std.mem.eql(u8, source.content, copy));
         return;
     }
@@ -204,12 +237,12 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !void {
         return;
     }
     stats.built += 1;
+    if (file.decoys.len > 0) stats.built_decoys += 1;
     if (file.code_glued > 0) stats.built_code_glued += 1;
     try places_check(arena, file, holes, stats);
 }
 
-/// The generator's word against the tokenizer's, where the tokenizer
-/// reads as the browser does (all but raw text in svg and math).
+/// The generator's word against the tokenizer's.
 fn truth_check(
     arena: std.mem.Allocator,
     document: []const u8,
@@ -222,17 +255,15 @@ fn truth_check(
         assert(hole.at >= from);
         try filled.appendSlice(arena, document[from..hole.at]);
         from = hole.at;
-        if (!hole.foreign_raw) {
-            const tokens = try html.tokenize(arena, filled.items, null, &.{});
-            const read = place_of(tokens.end);
-            if (!read.eql(hole.truth)) {
-                std.debug.print("generator and tokenizer differ at {d}: {any} {any}\n{s}\n", .{
-                    hole.at, hole.truth, read, document,
-                });
-                @panic("client_markup fuzz: the generator's place is not the tokenizer's");
-            }
-            stats.truth_checked += 1;
+        const tokens = try html.tokenize(arena, filled.items, null, &.{});
+        const read = place_of(tokens.end);
+        if (!read.eql(hole.truth)) {
+            std.debug.print("generator and tokenizer differ at {d}: {any} {any}\n{s}\n", .{
+                hole.at, hole.truth, read, document,
+            });
+            @panic("client_markup fuzz: the generator's place is not the tokenizer's");
         }
+        stats.truth_checked += 1;
         // A visitor's text where it is markup makes the rest of the
         // document something else: the build refuses it, and the
         // generator's word after it holds for the document without it.
@@ -263,7 +294,7 @@ fn places_check(
     holes: []const Hole,
     stats: *Stats,
 ) !void {
-    const read = try literals_reader.read(arena, file.content, "//");
+    const read = try literals_reader.read(arena, file.content, .typescript);
     assert(read.failure == null);
     const pass = try markup.pass_run(arena, file.content, read.items);
     for (holes, file.hole_offsets) |hole, offset| {
@@ -298,8 +329,7 @@ fn hole_find(literals: []const literals_reader.Literal, offset: u32) ?Found {
 }
 
 /// Where the build read a hole: its literal's place there, the literal
-/// read from text when it is not markup; raw text in svg or math read
-/// again as markup, as the foreign check reads it.
+/// read from text when it is not markup.
 fn built_place(
     arena: std.mem.Allocator,
     pass: *const markup.Pass,
@@ -315,49 +345,7 @@ fn built_place(
         const tokens = try html.tokenize(arena, literal.text, null, holes);
         return place_of(tokens.holes[hole_index]);
     };
-    const place = tokens.holes[hole_index];
-    const raw_text = place.state == .rcdata or place.state == .rawtext or place.state == .script;
-    if (!raw_text) return place_of(place);
-    // The raw text element it is in, in this literal: when it was
-    // opened in svg or math, its content is markup.
-    const at = literal.holes[hole_index].start;
-    const roots = pass.pieces.foreign_roots[literal_index].?;
-    var content: ?html.Content = null;
-    var enclosed = false;
-    for (tokens.tags, 0..) |tag, tag_index| {
-        const tag_content = tag.content orelse continue;
-        if (tag.synthetic or at < tag_content.start) continue;
-        if (tag_content.end != html.none and at >= tag_content.end) continue;
-        content = if (roots[tag_index] == null) null else tag_content;
-        enclosed = true;
-    }
-    const inside = content orelse {
-        // A literal in a hole of raw text opened in svg or math: the
-        // build accepts it only when it reads the same as raw text and as
-        // markup, so its holes are where that hole is.
-        if (literal.parent) |parent| {
-            if (!enclosed and pass.pieces.foreign_roots[parent.literal] != null) {
-                const outer = &pass.literals[parent.literal];
-                const outer_place =
-                    try built_place(arena, pass, outer, parent.literal, parent.hole);
-                if (outer_place != .markup) return outer_place;
-            }
-        }
-        return place_of(place);
-    };
-    const end: u32 = if (inside.end == html.none) @intCast(literal.text.len) else inside.end;
-    var holes: std.ArrayListUnmanaged(html.Hole) = .{};
-    var index: ?usize = null;
-    for (literal.holes) |hole| {
-        if (hole.start < inside.start or hole.end > end) continue;
-        if (hole.start == at) index = holes.items.len;
-        try holes.append(arena, .{
-            .start = hole.start - inside.start,
-            .end = hole.end - inside.start,
-        });
-    }
-    const again = try html.tokenize(arena, literal.text[inside.start..end], null, holes.items);
-    return place_of(again.holes[index.?]);
+    return place_of(tokens.holes[hole_index]);
 }
 
 // =====================================================================
@@ -378,13 +366,12 @@ const Generator = struct {
     /// open.
     wraps: std.ArrayListUnmanaged(Wrap) = .{},
     wraps_open: u32 = 0,
-    /// The svg or math the children are in (in foreign content or in an
-    /// integration point of it).
-    root: []const u8 = "",
-    /// Inside an element whose name is a raw text element's, opened in
-    /// svg or math: the tokenizer reads raw text there, the browser
-    /// markup.
-    foreign_raw: bool = false,
+    /// Handler attributes written, anywhere: the client's syntax, if the
+    /// build reads the place as a tag. None: the document holds none.
+    handlers: u32 = 0,
+    /// Those written in a tag the browser and the tokenizer both read
+    /// as a tag.
+    handlers_in_tags: u32 = 0,
 
     fn write(generator: *Generator, text: []const u8) Error!void {
         try generator.document.appendSlice(generator.arena, text);
@@ -394,7 +381,6 @@ const Generator = struct {
         try generator.holes.append(generator.arena, .{
             .at = @intCast(generator.document.items.len),
             .truth = truth,
-            .foreign_raw = generator.foreign_raw,
         });
     }
 
@@ -414,7 +400,7 @@ const Generator = struct {
         try generator.write(">");
     }
 
-    fn children_write(generator: *Generator, mode: Mode, depth: u32) Error!void {
+    fn children_write(generator: *Generator, depth: u32) Error!void {
         const count = generator.prng.int_inclusive(u32, 5);
         for (0..count) |_| {
             if (generator.full()) return;
@@ -423,7 +409,7 @@ const Generator = struct {
                 generator.prng.chance(PRNG.ratio(1, 4));
             const start: u32 = @intCast(generator.document.items.len);
             if (wrap) generator.wraps_open += 1;
-            try generator.child_write(child, mode, depth);
+            try generator.child_write(child, depth);
             if (wrap) {
                 generator.wraps_open -= 1;
                 const end: u32 = @intCast(generator.document.items.len);
@@ -434,24 +420,15 @@ const Generator = struct {
         }
     }
 
-    fn child_write(generator: *Generator, child: Child, mode: Mode, depth: u32) Error!void {
+    fn child_write(generator: *Generator, child: Child, depth: u32) Error!void {
         const deeper = depth < element_depth_max;
         switch (child) {
             .text => try generator.text_write(),
             .binding => try generator.write("{{n}}"),
             .hole => try generator.hole(.text),
             .comment => try generator.comment_write(),
-            .element => if (deeper) try generator.element_write(mode, depth),
-            .raw => if (deeper) switch (mode) {
-                .html => try generator.raw_write(),
-                .foreign => try generator.foreign_raw_write(depth),
-            },
-            .foreign_root => if (deeper and mode == .html) {
-                try generator.foreign_root_write(depth);
-            },
-            .integration => if (deeper and mode == .foreign) {
-                try generator.integration_write(depth);
-            },
+            .element => if (deeper) try generator.element_write(depth),
+            .raw => if (deeper) try generator.raw_write(),
         }
     }
 
@@ -472,25 +449,23 @@ const Generator = struct {
         try generator.write(" -->");
     }
 
-    fn element_write(generator: *Generator, mode: Mode, depth: u32) Error!void {
-        const names_html = [_][]const u8{ "p", "div", "b", "li", "span", "qa", "qbc" };
-        // None on the breakout list: they would leave svg and math.
-        const names_foreign = [_][]const u8{ "g", "circle", "text", "rect", "qa", "mrow" };
-        const name = switch (mode) {
-            .html => names_html[generator.prng.index(&names_html)],
-            .foreign => names_foreign[generator.prng.index(&names_foreign)],
+    fn element_write(generator: *Generator, depth: u32) Error!void {
+        const names = [_][]const u8{
+            "p", "div",  "b",  "li",     "span",  "qa",   "qbc",  "svg",           "math",
+            "g", "text", "mi", "select", "table", "desc", "mrow", "foreignObject",
         };
+        const name = names[generator.prng.index(&names)];
         try generator.write("<");
         try generator.write(name);
         // A visitor's text after a tag's name: more of the name.
         if (generator.prng.chance(PRNG.ratio(1, 16))) try generator.hole(.markup);
         try generator.attributes_write();
-        if (mode == .foreign and generator.prng.chance(PRNG.ratio(1, 4))) {
+        if (generator.prng.chance(PRNG.ratio(1, 16))) {
             try generator.write("/>");
             return;
         }
         try generator.write(">");
-        try generator.children_write(mode, depth + 1);
+        try generator.children_write(depth + 1);
         try generator.close_write(name);
     }
 
@@ -502,9 +477,11 @@ const Generator = struct {
             const double = generator.prng.boolean();
             switch (kind) {
                 .plain => try generator.write("title=\"a <b> 'c'\""),
-                .handler => try generator.write(
-                    if (double) "onclick=\"n++\"" else "oninput='n = 1'",
-                ),
+                .handler => {
+                    try generator.write(if (double) "onclick=\"n++\"" else "oninput='n = 1'");
+                    generator.handlers += 1;
+                    generator.handlers_in_tags += 1;
+                },
                 .binding => try generator.write(
                     if (double) "class=\"x {{n}}\"" else "value='{{n}}'",
                 ),
@@ -524,8 +501,8 @@ const Generator = struct {
         }
     }
 
-    /// A raw text, RCDATA or script element in HTML: its content is text
-    /// to the browser until its end tag, which the content never holds.
+    /// A raw text, RCDATA or script element: its content is text to the
+    /// tokenizer until its end tag, which the content never holds.
     fn raw_write(generator: *Generator) Error!void {
         const names = [_][]const u8{ "style", "xmp", "noscript", "textarea", "title", "script" };
         const name = names[generator.prng.index(&names)];
@@ -540,52 +517,11 @@ const Generator = struct {
             // Script data's escape states are not followed by either side.
             if (std.mem.eql(u8, name, "script") and std.mem.startsWith(u8, content, "<!")) continue;
             try generator.write(content);
+            if (std.mem.indexOf(u8, content, "onclick") != null) generator.handlers += 1;
             // After `<`, a visitor's `/style>` ends the element.
             const truth: Place = if (std.mem.eql(u8, content, "<")) .markup else .{ .raw = name };
             if (generator.prng.boolean()) try generator.hole(truth);
         }
-        try generator.close_write(name);
-    }
-
-    /// A raw text element's name in svg or math: an element of foreign
-    /// content, whose children are markup.
-    fn foreign_raw_write(generator: *Generator, depth: u32) Error!void {
-        // svg's title is an integration point (`integration_write`).
-        const names = [_][]const u8{ "style", "xmp", "textarea", "script", "noscript" };
-        const name = names[generator.prng.index(&names)];
-        try generator.open_write(name);
-        const foreign_raw = generator.foreign_raw;
-        generator.foreign_raw = true;
-        try generator.children_write(.foreign, depth + 1);
-        generator.foreign_raw = foreign_raw;
-        try generator.close_write(name);
-    }
-
-    fn foreign_root_write(generator: *Generator, depth: u32) Error!void {
-        const name: []const u8 = if (generator.prng.boolean()) "svg" else "math";
-        try generator.open_write(name);
-        const root = generator.root;
-        generator.root = name;
-        try generator.children_write(.foreign, depth + 1);
-        generator.root = root;
-        try generator.close_write(name);
-    }
-
-    /// An HTML integration point: its children are HTML.
-    fn integration_write(generator: *Generator, depth: u32) Error!void {
-        assert(generator.root.len > 0);
-        const names_svg = [_][]const u8{ "foreignObject", "desc", "title" };
-        const names_math = [_][]const u8{ "mi", "mo", "mn", "ms", "mtext" };
-        const name = if (std.mem.eql(u8, generator.root, "svg"))
-            names_svg[generator.prng.index(&names_svg)]
-        else
-            names_math[generator.prng.index(&names_math)];
-        try generator.open_write(name);
-        // svg's title is RCDATA to the tokenizer.
-        const foreign_raw = generator.foreign_raw;
-        if (std.mem.eql(u8, name, "title")) generator.foreign_raw = true;
-        try generator.children_write(.html, depth + 1);
-        generator.foreign_raw = foreign_raw;
         try generator.close_write(name);
     }
 };
@@ -600,7 +536,55 @@ const File = struct {
     hole_offsets: []const u32,
     /// How many times code, not a literal, was glued between two literals.
     code_glued: u32,
+    /// How many literals the document was written in.
+    literals: u32,
+    /// The strings beside the render that are no markup and hold no
+    /// `{{ }}`: refused nothing in any project.
+    decoys: []const diagnostic.Span,
+    /// Those and the ones with `{{ }}`.
+    decoys_total: u32,
 };
+
+const Decoys = struct { plain: []const diagnostic.Span, total: u32 };
+
+/// Strings that are no markup and hold what a handler attribute or a
+/// `{{ }}` is made of: a project is not the client's for them, and in
+/// one that is they are refused nothing.
+const decoys_plain = [_][]const u8{
+    "const q = \"UPDATE presence SET online='1' WHERE id = ?\";\n",
+    "const c = \"npm test --only='unit'\";\n",
+    "const s = \"once='daily'\";\n",
+    "const a = ' onclick=\"go()\"';\n",
+    "const w = `SELECT * FROM t WHERE region='${ctx.r}' AND onhold=\"0\"`;\n",
+};
+/// A mail's merge tags: `{{ }}` for another program. In a project that
+/// is the client's they are refused (they read no signal), so they are
+/// written only in a file alone.
+const decoys_alone = [_][]const u8{
+    "const m = \"<p>Hello {{first_name}}</p><a href=\\\"{{unsubscribe_url}}\\\">x</a>\";\n",
+    "const d = `<code>{{ value }}</code>`;\n",
+    "const t = \"{{name}} joined {{ team }}\";\n",
+};
+
+fn decoys_write(
+    arena: std.mem.Allocator,
+    prng: *PRNG,
+    out: *std.ArrayListUnmanaged(u8),
+    alone: bool,
+) !Decoys {
+    var plain: std.ArrayListUnmanaged(diagnostic.Span) = .{};
+    const count = prng.int_inclusive(u32, 3);
+    for (0..count) |_| {
+        if (alone and prng.boolean()) {
+            try out.appendSlice(arena, decoys_alone[prng.index(&decoys_alone)]);
+            continue;
+        }
+        const start: u32 = @intCast(out.items.len);
+        try out.appendSlice(arena, decoys_plain[prng.index(&decoys_plain)]);
+        try plain.append(arena, .{ .start = start, .end = @intCast(out.items.len) });
+    }
+    return .{ .plain = plain.items, .total = count };
+}
 
 /// The document cut into literals, glued with `+` or nested in a hole
 /// of the one before, as a handler file's render.
@@ -608,17 +592,19 @@ fn file_write(
     arena: std.mem.Allocator,
     prng: *PRNG,
     generator: *const Generator,
-    signals: bool,
+    alone: bool,
 ) !File {
     const document = generator.document.items;
     const holes = generator.holes.items;
     var out: std.ArrayListUnmanaged(u8) = .{};
     const offsets = try arena.alloc(u32, holes.len);
-    try out.appendSlice(arena, "import { esc } from \"../sdk.ts\";\n");
-    if (signals) {
+    try out.appendSlice(arena, "import { esc } from \"tigerweb-node\";\n");
+    if (!alone) {
         try out.appendSlice(arena, "export const signals = " ++
             "`<script type=\"kissly\">sig n = 0;</script>`;\n");
     }
+    const decoys = try decoys_write(arena, prng, &out, alone);
+    const render_start = out.items.len;
     try out.appendSlice(arena, "export function render(ctx) {\n  return `");
     // From a cut or two in a page to one every few bytes.
     const cut_ratio = PRNG.ratio(prng.range_inclusive(u64, 1, 100), 1000);
@@ -656,7 +642,17 @@ fn file_write(
     assert(hole_next == holes.len);
     while (depth > 0) : (depth -= 1) try out.appendSlice(arena, "` : ``}");
     try out.appendSlice(arena, "`;\n}\n");
-    return .{ .content = out.items, .hole_offsets = offsets, .code_glued = code_glued };
+    const render = out.items[render_start..];
+    const literals: u32 = @intCast(1 + std.mem.count(u8, render, "` + ") +
+        std.mem.count(u8, render, " ? `"));
+    return .{
+        .content = out.items,
+        .hole_offsets = offsets,
+        .code_glued = code_glued,
+        .literals = literals,
+        .decoys = decoys.plain,
+        .decoys_total = decoys.total,
+    };
 }
 
 /// At `at`, the wraps that end there close their literals, then those

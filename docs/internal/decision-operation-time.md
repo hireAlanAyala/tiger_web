@@ -32,9 +32,9 @@ time of the last idle moment.
    (10 ms), whatever is in flight. A Zig handler keeps `ctx.fw.now` in
    seconds, per operation. `StateMachine.now_ms` is now the server's
    clock as of the last tick and nothing else; the one reader left is
-   the entries the server writes on its own account to resolve a
-   dispatch (`dead_dispatch`, `run_named_none`: `dispatch_end`), stamped
-   with the server's time.
+   the entries the server writes on its own account about a dispatch
+   (`run_named_none`: `dispatch_end`; `run_ended`: `run_ended_append`;
+   `dead_dispatch` until 2026-12-23), stamped with the server's time.
 4. **Not clamped.** Asserted only positive and within the wire type
    (the SDK refuses 0 and past 2^53, which a JS number cannot hold
    exactly). Stable within an operation; not an ordering.

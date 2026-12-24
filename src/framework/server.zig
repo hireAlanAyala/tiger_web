@@ -19,6 +19,7 @@ const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const ServerStreamRendersType = @import("server_stream_renders.zig").ServerStreamRendersType;
 const ServerAnswersType = @import("server_answers.zig").ServerAnswersType;
 const ServerFilesType = @import("server_files.zig").ServerFilesType;
+const ServerProcessesType = @import("server_processes.zig").ServerProcessesType;
 const FailureWriter = @import("failure_record.zig").Writer;
 const FailureCause = @import("failure_record.zig").Cause;
 const TableSet = @import("storage.zig").TableSet;
@@ -64,9 +65,11 @@ const Trace = @import("../trace.zig");
 pub const SidecarChannel = struct {
     ready: bool = false,
     /// The sidecar process on this connection, by the id it gave in
-    /// READY; 0 while not ready. A worker is given to a process by
-    /// this id, and the id is what tells the server which workers a
-    /// connection that closed took with it.
+    /// READY (the one its supervisor started it with, checked against
+    /// the kernel: `Processes.sidecar_ready_attested`); 0 while not
+    /// ready. A worker is given to a process by this id, the id is what
+    /// tells the server which workers a connection that closed took
+    /// with it, and its kill is asked by it (`sidecar_kills`).
     process: u64 = 0,
     /// The code that process answers with, as its READY said; 0 for
     /// unknown. Copied into each record of a CALL it answered
@@ -78,14 +81,6 @@ pub const SidecarChannel = struct {
     /// time (`Workers.worker_channel_idle`). Never both: killing a
     /// worker process to stop its run must stop nothing else.
     role: @import("protocol.zig").ProcessRole = .requests,
-    /// A worker process's pid, as the kernel gave it for its connection
-    /// (`Connection.peer_pid`), kept from its READY to its close; 0 for
-    /// a request process and before READY. The bus forgets the pid as
-    /// the connection closes, and every close of a worker process's
-    /// connection asks its kill (`sidecar_on_close`): the close frees
-    /// its run's entry, which is right only for a process that is gone
-    /// (I7, I8).
-    worker_pid: std.posix.pid_t = 0,
     /// This connection's process was asked killed (`sidecar_kill_record`),
     /// once, whoever ended the connection: the server, which asks as it
     /// gives up on it (`terminate_sidecar_connection`), or the bus on its
@@ -208,7 +203,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(App.Operation, "is_mutation"));
     }
 
-    const Connection = ConnectionType(IO, App.request_body_max);
+    const Connection = ConnectionType(IO, App.request_body_max, App.engine_build != 0);
     const ServerStreams = ServerStreamsType(Connection, App.live_operations.len);
     const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(App.body_max);
     // Resolved Handlers — native or sidecar, selected at comptime.
@@ -276,10 +271,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Its failures' references, lines and records (`server_failures.zig`).
         pub const Failures = ServerFailuresType(App, Server);
         /// Its live pages' renders (`server_stream_renders.zig`).
-        const StreamRenders = ServerStreamRendersType(App, Server);
+        pub const StreamRenders = ServerStreamRendersType(App, Server);
         /// The engine's answers (`server_answers.zig`).
         pub const Answers = ServerAnswersType(App, Server);
         const Files = ServerFilesType(App, Server);
+        /// Its sidecar processes' kills, recorded for its owner to carry
+        /// out (`server_processes.zig`).
+        pub const Processes = ServerProcessesType(Server);
 
         pub const connections_max = constants.connections_max;
 
@@ -494,12 +492,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         failure_development: ?*failure_page.Development = null,
         /// Cross-site writes refused: their warnings (`cross_site.zig`).
         cross_site_refusals: cross_site.Refusals = .{},
-        /// Since the log stopped taking writes (`Wal.disabled`): the
-        /// dispatches made, which exist in memory only, and the
-        /// dispatches of before that ended, which the log still holds
-        /// as unfinished. Reported by `log_off_report`.
-        log_off_dispatches: u64,
-        log_off_completions: u64,
         /// Assembly scratch — used by wal.append_writes to build the entry
         /// (header + writes) before writing to disk.
         wal_scratch: [@import("wal.zig").entry_max]u8 = undefined,
@@ -585,6 +577,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `commit_dispatch_entered` guarantees non-re-entrancy — at
         /// most one slot's completion is in flight at a time.
         commit_dispatch_completed: bool = false,
+        /// The drain after a dispatch is running (`drain_after_dispatch`):
+        /// a dispatch that completes inside it asks for one more pass
+        /// (`drain_again`) and the loop makes it, so that dispatches the
+        /// drain starts never nest a drain of their own.
+        draining: bool = false,
+        drain_again: bool = false,
 
         // --- Sidecar dispatch state (substep 2.3b migration) ---
         // Server-owned identifiers + the mutation turn for
@@ -670,11 +668,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The sidecar processes the server gave up on for cause (no
         /// answer in time, an answer that breaks the protocol, a worker
         /// process that did not stop a run: `sidecar_kill_ask`), by the
-        /// pid the kernel gave at accept, indexed by connection. The
-        /// server only records them (`terminate_sidecar_connection`):
-        /// it makes no syscall to kill, and the simulation has no
-        /// processes. Whoever runs the server takes them
-        /// (`sidecar_kill_take`) and kills (main.zig).
+        /// id each paired with, indexed by connection. The server only
+        /// records them (`terminate_sidecar_connection`): it makes no
+        /// syscall to kill, and names no pid. Whoever runs the server
+        /// takes them (`sidecar_kill_take`), and its supervisor kills
+        /// (main.zig; the simulation's harness, against a simulated OS).
         ///
         /// At most one per connection (`SidecarChannel.kill_asked`): the
         /// server asks as it gives up on one, and a worker process's
@@ -682,8 +680,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// again only in `tick`, which asserts that every kill was
         /// taken since the last. No worker run is sent while one waits
         /// (`Workers.dispatch_pending_workers`).
-        sidecar_kills: [sidecar_connections_max]?std.posix.pid_t =
-            .{@as(?std.posix.pid_t, null)} ** sidecar_connections_max,
+        sidecar_kills: [sidecar_connections_max]?u64 =
+            .{@as(?u64, null)} ** sidecar_connections_max,
+
+        /// The sidecar processes its owner supervises, as it told the
+        /// server (`Processes.supervised_started`): who may pair
+        /// (`Processes.sidecar_ready_attested`).
+        supervised: @import("server_processes.zig").SupervisedTableType(sidecar_connections_max) =
+            .{},
 
         /// Whether any sidecar connection is ready.
         ///
@@ -828,8 +832,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .pipeline_slots = pipeline_slots,
                 .response_pool = response_pool,
                 .wal = wal,
-                .log_off_dispatches = 0,
-                .log_off_completions = 0,
                 .pending_index = pending_index,
                 .tick_count = 0,
                 .cron_schedule = cron.Schedule.init(&App.cron_intervals_ticks, 0),
@@ -857,14 +859,167 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Callback: connection has a complete HTTP request. Dispatch
-        /// to the pipeline immediately — don't wait for tick.
-        /// Callback: connection has a complete HTTP request.
-        /// TB pattern: dispatch immediately, or suspend if no slot.
+        /// Callback: a receive, or the completion of a send, left the
+        /// connection with a complete HTTP request. Never from inside a
+        /// call of the server's (`Connection.Responded`): it is taken
+        /// (`request_take`: a file's answered, any other admitted, once)
+        /// and dispatched.
         fn on_connection_ready(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             assert(conn.state == .ready);
+            assert(!server.commit_dispatch_entered);
+            if (server.request_take(conn) == .answered) return;
             server.try_dispatch(conn);
+        }
+
+        /// Take the request `conn` has read whole, where it is read:
+        /// the one way a request enters the server. A file's, or a
+        /// HEAD, is answered from the binary before it is anyone's
+        /// (`server_files.zig`): no visitor, no deadline, no slot, no
+        /// queue. Any other is admitted (`request_admit`). So a request
+        /// that waits anywhere was admitted, and a file's never waits.
+        ///
+        /// A file all sent within the call leaves the connection with
+        /// the request written behind it, if that one is whole
+        /// (`Responded.ready`): it is taken here in turn, in a loop and
+        /// not by a callback or a recursion. `.admitted`: the last
+        /// request read is admitted and `conn` is `.ready`, for the
+        /// caller to dispatch or to queue. `.answered`: nothing is left
+        /// to do for `conn` now (it sends, receives, or is closed).
+        ///
+        /// The bound: every pass answers one whole request of the
+        /// receive buffer and nothing is received inside the loop, so
+        /// there are at most `http.requests_per_buffer_max` passes. They
+        /// are not passes of the drain and are not counted in
+        /// `drain_passes_max`: a file's answer takes no slot and ends no
+        /// dispatch, so it gives the drain nothing to do. The one
+        /// request this hands back admitted is a request of the buffer
+        /// like any other, which that bound already counts.
+        fn request_take(server: *Server, conn: *Connection) enum { admitted, answered } {
+            const requests_max = comptime http.requests_per_buffer_max(App.request_body_max);
+            for (0..requests_max) |_| {
+                assert(conn.state == .ready);
+                assert(conn.identity == null);
+                const result = Files.respond(server, conn) orelse {
+                    return switch (server.request_admit(conn)) {
+                        .admitted => .admitted,
+                        .answered => .answered,
+                    };
+                };
+                switch (result) {
+                    .pending, .receiving => return .answered,
+                    .closed => {
+                        server.connection_closed(conn);
+                        return .answered;
+                    },
+                    // The next request of the buffer.
+                    .ready => {},
+                }
+            } else unreachable;
+        }
+
+        /// Start the send of the answer written in the connection's
+        /// buffer, and do what its end asks when it ended within the
+        /// call: nothing calls the server back from inside this.
+        /// `after`: what the response asks of the connection, close or
+        /// keep; the request's own wish is the connection's to add.
+        pub fn respond(
+            server: *Server,
+            conn: *Connection,
+            offset: u32,
+            len: u32,
+            after: http_response.After,
+        ) void {
+            server.responded(conn, conn.set_response(offset, len, after));
+        }
+
+        /// What a response sent within the call that started it left
+        /// the server to do: the connection closed, as `on_close_fn`
+        /// says of one closed later; or the request written behind the
+        /// one answered is read, and is taken here as `on_ready_fn`'s
+        /// is (`request_take`: files behind a page are answered at
+        /// once). It is not dispatched from here: of the answers sent
+        /// through here only a page's keeps its connection, a page is
+        /// answered inside a dispatch, and the request waits for the
+        /// drain after it. A file's answer keeps its connection too,
+        /// outside any dispatch, and is not sent through here:
+        /// `request_take` reads its result itself.
+        fn responded(server: *Server, conn: *Connection, result: Connection.Responded) void {
+            switch (result) {
+                .pending, .receiving => {},
+                .closed => server.connection_closed(conn),
+                .ready => {
+                    assert(server.commit_dispatch_entered);
+                    if (server.request_take(conn) == .answered) return;
+                    log.mark.debug("connection: a request written with the one before waits " ++
+                        "for its slot fd={d}", .{conn.fd});
+                    server.suspend_connection(conn);
+                },
+            }
+        }
+
+        /// A stream's part was sent within the call that started it:
+        /// what `on_stream_sent_fn` says of one sent later.
+        pub fn stream_sent(server: *Server, conn: *Connection) void {
+            switch (conn.state) {
+                .streaming => server.live.sent(server.connections, conn, server.tick_count),
+                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
+                .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
+                    unreachable;
+                },
+            }
+        }
+
+        /// Admit the request `conn` has read, once, where it is read,
+        /// before it is dispatched or waits for anything: which client
+        /// it is, the cross-site refusal, who asks, the start of its
+        /// deadline, the engine's build, and a stream's place. Every
+        /// request that waits, in a queue or in a slot, was admitted:
+        /// its identity and its deadline are the server's own state.
+        /// `.answered`: refused here, and its connection is closing.
+        fn request_admit(server: *Server, conn: *Connection) enum { admitted, answered } {
+            assert(conn.state == .ready);
+            assert(conn.waiting == .none);
+            assert(conn.identity == null);
+            // Which client it is was decided where it was parsed
+            // (`http.Client.of`), before anything could answer it.
+            const request = &conn.request.?;
+            // Before it is anyone's: no visitor minted, no slot.
+            const decision = cross_site.decide(request.method, &request.cross_site);
+            if (decision != .pass) {
+                Failures.cross_site_refuse(server, conn, decision, &request.cross_site);
+                return .answered;
+            }
+            // Who is asking, once per request: a request dispatched
+            // again after a wait (for a slot, a sidecar, the mutation
+            // turn) keeps the visitor it was given, which is the one
+            // its cookie will name.
+            conn.identity = server.state_machine.resolve_identity(request.identity_cookie);
+            conn.dispatched_tick = server.tick_count;
+            // A call of a page of another build, or of none: told so
+            // before any route runs, so that an old page's call is
+            // never run as the operation its address names now.
+            if (request.client.engine()) |engine| {
+                if (engine.build != App.engine_build) {
+                    log.mark.debug("engine: a call of another build fd={d}", .{conn.fd});
+                    Answers.notice_respond(server, conn, .out_of_date);
+                    return .answered;
+                }
+            }
+            // A stream's place, before any handler runs.
+            if (native_route(request.method, request.path)) |route_result| {
+                const op = route_result.operation;
+                const is_sidecar_op = switch (op) {
+                    inline else => |comptime_op| App.handler_dispatch
+                        .is_sidecar_operation(comptime_op),
+                };
+                if (is_sidecar_op and
+                    StreamRenders.stream_open(server, conn, op) == .refused)
+                {
+                    return .answered;
+                }
+            }
+            return .admitted;
         }
 
         /// Try to dispatch a ready connection. If no slot available,
@@ -898,8 +1053,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 }
             }
 
-            // Already dispatched to a slot — don't double-dispatch.
-            if (server.connection_dispatched(conn)) return;
+            // Admitted, waiting for nothing, and on no slot: a second
+            // dispatch of a request would run it twice.
+            assert(conn.identity != null);
+            assert(conn.waiting == .none);
+            if (constants.verify) assert(!server.connection_dispatched(conn));
 
             // Per-op routing: parse HTTP + native_route to determine the
             // op, then fork on whether the op has a Zig handler (native)
@@ -911,64 +1069,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // native dispatch acquires only a slot. The readiness gate
             // lives inside `dispatch_sidecar` — native dispatch is
             // unaffected by sidecar-pairing state.
-            assert(conn.recv_pos > 0);
-            const request = conn.recv_buf[0..conn.recv_pos];
-            const parsed = switch (http.parse_request(request, App.request_body_max)) {
-                .complete => |p| p,
-                .incomplete, .invalid => unreachable,
-            };
-            // A file compiled into the server, or a HEAD: answered before
-            // the request is anyone's (`server_files.zig`).
-            if (conn.identity == null and Files.respond(server, conn, &parsed)) return;
-            // Set before anything can answer the request: a failure page
-            // is a whole document for a navigation and a Datastar event
-            // for a Datastar request (`failure_page.zig`), and some are
-            // given before a slot exists (`dispatch_sidecar`).
-            conn.is_datastar_request = parsed.is_datastar_request;
-            conn.dispatch = parsed.dispatch;
-            // The engine's request, when the project's pages use the
-            // engine (`server_answers.zig`): its answer is the engine's,
-            // a Datastar header beside it ignored. A server with no
-            // engine answers it as any request, `Kissly-Request` giving
-            // only the order of dispatch.
-            conn.engine = if (App.engine_build != 0) parsed.engine else null;
-            if (conn.engine != null) conn.is_datastar_request = false;
-            // Who is asking, once per request: a request dispatched
-            // again after a wait (for a slot, a sidecar, the mutation
-            // turn) keeps the visitor it was given, which is the one
-            // its cookie will name.
-            const dispatch_first = conn.identity == null;
-            if (dispatch_first) {
-                // Before it is anyone's: no visitor minted, no slot.
-                const decision = cross_site.decide(parsed.method, &parsed.cross_site);
-                if (decision != .pass) {
-                    return Failures.cross_site_refuse(server, conn, decision, &parsed.cross_site);
-                }
-                conn.identity = server.state_machine.resolve_identity(parsed.identity_cookie);
-                conn.dispatched_tick = server.tick_count;
-                // A call of a page of another build, or of none: told so
-                // before any route runs, so that an old page's call is
-                // never run as the operation its address names now.
-                if (conn.engine) |engine| {
-                    if (engine.build != App.engine_build) {
-                        log.mark.debug("engine: a call of another build fd={d}", .{conn.fd});
-                        return Answers.notice_respond(server, conn, .out_of_date);
-                    }
-                }
-            }
+            const request = &conn.request.?;
 
-            if (native_route(parsed.method, parsed.path)) |route_result| {
+            if (native_route(request.method, request.path)) |route_result| {
                 const handlers_gen = App.handler_dispatch;
                 const op = route_result.operation;
                 const is_sidecar_op = switch (op) {
                     inline else => |comptime_op| handlers_gen.is_sidecar_operation(comptime_op),
                 };
                 if (is_sidecar_op) {
-                    if (dispatch_first and
-                        StreamRenders.stream_open(server, conn, op, parsed.http_1_0) == .refused)
-                    {
-                        return;
-                    }
                     if (server.live.ended_take(server.connections, conn)) {
                         // Its stream was ended (a session change, its
                         // lifetime) while it waited for a slot.
@@ -976,7 +1085,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                             1,
                         );
-                        StreamRenders.stream_first_render_failed(server, conn);
+                        StreamRenders.stream_first_render_failed(
+                            server,
+                            conn,
+                            .nothing_applied,
+                            null,
+                        );
                         return;
                     }
                     server.dispatch_sidecar(conn, &route_result);
@@ -990,7 +1104,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // didn't match. The URL is genuinely unmapped.
             log.mark.warn(
                 "unmapped request: {s} {s} fd={d}",
-                .{ @tagName(parsed.method), parsed.path, conn.fd },
+                .{ @tagName(request.method), request.path, conn.fd },
             );
             server.unmapped_respond(conn);
         }
@@ -1010,7 +1124,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.connection = conn;
             assert(slot.identity == null);
             slot.identity = conn.identity.?;
-            slot.dispatch = conn.dispatch;
+            slot.dispatch = conn.request.?.dispatch;
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
             Failures.slot_reference_take(server, slot);
@@ -1058,8 +1172,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             //      work once the supervisor has restarted the sidecar.
             //
             // Both answers here are given before a slot exists:
-            // `try_dispatch` set `conn.is_datastar_request` from the
-            // parsed request, so the page is the one for its kind.
+            // the connection holds its request, so the page is the one
+            // for its kind.
             if (!server.sidecar_any_ready()) {
                 if (server.sidecar_any_connection_in_handshake()) {
                     server.suspend_connection(conn);
@@ -1098,22 +1212,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // closed a channel.
             const channel = server.ready_channel().?;
 
-            assert(conn.recv_pos > 0);
-            const request = conn.recv_buf[0..conn.recv_pos];
-            const parsed = switch (http.parse_request(request, App.request_body_max)) {
-                .complete => |p| p,
-                .incomplete, .invalid => unreachable,
-            };
-            // Pair: `try_dispatch` set it from the same request.
-            assert(conn.is_datastar_request == parsed.is_datastar_request);
-
             // No route names a cron (`project.cron_intervals_check`).
             assert(!App.is_cron(route.operation));
             slot.kind = .request;
             slot.connection = conn;
             assert(slot.identity == null);
             slot.identity = conn.identity.?;
-            slot.dispatch = conn.dispatch;
+            slot.dispatch = conn.request.?.dispatch;
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             // Time, reference and seed are fixed here, for both round
@@ -1125,7 +1230,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.now_ms = server.state_machine.now_ms;
             Failures.slot_reference_take(server, slot);
 
-            switch (server.dispatch_sidecar_slot(slot, route, &parsed)) {
+            switch (server.dispatch_sidecar_slot(slot, route, &conn.request.?)) {
                 .sent => StreamRenders.stream_render_start(server, slot, conn),
                 .mutation_turn_taken => {
                     // Nothing was read or sent. Give the slot to a
@@ -1145,8 +1250,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         const SidecarSend = enum { sent, mutation_turn_taken, not_sent };
         /// A request the parser read whole.
-        const ParsedRequest = @FieldType(http.ParseResult, "complete");
-
         /// Send the first CALL of the request on `slot`, a request's
         /// or a stream's re-render: one trip when the server can run
         /// the route's prefetch (native route + prefetch SQL + combined
@@ -1155,16 +1258,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *Server,
             slot: *PipelineSlot,
             route: *const RouteMatch,
-            parsed: *const ParsedRequest,
+            request: *const http.Request,
         ) SidecarSend {
             assert(slot.stage == .idle);
             assert(slot.channel != null);
             switch (server.try_dispatch_1rt_slot(
                 slot,
                 route,
-                parsed.method,
-                parsed.path,
-                parsed.body,
+                request.method,
+                request.path,
+                request.body,
             )) {
                 .sent => return .sent,
                 .mutation_turn_taken => return .mutation_turn_taken,
@@ -1173,9 +1276,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // 2-RT fallback: send route_prefetch CALL to sidecar.
             if (!server.send_route_prefetch_for_slot(
                 slot,
-                parsed.method,
-                parsed.path,
-                parsed.body,
+                request.method,
+                request.path,
+                request.body,
             )) return .not_sent;
             slot.stage = .route_prefetch_pending;
             server.tracer.start(.{ .pipeline_stage = .{
@@ -1874,11 +1977,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A ready connection can be suspended for re-dispatch; a
             // closed connection would be a use-after-free.
             assert(conn.state == .ready);
-            // Don't add duplicates.
-            if (conn.active_next != null) return;
-            if (server.suspended_head == conn) return;
-
-            conn.active_next = null;
+            // Admitted (`request_admit`): the deadline check reads it.
+            assert(conn.identity != null);
+            // In no queue: waiting is a state, and a connection that
+            // waits is in its queue once.
+            assert(conn.waiting == .none);
+            assert(conn.active_next == null);
+            conn.waiting = .slot;
             if (server.suspended_tail) |tail| {
                 tail.active_next = conn;
             } else {
@@ -1896,11 +2001,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn mutation_wait(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
             assert(server.mutation_turn != null);
+            assert(conn.identity != null);
             // Dispatched from one queue or the other, or fresh: never
-            // while still linked.
+            // while it still waits.
+            assert(conn.waiting == .none);
             assert(conn.active_next == null);
-            assert(server.mutation_waiting_tail != conn);
-            assert(server.suspended_tail != conn);
+            conn.waiting = .mutation_turn;
             log.mark.debug("mutation turn: connection waits fd={d}", .{conn.fd});
 
             if (server.mutation_waiting_tail) |tail| {
@@ -1972,6 +2078,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.mutation_waiting_head = conn.active_next;
                 if (server.mutation_waiting_head == null) server.mutation_waiting_tail = null;
                 conn.active_next = null;
+                assert(conn.waiting == .mutation_turn);
+                conn.waiting = .none;
                 // Nothing closes a connection that waits with a
                 // complete request: it is neither reading nor sending.
                 assert(conn.state == .ready);
@@ -1979,47 +2087,57 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Drain suspended connections — called when a pipeline slot
-        /// frees up. TB pattern: resume_receive re-drains suspended
-        /// messages when journal/repair slots become available.
+        /// Dispatch again every connection that waits for a slot or a
+        /// sidecar's handshake, each once, oldest first: the tick's
+        /// retry. One that still cannot be dispatched waits again, at
+        /// the back. Bounded by the queue as it is found: a connection
+        /// put back is not tried twice.
         fn resume_suspended(server: *Server) void {
-            // Pair: head/tail are either both set or both null at entry.
-            // A ready connection re-dispatched mid-drain may re-suspend
-            // itself (no free slot), so we can't assert emptiness on exit.
             assert((server.suspended_head == null) == (server.suspended_tail == null));
-
-            var conn = server.suspended_head;
-            server.suspended_head = null;
-            server.suspended_tail = null;
-
-            while (conn) |c| {
-                const next = c.active_next;
-                c.active_next = null;
-                conn = next;
-
-                if (c.state == .ready) {
-                    server.try_dispatch(c);
-                }
+            var count: u32 = 0;
+            var next = server.suspended_head;
+            while (next) |conn| : (next = conn.active_next) count += 1;
+            assert(count <= connections_max);
+            for (0..count) |_| {
+                // A dispatch here that completed drained one itself.
+                const conn = server.suspended_pop() orelse break;
+                server.try_dispatch(conn);
             }
+        }
+
+        /// Take the connection that has waited longest for a slot out
+        /// of its queue: it waits for nothing, and is the caller's to
+        /// dispatch or answer.
+        fn suspended_pop(server: *Server) ?*Connection {
+            const conn = server.suspended_head orelse return null;
+            server.suspended_head = conn.active_next;
+            if (server.suspended_head == null) server.suspended_tail = null;
+            conn.active_next = null;
+            assert(conn.waiting == .slot);
+            conn.waiting = .none;
+            // Nothing closes a connection that waits (`Connection.waiting`).
+            assert(conn.state == .ready);
+            return conn;
         }
 
         /// Callback: a stream's send ended.
         /// Also a refusal's answer sent: its hold begins.
         fn on_connection_stream_sent(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
-            switch (conn.state) {
-                .streaming => server.live.sent(server.connections, conn, server.tick_count),
-                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
-                    unreachable;
-                },
-            }
+            server.stream_sent(conn);
         }
 
         /// Callback: connection closed. Free resources and handle
         /// pipeline cleanup.
         fn on_connection_close(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
+            server.connection_closed(conn);
+        }
+
+        /// `conn` is free: told by `on_close_fn`, or by the result of
+        /// the call that sent its last answer (`responded`).
+        pub fn connection_closed(server: *Server, conn: *Connection) void {
+            assert(conn.state == .free);
             // Pre: close never runs for a connection we never accepted.
             assert(server.connections_used > 0);
             server.connections_used -= 1;
@@ -2027,6 +2145,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Cancel any pipeline slot using this connection.
             for (server.pipeline_slots, 0..) |*slot, si| {
                 if (slot.connection == conn and slot.stage != .idle) {
+                    // Its client went while it waited for its sidecar or
+                    // the mutation turn: never from inside a dispatch,
+                    // whose slot is let go before its answer is sent.
+                    assert(!server.commit_dispatch_entered);
                     server.tracer.cancel_slot(@intCast(si));
                     Failures.call_abandoned(server, slot);
                     server.pipeline_reset(slot);
@@ -2223,6 +2345,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 Workers.submitted_start(server);
                 Workers.cron_try_start(server);
                 StreamRenders.stream_rerender_try(server);
+                if (constants.verify) Workers.submitted_owed_check(server);
             }
         }
 
@@ -2491,7 +2614,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (server.commit_dispatch_completed) {
                     assert(slot.stage == .idle);
                     server.commit_dispatch_completed = false;
-                    server.drain_suspended_after_dispatch();
+                    server.drain_after_dispatch();
                 }
             }
 
@@ -2534,14 +2657,48 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.commit_dispatch(slot);
         }
 
-        /// Drain one suspended connection onto a freed slot, if any.
-        /// Called from `commit_dispatch`'s defer block (where the
-        /// re-entrancy guard is already cleared) to preserve the
-        /// "no extra tick of latency for the next request" property
-        /// that pipeline_reset previously inlined. One drain per
-        /// outer dispatch — multiple suspended connections drain
-        /// across successive top-level dispatches, not via recursion.
-        fn drain_suspended_after_dispatch(server: *Server) void {
+        /// The most passes one drain makes. Every pass after the first
+        /// follows a dispatch that completed inside the pass before it,
+        /// and no IO runs inside a drain, so each such dispatch ended a
+        /// slot that was in flight when the drain began, or a request
+        /// already in a connection's receive buffer: at most
+        /// `http.requests_per_buffer_max` of those a connection (a
+        /// client that writes many short requests at once, each to an
+        /// operation a Zig handler answers within its dispatch). Past it
+        /// the drain is not ending: a bug, and the server stops.
+        const drain_passes_max: u32 = 1 + pipeline_slots_max +
+            connections_max * http.requests_per_buffer_max(App.request_body_max);
+
+        /// After a dispatch that let go of its slot, or a slot cancelled
+        /// out of one: give the freed slot, and the mutation turn if it
+        /// was given back, to what waits (`drain_pass`), and again for
+        /// as long as a pass completed a dispatch. A loop, not a
+        /// recursion: a dispatch that completes inside a pass calls
+        /// here, finds the drain running and asks for another pass.
+        /// Requests written together to a Zig operation used to nest one
+        /// dispatch a request, hundreds deep.
+        fn drain_after_dispatch(server: *Server) void {
+            assert(!server.commit_dispatch_entered);
+            if (server.draining) {
+                server.drain_again = true;
+                return;
+            }
+            assert(!server.drain_again);
+            server.draining = true;
+            defer server.draining = false;
+
+            for (0..drain_passes_max) |_| {
+                server.drain_again = false;
+                server.drain_pass();
+                if (!server.drain_again) break;
+            } else unreachable;
+            assert(!server.drain_again);
+        }
+
+        /// One pass of the drain: the mutation turn to the next waiter,
+        /// an overdue stream's re-render, then one connection that
+        /// waits for a slot.
+        fn drain_pass(server: *Server) void {
             assert(!server.commit_dispatch_entered);
             // The dispatch that just ended may have given the mutation
             // turn back.
@@ -2550,17 +2707,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A stream due for longer than `live_overdue_ms` goes before
             // a connection waiting for a slot (`Streams.next`).
             if (server.sidecar_bus_wired) StreamRenders.stream_rerender_try(server);
+            // After the re-render: it changes no queue.
             const conn = server.suspended_head.?;
             // The mutation woken above may have taken the freed slot.
             // Popping without one would send this connection to the
             // back of the queue.
             if (server.acquire_idle_slot() == null) return;
-            server.suspended_head = conn.active_next;
-            if (server.suspended_head == null) server.suspended_tail = null;
-            conn.active_next = null;
-            if (conn.state == .ready) {
-                server.try_dispatch(conn);
-            }
+            assert(server.suspended_pop().? == conn);
+            server.try_dispatch(conn);
         }
 
         /// Route: parse HTTP and resolve to a typed Message. On unmapped
@@ -2577,26 +2731,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
 
-            const request = conn.recv_buf[0..conn.recv_pos];
-            const parsed = switch (http.parse_request(request, App.request_body_max)) {
-                .complete => |p| p,
-                .incomplete, .invalid => unreachable,
-            };
-            // Pair: `try_dispatch` set it from the same request.
-            assert(conn.is_datastar_request == parsed.is_datastar_request);
-
-            const msg = handler.handler_route(parsed.method, parsed.path, parsed.body) orelse {
+            const request = &conn.request.?;
+            const msg = handler.handler_route(request.method, request.path, request.body) orelse {
                 if (handler.is_handler_pending()) return false;
                 log.mark.warn(
                     "unmapped request: {s} {s} fd={d}",
-                    .{ @tagName(parsed.method), parsed.path, conn.fd },
+                    .{ @tagName(request.method), request.path, conn.fd },
                 );
-                server.unmapped_respond(conn);
                 // Pair assertion: completion sites must be inside a
                 // dispatch (the defer reads commit_dispatch_completed).
                 assert(server.commit_dispatch_entered);
                 server.commit_dispatch_completed = true;
+                // The slot is let go before its answer is sent
+                // (`slot_done_respond`'s rule, at every site).
                 server.pipeline_reset(slot);
+                server.unmapped_respond(conn);
                 return false;
             };
             // Pair: `dispatch_native` gave the slot its connection's.
@@ -2676,11 +2825,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // Busy: reset slot + suspend connection. Tick will re-dispatch.
             server.tracer.cancel_slot(idx);
-            const busy_conn = slot.connection;
+            const busy_conn = slot.connection.?;
             server.pipeline_reset(slot);
-            if (busy_conn) |bc| {
-                if (bc.state == .ready) server.suspend_connection(bc);
-            }
+            // Its request waits, unanswered, as on any slot.
+            assert(busy_conn.state == .ready);
+            server.suspend_connection(busy_conn);
             return false;
         }
 
@@ -2751,23 +2900,34 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 revoke != null,
             );
             // A refusal is the handle's; past it, a failure is the commit's.
-            const cause = if (refused) |outcome| Failures.native_cause(outcome) else .commit_failed;
+            var cause = if (refused) |outcome| Failures.native_cause(outcome) else .commit_failed;
             if (refused == null and is_mutation) {
                 const now_s = operation_time_s(slot);
                 if (revoke) |cutoff| {
                     if (!sm.revoke_write(cutoff, now_s)) refused = .failed;
                 }
-                if (refused == null and !server.append_writes_to_wal(
+                if (refused == null) switch (server.append_writes_to_wal(
                     msg.operation,
                     now_s,
                     &write_view,
                     &dispatches,
                     revoke,
-                )) refused = .failed;
+                )) {
+                    .written => {},
+                    .marker_refused => refused = .failed,
+                    // Its dispatches would be recorded nowhere: refused
+                    // whole, as with the log off before the handle.
+                    .log_off => {
+                        refused = .no_log;
+                        cause = .no_log;
+                    },
+                };
             }
             if (refused) |outcome| {
                 if (is_mutation) {
-                    if (server.wal) |wal| assert(wal.op == wal_op_before);
+                    // A worker entry whose own write failed took its place.
+                    if (server.wal) |wal| assert(wal.op == wal_op_before or
+                        (cause == .no_log and wal.op == wal_op_before + 1));
                     if (server.wal) |wal| wal.transaction_rolled_back();
                     sm.rollback_batch();
                     server.handle_lock = null;
@@ -2924,8 +3084,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// with no WAL (sim tests). A WAL that has stopped taking
         /// writes still counts the entry.
         ///
-        /// False when the entry dispatches a worker and the marker
-        /// could not be moved to it: nothing was appended, and the
+        /// Not written when the entry dispatches a worker and the marker
+        /// could not be moved to it, or the log could not take it
+        /// (`Wal.commit_prepared`): nothing was appended, and the
         /// caller rolls the transaction back.
         fn append_writes_to_wal(
             server: *Server,
@@ -2934,7 +3095,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             write_view: *const Storage.WriteView,
             dispatches: *const fw_worker.DispatchScope,
             revoke: ?revocations.Cutoff,
-        ) bool {
+        ) Wal.CommitPrepared {
             assert(operation.is_mutation());
             assert(now >= 0);
             assert(dispatches.refused == null);
@@ -2944,7 +3105,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const record_size: u32 = if (revoke == null) 0 else revocations.record_size;
             assert(write_view.record_pos + dispatches.len + record_size <=
                 @import("wal.zig").body_max);
-            const wal = server.wal orelse return true;
+            const wal = server.wal orelse return .written;
             // A mutation's writes are recorded whenever there is a log.
             const record_buf = write_view.record_buf.?;
             wal.prepare_writes(
@@ -2963,7 +3124,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const written = wal.commit_prepared(server.state_machine.storage, &server.wal_scratch);
             // An entry without workers does not move the marker, so
             // there is nothing of it that can be refused.
-            if (dispatches.count == 0) assert(written);
+            if (dispatches.count == 0) assert(written == .written);
             return written;
         }
 
@@ -3008,7 +3169,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // buffer as a Datastar page is.
             const render_buf = App.render_buf_for_response(
                 &conn.send_buf,
-                conn.is_datastar_request or conn.engine != null,
+                conn.client() != .navigation,
             );
             const html = handler.handler_render(
                 slot.cache.?,
@@ -3031,21 +3192,33 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // so. When it kept nothing (a read, or a mutation whose
             // handle wrote nothing), nothing was changed, and the same
             // request makes the same page.
-            const fits = if (conn.engine != null)
-                Answers.native_fits(html)
-            else
-                App.response_page_fits(.connection, conn.is_datastar_request, html);
+            const client = conn.client();
+            const fits = switch (client) {
+                .engine_call, .engine_stream => Answers.native_fits(html),
+                .navigation, .datastar => App.response_page_fits(
+                    .connection,
+                    client == .datastar,
+                    html,
+                ),
+            };
             if (!fits) {
                 log.mark.warn("ref={x:0>32}: render: the page of .{s} is {d} bytes, the " ++
                     "limit is {d}{s}", .{
                     slot.reference,
                     @tagName(msg.operation),
                     html.len,
-                    App.response_body_max(.connection, conn.is_datastar_request),
-                    if (conn.is_datastar_request)
-                        " for a Datastar request of one line (each line break takes 15 more)"
-                    else
-                        "",
+                    switch (client) {
+                        .engine_call, .engine_stream => Answers.native_page_max,
+                        .navigation => App.response_body_max(.connection, false),
+                        .datastar => App.response_body_max(.connection, true),
+                    },
+                    switch (client) {
+                        .engine_call, .engine_stream => " for the engine's call of one line " ++
+                            "(each line break takes more)",
+                        .datastar => " for a Datastar request of one line " ++
+                            "(each line break takes 15 more)",
+                        .navigation => "",
+                    },
                 });
                 if (slot.native_applied) assert(msg.operation.is_mutation());
                 const outcome: CancelOutcome =
@@ -3070,31 +3243,38 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.stage == .render);
             assert(conn.state == .ready);
             const sm = server.state_machine;
-            if (conn.engine != null) {
-                const cookie_header = http_response.format_cookie_header(
-                    &slot.identity.?,
-                    pipeline_resp.session,
-                    sm.secret_key,
-                );
-                const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                const response = Answers.native_write(conn, html, cookie);
-                server.tracer.stop(.{ .pipeline_stage = .{
-                    .stage = .render,
-                    .slot = server.slot_index(slot),
-                    .op = @intFromEnum(msg.operation),
-                } });
-                conn.keep_alive = response.keep_alive;
-                conn.set_response(response.offset, response.len);
-                assert(server.commit_dispatch_entered);
-                server.commit_dispatch_completed = true;
-                server.pipeline_reset(slot);
-                return;
+            switch (conn.client()) {
+                .engine_call, .engine_stream => {
+                    const cookie_header = http_response.format_cookie_header(
+                        &slot.identity.?,
+                        pipeline_resp.session,
+                        sm.secret_key,
+                    );
+                    const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
+                    const response = Answers.native_write(
+                        conn,
+                        html,
+                        cookie,
+                        StreamRenders.poll_retry(server, conn),
+                    );
+                    server.tracer.stop(.{ .pipeline_stage = .{
+                        .stage = .render,
+                        .slot = server.slot_index(slot),
+                        .op = @intFromEnum(msg.operation),
+                    } });
+                    assert(server.commit_dispatch_entered);
+                    server.commit_dispatch_completed = true;
+                    server.pipeline_reset(slot);
+                    server.respond(conn, response.offset, response.len, response.after);
+                    return;
+                },
+                .navigation, .datastar => {},
             }
             const commit_result = App.encode_response(
                 pipeline_resp.status,
                 html,
                 &conn.send_buf,
-                conn.is_datastar_request,
+                conn.client() == .datastar,
                 &slot.identity.?,
                 pipeline_resp.session,
                 sm.secret_key,
@@ -3109,17 +3289,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 } },
             );
 
-            // Set keep_alive BEFORE set_response — set_response triggers
-            // submit_send which may complete synchronously via send_now.
-            // send_complete checks keep_alive to decide close vs recv.
-            conn.keep_alive = commit_result.response.keep_alive;
-            conn.set_response(commit_result.response.offset, commit_result.response.len);
-
             // Pair assertion: completion sites must be inside a dispatch
             // (the defer reads commit_dispatch_completed).
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
+            // The slot is let go before its answer is sent: the answer
+            // is whole in the connection's buffer, and a send that ends
+            // at once (the connection closed, or its next request
+            // found) finds no slot that names the connection.
             server.pipeline_reset(slot);
+            const response = commit_result.response;
+            server.respond(conn, response.offset, response.len, response.after);
         }
 
         /// Null when the handle answer is accepted; otherwise what its
@@ -3160,11 +3340,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// is for once encoded, in a large buffer if not in the
         /// connection's own (`App.response_page_fits(.large, ...)`: a
         /// Datastar page by its size as an event, a data line for each
-        /// of its lines); otherwise, with a warning, a violation when
-        /// the SDK refuses the same page (`answer.ts`,
-        /// `handleAnswerEncode`). The SDK checks a full page's budget,
-        /// not knowing whether a request is Datastar's: a Datastar page
-        /// within that budget that does not fit just fails. Checked
+        /// of its lines); otherwise, with a warning, the render's
+        /// failure. A page the SDK refuses (`answer.ts`, `itemsEncode`:
+        /// over `page_max`, one number for every form) was refused, a
+        /// violation, where the answer was read (`items_read`); a page
+        /// within it whose lines' framing does not fit just fails. Checked
         /// here, before `.execute_writes`, so a page that cannot be
         /// sent fails the request with none of its writes applied. A
         /// submitted operation and a cron's run have no browser and no
@@ -3189,7 +3369,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
             if (slot.stream != null) return StreamRenders.stream_page_refused(slot);
             if (slot.sidecar.items_kept) return Answers.refused(slot, conn);
-            const datastar = conn.is_datastar_request;
+            const datastar = conn.client() == .datastar;
             if (App.response_page_fits(.large, datastar, slot.sidecar.html())) return null;
             log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
                 "is {d} bytes, the limit is {d}{s}", .{
@@ -3202,12 +3382,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 else
                     "",
             });
-            // The SDK refuses a page over its `page_max`
-            // (`http_response.answer_page_max`): a larger one is the
-            // sidecar's fault; one within it that this request's budget
-            // does not fit is the render's failure.
-            const sdk_page_max = http_response.answer_page_max;
-            return if (html_len > sdk_page_max) .violation else .failed;
+            // A page over the SDK's `page_max` was refused where the
+            // answer was read (`sidecar_answer.zig`, `items_read`), a
+            // violation: one within it that this request's budget does
+            // not fit is the render's failure.
+            assert(html_len <= http_response.answer_page_max);
+            return .failed;
         }
 
         /// Reserve the buffer the page will be sent from: none for a page
@@ -3228,7 +3408,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (Answers.fits_connection(slot, conn)) return true;
             } else {
                 const html = slot.sidecar.html();
-                const datastar = conn.is_datastar_request;
+                const datastar = conn.client() == .datastar;
                 // Pair: `page_refused` refused a page that does not fit this.
                 assert(html.len <= App.response_body_max(.large, datastar));
                 if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
@@ -3343,14 +3523,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // Nothing of the request may remain, and the page the
                 // handler rendered describes writes that did not happen.
                 assert(slot.sidecar.is_mutation);
-                if (server.wal) |wal| assert(wal.op == wal_op_before);
+                // A worker entry whose own write failed took its place.
+                if (server.wal) |wal| assert(wal.op == wal_op_before or
+                    (cause == .no_log and wal.op == wal_op_before + 1));
                 if (server.wal) |wal| wal.transaction_rolled_back();
                 sm.rollback_batch();
                 server.handle_lock = null;
                 // A submitted operation's slot is cancelled as any
                 // other: what becomes of its dispatch is decided where
-                // the slot is let go (`Workers.submitted_not_committed`).
-                server.cancel_slot(slot, .in_dispatch, .failed, .{
+                // the slot is let go (`Workers.submitted_let_go`).
+                const outcome: CancelOutcome = if (cause == .no_log) .no_log else .failed;
+                server.cancel_slot(slot, .in_dispatch, outcome, .{
                     .cause = cause,
                     // What SQLite said of the write, which, and its SQL.
                     .text = if (cause == .write_failed) sm.storage.write_failure() else "",
@@ -3372,7 +3555,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.kind == .submitted);
                 assert(!slot.sidecar.worker_committed);
                 const completes = worker_completes(slot);
-                Workers.log_off_count_completion(server, completes);
                 // Entry 1 or 4 is in the log, in the transaction of the
                 // operation's writes: the dispatch is resolved (I1), and
                 // the slot's reset does not end it again.
@@ -3416,8 +3598,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ///
         /// The cause when a write failed, the handler's (`.write_failed`)
         /// or the revoke's or marker's (`Wal.commit_prepared`,
-        /// `.commit_failed`): no WAL entry was appended and the caller
-        /// must roll the transaction back. Null when all were made.
+        /// `.commit_failed`), or a worker entry the log could not take
+        /// (`.no_log`): no WAL entry was appended and the caller must
+        /// roll the transaction back. Null when all were made.
         fn slot_execute_sql_and_wal(server: *Server, slot: *PipelineSlot) ?FailureCause {
             assert(server.handle_lock != null);
             // Pair: writes from a read operation were refused when its
@@ -3448,8 +3631,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         buf[0..write_view.record_pos]
                     else
                         "";
-                    if (!slot_append_wal(server, slot, recorded, write_view.record_count, revoke))
-                        return .commit_failed;
+                    return slot_append_cause(
+                        slot_append_wal(server, slot, recorded, write_view.record_count, revoke),
+                    );
                 }
                 return null;
             }
@@ -3460,26 +3644,35 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.worker_completes_op != 0 or
                 slot.sidecar.handle_dispatch_count > 0 or revoke != null)
             {
-                if (!slot_append_wal(server, slot, "", 0, revoke)) return .commit_failed;
+                return slot_append_cause(slot_append_wal(server, slot, "", 0, revoke));
             }
             return null;
+        }
+
+        fn slot_append_cause(written: Wal.CommitPrepared) ?FailureCause {
+            return switch (written) {
+                .written => null,
+                .marker_refused => .commit_failed,
+                .log_off => .no_log,
+            };
         }
 
         /// Append a WAL entry for a slot. Handles normal writes vs
         /// submitted operations (entry 1 or 4). Mirrors shm_append_wal but reads
         /// slot.sidecar.* instead of entry.*.
         ///
-        /// False when the entry dispatches or completes a worker and
-        /// the marker could not be moved to it: nothing was appended.
+        /// Not written when the entry dispatches or completes a worker
+        /// and the marker could not be moved to it, or the log could not
+        /// take it: nothing was appended.
         fn slot_append_wal(
             server: *Server,
             slot: *PipelineSlot,
             recorded_writes: []const u8,
             record_count: u8,
             revoke: ?revocations.Cutoff,
-        ) bool {
+        ) Wal.CommitPrepared {
             assert(slot.sidecar.is_mutation);
-            const wal = server.wal orelse return true;
+            const wal = server.wal orelse return .written;
             const sm = server.state_machine;
             // Pair: every write the parser let through was recorded,
             // none skipped for room, and the entry's body fits.
@@ -3493,6 +3686,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             if (slot.sidecar.worker_completes_op != 0) {
                 assert(slot.kind == .submitted);
+                // Pair: refused past it when its answer was parsed. The
+                // one it may dispatch takes the place this entry frees.
+                assert(slot.sidecar.handle_dispatch_count <= constants.submitted_dispatches_max);
                 // A submitted operation's own dispatches are logged with
                 // it: they are as durable as any handler's.
                 wal.prepare_completion(
@@ -3721,17 +3917,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// What a cancelled slot of a cron ends, before the reset: the
-        /// cron's run. A submitted operation's dispatch is decided at
-        /// the reset itself (`pipeline_reset`), whatever let it go. A
-        /// request's slot has neither.
+        /// What a cancelled slot of a cron or a submitted operation
+        /// ends, before the reset: the cron's run, or what becomes of
+        /// the dispatch, decided by why the slot was let go
+        /// (`Workers.submitted_let_go`). A request's slot has neither.
         fn cancel_slot_work_end(
             server: *Server,
             slot: *PipelineSlot,
             outcome: CancelOutcome,
+            failure: ?Failures.Failure,
         ) void {
             assert(slot.stage != .idle);
-            if (slot.kind == .submitted) assert(!slot.sidecar.worker_committed);
+            if (slot.kind == .submitted) {
+                assert(!slot.sidecar.worker_committed);
+                Workers.submitted_let_go(server, slot, failure.?.cause);
+            }
             if (slot.kind == .cron) Workers.cron_run_end(server, slot, switch (outcome) {
                 // Not the cron's doing: the server lacks a place for
                 // its workers, a buffer, or a log to record its workers
@@ -3787,56 +3987,78 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // as the failure left them.
             Failures.slot_failed(server, slot, outcome, failure);
             server.failure_count(slot, outcome);
-            server.cancel_slot_work_end(slot, outcome);
+            server.cancel_slot_work_end(slot, outcome, failure);
             // A stream's render the sidecar answered, and the answer
             // failed or was refused; nothing applied is a render it never
             // answered (its process gone, its CALL not sent).
             if (slot.stream != null) slot.stream_answered = outcome != .nothing_applied;
-            if (slot.connection) |conn| {
-                if (conn.state == .ready) {
-                    switch (outcome) {
-                        .unmapped => server.unmapped_respond(conn),
-                        // A stream's request is told to ask again
-                        // (`request_failure_respond`).
-                        .nothing_applied, .no_room => StreamRenders.request_failure_respond(
-                            server,
-                            conn,
-                            .nothing_applied,
-                            .none,
-                            slot.reference,
-                        ),
-                        .failed, .violation, .no_log => StreamRenders.request_failure_respond(
-                            server,
-                            conn,
-                            .failed,
-                            .none,
-                            slot.reference,
-                        ),
-                        // The writes committed, and the session change
-                        // with them: the cookie says so. Only a native
-                        // handle's (`commit_render`), and a live
-                        // operation's handle is never native.
-                        .saved_not_shown => {
-                            assert(slot.stream == null);
-                            StreamRenders.request_failure_respond(
-                                server,
-                                conn,
-                                .saved_not_shown,
-                                slot_session(slot),
-                                slot.reference,
-                            );
-                        },
-                    }
-                }
-            }
+            // What its client is told, taken before the reset clears it:
+            // the slot's client, its reference, the session change that
+            // committed, and whether the request holds a stream's place
+            // (the reset lets go of the place a first render held).
+            const answer: ?struct {
+                conn: *Connection,
+                reference: u128,
+                session: App.SessionAction,
+                stream_request: bool,
+            } = switch (slot.kind) {
+                .request => answer: {
+                    const conn = slot.connection.?;
+                    // Its request waits, unanswered, for as long as it
+                    // has a slot.
+                    assert(conn.state == .ready);
+                    break :answer .{
+                        .conn = conn,
+                        .reference = slot.reference,
+                        .session = if (outcome == .saved_not_shown) slot_session(slot) else .none,
+                        .stream_request = server.live.place_of(server.connections, conn) != .none,
+                    };
+                },
+                // A re-render's stream is sent nothing; the others have
+                // no client.
+                .stream, .submitted, .cron => null,
+                .none => unreachable,
+            };
             // Cancel any open tracer spans for this slot.
             server.tracer.cancel_slot(server.slot_index(slot));
+            // The slot is let go before its client is answered: the
+            // answer's send may end at once, and close the connection.
             server.pipeline_reset(slot);
+            if (answer) |told| {
+                assert(told.conn.state == .ready);
+                const page_outcome: ?failure_page.Outcome = switch (outcome) {
+                    .unmapped => null,
+                    .nothing_applied, .no_room => .nothing_applied,
+                    .failed, .violation, .no_log => .failed,
+                    // The writes committed, and the session change with
+                    // them: the cookie says so. Only a native handle's
+                    // (`commit_render`), and a live operation's handle
+                    // is never native.
+                    .saved_not_shown => .saved_not_shown,
+                };
+                if (page_outcome) |page| {
+                    if (told.stream_request) {
+                        // A stream's request is told to ask again, never
+                        // given the failure page.
+                        assert(page != .saved_not_shown);
+                        StreamRenders.stream_first_render_failed(
+                            server,
+                            told.conn,
+                            page,
+                            told.reference,
+                        );
+                    } else {
+                        server.failure_respond(told.conn, page, told.session, told.reference);
+                    }
+                } else {
+                    server.unmapped_respond(told.conn);
+                }
+            }
             // Before the drain: no waiting request is given to it.
-            if (violated) |index| server.terminate_sidecar_connection(index);
+            if (violated) |index| Processes.terminate_sidecar_connection(server, index);
             switch (ctx) {
                 .in_dispatch => server.commit_dispatch_completed = true,
-                .out_of_dispatch => server.drain_suspended_after_dispatch(),
+                .out_of_dispatch => server.drain_after_dispatch(),
                 .out_of_dispatch_caller_drains => {},
             }
         }
@@ -3894,20 +4116,22 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     sm.secret_key,
                 );
                 const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-                break :response Answers.write(slot, conn, send_buf, cookie);
+                const retry_ms = StreamRenders.poll_retry(server, conn);
+                break :response Answers.write(slot, conn, send_buf, cookie, retry_ms);
             } else response: {
                 const html = slot.sidecar.html();
                 const buffer_kind: App.ResponseBuffer =
                     if (buffer == null) .connection else .large;
-                assert(html.len <= App.response_body_max(buffer_kind, conn.is_datastar_request));
+                const datastar = conn.client() == .datastar;
+                assert(html.len <= App.response_body_max(buffer_kind, datastar));
                 if (constants.verify) {
-                    assert(App.response_page_fits(buffer_kind, conn.is_datastar_request, html));
+                    assert(App.response_page_fits(buffer_kind, datastar, html));
                 }
                 break :response App.encode_response(
                     slot.sidecar.handle_status,
                     html,
                     send_buf,
-                    conn.is_datastar_request,
+                    datastar,
                     &slot.identity.?,
                     slot.sidecar.handle_session,
                     sm.secret_key,
@@ -3921,19 +4145,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(msg.operation),
             } });
 
-            conn.keep_alive = response.keep_alive;
-            if (buffer) |large| {
-                // The hand-over: the slot lets go, the connection holds
-                // it until its send ends.
-                slot.response_large = null;
-                conn.set_response_large(large, response.offset, response.len);
-            } else {
-                conn.set_response(response.offset, response.len);
-            }
-
+            // The hand-over of a large buffer: the slot lets go, the
+            // connection holds it until its send ends.
+            slot.response_large = null;
+            // The slot is let go before its answer is sent, as a
+            // native page's (`encode_and_respond`).
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
+            if (buffer) |large| {
+                server.responded(conn, conn.set_response_large(
+                    large,
+                    response.offset,
+                    response.len,
+                    response.after,
+                ));
+            } else {
+                server.respond(conn, response.offset, response.len, response.after);
+            }
             return false;
         }
 
@@ -3958,7 +4187,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // The one place the turn is given back, but for a dropped
             // guess (`shm_on_rerouted`): written or abandoned, this
             // slot's mutation is over. Whoever reset the slot wakes
-            // the next (`drain_suspended_after_dispatch`, or `tick`).
+            // the next (`drain_after_dispatch`, or `tick`).
             if (server.mutation_turn == idx) server.mutation_turn = null;
             // Pair with `cron_run_end`: a cron's run is reported ended
             // to the schedule before its slot is let go.
@@ -3970,12 +4199,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // not find it and run it.
             if (server.sidecar_bus_wired) server.shm_bus.release(idx);
             // A submitted operation that ends here without having
-            // committed, whatever let it go (a refused answer, a failed
-            // query or write, its sidecar's close or time limit, no
-            // log): its dispatch is decided once, here.
+            // committed was let go by `cancel_slot`, whatever let it go:
+            // its dispatch was decided once, there, and no slot serves it.
             if (slot.sidecar.worker_completes_op != 0) {
                 assert(slot.kind == .submitted);
-                if (!slot.sidecar.worker_committed) Workers.submitted_not_committed(server, slot);
+                if (!slot.sidecar.worker_committed) {
+                    const dispatch = server.pending_index.find(worker_completes(slot)).?;
+                    assert(dispatch.state == .ended);
+                    assert(!dispatch.in_slot);
+                }
             }
             server.handlers[idx].reset_handler_state();
             // A request that ends before its render (refused, failed,
@@ -4045,7 +4277,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 log.mark.warn("sidecar: worker process 0x{x} on slot {d} sent a frame of " ++
                     "{d} bytes on its socket after READY: a violation. Its connection is " ++
                     "ended", .{ channel.process, connection_index, frame.len });
-                server.terminate_sidecar_connection(connection_index);
+                Processes.terminate_sidecar_connection(server, connection_index);
                 return;
             }
             assert(channel.role == .requests);
@@ -4089,17 +4321,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .process = ready.process,
                 .handlers_fingerprint = ready.handlers_fingerprint,
                 .role = ready.role,
-                // A worker process has one (`sidecar_worker_unkillable`).
-                .worker_pid = switch (ready.role) {
-                    .requests => 0,
-                    .worker => server.sidecar_bus.connections[connection_index].peer_pid.?,
-                },
             };
             assert(server.sidecar_channels[connection_index].ready);
+            // Pair with `Processes.sidecar_ready_attested`: a process
+            // its supervisor started, from that process's group.
+            if (server.supervised.enabled) {
+                const process = server.supervised.of_id(ready.process).?;
+                const connection = &server.sidecar_bus.connections[connection_index];
+                assert(process.group == connection.peer_group.?);
+            }
             // A worker process is idle until given a run: it holds no
             // entry from a process that had its id before (ids are
             // distinct among the ready, and a close frees its entries).
             if (ready.role == .worker) assert(server.worker_dispatch.idle(ready.process));
+            // Other code may record what the old could not.
+            if (ready.role == .requests) Workers.held_release(server, ready.handlers_fingerprint);
             log.info("sidecar: slot {d} ready (role={s}, version={d}, registry=0x{x:0>8}, " ++
                 "process=0x{x}, build={x:0>32}, handlers={x:0>32})", .{
                 connection_index,
@@ -4114,8 +4350,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Whether a READY of this protocol version is refused, having said why
         /// in the log: another registry, another build, a process id that is
-        /// none or taken, a worker process the server could not kill, or one
-        /// more process than its role may have.
+        /// none or taken, a process the server did not start or could not
+        /// kill (`Processes.sidecar_ready_attested`), or one more process
+        /// than its role may have.
         fn sidecar_ready_refused(
             server: *const Server,
             connection_index: u8,
@@ -4171,9 +4408,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 });
                 return true;
             }
-            if (ready.role == .worker and server.sidecar_worker_unkillable(connection_index)) {
-                return true;
-            }
+            if (!Processes.sidecar_ready_attested(server, connection_index, ready)) return true;
             // Each role has its own connections: a process past its
             // role's most would take one the other role is owed.
             const role_max: u8 = switch (ready.role) {
@@ -4190,22 +4425,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return true;
             }
             return false;
-        }
-
-        /// Whether the worker process on `connection_index` is one the
-        /// server could not kill, having said so in the log. A run past
-        /// its deadline is stopped by killing its process, named by the
-        /// pid the kernel gave for its connection. A worker process with
-        /// none could not be stopped, and the close of its connection
-        /// (all the server could do) would free its run's slot while its
-        /// function may still run (`Workers.workers_of_ended_process`).
-        fn sidecar_worker_unkillable(server: *const Server, connection_index: u8) bool {
-            assert(connection_index < sidecar_connections_max);
-            if (server.sidecar_bus.connections[connection_index].peer_pid != null) return false;
-            log.mark.warn("sidecar: slot {d}: a worker process, and the kernel gave no " ++
-                "process for its connection: one the server could not kill if a run of it " ++
-                "did not stop. Refusing to pair", .{connection_index});
-            return true;
         }
 
         /// How many ready processes have `role`.
@@ -4265,7 +4484,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A worker process's kill is asked before the reset below
             // forgets its pid, and before its run's entry is freed.
             if (process_ended != 0 and role_ended == .worker) {
-                server.sidecar_worker_closed(connection_index);
+                Processes.sidecar_worker_closed(server, connection_index);
             }
             // Not ready, no process; its fingerprint kept until the
             // slots below are recorded, as answered by that code.
@@ -4320,56 +4539,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (role_ended == .worker) assert(cancelled == 0);
             // As many drains as slots freed, as when each cancel
             // drained for itself.
-            for (0..cancelled) |_| server.drain_suspended_after_dispatch();
-        }
-
-        /// The connection of the worker process on `connection_index`
-        /// has closed, and the close is about to free the entry of the
-        /// run out to it (`Workers.workers_of_ended_process`). Freed is
-        /// right only for a process that is gone: one whose function
-        /// still runs would read and write the slot the entry gives to
-        /// another run (I7, I8). The server asked its kill if it ended
-        /// the connection itself (`terminate_sidecar_connection`). Any
-        /// other close asks it here: one the bus made on its own (a
-        /// frame it could not read: `crc_error`, `oversized`,
-        /// `buffer_full`), a socket error, or the end of the socket,
-        /// which the SDK closes only as it exits, but which proves
-        /// nothing of a process that stays (another process holding
-        /// its socket, a function that closed it). The kill is taken
-        /// before the server runs again (main.zig), and no run is sent
-        /// until it is (`Workers.dispatch_pending_workers`).
-        fn sidecar_worker_closed(server: *Server, connection_index: u8) void {
-            assert(server.sidecar_bus.connections[connection_index].state == .closed);
-            const channel = &server.sidecar_channels[connection_index];
-            assert(channel.role == .worker);
-            assert(channel.process != 0);
-            // Pair: READY pairs a worker process only with a pid
-            // (`sidecar_worker_unkillable`), kept on its channel.
-            assert(channel.worker_pid > 0);
-            if (channel.kill_asked) {
-                // Pair: the server gave up on it, and it is not ready.
-                assert(!channel.ready);
-                return;
-            }
-            log.mark.info("sidecar: worker process 0x{x} on slot {d}: its connection " ++
-                "closed with no word of the server's: it is killed, so that nothing of " ++
-                "its run runs on", .{ channel.process, connection_index });
-            server.sidecar_kill_record(connection_index, channel.worker_pid);
-        }
-
-        /// Record the kill of the process on `connection_index`, named
-        /// by `pid`, for whoever runs the server to take
-        /// (`sidecar_kill_take`). Once per connection (`kill_asked`).
-        fn sidecar_kill_record(server: *Server, connection_index: u8, pid: std.posix.pid_t) void {
-            assert(connection_index < sidecar_connections_max);
-            assert(pid > 0);
-            const channel = &server.sidecar_channels[connection_index];
-            assert(!channel.kill_asked);
-            // Pair with `tick`: a kill of the connection that held this
-            // index before was taken before the index was accepted again.
-            assert(server.sidecar_kills[connection_index] == null);
-            server.sidecar_kills[connection_index] = pid;
-            channel.kill_asked = true;
+            for (0..cancelled) |_| server.drain_after_dispatch();
         }
 
         /// Whether a kill asked waits to be taken (`sidecar_kill_take`).
@@ -4380,113 +4550,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return false;
         }
 
-        /// Give up on a live sidecar for cause (a response timeout, a
-        /// protocol violation): its process is to be killed, and its
-        /// connection is terminated. Not ready from now on, so no new
-        /// work is given to a process that is going; on_close fires (at
-        /// once or later) and recovers any slots holding the channel.
-        ///
-        /// The kill is asked for before the close. A healthy sidecar
-        /// would exit on the close alone; one stuck in a synchronous
-        /// loop never sees it.
-        ///
-        /// A READY refused does not come here: that sidecar is healthy
-        /// and exits when its socket closes.
-        fn terminate_sidecar_connection(server: *Server, connection_idx: u8) void {
-            assert(server.sidecar_bus_wired);
-            assert(connection_idx < sidecar_connections_max);
-            const connection = &server.sidecar_bus.connections[connection_idx];
-            const channel = &server.sidecar_channels[connection_idx];
-            // Asked once for a connection. One the bus is terminating on
-            // its own (a frame it could not read) is asked here too: it
-            // still has its pid, which it forgets as it closes.
-            if (!channel.kill_asked) {
-                if (connection.peer_pid) |pid| {
-                    assert(connection.state != .closed);
-                    // Pair: kept from READY (`SidecarChannel.worker_pid`).
-                    if (channel.role == .worker and channel.process != 0) {
-                        assert(channel.worker_pid == pid);
-                    }
-                    server.sidecar_kill_record(connection_idx, pid);
-                } else if (connection.state == .connected) {
-                    // Pair: a worker process is paired only with a pid
-                    // (`sidecar_ready_refused`): its close frees its
-                    // run's slot, which is right only for one killed.
-                    assert(!(channel.ready and channel.role == .worker));
-                    log.mark.warn("sidecar: connection {d} is given up on; the kernel gave " ++
-                        "no process for it, so none is killed", .{connection_idx});
-                }
-            }
-            channel.ready = false;
-            server.sidecar_bus.terminate_connection(connection_idx);
-        }
-
-        /// The worker process `process` did not stop its run within the
-        /// grace (`Workers.check_worker_deadlines`): it is killed, and
-        /// its connection terminated, so that its close frees the run's
-        /// entry (`Workers.workers_of_ended_process`). Asked once for a
-        /// process (I9): its entry is marked (`stop_overdue`), and a
-        /// connection's kill is asked once (`SidecarChannel.kill_asked`),
-        /// its close asking none after this.
-        pub fn sidecar_kill_ask(server: *Server, process: u64) void {
-            assert(server.sidecar_bus_wired);
-            assert(process != 0);
-            for (&server.sidecar_channels, 0..) |*channel, index| {
-                if (channel.process != process) continue;
-                // Pair: a close resets the channel and frees the
-                // process's entries, so the one that is stopping names
-                // a process still connected and ready.
-                assert(channel.ready);
-                assert(channel.role == .worker);
-                server.terminate_sidecar_connection(@intCast(index));
-                assert(!channel.ready);
-                return;
-            }
-            unreachable;
-        }
-
-        /// The worker process `process` is given no other run: its
-        /// last did not end cleanly (it threw, its answer broke the
-        /// protocol, or the server ended it: a deadline, a query past
-        /// the most), and timers, promises or module state it left
-        /// behind could reach into the next. Its connection is ended
-        /// and its kill asked, as for one given up on
-        /// (`terminate_sidecar_connection`); whoever started it starts
-        /// a fresh one (the supervisor: `supervisor.zig`). One already
-        /// being given up on is going already. Called once its entry is
-        /// released, so it is idle: nothing of a run is lost with it.
-        pub fn worker_process_replace(server: *Server, process: u64) void {
-            assert(server.sidecar_bus_wired);
-            assert(process != 0);
-            assert(server.worker_dispatch.idle(process));
-            for (&server.sidecar_channels, 0..) |*channel, index| {
-                if (channel.process != process) continue;
-                // Pair: a close resets the channel, and comes between
-                // polls (`sidecar_on_close`), while the entry of this
-                // process was released in the poll that took it.
-                assert(channel.role == .worker);
-                if (channel.ready) {
-                    log.mark.info("sidecar: worker process 0x{x}: its run did not end " ++
-                        "cleanly: it is replaced before it runs another", .{process});
-                    server.terminate_sidecar_connection(@intCast(index));
-                }
-                assert(!channel.ready);
-                return;
-            }
-            unreachable;
-        }
-
         /// A sidecar process to kill, taken off the record; null when
         /// none is left. The caller kills it (main.zig): the server
         /// sends no worker run until every kill is taken
         /// (`Workers.dispatch_pending_workers`), and `tick` asserts that
         /// all were taken before it runs again.
-        pub fn sidecar_kill_take(server: *Server) ?std.posix.pid_t {
+        pub fn sidecar_kill_take(server: *Server) ?u64 {
             for (&server.sidecar_kills) |*kill| {
-                const pid = kill.* orelse continue;
-                assert(pid > 0);
+                const process = kill.* orelse continue;
+                assert(process != 0);
+                assert(server.supervised.enabled);
                 kill.* = null;
-                return pid;
+                return process;
             }
             return null;
         }
@@ -4524,7 +4599,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // render of it (`Streams.render_time_limit`).
                     if (slot.stream) |stream| StreamRenders.stream_time_limit(server, stream);
                     Failures.time_limit_pass(server, slot);
-                    server.terminate_sidecar_connection(server.channel_index(slot.channel.?));
+                    Processes.terminate_sidecar_connection(
+                        server,
+                        server.channel_index(slot.channel.?),
+                    );
                     return;
                 }
             }
@@ -4573,15 +4651,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var next = head.*;
             while (next) |conn| {
                 next = conn.active_next;
-                // A suspended connection closed while it waited is
-                // skipped by the queue's drain (`resume_suspended`).
-                if (conn.state != .ready or !server.deadline_passed(conn)) {
+                // Nothing closes a connection that waits
+                // (`Connection.waiting`).
+                assert(conn.state == .ready);
+                assert(conn.waiting != .none);
+                if (!server.deadline_passed(conn)) {
                     previous = conn;
                     continue;
                 }
                 if (previous) |before| before.active_next = next else head.* = next;
                 if (tail.* == conn) tail.* = previous;
                 conn.active_next = null;
+                conn.waiting = .none;
                 const waited = server.tick_count -% conn.dispatched_tick;
                 log.mark.warn("request deadline: waited {d} ticks for a slot, a sidecar or " ++
                     "the mutation turn fd={d}", .{ waited, conn.fd });
@@ -4598,6 +4679,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             comptime assert(metrics_interval_ticks > 0);
             if (server.tick_count % metrics_interval_ticks != 0) return;
             Workers.log_off_report(server);
+            Workers.held_report(server);
 
             // Push connection pool gauges into tracer.
             var connections_active: u32 = 0;
@@ -4630,11 +4712,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// and close: the engine's notice "This could not be done" to the
         /// engine's call (`server_answers.zig`); to anything else the
         /// plain answer.
-        fn unmapped_respond(server: *const Server, conn: *Connection) void {
-            if (conn.engine != null) return Answers.notice_respond(server, conn, .not_done);
+        fn unmapped_respond(server: *Server, conn: *Connection) void {
+            switch (conn.client()) {
+                .engine_call, .engine_stream => {
+                    return Answers.notice_respond(server, conn, .not_done);
+                },
+                .navigation, .datastar => {},
+            }
             const resp = unmapped_response(conn);
-            conn.keep_alive = false;
-            conn.set_response(resp.offset, resp.len);
+            server.respond(conn, resp.offset, resp.len, .close);
         }
 
         /// Write a short error response for requests that parsed as valid HTTP
@@ -4654,8 +4740,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Answer the framework's failure page for `outcome` and close
         /// the connection after it (`failure_page.zig`). The page is the
-        /// one for the request's kind: `try_dispatch` set
-        /// `conn.is_datastar_request` before anything could answer.
+        /// one for the request's kind (`Connection.client`), known
+        /// since it was parsed, before anything could answer.
         ///
         /// Its cookie: `session` only for writes saved and not shown,
         /// where the session change committed with them; a request
@@ -4665,7 +4751,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The page carries the request's `reference` when it held a
         /// slot; one answered before it did has none.
         pub fn failure_respond(
-            server: *const Server,
+            server: *Server,
             conn: *Connection,
             outcome: failure_page.Outcome,
             session: App.SessionAction,
@@ -4687,15 +4773,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server,
                 &conn.send_buf,
                 outcome,
-                conn.is_datastar_request,
-                conn.engine != null,
+                conn.client(),
                 if (cookie_header.len > 0) cookie_header.slice() else null,
+                StreamRenders.poll_retry(server, conn),
                 reference,
             );
             assert(len > 0);
-            // Before set_response, which may send at once and reads it.
-            conn.keep_alive = false;
-            conn.set_response(0, len);
+            server.respond(conn, 0, len, .close);
         }
 
         /// The session change a slot's handle answered, for the page
@@ -4740,6 +4824,40 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.live.visitor_end(server.connections, visitor, user, server.tick_count);
         }
 
+        /// Waiting is a state: each queue holds exactly the connections
+        /// whose `waiting` names it, each once.
+        fn invariants_waiting(server: *const Server) void {
+            var waiting_slot: u32 = 0;
+            var waiting_turn: u32 = 0;
+            for (server.connections) |*conn| switch (conn.waiting) {
+                .none => {},
+                .slot => waiting_slot += 1,
+                .mutation_turn => waiting_turn += 1,
+            };
+            const queues = [_]struct { ?*Connection, ?*Connection, Connection.Waiting, u32 }{
+                .{ server.suspended_head, server.suspended_tail, .slot, waiting_slot },
+                .{
+                    server.mutation_waiting_head,
+                    server.mutation_waiting_tail,
+                    .mutation_turn,
+                    waiting_turn,
+                },
+            };
+            for (queues) |queue| {
+                var count: u32 = 0;
+                var last: ?*Connection = null;
+                var next = queue[0];
+                while (next) |conn| : (next = conn.active_next) {
+                    assert(conn.waiting == queue[2]);
+                    last = conn;
+                    count += 1;
+                    assert(count <= connections_max);
+                }
+                assert(last == queue[1]);
+                assert(count == queue[3]);
+            }
+        }
+
         /// Cross-check structural invariants after every tick.
         /// Connection-level invariants are checked by Connection.invariants().
         /// Handler-level invariants checked per-slot.
@@ -4755,6 +4873,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             // connections_used counts active connections.
             assert(server.connections_used == active_count);
+            server.invariants_waiting();
 
             // Pipeline cross-invariants — slot.stage and its associated
             // fields must be consistent. Pair assertion with commit_dispatch
@@ -4857,13 +4976,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn invariants_workers(server: *const Server) void {
             server.pending_index.invariants();
             server.worker_dispatch.invariants();
+            server.supervised.invariants();
             for (&server.sidecar_channels) |*channel| {
                 // A process given up on is not given work.
                 if (channel.kill_asked) assert(!channel.ready);
-                // A worker process's pid is kept from its READY to its
-                // close, and only a worker process's.
-                const worker = channel.role == .worker and channel.process != 0;
-                assert(worker == (channel.worker_pid > 0));
+                // A worker process is paired only by a server that
+                // supervises it (`Processes.sidecar_ready_attested`).
+                if (channel.role == .worker and channel.process != 0) {
+                    assert(server.supervised.enabled);
+                }
+                if (channel.kill_asked) assert(server.supervised.enabled);
             }
             for (server.pending_index.entries[0..server.pending_index.len]) |*dispatch| {
                 // I4: at most one slot serves a dispatch, and exactly
@@ -4984,8 +5106,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(slot.sidecar.is_mutation);
                     assert(App.is_submitted(slot.sidecar.operation));
                     assert(slot.sidecar.operation.is_mutation());
-                    assert(slot.sidecar.worker_attempt == 1 or slot.sidecar.worker_attempt == 2);
-                    if (slot.sidecar.worker_attempt == 2) assert(slot.sidecar.worker_failure);
+                    assert(slot.sidecar.worker_attempt >= 1);
                 },
                 .cron => {
                     assert(slot.identity == null);

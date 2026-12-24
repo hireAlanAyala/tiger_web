@@ -964,7 +964,10 @@ function handleRender(
   // (`worker.<name>(...)`, from the SDK) lands in a scope that is this
   // run's alone: see worker.ts.
   _writes.length = 0;
-  const scope = new DispatchScope(opName);
+  // With no page to render, a cron's run or an operation a worker's run
+  // submitted (`browserRefusal`): the latter's dispatches take that
+  // run's place (`submitted_dispatches_max`).
+  const scope = new DispatchScope(opName, !render && kinds[opName] !== "cron");
 
   let status = "ok";
   let session: SessionAnswer = { kind: "none" };

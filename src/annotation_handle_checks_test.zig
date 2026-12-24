@@ -269,7 +269,7 @@ test "status: the statuses of a handle are slices of its file, read where return
     var handle = try TestHandle.init(content);
     defer handle.deinit();
 
-    const name = handle.statuses.slice()[0];
+    const name = handle.statuses.get(0);
     try std.testing.expectEqualStrings("sold_out", name);
     const span = Span.of(content, name);
     try std.testing.expectEqualStrings("sold_out", span.text(content));

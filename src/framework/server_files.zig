@@ -3,7 +3,9 @@
 //! file and the project's own, compiled into the binary
 //! (`App.files`), each at an address that holds the digest of its bytes.
 //!
-//! `respond` is asked first of every request, before it is anyone's: a
+//! `respond` is asked first of every request, where it is read and
+//! before it is admitted (`Server.request_take`), so before it is
+//! anyone's: a
 //! GET or a HEAD whose whole path is a file's address is answered from
 //! the binary's memory (`Connection.file`), with no cross-site check, no
 //! visitor and no cookie, no slot, no sidecar and no CALL, on a
@@ -43,32 +45,34 @@ pub fn ServerFilesType(comptime App: type, comptime Server: type) type {
         }
 
         /// Answer the ready request on `conn` if it is a file's or a
-        /// HEAD: true when it was answered. `parsed` is the request as
-        /// `http.parse_request` read it.
-        pub fn respond(server: *const Server, conn: *Connection, parsed: anytype) bool {
+        /// HEAD. Null when it is neither: the request is the routes'.
+        /// Else what became of the answer within this call, as
+        /// `Connection.set_response` says it: the server acts on it
+        /// when this returns (`Server.request_take`), and is never
+        /// called back from inside.
+        pub fn respond(server: *const Server, conn: *Connection) ?Connection.Responded {
             assert(conn.state == .ready);
-            if (parsed.head) assert(parsed.method == .get);
             // Before the request is anyone's.
             assert(conn.identity == null);
-            if (parsed.method != .get) return false;
+            assert(conn.waiting == .none);
+            const request = &conn.request.?;
+            if (request.head) assert(request.method == .get);
+            if (request.method != .get) return null;
             if (App.files.len > 0) {
-                if (files.find(App.files, parsed.path)) |file| {
-                    const header_len = files.header_write(&conn.send_buf, file, conn.keep_alive);
-                    const body: []const u8 = if (parsed.head) &.{} else file.bytes;
-                    Connection.file.respond(conn, header_len, body);
-                    return true;
+                if (files.find(App.files, request.path)) |file| {
+                    const header_len = files.header_write(&conn.send_buf, file, !request.close);
+                    const body: []const u8 = if (request.head) &.{} else file.bytes;
+                    return Connection.file.respond(conn, header_len, body);
                 }
             }
-            if (std.mem.startsWith(u8, parsed.path, files.assets_prefix)) {
-                plain_path_report(server, parsed.path);
+            if (std.mem.startsWith(u8, request.path, files.assets_prefix)) {
+                plain_path_report(server, request.path);
             }
-            if (!parsed.head) return false;
-            log.mark.warn("unmapped request: HEAD {s} fd={d}", .{ parsed.path, conn.fd });
+            if (!request.head) return null;
+            log.mark.warn("unmapped request: HEAD {s} fd={d}", .{ request.path, conn.fd });
             const response = unmapped_head;
             stdx.copy_disjoint(.exact, u8, conn.send_buf[0..response.len], response);
-            conn.keep_alive = false;
-            conn.set_response(0, response.len);
-            return true;
+            return conn.set_response(0, response.len, .close);
         }
 
         /// What a GET of an unmapped address is answered with

@@ -61,7 +61,11 @@ handler's SQL writes, and runs the worker afterwards.
   handle.
 - **Bounded.** At most `dispatches_per_handle_max` (4) per handle. The
   SDK throws on the fifth, the same way it throws past `writes_max`. A
-  silent drop is a lost payment.
+  silent drop is a lost payment. The handle of an operation a worker's
+  run submitted dispatches at most `submitted_dispatches_max` (1), in
+  the place of the dispatch it resolves (worker gaps PR F,
+  `lifecycles.md`: with more, sixteen such operations each dispatching
+  two waited for one another's places forever).
 
 ## 2. `worker` is an SDK primitive, not an argument of `handle`
 
@@ -270,9 +274,12 @@ goes and that case is told `"threw"` (`protocol.WorkerEnded`, the
 type in `types.ts`, a row of the guide).
 
 If the failure operation does not commit either, the dispatch is
-resolved by a log entry of its own (`dead_dispatch`), a failure record
-and an error in the log, and nothing more runs
-(`worker-operations.md`, decision 2).
+held: a failure record and an error in the log, and the failure
+operation is sent again only when a request process with other code
+pairs, or the server restarts (since 2026-12-23, `lifecycles.md`).
+Until then the dispatch was resolved by a log entry of its own
+(`dead_dispatch`), and nothing more ran (`worker-operations.md`,
+decision 2).
 
 What the failure operation may conclude:
 

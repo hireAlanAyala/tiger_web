@@ -12,11 +12,19 @@ const Kind = diagnostic.Kind;
 
 const ts = "src/notes.ts";
 
-/// What a client example's file is built beside when it holds no piece
-/// of its own: a page that writes the client, so that the project does.
+/// A second page of the examples' project, and of the tests' that want
+/// a project of more than the file they look at.
 pub const beside: diagnostic.File = .{
     .path = "src/page.ts",
-    .content = "export const shown = `<p>{{1}}</p>`;\n",
+    .content = "export const shown = `<script type=\"kissly\">sig shown = 1;</script>" ++
+        "<p>{{shown}}</p>`;\n",
+};
+
+/// A file the examples' project holds that is no TypeScript: what
+/// `client_import_no_grammar`'s example imports.
+pub const chart: diagnostic.File = .{
+    .path = "src/chart.tsx",
+    .content = "export const chart = <svg></svg>;\n",
 };
 
 /// The operations the examples' pages may call.
@@ -35,13 +43,65 @@ pub fn example_place(kind: Kind) ?Example {
         .client_tagged_template => .{
             .path = ts,
             .source = "export const page = html`<button onclick=\"save()\">Save</button>`;\n",
-            .at = "<button",
+            .at = "onclick",
         },
-        .client_handler_outside_markup => .{
+        .client_value_outside_sig => .{
             .path = ts,
-            .source = "const extra = ' onclick=\"save()\"';\n",
-            .at = "onclick=\"",
-            .name = "onclick",
+            .source = page("<p title=\"${value(title)}\">x</p>"),
+            .at = "${value(title)}",
+        },
+        .client_srcdoc => .{
+            .path = ts,
+            .source = page("<iframe srcdoc=\"${esc(preview)}\"></iframe>"),
+            .at = "${esc(preview)}",
+            .name = "a server value",
+        },
+        .client_script_type_not_exact => .{
+            .path = ts,
+            .source = page("<script type=\"Kissly\">sig n = 1;</script>"),
+            .at = "Kissly",
+        },
+        .client_script_comment_open => .{
+            .path = ts,
+            .source = page("<script type=\"application/json\"><!-- {\"a\": 1} --></script>"),
+            .at = "<!--",
+        },
+        .client_import_leaves_project => .{
+            .path = ts,
+            .source = "import { layout } from \"../../shared/layout.ts\";\n",
+            .at = "\"../../shared",
+            .name = "outside the project",
+        },
+        .client_import_alias => .{
+            .path = ts,
+            .source = "import { layout } from \"#lib/layout\";\n",
+            .at = "\"#lib",
+            .name = "a `#` import",
+        },
+        .client_import_not_found => .{
+            .path = ts,
+            .source = "import { layout } from \"./layuot.ts\";\n",
+            .at = "\"./layuot",
+            .name = "src/layuot.ts",
+        },
+        .client_import_no_grammar => .{
+            .path = ts,
+            .source = "import { chart } from \"./chart.tsx\";\n",
+            .at = "\"./chart",
+            .name = "src/chart.tsx",
+        },
+        .client_import_not_literal => .{
+            .path = ts,
+            .source = "export async function report(name: string) {\n" ++
+                "  return await import(\"./reports/\" + name + \".ts\");\n}\n",
+            .at = "(\"./reports/",
+        },
+        .client_tsconfig_paths => .{
+            .path = "tsconfig.json",
+            .source = "{\n  \"compilerOptions\": {\n" ++
+                "    \"paths\": { \"@lib/*\": [\"./src/lib/*\"] }\n  }\n}\n",
+            .at = "\"paths\"",
+            .name = "paths",
         },
         .client_literal_starts_in_tag => .{
             .path = ts,
@@ -78,6 +138,11 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<script src=\"${url}\"></script>"),
             .at = "${url}",
         },
+        .client_hole_in_plain_script => .{
+            .path = ts,
+            .source = page("<script type=\"application/json\">{\"who\":\"${customer}\"}</script>"),
+            .at = "${customer}",
+        },
         .client_hole_unquoted => .{
             .path = ts,
             .source = page("<input value=${draft}>"),
@@ -100,21 +165,27 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<p><!--k:1-->x</p>"),
             .at = "<!--k:",
         },
-        .client_raw_text_in_foreign => .{
+        .client_markup_declaration => .{
             .path = ts,
-            .source = page("<svg><style><b onclick=\"go()\">x</b></style></svg>"),
-            .at = "<style>",
-            .name = "svg",
+            .source = page("<svg><![CDATA[ a < b ]]></svg>"),
+            .at = "<![CDATA[",
+            .name = "a CDATA section",
+        },
+        .client_plaintext => .{
+            .path = ts,
+            .source = page("<p>The log:</p><plaintext>"),
+            .at = "<plaintext",
+        },
+        .client_raw_text_read_two_ways => .{
+            .path = ts,
+            .source = page("<select><xmp><option title=\"</xmp>${esc(name)}</option></select>"),
+            .at = "<xmp>",
+            .name = "xmp",
         },
         .client_live_in_noscript => .{
             .path = ts,
             .source = page("<noscript><button onclick=\"go()\">x</button></noscript>"),
             .at = "<button",
-        },
-        .client_noscript_read_two_ways => .{
-            .path = ts,
-            .source = page("<noscript><p title=\"x</noscript>"),
-            .at = "<p title",
         },
         .client_framework_attribute => .{
             .path = ts,
@@ -144,7 +215,8 @@ pub fn example_place(kind: Kind) ?Example {
         },
         .client_inline_script => .{
             .path = ts,
-            .source = page("<script>start()</script>"),
+            .source = page("<button onclick=\"start()\">Start</button>" ++
+                "<script>function start() {}</script>"),
             .at = "<script>",
         },
         .client_sig_in_plain_script => .{
@@ -163,6 +235,30 @@ pub fn example_place(kind: Kind) ?Example {
 
 pub fn example_piece(kind: Kind) ?Example {
     return switch (kind) {
+        .client_binding_reads_no_signal => .{
+            .path = ts,
+            .source = page("<p>Hello {{first_name}}</p>"),
+            .at = "{{first_name}}",
+        },
+        .client_binding_text_moved => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig total = 0;</script>" ++
+                "<table>{{total}}<tr><td>x</td></tr></table>"),
+            .at = "{{total}}",
+            .name = "table",
+        },
+        .client_binding_in_template => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig n = 0;</script>" ++
+                "<template><p>{{n}}</p></template>"),
+            .at = "{{n}}",
+        },
+        .client_handler_async_returns_false => .{
+            .path = ts,
+            .source = page("<form onsubmit=\"await operation.save_note(null, {}); " ++
+                "return false\">x</form>"),
+            .at = "return false",
+        },
         .client_attribute_duplicate => .{
             .path = ts,
             .source = page("<button onclick=\"a()\" onclick=\"b()\">x</button>"),
@@ -281,6 +377,18 @@ pub fn example_piece(kind: Kind) ?Example {
 
 pub fn example_script(kind: Kind) ?Example {
     return switch (kind) {
+        .client_sig_not_finite => .{
+            .path = ts,
+            .source = script("sig big = 1e999;"),
+            .at = "1e999",
+            .name = "big",
+        },
+        .client_script_return => .{
+            .path = ts,
+            .source = script("sig n = 1;\nif (n > 1) return;\nfunction add() { n++; }"),
+            .at = "return",
+            .after = "n > 1) ",
+        },
         .client_sig_not_first => .{
             .path = ts,
             .source = script("function f() {}\nsig n = 1;"),
@@ -290,12 +398,6 @@ pub fn example_script(kind: Kind) ?Example {
             .path = ts,
             .source = script("sig a = 1, b = 2;"),
             .at = "sig a",
-        },
-        .client_sig_without_semicolon => .{
-            .path = ts,
-            .source = script("sig n = 1\nfunction f() {}"),
-            .at = "sig n",
-            .name = "n",
         },
         .client_sig_declared_twice => .{
             .path = ts,
@@ -333,11 +435,6 @@ pub fn example_script(kind: Kind) ?Example {
             .at = "a;",
             .after = "b = ",
             .name = "a",
-        },
-        .client_sig_unreadable => .{
-            .path = ts,
-            .source = script("sig s = \"a\" ;"),
-            .at = "sig s",
         },
         .client_name_collides => .{
             .path = ts,
@@ -387,10 +484,15 @@ pub fn example_script(kind: Kind) ?Example {
             .at = "`",
             .after = "`${" ** 16,
         },
+        .client_file_not_parsed => .{
+            .path = ts,
+            .source = "const a = `<p>hello</p>`;\nconst b = \"unclosed;\n",
+            .at = "const b",
+        },
         .client_literals_unreadable => .{
             .path = ts,
-            .source = "const a = `<p>{{1}}</p>`;\nconst b = \"unclosed;\n",
-            .at = "\"unclosed",
+            .source = "const a = `<p>{{1}}</p>`;\nconst b = \"\\u{110000}\";\n",
+            .at = "\"\\u{110000}",
         },
         else => null,
     };
@@ -398,6 +500,12 @@ pub fn example_script(kind: Kind) ?Example {
 
 pub fn example_code(kind: Kind) ?Example {
     return switch (kind) {
+        .client_code_refused_by_browser => .{
+            .path = ts,
+            .source = page("<button onclick=\"x = a ?? b || c\">x</button>"),
+            .at = "x = a",
+            .name = "Unexpected token '||'",
+        },
         .client_operation_computed => .{
             .path = ts,
             .source = page("<button onclick=\"operation[name](null, {})\">x</button>"),
@@ -431,14 +539,15 @@ pub fn example_code(kind: Kind) ?Example {
         },
         .client_same_text_two_ways => .{
             .path = "src/orders.ts",
-            .source = page("<p>{{label}}</p>"),
-            .at = "{{label}}",
+            .source = page("<script type=\"kissly\">sig count = 0;</script>" ++
+                "<p>{{label + count}}</p>"),
+            .at = "{{label",
             .name = "label",
             .related = .{
                 .path = ts,
-                .source = page("<script type=\"kissly\">sig label = \"Notes\";</script>" ++
-                    "<p>{{label}}</p>"),
-                .at = "{{label}}",
+                .source = page("<script type=\"kissly\">sig label = \"Notes\"; " ++
+                    "sig count = 0;</script><p>{{label + count}}</p>"),
+                .at = "{{label",
             },
         },
         .client_signal_sent_by_read => .{
@@ -472,19 +581,6 @@ pub fn example_code(kind: Kind) ?Example {
             .at = "go(a)",
             .after = "const b",
             .related = .{ .at = "go(a)" },
-        },
-        .client_declared_twice => .{
-            .path = ts,
-            .source = page("<button onclick=\"let total = 1; let total = 2; go(total)\">" ++
-                "x</button>"),
-            .at = "total",
-            .after = "= 1; let ",
-            .name = "total",
-        },
-        .client_await_not_async => .{
-            .path = ts,
-            .source = page("<p>{{await count()}}</p>"),
-            .at = "await",
         },
         else => null,
     };

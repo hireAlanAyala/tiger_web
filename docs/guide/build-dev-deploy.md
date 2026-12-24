@@ -35,15 +35,19 @@ tiger-web dev src/
 tiger-web dev [--port=N] src/
 ```
 
-Builds the server, applies `schema.sql`, starts the server and the
-sidecar that runs your TypeScript, and watches `src/`. What a saved
+Builds the server, applies `schema.sql`, starts the server, and
+watches `src/`. The server is started as a deployed one is (below,
+with your `.tigerweb` start hook as the command after `--`): it starts
+the sidecar that runs your TypeScript and, in a project with workers,
+2 worker processes, and starts each again when it dies. What a saved
 file causes depends on what changed:
 
 | You changed | What happens | How long |
 |---|---|---|
-| The body of a handler | The sidecar and the worker processes are restarted. The server keeps running. A worker that was running ends `"no_answer"` and its failure operation runs ([workers](workers.md)) | under a second |
+| The body of a handler | The server replaces the sidecar and the worker processes: it kills each, and starts it again at once with the new code. The server keeps running. A request waiting on the sidecar at that moment gets the failure page (nothing was changed); a worker that was running ends `"no_answer"` and its failure operation runs ([workers](workers.md)); nothing is run again | about a second |
 | An operation, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
 | Something that does not scan or compile | The error is printed. What was running keeps running | |
+| A handler file that does not load (a syntax error the scan does not see) | The sidecar prints the error and exits. The server starts it again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
 | `schema.sql` | A message asks you to restart `dev` | |
 
 Across a server restart the database and its write-ahead log are kept,
@@ -114,20 +118,32 @@ arguments.
 - What follows `--` is the command that runs your sidecar. The server
   starts it, starts it again if it dies, and tells it where to attach
   through two environment variables, `SHM` and `SOCK`: the same two
-  your `.tigerweb` start hook is given by `dev`. A third,
+  your `.tigerweb` start hook is given under `dev`, where the server
+  runs the hook with `sh -c`. A third,
   `TIGERWEB_ROLE`, says what the process is: `requests`, or `worker`.
-  The sidecar refuses to start without it, so a wrapper that clears
-  the environment has to pass all three on.
+  A fourth, `TIGERWEB_PROCESS`, is the process's id, which it gives
+  the server when it connects. The sidecar refuses to start without the
+  role (a worker process without its id too), so a wrapper that clears
+  the environment has to pass all four on.
+- Keep what the command starts in its process group: the server pairs
+  only a sidecar that runs in the group of the process it started, so
+  that when it stops one it stops everything that process started. A
+  start hook that daemonizes, or moves a process into a group or
+  session of its own (`setsid`), or runs it in another container, has
+  that process refused.
 - In a project with workers the server also starts worker processes,
   4 unless `--workers=N` (1 to 16) says otherwise, each the same
-  command with `TIGERWEB_ROLE=worker`; `dev` starts 2. A worker process runs one
+  command with `TIGERWEB_ROLE=worker`; 2 under `dev`. A worker process runs one
   worker at a time and no request handler ([workers](workers.md),
   "Worker processes, and what waits when they are busy").
 - A handler that never returns (a loop that does not end) is given 5
   seconds. Then the server kills that sidecar, with everything the
   command started, and starts another. The request, and any other
   waiting on that sidecar, gets the failure page saying nothing was
-  changed. Under `dev` the same happens, and `dev` starts the new one.
+  changed. Under `dev` the same happens.
+- A sidecar that exits before it has connected (a start command that
+  does not run, handlers that do not load) is started again after a
+  wait that doubles each time, up to 5 seconds.
 - Set `SECRET_KEY` to 32 bytes. Without it the server signs session
   cookies with a development key and says so.
 
@@ -143,8 +159,11 @@ What the server keeps, and where:
 | `/dev/shm/tiger-<port>`, `tiger-<port>-workers` | Memory shared with the sidecar, about 11 MB. One pair per port: the next server on the port replaces them |
 
 **Stopping it.** The server has no shutdown procedure. Kill it. What it
-had answered is on disk, the sidecar notices and exits, and the next
-start picks up from the log.
+had answered is on disk, and the next start picks up from the log.
+Stopped with SIGTERM or SIGINT (Ctrl-C), it first kills the processes
+it started, each with everything its command started. Killed with
+SIGKILL it cannot: they notice their socket close and exit, all but
+one stuck in a handler that never returns.
 
 **Backups.** The database and the log are one thing in two files.
 
@@ -246,6 +265,27 @@ Two rules today:
   Host $http_host;` keeps it, port and all) makes those browsers'
   writes refused. `X-Forwarded-Host` is never
   read.
+
+### A proxy in front
+
+A live page is one response that stays open, and each update is
+written to it when it happens. What the proxy has to do, measured with
+Caddy 2.11 in Chromium, Firefox and WebKitGTK:
+
+- **Pass the response on as it is written.** Caddy does, with its
+  defaults, with compression (`encode gzip`) and over HTTP/2: an update
+  was on the page a few milliseconds after the server wrote it. Caddy's
+  `response_buffers` holds the whole response: the page then shows
+  nothing new until the response ends, after ten minutes. nginx
+  needs `proxy_http_version 1.1;` (see "Behind a proxy" in
+  `live-partial-updates.md`).
+- **Speak HTTP/2 to browsers**, which Caddy does over HTTPS without
+  being told. Over plain HTTP/1.1 a WebKitGTK browser (GNOME Web)
+  shows an update only when the next bytes arrive: the next update
+  or the stream's next heartbeat.
+- **Nothing is needed for many tabs.** A visitor has four live pages
+  at a time, whatever the protocol: a fifth tab loads, shows the page
+  as it was, and asks again until another is closed.
 
 ### In a container
 

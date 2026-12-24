@@ -131,7 +131,7 @@ pub fn main() !void {
 
             const server_seq_ptr: *const u32 = @ptrCast(@alignCast(hdr));
             const server_seq = @atomicLoad(u32, server_seq_ptr, .acquire);
-            if (server_seq <= last_seqs[i]) continue;
+            if (!shm_layout.sequence_new(server_seq, last_seqs[i])) continue;
             last_seqs[i] = server_seq;
 
             // A CALL is run by the process its slot names.
@@ -199,7 +199,7 @@ pub fn main() !void {
             @atomicStore(
                 u32,
                 sidecar_seq_ptr,
-                @atomicLoad(u32, sidecar_seq_ptr, .monotonic) + 1,
+                shm_layout.sequence_next(@atomicLoad(u32, sidecar_seq_ptr, .monotonic)),
                 .release,
             );
 

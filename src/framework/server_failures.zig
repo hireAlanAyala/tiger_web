@@ -239,24 +239,27 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             server: *const Server,
             buffer: []u8,
             outcome: failure_page.Outcome,
-            is_datastar_request: bool,
-            engine: bool,
+            client: http.Client,
             set_cookie: ?[]const u8,
+            retry_ms: ?u32,
             reference: ?u128,
         ) u32 {
-            // The engine's call: its notice, the record in it in
-            // development (`failure_page.write_engine`).
-            if (engine) {
-                assert(!is_datastar_request);
-                return failure_page.write_engine(
+            if (retry_ms != null) assert(client == .engine_stream);
+            const is_datastar_request = switch (client) {
+                // The engine's call: its notice, the record in it in
+                // development (`failure_page.write_engine`).
+                .engine_call, .engine_stream => return failure_page.write_engine(
                     buffer,
                     failure_page.Notice.of(outcome),
                     App.engine_build,
                     set_cookie,
+                    retry_ms,
                     reference,
                     server.failure_development,
-                );
-            }
+                ),
+                .navigation => false,
+                .datastar => true,
+            };
             const development = server.failure_development orelse
                 return failure_page.write(
                     buffer,
@@ -301,30 +304,41 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             }
             server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, 1);
             comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
-            // The engine's call: its notice, the page's outcome; the
-            // cause is in the log line above.
-            const len = if (conn.engine != null)
-                failure_page.write_engine(
-                    &conn.send_buf,
-                    .failed,
-                    App.engine_build,
-                    null,
-                    null,
-                    null,
-                )
-            else if (server.failure_development != null)
-                failure_page.write_refused_development(
-                    &conn.send_buf,
-                    conn.is_datastar_request,
-                    @tagName(decision),
-                    headers,
-                )
-            else
-                failure_page.write(&conn.send_buf, .failed, conn.is_datastar_request, null, null);
+            // The engine's call: its notice, the page's outcome, and in
+            // development the same section the other clients are shown.
+            const client = conn.client();
+            const retry_ms = Server.StreamRenders.poll_retry(server, conn);
+            const len = switch (client) {
+                .engine_call, .engine_stream => if (server.failure_development != null)
+                    failure_page.write_engine_refused_development(
+                        &conn.send_buf,
+                        App.engine_build,
+                        retry_ms,
+                        @tagName(decision),
+                        headers,
+                    )
+                else
+                    failure_page.write_engine(
+                        &conn.send_buf,
+                        .failed,
+                        App.engine_build,
+                        null,
+                        retry_ms,
+                        null,
+                        null,
+                    ),
+                .navigation, .datastar => if (server.failure_development != null)
+                    failure_page.write_refused_development(
+                        &conn.send_buf,
+                        client == .datastar,
+                        @tagName(decision),
+                        headers,
+                    )
+                else
+                    failure_page.write(&conn.send_buf, .failed, client == .datastar, null, null),
+            };
             assert(len > 0);
-            // Before set_response, which may send at once and reads it.
-            conn.keep_alive = false;
-            conn.set_response(0, len);
+            server.respond(conn, 0, len, .close);
         }
 
         /// A CALL was sent for the slot: its number in the operation,
@@ -575,13 +589,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         }
 
         /// A submitted operation's record names the dispatch it ends,
-        /// and which of its two submissions it is (`worker_attempt`).
+        /// and which of its submissions it is (`worker_attempt`).
         fn submitted_dispatch_set(record: *failure_record.Record, slot: *const PipelineSlot) void {
             assert(slot.kind == .submitted);
             assert(slot.sidecar.worker_completes_op != 0);
-            assert(slot.sidecar.worker_attempt == 1 or slot.sidecar.worker_attempt == 2);
-            // The second submission is the failure operation.
-            if (slot.sidecar.worker_attempt == 2) assert(slot.sidecar.worker_failure);
+            assert(slot.sidecar.worker_attempt >= 1);
             record.dispatch_op = slot.sidecar.worker_completes_op;
             record.dispatch_index = slot.sidecar.worker_completes_index;
             record.attempt = slot.sidecar.worker_attempt;

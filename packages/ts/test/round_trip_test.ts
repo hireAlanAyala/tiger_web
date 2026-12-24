@@ -7,7 +7,7 @@
 // Run: npx tsx packages/ts/test/round_trip_test.ts
 
 import { readFileSync } from "node:fs";
-import { HEADER_OFFSETS } from "../src/shm_layout.ts";
+import { HEADER_OFFSETS, sequenceNext } from "../src/shm_layout.ts";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -74,6 +74,10 @@ let passed = 0;
   assert(SlotHeader.owner.offset === layout.slot_header.fields.owner.offset, "owner offset");
   assert(HEADER_OFFSETS.OWNER === layout.slot_header.fields.owner.offset, "HEADER_OFFSETS.OWNER");
 
+  for (const [sequence, next] of layout.sequence.examples as [number, number][]) {
+    assert(sequenceNext(sequence) === next, `sequenceNext(${sequence})`);
+  }
+
   passed++;
   console.log("  SHM layout matches shm_layout.json: OK");
 }
@@ -126,7 +130,7 @@ let passed = 0;
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
-  assert(protocol_version === 20, "protocol 20: the order of dispatch ends the operation's context");
+  assert(protocol_version === 22, "protocol 22: READY's process is the id the supervisor started it with");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
   assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
   // The fingerprint, big-endian, as protocol.zig's test builds it.

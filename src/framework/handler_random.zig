@@ -316,7 +316,7 @@ test "handler random: the bounds" {
 // by hand. An SDK reads them and must give every value byte for byte.
 // `zig build unit-test` writes them; the committed file must be what
 // it wrote (the gates refuse a tree that is not).
-test "handler random: write the cross-language vectors" {
+test "handler random: the cross-language vectors are the committed ones" {
     const seed = seed_derive(test_key, test_reference);
     const random: HandlerRandom = .{ .seed = seed };
     var buf: [16 * 1024]u8 = undefined;
@@ -374,8 +374,6 @@ test "handler random: write the cross-language vectors" {
     }
     try w.writeAll("\n  ]\n}\n");
 
-    const file = try std.fs.cwd().createFile("packages/vectors/random_vectors.json", .{});
-    defer file.close();
-
-    try file.writeAll(stream.getWritten());
+    const vectors = @import("vectors.zig");
+    try vectors.check("packages/vectors/random_vectors.json", .text, stream.getWritten());
 }

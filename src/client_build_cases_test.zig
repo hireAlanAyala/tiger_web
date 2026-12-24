@@ -85,9 +85,12 @@ const File = diagnostic.File;
 const TestBuild = client_build.TestBuild;
 
 /// The line rewrite.test.js prepends to every file.
-const head_rewrite = "import { esc, value, html, js, signals } from \"../sdk.ts\";\n";
+const head_rewrite = "import { esc, value, html, js, signals } from \"tigerweb-node\";\n";
+/// A signals script that declares `n`: what makes a project of one
+/// file the client's, where the file's own page only reads `n`.
+const signals_n = "export const signals = `<script type=\"kissly\">sig n = 0;</script>`;\n";
 /// The line build.test.js prepends to every file.
-const head_build = "import { esc, script } from \"../sdk.ts\";\n";
+const head_build = "import { esc, script } from \"tigerweb-node\";\n";
 
 /// build.test.js's operations (the experiment's `OPERATIONS`);
 /// rewrite.test.js's project routes none.
@@ -157,7 +160,6 @@ fn refused_check(
     const result = try client_build.test_build(files_beside[0 .. files.len + 1], operations);
     defer build_done(result);
 
-    try testing.expect(result.output.active);
     for (result.list.errors_slice()) |found| {
         if (found.kind != kind) continue;
         if (place) |at| {
@@ -501,10 +503,21 @@ test "client_build cases: [tagged] a handler in a tagged template" {
     try refused("handlers/x.ts", source, .client_tagged_template);
 }
 
-test "client_build cases: [5 not markup] a handler in a string with no tag" {
+// The experiment refused this (handler-outside-markup). This build does
+// not: a string that holds no tag is no markup, and one glued into a
+// tag is refused where it is glued (`client_literal_ends_in_tag`,
+// `client_hole_in_tag`). The owner's ruling after the second review:
+// `"UPDATE presence SET online='1'"` is such a string too.
+test "client_build cases: [5 not markup] a handler in a string with no tag is left alone" {
     const source = head_rewrite ++
         "export const attrs = 'onclick=\"save()\"';";
-    try refused("handlers/x.ts", source, .client_handler_outside_markup);
+    const result = try built(&.{
+        .{ .path = "handlers/x.ts", .content = source },
+        examples_client.beside,
+    }, &.{});
+    defer build_done(result);
+
+    try testing.expectEqualStrings(source, result.output.copies[0]);
 }
 
 // The experiment's name: [5 not markup] a SQL string whose < touches a letter (a < b with no
@@ -559,7 +572,7 @@ test "client_build cases: [6 contexts] <noscript> whose markup reading ends else
         "export function render() {\n" ++
         "  return `<p><noscript><!-- </noscript><b>x</b> --></noscript></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_noscript_read_two_ways);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [6 contexts] a server value between attributes inside <noscript>" {
@@ -567,7 +580,7 @@ test "client_build cases: [6 contexts] a server value between attributes inside 
         "export function render(ctx) {\n" ++
         "  return `<p><noscript><b ${esc(ctx.a)}>n</b></noscript></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_noscript_read_two_ways);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [framework names] a bogus comment in the marker's form (<!k:0>)" {
@@ -575,7 +588,7 @@ test "client_build cases: [framework names] a bogus comment in the marker's form
         "export function render() {\n" ++
         "  return `<p><!k:0>x</p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_marker_comment);
+    try refused("handlers/x.ts", source, .client_markup_declaration);
 }
 
 // The experiment's name: [9 svg] a handler inside <svg><style> (raw text to the build, markup to
@@ -586,7 +599,7 @@ test "client_build cases: [9 svg] a handler inside <svg><style>" {
         "  return `<p><svg><style><b id=\"sb\" onclick=\"window.__svgstyle = " ++
         "1\">x</b></style></svg></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", source, .client_raw_text_read_two_ways);
 }
 
 test "client_build cases: [9 svg] a marker comment inside <svg><iframe>" {
@@ -594,7 +607,12 @@ test "client_build cases: [9 svg] a marker comment inside <svg><iframe>" {
         "export function render() {\n" ++
         "  return `<p><svg><iframe><!k:0>x</iframe></svg></p>`;\n" ++
         "}";
-    try refused("handlers/x.ts", source, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", source, .client_markup_declaration);
+    const comment = head_rewrite ++
+        "export function render() {\n" ++
+        "  return `<p><iframe><!--k:0-->x</iframe></p>`;\n" ++
+        "}";
+    try refused("handlers/x.ts", comment, .client_raw_text_read_two_ways);
 }
 // =====================================================================
 // build.test.js: the refusals (each by its kind and its place)
@@ -887,14 +905,17 @@ test "client_build cases: an inline <script> (as in get_order.ts today)" {
 const note_message =
     head_build ++
     "export function render(ctx) {\n" ++
-    "  return `<div><script type=\"kissly\">sig message = " ++
-    "\"\";</script><p>{{message}}</p></div>`;\n" ++
+    "  return `<div><script type=\"kissly\">sig message = \"\"; sig shown = 1;" ++
+    "</script><p>{{shown && message}}</p></div>`;\n" ++
     "}";
 
+// `message` is no signal of this file: a name of the page's own
+// (`window.message`), read beside one that is.
 const flash_message =
     head_build ++
     "export function render(ctx) {\n" ++
-    "  return `<p>{{message}}</p>`;\n" ++
+    "  return `<script type=\"kissly\">sig shown = 1;</script>" ++
+    "<p>{{shown && message}}</p>`;\n" ++
     "}";
 
 test "client_build cases: the same text two ways" {
@@ -905,7 +926,7 @@ test "client_build cases: the same text two ways" {
         },
         &operations_build,
         .client_same_text_two_ways,
-        .{ .file = 1, .offset = offset_of(flash_message, "{{message}}", 1) },
+        .{ .file = 1, .offset = offset_of(flash_message, "{{shown && message}}", 1) },
     );
 }
 
@@ -963,14 +984,15 @@ test "client_build cases: positions: the same file without the hole" {
     // positions: the {{ }} after four holes is placed at its text.
     const text = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "{{n + 1}}"),
-        "  #: function ($ks, $kf) { return ($ks.n + 1) }",
+        "  #: { w: \"h/m.ts:#:#\", k: \"t\", f: function ($ks, $kf) { return ($ks.n + 1) } },",
     });
     try expect_pattern(table_section(table, "texts"), text);
     // positions: a handler key is the text, the position the attribute
     // value.
     const handler = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "n = n + 1\""),
-        "  #: async function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n}",
+        "  #: { w: \"h/m.ts:#:#\", e: \"click\", t: \"button\", " ++
+            "f: function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n} },",
     });
     try expect_pattern(table_section(table, "handlers"), handler);
 }
@@ -989,9 +1011,6 @@ test "client_build cases: the client code's own backtick and ${ written as \\` a
 
     const scripts = table_section(result.output.table, "scripts");
     try testing.expectEqual(@as(usize, 1), entries_count(result.output.table, "scripts"));
-    // ... the key is the cooked text (what the browser hands the engine).
-    // The compiled code names `$ks.name`: `hi ${name}` is the key's.
-    try testing.expect(std.mem.indexOf(u8, scripts, "`hi ${name}`") != null);
     // ... compiled with the signal inside the client's template literal.
     try testing.expect(std.mem.indexOf(u8, scripts, "return `hi ${$ks.name}`;") != null);
 }
@@ -1007,8 +1026,6 @@ test "client_build cases: in a single-quoted string the client code may hold bac
         "}";
     const result = try built(&.{.{ .path = "h/a.ts", .content = source }}, &operations_build);
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: single quotes inside a double-quoted attribute in a backtick string" {
@@ -1020,8 +1037,6 @@ test "client_build cases: single quotes inside a double-quoted attribute in a ba
         "}";
     const result = try built(&.{.{ .path = "h/a.ts", .content = source }}, &operations_build);
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: &amp;&amp; and && in a handler are one key" {
@@ -1087,8 +1102,7 @@ test "client_build cases: experiment 6: ... nothing compiled, nothing rewritten"
         const result = try built(&files, &operations_build);
         defer build_done(result);
 
-        try testing.expect(!result.output.active);
-        try testing.expectEqualStrings("", result.output.table);
+        try testing.expectEqual(@as(usize, 0), entries_count(result.output.table, "texts"));
         try testing.expectEqualStrings(source, result.output.copies[0]);
     }
     // Beside a page that writes the client: the page's one text is all
@@ -1100,7 +1114,6 @@ test "client_build cases: experiment 6: ... nothing compiled, nothing rewritten"
         }, &operations_build);
         defer build_done(result);
 
-        try testing.expect(result.output.active);
         try testing.expectEqual(@as(usize, 1), entries_count(result.output.table, "texts"));
         try testing.expectEqual(@as(usize, 0), entries_count(result.output.table, "handlers"));
         try testing.expectEqualStrings(source, result.output.copies[0]);
@@ -1149,35 +1162,33 @@ test "client_build cases: a signals script inside a .map callback is NOT refused
 // every literal ends where its reader can go on
 // =====================================================================
 
-/// `source` in a project of its own, which writes no client syntax:
-/// built as it was, nothing refused, and the build does not crash.
-fn untouched(source: []const u8) !void {
-    const files = [_]File{.{ .path = "handlers/x.ts", .content = source }};
-    const result = try client_build.test_build(&files, &.{});
-    defer build_done(result);
-
-    try testing.expect(!result.output.active);
-    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
-    try testing.expectEqualStrings(source, result.output.copies[0]);
-}
-
 test "client_build cases: [edge] a literal in a hole after `<` (a tag's name chosen)" {
     const source = "export const p = `<div><${big ? \"h1\" : \"h2\"}>Title</div>`;\n";
-    try untouched(source);
     try refused("handlers/x.ts", source, .client_hole_in_tag);
 }
 
 test "client_build cases: [edge] a literal in a hole in an attribute's name" {
     const source = "export const p = `<div data-${k ? \"a\" : \"b\"}=\"1\">x</div>`;\n";
-    try untouched(source);
     try refused("handlers/x.ts", source, .client_hole_in_tag);
 }
 
 test "client_build cases: [edge] literals in a comment, an unquoted value, after `</`" {
-    try untouched("export const p = `<!-- ${c ? `<b>` : `</i>`} -->`;\n");
-    try untouched("export const p = `<p title=${c ? `a` : `b`}>x</p>`;\n");
-    try untouched("export const p = `<b>x</${c ? `b` : `i`}>`;\n");
-    try untouched("export const p = `<p ${c ? `title` : `id`}=\"x\">x</p>`;\n");
+    // Each is refused in every project, one that writes none of the
+    // client's syntax too: the build does not judge that.
+    const sources = [_][]const u8{
+        "export const p = `<!-- ${c ? `<b>` : `</i>`} -->`;\n",
+        "export const p = `<p title=${c ? `a` : `b`}>x</p>`;\n",
+        "export const p = `<b>x</${c ? `b` : `i`}>`;\n",
+        "export const p = `<p ${c ? `title` : `id`}=\"x\">x</p>`;\n",
+    };
+    for (sources) |source| {
+        const files = [_]File{.{ .path = "handlers/x.ts", .content = source }};
+        const result = try client_build.test_build(&files, &.{});
+        defer build_done(result);
+
+        try testing.expect(result.list.errors_total > 0);
+        try testing.expectEqual(@as(usize, 0), result.output.pieces.len);
+    }
 }
 
 test "client_build cases: [edge] literals glued with + across a quoted value" {
@@ -1196,13 +1207,15 @@ test "client_build cases: [edge] a hole before a literal's first `>`" {
     try refused_at("handlers/x.ts", source, .client_literal_starts_in_tag, "${esc", 1);
 }
 
-test "client_build cases: [edge] a literal ends inside <style>, <textarea>, <svg>" {
+test "client_build cases: [edge] a literal ends inside <style>, <textarea>; an svg spans literals" {
     const style = "export const p = `<p>{{n}}</p><style>p { color: red }` + `</style>`;\n";
     try refused_at("handlers/x.ts", style, .client_literal_ends_open, "}` +", 1);
     const textarea = "export const p = `<p>{{n}}</p><textarea>` + v + `</textarea>`;\n";
     try refused_at("handlers/x.ts", textarea, .client_literal_ends_open, ">` +", 1);
-    const svg = "export const p = `<p>{{n}}</p><svg><g>` + v + `</g></svg>`;\n";
-    try refused_at("handlers/x.ts", svg, .client_literal_ends_open, ">` +", 1);
+    // An svg is markup like any other: it may be glued from pieces.
+    const svg = signals_n ++ "export const p = `<p>{{n}}</p><svg><g>` + v + `</g></svg>`;\n";
+    const spans = try built(&.{.{ .path = "handlers/x.ts", .content = svg }}, &.{});
+    build_done(spans);
     // Text that ends right after `<`: what follows is read as a tag.
     const lt = "export const p = `<p>{{n}}</p>`;\nconst q = 'a <' + v;\n";
     try refused_at("handlers/x.ts", lt, .client_text_lt_starts_tag, "<' +", 1);
@@ -1233,37 +1246,46 @@ test "client_build cases: [edge] a literal in a hole inside <svg>" {
         "  return `<i>{{n}}</i><svg>${ctx.c ? `<style><p title=\"a\" ${esc(ctx.v)}></style>` " ++
         ": ``}</svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", nested, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", nested, .client_raw_text_read_two_ways);
     // A literal in a hole of svg's <style>: read as raw text, markup to
     // the browser.
     const in_style = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><style>${ctx.c ? `<p title=\"a\" ${esc(ctx.v)}>` " ++
         ": ``}</style></svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", in_style, .client_raw_text_in_foreign);
+    try refused("handlers/x.ts", in_style, .client_raw_text_read_two_ways);
     // One with no tag but a quote: the browser reads the value it is in
     // end there.
     const quote = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><style><g title=\"${ctx.c ? `\" x=${esc(ctx.v)}` " ++
         ": ``}\"></g></style></svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", quote, .client_raw_text_in_foreign);
-    // A literal that closes the HTML element of svg it is in, back into svg.
+    try refused("handlers/x.ts", quote, .client_raw_text_read_two_ways);
+    // A literal that closes the element of svg it is in and opens it
+    // again: its `<style>` is refused where it stands.
     const escaped = "export function render(ctx) {\n" ++
         "  return `<i>{{n}}</i><svg><foreignObject>${ctx.c ? `</foreignObject><style>" ++
         "<p title=\"a\" ${esc(ctx.v)}></style><foreignObject>` : ``}</foreignObject>" ++
         "</svg>`;\n" ++
         "}";
-    try refused("handlers/x.ts", escaped, .client_nested_literal_changes_context);
-    // A breakout tag leaves svg: the literal ends outside it.
-    const breakout = "export function render(ctx) {\n" ++
-        "  return `<i>{{n}}</i><svg>${ctx.c ? `<p>x` : ``}<style>a</style></svg>`;\n" ++
+    try refused("handlers/x.ts", escaped, .client_raw_text_read_two_ways);
+    // A literal in a hole of raw text with a `<` in it is a tag to the
+    // markup reading; with a quote where that reading has a value open,
+    // the value's end. Without either it is text both ways.
+    const lt = "export function render(ctx) {\n" ++
+        "  return `<i>{{n}}</i><style>${ctx.c ? `a <b` : ``}</style>`;\n" ++
         "}";
-    try refused("handlers/x.ts", breakout, .client_nested_literal_changes_context);
+    try refused("handlers/x.ts", lt, .client_raw_text_read_two_ways);
+    const fine = signals_n ++ "export function render(ctx) {\n" ++
+        "  return `<i>{{n}}</i><title>${ctx.c ? `${esc(ctx.v)}'s \"notes\" > all` : `Notes`}" ++
+        "</title><svg>${ctx.c ? `<p>x` : ``}<style>a</style></svg>`;\n" ++
+        "}";
+    const result = try built(&.{.{ .path = "handlers/x.ts", .content = fine }}, &.{});
+    build_done(result);
 }
 
 test "client_build cases: [edge] SQL with `<` in a project that writes the client: built" {
-    const source = "export function render(ctx, db) {\n" ++
+    const source = signals_n ++ "export function render(ctx, db) {\n" ++
         "  const a = db.query(\"SELECT * FROM t WHERE a <\" + \" ?1\", ctx.n);\n" ++
         "  const b = db.queryAll(`SELECT * FROM t WHERE a <${ctx.limit} AND b<c`);\n" ++
         "  db.execute(\"DELETE FROM t WHERE price<max\", \"<\");\n" ++
@@ -1272,29 +1294,27 @@ test "client_build cases: [edge] SQL with `<` in a project that writes the clien
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
-test "client_build cases: [edge] a `<` compared, searched or written as an escape: built" {
-    const source = "export function render(ctx) {\n" ++
+test "client_build cases: [edge] a `<` compared or searched: built" {
+    const source = signals_n ++ "export function render(ctx) {\n" ++
         "  if (ctx.c === \"<\" || \"</\" !== ctx.d) return `<p>{{n}}</p>`;\n" ++
         "  const parts = ctx.s.split(\"<\");\n" ++
         "  if (ctx.s.startsWith(`</`, 1)) return `<p>{{n}}</p>`;\n" ++
         "  switch (ctx.e) { case \"<\": break; }\n" ++
-        "  const lt = \"\\x3c\";\n" ++
         "  return `<p>{{n}}</p>`;\n" ++
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: [edge] a `<` the build cannot tell is not part of a page" {
     const cases = [_]struct { code: []const u8, at: []const u8 }{
         // Kept in a name: where it goes is not in sight.
         .{ .code = "const lt = \"<\";\n", .at = "<\";" },
+        // Written as an escape: the same character to the browser.
+        .{ .code = "const lt = \"\\x3c\";\n", .at = "\\x3c\";" },
+        .{ .code = "const lt = `a \\u{3c}/`;\n", .at = "/`;" },
         // Glued.
         .{ .code = "const t = \"a <\" + ctx.v;\n", .at = "<\" +" },
         .{ .code = "const t = [\"</\", ctx.v].join(\"\");\n", .at = "/\"," },
@@ -1319,15 +1339,13 @@ test "client_build cases: [edge] a `<` the build cannot tell is not part of a pa
 }
 
 test "client_build cases: [edge] literals in holes that end where they began: built" {
-    const source = "export function render(ctx) {\n" ++
+    const source = signals_n ++ "export function render(ctx) {\n" ++
         "  return `<p>{{n}}</p><svg>${ctx.c ? `<circle r=\"1\"/>` : ``}</svg>" ++
         "<style>${ctx.d ? `p { color: red }` : ``}</style>" ++
         "<p title=\"${ctx.e ? `a ${esc(ctx.v)}` : ``}\">x</p>`;\n" ++
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 // =====================================================================
@@ -1396,11 +1414,11 @@ const c_text =
 const c_ctx =
     head_rewrite ++
     "export function render() {\n" ++
-    "  return `<!DOCTYPE html><html><head><style>/* <b onclick=\"window.__no = " ++
-    "1\"> */</style></head><body>\n" ++
+    "  return `<!DOCTYPE html><html><head><style>/* onclick=\"window.__no = " ++
+    "1\" */</style></head><body>\n" ++
     "<!-- <b onclick=\"window.__no = 2\">c</b> -->\n" ++
-    "<script type=\"kissly\">sig k1 = \"<b onclick='x()'>\";</script>\n" ++
-    "<textarea id=\"ta\"><b onclick=\"window.__no = 3\">t</b></textarea>\n" ++
+    "<script type=\"kissly\">sig k1 = \"onclick='x()'\";</script>\n" ++
+    "<textarea id=\"ta\">&lt;b onclick=\"window.__no = 3\"&gt;t&lt;/b&gt;</textarea>\n" ++
     "<noscript><p id=\"ns\">Turn on JavaScript, ${esc(\"you\")}.</p></noscript>\n" ++
     "<p id=\"tt\" title=\"use onclick=&quot;x()&quot; here\">x</p><p id=\"t2\" " ++
     "title='onclick=\"x()\"'>y</p>\n" ++
@@ -1518,7 +1536,6 @@ test "client_build cases: the built cases build" {
     const result = try built_project();
     defer build_done(result);
 
-    try testing.expect(result.output.active);
     try testing.expectEqual(built_files.len, result.output.copies.len);
 }
 
@@ -1585,9 +1602,12 @@ test "client_build cases: [3 helper] the helper's handler has one id in both pag
     const entry = try std.mem.concat(result.arena.allocator(), u8, &.{
         "\n  ",
         copy[start..end],
-        ": async function ($ks, $kf, operation, event) {\nwindow.__rows = ",
+        ": { w: \"",
     });
-    try testing.expect(std.mem.indexOf(u8, handlers, entry) != null);
+    const at = std.mem.indexOf(u8, handlers, entry).?;
+    const rest = handlers[at..][0..std.mem.indexOf(u8, handlers[at..], "window.").?];
+    try testing.expect(std.mem.endsWith(u8, rest, "\", e: \"click\", t: \"button\", " ++
+        "f: function ($ks, $kf, operation, event) {\n"));
 }
 
 test "client_build cases: 4 markup built by .map(...).join(\"\")" {
@@ -1619,7 +1639,40 @@ test "client_build cases: 6 onclick in a comment, script, textarea, style, value
     const result = try built_project();
     defer build_done(result);
 
-    try expect_copy_tagged(result, c_ctx, copy_of(result, "c_ctx"), "<head>");
+    // Its signals script alone is rewritten: out of the page.
+    const copy = copy_of(result, "c_ctx");
+    const script = "<script type=\"kissly\">sig k1 = \"onclick='x()'\";</script>";
+    const arena = result.arena.allocator();
+    const tag = try client_build.engine_tag(arena, result.output.digest);
+    const at = std.mem.indexOf(u8, c_ctx, script).? + tag.len;
+    const written_end = std.mem.indexOfPos(u8, copy, at, "</script>").? + "</script>".len;
+    try expect_pattern(copy[at..], "<script type=application/json data-k-s=#>[]</script>");
+    const as_written = try std.mem.concat(arena, u8, &.{
+        copy[0..at], script, copy[written_end..],
+    });
+    try expect_copy_tagged(result, c_ctx, as_written, "<head>");
+}
+
+// The experiment built a tag with a handler written inside a style's
+// comment, a `sig`'s string and a textarea, where HTML's tokenizer reads
+// text. A browser reads each as markup where the element is not raw
+// text to it (inside svg, in a select), and the build no longer guesses
+// where an element stands: each is refused, and written as text.
+test "client_build cases: 6 a tag with onclick in a style, a signals script, a textarea: refused" {
+    const style = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+        "<style>/* <b onclick=\"window.__no = 1\"> */</style>`;\n";
+    try refused("handlers/x.ts", style, .client_raw_text_read_two_ways);
+    const textarea = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+        "<textarea><b onclick=\"window.__no = 3\">t</b></textarea>`;\n";
+    try refused("handlers/x.ts", textarea, .client_raw_text_read_two_ways);
+    // A signals script is not in the page: its `sig`'s string is a
+    // value of the client file, and where the page shows it, text.
+    const script = head_rewrite ++ "export const a = `<p>{{k1}}</p>" ++
+        "<script type=\"kissly\">sig k1 = \"<b onclick='x()'>\";</script>`;\n";
+    const result = try built(&.{.{ .path = "handlers/x.ts", .content = script }}, &.{});
+    defer build_done(result);
+
+    try testing.expect(std.mem.indexOf(u8, result.output.copies[0], "<b onclick") == null);
 }
 
 test "client_build cases: a bound value glued to the next attribute (title=\"{{x}}\"onclick=...)" {
@@ -1628,12 +1681,12 @@ test "client_build cases: a bound value glued to the next attribute (title=\"{{x
 
     const copy = copy_of(result, "c_glued");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try expect_pattern(copy, "<button id=\"g\" title=\"G\" data-k-a-# data-k-h-click=\"#\">g");
-    try expect_pattern(copy, "<button id=\"g2\" data-k-a-# data-k-h-click=\"#\">h");
+    try expect_pattern(copy, "<button id=\"g\" title=\"G\" data-k-a-#=1 data-k-h-click=\"#\">g");
+    try expect_pattern(copy, "<button id=\"g2\" data-k-a-#=1 data-k-h-click=\"#\">h");
     try testing.expect(std.mem.indexOf(u8, copy, "onclick") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"title\",\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"hidden\",\"p\":[#]}");
+    try expect_pattern(attrs, "n: \"title\", t: \"button\", b: false, p: [#] }");
+    try expect_pattern(attrs, "n: \"hidden\", t: \"button\", b: true, p: [#] }");
 }
 
 test "client_build cases: 7 single-quoted handler and binding; uppercase ONCLICK" {
@@ -1644,7 +1697,7 @@ test "client_build cases: 7 single-quoted handler and binding; uppercase ONCLICK
     try expect_engine_at(result, copy, "<head>", "</head>");
     try expect_pattern(copy, "<button id=\"sq\" data-k-h-click='#'>s</button>");
     try expect_pattern(copy, "<button id=\"up\" data-k-h-click=\"#\">u</button>");
-    try expect_pattern(copy, "<p id=\"sqb\" title='single' data-k-a-#>t</p>");
+    try expect_pattern(copy, "<p id=\"sqb\" title='single' data-k-a-#=1 >t</p>");
     try testing.expect(std.ascii.indexOfIgnoreCase(copy, "onclick") == null);
 }
 
@@ -1654,12 +1707,12 @@ test "client_build cases: 9 SVG: a handler, bound attributes (viewBox keeps its 
 
     const copy = copy_of(result, "c_svg");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try expect_pattern(copy, "<svg id=\"s\" viewBox=\"0 0 100 100\" data-k-a-# width=\"100\"");
-    try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-# cx=");
+    try expect_pattern(copy, "<svg id=\"s\" viewBox=\"0 0 100 100\" data-k-a-#=1  width=\"100\"");
+    try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-#=1  cx=");
     try expect_pattern(copy, "<text id=\"t\" x=\"1\" y=\"20\"><!--k:#-->L<!--/k--></text>");
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"viewBox\",\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"r\",\"p\":[#]}");
+    try expect_pattern(attrs, "n: \"viewBox\", t: \"svg\", b: false, p: [#] }");
+    try expect_pattern(attrs, "n: \"r\", t: \"circle\", b: false, p: [#] }");
 }
 
 // The experiment's name: 3/10 controls and attributes: value, disabled,
@@ -1672,22 +1725,29 @@ test "client_build cases: 3/10 controls and attributes: literal and server first
     // engine (the experiment's no-engine expectations).
     const copy = copy_of(result, "c_controls");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try testing.expect(std.mem.indexOf(u8, copy, "sig hv = ${value(ctx.hv)};") != null);
+    // The signals script is out of the page: an element that names
+    // its entry of the table and holds the one value the server sends.
+    try expect_pattern(
+        copy[std.mem.indexOf(u8, copy, "<body>").? + "<body>".len ..],
+        "<script type=application/json data-k-s=#>[${value(ctx.hv)}]</script>",
+    );
+    try testing.expect(std.mem.indexOf(u8, copy, "sig ") == null);
     try expect_pattern(copy, "<input id=\"v\" data-k-h-input=\"#\" value=\"server text\" " ++
-        "data-k-a-#>");
-    try expect_pattern(copy, "<button id=\"d\" data-k-a-# disabled>d</button>");
-    try expect_pattern(copy, "<button id=\"d2\" data-k-a-#>d2</button>");
-    try expect_pattern(copy, "<textarea id=\"ta2\" data-k-h-input=\"#\" data-k-a-#>B</textarea>");
-    try expect_pattern(copy, "<p id=\"mix\" class=\"btn  x\" data-k-a-#>m</p>");
+        "data-k-a-#=1 >");
+    try expect_pattern(copy, "<button id=\"d\" disabled data-k-a-#=1 >d</button>");
+    try expect_pattern(copy, "<button id=\"d2\" data-k-a-#=1 >d2</button>");
+    try expect_pattern(copy, "<textarea id=\"ta2\" data-k-h-input=\"#\" data-k-a-#=1 >B" ++
+        "</textarea>");
+    try expect_pattern(copy, "<p id=\"mix\" class=\"btn  x\" data-k-a-#=1 >m</p>");
     try expect_pattern(copy, "<p id=\"tx\"><!--k:#-->server text<!--/k--></p>");
     try expect_pattern(copy, "<p id=\"hv\"><!--k:#--><!--/k--></p>");
     try expect_pattern(copy, "<p id=\"ex\"><!--k:#--><!--/k--></p>");
-    try expect_pattern(copy, "<input id=\"hvi\" data-k-h-input=\"#\" value=\"\" data-k-a-#>");
+    try expect_pattern(copy, "<input id=\"hvi\" data-k-h-input=\"#\" value=\"\" data-k-a-#=1 >");
     try expect_pattern(copy, "<input type=\"checkbox\" id=\"cb\" data-k-h-change=\"#\" " ++
-        "data-k-a-#>");
+        "data-k-a-#=1 >");
     try testing.expect(std.mem.indexOf(u8, copy, "{{") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"class\",\"p\":[\"btn \",#,\" x\"]}");
+    try expect_pattern(attrs, "n: \"class\", t: \"p\", b: false, p: [\"btn \",#,\" x\"] }");
 }
 
 test "client_build cases: a document with no <head>: the engine's script after <html>" {
@@ -1764,7 +1824,7 @@ test "client_build cases: the copy keeps every line, and only the pieces' lines 
     try std.testing.expect(copy_lines.next() == null);
     try std.testing.expectEqualSlices(
         u32,
-        &.{ 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 },
+        &.{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 },
         changed.items,
     );
 }

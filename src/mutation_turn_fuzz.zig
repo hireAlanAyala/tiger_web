@@ -86,6 +86,7 @@
 //! read by `commits_take`) and the model (`Model`).
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -699,7 +700,7 @@ const Env = struct {
     expected: []u8,
     stats: Stats,
 
-    dir_buf: [128]u8,
+    dir_buf: [paths.path_max]u8,
     dir_len: usize,
     wal_path_buf: [160]u8,
 };
@@ -794,10 +795,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
 }
 
 fn server_init(env: *Env, seed: u64) !void {
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_mutation_turn_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = paths.temporary_seeded(&env.dir_buf, "mutation_turn_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
@@ -831,6 +829,10 @@ fn server_init(env: *Env, seed: u64) !void {
     env.server.wire_connections();
     try env.server.wire_sidecar_test(env.allocator);
     env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    // The fuzzer is the server's owner: it tells the server of each
+    // sidecar process it starts (in `sidecar_connect`), and the server
+    // pairs no other, and asks its kill by its id.
+    Server.Processes.supervised_enable(&env.server);
     for (0..env.swarm.clients_count) |index| {
         env.io.connect_client(index + 1, http_listen_fd);
     }
@@ -915,8 +917,8 @@ fn tick(env: *Env) void {
 /// Take the kills the server asked for, as main.zig does: each of the
 /// one sidecar process there is (it gave up waiting for an answer).
 fn kills_take(env: *Env) void {
-    const pid = env.server.sidecar_kill_take() orelse return;
-    assert(pid == env.io.client_peer_pid(sidecar_client));
+    const process = env.server.sidecar_kill_take() orelse return;
+    assert(process == env.process);
     assert(env.server.sidecar_kill_take() == null);
     env.stats.kills += 1;
 }
@@ -1727,6 +1729,15 @@ fn sidecar_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[sidecar_client].accepted) break;
     } else @panic("mutation turn fuzz: the sidecar's connection was not accepted");
+    // Started now, in the one place there is; the one before reaped.
+    if (env.server.supervised.places[0] != null) {
+        Server.Processes.supervised_reaped(&env.server, 0);
+    }
+    Server.Processes.supervised_started(&env.server, 0, .{
+        .id = env.process,
+        .role = .requests,
+        .group = env.io.client_peer_group(sidecar_client),
+    });
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
@@ -1772,7 +1783,7 @@ fn calls_take(env: *Env) void {
     const region = env.server.shm_bus.region orelse return;
     for (&region.slots, &env.seen, &env.pending) |*slot, *seen, *pending| {
         const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (server_seq <= seen.*) continue;
+        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
         seen.* = server_seq;
         // A process runs only the CALLs given to it.
         if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
@@ -2164,5 +2175,5 @@ fn result_write(env: *Env, call: Call, flag: protocol.ResultFlag, data: []const 
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
     slot.header.slot_state = .result_written;
     const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, current +% 1, .release);
+    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
 }

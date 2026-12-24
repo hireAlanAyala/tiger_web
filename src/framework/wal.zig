@@ -20,11 +20,16 @@
 //!                          which dispatch it ends (completes_op,
 //!                          completes_index)
 //!   - dead_dispatch      — neither the named operation nor the worker's
-//!                          failure operation committed
+//!                          failure operation committed. Read in logs of
+//!                          format 4; no longer written (held instead,
+//!                          `docs/internal/lifecycles.md`)
 //!   - run_named_none     — the run returned having named no operation
 //!   - completion_failure — the worker's failure operation committed: as
 //!                          `completion`, for the failure operation
-//! Every dispatch is resolved by exactly one entry of the last four.
+//!   - run_ended          — how a run ended (named, or failed), so that a
+//!                          restart submits what it came to; it resolves
+//!                          nothing (`RunEnded`)
+//! Every dispatch is resolved by exactly one entry of kinds 1 to 4.
 //!
 //! A dispatch is known by the entry that recorded it and its place
 //! among that entry's dispatches: (op, index). One handler can dispatch
@@ -44,7 +49,8 @@
 //!   [u16 operation]       Operation enum value
 //!   [u8 write_count]      number of SQL write statements
 //!   [u8 dispatch_count]   number of worker dispatch entries
-//!   [u8 entry_flags]      `EntryFlags`: 0 to 4; 0 to 2 in a version-3 entry
+//!   [u8 entry_flags]      `EntryFlags`: 0 to 5; 0 to 4 in a version-4 entry,
+//!                         0 to 2 in a version-3
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
 //!   [u8 version]          the format version the entry was written in
 //!   [u8 revoke]           1: the body ends with a revocation; else 0
@@ -56,6 +62,8 @@
 //!   [revocation]          with `revoke`: { u128 user LE, i64 before_ms LE }
 //!                         (`revocations.record_size`, 24): the cutoff the
 //!                         handle's transaction wrote to `tiger_web_revoked`
+//! A `run_ended` entry's body is its own (`RunEnded`), and no writes or
+//! dispatches.
 //!
 //! Design decisions:
 //!
@@ -132,8 +140,9 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// RESULT has 31 bytes not logged, so its body fits the bound too.
 /// The operation submitted for a worker's run answers with a RESULT of
 /// the same layout. An entry that ends a dispatch outside a transaction
-/// (`dead_dispatch`, `run_named_none`) has no body, the root entry 16
-/// bytes.
+/// (`run_named_none`) has no body, the root entry 16 bytes, and an
+/// entry that says how a run ended (`run_ended`) at most
+/// `RunEnded.size_max`, 4,134.
 ///
 /// A native handler is held to the same bound: its writes, as they
 /// are recorded (`WriteView.writes_size_max`, this size), and its
@@ -154,12 +163,14 @@ pub const body_max = protocol.frame_max;
 /// every entry a smaller one wrote.
 pub const entry_max = @sizeOf(EntryHeader) + body_max;
 
-/// The kind of an entry. Every kind but `normal` resolves the dispatch
-/// `completes_op`, `completes_index` names: the log says which way each
-/// dispatch ended, explicitly. `completion` and `completion_failure`
-/// are written in the transaction of the operation's writes
-/// (`prepare_completion`) and move the marker; `dead_dispatch` and
-/// `run_named_none` belong to no transaction (`append_dispatch_end`).
+/// The kind of an entry. Every kind but `normal` and `run_ended`
+/// resolves the dispatch `completes_op`, `completes_index` names: the
+/// log says which way each dispatch ended, explicitly. `completion` and
+/// `completion_failure` are written in the transaction of the
+/// operation's writes (`prepare_completion`) and move the marker;
+/// `run_named_none` and `run_ended` belong to no transaction
+/// (`append_dispatch_end`, `append_run_ended`), and `dead_dispatch` is
+/// read, and no longer written.
 pub const EntryFlags = enum(u8) {
     /// A mutation: writes only, or writes and dispatches.
     normal = 0,
@@ -171,10 +182,133 @@ pub const EntryFlags = enum(u8) {
     run_named_none = 3,
     /// The worker's failure operation committed.
     completion_failure = 4,
+    /// How the run of the dispatch named ended: it named an operation,
+    /// or it failed (`RunEnded`). Resolves nothing: the dispatch waits
+    /// for the operation submitted for that end, and a restart submits
+    /// it again with the end recorded, not `no_answer`.
+    run_ended = 5,
 
     /// Written in the transaction of an operation's writes.
     pub fn in_transaction(flags: EntryFlags) bool {
         return flags == .completion or flags == .completion_failure;
+    }
+};
+
+/// The kinds `append_dispatch_end` writes: a dispatch resolved outside
+/// any transaction. `dead_dispatch` is not one: no server of this
+/// version writes it (a failure operation that does not commit is held,
+/// `PendingDispatch.held`), so the type cannot say it.
+pub const DispatchEnd = enum(u8) {
+    run_named_none = @intFromEnum(EntryFlags.run_named_none),
+
+    pub fn flags(end: DispatchEnd) EntryFlags {
+        return @enumFromInt(@intFromEnum(end));
+    }
+};
+
+/// The body of a `run_ended` entry: how a run ended, written when its
+/// end is set (`Workers.run_end`, `recovered_end`, and its named
+/// operation failing for good), so that a restart submits what the run
+/// came to and not `no_answer`. Little-endian, as a handle_render
+/// CALL's id is:
+///
+///   [u8 end]            1 named, 2 failed
+///   [u128 reference]    the run's reference, so records after a restart join up
+///   named:  [u16 operation][u128 id][u16 data_len][data]
+///   failed: [u8 WorkerEnded]
+///           with operation_failed: [u16 operation][u128 id][u16 data_len][data]
+///
+/// A lost one degrades to `no_answer` at the next start; it never makes
+/// a second record.
+pub const RunEnded = struct {
+    reference: u128,
+    end: pd.PendingDispatch.End,
+    /// The named operation's data, or empty.
+    data: []const u8,
+
+    const end_named: u8 = 1;
+    const end_failed: u8 = 2;
+    const named_size = 2 + 16 + 2;
+
+    /// The most bytes of the body: a failure that keeps what it named,
+    /// at the most data.
+    pub const size_max = 1 + 16 + 1 + named_size + constants.worker_result_max;
+
+    comptime {
+        assert(size_max == 4_134);
+    }
+
+    /// Write the body into `buf`, and return its length.
+    pub fn write(run_ended: RunEnded, buf: []u8) usize {
+        assert(buf.len >= size_max);
+        assert(run_ended.reference != 0);
+        assert(pd.PendingDispatch.end_valid(run_ended.end, run_ended.data));
+        var pos: usize = 0;
+        buf[pos] = if (run_ended.end == .named) end_named else end_failed;
+        pos += 1;
+        std.mem.writeInt(u128, buf[pos..][0..16], run_ended.reference, .little);
+        pos += 16;
+        const named: ?pd.PendingDispatch.Named = switch (run_ended.end) {
+            .none => unreachable,
+            .named => |named| named,
+            .failed => |failed| named: {
+                buf[pos] = @intFromEnum(failed.ended);
+                pos += 1;
+                break :named failed.named;
+            },
+        };
+        if (named) |call| {
+            std.mem.writeInt(u16, buf[pos..][0..2], call.operation, .little);
+            std.mem.writeInt(u128, buf[pos + 2 ..][0..16], call.id, .little);
+            std.mem.writeInt(u16, buf[pos + 18 ..][0..2], @intCast(run_ended.data.len), .little);
+            pos += named_size;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..run_ended.data.len], run_ended.data);
+            pos += run_ended.data.len;
+        } else {
+            assert(run_ended.data.len == 0);
+        }
+        assert(pos <= size_max);
+        return pos;
+    }
+
+    /// The body read back, or null when it is not one: read from disk,
+    /// so checked. `data` is a slice of `body`.
+    pub fn read(body: []const u8) ?RunEnded {
+        if (body.len < 1 + 16) return null;
+        const kind = body[0];
+        const reference = std.mem.readInt(u128, body[1..17], .little);
+        if (reference == 0) return null;
+        var pos: usize = 17;
+        var ended: ?protocol.WorkerEnded = null;
+        switch (kind) {
+            end_named => {},
+            end_failed => {
+                if (body.len < pos + 1) return null;
+                ended = std.meta.intToEnum(protocol.WorkerEnded, body[pos]) catch return null;
+                pos += 1;
+                if (ended.? != .operation_failed) {
+                    if (body.len != pos) return null;
+                    const end: pd.PendingDispatch.End = .{ .failed = .{ .ended = ended.? } };
+                    return .{ .reference = reference, .end = end, .data = "" };
+                }
+            },
+            else => return null,
+        }
+        if (body.len < pos + named_size) return null;
+        const named: pd.PendingDispatch.Named = .{
+            .operation = std.mem.readInt(u16, body[pos..][0..2], .little),
+            .id = std.mem.readInt(u128, body[pos + 2 ..][0..16], .little),
+        };
+        const data_len = std.mem.readInt(u16, body[pos + 18 ..][0..2], .little);
+        pos += named_size;
+        if (body.len != pos + data_len) return null;
+        const data = body[pos..][0..data_len];
+        const end: pd.PendingDispatch.End = if (ended) |failed_ended|
+            .{ .failed = .{ .ended = failed_ended, .named = named } }
+        else
+            .{ .named = named };
+        if (!pd.PendingDispatch.end_valid(end, data)) return null;
+        return .{ .reference = reference, .end = end, .data = data };
     }
 };
 
@@ -191,7 +325,13 @@ pub const EntryFlags = enum(u8) {
 /// commit, where in 3 they were a worker's completion handler and a
 /// dispatch that would not complete. To recovery both do what they
 /// did: resolve the dispatch named, and kind 1 adds its own
-/// dispatches.
+/// dispatches. Version 5: kind 5 (`run_ended`), how a run ended; kind
+/// 2 is read and no longer written. A server of version 4 reads a log
+/// this server appended to up to its first entry of version 5, which
+/// it does not take for an entry, and sets it and all after it aside
+/// (`kind_unknown` refuses a whole entry of a kind its version lacks;
+/// an entry of a version it does not read is not whole to it): a
+/// downgrade is not supported.
 ///
 /// Entries are written in this version. A log is read when its root
 /// and each of its entries are of a version from
@@ -207,7 +347,7 @@ pub const EntryFlags = enum(u8) {
 /// first entry of version 4, which it does not take for an entry, and
 /// sets that entry and all after it aside: a downgrade on such a log
 /// is not supported.
-pub const format_version: u8 = 4;
+pub const format_version: u8 = 5;
 
 /// The oldest version a log is read in: 3, the version of the logs
 /// written before the entry kinds of 4 (`format_version`), which a
@@ -228,6 +368,7 @@ pub fn entry_kind_known(version: u8, flags: u8) bool {
     const last: EntryFlags = switch (version) {
         3 => .dead_dispatch,
         4 => .completion_failure,
+        5 => .run_ended,
         else => unreachable,
     };
     return flags <= @intFromEnum(last);
@@ -242,6 +383,7 @@ comptime {
     }
     assert(!entry_kind_known(format_version, std.enums.values(EntryFlags).len));
     assert(!entry_kind_known(3, @intFromEnum(EntryFlags.run_named_none)));
+    assert(!entry_kind_known(4, @intFromEnum(EntryFlags.run_ended)));
 }
 
 /// What the database says about this log (`storage.zig`,
@@ -448,6 +590,8 @@ pub fn WalType(comptime Operation: type) type {
     }
     return struct {
         const Wal = @This();
+        /// The operations its entries name.
+        pub const EntryOperation = Operation;
         fd: std.posix.fd_t,
         /// The place the next entry takes. It advances with every
         /// entry, written or not: see `disabled`.
@@ -540,7 +684,7 @@ pub fn WalType(comptime Operation: type) type {
             return root;
         }
 
-        pub const PendingIndex = pd.PendingIndexType(constants.in_flight_workers_max);
+        pub const PendingIndex = pd.PendingIndexType(constants.pending_dispatches_max);
 
         /// The format this log writes, and the oldest it reads, for
         /// whoever reports `error.LogVersionUnsupported`.
@@ -701,7 +845,7 @@ pub fn WalType(comptime Operation: type) type {
             if (identity.marker_op == 0) assert(identity.marker_checksum == 0);
             const fd = std.posix.open(
                 path,
-                .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
                 0o644,
             ) catch |err| {
                 log.err("open failed: {}", .{err});
@@ -1321,8 +1465,45 @@ pub fn WalType(comptime Operation: type) type {
                     const completes = recover_completes(hdr) orelse return true;
                     return recover_resolve(idx, hdr, completes);
                 },
+                @intFromEnum(EntryFlags.run_ended) => {
+                    const completes = recover_completes(hdr) orelse return true;
+                    return recover_run_ended(idx, hdr, entry_data, completes);
+                },
                 else => unreachable,
             }
+        }
+
+        /// The end a `run_ended` entry gives the dispatch it names
+        /// (`PendingIndex.end_recovered`), and the run's reference.
+        /// False, with a warning, when the body is not one, no
+        /// unresolved dispatch has the id, or the end is not one it can
+        /// take: it resolves nothing either way.
+        fn recover_run_ended(
+            idx: *PendingIndex,
+            hdr: *const EntryHeader,
+            entry_data: []const u8,
+            completes: pd.DispatchId,
+        ) bool {
+            assert(completes.valid());
+            assert(completes.op < hdr.op);
+            const body = hdr.body_sections(entry_data[0..hdr.entry_len]) orelse return false;
+            const run_ended = if (hdr.write_count == 0 and hdr.dispatch_count == 0)
+                RunEnded.read(body)
+            else
+                null;
+            if (run_ended) |ended| {
+                if (idx.end_recovered(completes, ended.end, ended.data)) {
+                    idx.find_mut(completes).?.reference = ended.reference;
+                    return true;
+                }
+            }
+            log.warn("recovery: op={d} says how the run of dispatch op={d} index={d} ended, " ++
+                "and is not taken (not unresolved, an end it cannot come to, or not read)", .{
+                hdr.op,
+                completes.op,
+                completes.index,
+            });
+            return false;
         }
 
         /// Resolve the dispatch an entry names. False, with a warning,
@@ -1530,24 +1711,43 @@ pub fn WalType(comptime Operation: type) type {
         /// 2. The entry is written to the file.
         /// 3. The caller commits, and says so (`transaction_committed`).
         ///
-        /// False: the marker could not be written. Nothing was logged
-        /// and the caller rolls back. A failed write to the file is
-        /// not a failure of the transaction (`disabled`).
-        pub fn commit_prepared(wal: *Wal, storage: anytype, buf: []const u8) bool {
+        /// `marker_refused`: the marker could not be written. Nothing
+        /// was logged and the caller rolls back. `log_off`: the entry
+        /// dispatches or completes a worker, and the file takes no
+        /// writes, or its write failed now: the caller rolls back, so
+        /// that nothing worker-related commits without its entry
+        /// (`docs/internal/decision-wal-dispatch-crash.md`, part D of
+        /// the worker gaps). A failed write of any other entry is not a
+        /// failure of the transaction (`disabled`): its writes are in
+        /// the database, which is their record.
+        pub fn commit_prepared(wal: *Wal, storage: anytype, buf: []const u8) CommitPrepared {
             const prepared = wal.prepared.?;
             assert(prepared.op == wal.op);
             assert(wal.op_uncommitted == 0);
             assert(storage.in_transaction());
+            if (prepared.worker and wal.disabled) {
+                // Not given a place: nothing of it is anywhere.
+                wal.prepared = null;
+                return .log_off;
+            }
             if (prepared.worker) {
                 if (!storage.log_marker_advance(prepared.op, prepared.checksum)) {
                     wal.prepared = null;
-                    return false;
+                    return .marker_refused;
                 }
             }
             wal.entry_write(buf);
+            if (prepared.worker and wal.disabled) {
+                // Its own write failed: it took its place unwritten, and
+                // the marker moved with the transaction that rolls back.
+                assert(wal.op_unwritten_first == prepared.op);
+                return .log_off;
+            }
             wal.op_uncommitted = prepared.op;
-            return true;
+            return .written;
         }
+
+        pub const CommitPrepared = enum { written, marker_refused, log_off };
 
         /// The transaction of the entry last written has committed.
         /// A mutation that logged nothing (no writes, no workers)
@@ -1568,19 +1768,19 @@ pub fn WalType(comptime Operation: type) type {
         }
 
         /// Append the entry that ends a dispatch outside a transaction:
-        /// its run named no operation (`run_named_none`), or neither the
-        /// named nor the failure operation committed (`dead_dispatch`).
-        /// It belongs to no transaction and does not move the marker:
-        /// the database knows nothing of it.
+        /// its run named no operation (`run_named_none`). It belongs to
+        /// no transaction and does not move the marker: the database
+        /// knows nothing of it.
         pub fn append_dispatch_end(
             wal: *Wal,
             operation: Operation,
             timestamp: i64,
             completes: pd.DispatchId,
-            flags: EntryFlags,
+            end: DispatchEnd,
             buf: []u8,
         ) void {
-            assert(flags == .dead_dispatch or flags == .run_named_none);
+            const flags = end.flags();
+            assert(flags == .run_named_none);
             assert(!flags.in_transaction());
             assert(completes.valid());
             assert(completes.op < wal.op);
@@ -1598,6 +1798,44 @@ pub fn WalType(comptime Operation: type) type {
                 .entry_flags = flags,
             };
             wal.entry_prepare(&hdr, "", "", null, buf);
+            assert(!wal.prepared.?.worker);
+            wal.entry_write(buf);
+        }
+
+        /// Append the entry that says how the run of a dispatch ended
+        /// (`run_ended`), outside any transaction: it moves no marker
+        /// and resolves nothing. Written where the end is set, so that
+        /// a restart submits what the run came to. Not written while the
+        /// file takes no writes (it takes its place, as any entry): the
+        /// end is then in memory only, and `no_answer` after a restart.
+        pub fn append_run_ended(
+            wal: *Wal,
+            operation: Operation,
+            timestamp: i64,
+            completes: pd.DispatchId,
+            run_ended: RunEnded,
+            buf: []u8,
+        ) void {
+            assert(operation.is_worker());
+            assert(completes.valid());
+            assert(completes.op < wal.op);
+            assert(buf.len >= @sizeOf(EntryHeader) + RunEnded.size_max);
+            var hdr = EntryHeader{
+                .entry_len = undefined,
+                .checksum = 0,
+                .parent = wal.parent,
+                .op = wal.op,
+                .timestamp = timestamp,
+                .completes_op = completes.op,
+                .completes_index = completes.index,
+                .operation = @intFromEnum(operation),
+                .write_count = 0,
+                .dispatch_count = 0,
+                .entry_flags = .run_ended,
+            };
+            var body: [RunEnded.size_max]u8 = undefined;
+            const body_len = run_ended.write(&body);
+            wal.entry_prepare(&hdr, body[0..body_len], "", null, buf);
             assert(!wal.prepared.?.worker);
             wal.entry_write(buf);
         }
@@ -1713,12 +1951,11 @@ pub fn WalType(comptime Operation: type) type {
                 log.mark.warn("write failed ({}) at op {d}: the server keeps running without " ++
                     "its log, and nothing more is written to it until the server is " ++
                     "started again. Until then: a request whose handler dispatches a " ++
-                    "worker is refused, nothing of it applied; a worker this entry " ++
-                    "dispatched runs, but is lost if the server stops before it has " ++
-                    "finished; a worker that finishes is not recorded as finished, so one " ++
-                    "dispatched before now runs again after a restart; and the log holds " ++
-                    "no write from op {d} on. The next start reports worker work that is " ++
-                    "missing from it", .{
+                    "worker is refused, nothing of it applied; no worker runs, and nothing " ++
+                    "is submitted for one that ended, so that nothing of a worker's is " ++
+                    "committed without its entry: each waits for the restart (a run out " ++
+                    "now ends no_answer there); and the log holds no write from op {d} on. " ++
+                    "The next start reports worker work that is missing from it", .{
                     err,
                     wal.op,
                     wal.op,

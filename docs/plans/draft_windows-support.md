@@ -157,10 +157,11 @@ on real hardware first (lesson from macOS ETIMEDOUT).
    assuming the same wrapper works.
 
 4. **Process management without signals.** The supervisor uses
-   `SIGTERM` for graceful shutdown and `waitpid` for exit detection.
-   Windows has `TerminateProcess` (not graceful) and
-   `WaitForSingleObject`. The `SidecarChild` in cli.zig needs a
-   Windows code path. TB's multiversion.zig shows the pattern (named
+   `SIGKILL` of a process group to stop a sidecar and `waitpid` for
+   exit detection, and `tiger-web dev` stops its server with `SIGTERM`.
+   Windows has `TerminateProcess` and `WaitForSingleObject`, and no
+   process groups (a job object is the nearest). The supervisor's `OS`
+   needs a Windows code path. TB's multiversion.zig shows the pattern (named
    pipes for handle passing).
 
 5. **WAL file locking.** Our WAL uses `posix.open` with `O_APPEND`.

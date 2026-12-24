@@ -8,13 +8,16 @@
 //! The headers go first, whole, then the body, in pieces of at most
 //! `piece_max` bytes. A piece that the socket takes only part of is
 //! continued from where it stopped. After the last byte the connection
-//! does what it does after any response (`Connection.send_complete`):
-//! it closes, or goes back to receiving and dispatches the request
-//! pipelined behind this one. A send that fails (the client went away)
-//! closes the connection. No receive is armed while a file is sent, as
-//! for `.sending`: a client that leaves is found by the send, and one
-//! that stops reading by the kernel's send timeout (`io.zig`,
-//! `TCP_USER_TIMEOUT`).
+//! does what it does after any response (`Connection.send_complete`): it
+//! closes, or goes back to receiving, and the request written behind this
+//! one, if it is whole, is the server's to take. As for any response the
+//! server is never called back from inside its own call
+//! (`Connection.Responded`): a file all sent within `respond` is that
+//! call's result, and one that ends later is told by the callbacks. A
+//! send that fails (the client went away) closes the connection. No
+//! receive is armed while a file is sent, as for `.sending`: a client
+//! that leaves is found by the send, and one that stops reading by the
+//! kernel's send timeout (`io.zig`, `TCP_USER_TIMEOUT`).
 //!
 //! The functions of `Connection.file`, in their own file so that the
 //! connection's holds only the state: `ConnectionType` declares the
@@ -44,9 +47,16 @@ pub fn FileSendType(comptime Connection: type) type {
         /// Answer the ready request with a file: its headers,
         /// `header_len` bytes the server wrote at the start of
         /// `send_buf` (`files.header_write`), then `body`, static
-        /// memory (empty for a HEAD).
-        pub fn respond(conn: *Connection, header_len: u32, body: []const u8) void {
+        /// memory (empty for a HEAD). The headers say what the request
+        /// asked of its connection (`http.Request.close`): the response
+        /// itself asks nothing, so the connection does what they say.
+        pub fn respond(
+            conn: *Connection,
+            header_len: u32,
+            body: []const u8,
+        ) Connection.Responded {
             assert(conn.state == .ready);
+            assert(conn.request != null);
             assert(header_len > 0);
             assert(header_len <= files.header_size_max);
             assert(body.len <= files.file_size_max);
@@ -58,7 +68,8 @@ pub fn FileSendType(comptime Connection: type) type {
             conn.send_len = header_len;
             conn.send_pos = 0;
             conn.file_body = body;
-            send(conn);
+            conn.response_after = .keep;
+            return send(conn, .caller) orelse .pending;
         }
 
         /// What is sent next: the rest of the headers, then the next
@@ -85,14 +96,16 @@ pub fn FileSendType(comptime Connection: type) type {
 
         /// Send what the socket takes at once, up to `piece_max`, then
         /// leave the next piece with the kernel. Bounded: every pass of
-        /// the loop sends at least a byte of the budget.
-        fn send(conn: *Connection) void {
+        /// the loop sends at least a byte of the budget. What the
+        /// response's end did when every byte went out here, null when
+        /// a send is with the kernel.
+        fn send(conn: *Connection, told: Connection.Told) ?Connection.Responded {
             assert(conn.state == .sending_file);
             assert(conn.send_completion.operation == .none);
             var budget: usize = piece_max;
             while (true) {
                 const next = piece(conn);
-                if (next.len == 0) return done(conn);
+                if (next.len == 0) return done(conn, told);
                 if (budget == 0) break;
                 const now = next[0..@min(next.len, budget)];
                 const sent = conn.io.send_now(conn.fd, now) orelse break;
@@ -103,6 +116,7 @@ pub fn FileSendType(comptime Connection: type) type {
             const next = piece(conn);
             assert(next.len > 0);
             conn.io.send(conn.fd, next, &conn.send_completion, @ptrCast(conn), send_callback);
+            return null;
         }
 
         fn send_callback(ctx: *anyopaque, result: i32) void {
@@ -127,19 +141,19 @@ pub fn FileSendType(comptime Connection: type) type {
                 return;
             }
             advance(conn, @intCast(result));
-            send(conn);
+            _ = send(conn, .callback);
         }
 
         /// Every byte is sent: the connection is any connection whose
         /// response is.
-        fn done(conn: *Connection) void {
+        fn done(conn: *Connection, told: Connection.Told) Connection.Responded {
             assert(conn.state == .sending_file);
             assert(conn.send_pos == conn.send_len);
             assert(conn.file_pos == conn.file_body.len);
             assert(conn.send_completion.operation == .none);
             conn.file_body = &.{};
             conn.file_pos = 0;
-            conn.send_complete();
+            return conn.send_complete(told);
         }
 
         /// `Connection.invariants`, for `.sending_file`.
@@ -160,8 +174,9 @@ pub fn FileSendType(comptime Connection: type) type {
             assert(conn.recv_completion.operation == .none);
             // A file is nobody's: no visitor was resolved for it.
             assert(conn.identity == null);
-            assert(conn.engine == null);
-            assert(!conn.is_datastar_request);
+            assert(conn.waiting == .none);
+            assert(conn.request != null);
+            assert(conn.response_after == .keep);
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
         }

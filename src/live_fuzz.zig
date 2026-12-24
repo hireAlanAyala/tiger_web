@@ -126,6 +126,10 @@ const Model = struct {
         /// Streams started while this one could have been, since it last
         /// could not be or was started: one started twice is unfair.
         passed: u64,
+        /// The stream of its key it replaces once its first page is
+        /// sent, and its pair (`Streams.Entry.replaces`).
+        replaces: ?u8,
+        replaced_by: ?u8,
     };
 
     const stream_free: Stream = .{
@@ -150,7 +154,24 @@ const Model = struct {
         .due_since = null,
         .last_send_end = 0,
         .passed = 0,
+        .replaces = null,
+        .replaced_by = null,
     };
+
+    /// `index` stops being one of a replacing pair (`Streams.pair_release`).
+    fn pair_release(model: *Model, index: u8) void {
+        const stream = &model.streams[index];
+        if (stream.replaces) |old| {
+            assert(model.streams[old].replaced_by.? == index);
+            model.streams[old].replaced_by = null;
+            stream.replaces = null;
+        }
+        if (stream.replaced_by) |new| {
+            assert(model.streams[new].replaces.? == index);
+            model.streams[new].replaces = null;
+            stream.replaced_by = null;
+        }
+    }
 
     fn due(stream: *const Stream) bool {
         return stream.rendered and stream.dirty & stream.reads != 0;
@@ -272,6 +293,12 @@ const Stats = struct {
     send_overdue: u64 = 0,
     budget_waits: u64 = 0,
     cut: u64 = 0,
+    replaced: u64 = 0,
+    replace_admitted: u64 = 0,
+    replace_pending_ended: u64 = 0,
+    replace_pending_kept: u64 = 0,
+    replace_refused: u64 = 0,
+    replace_refused_room: u64 = 0,
 };
 
 /// What a run is for, beside everything else it does.
@@ -303,6 +330,10 @@ const Action = enum {
     waiting,
     flood,
     session_flood,
+    /// A request of an open stream's key (the engine's): it replaces
+    /// the stream only when it would then be given a place
+    /// (`Streams.open_decide`).
+    replace,
 };
 
 pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
@@ -339,6 +370,15 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         stats.ended_failing,     stats.send_overdue,     stats.budget_waits,
         stats.cut,               stats.sessions_dropped,
     });
+    log.info("live fuzz: replaced={d} replace_admitted={d} replace_pending_ended={d} " ++
+        "replace_pending_kept={d} replace_refused={d} replace_refused_room={d}", .{
+        stats.replaced,
+        stats.replace_admitted,
+        stats.replace_pending_ended,
+        stats.replace_pending_kept,
+        stats.replace_refused,
+        stats.replace_refused_room,
+    });
     if (events_max >= 10_000) {
         // The steps reached what they are for.
         assert(stats.refused_visitor > 0);
@@ -363,13 +403,18 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.send_overdue > 0);
         assert(stats.budget_waits > 0);
         assert(stats.cut > 0);
+        assert(stats.replaced > 0);
     }
     if (events_max >= 50_000) {
         // Rarer: eight failures in a row take a minute and a half of
         // backoff, a full list a flood of session changes, and a pause
         // ended by a page a render of the operation already in flight
-        // when the pause began: a run of a smoke's size may not have them.
+        // when the pause began, and a request of a stream's key refused
+        // (its operation paused, its visitor's session changed or no
+        // place) while the stream is open: a run of a smoke's size may
+        // not have them.
         assert(stats.ended_failing > 0);
+        assert(stats.replace_refused > 0);
         assert(stats.pauses_ended_by_page > 0);
         assert(stats.sessions_dropped > 0);
     }
@@ -437,6 +482,9 @@ const Harness = struct {
                 .waiting = prng.range_inclusive(u64, 1, 5),
                 .flood = 1,
                 .session_flood = prng.int_inclusive(u64, 1),
+                // Not in a run for failures: a replacement ends the
+                // stream whose failures in a row the run counts.
+                .replace = if (mode == .failing) 0 else prng.range_inclusive(u64, 1, 5),
             },
         };
         harness.streams.init(tick_first);
@@ -492,6 +540,7 @@ const Harness = struct {
                 .waiting => harness.waiting = !harness.waiting,
                 .flood => harness.step_flood(),
                 .session_flood => harness.step_session_flood(),
+                .replace => harness.step_replace(),
             }
             // The server asks every tick: the stream named is not
             // always started.
@@ -602,14 +651,149 @@ const Harness = struct {
     }
 
     fn open(harness: *Harness, visitor: u128) void {
-        const random = harness.random_spread();
         const operation = harness.prng.int_inclusive(u16, operations_count - 1);
         const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        harness.open_as(visitor, user, operation, null, null);
+    }
+
+    /// A request of the key of an open stream: its visitor and
+    /// operation, a user drawn (one across a session change is
+    /// refused). For a key whose newest request still waits for its
+    /// first page, it replaces the stream that request would have, and
+    /// that request is ended, but only when this one is admitted. The
+    /// model says whether it is, and why not: not paused, its user the
+    /// visitor's now, a free place (the replaced stream keeps its own
+    /// until the new one's first page), and room for the visitor, the
+    /// replaced stream and the waiting request not counted. Admitted:
+    /// it opens as the replaced stream's pair. Not: it is refused, the
+    /// stream and the waiting request as they were.
+    fn step_replace(harness: *Harness) void {
+        const held = harness.pick(is_replaceable) orelse return;
+        const model = &harness.model;
+        var index = held;
+        var ending: ?u8 = null;
+        if (!model.streams[held].rendered) {
+            if (model.streams[held].replaces) |older| {
+                index = older;
+                ending = held;
+            }
+        }
+        const stream = model.streams[index];
+        assert(stream.state == .open);
+        if (ending == null) assert(stream.replaced_by == null);
+        const user: u128 = harness.prng.int_inclusive(u32, users_count - 1);
+        const paused = harness.now < model.pauses[stream.operation].end;
+        const session_ok = if (model.session_user(stream.visitor, harness.now)) |user_now|
+            user_now == user
+        else
+            true;
+        var taken: u32 = 0;
+        var taken_visitor: u32 = 0;
+        for (&model.streams, 0..) |*other, other_index| {
+            if (other.state == .free) continue;
+            taken += 1;
+            if (other_index == index) continue;
+            if (ending != null and ending.? == other_index) continue;
+            if (counted(other) and other.visitor == stream.visitor) taken_visitor += 1;
+        }
+        const room = taken < streams_max and
+            taken_visitor < constants.live_streams_per_visitor_max;
+        const expected: Streams.Decision = if (paused)
+            .paused
+        else if (!session_ok)
+            .session
+        else if (!room)
+            .room
+        else
+            .admit;
+        const decision = harness.streams.open_decide(
+            harness.tick(),
+            stream.visitor,
+            user,
+            stream.operation,
+            index,
+            ending,
+        );
+        assert(decision == expected);
+        if (decision == .admit) {
+            if (ending) |pending| {
+                harness.stats.replace_pending_ended += 1;
+                harness.close(pending);
+            }
+            harness.stats.replace_admitted += 1;
+            harness.open_as(stream.visitor, user, stream.operation, index, null);
+        } else {
+            harness.stats.replace_refused += 1;
+            if (decision == .room) harness.stats.replace_refused_room += 1;
+            harness.open_as(stream.visitor, user, stream.operation, index, ending);
+            // Refused: the request that waits is as it was, the
+            // stream's pair still.
+            if (ending) |pending| {
+                harness.stats.replace_pending_kept += 1;
+                assert(harness.streams.entries[pending].state == .open);
+                assert(harness.streams.entries[pending].replaces.? == index);
+                assert(harness.streams.entries[index].replaced_by.? == pending);
+            }
+        }
+        // Admitted or not, the stream is open until a first page ends it.
+        assert(harness.streams.entries[index].state == .open);
+    }
+
+    /// One stream request, as the server makes it: decided, then
+    /// carried out (`ServerStreams.open`).
+    fn open_call(
+        harness: *Harness,
+        visitor: u128,
+        user: u128,
+        operation: u16,
+        random: u64,
+        replacing: ?u8,
+        ending: ?u8,
+    ) Streams.Open {
+        const tick_now = harness.tick();
+        const decision = harness.streams.open_decide(
+            tick_now,
+            visitor,
+            user,
+            operation,
+            replacing,
+            ending,
+        );
+        return harness.streams.open_commit(
+            tick_now,
+            decision,
+            visitor,
+            user,
+            operation,
+            random,
+            replacing,
+            ending,
+        );
+    }
+
+    /// Counted toward its visitor's limit (`Streams.visitor_counted`).
+    fn counted(stream: *const Model.Stream) bool {
+        return stream.state == .open and stream.replaced_by == null;
+    }
+
+    fn is_replaceable(stream: *const Model.Stream) bool {
+        return stream.state == .open and stream.replaced_by == null;
+    }
+
+    fn open_as(
+        harness: *Harness,
+        visitor: u128,
+        user: u128,
+        operation: u16,
+        replacing: ?u8,
+        ending: ?u8,
+    ) void {
+        const random = harness.random_spread();
         const model = &harness.model;
         const pause = &model.pauses[operation];
         if (harness.now < pause.end) {
             const left = pause.end - harness.now;
-            const result = harness.streams.open(harness.tick(), visitor, user, operation, random);
+            const result = harness.open_call(visitor, user, operation, random, replacing, ending);
             const bounds = model.pause_retry_bounds(harness.now, left);
             assert(result.paused >= bounds.min);
             assert(result.paused <= bounds.max);
@@ -618,13 +802,8 @@ const Harness = struct {
         }
         if (model.session_user(visitor, harness.now)) |user_now| {
             if (user_now != user) {
-                const result = harness.streams.open(
-                    harness.tick(),
-                    visitor,
-                    user,
-                    operation,
-                    random,
-                );
+                const result =
+                    harness.open_call(visitor, user, operation, random, replacing, ending);
                 const retry = constants.live_session_retry_ms;
                 assert(result.session >= retry * 4 / 5);
                 assert(result.session <= retry * 6 / 5);
@@ -641,10 +820,13 @@ const Harness = struct {
                 continue;
             }
             taken += 1;
-            // An ending stream is not its visitor's (`Streams.open`).
-            if (stream.state == .open and stream.visitor == visitor) taken_visitor += 1;
+            // An ending stream is not its visitor's (`Streams.room`), nor
+            // one being replaced, nor the request waiting to replace it.
+            if (replacing != null and replacing.? == index) continue;
+            if (ending != null and ending.? == index) continue;
+            if (counted(stream) and stream.visitor == visitor) taken_visitor += 1;
         }
-        const result = harness.streams.open(harness.tick(), visitor, user, operation, random);
+        const result = harness.open_call(visitor, user, operation, random, replacing, ending);
         harness.stats.opens += 1;
         if (taken == streams_max or taken_visitor == constants.live_streams_per_visitor_max) {
             if (taken == streams_max) harness.stats.refused_all += 1;
@@ -668,6 +850,10 @@ const Harness = struct {
         harness.model.streams[index].operation = operation;
         harness.model.streams[index].opened_at = harness.now;
         harness.model.streams[index].life_end = harness.now + life;
+        if (replacing) |old| {
+            harness.model.streams[index].replaces = old;
+            harness.model.streams[old].replaced_by = index;
+        }
     }
 
     fn is_open(stream: *const Model.Stream) bool {
@@ -683,6 +869,7 @@ const Harness = struct {
         const stream = &harness.model.streams[index];
         assert(stream.state == .open);
         harness.streams.close(index, harness.tick());
+        harness.model.pair_release(index);
         if (stream.rendering) {
             harness.stats.closed_rendering += 1;
             stream.state = .ending;
@@ -694,6 +881,7 @@ const Harness = struct {
     /// The place is free, or another stream's soon: it was passed by no
     /// one, and passed no one.
     fn release(harness: *Harness, index: u8) void {
+        harness.model.pair_release(index);
         harness.model.streams[index] = Model.stream_free;
         for (&harness.model.streams) |*other| other.passed &= ~(@as(u64, 1) << @intCast(index));
     }
@@ -948,8 +1136,22 @@ const Harness = struct {
                 stream.failures = 0;
                 stream.due_since = null;
                 stream.render_after = harness.now + constants.live_render_gap_ticks;
+                if (!rerender) harness.replace_end(index);
             },
         }
+    }
+
+    /// The first page of `index` is sent: the stream it replaces ends
+    /// (`ServerStreams.replaced_end`).
+    fn replace_end(harness: *Harness, index: u8) void {
+        const expected = harness.model.streams[index].replaces;
+        const taken = harness.streams.replace_take(index);
+        assert(taken == expected);
+        const old = taken orelse return;
+        harness.model.streams[index].replaces = null;
+        harness.model.streams[old].replaced_by = null;
+        harness.stats.replaced += 1;
+        harness.close(old);
     }
 
     /// The retry told a request whose first page was not given: within
@@ -1132,6 +1334,8 @@ const Harness = struct {
             assert(entry.operation == stream.operation);
             assert(entry.rendering == stream.rendering);
             assert(entry.time_limited == stream.time_limited);
+            assert(entry.replaces == stream.replaces);
+            assert(entry.replaced_by == stream.replaced_by);
             if (stream.state == .ending) continue;
             assert(entry.rendered == stream.rendered);
             assert(entry.sending == stream.sending);

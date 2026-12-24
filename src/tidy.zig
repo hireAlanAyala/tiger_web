@@ -236,6 +236,32 @@ const Errors = struct {
         );
     }
 
+    pub fn add_shared_path(
+        errors: *Errors,
+        file: SourceFile,
+        offset: usize,
+        directory: []const u8,
+    ) void {
+        errors.emit(
+            "{s}:{d}: error: names {s}; take the path from framework/testing/paths.zig\n",
+            .{ file.path, file.line_number(offset), directory },
+        );
+    }
+
+    pub fn add_vector_write(errors: *Errors, file: SourceFile, offset: usize) void {
+        errors.emit(
+            "{s}:{d}: error: writes a vector file; use framework/vectors.zig\n",
+            .{ file.path, file.line_number(offset) },
+        );
+    }
+
+    pub fn add_assert_cost(errors: *Errors, file: SourceFile, line_index: usize) void {
+        errors.emit(
+            "{s}:{d}: error: assert walks bytes (std.mem); gate it with constants.verify\n",
+            .{ file.path, line_index + 1 },
+        );
+    }
+
     fn emit(errors: *Errors, comptime fmt: []const u8, args: anytype) void {
         comptime assert(fmt[fmt.len - 1] == '\n');
         errors.count += 1;
@@ -290,6 +316,9 @@ fn tidy_file(
         tidy_benchmark_discipline(file, errors);
         tidy_framework_imports(file, errors);
         tidy_process_exit(file, errors);
+        tidy_shared_paths(file, errors);
+        tidy_vector_writes(file, errors);
+        tidy_assert_cost(file, errors);
 
         var tree = try std.zig.Ast.parse(gpa, file.text, .zig);
         defer tree.deinit(gpa);
@@ -527,6 +556,7 @@ fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
         "src/zig_sidecar.zig",
         "src/fuzz_tests.zig",
         "src/source_archive.zig",
+        "src/docs_check.zig",
         "src/scripts/cfo.zig",
         "src/scripts/perf.zig",
         // cp of TigerBeetle's: `fatal` while a program reads its
@@ -564,6 +594,238 @@ test tidy_process_exit {
     ,
         \\pub fn refuse() void {
         \\    std.process.exit(1);
+        \\}
+    ,
+        snap(@src(),
+            \\
+        ),
+    );
+}
+
+/// Tiger-web addition (no TB analog): a test, a fuzzer or a script
+/// takes a path in the machine's shared directories from one helper
+/// (`framework/testing/paths.zig`), which puts the process's id in it.
+/// A fixed name there is shared by every checkout and every run on the
+/// machine: the gates of two checkouts met in one project directory,
+/// and a test that counted every server's shared memory failed when
+/// another's tests ran beside it. The rule is on the literal, in every
+/// Zig file but the helper and the product's own paths, each named.
+fn tidy_shared_paths(file: SourceFile, errors: *Errors) void {
+    const exceptions = [_][]const u8{
+        "src/framework/testing/paths.zig",
+        // The server's admin socket and the default of `--sidecar`:
+        // what an operator is told, not a test's.
+        "src/main.zig",
+        "src/framework/admin.zig",
+        // `tiger-web dev`'s socket for the server it starts.
+        "cli.zig",
+        // TB's file: the system's temporary directory when the
+        // environment names none.
+        "src/framework/multiversion.zig",
+        // This rule's own words.
+        "src/tidy.zig",
+    };
+    for (exceptions) |exception| {
+        if (std.mem.eql(u8, file.path, exception)) return;
+    }
+    inline for (.{ "/tmp", "/dev/shm" }) |directory| {
+        if (std.mem.indexOf(u8, file.text, "\"" ++ directory ++ "/")) |offset| {
+            errors.add_shared_path(file, offset, directory);
+        } else if (std.mem.indexOf(u8, file.text, "\"" ++ directory ++ "\"")) |offset| {
+            errors.add_shared_path(file, offset, directory);
+        }
+    }
+}
+
+test tidy_shared_paths {
+    try check_tidy_file(
+        \\src/example_test.zig
+    ,
+        \\pub const log = "/tmp/example.wal";
+        \\pub const dir = openDirAbsolute("/dev/shm", .{});
+        \\// A comment may say /tmp/ and /dev/shm.
+    ,
+        snap(@src(),
+            \\src/example_test.zig:1: error: names /tmp; take the path from framework/testing/paths.zig
+            \\src/example_test.zig:2: error: names /dev/shm; take the path from framework/testing/paths.zig
+            \\
+        ),
+    );
+}
+
+/// Tiger-web addition (no TB analog): a cross-language vector file
+/// (`packages/vectors/`) is compared with its committed bytes by
+/// `framework/vectors.zig` and written only when asked. A test that
+/// creates its file on every run makes the working tree the check, seen
+/// only by `git status`: six did. A file that names a vector's path
+/// creates no file.
+fn tidy_vector_writes(file: SourceFile, errors: *Errors) void {
+    if (std.mem.eql(u8, file.path, "src/framework/vectors.zig")) return;
+    if (std.mem.eql(u8, file.path, "src/tidy.zig")) return;
+    if (std.mem.indexOf(u8, file.text, "\"packages/vectors/") == null) return;
+    if (std.mem.indexOf(u8, file.text, "createFile(")) |offset| {
+        errors.add_vector_write(file, offset);
+    }
+}
+
+test tidy_vector_writes {
+    try check_tidy_file(
+        \\src/example.zig
+    ,
+        \\const path = "packages/vectors/example.json";
+        \\pub const file = try std.fs.cwd().createFile(path, .{});
+    ,
+        snap(@src(),
+            \\src/example.zig:2: error: writes a vector file; use framework/vectors.zig
+            \\
+        ),
+    );
+}
+
+/// Tiger-web addition (no TB analog): CLAUDE.md's cost discipline, for
+/// the framework. An unconditional `assert` there compares scalars; one
+/// that walks bytes (`std.mem.eql`, `indexOf`, ...) is paranoia and is
+/// gated: `if (constants.verify) assert(...)`. By lines, which zig fmt
+/// makes dependable: an `assert(` statement, whole, that names `mem.`.
+/// Not held: a `comptime` block and a test (no run-time cost), and a
+/// function named `...verify` or `invariants`, which its callers gate
+/// (TB's `if (constants.verify) pipeline.verify()`). The exceptions are
+/// named, each with why.
+fn tidy_assert_cost(file: SourceFile, errors: *Errors) void {
+    if (!std.mem.startsWith(u8, file.path, "src/framework/")) return;
+    // TB's own library, as TB has it.
+    if (std.mem.startsWith(u8, file.path, "src/framework/stdx/")) return;
+    // The failure page is compiled into binaries that have no build
+    // options (the integration and project tests read pages with it),
+    // so it cannot see `constants.verify`; and it is written once for a
+    // failed request, never on the path of one that succeeds.
+    if (std.mem.eql(u8, file.path, "src/framework/failure_page.zig")) return;
+
+    const exceptions = [_]struct { file: []const u8, statement: []const u8 }{
+        // The statement cache's key: two statements in one slot would
+        // run one's SQL for the other. The comparison is the check, in
+        // every build; it reads the statement's own text.
+        .{
+            .file = "src/framework/storage.zig",
+            .statement = "assert(std.mem.orderZ(u8, cached_sql, sql_str) == .eq);",
+        },
+        // Once for each sidecar process started, and the supervisor is
+        // compiled into the CLI too, which has no build options.
+        .{
+            .file = "src/framework/supervisor.zig",
+            .statement = "assert(std.mem.eql(u8, env.get(env_role_name).?, @tagName(role)));",
+        },
+    };
+
+    var exempt_indent: ?usize = null;
+    var statement_line: ?usize = null;
+    var statement_depth: i32 = 0;
+    var statement_walks = false;
+    var line_index: usize = 0;
+    var lines = std.mem.splitScalar(u8, file.text, '\n');
+    while (lines.next()) |line| : (line_index += 1) {
+        const text = std.mem.trimLeft(u8, line, " ");
+        const indent = line.len - text.len;
+        if (exempt_indent) |exempt| {
+            if (indent == exempt and std.mem.startsWith(u8, text, "}")) exempt_indent = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text, "//")) continue;
+        if (statement_line == null) {
+            if (tidy_assert_cost_exempt_block(text)) {
+                exempt_indent = indent;
+                continue;
+            }
+            const unconditional = std.mem.startsWith(u8, text, "assert(");
+            const conditional = std.mem.startsWith(u8, text, "if (") and
+                std.mem.indexOf(u8, text, ") assert(") != null and
+                std.mem.indexOf(u8, text, "constants.verify") == null;
+            if (!unconditional and !conditional) continue;
+            const excepted = for (exceptions) |exception| {
+                if (std.mem.eql(u8, exception.file, file.path) and
+                    std.mem.eql(u8, exception.statement, text)) break true;
+            } else false;
+            if (excepted) continue;
+            statement_line = line_index;
+            statement_depth = 0;
+            statement_walks = false;
+        }
+        for (text) |character| {
+            if (character == '(') statement_depth += 1;
+            if (character == ')') statement_depth -= 1;
+        }
+        if (std.mem.indexOf(u8, text, "mem.") != null) statement_walks = true;
+        if (statement_depth <= 0) {
+            if (statement_walks) errors.add_assert_cost(file, statement_line.?);
+            statement_line = null;
+        }
+    }
+}
+
+/// Whether the line opens a block `tidy_assert_cost` does not hold: a
+/// `comptime` block (labelled or not, a statement or a value), a test,
+/// or a function its callers gate.
+fn tidy_assert_cost_exempt_block(text: []const u8) bool {
+    if (std.mem.startsWith(u8, text, "test ")) return true;
+    if (std.mem.endsWith(u8, text, "{")) {
+        if (std.mem.startsWith(u8, text, "comptime ")) return true;
+        if (std.mem.indexOf(u8, text, " comptime ") != null) {
+            if (std.mem.endsWith(u8, text, "comptime {")) return true;
+            if (std.mem.endsWith(u8, text, ": {")) return true;
+        }
+    }
+    const name_start: usize = if (std.mem.startsWith(u8, text, "fn "))
+        "fn ".len
+    else if (std.mem.startsWith(u8, text, "pub fn "))
+        "pub fn ".len
+    else
+        return false;
+    const name_end = std.mem.indexOfScalarPos(u8, text, name_start, '(') orelse return false;
+    const name = text[name_start..name_end];
+    return std.mem.endsWith(u8, name, "verify") or std.mem.eql(u8, name, "invariants");
+}
+
+test tidy_assert_cost {
+    try check_tidy_file(
+        \\src/framework/example.zig
+    ,
+        \\pub fn example(a: []const u8, b: []const u8) void {
+        \\    assert(a.len == b.len);
+        \\    assert(std.mem.eql(u8, a, b));
+        \\    assert(
+        \\        std.mem.indexOfScalar(u8, a, 0) == null,
+        \\    );
+        \\    if (a.len > 0) assert(std.mem.startsWith(u8, a, b));
+        \\    if (constants.verify) assert(std.mem.eql(u8, a, b));
+        \\    comptime assert(std.mem.eql(u8, "a", "a"));
+        \\    const offset = comptime offset: {
+        \\        assert(std.mem.eql(u8, "a", "a"));
+        \\        break :offset 1;
+        \\    };
+        \\    comptime {
+        \\        assert(std.mem.eql(u8, "a", "a"));
+        \\    }
+        \\}
+        \\pub fn items_verify(a: []const u8) void {
+        \\    assert(std.mem.indexOfScalar(u8, a, 0) == null);
+        \\}
+        \\test "example" {
+        \\    assert(std.mem.eql(u8, "a", "a"));
+        \\}
+    ,
+        snap(@src(),
+            \\src/framework/example.zig:3: error: assert walks bytes (std.mem); gate it with constants.verify
+            \\src/framework/example.zig:4: error: assert walks bytes (std.mem); gate it with constants.verify
+            \\src/framework/example.zig:7: error: assert walks bytes (std.mem); gate it with constants.verify
+            \\
+        ),
+    );
+    // Outside the framework the rule does not apply.
+    try check_tidy_file(
+        \\src/example.zig
+    ,
+        \\pub fn example(a: []const u8, b: []const u8) void {
+        \\    assert(std.mem.eql(u8, a, b));
         \\}
     ,
         snap(@src(),
@@ -1872,9 +2134,14 @@ fn check_ts_imports(file: SourceFile, errors: *Errors) !void {
         // Skip native-addon and asset imports — these are build outputs,
         // not tracked source. Source-import discipline lives in a
         // different layer.
+        // So is the copy of a project's handlers that runs
+        // (`tigerweb/run/`, `annotation_client.zig`): every build
+        // writes it, a project's generated module imports its handlers
+        // from it, and it is not committed.
         if (std.mem.endsWith(u8, resolved, ".node") or
             std.mem.endsWith(u8, resolved, ".json") or
-            std.mem.endsWith(u8, resolved, ".wasm"))
+            std.mem.endsWith(u8, resolved, ".wasm") or
+            std.mem.indexOf(u8, resolved, "/tigerweb/run/") != null)
         {
             rest = after_quote[close + 1 ..];
             continue;

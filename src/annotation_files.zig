@@ -37,7 +37,7 @@ const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const annotation_client = @import("annotation_client.zig");
 const client_assets = @import("client_assets.zig");
-const client_engine_check = @import("client_engine_check.zig");
+const client_build = @import("client_build.zig");
 const diagnostic = @import("build_diagnostic.zig");
 const files = @import("framework/files.zig");
 
@@ -45,7 +45,7 @@ const Annotation = scanner.Annotation;
 const OperationEntry = scanner.OperationEntry;
 
 /// The engine's file, beside the project file.
-pub const engine_file_name = "kissly.generated.js";
+pub const engine_file_name = client_build.engine_file_name;
 
 /// A project's own files, from the project's directory; and where they
 /// are written as served, beside the project file.
@@ -199,37 +199,6 @@ pub fn assets_report(
     }
 }
 
-/// The engine's file parsed as a browser parses it, the bytes that are
-/// served (`client_engine_check.zig`); a file that is refused is said
-/// against the file itself, which joins the scan's files for the
-/// report. Not run for a build that is already refused: its file is of
-/// pieces the build has said are wrong.
-pub fn engine_report(
-    arena: std.mem.Allocator,
-    diagnostics: *diagnostic.List,
-    scan_files: *std.ArrayList(diagnostic.File),
-    client: annotation_client.Result,
-) !void {
-    const engine = client.output.engine orelse return;
-    if (diagnostics.errors_total > 0) return;
-    const refusal = switch (try client_engine_check.check(arena, engine)) {
-        .parsed => return,
-        .refused => |refusal| refusal,
-    };
-    const span = client_engine_check.span_of(engine, refusal);
-    const index: u16 = @intCast(scan_files.items.len);
-    try scan_files.append(.{
-        .path = try std.fmt.allocPrint(arena, "tigerweb/{s}", .{engine_file_name}),
-        .content = engine,
-    });
-    diagnostics.add(diagnostic.make(
-        .engine_file_refused,
-        index,
-        .{ .start = span.start, .end = span.end },
-        .{ .annotation = null, .name = refusal.message },
-    ));
-}
-
 /// A file the server is to serve.
 pub const Served = struct {
     /// Its address.
@@ -274,7 +243,6 @@ pub fn built(
     }
     var engine_build: u128 = 0;
     if (client.output.engine) |engine| {
-        assert(client.output.active);
         assert(engine.len > 0);
         engine_build = files.digest_of(engine);
         // The address every page's script element names
@@ -450,14 +418,14 @@ test "annotation_files: the project file's text for an engine, as zig fmt writes
     const digest = files.digest_of(engine);
     const result = try built(arena, .{
         .output = .{
-            .active = true,
-            .table = "export const development = false\n",
+            .table = "const development = false\n",
             .engine = engine,
             .digest = files.digest_hex(digest),
-            .copied = true,
             .copies = &.{},
         },
         .sources = &.{},
+        .members = &.{},
+        .scan_path = null,
     }, &client_assets.empty);
     try testing.expectEqual(digest, result.engine_build);
     try testing.expectEqual(@as(usize, 1), result.served.len);
@@ -499,14 +467,14 @@ test "annotation_files: a project with no engine and no file adds nothing" {
     const arena = arena_state.allocator();
     const result = try built(arena, .{
         .output = .{
-            .active = false,
             .table = "",
             .engine = null,
             .digest = @splat('0'),
-            .copied = false,
             .copies = &.{},
         },
         .sources = &.{},
+        .members = &.{},
+        .scan_path = null,
     }, &client_assets.empty);
     try testing.expectEqual(@as(u128, 0), result.engine_build);
     const registry = [_]OperationEntry{.{ .name = "show_page", .value = 1 }};

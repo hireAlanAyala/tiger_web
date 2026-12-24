@@ -15,9 +15,70 @@ pub const Response = struct {
     offset: u32,
     /// Total response length (headers + body).
     len: u32,
-    /// Whether the connection can be reused.
-    keep_alive: bool,
+    /// What the response asks of its connection once sent: its own
+    /// wish, whatever the request's (`After`).
+    after: After,
 };
+
+/// What a response asks of its connection once it is sent. A response
+/// with no Content-Length (an event) and a failure page ask it closed;
+/// a page with its length lets it be kept. The request has a wish too
+/// (`http.Request.close`): the connection combines the two, in one
+/// place (`ConnectionType.set_response`), and a response written to be
+/// kept that will be closed is made to say so (`close_instead`).
+pub const After = enum { keep, close };
+
+const header_connection = "\r\nConnection: ";
+const header_keep_alive = "keep-alive";
+const header_close = "close";
+
+/// The response `backfill_headers` wrote into `send_buf`, saying
+/// `Connection: close` in place of `Connection: keep-alive`: for a
+/// request that asked its connection closed, so that the header says
+/// what the server does. The headers before the value move five bytes
+/// towards the body; nothing after it moves. Where the value is, is
+/// `backfill_headers`' layout: the status line, the content type and
+/// the Content-Length's digits, none of them searched for.
+pub fn close_instead(send_buf: []u8, response: Response) Response {
+    assert(response.after == .keep);
+    comptime assert(header_keep_alive.len > header_close.len);
+    const shift = header_keep_alive.len - header_close.len;
+    const digits_at = response.offset + backfill_status_line.len +
+        backfill_content_type.len + backfill_length_prefix.len;
+    var value_at: usize = digits_at;
+    while (send_buf[value_at] >= '0' and send_buf[value_at] <= '9') value_at += 1;
+    assert(value_at > digits_at);
+    assert(value_at <= digits_at + 10);
+    // Pair: `backfill_headers` wrote the header here.
+    assert(stdx.equal_bytes(
+        [header_connection.len]u8,
+        send_buf[value_at..][0..header_connection.len],
+        header_connection[0..header_connection.len],
+    ));
+    value_at += header_connection.len;
+    assert(stdx.equal_bytes(
+        [header_keep_alive.len]u8,
+        send_buf[value_at..][0..header_keep_alive.len],
+        header_keep_alive[0..header_keep_alive.len],
+    ));
+    stdx.copy_right(
+        .exact,
+        u8,
+        send_buf[response.offset + shift .. value_at + shift],
+        send_buf[response.offset..value_at],
+    );
+    stdx.copy_disjoint(
+        .exact,
+        u8,
+        send_buf[value_at + shift ..][0..header_close.len],
+        header_close,
+    );
+    return .{
+        .offset = @intCast(response.offset + shift),
+        .len = @intCast(response.len - shift),
+        .after = .close,
+    };
+}
 
 /// Reserve space for HTTP headers so we can backfill Content-Length.
 /// "HTTP/1.1 200 OK\r\n" (17) +
@@ -83,6 +144,9 @@ pub const ResponseBuffer = enum {
 /// | connection's, 65,536   | 65,536-512 = 65,024  | 65,536-352-48 = 65,136    |
 /// | large, 131,072         | 131,072-512 = 130,560| 131,072-352-48 = 130,672  |
 ///
+/// A sidecar's page is held to the smallest of every form's,
+/// `answer_page_max` (130,320), by the SDK.
+///
 /// No length on the way is narrower than 32 bits: the response's offset
 /// and length (`Response`), the connection's send positions, and
 /// Content-Length, formatted from a u32 (6 digits here). The event
@@ -117,18 +181,53 @@ pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
         buffer.size() - header_reserve;
 }
 
-/// The most bytes of page a handle answer can carry, the larger of the
-/// two budgets in a large buffer: the CALL does not say which a request
-/// is, so the SDK holds a page to this (`page_max` in the vectors) and
-/// the server refuses, as the render's failure, a page within it that
-/// its own request's budget does not fit. Since the header reserve grew
-/// to hold the engine's policy (512), a Datastar page's budget is the
-/// larger, by 112 bytes.
-pub const answer_page_max: u32 = @max(page_max(.large, false), page_max(.large, true));
+/// The most bytes of page a handle answer can carry: the page of one
+/// line that every form of answer delivers from a large buffer, the
+/// smallest of their budgets. The CALL does not say which form its
+/// request is answered in, so the SDK holds a render's html to this one
+/// number (`page_max` in the generated protocol constants), and the
+/// server takes a page of one line at it in every form:
+///
+/// | form                    | budget in a large buffer, one line       |
+/// |-------------------------|------------------------------------------|
+/// | a full page             | 131,072-512 = 130,560                    |
+/// | Datastar's event        | 131,072-352-48 = 130,672                 |
+/// | the engine's event      | 131,072-352-102 = 130,618                |
+/// | the engine's document   | 131,072-512-240 = 130,320 (live; 130,325)|
+///
+/// What the SDK cannot see stays the server's to refuse, as the
+/// render's failure (nothing applied, the sidecar kept): a page of many
+/// lines whose lines' framing does not fit (Datastar's and the engine's
+/// events give each line a data line of its own), and a live page's
+/// document or event over a stream's event (`engine_stream_event_max`).
+/// A page over this one number broke the protocol: the SDK refuses it at
+/// the render, the server where it reads the answer
+/// (`sidecar_answer.zig`, `items_read`), whatever the form. Before the
+/// engine this was 130,672, Datastar's budget, and a full page between
+/// 130,561 and 130,672 passed the SDK and failed at the server.
+pub const answer_page_max: u32 = @min(
+    @min(page_max(.large, false), page_max(.large, true)),
+    @min(engine_event_page_max, engine_document_page_max),
+);
+
+/// The html of one item of one line that the engine's call event holds
+/// in a large buffer: the event's headers, its head and stamp, the
+/// item's data line.
+const engine_event_page_max: u32 = http.response_large_max - sse.headers_max -
+    (kissly.event_empty_size + kissly.html_line_overhead);
+
+/// The same for a navigation's document, live (the longer script): the
+/// header reserve, the document's wrapping and its answer script.
+const engine_document_page_max: u32 = http.response_large_max - header_reserve -
+    @as(u32, @intCast(kissly.document_size(&.{.{ .kind = .html, .bytes = "" }}, true)));
 
 comptime {
-    assert(answer_page_max == 130_672);
-    assert(answer_page_max == page_max(.large, true));
+    assert(answer_page_max == 130_320);
+    assert(answer_page_max == engine_document_page_max);
+    assert(engine_event_page_max == 130_618);
+    // At the limit, a page of one line fits every form.
+    assert(answer_page_max <= page_max(.large, false));
+    assert(answer_page_max <= page_max(.large, true));
 }
 
 /// Whether `page` fits the response it is for, in `buffer`, once
@@ -181,6 +280,11 @@ comptime {
     const sse_headers_without_cookie = sse.headers_max - 256;
     assert(auth.set_cookie_header_max <= 256);
     assert(sse_headers_without_cookie + auth.set_cookie_header_max <= sse.headers_max);
+    // And, after the longest cookie, the `retry` event an answer to a
+    // request that polls begins with (`sse.encode_headers`): no
+    // answer's budget is less for it.
+    assert(sse_headers_without_cookie + auth.set_cookie_header_max + sse.retry_event_max <=
+        sse.headers_max);
 }
 
 /// The most bytes of page a stream's event carries, for a page of one
@@ -292,15 +396,15 @@ pub fn backfill_headers(
     var hdr_buf: [header_reserve]u8 = undefined;
     var pos: usize = 0;
 
-    const status_line = "HTTP/1.1 200 OK\r\n";
+    const status_line = backfill_status_line;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..status_line.len], status_line);
     pos += status_line.len;
 
-    const content_type = "Content-Type: text/html; charset=utf-8\r\n";
+    const content_type = backfill_content_type;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..content_type.len], content_type);
     pos += content_type.len;
 
-    const cl_prefix = "Content-Length: ";
+    const cl_prefix = backfill_length_prefix;
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..cl_prefix.len], cl_prefix);
     pos += cl_prefix.len;
 
@@ -309,7 +413,7 @@ pub fn backfill_headers(
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..cl_str.len], cl_str);
     pos += cl_str.len;
 
-    const conn_cache = "\r\nConnection: keep-alive\r\n" ++
+    const conn_cache = header_connection ++ header_keep_alive ++ "\r\n" ++
         "Cache-Control: no-cache\r\n";
     stdx.copy_disjoint(.exact, u8, hdr_buf[pos..][0..conn_cache.len], conn_cache);
     pos += conn_cache.len;
@@ -340,9 +444,15 @@ pub fn backfill_headers(
     return .{
         .offset = @intCast(start),
         .len = @intCast(pos + body_len),
-        .keep_alive = true,
+        .after = .keep,
     };
 }
+
+// What `backfill_headers` writes before the Content-Length's digits:
+// `close_instead` finds the `Connection` header by them.
+const backfill_status_line = "HTTP/1.1 200 OK\r\n";
+const backfill_content_type = "Content-Type: text/html; charset=utf-8\r\n";
+const backfill_length_prefix = "Content-Length: ";
 
 /// Formatted Set-Cookie header value.
 pub const CookieHeader = struct {
@@ -393,4 +503,54 @@ pub fn format_cookie_header(
     assert(hdr.len == auth.set_cookie_header_max);
     result.len = @intCast(hdr.len);
     return result;
+}
+
+test "close_instead: a kept response says close, and nothing else of it changes" {
+    // Every length of Content-Length's digits, with and without the
+    // cookie and the policy: the response `close_instead` leaves is the
+    // one `backfill_headers` wrote, its `keep-alive` read as `close`.
+    const allocator = std.testing.allocator;
+    const buffer = try allocator.alloc(u8, http.response_large_max);
+    defer allocator.free(buffer);
+
+    const expected = try allocator.alloc(u8, http.response_large_max);
+    defer allocator.free(expected);
+
+    var cookie: [auth.set_cookie_header_max]u8 = undefined;
+    @memset(&cookie, 'c');
+    const body_most = http.response_large_max - header_reserve;
+    const body_lens = [_]usize{ 0, 9, 10, 99, 100, 12_345, body_most };
+    for (body_lens) |body_len| {
+        for ([_]bool{ false, true }) |with_cookie| {
+            for ([_]bool{ false, true }) |policy| {
+                for (buffer[header_reserve..][0..body_len], 0..) |*byte, index| {
+                    byte.* = @truncate(index);
+                }
+                const kept = backfill_headers(
+                    buffer,
+                    body_len,
+                    if (with_cookie) &cookie else null,
+                    policy,
+                );
+                try std.testing.expectEqual(After.keep, kept.after);
+                const kept_bytes = buffer[kept.offset..][0..kept.len];
+                const keep_text = header_connection ++ header_keep_alive ++ "\r\n";
+                const close_text = header_connection ++ header_close ++ "\r\n";
+                const keeps = std.mem.count(u8, kept_bytes, keep_text);
+                try std.testing.expectEqual(@as(usize, 1), keeps);
+                const expected_len = std.mem.replacementSize(u8, kept_bytes, keep_text, close_text);
+                _ = std.mem.replace(u8, kept_bytes, keep_text, close_text, expected);
+
+                const closed = close_instead(buffer, kept);
+                try std.testing.expectEqual(After.close, closed.after);
+                try std.testing.expectEqual(expected_len, closed.len);
+                try std.testing.expectEqual(kept.offset + kept.len, closed.offset + closed.len);
+                try std.testing.expectEqualSlices(
+                    u8,
+                    expected[0..expected_len],
+                    buffer[closed.offset..][0..closed.len],
+                );
+            }
+        }
+    }
 }

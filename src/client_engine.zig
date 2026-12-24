@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const stdx = @import("stdx");
 const sources = @import("kissly_engine_sources");
 
 pub const Module = struct {
@@ -41,8 +42,8 @@ pub const Module = struct {
 
 /// Every module, after the ones it imports: bundle.js's list.
 pub const modules = [_]Module{
+    .{ .name = "./dom.js", .text = sources.dom },
     .{ .name = "./vendor/morph.js", .text = sources.vendor_morph },
-    .{ .name = "./signals_script.js", .text = sources.signals_script },
     .{ .name = "./wire.js", .text = sources.wire },
     .{ .name = "./arrival.js", .text = sources.arrival },
     .{ .name = "./project.generated.js", .text = null },
@@ -75,24 +76,34 @@ pub const table_exports = "export { " ++ table_names ++ " }\n";
 /// of the tool, are read for `import` and `export`. Whatever a project
 /// writes in a handler, a binding or a comment, no line of it is taken
 /// for module syntax.
-pub fn join(arena: std.mem.Allocator, table: []const u8) ![]const u8 {
+///
+/// `table_start`: where the region is in the file. The file's lines
+/// there are the table's own, so a place a parser names in the file
+/// served is a place in the table, and from there in a handler
+/// (`client_build.module_check`).
+pub const Joined = struct { file: []const u8, table_start: u32 };
+
+pub fn join(arena: std.mem.Allocator, table: []const u8) !Joined {
     assert(table.len > table_exports.len);
     assert(std.mem.endsWith(u8, table, table_exports));
     const region = table[0 .. table.len - table_exports.len];
     var out = std.ArrayList(u8).init(arena);
+    var table_start: ?u32 = null;
     try out.appendSlice("\"use strict\";\n(() => {\n");
     for (modules, 0..) |module, index| {
         try out.writer().print("// {s}\nconst module{d} = (() => {{\n", .{ module.name, index });
         if (module.text) |text| {
             try linked(arena, &out, text, index);
         } else {
+            assert(table_start == null);
+            table_start = @intCast(out.items.len);
             try out.appendSlice(region);
             try out.appendSlice("\nreturn { " ++ table_names ++ " };");
         }
         try out.appendSlice("\n})();\n");
     }
     try out.appendSlice("})();\n");
-    return out.items;
+    return .{ .file = out.items, .table_start = table_start.? };
 }
 
 /// An engine module's text, its imports bound to the scopes before it
@@ -143,12 +154,98 @@ fn linked(
     try out.appendSlice(" };");
 }
 
-/// The module named `from`, if it is joined before the one at `index`.
+/// The module the one at `index` imports as `from`, if it is joined
+/// before it. `from` is written from the importer's own directory
+/// (`../dom.js` in `./vendor/morph.js`); the modules are named from
+/// `src/` (bundle.js's `from`).
 fn scope_of(from: []const u8, index: usize) ?usize {
-    for (modules[0..index], 0..) |module, scope| {
-        if (std.mem.eql(u8, module.name, from)) return scope;
+    var buffer: [module_name_max]u8 = undefined;
+    const name = name_from(&buffer, modules[index].name, from) orelse return null;
+    return scope_named(name, index);
+}
+
+/// The module named `name` from `src/`, if it is one of the first
+/// `count` modules.
+fn scope_named(name: []const u8, count: usize) ?usize {
+    for (modules[0..count], 0..) |module, scope| {
+        if (std.mem.eql(u8, module.name, name)) return scope;
     }
     return null;
+}
+
+/// The longest name of a module, and of what one imports.
+const module_name_max = 64;
+
+comptime {
+    for (modules) |module| {
+        assert(module.name.len <= module_name_max);
+        assert(std.mem.startsWith(u8, module.name, "./"));
+    }
+}
+
+/// `imported`, written from `importer`'s directory, as a name from
+/// `src/`: `./a/b.js` and `../c.js` give `./c.js`. Null when it is no
+/// path from there (above `src/`, not relative, too long).
+fn name_from(buffer: *[module_name_max]u8, importer: []const u8, imported: []const u8) ?[]const u8 {
+    assert(std.mem.startsWith(u8, importer, "./"));
+    if (!std.mem.startsWith(u8, imported, "./") and !std.mem.startsWith(u8, imported, "../")) {
+        return null;
+    }
+    // The importer's directory, with its last `/`: at least `./`.
+    var len = std.mem.lastIndexOfScalar(u8, importer, '/').? + 1;
+    if (len > buffer.len) return null;
+    stdx.copy_disjoint(.inexact, u8, buffer, importer[0..len]);
+    var segments = std.mem.splitScalar(u8, imported, '/');
+    while (segments.next()) |segment| {
+        const last = segments.peek() == null;
+        if (std.mem.eql(u8, segment, ".")) {
+            if (last) return null;
+            continue;
+        }
+        if (std.mem.eql(u8, segment, "..")) {
+            if (last) return null;
+            // Up one directory, never above `./`.
+            if (len <= "./".len) return null;
+            len = std.mem.lastIndexOfScalar(u8, buffer[0 .. len - 1], '/').? + 1;
+            continue;
+        }
+        if (segment.len == 0) return null;
+        const size = segment.len + @intFromBool(!last);
+        if (len + size > buffer.len) return null;
+        stdx.copy_disjoint(.inexact, u8, buffer[len..], segment);
+        if (!last) buffer[len + segment.len] = '/';
+        len += size;
+    }
+    return buffer[0..len];
+}
+
+test name_from {
+    var buffer: [module_name_max]u8 = undefined;
+    const cases = [_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "./engine.js", "./dom.js", "./dom.js" },
+        .{ "./engine.js", "./vendor/morph.js", "./vendor/morph.js" },
+        .{ "./vendor/morph.js", "../dom.js", "./dom.js" },
+        .{ "./vendor/morph.js", "./other.js", "./vendor/other.js" },
+        .{ "./a/b/c.js", "../../d.js", "./d.js" },
+        .{ "./a/b/c.js", ".././e/../f.js", "./a/f.js" },
+        .{ "./engine.js", "../dom.js", null },
+        .{ "./vendor/morph.js", "../../dom.js", null },
+        .{ "./engine.js", "dom.js", null },
+        .{ "./engine.js", "/dom.js", null },
+        .{ "./engine.js", "./a//b.js", null },
+        .{ "./engine.js", "./", null },
+        .{ "./engine.js", "./..", null },
+        .{ "./engine.js", "./" ++ "a" ** module_name_max ++ ".js", null },
+    };
+    for (cases) |case| {
+        const importer, const imported, const expected = case;
+        const found = name_from(&buffer, importer, imported);
+        if (expected) |name| {
+            try std.testing.expectEqualStrings(name, found.?);
+        } else {
+            try std.testing.expect(found == null);
+        }
+    }
 }
 
 const Import = struct {
@@ -285,9 +382,9 @@ test "client_engine: the file is the modules in order, each a scope, around the 
 
     const region = "const development = false\n" ++
         "const routes = {\n}\n";
-    const file = try join(arena.allocator(), region ++ table_exports);
+    const file = (try join(arena.allocator(), region ++ table_exports)).file;
     try testing.expect(std.mem.startsWith(u8, file, "\"use strict\";\n(() => {\n" ++
-        "// ./vendor/morph.js\nconst module0 = (() => {\n"));
+        "// ./dom.js\nconst module0 = (() => {\n"));
     try testing.expect(std.mem.endsWith(u8, file, "\n})();\n})();\n"));
     try testing.expect(std.mem.indexOf(u8, file, "// ./project.generated.js\n" ++
         "const module4 = (() => {\n" ++
@@ -295,16 +392,19 @@ test "client_engine: the file is the modules in order, each a scope, around the 
         "\nreturn { " ++ table_names ++ " };\n})();\n" ++
         "// ./engine.js\nconst module5 = (() => {\n") != null);
     // The engine's imports are the scopes before it.
-    try testing.expect(std.mem.indexOf(u8, file, "\nconst { morph } = module0;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, file, "\nconst { morph } = module1;\n") != null);
     try testing.expect(std.mem.indexOf(u8, file, "\nconst arrival = module3;\n") != null);
     try testing.expect(std.mem.indexOf(u8, file, "\nconst { development, routes, handlers, " ++
         "texts, attrs, scripts, codes } = module4;\n") != null);
     try testing.expect(std.mem.indexOf(u8, file, "\nreturn { operation };\n})();\n") != null);
 
     // The file follows the table.
-    const other = try join(arena.allocator(), "const development = true\n" ++ table_exports);
+    const other = (try join(arena.allocator(), "const development = true\n" ++ table_exports)).file;
     try testing.expect(!std.mem.eql(u8, file, other));
-    try testing.expectEqualStrings(file, try join(arena.allocator(), region ++ table_exports));
+    try testing.expectEqualStrings(
+        file,
+        (try join(arena.allocator(), region ++ table_exports)).file,
+    );
 }
 
 test "client_engine: the table is one opaque region, whatever it holds" {
@@ -338,7 +438,7 @@ test "client_engine: the table is one opaque region, whatever it holds" {
         \\}
         \\
     ;
-    const file = try join(arena.allocator(), region ++ table_exports);
+    const file = (try join(arena.allocator(), region ++ table_exports)).file;
     // The region is in the file byte for byte, between the two fixed
     // texts, and what the scope returns is the fixed names.
     const scope = "// ./project.generated.js\nconst module4 = (() => {\n" ++ region ++
@@ -348,7 +448,7 @@ test "client_engine: the table is one opaque region, whatever it holds" {
     try testing.expect(std.mem.indexOf(u8, file, "evil,") == null);
     try testing.expect(std.mem.indexOf(u8, file, ", evil") == null);
     // The same file but for the region: nothing of it moved anything.
-    const plain = try join(arena.allocator(), "const handlers = {}\n" ++ table_exports);
+    const plain = (try join(arena.allocator(), "const handlers = {}\n" ++ table_exports)).file;
     const before = std.mem.indexOf(u8, file, region).?;
     try testing.expectEqualStrings(plain[0..before], file[0..before]);
     try testing.expectEqualStrings(
@@ -360,15 +460,15 @@ test "client_engine: the table is one opaque region, whatever it holds" {
 test "client_engine: a module is bound only to the modules joined before it" {
     for (modules, 0..) |module, index| {
         // Never itself, never one after it.
-        try testing.expect(scope_of(module.name, index) == null);
+        try testing.expect(scope_named(module.name, index) == null);
         for (modules[index..]) |later| {
-            try testing.expect(scope_of(later.name, index) == null);
+            try testing.expect(scope_named(later.name, index) == null);
         }
         for (modules[0..index], 0..) |earlier, scope| {
-            try testing.expectEqual(@as(?usize, scope), scope_of(earlier.name, index));
+            try testing.expectEqual(@as(?usize, scope), scope_named(earlier.name, index));
         }
     }
-    try testing.expect(scope_of("./nowhere.js", modules.len) == null);
+    try testing.expect(scope_named("./nowhere.js", modules.len) == null);
 }
 
 test "client_engine: the names the table gives are the names the engine takes" {

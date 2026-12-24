@@ -57,11 +57,14 @@ comptime {
     _ = @import("tree_sitter.zig");
     _ = @import("client_html.zig");
     _ = @import("client_literals.zig");
+    _ = @import("client_closure.zig");
     _ = @import("client_js.zig");
     _ = @import("client_markup.zig");
     _ = @import("client_build.zig");
     _ = @import("client_build_test.zig");
+    _ = @import("client_build_audit_test.zig");
     _ = @import("client_build_cases_test.zig");
+    _ = @import("client_build_review_test.zig");
     _ = @import("annotation_client.zig");
     _ = @import("annotation_files.zig");
     _ = @import("client_engine.zig");
@@ -71,7 +74,11 @@ comptime {
     _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
+    _ = @import("reference.zig");
+    _ = @import("framework/limits.zig");
+    _ = @import("docs_check.zig");
     _ = @import("framework/supervisor.zig");
+    _ = @import("framework/admin.zig");
 
     // SQLite-backed modules.
     _ = @import("framework/storage.zig");
@@ -87,6 +94,7 @@ comptime {
     _ = @import("framework/handler_dispatch_test.zig");
     _ = @import("framework/handler_random.zig");
     _ = @import("framework/http.zig");
+    _ = @import("framework/http_response.zig");
     _ = @import("framework/io.zig");
     _ = @import("framework/io/test.zig");
     _ = @import("framework/iops.zig");
@@ -96,6 +104,7 @@ comptime {
     _ = @import("framework/multiversion.zig");
     _ = @import("framework/parse.zig");
     _ = @import("framework/pending_dispatch.zig");
+    _ = @import("framework/json_check.zig");
     _ = @import("framework/prefetch_params.zig");
     _ = @import("framework/query_string.zig");
     _ = @import("framework/queue.zig");
@@ -106,6 +115,7 @@ comptime {
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
     _ = @import("framework/files.zig");
+    _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");
@@ -236,6 +246,9 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_sql_values.zig",
     "src/sim_sidecar_streams.zig",
     "src/sim_sidecar_workers.zig",
+    // The sidecar simulation's OS: its test runs with the simulation
+    // (`sim_sidecar.zig` imports it), whose project it is compiled with.
+    "src/sim_os.zig",
     "src/sim_io.zig",
     "src/sim_connection_streams.zig",
     // Benchmark files — compiled as separate binaries by build.zig.

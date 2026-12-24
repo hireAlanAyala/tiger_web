@@ -10,13 +10,27 @@
 //! when it is refused.
 //!
 //! What is checked is the bytes that are served: the file as joined
-//! (`client_engine.join`), whole, as the classic script it is. Not the
-//! table, not a piece, not the same text in another form: a check of
-//! anything else says nothing about what a browser is sent.
+//! (`client_engine.join`), whole. Not the table, not a piece, not the
+//! same text in another form: a check of anything else says nothing
+//! about what a browser is sent.
 //!
-//! node reads the file from its standard input (`node --check -`), so
-//! nothing is written to the disk for it and no name on the disk decides
-//! how it is read.
+//! The file is parsed twice, by two node processes at once, and is
+//! refused when either refuses it:
+//!
+//! - as the classic script it is served as (`node --check -`). This is
+//!   what a browser does with it, and the only reading that refuses
+//!   what a script may not hold (`import.meta`).
+//! - as a module (`node --input-type=module --check`). A module's
+//!   grammar is a classic strict script's without what the build's own
+//!   reader (tree-sitter) does not read as a browser's script does: a
+//!   script takes `<!--` and a `-->` that begins a line as comments, so
+//!   `a <!-- b` is `a` to the browser and a comparison to the build; and
+//!   a module reserves `await` everywhere, as the build reads every
+//!   handler (as an async function). A module has neither reading, so
+//!   what parses as both means to the browser what the build read.
+//!
+//! node reads the file from its standard input, so nothing is written
+//! to the disk for it and no name on the disk decides how it is read.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -35,36 +49,63 @@ pub const Checked = union(enum) {
     refused: Refusal,
 };
 
-/// The most of node's words that are read: it writes the line, a caret,
-/// the error and a short stack.
-const stderr_size_max = 64 * 1024;
+/// The most of node's words that are read: it writes the line the error
+/// is in, whole, a caret, the error and a short stack; and a line of the
+/// file may be a whole piece of a project's code. Past it the words are
+/// not a refusal that is read, and the build stops as for a node that
+/// did not run.
+const stderr_size_max = 4 * 1024 * 1024;
 
 /// `error.EngineCheckNotRun`: node could not be started, or ended in a
 /// way that says nothing about the file. Said by the caller: a project
 /// that writes the client's syntax runs its handlers with node, so one
 /// without it cannot run at all.
-pub fn check(arena: std.mem.Allocator, engine: []const u8) !Checked {
+pub fn check(arena: std.mem.Allocator, engine: []const u8) error{EngineCheckNotRun}!Checked {
     assert(engine.len > 0);
-    var child = std.process.Child.init(&.{ "node", "--check", "-" }, arena);
-    child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Pipe;
-    child.spawn() catch return error.EngineCheckNotRun;
-
-    // node reads all of its input before it writes a word: the write
-    // does not wait on a pipe nobody is reading.
-    child.stdin.?.writeAll(engine) catch {};
-    child.stdin.?.close();
-    child.stdin = null;
-    const stderr = child.stderr.?.reader().readAllAlloc(arena, stderr_size_max) catch "";
-    const term = child.wait() catch return error.EngineCheckNotRun;
-    const code = switch (term) {
-        .Exited => |code| code,
-        else => return error.EngineCheckNotRun,
-    };
-    if (code == 0) return .parsed;
-    return .{ .refused = refusal_read(stderr) orelse return error.EngineCheckNotRun };
+    // Both started before either is waited for: they parse at once.
+    var script = Parse.start(arena, &.{ "node", "--check", "-" }, engine);
+    var module = Parse.start(arena, &.{ "node", "--input-type=module", "--check" }, engine);
+    const script_said = script.end(arena);
+    const module_said = module.end(arena);
+    // The script's first: it is what a browser does.
+    const first = try script_said;
+    const second = try module_said;
+    if (first == .refused) return first;
+    return second;
 }
+
+/// One node process given the file on its input.
+const Parse = struct {
+    child: ?std.process.Child,
+
+    fn start(arena: std.mem.Allocator, argv: []const []const u8, engine: []const u8) Parse {
+        var child = std.process.Child.init(argv, arena);
+        child.stdin_behavior = .Pipe;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Pipe;
+        child.spawn() catch return .{ .child = null };
+        // node reads all of its input before it writes a word: the
+        // write does not wait on a pipe nobody is reading.
+        child.stdin.?.writeAll(engine) catch {};
+        child.stdin.?.close();
+        child.stdin = null;
+        return .{ .child = child };
+    }
+
+    /// Always waits for a child that started.
+    fn end(parse: *Parse, arena: std.mem.Allocator) error{EngineCheckNotRun}!Checked {
+        var child = parse.child orelse return error.EngineCheckNotRun;
+        parse.child = null;
+        const stderr = child.stderr.?.reader().readAllAlloc(arena, stderr_size_max) catch "";
+        const term = child.wait() catch return error.EngineCheckNotRun;
+        const code = switch (term) {
+            .Exited => |code| code,
+            else => return error.EngineCheckNotRun,
+        };
+        if (code == 0) return .parsed;
+        return .{ .refused = refusal_read(stderr) orelse return error.EngineCheckNotRun };
+    }
+};
 
 /// node's report of a syntax error:
 ///

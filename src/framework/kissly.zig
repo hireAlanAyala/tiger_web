@@ -177,8 +177,9 @@ pub fn event_write(buf: []u8, stamp: Stamp, items: []const Item) usize {
             },
             .js, .signals => {
                 // One line: the server refused a line break in either
-                // (`sidecar_answer.zig`, `item_check`).
-                assert(std.mem.indexOfAny(u8, item.bytes, "\r\n") == null);
+                // (`sidecar_answer.zig`, `item_check`); its writer checks
+                // it again with `constants.verify` (`server_answers.zig`,
+                // `items_verify`), which this pure file does not import.
                 out.raw(data_prefix);
                 out.raw(@tagName(item.kind));
                 out.raw(" ");
@@ -213,7 +214,8 @@ pub fn script_write(buf: []u8, stamp: Stamp, live: bool, items: []const Item) us
     out.raw("\n");
     for (items) |item| {
         if (item.kind == .html) continue;
-        assert(std.mem.indexOfScalar(u8, item.bytes, '<') == null);
+        // Refused by the server (`item_check`), checked again by its
+        // writer with `constants.verify` (`items_verify`).
         out.raw(@tagName(item.kind));
         out.raw(" ");
         out.raw(item.bytes);
@@ -392,13 +394,31 @@ const vector_cases = [_]VectorCase{
     } },
 };
 
-test "kissly: write the cross-language vectors" {
-    var buf: [64 * 1024]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&buf);
-    const w = stream.writer();
-    var scratch: [16 * 1024]u8 = undefined;
+/// The cross-language vectors (`packages/vectors/answer_vectors.json`):
+/// compared with the committed file on every run, written only when
+/// asked (`vectors.zig`). A change to the wire form shows as a failure
+/// here until the file is written again and the engine's reader and the
+/// stand-in pass it (`packages/client/test/vectors_test.js`).
+const vectors_path = "packages/vectors/answer_vectors.json";
 
-    try w.print("{{\n  \"label\": \"tiger_web.kissly.answers.v1\",\n", .{});
+test "kissly: the cross-language vectors are the committed ones" {
+    const allocator = std.testing.allocator;
+    const written = try vectors_write(allocator);
+    defer allocator.free(written);
+
+    try @import("vectors.zig").check(vectors_path, .text, written);
+}
+
+fn vectors_write(allocator: std.mem.Allocator) ![]u8 {
+    const http_response = @import("http_response.zig");
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+
+    const w = list.writer();
+    const scratch = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(scratch);
+
+    try w.print("{{\n  \"label\": \"tiger_web.kissly.answers.v2\",\n", .{});
     try w.print("  \"build\": \"{x:0>32}\",\n  \"answers\": [\n", .{vector_build});
     for (vector_cases, 0..) |case, index| {
         const stamp: Stamp = .{ .build = vector_build, .sum = sum(case.items) };
@@ -415,25 +435,80 @@ test "kissly: write the cross-language vectors" {
             try w.writeAll("}");
         }
         try w.writeAll("],\n      \"event\": ");
-        const event_len = event_write(&scratch, stamp, case.items);
+        const event_len = event_write(scratch, stamp, case.items);
         try std.testing.expectEqual(event_size(case.items), event_len);
         try std.json.stringify(scratch[0..event_len], .{}, w);
         try w.writeAll(",\n      \"script\": ");
-        const script_len = script_write(&scratch, stamp, case.live, case.items);
+        const script_len = script_write(scratch, stamp, case.live, case.items);
         try std.testing.expectEqual(script_size(case.items, case.live), script_len);
         try std.json.stringify(scratch[0..script_len], .{}, w);
         try w.writeAll(",\n      \"document\": ");
-        const document_len = document_write(&scratch, stamp, case.live, case.items);
+        const document_len = document_write(scratch, stamp, case.live, case.items);
         try std.testing.expectEqual(document_size(case.items, case.live), document_len);
         try std.json.stringify(scratch[0..document_len], .{}, w);
+
+        // A call's whole response: its headers, then its event.
+        try w.writeAll(",\n      \"call_response\": ");
+        var call_len = sse.encode_headers(scratch, null, null);
+        call_len += event_write(scratch[call_len..], stamp, case.items);
+        try std.json.stringify(scratch[0..call_len], .{}, w);
+        // A navigation's whole response: its head (Content-Length, the
+        // policy), then its document.
+        try w.writeAll(",\n      \"document_response\": ");
+        const body = scratch[http_response.header_reserve..];
+        const body_len = document_write(body, stamp, case.live, case.items);
+        const document_response = http_response.backfill_headers(scratch, body_len, null, true);
+        try std.json.stringify(
+            scratch[document_response.offset..][0..document_response.len],
+            .{},
+            w,
+        );
+        // A stream: its opening (headers and the first event's chunk),
+        // and the event as a later chunk.
+        try w.writeAll(",\n      \"stream_open\": ");
+        const opened_len = event_write(scratch[sse.stream_event_offset..], stamp, case.items);
+        const opened = sse.stream_open_frame(scratch, null, opened_len);
+        try std.json.stringify(scratch[opened.offset..][0..opened.len], .{}, w);
+        try w.writeAll(",\n      \"stream_event\": ");
+        const again_len = event_write(scratch[sse.stream_event_offset..], stamp, case.items);
+        const again = sse.stream_event_frame(scratch, again_len);
+        try std.json.stringify(scratch[again.offset..][0..again.len], .{}, w);
         try w.print("}}{s}\n", .{if (index + 1 < vector_cases.len) "," else ""});
     }
-    try w.writeAll("  ]\n}\n");
+    try w.writeAll("  ],\n");
+    try vectors_write_framework(w, scratch);
+    try w.writeAll("}\n");
+    return list.toOwnedSlice();
+}
 
-    const file = try std.fs.cwd().createFile("packages/vectors/answer_vectors.json", .{});
-    defer file.close();
-
-    try file.writeAll(stream.getWritten());
+/// The framework's own answers to the engine: a stream's end, the
+/// refusal for room, and the notices (`failure_page.write_engine`).
+fn vectors_write_framework(w: anytype, scratch: []u8) !void {
+    const failure_page = @import("failure_page.zig");
+    try w.writeAll("  \"stream_end\": ");
+    try std.json.stringify(sse.stream_end_chunk, .{}, w);
+    // The engine's refusal for room: the retry, then the terminating
+    // chunk at once (`Connection.stream_refuse`).
+    try w.writeAll(",\n  \"stream_refusal\": ");
+    const refusal_retry_ms = 2_500;
+    const refusal = sse.encode_stream_refusal(scratch, null, refusal_retry_ms);
+    const refusal_end = refusal.offset + refusal.len;
+    const end_chunk = sse.stream_end_chunk;
+    stdx.copy_disjoint(.exact, u8, scratch[refusal_end..][0..end_chunk.len], end_chunk);
+    const refusal_bytes = scratch[refusal.offset..][0 .. refusal.len + sse.stream_end_chunk.len];
+    try std.json.stringify(refusal_bytes, .{}, w);
+    try w.print(",\n  \"stream_refusal_retry_ms\": {d},\n  \"notices\": [\n", .{
+        refusal_retry_ms,
+    });
+    const notices = std.enums.values(failure_page.Notice);
+    for (notices, 0..) |notice, index| {
+        const len =
+            failure_page.write_engine(scratch, notice, vector_build, null, null, null, null);
+        try w.print("    {{\"notice\": \"{s}\", \"response\": ", .{@tagName(notice)});
+        try std.json.stringify(scratch[0..len], .{}, w);
+        try w.print("}}{s}\n", .{if (index + 1 < notices.len) "," else ""});
+    }
+    try w.writeAll("  ]\n");
 }
 
 test "kissly: the sum is the checksum of the encoded list, and covers every item" {
