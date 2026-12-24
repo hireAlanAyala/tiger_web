@@ -95,12 +95,15 @@ Runtime commands:
     --log-debug          Log debug messages too
     --log-trace          Log each request's timings (needs --log-debug)
     --log-quiet          Log only warnings and errors
-    --trace, --trace-max=<size>
-                         Read and not acted on: tracing from the start
-                         is not built. Trace a running server with
-                         the trace command
+    --trace              Trace from the start until the bound, to a
+                         file named as the trace command's is (below)
+    --trace-max=<size>   The trace file's bound, needed with --trace
+                         and only with it, as the trace command's --max
   trace      Attach to a running server, capture a Chrome Tracing file
-             of at most --max=<size> (50mb, 1gb)
+             of at most --max=<size> (50mb, 1gb; at least 1kb): the
+             server writes trace-YYYY-MM-DD-HHMMSS.json, the time it
+             began, in its working directory, never over another,
+             and stops at the bound
   schema     apply: run the SQL of <file.sql> on the database --db
              names. reset: delete that database first, then apply
   failures   The failure record beside <db> (<db>.failures; a path with

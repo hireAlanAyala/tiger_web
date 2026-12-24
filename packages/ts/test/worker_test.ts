@@ -11,7 +11,7 @@
 import { worker } from "../src/index.ts";
 import { DispatchScope, runHandle } from "../src/worker.ts";
 import {
-  dispatches_per_handle_max, worker_args_max,
+  dispatches_per_handle_max, submitted_dispatches_max, worker_args_max,
 } from "../src/protocol_generated.ts";
 
 let failed = 0;
@@ -119,6 +119,23 @@ check("a call outside any handle throws",
   check("one dispatch too many throws", fifth);
   check("what was refused was not recorded",
     scope.dispatches.length === dispatches_per_handle_max);
+}
+
+// --- An operation a worker's run submitted dispatches at most one: it
+// takes that run's place on the server (`submitted_dispatches_max`).
+{
+  const scope = new DispatchScope("payment_charged", true);
+  let second = false;
+  runHandle(scope, () => {
+    for (let i = 0; i < submitted_dispatches_max; i++) worker.a(id_a);
+    second = throws(() => worker.b(id_b), "runs for a worker's run");
+  }, null, null);
+  check("a submitted operation's handle dispatches one", submitted_dispatches_max === 1);
+  check("its second dispatch throws", second);
+  check("what was refused was not recorded",
+    scope.dispatches.length === submitted_dispatches_max);
+  check("a request's or a cron's scope is not one",
+    new DispatchScope("create_order").submitted === false);
 }
 
 // --- A body is a JSON object, as `operation`'s data is (bodyJson,

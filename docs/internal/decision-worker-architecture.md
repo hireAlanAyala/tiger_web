@@ -105,8 +105,14 @@ server has for any answer from handler code, not a second knob). The
 process sees that the slot it runs no longer names it and aborts the
 run's `AbortSignal`. When the function settles it writes an empty
 answer, which the server reads only as "this process is free". If the
-stop deadline passes first, the server kills the process's group and
-the supervisor starts another. A slot in `stopping` is not given to
+stop deadline passes first, the server asks the process's kill, by the
+id its supervisor started it with, and the supervisor kills its group
+while it has not reaped it, and starts another. A worker process is
+paired only if the server's supervisor started it and the kernel puts
+its connection in that process's group (`decision-sidecar-fault-model.md`,
+"Killing a sidecar: only its parent signals it"): the kill of the group
+reaches it, so its close frees its slot only once it is gone. A server
+that started no sidecar process pairs none. A slot in `stopping` is not given to
 another run, and a process with one is not idle, so a late answer can
 never land in a slot that was given to another run.
 

@@ -108,6 +108,7 @@ const Fuzzer = enum {
     mutation_turn,
     streams,
     worker_lifecycle,
+    supervisor,
 
     /// Every fuzzer of both binaries (`fuzzers.zig`).
     const names_all = fuzzer_registry.names ++ fuzzer_registry.names_sidecar;
@@ -191,6 +192,12 @@ const Fuzzer = enum {
         // as slow per event, and the one randomized test of the worker
         // lifecycle end to end.
         .worker_lifecycle = 3,
+        // The sidecar processes' lives against a machine that reuses
+        // pids at once, through the server, its supervisor and the
+        // wiring between them: whether a kill can reach a process
+        // other than the one meant, or a worker's slot be freed while
+        // its process runs. As slow per event as the lifecycle's.
+        .supervisor = 3,
     });
 
     // Fuzzers go through two binaries, both built from fuzz_tests.zig:

@@ -379,3 +379,149 @@ test "start: a log that is not this database's is refused, and both files are ke
     try cwd.deleteFile(db_b ++ ".wal");
     try database_begin(shell, db_b);
 }
+
+test "start --trace: a trace from the start, whole events, within its bound" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const arena = shell.arena.allocator();
+
+    // The bound, small enough for a few requests to reach it.
+    const trace_max = 4 * 1024;
+
+    // The trace file is written in the server's working directory, so
+    // the server runs in a directory of its own.
+    var random_bytes: [4]u8 = undefined;
+    std.crypto.random.bytes(&random_bytes);
+    const dir_path = try shell.fmt(
+        "./.zig-cache/tmp/tiger-web-int-trace-{s}",
+        .{&std.fmt.bytesToHex(random_bytes, .lower)},
+    );
+    try std.fs.cwd().makePath(dir_path);
+    defer std.fs.cwd().deleteTree(dir_path) catch {};
+
+    const exe = try std.fs.cwd().realpathAlloc(arena, tiger_web);
+
+    var child = std.process.Child.init(&.{
+        "sh",
+        "-c",
+        "cd \"$1\" && exec \"$0\" start --port=0 --db=trace.db --trace --trace-max=$2 " ++
+            ">port 2>log",
+        exe,
+        dir_path,
+        try shell.fmt("{d}", .{trace_max}),
+    }, arena);
+    child.stdin_behavior = .Ignore;
+    try child.spawn();
+    defer {
+        _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+        _ = child.wait() catch {};
+    }
+
+    const port_path = try shell.fmt("{s}/port", .{dir_path});
+    const log_path = try shell.fmt("{s}/log", .{dir_path});
+    const port = for (0..500) |_| {
+        const text = std.fs.cwd().readFileAlloc(arena, port_path, 16) catch "";
+        if (std.mem.indexOfScalar(u8, text, '\n')) |line_end| {
+            break try std.fmt.parseInt(u16, text[0..line_end], 10);
+        }
+        std.time.sleep(10 * std.time.ns_per_ms);
+    } else return error.ServerNeverListened;
+    const started = try log_count(arena, log_path, "tracing started: trace-");
+    try std.testing.expectEqual(@as(u32, 1), started);
+
+    // Requests until the trace reaches its bound and stops.
+    var client = std.http.Client{ .allocator = std.testing.allocator };
+    defer client.deinit();
+
+    const url = try shell.fmt("http://127.0.0.1:{d}/products", .{port});
+    for (0..500) |_| {
+        if (try log_count(arena, log_path, "trace file limit reached") > 0) break;
+        var response_body = std.ArrayList(u8).init(std.testing.allocator);
+        defer response_body.deinit();
+
+        const response = try client.fetch(.{
+            .location = .{ .url = url },
+            .response_storage = .{ .dynamic = &response_body },
+        });
+        try std.testing.expectEqual(std.http.Status.ok, response.status);
+    } else return error.TheTraceNeverReachedItsBound;
+
+    // One file, of the trace command's name.
+    var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
+    defer dir.close();
+
+    var trace_name: ?[]const u8 = null;
+    var entries = dir.iterate();
+    while (try entries.next()) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "trace-")) continue;
+        try std.testing.expect(trace_name == null);
+        try std.testing.expect(std.mem.endsWith(u8, entry.name, ".json"));
+        try std.testing.expectEqual("trace-YYYY-MM-DD-HHMMSS.json".len, entry.name.len);
+        trace_name = try arena.dupe(u8, entry.name);
+    }
+    const trace = try dir.readFileAlloc(arena, trace_name.?, 2 * trace_max);
+
+    // Within the bound, and Chrome Tracing's array of events, each whole:
+    // an object on a line of its own, then a comma (the closing bracket
+    // is optional to its readers and never written).
+    try std.testing.expect(trace.len <= trace_max);
+    try std.testing.expect(std.mem.startsWith(u8, trace, "[\n"));
+    try std.testing.expect(std.mem.endsWith(u8, trace, ",\n"));
+    var events: u32 = 0;
+    var lines = std.mem.splitScalar(u8, trace["[\n".len .. trace.len - "\n".len], '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(std.mem.endsWith(u8, line, ","));
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            arena,
+            line[0 .. line.len - 1],
+            .{},
+        );
+        try std.testing.expect(parsed.value == .object);
+        try std.testing.expect(parsed.value.object.get("ph") != null);
+        events += 1;
+    }
+    try std.testing.expect(events > 0);
+}
+
+test "start: --trace and --trace-max are given together, with a bound that holds an event" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const db_file = "./.zig-cache/tmp/tiger-web-int-trace-refused.db";
+    defer inline for (.{ "", "-wal", "-shm", ".wal" }) |suffix| {
+        std.fs.cwd().deleteFile(db_file ++ suffix) catch {};
+    };
+
+    const Case = struct { flags: []const []const u8, said: []const u8 };
+    const cases = [_]Case{
+        .{
+            .flags = &.{"--trace-max=50mb"},
+            .said = "--trace must be provided when using --trace-max",
+        },
+        .{ .flags = &.{"--trace"}, .said = "--trace needs --trace-max=<size>" },
+        .{
+            .flags = &.{ "--trace", "--trace-max=100" },
+            .said = "--trace-max: a trace file holds at least",
+        },
+        .{ .flags = &.{ "--trace", "--trace-max=50tb" }, .said = "--trace-max: unknown unit" },
+    };
+    for (cases) |case| {
+        const result = try shell.exec_raw(
+            "{tiger_web} start --port=0 --db={db} {flags}",
+            .{ .tiger_web = tiger_web, .db = db_file, .flags = case.flags },
+        );
+        try std.testing.expect(result.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), result.term.Exited);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, case.said) != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "panic") == null);
+        // Refused before the database is opened.
+        try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(db_file, .{}));
+    }
+}

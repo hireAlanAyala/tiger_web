@@ -1158,7 +1158,6 @@ fn build_unit_tests(
         "src/reference.zig",
         "src/docs_check.zig",
         "src/framework/limits.zig",
-        "src/framework/supervisor.zig",
     });
 
     // Framework modules — no sqlite, no libc.
@@ -1182,9 +1181,11 @@ fn build_unit_tests(
     }
 
     // The IO layer and TigerBeetle's tests of the per-OS implementation
-    // under it (`io/test.zig`), on every platform we run on.
+    // under it (`io/test.zig`), on every platform we run on; and the
+    // supervisor, whose process calls are libc's (`waitid`).
     add_module_tests(b, steps.unit_test, options, .libc, &.{
         "src/framework/io.zig",
+        "src/framework/supervisor.zig",
     });
 
     // Every file that reaches a project (the app binding, storage,

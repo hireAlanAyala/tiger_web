@@ -77,6 +77,9 @@ whole reasoning is written beside it.
 
 - **Workers one handle dispatches:** 4. A handle whose dispatches do not fit
   is refused, nothing applied. `dispatches_per_handle_max`
+- **Workers dispatched by the operation a worker names, or by its failure
+  operation:** 1. It takes the worker's place, so it never waits for room;
+  more is a request's or a cron's to dispatch. `submitted_dispatches_max`
 - **A worker's name:** 64 bytes. The SDK refuses a longer one at the call.
   `worker_name_max`
 - **What a dispatch gives its worker: a 16-byte id, then its data as JSON:**
@@ -99,8 +102,8 @@ whole reasoning is written beside it.
   killed:** 5 seconds. The patience the server has for any answer from handler
   code, one number. `worker_stop_grace_ms`
 - **Dispatches held at once: waiting, running, or waiting for the operation of
-  their end:** 16. A handle whose dispatches do not fit is refused, nothing
-  applied. `in_flight_workers_max`
+  their end:** 16. A request's or a cron's handle whose dispatches do not fit
+  is refused, nothing applied. `in_flight_workers_max`
 - **Dispatches held past those in flight: their failure operation was refused,
   or lost twice, and they wait for new handler code or a restart:** 16. One
   worker's broken failure operation cannot take the places every other worker

@@ -290,8 +290,12 @@ the server submits it:
 - **It always writes a log entry and takes the turn of a write**, even
   when its handle writes nothing: its entry is what says the dispatch
   is done.
-- **Its handle may dispatch the next worker**, the same way any handle
-  does.
+- **Its handle may dispatch the next worker, one and no more.** It
+  takes the place of the worker that named it, so it never waits for
+  room. A second `worker` call in it throws, and the operation does
+  not commit: for a named operation, the failure operation runs with
+  `named`. To start several workers from what a worker found, write
+  rows and dispatch them from a request or a cron.
 
 Such an operation may also have an address of its own (a `[route]`
 and a `[render]`): requested by a browser it routes and renders as any
@@ -386,7 +390,10 @@ When every worker process is busy:
   more is refused and nothing of it is saved: the user gets the
   framework's failure page, saying nothing was changed and to try
   again. A cron whose handler dispatches is put off to its next
-  interval.
+  interval. An operation a worker named, or a failure operation, is
+  never refused so: the one worker it may dispatch takes its own
+  worker's place.
+- **The oldest dispatch runs first** when a process comes free.
 - **If no worker process is running at all**, dispatches wait without
   end, the places fill, and from then on every request that
   dispatches is refused the same way.
@@ -522,7 +529,7 @@ attempt, on purpose: only you know what counts as "the same effect".
 - **What you pass is taken when you call.** Changing the object
   afterwards does not change what the worker receives.
 - **A named or failure operation's handle can dispatch the next
-  worker**, the same way.
+  worker**, the same way, and only one.
 
 ## When the server cannot write its log
 
@@ -604,7 +611,7 @@ What it cannot do, and you should plan for:
 
 | | |
 |---|---|
-| Calls to `worker` in one `handle` | 4 |
+| Calls to `worker` in one `handle` | 4; 1 in the handle of an operation a worker named, or of a failure operation |
 | A dispatch's `data`, as JSON | 4,080 bytes |
 | Calls to `operation` in one run | 1 |
 | Its `data`, as JSON | 4,096 bytes |

@@ -174,7 +174,12 @@ not carry what the run named. Now each run's end is in the log (entry
 operation is held until other code pairs or a restart; the failure
 body carries `named`; and nothing worker-related commits without its
 entry. `docs/internal/lifecycles.md`. The third gap (a kill that can
-reach a reused pid) is PR C.
+reach a reused pid) is closed by PR C: the supervisor issues each
+process its id, the server pairs a process only if the kernel puts it
+in that process's group and asks a kill by the id, and only the
+supervisor signals, the group of a child it has not reaped
+(`decision-sidecar-fault-model.md`, "Killing a sidecar: only its parent
+signals it").
 
 ## The plans
 
@@ -853,8 +858,11 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
   (the recovery fuzzer drives the log and storage, not the server); a
   server simulation that steps the wall clock (`TimeSim` can; only
   `time.zig`'s own tests do).
-- [ ] **Kill by `pidfd`**, closing the window in which a pid is reused
-  between the server recording a kill and carrying it out.
+- [x] **Kill by `pidfd`**, closing the window in which a pid is reused
+  between the server recording a kill and carrying it out. Not by
+  pidfd (Linux 6.5 and 6.9 for a socket's and a group's; macOS has
+  none): no pid is a kill target any more, and only the supervisor
+  signals its unreaped child's group (worker gap 3, PR C).
 - [ ] **Rebuild time** (the chat): 16 s for a rebuild of a project's
   server is long for a web framework's loop.
 - [ ] **What nothing closes today** (measured 2026-12-11,
@@ -1428,7 +1436,9 @@ An item ticked off was fixed after; how is said at its end.
   under `dev`; no worker is sent while a kill is not yet done
   (`decision-sidecar-fault-model.md`, "Killing a sidecar the server
   gave up on"). Held by `sim_sidecar_lifecycle.zig` and by two
-  `test-project` tests with a handler in `for (;;) {}`.
+  `test-project` tests with a handler in `for (;;) {}`. Since
+  2026-12-23 by the id the supervisor started the process with, not a
+  pid ("Killing a sidecar: only its parent signals it").
 - [ ] **The request that timed out is told "try again", like the ones
   queued behind it on the same sidecar** (read, 2026-12-10). Every
   request waiting on a sidecar that is given up on gets the failure

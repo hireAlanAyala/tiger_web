@@ -1010,6 +1010,19 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 });
                 return error.Violation;
             }
+            // An operation submitted for a dispatch takes its place in
+            // the pending index, and has no other (`protocol.zig`).
+            if (slot.worker_completes_op != 0 and count > constants.submitted_dispatches_max) {
+                log.mark.warn("ref={x:0>32}: " ++
+                    "sidecar: handle RESULT refused: .{s}, submitted for a worker's " ++
+                    "dispatch, dispatches {d} workers, the limit is {d}", .{
+                    reference,
+                    @tagName(operation),
+                    count,
+                    constants.submitted_dispatches_max,
+                });
+                return error.Violation;
+            }
 
             const pd = @import("pending_dispatch.zig");
             const body = answer[start + 1 ..];

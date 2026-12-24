@@ -44,14 +44,29 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (21: a failure operation's body
-  carries what its run named, `named`, and the largest such body is a
-  constant).
-- `process` is this sidecar process's id: 64 random bits, chosen anew
-  by every process, never 0. The server refuses a READY whose id is 0
-  or is another connected sidecar's. It names this id in the worker
-  slots whose CALL is for this process (see
-  [Worker Dispatch](#worker-dispatch), "Whose CALL").
+- `version` is `protocol_version` (22: `process` is the id the server
+  started the process with).
+- `process` is this sidecar process's id, never 0: the one the server
+  started it with, given in its environment as `TIGERWEB_PROCESS`
+  (decimal; another each time the server starts a process). A server
+  that starts its sidecars (`start ... -- <command>`, and `tiger-web
+  dev`) pairs only a process it started and has not reaped: the id must
+  be one it gave, in the role it gave it with, and the kernel must put
+  the process on the connection in that process's process group (it
+  reads the peer's pid when the server accepts the connection, and that
+  pid's group). It kills a process it gives up on by this id, which is
+  its process group: a sidecar keeps every process it starts in its
+  group. A process that leaves its group (`setsid`, a start hook that
+  daemonizes) is not reached by that kill, and one that left before it
+  connected, or that runs in another pid namespace (`docker run`), is
+  refused. A worker process is started only so: without
+  `TIGERWEB_PROCESS` the SDK's worker host refuses to start. A request
+  process someone else runs (`--sidecar` without `--`) draws 64 random
+  bits for itself; that server pairs it unchecked, never kills it, and
+  pairs no worker process. The server refuses a READY whose id is 0 or
+  is another connected sidecar's. It names this id in the worker slots
+  whose CALL is for this process (see [Worker Dispatch](#worker-dispatch),
+  "Whose CALL").
 - `registry_checksum` identifies the operation registry
   (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as bare `u16` values, so a sidecar built from a different
@@ -499,7 +514,11 @@ The client gets the framework's failure page: "nothing was changed,
 trying again will not help" for an answer cut short or over a limit;
 "nothing was changed, please try again" when the server lacks room
 now (no room among the dispatches waiting, no large response buffer
-free).
+free). The handle of an operation a worker's run submitted (its
+handle_render CALL has no visitor and is not a cron's) dispatches at
+most `submitted_dispatches_max`: one with more is a violation. It is
+never refused for room: the one it dispatches takes the place of the
+run's dispatch, which its commit resolves.
 An adapter should refuse the same at the handler's call, so that the
 developer sees the limit where their code met it.
 
@@ -530,8 +549,9 @@ as a broken protocol.
 
 An answer that does not parse, or is over one of these limits, breaks
 the protocol: after its request is answered the server closes the
-sidecar's control socket and kills its process (SIGKILL), and its
-supervisor starts another (requests still waiting on it are told nothing was changed,
+sidecar's control socket and kills its process group (SIGKILL; a
+server that started its sidecars, by the id the process paired with),
+and its supervisor starts another (requests still waiting on it are told nothing was changed,
 please try again). So an adapter must refuse at the call everything
 the server would refuse here. Three refusals do not close the
 connection, because an adapter cannot always see them coming: a
@@ -817,7 +837,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 21 | Sent in READY; the server refuses any other |
+| `protocol_version` | 22 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 92 | The operation's time, visitor, user, seed and order of dispatch that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
@@ -828,6 +848,7 @@ A column has no type of its own: read each value by its own tag.
 | `worker_queries_max` | 64 | Max QUERY round-trips per worker |
 | `worker_name_max` | 64 | Max worker function name length |
 | `dispatches_per_handle_max` | 4 | Max dispatches in one RESULT |
+| `submitted_dispatches_max` | 1 | Max dispatches in the RESULT of an operation a worker's run submitted (the one it named, or its failure operation): it takes that run's place |
 | `worker_args_max` | 4096 | Max dispatch args: the 16-byte id and the JSON body |
 | `worker_result_max` | 4096 | Max data of the operation a worker names (JSON) |
 | `worker_failure_body_max` | 8616 | Max body of a failure operation: the dispatched JSON, the worker's name, what its run named and the envelopes |
