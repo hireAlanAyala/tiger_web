@@ -458,6 +458,13 @@ step 6 removes it.
    - A request for a file is answered before it is anyone's: no
      cross-site check, no visitor, no cookie. A HEAD is a GET that
      wants no body, for a file and for nothing else.
+   - The table is one opaque region of the file: the joiner reads the
+     engine's own modules for `import` and `export`, and nothing of a
+     project's code. The table ends with one fixed line of module
+     syntax (`export { development, ... }`), taken off by its length.
+   - The file is parsed by node (`node --check`), whole, as it is
+     served, in every build that makes one; a file node refuses stops
+     the build (`engine_file_refused`, `src/client_engine_check.zig`).
    - A page's script calls `operation.<name>(...)` inside a template
      literal: the build's rule against `operation` in a template now
      holds in a `[worker]`'s body only.

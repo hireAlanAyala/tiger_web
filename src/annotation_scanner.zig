@@ -1885,7 +1885,9 @@ pub const ScanOptions = struct {
     client: ?annotation_client.Options = null,
 };
 
-pub fn main() !void {
+/// The scanner as a program of its own (`zig build scan`). Its exit
+/// code is what `main` returns: nothing below it ends the process.
+pub fn main() !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
@@ -1897,7 +1899,7 @@ pub fn main() !void {
     const scan_dir = args.next() orelse {
         std.debug.print("Usage: annotation-scanner <directory> [--registry=<operations.json>] " ++
             "[--project-zig=<project.generated.zig> --manifest=<manifest.json>]\n", .{});
-        std.process.exit(1);
+        return 1;
     };
 
     var opts = ScanOptions{ .scan_dir = scan_dir };
@@ -1913,11 +1915,21 @@ pub fn main() !void {
         }
     }
 
-    try scan(allocator, opts);
+    scan(allocator, opts) catch |err| switch (err) {
+        error.BuildRefused => return 1,
+        else => return err,
+    };
+    return 0;
 }
 
 /// Run the annotation scanner with the given options.
 /// Callable in-process from cli.zig (no process args dependency).
+///
+/// `error.BuildRefused`: the project is refused, and why has been
+/// written. It is returned, never the process ended: `tiger-web dev`
+/// calls this with a server and a sidecar running, which an exit here
+/// would leave behind (`zig build tidy` refuses a call that ends the
+/// process outside the programs' entry files).
 pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     const scan_dir = opts.scan_dir;
     const manifest_path = opts.manifest_path;
@@ -1928,7 +1940,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if ((project_zig_path == null) != (manifest_path == null)) {
         try stderr.print("error: --project-zig and --manifest are written together, " ++
             "each with the digest of both: give both or neither\n", .{});
-        std.process.exit(1);
+        return error.BuildRefused;
     }
 
     var annotations = std.ArrayList(Annotation).init(allocator);
@@ -1948,7 +1960,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     {
         var dir = std.fs.cwd().openDir(scan_dir, .{ .iterate = true }) catch |err| {
             try stderr.print("error: cannot open directory '{s}': {}\n", .{ scan_dir, err });
-            std.process.exit(1);
+            return error.BuildRefused;
         };
         defer dir.close();
 
@@ -1992,7 +2004,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 try stderr.print("error: more than {d} handler files under '{s}'\n", .{
                     diagnostic.files_max, scan_dir,
                 });
-                std.process.exit(1);
+                return error.BuildRefused;
             }
             try files.append(.{ .path = path, .content = content });
 
@@ -2412,6 +2424,20 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             client_options,
         );
         try annotation_files.assets_report(allocator, &diagnostics, &files, assets);
+        annotation_files.engine_report(
+            allocator,
+            &diagnostics,
+            &files,
+            client.?,
+        ) catch |err| switch (err) {
+            error.EngineCheckNotRun => {
+                try stderr.print("error: `node` could not be run to parse the browser's file " ++
+                    "before it is served. A project that writes the client's syntax needs " ++
+                    "node on the PATH\n", .{});
+                return error.BuildRefused;
+            },
+            else => return err,
+        };
     }
 
     // Summary: every diagnostic, once, sorted.
@@ -2429,7 +2455,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     if (registry_path) |path| {
         registry = registry_load(allocator, path, stderr) catch |err| switch (err) {
-            error.RegistryInvalid => std.process.exit(1),
+            error.RegistryInvalid => return error.BuildRefused,
             else => return err,
         };
         const added = registry_assign(
@@ -2444,13 +2470,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 try diagnostics_report(stderr, files.items, &diagnostics, 0);
                 unreachable;
             },
-            error.RegistryFull => std.process.exit(1),
+            error.RegistryFull => return error.BuildRefused,
             else => return err,
         };
         if (opts.registry_check and added > 0) {
             try stderr.print("error: {s} would change ({d} new). Run the build without " ++
                 "--check and commit {s}.\n", .{ path, added, path });
-            std.process.exit(1);
+            return error.BuildRefused;
         }
         registry_derive_mutations(registry.items, annotations.items, files.items, targets);
         // Rewritten only when it grew: an unchanged registry is left
@@ -2460,7 +2486,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     if (project_zig_path) |out_path| {
         if (registry_path == null) {
             try stderr.print("error: --project-zig needs --registry\n", .{});
-            std.process.exit(1);
+            return error.BuildRefused;
         }
         var statuses = try statuses_collect(
             allocator,
@@ -2484,7 +2510,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 result,
                 client_options,
             ) catch |err| switch (err) {
-                error.ScanDirectoryRefused => std.process.exit(1),
+                error.ScanDirectoryRefused => return error.BuildRefused,
                 else => return err,
             };
             if (result.output.copied) run_dir = client_options.run_dir;
@@ -2535,7 +2561,7 @@ fn diagnostics_report(
     // Each written once: a second report says only what is new.
     diagnostics.* = .{};
     if (errors == 0 and plain == 0) return;
-    std.process.exit(1);
+    return error.BuildRefused;
 }
 
 /// Where `handle`'s body returns `status`: the first place the status's

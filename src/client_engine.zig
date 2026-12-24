@@ -18,9 +18,10 @@
 //!     export const | let | function | class <name>
 //!
 //! An engine module that writes any other `import` or `export` stops
-//! the tool's own tests (`join` asserts; bundle.js throws). The table is
-//! the build's own text and holds a project's code: a line of it that
-//! begins with `import` (a dynamic import) is left as it is.
+//! the tool's own tests (`join` asserts; bundle.js throws). The table
+//! holds a project's code, so neither reads it: it is written as it is,
+//! but for its last line, which is the same for every project
+//! (`table_exports`) and is taken off by its length.
 //!
 //! The modules reach this file as a module of the binary that is
 //! compiled (`packages/client/kissly_engine_sources.zig`,
@@ -56,29 +57,53 @@ comptime {
     assert(tables == 1);
 }
 
-/// The engine's file for `table`.
+/// What the table gives the engine, in the table's order. The table
+/// declares each as a plain `const` and ends with `table_exports`.
+pub const table_names = "development, routes, codes, handlers, texts, attrs, scripts";
+
+/// The table's last line: its one line of module syntax, the same for
+/// every project. As a module the table is whole with it (node checks
+/// it; the engine's tests import it); the joiner takes it off by its
+/// length.
+pub const table_exports = "export { " ++ table_names ++ " }\n";
+
+/// The engine's file for `table`, the build's (`client_build.zig`).
+///
+/// The table holds a project's code, so nothing of it is read here: it
+/// is one opaque region, written as it is between two texts fixed when
+/// this tool was compiled. Only the engine's own modules, which are part
+/// of the tool, are read for `import` and `export`. Whatever a project
+/// writes in a handler, a binding or a comment, no line of it is taken
+/// for module syntax.
 pub fn join(arena: std.mem.Allocator, table: []const u8) ![]const u8 {
-    assert(table.len > 0);
+    assert(table.len > table_exports.len);
+    assert(std.mem.endsWith(u8, table, table_exports));
+    const region = table[0 .. table.len - table_exports.len];
     var out = std.ArrayList(u8).init(arena);
     try out.appendSlice("\"use strict\";\n(() => {\n");
     for (modules, 0..) |module, index| {
         try out.writer().print("// {s}\nconst module{d} = (() => {{\n", .{ module.name, index });
-        try linked(arena, &out, module.text orelse table, index, module.text != null);
+        if (module.text) |text| {
+            try linked(arena, &out, text, index);
+        } else {
+            try out.appendSlice(region);
+            try out.appendSlice("\nreturn { " ++ table_names ++ " };");
+        }
         try out.appendSlice("\n})();\n");
     }
     try out.appendSlice("})();\n");
     return out.items;
 }
 
-/// A module's text, its imports bound to the scopes before it and its
-/// exports returned at its end. `strict`: an engine's module, every
-/// line of which is read or is no module syntax.
+/// An engine module's text, its imports bound to the scopes before it
+/// and its exports returned at its end. Every line of it is read or is
+/// no module syntax; an import of a module that is not joined before it
+/// stops the tool's own tests.
 fn linked(
     arena: std.mem.Allocator,
     out: *std.ArrayList(u8),
     text: []const u8,
     index: usize,
-    strict: bool,
 ) !void {
     var exports = std.ArrayList([]const u8).init(arena);
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -87,28 +112,26 @@ fn linked(
         if (!first) try out.append('\n');
         first = false;
         if (import_read(line)) |import| {
-            if (scope_of(import.from, index)) |scope| {
-                switch (import.form) {
-                    .named => try out.writer().print(
-                        "const {{ {s} }} = module{d};",
-                        .{ import.names, scope },
-                    ),
-                    .all => try out.writer().print(
-                        "const {s} = module{d};",
-                        .{ import.names, scope },
-                    ),
-                }
-                continue;
+            // Not joined before it: bundle.js throws.
+            const scope = scope_of(import.from, index) orelse unreachable;
+            switch (import.form) {
+                .named => try out.writer().print(
+                    "const {{ {s} }} = module{d};",
+                    .{ import.names, scope },
+                ),
+                .all => try out.writer().print(
+                    "const {s} = module{d};",
+                    .{ import.names, scope },
+                ),
             }
-            // Not bundled before it: bundle.js throws.
-            assert(!strict);
-        } else if (export_read(line)) |name| {
+            continue;
+        }
+        if (export_read(line)) |name| {
             try exports.append(name);
             try out.appendSlice(line["export ".len..]);
             continue;
-        } else if (strict) {
-            assert(!module_syntax(line));
         }
+        assert(!module_syntax(line));
         try out.appendSlice(line);
     }
     assert(exports.items.len > 0);
@@ -260,20 +283,16 @@ test "client_engine: the file is the modules in order, each a scope, around the 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const table = "export const development = false\n" ++
-        "export const routes = {\n}\n" ++
-        "  import('./left.js')\n";
-    const file = try join(arena.allocator(), table);
+    const region = "const development = false\n" ++
+        "const routes = {\n}\n";
+    const file = try join(arena.allocator(), region ++ table_exports);
     try testing.expect(std.mem.startsWith(u8, file, "\"use strict\";\n(() => {\n" ++
         "// ./vendor/morph.js\nconst module0 = (() => {\n"));
     try testing.expect(std.mem.endsWith(u8, file, "\n})();\n})();\n"));
-    // The table: its exports returned, its other lines as they are.
     try testing.expect(std.mem.indexOf(u8, file, "// ./project.generated.js\n" ++
         "const module4 = (() => {\n" ++
-        "const development = false\n" ++
-        "const routes = {\n}\n" ++
-        "  import('./left.js')\n" ++
-        "\nreturn { development, routes };\n})();\n" ++
+        region ++
+        "\nreturn { " ++ table_names ++ " };\n})();\n" ++
         "// ./engine.js\nconst module5 = (() => {\n") != null);
     // The engine's imports are the scopes before it.
     try testing.expect(std.mem.indexOf(u8, file, "\nconst { morph } = module0;\n") != null);
@@ -281,16 +300,96 @@ test "client_engine: the file is the modules in order, each a scope, around the 
     try testing.expect(std.mem.indexOf(u8, file, "\nconst { development, routes, handlers, " ++
         "texts, attrs, scripts, codes } = module4;\n") != null);
     try testing.expect(std.mem.indexOf(u8, file, "\nreturn { operation };\n})();\n") != null);
-    // No line of module syntax is left but the table's own.
-    var lines = std.mem.splitScalar(u8, file, '\n');
-    var left: u32 = 0;
-    while (lines.next()) |line| {
-        if (module_syntax(line)) left += 1;
-    }
-    try testing.expectEqual(@as(u32, 1), left);
 
     // The file follows the table.
-    const other = try join(arena.allocator(), "export const development = true\n");
+    const other = try join(arena.allocator(), "const development = true\n" ++ table_exports);
     try testing.expect(!std.mem.eql(u8, file, other));
-    try testing.expectEqualStrings(file, try join(arena.allocator(), table));
+    try testing.expectEqualStrings(file, try join(arena.allocator(), region ++ table_exports));
+}
+
+test "client_engine: the table is one opaque region, whatever it holds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    // Every line the joiner reads in an engine module, and every way a
+    // project's code can hold one: at a line's start in a comment, in a
+    // template literal, in a string continued over a line, after white
+    // space, and as real syntax (a dynamic import).
+    const region =
+        \\const handlers = {
+        \\  1: function () { /*
+        \\export const evil = 1 */ alert(1) },
+        \\  2: function () { return `
+        \\export function f() {}
+        \\export class C {}
+        \\export let l
+        \\export default 1
+        \\export { a }
+        \\export * from './x.js'
+        \\import { morph } from './vendor/morph.js'
+        \\import * as arrival from './arrival.js'
+        \\import x from './x.js'
+        \\` },
+        \\  3: function () { return "\\
+        \\export const s = 1" },
+        \\  4: function () { // export const c = 1
+        \\    <!-- export const h = 1
+        \\    return import('./left.js') },
+        \\}
+        \\
+    ;
+    const file = try join(arena.allocator(), region ++ table_exports);
+    // The region is in the file byte for byte, between the two fixed
+    // texts, and what the scope returns is the fixed names.
+    const scope = "// ./project.generated.js\nconst module4 = (() => {\n" ++ region ++
+        "\nreturn { " ++ table_names ++ " };\n})();\n// ./engine.js\n";
+    try testing.expect(std.mem.indexOf(u8, file, scope) != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, file, region));
+    try testing.expect(std.mem.indexOf(u8, file, "evil,") == null);
+    try testing.expect(std.mem.indexOf(u8, file, ", evil") == null);
+    // The same file but for the region: nothing of it moved anything.
+    const plain = try join(arena.allocator(), "const handlers = {}\n" ++ table_exports);
+    const before = std.mem.indexOf(u8, file, region).?;
+    try testing.expectEqualStrings(plain[0..before], file[0..before]);
+    try testing.expectEqualStrings(
+        plain[before + "const handlers = {}\n".len ..],
+        file[before + region.len ..],
+    );
+}
+
+test "client_engine: a module is bound only to the modules joined before it" {
+    for (modules, 0..) |module, index| {
+        // Never itself, never one after it.
+        try testing.expect(scope_of(module.name, index) == null);
+        for (modules[index..]) |later| {
+            try testing.expect(scope_of(later.name, index) == null);
+        }
+        for (modules[0..index], 0..) |earlier, scope| {
+            try testing.expectEqual(@as(?usize, scope), scope_of(earlier.name, index));
+        }
+    }
+    try testing.expect(scope_of("./nowhere.js", modules.len) == null);
+}
+
+test "client_engine: the names the table gives are the names the engine takes" {
+    // The engine's import of the table, the one line that names them.
+    const engine = for (modules) |module| {
+        if (std.mem.eql(u8, module.name, "./engine.js")) break module.text.?;
+    } else unreachable;
+    var lines = std.mem.splitScalar(u8, engine, '\n');
+    const taken = while (lines.next()) |line| {
+        const import = import_read(line) orelse continue;
+        if (std.mem.eql(u8, import.from, "./project.generated.js")) break import.names;
+    } else return error.TestUnexpectedResult;
+    var given_count: u32 = 0;
+    var given = std.mem.splitSequence(u8, table_names, ", ");
+    while (given.next()) |name| : (given_count += 1) {
+        var found = false;
+        var names = std.mem.splitSequence(u8, taken, ", ");
+        while (names.next()) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) found = true;
+        }
+        try testing.expect(found);
+    }
+    try testing.expectEqual(std.mem.count(u8, taken, ", ") + 1, given_count);
 }

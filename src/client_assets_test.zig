@@ -10,6 +10,7 @@ const testing = std.testing;
 
 const client_assets = @import("client_assets.zig");
 const client_build = @import("client_build.zig");
+const client_engine_check = @import("client_engine_check.zig");
 const diagnostic = @import("build_diagnostic.zig");
 const examples = @import("build_diagnostic_examples.zig");
 const examples_assets = @import("build_diagnostic_examples_assets.zig");
@@ -435,11 +436,22 @@ test "client_assets: every example is refused by the build, with its kind at its
     var count: u32 = 0;
     for (std.enums.values(Kind)) |kind| {
         const example = examples_assets.example(kind) orelse continue;
-        count += 1;
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
 
         const arena = arena_state.allocator();
+        if (kind == .engine_file_refused) {
+            // The other file the server serves: its example is refused
+            // by the parser the build asks, at its place, in its words.
+            const checked = try client_engine_check.check(arena, example.source);
+            const span = examples.span_find(example.source, example.at, example.after);
+            const found = client_engine_check.span_of(example.source, checked.refused);
+            try testing.expectEqual(span.start, found.start);
+            try testing.expectEqual(span.end, found.end);
+            try testing.expectEqualStrings(example.name, checked.refused.message);
+            continue;
+        }
+        count += 1;
         const project = try project_build(arena, try example_assets(arena, kind));
         errdefer std.debug.print("example: {s}\n", .{@tagName(kind)});
         if (!std.mem.startsWith(u8, example.path, "assets/")) {

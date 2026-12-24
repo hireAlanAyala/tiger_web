@@ -2248,3 +2248,13 @@ error[asset_not_file]: something in assets/ that is not a file
   |
   = why: the build compiles the bytes of each file of `assets/` into the server; it follows no link, which may lead outside the project or back into it
   = help: put the file itself in `assets/`
+
+error[engine_file_refused]: the browser's file does not parse
+ --> tigerweb/kissly.generated.js:3:25
+  |
+2 |   // src/page.ts:3:27
+3 |   1: function (event) { /assets/a.txt },
+  |                         ^ a browser stops here: Invalid regular expression flags
+  |
+  = why: every page of the project loads one file, the engine and the project's handlers, bindings and scripts in it, and a browser that cannot parse it runs none of it; the build parses the file as it is served, whole, before it serves it
+  = help: the line shown is the build's copy of code a page wrote, and the comment above it in `tigerweb/kissly.generated.js` names the handler file, line and column it came from: correct the code there

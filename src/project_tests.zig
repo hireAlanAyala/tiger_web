@@ -783,6 +783,7 @@ comptime {
     _ = @import("project_tests_query_param.zig");
     _ = @import("project_tests_client.zig");
     _ = @import("project_tests_assets.zig");
+    _ = @import("project_tests_dev_refusal.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -3666,8 +3667,9 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
         "/",
         "done:&#123;&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;&#125;",
     );
+    // Its own port's pair only: another checkout's tests on this
+    // machine have servers of their own in /dev/shm.
     try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
-    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count_all());
 
     const log_text = try server.log_read();
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
@@ -3827,20 +3829,6 @@ fn shared_memory_count(shell: *Shell, port: u16) !u32 {
             error.FileNotFound => {},
             else => return err,
         }
-    }
-    return count;
-}
-
-/// Every server's regions on this machine. Tests of this file run one
-/// at a time, and each removes its own.
-fn shared_memory_count_all() !u32 {
-    var dir = try std.fs.openDirAbsolute("/dev/shm", .{ .iterate = true });
-    defer dir.close();
-
-    var count: u32 = 0;
-    var entries = dir.iterate();
-    while (try entries.next()) |entry| {
-        if (std.mem.startsWith(u8, entry.name, "tiger-")) count += 1;
     }
     return count;
 }

@@ -123,7 +123,7 @@ fn color(code: []const u8) []const u8 {
     return if (use_color) code else "";
 }
 
-pub fn main() !void {
+pub fn main() !u8 {
     init_color();
 
     var gpa_allocator = std.heap.GeneralPurposeAllocator(.{}){};
@@ -141,11 +141,23 @@ pub fn main() !void {
 
     const cli = stdx.flags(&args, CLIArgs);
 
-    switch (cli) {
-        .new => |new_args| try cmd_new(new_args),
-        .build => |build_args| try cmd_build(gpa, build_args),
-        .dev => |dev_args| try cmd_dev(gpa, dev_args),
-    }
+    // What a command refused it has said. The process ends here, by
+    // `main` returning, after every `defer` below it has run: `dev`'s
+    // stop its server and sidecar.
+    const result = switch (cli) {
+        .new => |new_args| cmd_new(new_args),
+        .build => |build_args| cmd_build(gpa, build_args),
+        .dev => |dev_args| cmd_dev(gpa, dev_args),
+    };
+    result catch |err| switch (err) {
+        error.BuildRefused,
+        error.ProjectRefused,
+        error.CommandFailed,
+        error.ServerBuildFailed,
+        => return 1,
+        else => return err,
+    };
+    return 0;
 }
 
 // =============================================================
@@ -381,12 +393,12 @@ fn project_generate(
     const allocator = arena.allocator();
 
     // Read and parse .tigerweb file.
-    const dot_tigerweb = read_dot_tigerweb(allocator) orelse std.process.exit(1);
+    const dot_tigerweb = read_dot_tigerweb(allocator) orelse return error.ProjectRefused;
     const build_hook = dot_tigerweb.values.get(.build) orelse {
         stderr.print("error: .tigerweb file missing 'build' hook\n", .{}) catch {};
-        std.process.exit(1);
+        return error.ProjectRefused;
     };
-    const body_max = parse_body_max(dot_tigerweb) orelse std.process.exit(1);
+    const body_max = parse_body_max(dot_tigerweb) orelse return error.ProjectRefused;
 
     // Ensure tigerweb/ directory exists for generated output.
     std.fs.cwd().makeDir("tigerweb") catch |err| switch (err) {
@@ -1422,16 +1434,21 @@ const SidecarChild = struct {
 // Process helpers
 // =============================================================
 
-/// Run a command, wait for exit. Errors exit the process.
+/// Run a command, wait for exit. One that fails is said and returned:
+/// `dev` runs the build hook with its server and sidecar up.
 fn run_cmd(allocator: std.mem.Allocator, argv: []const []const u8) !void {
     var child = std.process.Child.init(argv, allocator);
     child.stderr_behavior = .Inherit;
     child.stdout_behavior = .Inherit;
     try child.spawn();
     const term = try child.wait();
-    if (term.Exited != 0) {
-        stderr.print("command failed (exit {d})\n", .{term.Exited}) catch {};
-        std.process.exit(1);
+    const code: u32 = switch (term) {
+        .Exited => |code| code,
+        else => 1,
+    };
+    if (code != 0) {
+        stderr.print("command failed (exit {d})\n", .{code}) catch {};
+        return error.CommandFailed;
     }
 }
 

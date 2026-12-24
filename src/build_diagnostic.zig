@@ -783,6 +783,8 @@ pub const Kind = enum(u8) {
     asset_name_refused,
     asset_name_too_long,
     asset_not_file,
+    // The engine's file, as joined (`client_engine_check.zig`).
+    engine_file_refused,
 };
 
 pub fn text_of(kind: Kind) Text {

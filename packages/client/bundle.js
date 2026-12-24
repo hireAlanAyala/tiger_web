@@ -13,8 +13,9 @@
 // own tests join with, where no build tool is at hand: a change to the
 // form or the list here is a change there.
 //
-// Prints the output's size, raw and gzipped. The modules are written in a
-// small subset of module syntax, which this reads and refuses past:
+// Prints the output's size, raw and gzipped. The engine's modules are
+// written in a small subset of module syntax, which this reads and refuses
+// past (the table is not read: see `table`):
 //   import { a, b } from './x.js'      import * as x from './x.js'
 //   export const | let | function | class <name>
 // on lines of their own; no other `import` or `export`.
@@ -39,20 +40,35 @@ const importAll = /^import \* as ([\w$]+) from '(\.[^']+)'$/
 const exported = /^export (?:const|let|function|class) ([\w$]+)/
 const moduleSyntax = /^\s*(?:import|export)\b/
 
+// What the table gives the engine, and its last line: its one line of
+// module syntax, the same for every project (src/client_engine.zig).
+const tableNames = 'development, routes, codes, handlers, texts, attrs, scripts'
+const tableExports = `export { ${tableNames} }\n`
+
 export function bundle(tablePath) {
   const scopes = new Map() // module name -> its scope's variable
   const parts = ['"use strict";\n(() => {\n']
   for (const [index, module] of modules.entries()) {
-    const text = fs.readFileSync(module.file ?? tablePath, 'utf8')
     const scope = `module${index}`
-    parts.push(`// ${module.name}\nconst ${scope} = (() => {\n${linked(text, module.name, scopes)}\n})();\n`)
+    const body = module.file === null
+      ? table(fs.readFileSync(tablePath, 'utf8'))
+      : linked(fs.readFileSync(module.file, 'utf8'), module.name, scopes)
+    parts.push(`// ${module.name}\nconst ${scope} = (() => {\n${body}\n})();\n`)
     scopes.set(module.name, scope)
   }
   parts.push('})();\n')
   return parts.join('')
 }
 
-// A module's text, its imports bound to the scopes before it and its
+// The table holds a project's code: nothing of it is read. It is written
+// as it is, but for its last line, taken off by its length.
+function table(text) {
+  if (!text.endsWith(tableExports))
+    throw new Error(`the table does not end with its exports: ${tableExports}`)
+  return text.slice(0, text.length - tableExports.length) + `\nreturn { ${tableNames} };`
+}
+
+// An engine module's text, its imports bound to the scopes before it and its
 // exports returned at its end.
 function linked(text, name, scopes) {
   const exports = []

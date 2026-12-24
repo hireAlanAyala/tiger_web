@@ -2060,8 +2060,8 @@ fn table_write_of(project: *Project) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .{};
     const writer = out.writer(arena);
     try writer.writeAll(table_header);
-    try writer.print("export const development = {}\n", .{project.input.development});
-    try writer.writeAll("export const routes = {\n");
+    try writer.print("const development = {}\n", .{project.input.development});
+    try writer.writeAll("const routes = {\n");
     for (project.input.operations) |operation| {
         try writer.print("  {s}: {{\"method\":", .{operation.name});
         try std.json.stringify(operation.method, .{}, writer);
@@ -2071,7 +2071,7 @@ fn table_write_of(project: *Project) ![]const u8 {
         try std.json.stringify(operation.params, .{}, writer);
         try writer.print(",\"live\":{},\"read\":{}}},\n", .{ operation.live, operation.read });
     }
-    try writer.writeAll("}\nexport const codes = {\n");
+    try writer.writeAll("}\nconst codes = {\n");
     for (project.codes.keys(), project.codes.values()) |code, entry| {
         try place_write(project, writer, entry.file, entry.offset);
         try writer.writeAll("  ");
@@ -2083,11 +2083,11 @@ fn table_write_of(project: *Project) ![]const u8 {
         }
         try writer.print(" }}) {{\n{s}\n}},\n", .{code});
     }
-    try writer.writeAll("}\nexport const handlers = {\n");
+    try writer.writeAll("}\nconst handlers = {\n");
     try entries_write(project, writer, &project.handlers, false);
-    try writer.writeAll("}\nexport const texts = {\n");
+    try writer.writeAll("}\nconst texts = {\n");
     try entries_write(project, writer, &project.texts, false);
-    try writer.writeAll("}\nexport const attrs = {\n");
+    try writer.writeAll("}\nconst attrs = {\n");
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
         try writer.print(
@@ -2095,9 +2095,13 @@ fn table_write_of(project: *Project) ![]const u8 {
             .{ entry.id, entry.name_json, entry.parts_json },
         );
     }
-    try writer.writeAll("}\nexport const scripts = {\n");
+    try writer.writeAll("}\nconst scripts = {\n");
     try entries_write(project, writer, &project.scripts, true);
     try writer.writeAll("}\n");
+    // The table's one line of module syntax, its last, the same for
+    // every project: the joiner takes it off by its length and reads
+    // nothing of the table (`client_engine.table_exports`).
+    try writer.writeAll(client_engine.table_exports);
     return out.items;
 }
 

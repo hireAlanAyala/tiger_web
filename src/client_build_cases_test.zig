@@ -235,7 +235,7 @@ fn built(files: []const File, operations: []const client_build.Operation) !*Test
 /// The entries of the table's `name` section (`handlers`, `texts`,
 /// `attrs`, `scripts`), from its opening line to its closing brace.
 fn table_section(table: []const u8, comptime name: []const u8) []const u8 {
-    const open = "export const " ++ name ++ " = {";
+    const open = "\nconst " ++ name ++ " = {";
     const start = std.mem.indexOf(u8, table, open).? + open.len;
     const end = std.mem.indexOfPos(u8, table, start, "\n}\n").?;
     assert(start <= end);

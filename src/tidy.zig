@@ -289,6 +289,7 @@ fn tidy_file(
         tidy_type_functions(file, errors);
         tidy_benchmark_discipline(file, errors);
         tidy_framework_imports(file, errors);
+        tidy_process_exit(file, errors);
 
         var tree = try std.zig.Ast.parse(gpa, file.text, .zig);
         defer tree.deinit(gpa);
@@ -502,6 +503,67 @@ fn tidy_framework_imports(file: SourceFile, errors: *Errors) void {
         } else false;
         if (!excepted) errors.add_framework_import(file, found, import_path);
     }
+}
+
+/// Tiger-web addition (no TB analog): only a program's entry file ends
+/// the process. Code below an entry is also called in-process by a
+/// program that has more to do: the scanner by `tiger-web dev`, which
+/// holds a server and a sidecar that an exit in the scanner left
+/// running with nobody to stop them. Below an entry a refusal is a
+/// returned error. The entry files are named, each with what it is.
+fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
+    const entry_files = [_][]const u8{
+        // The programs: each file holds a `main` and nothing another
+        // program calls after it has started children.
+        "cli.zig",
+        "src/main.zig",
+        "src/replay.zig",
+        "src/zig_sidecar.zig",
+        "src/fuzz_tests.zig",
+        "src/source_archive.zig",
+        "src/scripts/cfo.zig",
+        "src/scripts/perf.zig",
+        // cp of TigerBeetle's: `fatal` while a program reads its
+        // arguments, a child after `fork`, and a re-exec that failed.
+        "src/framework/stdx/flags.zig",
+        "src/framework/stdx/unshare.zig",
+        "src/framework/multiversion.zig",
+    };
+    for (entry_files) |entry| {
+        if (std.mem.eql(u8, file.path, entry)) return;
+    }
+    // This file's own test writes one.
+    if (std.mem.eql(u8, file.path, "src/tidy.zig")) return;
+    const banned = "process.exit(";
+    if (std.mem.indexOf(u8, file.text, banned)) |offset| {
+        errors.add_banned(file, offset, banned, "a returned error");
+    }
+}
+
+test tidy_process_exit {
+    try check_tidy_file(
+        \\src/annotation_scanner.zig
+    ,
+        \\pub fn refuse() void {
+        \\    std.process.exit(1);
+        \\}
+    ,
+        snap(@src(),
+            \\src/annotation_scanner.zig:2: error: process.exit( is banned, use a returned error
+            \\
+        ),
+    );
+    try check_tidy_file(
+        \\cli.zig
+    ,
+        \\pub fn refuse() void {
+        \\    std.process.exit(1);
+        \\}
+    ,
+        snap(@src(),
+            \\
+        ),
+    );
 }
 
 test tidy_framework_imports {

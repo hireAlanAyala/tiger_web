@@ -4,8 +4,8 @@
 // pages, and the form page's entries (ids 10 and up) written to the shape
 // that build gives; it is the fixture until the build generates it from
 // pages/ itself. bundle.js joins it with the engine.
-export const development = true
-export const routes = {
+const development = true
+const routes = {
   get_board: {"method":"GET","path":"/board","params":[],"live":true,"read":true},
   board_add: {"method":"POST","path":"/board/add","params":[],"live":false,"read":false},
   fail: {"method":"POST","path":"/fail","params":[],"live":false,"read":false},
@@ -25,7 +25,7 @@ export const routes = {
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
 }
-export const codes = {
+const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
 window.__liveRuns = (window.__liveRuns || []).concat([v])
 },
@@ -45,7 +45,7 @@ window.__searchJs = (window.__searchJs || []).concat([q])
 kissly.operation.get_inventory(null, { filter: next })
 },
 }
-export const handlers = {
+const handlers = {
   0: function ($ks, $kf, operation, event) {
 $ks.draft = this.value
 },
@@ -59,7 +59,7 @@ $kf.save()
 $ks.body = this.value
 },
 }
-export const texts = {
+const texts = {
   0: function ($ks, $kf) { return ($ks.draft) },
   1: function ($ks, $kf) { return ($ks.note) },
   2: function ($ks, $kf) { return ($ks.tick) },
@@ -72,14 +72,14 @@ export const texts = {
   13: function ($ks, $kf) { return ($ks.sending || $ks.body.length === 0) },
   14: function ($ks, $kf) { return ($ks.noteId) },
 }
-export const attrs = {
+const attrs = {
   0: {"n":"value","p":[0]},
   1: {"n":"value","p":[4]},
   10: {"n":"_content","p":[12]},
   11: {"n":"disabled","p":[13]},
   12: {"n":"href","p":["/n/",14,"/view"]},
 }
-export const scripts = {
+const scripts = {
   "note,draft\n\n": function ($ks, $kf, operation) {
 
 return {  }
@@ -104,3 +104,4 @@ return {  }
 return { left, save }
 },
 }
+export { development, routes, codes, handlers, texts, attrs, scripts }

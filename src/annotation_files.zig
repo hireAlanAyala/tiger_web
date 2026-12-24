@@ -37,6 +37,7 @@ const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const annotation_client = @import("annotation_client.zig");
 const client_assets = @import("client_assets.zig");
+const client_engine_check = @import("client_engine_check.zig");
 const diagnostic = @import("build_diagnostic.zig");
 const files = @import("framework/files.zig");
 
@@ -135,6 +136,37 @@ pub fn assets_report(
             .{ .annotation = null, .name = refusal.name },
         ));
     }
+}
+
+/// The engine's file parsed as a browser parses it, the bytes that are
+/// served (`client_engine_check.zig`); a file that is refused is said
+/// against the file itself, which joins the scan's files for the
+/// report. Not run for a build that is already refused: its file is of
+/// pieces the build has said are wrong.
+pub fn engine_report(
+    arena: std.mem.Allocator,
+    diagnostics: *diagnostic.List,
+    scan_files: *std.ArrayList(diagnostic.File),
+    client: annotation_client.Result,
+) !void {
+    const engine = client.output.engine orelse return;
+    if (diagnostics.errors_total > 0) return;
+    const refusal = switch (try client_engine_check.check(arena, engine)) {
+        .parsed => return,
+        .refused => |refusal| refusal,
+    };
+    const span = client_engine_check.span_of(engine, refusal);
+    const index: u16 = @intCast(scan_files.items.len);
+    try scan_files.append(.{
+        .path = try std.fmt.allocPrint(arena, "tigerweb/{s}", .{engine_file_name}),
+        .content = engine,
+    });
+    diagnostics.add(diagnostic.make(
+        .engine_file_refused,
+        index,
+        .{ .start = span.start, .end = span.end },
+        .{ .annotation = null, .name = refusal.message },
+    ));
 }
 
 /// A file the server is to serve.

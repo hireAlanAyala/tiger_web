@@ -114,7 +114,7 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
         "tigerweb/project.generated.js",
         1 << 20,
     );
-    try std.testing.expect(std.mem.indexOf(u8, client, "export const development = true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, client, "\nconst development = true\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, client, "$kf.more()") != null);
 
     const show_counter = try project_tests.registry_value(shell, project, "show_counter");
@@ -164,6 +164,31 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
     }
 }
 
+/// A page whose handler tree-sitter reads as code and a browser refuses.
+const unparsed_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\
+    \\// [route] .show_unparsed
+    \\// match GET /unparsed
+    \\export function route(_req: RouteRequest): RouteResult | null {
+    \\  return { id: "0".repeat(32), data: {} };
+    \\}
+    \\
+    \\// [prefetch] .show_unparsed
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .show_unparsed
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .show_unparsed
+    \\export function render(_ctx: RenderContext): string {
+    \\  return `<html><head></head><body><button onclick="/x/a.txt">x</button></body></html>`;
+    \\}
+    \\
+;
+
 const tally_source =
     \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
@@ -200,6 +225,8 @@ const tally_source =
     \\}</script>
     \\<p id="last">Nothing added yet.</p>
     \\<button id="add" onclick="add('pear')">Add ({{total}} so far, {{state}})</button>
+    \\<button id="quiet" onclick="/*
+    \\export const evil = 1 */ void 0">Quiet</button>
     \\</body></html>`;
     \\}
     \\
@@ -316,6 +343,19 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
         try shell.pushd(project);
         defer shell.popd();
 
+        // Code the build's reader takes and a browser does not (a
+        // regular expression with flags it has not): the file that
+        // would be served is parsed, whole, and the build stops there.
+        try dir.writeFile(.{ .sub_path = "src/unparsed.ts", .data = unparsed_source });
+        const refused = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.testing.expect(refused.term == .Exited);
+        try std.testing.expectEqual(@as(u8, 1), refused.term.Exited);
+        try expect_holds(refused.stderr, "error[engine_file_refused]");
+        try expect_holds(refused.stderr, "--> tigerweb/kissly.generated.js:");
+        try expect_holds(refused.stderr, "Invalid regular expression flags");
+        try expect_holds(refused.stderr, "/x/a.txt");
+        try dir.deleteFile("src/unparsed.ts");
+
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
         try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
@@ -331,6 +371,15 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
     });
     const bundled = try dir.readFileAlloc(arena, "bundled.js", 1 << 20);
     try std.testing.expect(std.mem.eql(u8, engine, bundled));
+    // A handler's comment holds a line of module syntax: it is in the
+    // file as written, and the table's scope returns the table's names
+    // and nothing a project wrote.
+    try expect_holds(engine, "/*\nexport const evil = 1 */ void 0");
+    try expect_holds(
+        engine,
+        "\nreturn { development, routes, codes, handlers, texts, attrs, scripts };\n})();\n",
+    );
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, engine, "evil"));
 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(engine, &hash, .{});

@@ -29,6 +29,19 @@ const address_why = "the build gives each file of `assets/` an address that hold
     "digest of its bytes, which a browser keeps for good, and rewrites the plain path to it";
 
 pub const texts = .{
+    // Not a project's file but the other file the server serves: the
+    // engine's, checked whole before it is served
+    // (`client_engine_check.zig`).
+    .engine_file_refused = error_text(
+        "the browser's file does not parse",
+        "a browser stops here: {name}",
+        "every page of the project loads one file, the engine and the project's handlers, " ++
+            "bindings and scripts in it, and a browser that cannot parse it runs none of it; " ++
+            "the build parses the file as it is served, whole, before it serves it",
+        "the line shown is the build's copy of code a page wrote, and the comment above " ++
+            "it in `tigerweb/kissly.generated.js` names the handler file, line and column " ++
+            "it came from: correct the code there",
+    ),
     .asset_not_found = error_text(
         "a path under /assets/ that names no file",
         "`{name}` is not a file of `assets/`",
