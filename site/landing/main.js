@@ -29,7 +29,7 @@ function cssSection(rootId, cls) {
   });
 })();
 
-// Replay is driven by timers, and its operations can be clicked.
+// Replay is driven by timers, and its actions can be clicked.
 const replay = (() => {
   const root = document.getElementById('kissly-replay-inspectable');
   const blocks = Array.from(root.querySelectorAll('.ri-block'));
@@ -52,7 +52,7 @@ const replay = (() => {
     timers.forEach(clearTimeout); timers = [];
     blocks.forEach(e => { e.classList.remove('ri-waiting'); e.disabled = false; });
   }
-  // Clicking an operation stops the loop here, so it stays on what was picked.
+  // Clicking an action stops the loop here, so it stays on what was picked.
   const self = {
     held: false,
     start() {

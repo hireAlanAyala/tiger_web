@@ -52,15 +52,15 @@
   <section class="ri-section">
     <h2>Replay</h2>
     <p>Play any bug back exactly.</p>
-    <div class="ri-animation" aria-label="Replay any recorded operation, including operations before the failure.">
-      <div class="ri-events" role="group" aria-label="Recorded operations">
-        <button type="button" class="ri-block" data-index="0" aria-label="Inspect operation 1" aria-pressed="false"><i></i><i></i><i></i></button>
-        <button type="button" class="ri-block" data-index="1" aria-label="Inspect operation 2" aria-pressed="false"><i></i><i></i><i></i></button>
-        <button type="button" class="ri-block" data-index="2" aria-label="Inspect operation 3" aria-pressed="false"><i></i><i></i><i></i></button>
-        <button type="button" class="ri-block ri-failed" data-index="3" aria-label="Inspect failed operation" aria-pressed="true"><i></i><i></i><i></i><b>×</b></button>
-        <button type="button" class="ri-block" data-index="4" aria-label="Inspect operation 5" aria-pressed="false"><i></i><i></i><i></i></button>
-        <button type="button" class="ri-block" data-index="5" aria-label="Inspect operation 6" aria-pressed="false"><i></i><i></i><i></i></button>
-        <button type="button" class="ri-block" data-index="6" aria-label="Inspect operation 7" aria-pressed="false"><i></i><i></i><i></i></button>
+    <div class="ri-animation" aria-label="Replay any recorded action, including actions before the failure.">
+      <div class="ri-events" role="group" aria-label="Recorded actions">
+        <button type="button" class="ri-block" data-index="0" aria-label="Inspect action 1" aria-pressed="false"><i></i><i></i><i></i></button>
+        <button type="button" class="ri-block" data-index="1" aria-label="Inspect action 2" aria-pressed="false"><i></i><i></i><i></i></button>
+        <button type="button" class="ri-block" data-index="2" aria-label="Inspect action 3" aria-pressed="false"><i></i><i></i><i></i></button>
+        <button type="button" class="ri-block ri-failed" data-index="3" aria-label="Inspect failed action" aria-pressed="true"><i></i><i></i><i></i><b>×</b></button>
+        <button type="button" class="ri-block" data-index="4" aria-label="Inspect action 5" aria-pressed="false"><i></i><i></i><i></i></button>
+        <button type="button" class="ri-block" data-index="5" aria-label="Inspect action 6" aria-pressed="false"><i></i><i></i><i></i></button>
+        <button type="button" class="ri-block" data-index="6" aria-label="Inspect action 7" aria-pressed="false"><i></i><i></i><i></i></button>
       </div>
       <div class="ri-track" aria-hidden="true"><div id="ri-cursor"></div></div>
       <div class="ri-detail" id="ri-detail">
@@ -111,7 +111,7 @@
     </div>
   </section>
 </div></article>
-<article class="feature-cell" id="feature-fuzzing"><div id="kissly-fuzzing" class="extra-feature"><section><h2>Fuzzing</h2><p>Finds the issues you didn't think of.</p><div class="extra-visual fuzz-flow" role="img" aria-label="Different input values are tried against an operation, and one exposes a failure."><div class="fuzz-inputs"><span>42</span><span>0</span><span>""</span><span>-1</span></div><div class="fuzz-arrow" aria-hidden="true">→</div><div class="fuzz-op">Operation</div><div class="fuzz-arrow" aria-hidden="true">→</div><div class="fuzz-result"><span>×</span><small>Failure found</small></div></div></section></div></article>
+<article class="feature-cell" id="feature-fuzzing"><div id="kissly-fuzzing" class="extra-feature"><section><h2>Fuzzing</h2><p>Finds the issues you didn't think of.</p><div class="extra-visual fuzz-flow" role="img" aria-label="Different input values are tried against an action, and one exposes a failure."><div class="fuzz-inputs"><span>42</span><span>0</span><span>""</span><span>-1</span></div><div class="fuzz-arrow" aria-hidden="true">→</div><div class="fuzz-op">Action</div><div class="fuzz-arrow" aria-hidden="true">→</div><div class="fuzz-result"><span>×</span><small>Failure found</small></div></div></section></div></article>
 <article class="feature-cell" id="feature-patrol"><div id="kissly-patrol-orchestrated">
   <section class="po-section">
     <h2>Patrol</h2>

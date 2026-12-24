@@ -1,6 +1,6 @@
 # Testing
 
-Every phase is a pure function, so testing an operation is just calling it. No database to set up, no server to start, no mocks.
+Every phase is a pure function, so testing an action is just calling it. No database to set up, no server to start, no mocks.
 
 ```rust
 #[kissly::test]
@@ -23,7 +23,7 @@ Every failure Kissly records can be kept as a test. `kissly replay tests/` plays
 
 Kissly can also test your app on its own:
 
-- **Fuzzing:** random but valid inputs for every operation, to find the cases you didn't think of.
+- **Fuzzing:** random but valid inputs for every action, to find the cases you didn't think of.
 - **Simulation:** days of traffic run in minutes, with crashes, slow disks and dropped connections mixed in on purpose.
 - **Workloads:** you describe how your users behave, like signing up and adding todos, and simulation plays it out at scale.
 - **Seeds:** every simulated run comes from one number, so anything it finds plays back exactly.

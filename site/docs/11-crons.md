@@ -1,6 +1,6 @@
 # Crons
 
-A cron is an operation that runs on a schedule instead of on a request:
+A cron is an action that runs on a schedule instead of on a request:
 
 ```rust
 // [cron] .clear_done_todos
@@ -20,4 +20,4 @@ pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
 }
 ```
 
-It has a prefetch and a handle like any other operation, so it's pure, recorded and testable too. `// every` sets how often it runs, from once a second to once a day.
+It has a prefetch and a handle like any other action, so it's pure, recorded and testable too. `// every` sets how often it runs, from once a second to once a day.
