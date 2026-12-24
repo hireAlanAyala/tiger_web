@@ -734,6 +734,20 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         on_close_fn: ?*const fn (*anyopaque, u8, Connection.CloseReason) void,
         context: *anyopaque,
 
+        /// The connections the kernel holds at the socket until they are
+        /// accepted, once a tick and only into a closed slot
+        /// (`tick_accept`). A sidecar's connect is non-blocking: past
+        /// them it fails at once (EAGAIN), and the SDK exits on it
+        /// (`controlConnect`), a process lost before it paired and
+        /// started again by its supervisor. Each slot's process may
+        /// connect while the server is held up or its slots are full,
+        /// and a process killed before its connection was accepted
+        /// leaves that connection queued beside its replacement's: two
+        /// a slot. At a backlog of 1, of the processes a server starts
+        /// at once (a request process and four workers), each past the
+        /// second to connect between two accepts was lost.
+        const listen_backlog: u31 = 2 * @as(u31, connections_max);
+
         /// Pool sizing: per connection 1 recv buffer + send_queue_max
         /// send entries. Plus 1 shared burst for send_frame allocations.
         const messages_max: u32 = connections_max * (1 + options.send_queue_max) + 1;
@@ -815,7 +829,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
         fn listen(self: *MessageBus, path: []const u8) !void {
             assert(self.listen_fd == -1);
             for (&self.connections) |*conn| assert(conn.state == .closed);
-            self.listen_fd = self.io.open_unix_listener(path) catch |err| {
+            self.listen_fd = self.io.open_unix_listener(path, listen_backlog) catch |err| {
                 log.err("sidecar socket {s}: {}", .{ path, err });
                 return err;
             };

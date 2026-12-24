@@ -125,14 +125,15 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
 
     // An edit is rewritten again.
     try project_tests.handler_edit(shell, dir, "src/counter.ts", "Clicked ", "Pressed ");
-    try dev.wait_until_log_count("[shm] polling started", 2);
-    std.time.sleep(project_tests.sidecar_settle_ms * std.time.ns_per_ms);
-    const edited = try dev.request(.GET, "/counter", null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        edited.body,
+    // Until the new process answers: before the server has its READY a
+    // request is answered with the failure page, no CALL sent and no
+    // record made, and the old process is gone, so the newest record of
+    // the page is the new code's.
+    try dev.wait_until_body(
+        .GET,
+        "/counter",
         "<button data-k-h-click=\"0\">Pressed <!--k:0-->0<!--/k--> times</button>",
-    ) != null);
+    );
     const edited_record = try project_tests.record_newest(
         shell,
         project,

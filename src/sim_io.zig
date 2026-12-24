@@ -211,7 +211,8 @@ pub const SimIO = struct {
     /// returns a synthetic fd from the same allocator as client fds.
     /// The accept completion matches clients by this fd via
     /// target_listen_fd.
-    pub fn open_unix_listener(self: *SimIO, _: []const u8) !fd_t {
+    pub fn open_unix_listener(self: *SimIO, _: []const u8, backlog: u31) !fd_t {
+        assert(backlog > 0);
         const fd = self.next_fd;
         self.next_fd += 1;
         return fd;
