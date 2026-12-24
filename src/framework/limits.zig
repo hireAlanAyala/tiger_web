@@ -127,8 +127,8 @@ pub const met = [_]Limit{
             "it is refused whole.",
     }),
     of(.requests, protocol, "operation_name_max", .bytes, .{
-        .what = "An operation's name",
-        .why = "The build refuses a longer one, and a worker's failure operation is sized to " ++
+        .what = "An action's name",
+        .why = "The build refuses a longer one, and a worker's failure action is sized to " ++
             "carry the longest.",
     }),
 
@@ -231,8 +231,8 @@ pub const met = [_]Limit{
         .why = "A handle whose dispatches do not fit is refused, nothing applied.",
     }),
     of(.workers, protocol, "submitted_dispatches_max", .count, .{
-        .what = "Workers dispatched by the operation a worker names, or by its failure " ++
-            "operation",
+        .what = "Workers dispatched by the action a worker names, or by its failure " ++
+            "action",
         .why = "It takes the worker's place, so it never waits for room; more is a " ++
             "request's or a cron's to dispatch.",
     }),
@@ -246,11 +246,11 @@ pub const met = [_]Limit{
             "answer.",
     }),
     of(.workers, protocol, "worker_result_max", .bytes, .{
-        .what = "The data a worker gives the operation it names",
-        .why = "It arrives as that operation's body, so the project's `body_max` must hold it.",
+        .what = "The data a worker gives the action it names",
+        .why = "It arrives as that action's body, so the project's `body_max` must hold it.",
     }),
     of(.workers, protocol, "worker_failure_body_max", .bytes, .{
-        .what = "The body of a worker's failure operation",
+        .what = "The body of a worker's failure action",
         .why = "The framework makes room for it whatever the project's `body_max`, so no " ++
             "setting changes for it.",
     }),
@@ -272,21 +272,21 @@ pub const met = [_]Limit{
         .why = "The patience the server has for any answer from handler code, one number.",
     }),
     of(.workers, protocol, "in_flight_workers_max", .count, .{
-        .what = "Dispatches held at once: waiting, running, or waiting for the operation of " ++
+        .what = "Dispatches held at once: waiting, running, or waiting for the action of " ++
             "their end",
         .why = "A request's or a cron's handle whose dispatches do not fit is refused, " ++
             "nothing applied.",
     }),
     of(.workers, constants, "held_max", .count, .{
-        .what = "Dispatches held past those in flight: their failure operation was refused, " ++
+        .what = "Dispatches held past those in flight: their failure action was refused, " ++
             "or lost twice, and they wait for new handler code or a restart",
-        .why = "One worker's broken failure operation cannot take the places every other " ++
+        .why = "One worker's broken failure action cannot take the places every other " ++
             "worker needs; past these, held dispatches take places of those in flight.",
     }),
     of(.workers, constants, "submitted_lost_max", .count, .{
-        .what = "Times an operation submitted for a dispatch may be lost (its process closed, " ++
+        .what = "Times an action submitted for a dispatch may be lost (its process closed, " ++
             "its time ran out) before the loss is taken for its own doing",
-        .why = "One loss can be an accident of a process many operations share; a second for " ++
+        .why = "One loss can be an accident of a process many actions share; a second for " ++
             "the same dispatch is not.",
     }),
     of(.workers, constants, "worker_processes_default", .count, .{

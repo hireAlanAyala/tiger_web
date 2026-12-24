@@ -154,7 +154,7 @@ export interface ManifestAnnotation {
   /** Worker only: the operation the framework submits when a run of it
    *  fails, its `// failed` directive's. */
   failed?: string;
-  /** Worker only: the operations its body names, `operation.<name>(`,
+  /** Worker only: the operations its body names, `action.<name>(`,
    *  in the order it first names them. */
   operations?: string[];
   /** Prefetch only: the queries the server runs itself (one round trip). */
@@ -211,7 +211,7 @@ function projectPathIs(file: unknown): boolean {
  *  `__proto__` in an object literal is no key. */
 function operationNameRefuse(source: string, operation: string): void {
   if (operation === "__proto__") {
-    throw new Error(`${source}: an operation cannot be named \`__proto__\` in a ` +
+    throw new Error(`${source}: an action cannot be named \`__proto__\` in a ` +
       "TypeScript project");
   }
 }
@@ -235,7 +235,7 @@ export function manifestAnnotationsCheck(
       throw new Error(`manifest: ${where}: \`${ann.phase}\` is not a phase`);
     }
     if (typeof ann.operation !== "string" || !operationPattern.test(ann.operation)) {
-      throw new Error(`manifest: ${where}: the operation is not a name of lower-case letters, ` +
+      throw new Error(`manifest: ${where}: the action is not a name of lower-case letters, ` +
         "digits and underscores");
     }
     operationNameRefuse("manifest.json", ann.operation);
@@ -298,7 +298,7 @@ function workerDirectivesCheck(ann: ManifestAnnotation, where: string): void {
   for (const name of ann.operations) {
     if (typeof name !== "string" || !operationPattern.test(name)) {
       throw new Error(`manifest: ${where}: \`${name}\` in its operations is not an ` +
-        "operation's name");
+        "action's name");
     }
     operationNameRefuse("manifest.json", name);
     if (named.has(name)) throw new Error(`manifest: ${where} names .${name} twice`);
@@ -321,11 +321,11 @@ function workerTargetsCheck(
     if (ann.phase !== "worker") continue;
     const targets = [ann.failed as string, ...(ann.operations as string[])];
     targets.forEach((name, i) => {
-      const says = i === 0 ? `says \`// failed .${name}\`` : `calls operation.${name}`;
+      const says = i === 0 ? `says \`// failed .${name}\`` : `calls action.${name}`;
       const where = `manifest.json: [worker] .${ann.operation} ${says}`;
       const target = byName.get(name);
       if (target === undefined) {
-        throw new Error(`${where}, and .${name} is no operation of the sidecar's`);
+        throw new Error(`${where}, and .${name} is no action of the sidecar's`);
       }
       if (target.kind === "worker" || target.kind === "cron") {
         throw new Error(`${where}, and .${name} is a ${target.kind}`);

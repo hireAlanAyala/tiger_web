@@ -1,5 +1,5 @@
 // A note's form, the shape client-light-state.md opens with: a signals
-// script with functions, a native form whose submit calls an operation, a
+// script with functions, a native form whose submit calls an action, a
 // textarea that mirrors a signal, a true-or-false attribute and an
 // attribute of text and an expression; the write's render answers with
 // signals alone.

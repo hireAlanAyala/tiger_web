@@ -1,6 +1,6 @@
 # Crons: work on a schedule
 
-A cron is an operation the server runs on its own, every so often,
+A cron is an action the server runs on its own, every so often,
 instead of for a request. It reads with a `prefetch`, writes with a
 `handle`, and may dispatch workers; its writes are saved and logged
 like any request's. It has no route and no render: nobody asked for it,
@@ -42,7 +42,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   one second to 24 hours. Nothing else goes between them, or under
   `// every` before the next annotation or code: a comment there is
   refused (write it above `// [cron]`).
-- The `[prefetch]` and `[handle]` of the operation, in the same file,
+- The `[prefetch]` and `[handle]` of the action, in the same file,
   each with its function under it: a cron's `[handle]` is what the cron
   does, so it cannot be skipped as a request's can.
   A cron has no `[route]`, no `[render]`, and is not a `[worker]`.
@@ -68,7 +68,7 @@ db.queryAll("SELECT id FROM orders WHERE created_at < ?1", ctx.now - 86_400_000)
 db.queryAll("SELECT id FROM orders WHERE created_at < ?1 - 86400000", ctx.now)
 ```
 
-The prefetch's `ctx` has the operation, an id of zeros, empty `data`
+The prefetch's `ctx` has the action, an id of zeros, empty `data`
 and `now`. The handle's `ctx` is the same, with `prefetched`. `now` is the run's time
 in milliseconds, the same in both.
 

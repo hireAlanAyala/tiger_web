@@ -1,8 +1,8 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
-// The products, or with `?q=` those whose name holds it: one operation,
-// as one method and path is one operation.
+// The products, or with `?q=` those whose name holds it: one action,
+// as one method and path is one action.
 
 // [route] .list_products
 // match GET /products

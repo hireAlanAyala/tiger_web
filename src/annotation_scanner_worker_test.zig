@@ -37,7 +37,7 @@ const worker_targets = body_checks.worker_targets;
 
 // --- The `// failed .operation` directive ---
 
-test "failed directive: one operation's name, with its dot" {
+test "failed directive: one action's name, with its dot" {
     const accepted = [_]struct { line: []const u8, operation: []const u8 }{
         .{ .line = "// failed .payment_failed", .operation = "payment_failed" },
         .{ .line = "  //   failed   .a  ", .operation = "a" },
@@ -295,23 +295,23 @@ fn test_operation_uses(
     try build_diagnostic.expect_errors(walked.files, &diagnostics, expected);
 }
 
-test "operation uses: called in a worker's body, imported, a field of something else" {
+test "action uses: called in a worker's body, imported, a field of something else" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
 
     try test_operation_uses(arena,
-        \\import { operation, type WorkerContext } from "tigerweb-node";
+        \\import { action, type WorkerContext } from "tigerweb-node";
         \\
         \\// [worker] .charge
         \\// timeout 30s
         \\// failed .charge_failed
         \\export async function charge(ctx: WorkerContext) {
-        \\  // operation.refunded(ctx.id, {}) once refunds exist
-        \\  const note = "operation.refunded(ctx.id)";
+        \\  // action.refunded(ctx.id, {}) once refunds exist
+        \\  const note = "action.refunded(ctx.id)";
         \\  if (ctx.data.kind === ctx.operation) return;
-        \\  operation.charged (ctx.id, { amount: 5 });
+        \\  action.charged (ctx.id, { amount: 5 });
         \\}
         \\
         \\// [handle] .create
@@ -321,10 +321,10 @@ test "operation uses: called in a worker's body, imported, a field of something 
     , "src/charge.ts", &.{});
 
     // A Zig file is not read: workers are written in TypeScript.
-    try test_operation_uses(arena, "const operation = 1;\n", "src/charge.zig", &.{});
+    try test_operation_uses(arena, "const action = 1;\n", "src/charge.zig", &.{});
 }
 
-test "operation uses: outside a worker's body, renamed, passed on, indexed, in a template" {
+test "action uses: outside a worker's body, renamed, passed on, indexed, in a template" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
@@ -333,64 +333,64 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
     // Each at the word `operation`, under the annotation whose function
     // holds it, if any.
     try test_operation_uses(arena,
-        \\import { operation } from "tigerweb-node";
+        \\import { action } from "tigerweb-node";
         \\
         \\// [handle] .create
         \\export function handle(ctx, db) {
         \\  db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id);
-        \\  operation.charged(ctx.id, {});
+        \\  action.charged(ctx.id, {});
         \\  return "ok";
         \\}
         \\
         \\function submit(id) {
-        \\  operation.charged(id, {});
+        \\  action.charged(id, {});
         \\}
         \\
-        \\const operation_later = (operation) => operation;
+        \\const operation_later = (action) => action;
     , "src/a.ts", &.{
         .{
-            .kind = .operation_used_outside_worker,
+            .kind = .action_used_outside_worker,
             .path = "src/a.ts",
             .line = 6,
             .column = 3,
             .operation = "create",
         },
-        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 11, .column = 3 },
+        .{ .kind = .action_used_outside_worker, .path = "src/a.ts", .line = 11, .column = 3 },
         // A parameter of that name, and the name read: the name is taken
         // in these files.
-        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 26 },
-        .{ .kind = .operation_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 40 },
+        .{ .kind = .action_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 26 },
+        .{ .kind = .action_used_outside_worker, .path = "src/a.ts", .line = 14, .column = 37 },
     });
 
     // The template at its backtick.
     try test_operation_uses(arena,
-        \\import { operation as submit } from "tigerweb-node";
+        \\import { action as submit } from "tigerweb-node";
         \\// [worker] .charge
         \\// timeout 30s
         \\// failed .charge_failed
         \\export async function charge(ctx) {
-        \\  operation["charged"](ctx.id, {});
-        \\  const named = operation;
-        \\  await log(`sent ${operation.charged(ctx.id, {})}`);
+        \\  action["charged"](ctx.id, {});
+        \\  const named = action;
+        \\  await log(`sent ${action.charged(ctx.id, {})}`);
         \\}
     , "src/b.ts", &.{
-        .{ .kind = .operation_not_called, .path = "src/b.ts", .line = 1, .column = 10 },
+        .{ .kind = .action_not_called, .path = "src/b.ts", .line = 1, .column = 10 },
         .{
-            .kind = .operation_indexed,
+            .kind = .action_indexed,
             .path = "src/b.ts",
             .line = 6,
             .column = 3,
             .operation = "charge",
         },
         .{
-            .kind = .operation_not_called,
+            .kind = .action_not_called,
             .path = "src/b.ts",
             .line = 7,
             .column = 17,
             .operation = "charge",
         },
         .{
-            .kind = .operation_call_in_template,
+            .kind = .action_call_in_template,
             .path = "src/b.ts",
             .line = 8,
             .column = 13,
@@ -399,7 +399,7 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
     });
 }
 
-test "operation uses: a template's text may name a call, the code of its holes may not" {
+test "action uses: a template's text may name a call, the code of its holes may not" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
@@ -410,14 +410,14 @@ test "operation uses: a template's text may name a call, the code of its holes m
     try test_operation_uses(arena,
         \\// [handle] .create
         \\export function handle(ctx, db) {
-        \\  const note = `call operation.create_item({}) from the page`;
+        \\  const note = `call action.create_item({}) from the page`;
         \\  return "ok";
         \\}
         \\
         \\// [render] .create
         \\export function render(ctx) {
-        \\  return `<button onclick="operation.create_item({ name: 'x' })">Add</button>
-        \\<p>${ctx.count} of ${"operation.create_item(1)"} // operation.x(1)</p>
+        \\  return `<button onclick="action.create_item({ name: 'x' })">Add</button>
+        \\<p>${ctx.count} of ${"action.create_item(1)"} // action.x(1)</p>
         \\<p>${ctx.items.map((item) => `<i>${item.operation.name(1)} ${`}`}</i>`)}</p>`;
         \\}
     , "src/a.ts", &.{});
@@ -428,21 +428,21 @@ test "operation uses: a template's text may name a call, the code of its holes m
     try test_operation_uses(arena,
         \\// [handle] .create
         \\export function handle(ctx, db) {
-        \\  const note = `made ${operation.create_item(ctx.id, {})}`;
+        \\  const note = `made ${action.create_item(ctx.id, {})}`;
         \\  return "ok";
         \\}
         \\
         \\// [render] .create
         \\export function render(ctx) {
-        \\  return `<p onclick="operation.create_item({})">${
-        \\    ctx.items.map((item) => `<i>${ operation.create_item(item.id, {}) }</i>`)
+        \\  return `<p onclick="action.create_item({})">${
+        \\    ctx.items.map((item) => `<i>${ action.create_item(item.id, {}) }</i>`)
         \\  }</p>`;
         \\}
         \\
-        \\const label = (id) => `${"}"}${/* } */ operation.create_item(id, {})}`;
+        \\const label = (id) => `${"}"}${/* } */ action.create_item(id, {})}`;
     , "src/a.ts", &.{
         .{
-            .kind = .operation_call_in_template,
+            .kind = .action_call_in_template,
             .path = "src/a.ts",
             .line = 3,
             .column = 16,
@@ -451,28 +451,53 @@ test "operation uses: a template's text may name a call, the code of its holes m
         // The reader goes into a hole that holds a template: the call
         // is found as code.
         .{
-            .kind = .operation_used_outside_worker,
+            .kind = .action_used_outside_worker,
             .path = "src/a.ts",
             .line = 10,
             .column = 36,
             .operation = "create",
         },
-        .{ .kind = .operation_call_in_template, .path = "src/a.ts", .line = 14, .column = 23 },
+        .{ .kind = .action_call_in_template, .path = "src/a.ts", .line = 14, .column = 23 },
     });
 }
 
-test "operation uses: another module's name, renamed or not, is refused" {
+test "action uses: another module's name, renamed or not, is refused" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
 
     try test_operation_uses(arena,
-        \\import { operation } from "./operations.ts";
-        \\import { submit as operation } from "./operations.ts";
+        \\import { action } from "./operations.ts";
+        \\import { submit as action } from "./operations.ts";
     , "src/c.ts", &.{
         .{ .kind = .name_imported_from_other_module, .path = "src/c.ts", .line = 1, .column = 10 },
         .{ .kind = .name_imported_from_other_module, .path = "src/c.ts", .line = 2, .column = 20 },
+    });
+}
+
+test "action uses: the SDK's old name `operation`, imported from it, is refused with the new" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    try test_operation_uses(arena,
+        \\import { operation, type WorkerContext } from "tigerweb-node";
+        \\import { operation as submit } from "tigerweb-node";
+        \\import { operation as mine } from "./operations.ts";
+        \\
+        \\// [worker] .charge
+        \\// timeout 30s
+        \\// failed .charge_failed
+        \\export async function charge(ctx: WorkerContext) {
+        \\  operation.charged(ctx.id, {});
+        \\}
+        \\
+        \\const operation = { kind: "x" };
+    , "src/d.ts", &.{
+        .{ .kind = .operation_renamed, .path = "src/d.ts", .line = 1, .column = 10 },
+        .{ .kind = .operation_renamed, .path = "src/d.ts", .line = 2, .column = 10 },
     });
 }
 
@@ -496,7 +521,7 @@ test "sdk imports: a static named import is the one door" {
         \\import type { HandleContext, WriteDb } from "tigerweb-node";
         \\import {
         \\  // The SDK's two primitives.
-        \\  worker, operation,
+        \\  worker, action,
         \\  type WorkerContext,
         \\} from 'tigerweb-node';
         \\import { esc } from "./esc.ts";
@@ -599,7 +624,7 @@ test "sdk imports: every other door is refused, each with its own kind" {
     }
 }
 
-test "sdk imports: an operation reached through a namespace is refused at its import" {
+test "sdk imports: an action reached through a namespace is refused at its import" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
@@ -845,18 +870,18 @@ test "worker_targets: each worker's failure, then its body's names, once each, i
         \\// timeout 30s
         \\// failed .charge_failed
         \\export async function charge(ctx) {
-        \\  operation.charged(ctx.id, {});
-        \\  if (ctx.data.retry) operation.charged(ctx.id, {});
-        \\  // operation.refunded(ctx.id, {})
-        \\  operation.charge_failed(ctx.id, {});
-        \\  operation.audited (ctx.id, {});
+        \\  action.charged(ctx.id, {});
+        \\  if (ctx.data.retry) action.charged(ctx.id, {});
+        \\  // action.refunded(ctx.id, {})
+        \\  action.charge_failed(ctx.id, {});
+        \\  action.audited (ctx.id, {});
         \\}
         \\
         \\// [worker] .refund
         \\// timeout 1m
         \\// failed .charge_failed
         \\export async function refund(ctx) {
-        \\  operation.charged(ctx.id, {});
+        \\  action.charged(ctx.id, {});
         \\}
     ;
     const walked = try test_walk(arena, content, "src/w.ts");
@@ -879,16 +904,16 @@ test "worker_targets: each worker's failure, then its body's names, once each, i
             .line = 3,
             .column = 11,
         },
-        .{ .worker = "charge", .operation = "charged", .failure = false, .line = 5, .column = 13 },
+        .{ .worker = "charge", .operation = "charged", .failure = false, .line = 5, .column = 10 },
         // Named in the body as well: refused (`worker_targets_check`).
         .{
             .worker = "charge",
             .operation = "charge_failed",
             .failure = false,
             .line = 8,
-            .column = 13,
+            .column = 10,
         },
-        .{ .worker = "charge", .operation = "audited", .failure = false, .line = 9, .column = 13 },
+        .{ .worker = "charge", .operation = "audited", .failure = false, .line = 9, .column = 10 },
         .{
             .worker = "refund",
             .operation = "charge_failed",
@@ -896,7 +921,7 @@ test "worker_targets: each worker's failure, then its body's names, once each, i
             .line = 14,
             .column = 11,
         },
-        .{ .worker = "refund", .operation = "charged", .failure = false, .line = 16, .column = 13 },
+        .{ .worker = "refund", .operation = "charged", .failure = false, .line = 16, .column = 10 },
     };
     try std.testing.expectEqual(expected.len, targets.len);
     for (expected, targets) |want, got| {
@@ -927,8 +952,8 @@ fn test_failed_site(content: []const u8, operation: []const u8) Span {
 /// Where `operation.<operation>(` names it: its name.
 fn test_call_site(content: []const u8, operation: []const u8) Span {
     var buffer: [64]u8 = undefined;
-    const written = std.fmt.bufPrint(&buffer, "operation.{s}(", .{operation}) catch unreachable;
-    const at = std.mem.indexOf(u8, content, written).? + "operation.".len;
+    const written = std.fmt.bufPrint(&buffer, "action.{s}(", .{operation}) catch unreachable;
+    const at = std.mem.indexOf(u8, content, written).? + "action.".len;
     return Span.of(content, content[at..][0..operation.len]);
 }
 
@@ -945,13 +970,13 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         \\// failed .page
         \\// failed .charge_failed
         \\export async function charge(ctx) {
-        \\  operation.charged(ctx.id, {});
-        \\  operation.create(ctx.id, {});
-        \\  operation.nothing(ctx.id, {});
-        \\  operation.refund(ctx.id, {});
-        \\  operation.list(ctx.id, {});
-        \\  operation.native(ctx.id, {});
-        \\  operation.charge_failed(ctx.id, {});
+        \\  action.charged(ctx.id, {});
+        \\  action.create(ctx.id, {});
+        \\  action.nothing(ctx.id, {});
+        \\  action.refund(ctx.id, {});
+        \\  action.list(ctx.id, {});
+        \\  action.native(ctx.id, {});
+        \\  action.charge_failed(ctx.id, {});
         \\}
         \\
     ;
@@ -960,7 +985,7 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         \\// timeout 30s
         \\// failed .charge_failed
         \\export async function refund(ctx) {
-        \\  operation.charged(ctx.id, {});
+        \\  action.charged(ctx.id, {});
         \\}
         \\
     ;
@@ -1068,13 +1093,13 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         .{
             .operation = "nothing",
             .failure = true,
-            .kind = .worker_names_missing_operation,
+            .kind = .worker_names_missing_action,
             .line = 2,
         },
         .{
             .operation = "nothing",
             .failure = false,
-            .kind = .worker_names_missing_operation,
+            .kind = .worker_names_missing_action,
             .line = 10,
         },
         .{ .operation = "refund", .failure = false, .kind = .worker_names_worker, .line = 11 },
@@ -1090,7 +1115,7 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         .{
             .operation = "native",
             .failure = false,
-            .kind = .worker_names_zig_operation,
+            .kind = .worker_names_zig_action,
             .line = 13,
         },
     };
@@ -1110,7 +1135,7 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
             .kind = case.kind,
             .path = "src/charge.ts",
             .line = case.line,
-            .column = if (case.failure) 11 else 13,
+            .column = if (case.failure) 11 else 10,
             .operation = "charge",
         }});
         try std.testing.expectEqualStrings(
@@ -1137,10 +1162,10 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
         },
     });
     try build_diagnostic.expect_errors(&files, &diagnostics, &.{.{
-        .kind = .worker_calls_failure_operation,
+        .kind = .worker_calls_failure_action,
         .path = "src/charge.ts",
         .line = 14,
-        .column = 13,
+        .column = 10,
         .operation = "charge",
     }});
     try std.testing.expectEqualStrings(
@@ -1159,7 +1184,7 @@ test "worker_targets_check: what a worker may name, and why each other is refuse
 
 // --- The project file's tables ---
 
-test "worker tables: each worker's failure operation, and what it names in value order" {
+test "worker tables: each worker's failure action, and what it names in value order" {
     const files = [_]File{
         .{ .path = "src/charge.ts", .content = "// [worker] .charge\n" },
         .{ .path = "src/refund.ts", .content = "// [worker] .refund\n" },
@@ -1213,7 +1238,7 @@ test "worker tables: each worker's failure operation, and what it names in value
         \\    null, // not a worker: .audited
         \\};
         \\
-        \\/// The operations each worker's body names, `operation.<name>(`, in
+        \\/// The operations each worker's body names, `action.<name>(`, in
         \\/// operation value order: the ones a run of it may submit. Indexed
         \\/// by operation value. Empty: not a worker, or one that names none.
         \\pub const worker_operations = [7][]const Operation{

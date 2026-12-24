@@ -233,7 +233,7 @@ export function sessionRead(
   }
   if (!browser && read.kind !== "revoke") {
     throw new Error(
-      `[handle] .${operation}: an operation a worker submits or a cron has no browser, ` +
+      `[handle] .${operation}: an action a worker submits or a cron has no browser, ` +
       `and cannot sign in or out; it can revoke a user: { revoke: id }`);
   }
   return read;

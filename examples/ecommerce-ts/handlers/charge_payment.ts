@@ -3,7 +3,7 @@
 // worker.charge_payment(order_id, { amount, key }).
 
 import type { WorkerContext, ReadDb } from "tigerweb-node";
-import { operation } from "tigerweb-node";
+import { action } from "tigerweb-node";
 
 // Stands in for the payment provider. It charges once per idempotency
 // key: asked again with a key it has charged, a real provider answers
@@ -28,9 +28,9 @@ const provider = {
 // The worker: runs after the order is committed, at most once for each
 // dispatch. It may wait and may call other services; it reads the
 // database and writes nothing. It ends by naming what happened, an
-// operation the server then runs: payment_charged or payment_declined.
+// action the server then runs: payment_charged or payment_declined.
 //
-// If it throws, does not answer within its timeout, or the operation it
+// If it throws, does not answer within its timeout, or the action it
 // names does not commit, payment_failed runs instead. None of those
 // means the card was not charged, which is why the key is the
 // attempt's, decided by the handle that dispatched it and saved in the
@@ -48,6 +48,6 @@ export async function charge_payment(
   if (order.total_cents !== ctx.data.amount) throw new Error("the amount is not the order's total");
 
   const charge = await provider.charge(ctx.data.amount, { key: ctx.data.key, signal: ctx.signal });
-  if (charge.status === "succeeded") operation.payment_charged(ctx.id, { charge_id: charge.id });
-  else operation.payment_declined(ctx.id, { reason: charge.reason });
+  if (charge.status === "succeeded") action.payment_charged(ctx.id, { charge_id: charge.id });
+  else action.payment_declined(ctx.id, { reason: charge.reason });
 }

@@ -259,12 +259,12 @@ function workerEntryCheck(registry: SidecarRegistry, operation: string, worker: 
     throw new Error(`${operation}: its worker's timeout is not a positive whole number of ` +
       "milliseconds");
   }
-  workerTargetCheck(registry, operation, worker.failed, "its failure operation");
+  workerTargetCheck(registry, operation, worker.failed, "its failure action");
   if (!Array.isArray(worker.operations)) {
     throw new Error(`${operation}: its worker's operations are not a list`);
   }
   for (const target of worker.operations) {
-    workerTargetCheck(registry, operation, target, "an operation its body names");
+    workerTargetCheck(registry, operation, target, "an action its body names");
   }
 }
 
@@ -274,7 +274,7 @@ function workerTargetCheck(
   registry: SidecarRegistry, worker: string, target: unknown, what: string,
 ): void {
   if (typeof target !== "string" || !Object.hasOwn(registry.phases, target) || target === "root") {
-    throw new Error(`${worker}: ${what}, ${JSON.stringify(target)}, is not an operation ` +
+    throw new Error(`${worker}: ${what}, ${JSON.stringify(target)}, is not an action ` +
       "with handlers");
   }
   if (Object.hasOwn(registry.workerFunctions, target)) {
@@ -294,7 +294,7 @@ function workerFailuresCheck(workerFunctions: SidecarRegistry["workerFunctions"]
     for (const target of worker.operations) {
       if (!failures.has(target)) continue;
       throw new Error(`${operation}: its body names .${target}, a worker's failure ` +
-        "operation: to fail, throw");
+        "action: to fail, throw");
     }
   }
 }
@@ -478,7 +478,7 @@ const _emptyParams: Record<string, string> = {};
 // each CALL's seed before any phase runs (random.ts).
 const _random = new HandlerRandom();
 const _handleCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  action: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
   data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
@@ -490,7 +490,7 @@ const _writeDb = { execute: dbExecute };
 const _noItems: readonly RenderItem[] = Object.freeze([]);
 
 const _renderCtx: any = {
-  operation: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
+  action: "", id: "", now: 0, visitor: null, user: null, random: _random, dispatch: null,
   status: "", data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
@@ -698,7 +698,7 @@ function warnPrefetchRefused(opName: string): void {
   console.warn(
     `[sidecar] ${opName}: route() returned an id or data the server could not ` +
     `predict from the request, so its prefetch queries are run a second time ` +
-    `(two round trips for this operation).`,
+    `(two round trips for this action).`,
   );
 }
 
@@ -755,7 +755,7 @@ function dispatchHandleRender(
   const opName = reverseOpMap[opValue];
   if (!opName) {
     return failureResult(
-      requestId, `handle_render: unknown operation number ${opValue} (${args.length} bytes)`,
+      requestId, `handle_render: unknown action number ${opValue} (${args.length} bytes)`,
     );
   }
   // The one lookup of the operation's functions: an operation of the
@@ -763,7 +763,7 @@ function dispatchHandleRender(
   // table older than the server's) is not answered as if it had.
   const entry = phases[opName];
   if (entry === undefined) {
-    return failureResult(requestId, `operation ${opName} has no handlers in this sidecar`);
+    return failureResult(requestId, `action ${opName} has no handlers in this sidecar`);
   }
   if (Object.hasOwn(workerFunctions, opName)) {
     return failureResult(requestId,
@@ -854,7 +854,7 @@ function dispatchHandleRender(
   const prefetched = prefetchedRead(args, pos, opName, prefetchKeyMap[opName] || []);
 
   const ctx = _handleCtx;
-  ctx.operation = opName; ctx.id = id; ctx.now = context.now; ctx.data = body;
+  ctx.action = opName; ctx.id = id; ctx.now = context.now; ctx.data = body;
   ctx.visitor = context.visitor; ctx.user = context.user; ctx.dispatch = context.dispatch;
   ctx.prefetched = prefetched; ctx.rows = _emptyRows;
   // A cron's run and a submitted operation have no visitor: no page.
@@ -902,7 +902,7 @@ function dispatchSubmittedPrefetch(
   const opValue = dv.getUint16(0, false);
   const opName = reverseOpMap[opValue];
   if (opName === undefined) {
-    return failureResult(requestId, `submitted_prefetch: unknown operation number ${opValue}`);
+    return failureResult(requestId, `submitted_prefetch: unknown action number ${opValue}`);
   }
   if (!submitted.has(opName)) {
     return failureResult(requestId, `submitted_prefetch: no worker names ${opName}`);
@@ -923,7 +923,7 @@ function dispatchSubmittedPrefetch(
   const prefetch = phases[opName].prefetch;
   assert(typeof prefetch === "function", `${opName} has a prefetch`);
   const prefetchCtx = {
-    operation: opName, id, data: body,
+    action: opName, id, data: body,
     now: context.now, visitor: null, user: null, random: context.random, dispatch: null,
   };
   let captured: PrefetchCapture;
@@ -1011,7 +1011,7 @@ function handleRender(
     const renderFn = entry.render;
     assert(typeof renderFn === "function", `${opName} has a render`);
     const rc = _renderCtx;
-    rc.operation = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
+    rc.action = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
     rc.visitor = ctx.visitor; rc.user = ctx.user; rc.dispatch = ctx.dispatch;
     rc.data = body; rc.prefetched = prefetched;
     let returned: unknown;

@@ -43,9 +43,8 @@ whole reasoning is written beside it.
   one answer (status, writes, dispatches and page):** 262,144 bytes (256 KiB).
   The query whose rows do not fit fails, and the request with it; an answer
   over it is refused whole. `frame_max`
-- **An operation's name:** 255 bytes. The build refuses a longer one, and a
-  worker's failure operation is sized to carry the longest.
-  `operation_name_max`
+- **An action's name:** 255 bytes. The build refuses a longer one, and a
+  worker's failure action is sized to carry the longest. `operation_name_max`
 
 ## Pages
 
@@ -104,20 +103,20 @@ whole reasoning is written beside it.
 
 - **Workers one handle dispatches:** 4. A handle whose dispatches do not fit
   is refused, nothing applied. `dispatches_per_handle_max`
-- **Workers dispatched by the operation a worker names, or by its failure
-  operation:** 1. It takes the worker's place, so it never waits for room;
-  more is a request's or a cron's to dispatch. `submitted_dispatches_max`
+- **Workers dispatched by the action a worker names, or by its failure
+  action:** 1. It takes the worker's place, so it never waits for room; more
+  is a request's or a cron's to dispatch. `submitted_dispatches_max`
 - **A worker's name:** 64 bytes. The SDK refuses a longer one at the call.
   `worker_name_max`
 - **What a dispatch gives its worker: a 16-byte id, then its data as JSON:**
   4,096 bytes (4 KiB). The SDK refuses more at the call, where the server
   would refuse it at the answer. `worker_args_max`
-- **The data a worker gives the operation it names:** 4,096 bytes (4 KiB). It
-  arrives as that operation's body, so the project's `body_max` must hold it.
+- **The data a worker gives the action it names:** 4,096 bytes (4 KiB). It
+  arrives as that action's body, so the project's `body_max` must hold it.
   `worker_result_max`
-- **The body of a worker's failure operation:** 8,616 bytes. The framework
-  makes room for it whatever the project's `body_max`, so no setting changes
-  for it. `worker_failure_body_max`
+- **The body of a worker's failure action:** 8,616 bytes. The framework makes
+  room for it whatever the project's `body_max`, so no setting changes for it.
+  `worker_failure_body_max`
 - **Queries one worker's run makes:** 64. A worker that asks for one more has
   failed. `worker_queries_max`
 - **The least a worker's `// timeout` may be:** 1 second. The smallest the
@@ -128,18 +127,18 @@ whole reasoning is written beside it.
 - **The time a worker past its timeout has to stop before its process is
   killed:** 5 seconds. The patience the server has for any answer from handler
   code, one number. `worker_stop_grace_ms`
-- **Dispatches held at once: waiting, running, or waiting for the operation of
+- **Dispatches held at once: waiting, running, or waiting for the action of
   their end:** 16. A request's or a cron's handle whose dispatches do not fit
   is refused, nothing applied. `in_flight_workers_max`
-- **Dispatches held past those in flight: their failure operation was refused,
-  or lost twice, and they wait for new handler code or a restart:** 16. One
-  worker's broken failure operation cannot take the places every other worker
+- **Dispatches held past those in flight: their failure action was refused, or
+  lost twice, and they wait for new handler code or a restart:** 16. One
+  worker's broken failure action cannot take the places every other worker
   needs; past these, held dispatches take places of those in flight.
   `held_max`
-- **Times an operation submitted for a dispatch may be lost (its process
-  closed, its time ran out) before the loss is taken for its own doing:** 2.
-  One loss can be an accident of a process many operations share; a second for
-  the same dispatch is not. `submitted_lost_max`
+- **Times an action submitted for a dispatch may be lost (its process closed,
+  its time ran out) before the loss is taken for its own doing:** 2. One loss
+  can be an accident of a process many actions share; a second for the same
+  dispatch is not. `submitted_lost_max`
 - **Worker processes, when `--workers` is not given:** 4. A project's workers
   mostly wait on an outside service, so a few cover ordinary traffic.
   `worker_processes_default`

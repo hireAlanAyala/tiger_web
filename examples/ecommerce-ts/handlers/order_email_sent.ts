@@ -1,5 +1,5 @@
 // The confirmation email went out: named by the send_order_email worker,
-// operation.order_email_sent(order_id).
+// action.order_email_sent(order_id).
 
 import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
 

@@ -90,7 +90,7 @@ pub fn HandlerContextType(
         /// Access body — asserts non-void at comptime.
         pub fn body_val(
             self: @This(),
-        ) if (Body == void) @compileError("this operation has no body") else *const Body {
+        ) if (Body == void) @compileError("this action has no body") else *const Body {
             return self.body;
         }
     };
@@ -247,7 +247,7 @@ fn handle_check(
     }
     // The second parameter is the write view (anytype).
     const First = info.params[0].type orelse
-        @compileError(under ++ ": its first parameter must be the operation's Context, " ++
+        @compileError(under ++ ": its first parameter must be the action's Context, " ++
             "not `anytype`");
     if (First != Context) {
         @compileError("[handle] ." ++ name ++ " and [render] ." ++ name ++

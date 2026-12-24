@@ -38,7 +38,7 @@ For the developer. This server was started with --failures-on-page
 (tiger-web dev starts it so): its failure pages show their record.
 Without it, a page ends above.
 
-operation  .create_order
+action     .create_order
 stage      handle_pending
 cause      sidecar_failed (application)
 applied    nothing
@@ -79,14 +79,14 @@ anything your code put in it, and your users read that page.
 
 ## The server's log
 
-Every line the server writes about a failed operation begins with its
+Every line the server writes about a failed action begins with its
 reference. Each failure has one summary line:
 
 ```
 ref=3f9a0c51d27e4b8890a1c6d2e5f70b13: given up: request .create_order at handle_pending: sidecar_failed (application), nothing_applied
 ```
 
-It names the operation, the step it was in, the cause and what the user
+It names the action, the step it was in, the cause and what the user
 was told. When your handler threw, a line before it holds what it threw.
 A worker's run that failed has a line of its own, with its dispatch
 and why:
@@ -125,8 +125,8 @@ tiger-web failures app.db
 ```
 
 Each line is the time (UTC), the reference, the cause's kind and cause,
-the operation, what kind of work it was (a request, a worker's run, an
-operation a worker submitted, a cron, a live page's update), what the user was told, and
+the action, what kind of work it was (a request, a worker's run, an
+action a worker submitted, a cron, a live page's update), what the user was told, and
 how long its call to your handlers took:
 
 ```
@@ -163,9 +163,9 @@ tiger-web failures app.db 3f9a0c51
 You get every field the server knows (`call took` among them), what
 your handler threw, and,
 when the record kept them, the request your handler was given (its
-operation, id, time, visitor, user, the request's body or the
-operation's data, and the rows of each query)
-and the size of what came back. The kept request holds the operation's
+action, id, time, visitor, user, the request's body or the
+action's data, and the rows of each query)
+and the size of what came back. The kept request holds the action's
 random seed too, so it gives back every value `ctx.random` drew: keep
 these files as you would those values.
 
@@ -186,13 +186,13 @@ The command only reads. Run it while the server runs, or on a copy.
 
 What is recorded: a request answered with the failure page, a live
 page that could not be sent or updated, a worker's run that failed
-(once per run), an operation a worker submitted (the one it named, or
-its failure operation) that did not commit, a dispatch the server
+(once per run), an action a worker submitted (the one it named, or
+its failure action) that did not commit, a dispatch the server
 found unfinished at a start (cause `worker_server_restarted`: its
-worker was not run again, and its failure operation runs with
+worker was not run again, and its failure action runs with
 `no_answer`), and a cron's run that failed. A worker or cron put off
 because the server had no room is not a failure, and is not recorded.
-A worker's run that named an operation the worker does not name is
+A worker's run that named an action the worker does not name is
 `answer_violation`, a protocol cause: the SDK should have refused it.
 
 ## The flags
@@ -511,18 +511,18 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 | Field | What it is |
 |---|---|
 | `tiger_web_call` | The text's version: `2` |
-| `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `submitted_prefetch` (the first trip of an operation a worker submitted: its `prefetch`) |
+| `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `submitted_prefetch` (the first trip of an action a worker submitted: its `prefetch`) |
 | `request_id` | The trip's number on the wire. Optional: 1 when left out |
-| `operation` | The operation's name. Not in a `route_prefetch`: its `route` decides |
-| `id` | The operation's id, 32 hex digits |
-| `context.time_ms`, `context.time` | The operation's time, in milliseconds and as `2026-12-13T00:03:00.077Z` (UTC). Give either, or both alike |
-| `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and an operation a worker submitted have neither. One operation can be both a request and a submitted one: the visitor tells which |
+| `operation` | The action's name. Not in a `route_prefetch`: its `route` decides |
+| `id` | The action's id, 32 hex digits |
+| `context.time_ms`, `context.time` | The action's time, in milliseconds and as `2026-12-13T00:03:00.077Z` (UTC). Give either, or both alike |
+| `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and an action a worker submitted have neither. One action can be both a request and a submitted one: the visitor tells which |
 | `context.seed` | The seed of the handlers' `random`, 64 hex digits |
-| `context.dispatch` | The order of dispatch a call from the page stated (`ctx.dispatch`): `{"page": <32 hex digits>, "order": <from 1>}`, or `null` for a navigation, a form, a cron's run, an operation a worker submitted and a live page rendered again |
-| `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip), for a cron, or for an operation a worker submitted. Not in a `submitted_prefetch` |
+| `context.dispatch` | The order of dispatch a call from the page stated (`ctx.dispatch`): `{"page": <32 hex digits>, "order": <from 1>}`, or `null` for a navigation, a form, a cron's run, an action a worker submitted and a live page rendered again |
+| `route` | The request `route` is run on: `method`, `path` (with its query string) and, in a `handle_render`, `params`, the values the server gave each query. `null` when `route` already ran (the second trip), for a cron, or for an action a worker submitted. Not in a `submitted_prefetch` |
 | `body`, `body_text`, `body_hex` | When the CALL carries the request (`route` is not `null`): the request's own body, what `route` reads as `req.body`. Exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
-| `data`, `data_text`, `data_hex` | When it does not (the second trip, a cron's run, an operation a worker submitted): the operation's data, what `prefetch` and `handle` read as `ctx.data`. Exactly one of them, as for `body`. The other name is not a field of such a CALL, and is refused |
-| `rows` | In a `handle_render`: one row set per query of the operation's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
+| `data`, `data_text`, `data_hex` | When it does not (the second trip, a cron's run, an action a worker submitted): the action's data, what `prefetch` and `handle` read as `ctx.data`. Exactly one of them, as for `body`. The other name is not a field of such a CALL, and is refused |
+| `rows` | In a `handle_render`: one row set per query of the action's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
 
 A cell is an integer, a string (text), `null`, `{"real": 2.5}`,
 `{"blob": "00ff"}` (bytes as hex), `{"text_hex": "fffe"}` (text that is
@@ -532,13 +532,13 @@ stay apart, as they do in SQLite. A column name or a path that is not
 UTF-8 is `{"hex": "..."}`.
 
 The text is checked as the server checks the requests it sends: an
-operation of this build, a kind its handlers are given, every field in
+action of this build, a kind its handlers are given, every field in
 its place and none other, and every limit (the body limit, the path,
 the parameters, the number of columns, a cell's size, the room a
 request has for rows). A refusal names the field and the limit:
 
 ```
-error: bad.json: operation: "create_products": no operation of this build has that name
+error: bad.json: operation: "create_products": no action of this build has that name
 ```
 
 The text writes the trip exactly: written as text and read back, it is
@@ -649,9 +649,9 @@ full ring of 4,096 about nine.
 | `no record has this reference` | The reference is not in the file, or has been written over |
 | `its inputs were not kept` | A production record without `--failures-inputs`: the request is not in it |
 | `no CALL was sent for it` | It failed before your handlers were asked anything |
-| `a worker's run is never replayed` | A worker reaches outside the server. Its record says why its run failed; the operation it named, or its failure operation, is replayed |
+| `a worker's run is never replayed` | A worker reaches outside the server. Its record says why its run failed; the action it named, or its failure action, is replayed |
 | `recorded in another protocol version` | Recorded by another version of the framework |
-| `recorded with another registry of operations` | The project has gained or lost an operation since: its numbers name other operations now |
+| `recorded with another registry of actions` | The project has gained or lost an action since: its numbers name other actions now |
 | `its handler is native Zig` | A Zig handler is called with no request to record |
 | `its frames do not match their checksum` | The record is damaged, or a running server wrote over it while it was read |
 

@@ -983,7 +983,7 @@ test "worker: the operation a run named is refused; its failure operation commit
         const op_dispatched = (try h.dispatch_worker()) - 1;
         const prefetched_before = h.sidecar.submitted_prefetch_calls;
         const failures_before = failures_counted(&h);
-        const not_committed = marks.check("did not commit: its failure operation");
+        const not_committed = marks.check("did not commit: its failure action");
         try named_fail(&h, failure);
         try std.testing.expect(h.worker_lifecycle_settles());
         try not_committed.expect_hit();
@@ -1450,7 +1450,7 @@ test "worker: an operation with a route renders for a request, and not when a ru
     h.prepare_next_request();
     const op_paged = (try h.dispatch_worker()) - 1;
     h.sidecar.submitted_page = "<p>nobody</p>";
-    const refused = marks.check("and has no browser (a submitted operation or a cron)");
+    const refused = marks.check("and has no browser (a submitted action or a cron)");
     h.worker_answer(answer_routed);
     for (0..TestHarness.max_wait_ticks) |_| {
         h.tick_all();

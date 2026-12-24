@@ -860,7 +860,7 @@ test "failures: the development page shows the record, both forms, its error tex
         try header.duration().?.write(duration_stream.writer());
         var line_buffer: [256]u8 = undefined;
         const body = response.body;
-        try expect_contains(body, "operation  .create_product&#10;stage      handle_pending" ++
+        try expect_contains(body, "action     .create_product&#10;stage      handle_pending" ++
             "&#10;cause      sidecar_failed (application)&#10;applied    nothing&#10;");
         try expect_contains(body, try std.fmt.bufPrint(&line_buffer, "call took  {s}&#10;", .{
             duration_stream.getWritten(),

@@ -551,7 +551,7 @@ pub const worker_failures = [40]?Operation{
     null, // not a worker: .retry_payment
 };
 
-/// The operations each worker's body names, `operation.<name>(`, in
+/// The operations each worker's body names, `action.<name>(`, in
 /// operation value order: the ones a run of it may submit. Indexed
 /// by operation value. Empty: not a worker, or one that names none.
 pub const worker_operations = [40][]const Operation{
@@ -744,4 +744,4 @@ pub const handlers = struct {};
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0xfa65810654807759a067355b0d209b74;
+pub const build_digest: u128 = 0x654c662993b6187c1f26252050f98b7a;

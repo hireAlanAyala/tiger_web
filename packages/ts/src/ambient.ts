@@ -71,9 +71,9 @@ function refusalMessage(form: string, kind: Kind, phase: Phase): string {
   switch (kind) {
     case "time":
       return `uses ${form}, which reads the machine's clock: use \`${parameter}.now\`, ` +
-        "the operation's time";
+        "the action's time";
     case "random":
-      return `uses ${form}, which is not the operation's randomness: use \`${parameter}.random\``;
+      return `uses ${form}, which is not the action's randomness: use \`${parameter}.random\``;
     case "outside":
       return `uses ${form}, which reaches outside the server: do it in a [worker]`;
     case "wait":

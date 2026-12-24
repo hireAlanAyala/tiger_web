@@ -1598,7 +1598,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // handler, whose input is the worker's result.
                 if (route.operation.is_worker()) {
                     @compileError("route " ++ route.pattern ++ " names ." ++
-                        @tagName(route.operation) ++ ", a worker operation");
+                        @tagName(route.operation) ++ ", a worker action");
                 }
                 for (App.routes[route_index + 1 ..]) |other| {
                     if (other.method != route.method) continue;
@@ -3373,7 +3373,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 assert(slot.stream == null);
                 if (slot.sidecar.handle_item_count == 0) return null;
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered " ++
-                    "{d} items, and has no browser (a submitted operation or a cron)", .{
+                    "{d} items, and has no browser (a submitted action or a cron)", .{
                     slot.reference,
                     @tagName(slot.sidecar.operation),
                     slot.sidecar.handle_item_count,
@@ -3472,7 +3472,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // A re-render so routed renders no page of its stream: it
             // fails, and is tried again.
             if (slot.stream != null and !App.is_live(msg.operation)) {
-                log.mark.debug("stream: routed to an operation not live", .{});
+                log.mark.debug("stream: routed to an action not live", .{});
                 if (slot.kind == .stream) return .failed;
                 StreamRenders.stream_release(server, slot);
             }

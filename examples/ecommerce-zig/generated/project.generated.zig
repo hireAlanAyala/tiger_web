@@ -300,7 +300,7 @@ pub const worker_failures = [30]?Operation{
     null, // not a worker: .create_item
 };
 
-/// The operations each worker's body names, `operation.<name>(`, in
+/// The operations each worker's body names, `action.<name>(`, in
 /// operation value order: the ones a run of it may submit. Indexed
 /// by operation value. Empty: not a worker, or one that names none.
 pub const worker_operations = [30][]const Operation{
@@ -592,4 +592,4 @@ pub const handlers = struct {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0xa04a8bf373f77ee67ce1ca005dd818e0;
+pub const build_digest: u128 = 0x448fcb6dac0e621d14f0a5f5fc2b1457;

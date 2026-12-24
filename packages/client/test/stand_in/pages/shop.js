@@ -1,5 +1,5 @@
 // A page that is not live with a live part, the inventory, which the live
-// operation get_inventory draws once it is called; and the writes and reads
+// action get_inventory draws once it is called; and the writes and reads
 // that answer beside it.
 import { esc } from '../../../../ts/src/types.ts'
 import { html, js, signals } from '../../../../ts/src/items.ts'
@@ -33,11 +33,11 @@ export function render(ctx) {
 </html>`
 }
 
-// The filter `replace` answers with a js item that calls the operation
+// The filter `replace` answers with a js item that calls the action
 // again with the filter `a`: the stream is replaced while the engine is
 // still reading the events of the chunk that brought it.
-// A second live operation that draws the element the inventory is inside:
-// two live operations nested (client-travel.md, "Chosen here").
+// A second live action that draws the element the inventory is inside:
+// two live actions nested (client-travel.md, "Chosen here").
 export function renderShopLive(ctx) {
   const inventory = ctx.prefetched.inventory
   return [html(`<section id="shop-main" class="live" data-drawn-by="shop-live" data-version="${inventory.version}">
@@ -53,7 +53,7 @@ export function renderInventory(ctx) {
     html(inventoryMarkup(ctx.prefetched.inventory, filter, '')),
     js('window.__invRuns = (window.__invRuns || []).concat([tag])', { tag: ctx.prefetched.inventory.version + ':' + filter }),
   ]
-  if (filter === 'replace') items.push(js('kissly.operation.get_inventory(null, { filter: next })', { next: 'a' }))
+  if (filter === 'replace') items.push(js('kissly.action.get_inventory(null, { filter: next })', { next: 'a' }))
   return items
 }
 

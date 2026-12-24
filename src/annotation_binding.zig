@@ -960,7 +960,7 @@ fn binding_need_check(
 // What a worker may name
 // =====================================================================
 
-/// Every operation a worker names (`targets`: each `operation.x(` of
+/// Every operation a worker names (`targets`: each `action.x(` of
 /// its body, and its `// failed`) against what the framework can submit
 /// for a run of it: an operation of the scan, not a worker and not a
 /// cron, not live (what is submitted writes, and a live page is a
@@ -983,13 +983,13 @@ pub fn worker_targets_check(
         } else unreachable; // `worker_targets` read it from this [worker].
         const refusal = worker_target_refusal(annotations, targets, target) orelse continue;
         const kind: Kind = switch (refusal) {
-            .absent => .worker_names_missing_operation,
+            .absent => .worker_names_missing_action,
             .worker => .worker_names_worker,
             .cron => .worker_names_cron,
             .live => .worker_names_live_route,
             .handle_skipped => .worker_names_handle_without_function,
-            .native => .worker_names_zig_operation,
-            .failure_of => .worker_calls_failure_operation,
+            .native => .worker_names_zig_action,
+            .failure_of => .worker_calls_failure_action,
         };
         diagnostics.add(diagnostic.make(kind, worker.file_index, target.site, .{
             .annotation = worker.span,

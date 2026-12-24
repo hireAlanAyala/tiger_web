@@ -1,8 +1,8 @@
 // The charge_payment worker failed: `// failed .payment_failed`. The
-// server runs this instead of the operation the worker would have
+// server runs this instead of the action the worker would have
 // named, with the id that was dispatched and, as its data, how the run
 // ended (`WorkerFailure`): it threw, it did not answer in time (or its
-// process ended, or the server restarted), or the operation it named
+// process ended, or the server restarted), or the action it named
 // did not commit.
 //
 // None of the three means the card was not charged. One that threw may

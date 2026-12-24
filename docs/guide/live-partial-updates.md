@@ -80,7 +80,7 @@ exists shows "not found", then the order once it is placed, then
 with no reload.
 
 The build refuses `// live` on a route with no `// match GET`, on an
-operation with no `[render]`, and on one whose `handle` may write or
+action with no `[render]`, and on one whose `handle` may write or
 dispatch a worker: a live page is rendered again and again, so it must
 only read.
 
@@ -181,7 +181,7 @@ it is answered like any page.
 Signing in or out ends the open streams of that browser. Datastar
 opens them again, and the pages come back rendered for the new user.
 
-A live operation's `handle` must not sign in or out. On a stream the
+A live action's `handle` must not sign in or out. On a stream the
 server refuses such an answer and the sidecar's connection with it, and
 the page is told to ask again, as for any first render that fails.
 
@@ -270,8 +270,8 @@ directly only). The example's order page carries both notes.
 
 ## Not yet
 
-- A live operation must be written in TypeScript: the build refuses a
-  live operation with a Zig handler.
+- A live action must be written in TypeScript: the build refuses a
+  live action with a Zig handler.
 - Pages are sent again for a whole table. A write to one order renders
   every open order page, and each unchanged one is not sent.
 

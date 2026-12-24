@@ -1,5 +1,5 @@
 // The charge went through: named by the charge_payment worker,
-// operation.payment_charged(order_id, { charge_id }). The server runs it
+// action.payment_charged(order_id, { charge_id }). The server runs it
 // once the worker has returned, with no visitor and no user, and
 // renders nothing: a page that shows the order shows it because these
 // writes committed (get_order.ts is live).

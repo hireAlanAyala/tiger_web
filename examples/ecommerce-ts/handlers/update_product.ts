@@ -44,7 +44,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     ctx.id, ctx.data.name, ctx.data.description || "", ctx.data.price_cents || 0, ctx.data.inventory || 0, (ctx.prefetched.product.version as number) + 1, true,
   ).expectRows(1);
   // A new image is made into a thumbnail afterwards (process_image.ts).
-  // The product names the image it asks for: the worker's operation
+  // The product names the image it asks for: the worker's action
   // records the thumbnail only of that one, so an edit that gives
   // another image before the first is done is not undone by it.
   if (ctx.data.image_url) {

@@ -526,12 +526,12 @@ export function page(ctx) { return "<p>" + ctx.status + "</p>"; }
       ...submitted("note_failed", file, "failed"),
     ]),
     [file]: `
-import { operation } from "tigerweb-node";
+import { action } from "tigerweb-node";
 
 // [worker] .send_note
 // timeout 45s
 // failed .note_failed
-export async function deliver(ctx, db) { operation.note_sent(ctx.id, { at: 1 }); }
+export async function deliver(ctx, db) { action.note_sent(ctx.id, { at: 1 }); }
 
 // [prefetch] .note_sent
 export function sentReads(ctx, db) {
@@ -696,13 +696,13 @@ export function page(ctx) { return "<p>here</p>"; }
   const answer = sidecarDispatch(registryFrom(generated), report);
   const native = answerRead(Uint8Array.from(replayAnswer(answer, handleRenderFrame(11n, 2, ""))));
   check("a native operation's CALL fails, naming it", native.flag === ResultFlag.failure &&
-    native.text === "operation native_op has no handlers in this sidecar", native.text);
+    native.text === "action native_op has no handlers in this sidecar", native.text);
   check("a native annotation is not imported, and has no phases",
     !text.includes("native.zig") && !text.includes("__native_op"), text);
   const named = answerRead(Uint8Array.from(replayAnswer(answer, handleRenderFrame(12n, 3, ""))));
   check("`constructor`, an operation with no handlers: not Object's, and refused",
     generated.phases.constructor === undefined && named.flag === ResultFlag.failure &&
-      named.text === "operation constructor has no handlers in this sidecar", named.text);
+      named.text === "action constructor has no handlers in this sidecar", named.text);
   const submittedRun = answerRead(replayAnswer(answer, submittedPrefetchFrame(13n, 2, "{}")));
   check("a submitted_prefetch of it fails: no worker names it",
     submittedRun.flag === ResultFlag.failure &&
@@ -737,9 +737,9 @@ export function page(ctx) { return "<p>here</p>"; }
       "manifest: [render] .x in src/y.ts: the annotation is there twice"],
     ["an operation that is not a name",
       [annotation("render", "Save-Item", file, "page")],
-      "manifest: [render] .Save-Item in src/x.ts: the operation is not a name"],
+      "manifest: [render] .Save-Item in src/x.ts: the action is not a name"],
     ["an operation named __proto__", [annotation("render", "__proto__", file, "page")],
-      "manifest.json: an operation cannot be named `__proto__` in a TypeScript project"],
+      "manifest.json: an action cannot be named `__proto__` in a TypeScript project"],
     ["a phase that is not one",
       [annotation("paint", "x", file, "page")],
       "manifest: [paint] .x in src/x.ts: `paint` is not a phase"],
@@ -998,25 +998,25 @@ export function page(ctx) { return ""; }
     ["a worker with no timeout", workerOf({ timeout_ms: undefined }),
       "x: its worker's timeout is not a positive whole number of milliseconds"],
     ["a failure operation with no handlers", workerOf({ failed: "gone" }),
-      "x: its failure operation, \"gone\", is not an operation with handlers"],
+      "x: its failure action, \"gone\", is not an action with handlers"],
     ["no failure operation", workerOf({ failed: undefined }),
-      "x: its failure operation, undefined, is not an operation with handlers"],
+      "x: its failure action, undefined, is not an action with handlers"],
     ["a failure operation that is root", workerOf({ failed: "root" }),
-      "x: its failure operation, \"root\", is not an operation with handlers"],
+      "x: its failure action, \"root\", is not an action with handlers"],
     ["a failure operation that is a worker", workerOf({ failed: "x" }),
-      "x: its failure operation, .x, is a worker"],
+      "x: its failure action, .x, is a worker"],
     ["a failure operation that is a cron", {
       ...workerOf({ failed: "c" }, { c: { prefetch, handle } }), crons: table({ c: 1000 }),
-    }, "x: its failure operation, .c, is a cron"],
+    }, "x: its failure action, .c, is a cron"],
     ["operations that are not a list", workerOf({ operations: "f" }),
       "x: its worker's operations are not a list"],
     ["an operation it names with no handlers", workerOf({ operations: ["gone"] }),
-      "x: an operation its body names, \"gone\", is not an operation with handlers"],
+      "x: an action its body names, \"gone\", is not an action with handlers"],
     ["an operation it names that is a cron", {
       ...workerOf({ operations: ["c"] }, { c: { prefetch, handle } }), crons: table({ c: 1000 }),
-    }, "x: an operation its body names, .c, is a cron"],
+    }, "x: an action its body names, .c, is a cron"],
     ["a worker whose body names a failure operation", workerOf({ operations: ["f"] }),
-      "x: its body names .f, a worker's failure operation: to fail, throw"],
+      "x: its body names .f, a worker's failure action: to fail, throw"],
     ["a submitted operation with a render", workerOf({}, { f: { ...failure, render } }),
       "f: its phases are prefetch, handle, render, and a submitted has exactly prefetch, handle"],
     ["a submitted operation with a route", workerOf({}, { f: { ...failure, route } }),

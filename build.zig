@@ -1540,7 +1540,7 @@ fn build_adapter_tests(
         "packages/ts/test/worker_slot_test.ts",
         "packages/ts/test/worker_host_test.ts",
         "packages/ts/test/worker_result_vectors_test.ts",
-        "packages/ts/test/operation_test.ts",
+        "packages/ts/test/action_test.ts",
         "packages/ts/test/serde_params_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",

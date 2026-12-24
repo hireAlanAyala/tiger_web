@@ -163,7 +163,7 @@ test "1-RT: the named operation's route declines, another's accepts → rerouted
     // request is still in flight as a read.
     try std.testing.expect(h.server.mutation_turn == null);
 
-    const refused = marks.check("sidecar: read operation");
+    const refused = marks.check("sidecar: read action");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try refused.expect_hit();
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "<div>sim</div>") == null);
@@ -789,7 +789,7 @@ test "2-RT: a route result that names a worker's operation is a violation" {
     const worker_operation = sidecar_harness.worker_operation;
     comptime assert(worker_operation.is_worker());
     h.sidecar.route_operation = worker_operation;
-    const mark = marks.check("route_prefetch: route result names .{s}, a worker's operation");
+    const mark = marks.check("route_prefetch: route result names .{s}, a worker's action");
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();

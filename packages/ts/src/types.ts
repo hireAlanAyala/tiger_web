@@ -4,39 +4,39 @@
 // Four handler phases: route → prefetch → handle → render.
 // Prefetch is declarative SQL. Handle queues writes via db.execute().
 //
-// Every phase is given `now`, the operation's time: `req.now` in route,
+// Every phase is given `now`, the action's time: `req.now` in route,
 // `ctx.now` in prefetch, handle and render, and in the phases of an
-// operation a worker submits. Use it, not `Date.now()`: see `Now`.
-// They are given `random` beside it, the operation's randomness: use it,
+// action a worker submits. Use it, not `Date.now()`: see `Now`.
+// They are given `random` beside it, the action's randomness: use it,
 // not `Math.random()` or `crypto`: see `Random`.
 
-/** The operation's time, in milliseconds since the Unix epoch: what
+/** The action's time, in milliseconds since the Unix epoch: what
  *  `Date.now()` returns, so `new Date(ctx.now)` works. The server reads
- *  its clock every tick (10 ms); an operation takes that reading when it
+ *  its clock every tick (10 ms); an action takes that reading when it
  *  starts, and every phase of it is given the same value: route,
  *  prefetch, handle and render agree, over one round trip or two,
- *  however long the operation waits. Its log entry is stamped with it.
- *  An operation a worker submits is an operation of its own and has its
+ *  however long the action waits. Its log entry is stamped with it.
+ *  An action a worker submits is an action of its own and has its
  *  own `now`, not its dispatch's.
  *
- *  It is the wall clock, as it is: not an ordering. Two operations may
+ *  It is the wall clock, as it is: not an ordering. Two actions may
  *  have the same `now`, and if the machine's clock is set back, a later
- *  operation may have an earlier one. Do not use it to order writes or
+ *  action may have an earlier one. Do not use it to order writes or
  *  as a unique key.
  *
  *  A prefetch may pass it as a query parameter, `ctx.now` as it is
  *  (`db.query("... WHERE send_at <= ?1", ctx.now)`), and the server
  *  runs that query itself, in one round trip. Arithmetic on it there
- *  (`ctx.now - 86_400_000`) is correct too; the operation then takes two
+ *  (`ctx.now - 86_400_000`) is correct too; the action then takes two
  *  round trips. A `[worker]` function is not given it, and may read the
  *  real clock. */
 export type Now = number;
 
-/** The operation's randomness: values drawn by name from a seed the
- *  framework gives each operation. The same call gives the same value in
- *  every phase of one operation (route, prefetch, handle, render), and
- *  when the operation's recorded CALL is run again; another name or
- *  another operation gives an independent value. Calls keep no state:
+/** The action's randomness: values drawn by name from a seed the
+ *  framework gives each action. The same call gives the same value in
+ *  every phase of one action (route, prefetch, handle, render), and
+ *  when the action's recorded CALL is run again; another name or
+ *  another action gives an independent value. Calls keep no state:
  *  adding one changes no other's value.
  *
  *      const code = String(ctx.random.int("login_code", 1_000_000)).padStart(6, "0");
@@ -56,17 +56,17 @@ export interface Random {
   bytes(name: string, n: number): Uint8Array;
 }
 
-/** The order of dispatch: which call of which page this operation is,
+/** The order of dispatch: which call of which page this action is,
  *  as the browser's engine stated it when it called. `page` is the id of
  *  the page that called, 32 lowercase hex digits, a new one each time a
  *  page loads; `order` counts that page's calls from 1, in the order it
  *  made them.
  *
- *  `ctx.dispatch` is null for every operation no such call started: a
+ *  `ctx.dispatch` is null for every action no such call started: a
  *  navigation, a form, a request of any other client, the page's own
  *  stream (order 0, not a call), a cron's run, an
- *  operation a worker submitted, and a live page rendered again. It is
- *  the same in every phase of one operation, and in its recorded CALL. */
+ *  action a worker submitted, and a live page rendered again. It is
+ *  the same in every phase of one action, and in its recorded CALL. */
 export interface DispatchOrder {
   readonly page: string;
   readonly order: number;
@@ -97,9 +97,9 @@ export interface DispatchOrder {
 // its 30 days end. A revoke is a write: from a handle of a read it
 // fails the request.
 //
-// A cron's run and an operation a worker submits have no browser: both
+// A cron's run and an action a worker submits have no browser: both
 // are null there. They may revoke a user; signing in or out from them
-// fails the operation.
+// fails the action.
 //
 // A prefetch may pass `ctx.visitor` or `ctx.user` to a query as it is,
 // as it may `ctx.now`, and the server runs the query in the same round
@@ -113,20 +113,20 @@ export interface RouteRequest {
   path: string;
   body: string;
   params: Record<string, string>;
-  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
-  /** The operation's randomness (`Random`). */
+  /** The action's randomness (`Random`). */
   random: Random;
   /** The order of dispatch (`DispatchOrder`), or null. */
   dispatch: DispatchOrder | null;
 }
 
 /** Route result — what the route function returns. null = no match.
- *  Operation is inferred from the annotation — don't repeat it here.
+ *  Action is inferred from the annotation — don't repeat it here.
  *  id is optional — reads without an entity ID omit it (defaults to zero). */
 export interface RouteResult {
   id?: string;
@@ -138,17 +138,17 @@ export interface RouteResult {
 
 /** Prefetch context — identifies the request for prefetch SQL declarations. */
 export interface PrefetchContext {
-  operation: string;
+  action: string;
   id: string;
   data: Record<string, unknown>;
-  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
-  /** The operation's randomness (`Random`). A value drawn from it and
-   *  passed to a query makes the operation take two round trips. */
+  /** The action's randomness (`Random`). A value drawn from it and
+   *  passed to a query makes the action take two round trips. */
   random: Random;
   /** The order of dispatch (`DispatchOrder`), or null. */
   dispatch: DispatchOrder | null;
@@ -176,18 +176,18 @@ export interface PrefetchDb {
   queryAll(sql: string, ...params: unknown[]): PrefetchQuery;
 }
 
-/** Handle context — prefetched rows + the operation's data for the handle phase. */
+/** Handle context — prefetched rows + the action's data for the handle phase. */
 export interface HandleContext<P = any> {
-  operation: string;
+  action: string;
   id: string;
-  /** The operation's time, in milliseconds since the Unix epoch (`Now`). */
+  /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
   /** The browser's id (see "Who is asking" above); null for a cron's run
-   *  and for an operation a worker submits. */
+   *  and for an action a worker submits. */
   visitor: string | null;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
-  /** The operation's randomness (`Random`): a cron's run has its own. */
+  /** The action's randomness (`Random`): a cron's run has its own. */
   random: Random;
   /** The order of dispatch (`DispatchOrder`), or null. */
   dispatch: DispatchOrder | null;
@@ -197,7 +197,7 @@ export interface HandleContext<P = any> {
 
 // --- Workers ---
 //
-//   import { operation, worker } from "tigerweb-node";
+//   import { action, worker } from "tigerweb-node";
 //
 //   // [handle] .create_order
 //   export function handle(ctx: HandleContext, db: WriteDb): string {
@@ -211,16 +211,16 @@ export interface HandleContext<P = any> {
 //   // failed .payment_failed
 //   export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
 //     const charge = await provider.charge(ctx.data.amount, { signal: ctx.signal });
-//     operation.payment_charged(ctx.id, { charge_id: charge.id });
+//     action.payment_charged(ctx.id, { charge_id: charge.id });
 //   }
 //
-// A worker is one function. What it did is the one operation it names,
-// `operation.<name>(id, data)`, which the server then runs: its
-// `[prefetch]` and its `[handle]`, as any operation's, and no `render`
+// A worker is one function. What it did is the one action it names,
+// `action.<name>(id, data)`, which the server then runs: its
+// `[prefetch]` and its `[handle]`, as any action's, and no `render`
 // (nobody asked for a page). A worker that names none has done what
 // it was for, and nothing runs. One that throws, does not answer
-// within its timeout, or whose named operation does not commit has its
-// `// failed` operation run instead, given a `WorkerFailure`.
+// within its timeout, or whose named action does not commit has its
+// `// failed` action run instead, given a `WorkerFailure`.
 
 /** The type of `worker` (worker.ts): `worker.<name>(id, data)` asks for
  *  the worker `<name>` to run after the calling handle's writes are
@@ -233,52 +233,53 @@ export type Workers = {
   readonly [name: string]: (id: string, data?: Record<string, unknown>) => void;
 };
 
-/** The type of `operation` (operation.ts): `operation.<name>(id, data)`
- *  names the operation the server runs for this worker's run, once the
+/** The type of `action` (action.ts): `action.<name>(id, data)`
+ *  names the action the server runs for this worker's run, once the
  *  worker has returned. It records the call and returns nothing. Only a
- *  `[worker]` function calls it, once per run, and only an operation
+ *  `[worker]` function calls it, once per run, and only an action
  *  its own body names (the build reads the names there); `id` is 32 hex
  *  characters, `data` an object of at most 4096 bytes as JSON. Past any
  *  of these the call throws, and the run fails even if the throw is
  *  caught. */
-export type Operations = {
+export type Actions = {
   readonly [name: string]: (id: string, data?: Record<string, unknown>) => void;
 };
 
 /** What a `[worker]` function is given: the id and the data of the
  *  `worker.<name>(id, data)` call that asked for it, and the signal of
  *  its run. No `now` and no `random`: a worker runs outside any
- *  operation, and may read the real clock and use the platform's
+ *  action, and may read the real clock and use the platform's
  *  randomness. */
 export interface WorkerContext<D = Record<string, any>> {
   id: string;
   data: D;
   /** Aborted when the run has passed its `// timeout`: the server has
    *  ended the run as `"no_answer"` and is running its failure
-   *  operation. Pass it to what the worker waits on (`fetch`, a
+   *  action. Pass it to what the worker waits on (`fetch`, a
    *  provider's client) so the work stops too. A worker that goes on
    *  regardless is stopped: its process is killed. */
   signal: AbortSignal;
 }
 
-/** How a worker's run ended without its operation committing, as its
- *  failure operation is told: `"threw"`, the worker threw (or broke
- *  a rule of `operation`, or returned a value); `"no_answer"`, it did not
+/** How a worker's run ended without its action committing, as its
+ *  failure action is told: `"threw"`, the worker threw (or broke
+ *  a rule of `action`, or returned a value); `"no_answer"`, it did not
  *  answer within its timeout, or its process ended, or the server
  *  stopped before it ran; `"operation_failed"`, it returned and named an
- *  operation, and that operation did not commit. None of them says that
+ *  action, and that action did not commit. None of them says that
  *  nothing happened outside: the work may have been done. */
 export type WorkerEnded = "threw" | "no_answer" | "operation_failed";
 
-/** The data a worker's failure operation (`// failed .name`) is given,
- *  as `ctx.data`. When the run named an operation that did not commit
+/** The data a worker's failure action (`// failed .name`) is given,
+ *  as `ctx.data`. When the run named an action that did not commit
  *  (`"operation_failed"`), `named` is what it named, as it named it: the
  *  worker had its answer, and only recording it failed. */
 export type WorkerFailure<D = Record<string, any>, N = Record<string, any>> =
   | WorkerFailureCommon<D, "threw" | "no_answer">
   | (WorkerFailureCommon<D, "operation_failed"> & {
       named: {
-        /** The operation's name. */
+        /** The action's name. The key is `operation`, the word the server
+         *  and its log use (docs/internal/decision-action-at-the-edge.md). */
         operation: string;
         /** Its id: 32 hex characters. */
         id: string;
@@ -288,7 +289,7 @@ export type WorkerFailure<D = Record<string, any>, N = Record<string, any>> =
     });
 
 interface WorkerFailureCommon<D, E extends WorkerEnded> {
-  /** The worker's name. Several workers may share one failure operation. */
+  /** The worker's name. Several workers may share one failure action. */
   worker: string;
   ended: E;
   /** The data the worker was dispatched with. */
@@ -318,7 +319,7 @@ export interface WriteDb {
  *  `INSERT ... ON CONFLICT`, which can change none or many: `.expectRows(1)`, or `.expectRows("any")` for a write that
  *  may rightly change any number. The server compares SQLite's count of
  *  the rows the statement changed (rows a trigger changes are not
- *  counted), in the transaction; a difference fails the operation and
+ *  counted), in the transaction; a difference fails the action and
  *  nothing of it is saved. */
 export interface WriteRows {
   expectRows(rows: number | "any"): void;
@@ -326,23 +327,23 @@ export interface WriteRows {
 
 /** Render context — status + prefetched data for producing HTML.
  *
- *  A live operation (`// live` under its route's `// match GET`) is
+ *  A live action (`// live` under its route's `// match GET`) is
  *  rendered again, all four phases, whenever a table its queries read
  *  is written: for the same browser (`visitor`, `user`) and with a new
  *  `now`. The page is sent only when it differs from the last one sent,
  *  so a render that prints `now` is sent at every such write. */
 export interface RenderContext<P = any> {
-  operation: string;
+  action: string;
   id: string;
-  /** The operation's time, in milliseconds since the Unix epoch (`Now`):
+  /** The action's time, in milliseconds since the Unix epoch (`Now`):
    *  the one `handle` was given. */
   now: Now;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
   user: string | null;
-  /** The operation's randomness (`Random`): the same values `handle`
-   *  drew. A live page rendered again is a new operation, with new ones. */
+  /** The action's randomness (`Random`): the same values `handle`
+   *  drew. A live page rendered again is a new action, with new ones. */
   random: Random;
   /** The order of dispatch (`DispatchOrder`), or null. */
   dispatch: DispatchOrder | null;
@@ -386,28 +387,28 @@ export function shortId(id: string): string {
   return id.slice(0, 8);
 }
 
-/** The phases a request runs: the keys of an operation's entry in the
+/** The phases a request runs: the keys of an action's entry in the
  *  generated phases table (codegen.ts writes them in this order). Here,
  *  in a module that imports nothing, so codegen.ts and dispatch.ts share
  *  one list. */
 export const phaseNames = ["route", "prefetch", "handle", "render"] as const;
 export type PhaseName = (typeof phaseNames)[number];
 
-/** What an operation is: a request (a browser's), a worker (one
+/** What an action is: a request (a browser's), a worker (one
  *  function, run in a worker process), a cron (run on the server's
  *  schedule) or submitted (named by a worker, as a call or as its
  *  `// failed`, and with no `[route]`: the server alone runs it). An
- *  operation a worker names that has a `[route]` is a request. */
+ *  action a worker names that has a `[route]` is a request. */
 export type OperationKind = "request" | "worker" | "cron" | "submitted";
 
 const workerPhases = Object.freeze([] as const);
 const prefetchHandlePhases = Object.freeze(["prefetch", "handle"] as const);
 
-/** The keys an operation of each kind has in the generated phases
+/** The keys an action of each kind has in the generated phases
  *  table, exactly, in the order codegen.ts writes them. A request runs
  *  all four (its `handle` may be skipped: `handle: null`); a worker has
  *  none (its function is in the workers table); a cron and a submitted
- *  operation are a prefetch and a handle. The one list codegen.ts
+ *  action are a prefetch and a handle. The one list codegen.ts
  *  writes by and dispatch.ts checks. */
 export function phasesRequired(kind: OperationKind): readonly PhaseName[] {
   switch (kind) {

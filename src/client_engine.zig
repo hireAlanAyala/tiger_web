@@ -396,7 +396,7 @@ test "client_engine: the file is the modules in order, each a scope, around the 
     try testing.expect(std.mem.indexOf(u8, file, "\nconst arrival = module3;\n") != null);
     try testing.expect(std.mem.indexOf(u8, file, "\nconst { development, routes, handlers, " ++
         "texts, attrs, scripts, codes } = module4;\n") != null);
-    try testing.expect(std.mem.indexOf(u8, file, "\nreturn { operation };\n})();\n") != null);
+    try testing.expect(std.mem.indexOf(u8, file, "\nreturn { action };\n})();\n") != null);
 
     // The file follows the table.
     const other = (try join(arena.allocator(), "const development = true\n" ++ table_exports)).file;

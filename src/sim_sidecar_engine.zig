@@ -836,7 +836,7 @@ test "engine stream: a request of its key refused for its paused operation leave
     h.sidecar_replace_closed();
     try std.testing.expect(streams_tests.pause_ticks_of(&h, project.live_operation_two_trips) > 0);
     try client_connect(&h, client_first + 2);
-    try expect_kept(&h, client_first, client_first + 2, "its operation is paused");
+    try expect_kept(&h, client_first, client_first + 2, "its action is paused");
 }
 
 test "engine stream: a request of its key refused for no place leaves it open" {

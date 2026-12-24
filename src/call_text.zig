@@ -295,7 +295,7 @@ pub fn CallTextType(comptime Project: type) type {
                     "in is on some browser", .{});
             }
             if (std.mem.allEqual(u8, &context.seed, 0)) {
-                return refuse(arena, d, "context.seed: all zeros: no operation has that seed, " ++
+                return refuse(arena, d, "context.seed: all zeros: no action has that seed, " ++
                     "and the handlers refuse it", .{});
             }
             // `dispatch_read` took both or neither.
@@ -326,8 +326,8 @@ pub fn CallTextType(comptime Project: type) type {
                 .native => return refuse(arena, d, "operation: .{s} has a native Zig handler: " ++
                     "the server calls it with no CALL", .{name}),
                 .worker => return refuse(arena, d, "operation: .{s} is a worker: its function " ++
-                    "runs in a worker process, which is given no CALL; the operation it " ++
-                    "names, or its failure operation, has CALLs of its own", .{name}),
+                    "runs in a worker process, which is given no CALL; the action it " ++
+                    "names, or its failure action, has CALLs of its own", .{name}),
                 .cron => {
                     if (call.kind != .handle_render) {
                         return refuse(arena, d, "kind: .{s} is a cron: its run is a " ++
@@ -360,7 +360,7 @@ pub fn CallTextType(comptime Project: type) type {
             if (call.context.visitor != 0) {
                 if (call.kind == .submitted_prefetch) {
                     return refuse(arena, d, "context.visitor: a submitted_prefetch is of an " ++
-                        "operation the server submits for a worker, which has no browser: " ++
+                        "action the server submits for a worker, which has no browser: " ++
                         "null (with a visitor, .{s} is a request's, and its first trip is a " ++
                         "route_prefetch)", .{name});
                 }
@@ -369,10 +369,10 @@ pub fn CallTextType(comptime Project: type) type {
             if (!Project.submitted(operation)) {
                 if (call.kind == .submitted_prefetch) {
                     return refuse(arena, d, "kind: .{s} is named by no worker: only an " ++
-                        "operation a worker submits is given a submitted_prefetch", .{name});
+                        "action a worker submits is given a submitted_prefetch", .{name});
                 }
                 return refuse(arena, d, "context.visitor: .{s} is a request's " ++
-                    "operation, and a request has a visitor", .{name});
+                    "action, and a request has a visitor", .{name});
             }
             // A submitted_prefetch's request, which none has, is
             // `route_check`'s to refuse.
@@ -395,7 +395,7 @@ pub fn CallTextType(comptime Project: type) type {
                 return;
             };
             if (call.kind == .submitted_prefetch) {
-                return refuse(arena, d, "route: a submitted operation has no request", .{});
+                return refuse(arena, d, "route: a submitted action has no request", .{});
             }
             if (route.path.len == 0 or route.path[0] != '/') {
                 return refuse(arena, d, "route.path: a path begins with /", .{});
@@ -786,7 +786,7 @@ pub fn CallTextType(comptime Project: type) type {
 
         fn operation_decode(arena: std.mem.Allocator, d: *Diagnostic, value: u16) Error!Operation {
             return std.meta.intToEnum(Operation, value) catch
-                refuse(arena, d, "frame: operation {d}: no operation of this build has it", .{
+                refuse(arena, d, "frame: action {d}: no action of this build has it", .{
                     value,
                 });
         }
@@ -1043,7 +1043,7 @@ pub fn CallTextType(comptime Project: type) type {
                 call.operation = std.meta.stringToEnum(Operation, name) orelse return refuse(
                     arena,
                     d,
-                    "operation: \"{s}\": no operation of this build has that name",
+                    "operation: \"{s}\": no action of this build has that name",
                     .{name},
                 );
                 call.id = try id_of(arena, d, top.get("id").?, "id");
@@ -2052,7 +2052,7 @@ test "call text: what is not a CALL is refused, naming the field" {
         .{
             "\"operation\": \"list_things\"",
             "\"operation\": \"lost_things\"",
-            "operation: \"lost_things\": no operation",
+            "operation: \"lost_things\": no action",
         },
         .{
             "\"operation\": \"list_things\"",
@@ -2209,7 +2209,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     var cases: [12]Case = undefined;
     for (&cases) |*case| case.call = named;
     cases[0].call.context.visitor = visitor;
-    cases[0].message = "context.visitor: a submitted_prefetch is of an operation the server " ++
+    cases[0].message = "context.visitor: a submitted_prefetch is of an action the server " ++
         "submits for a worker, which has no browser";
     cases[1].call.operation = .get_thing;
     cases[1].message = "kind: .get_thing is named by no worker";
@@ -2217,7 +2217,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     cases[2].call.context.visitor = 0;
     cases[2].call.context.user = 0;
     cases[2].call.context.dispatch = http.Dispatch.none;
-    cases[2].message = "context.visitor: .get_thing is a request's operation, and a request " ++
+    cases[2].message = "context.visitor: .get_thing is a request's action, and a request " ++
         "has a visitor";
     cases[3].call = calls[1];
     cases[3].call.operation = .add_thing;
@@ -2238,7 +2238,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     cases[8].call.operation = .root;
     cases[8].message = "never given";
     cases[9].call.route = .{ .method = .get, .path = "/x", .params = null };
-    cases[9].message = "route: a submitted operation has no request";
+    cases[9].message = "route: a submitted action has no request";
     cases[10].call.rows = named_handle.rows;
     cases[10].message = "rows: only a handle_render carries rows";
     cases[11].call.context.dispatch = .{ .page = 1, .order = 1 };
@@ -2262,7 +2262,7 @@ test "call text: a submitted operation has no visitor; with one, it is a request
     diagnostic = .{};
     const imported = TestText.import_frame(arena, edited, frame, &diagnostic);
     try testing.expectError(error.Refused, imported);
-    try test_contains(diagnostic.message, "a submitted_prefetch is of an operation");
+    try test_contains(diagnostic.message, "a submitted_prefetch is of an action");
 }
 
 test "call text: the limits a server holds its CALLs to" {

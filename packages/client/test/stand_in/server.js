@@ -4,8 +4,8 @@
 //   - a navigation (no Kissly-Request): the render's document, with its
 //     answer script appended, under the policy;
 //   - a call: one `kissly` event on a response that ends;
-//   - a live operation asked for with Kissly-Stream: 1: a stream keyed by
-//     (visitor, page, operation), which a request of the same key replaces,
+//   - a live action asked for with Kissly-Stream: 1: a stream keyed by
+//     (visitor, page, action), which a request of the same key replaces,
 //     with heartbeats, a lifetime, the refusal for room with `retry:`, and
 //     an end with the terminating chunk; no `retry:` at its opening;
 //     over HTTP/1.0, which has no chunked response, one answer as a call's
@@ -481,7 +481,7 @@ export function standIn(engineFile) {
   return { server, control }
 }
 
-// The server's operations: one less than the engine's table (`gone`).
+// The server's actions: one less than the engine's table (`gone`).
 function routesOf(db) {
   const route = (op, method, path, options) => ({ op, method, path, live: false, reads: [], writes: [], ...options })
   const buy = ({ id }) => {

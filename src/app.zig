@@ -230,8 +230,8 @@ comptime {
     for (worker_operations) |named| {
         for (named) |target| {
             if (failure_operations[@intFromEnum(target)]) {
-                @compileError("operation " ++ @tagName(target) ++ " is named by a worker " ++
-                    "and is a worker's failure operation: to fail, a worker throws");
+                @compileError("action " ++ @tagName(target) ++ " is named by a worker " ++
+                    "and is a worker's failure action: to fail, a worker throws");
             }
         }
     }
@@ -408,8 +408,8 @@ comptime {
         if (!page) continue;
         const operation: Operation = @enumFromInt(value);
         if (!handler_dispatch.is_sidecar_operation(operation)) {
-            @compileError("operation " ++ @tagName(operation) ++ " is a page of the engine " ++
-                "and has a Zig handler: only a sidecar's operation renders a list");
+            @compileError("action " ++ @tagName(operation) ++ " is a page of the engine " ++
+                "and has a Zig handler: only a sidecar's action renders a list");
         }
     }
 }
@@ -442,8 +442,8 @@ comptime {
         if (!live) continue;
         const operation: Operation = @enumFromInt(value);
         if (!handler_dispatch.is_sidecar_operation(operation)) {
-            @compileError("operation " ++ @tagName(operation) ++ " is live and has a Zig " ++
-                "handler: only a sidecar's operation can be live");
+            @compileError("action " ++ @tagName(operation) ++ " is live and has a Zig " ++
+                "handler: only a sidecar's action can be live");
         }
     }
 }

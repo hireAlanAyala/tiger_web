@@ -255,7 +255,7 @@ pub fn example_piece(kind: Kind) ?Example {
         },
         .client_handler_async_returns_false => .{
             .path = ts,
-            .source = page("<form onsubmit=\"await operation.save_note(null, {}); " ++
+            .source = page("<form onsubmit=\"await action.save_note(null, {}); " ++
                 "return false\">x</form>"),
             .at = "return false",
         },
@@ -506,21 +506,27 @@ pub fn example_code(kind: Kind) ?Example {
             .at = "x = a",
             .name = "Unexpected token '||'",
         },
-        .client_operation_computed => .{
+        .client_action_computed => .{
             .path = ts,
-            .source = page("<button onclick=\"operation[name](null, {})\">x</button>"),
-            .at = "operation[name]",
+            .source = page("<button onclick=\"action[name](null, {})\">x</button>"),
+            .at = "action[name]",
         },
-        .client_operation_unknown => .{
+        .client_action_unknown => .{
             .path = ts,
-            .source = page("<button onclick=\"operation.save_nte(null, {})\">x</button>"),
+            .source = page("<button onclick=\"action.save_nte(null, {})\">x</button>"),
             .at = "save_nte",
             .name = "save_nte",
         },
-        .client_operation_in_binding => .{
+        .client_action_in_binding => .{
             .path = ts,
-            .source = page("<p>{{operation.save_note(null, {})}}</p>"),
-            .at = "operation.save_note",
+            .source = page("<p>{{action.save_note(null, {})}}</p>"),
+            .at = "action.save_note",
+        },
+        .client_operation_renamed => .{
+            .path = ts,
+            .source = page("<button onclick=\"operation.save_note(null, {})\">x</button>"),
+            .at = "operation",
+            .name = "save_note",
         },
         .client_document_write => .{
             .path = ts,

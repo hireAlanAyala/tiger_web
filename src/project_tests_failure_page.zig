@@ -59,7 +59,7 @@ test "scaffolded project: under dev a failure's page shows its record, and its c
     const hex = try shell.fmt("{x:0>32}", .{reference});
     for ([_][]const u8{
         "<section data-tiger-web-record ",
-        "operation  .request_stamp&#10;stage      handle_pending&#10;" ++
+        "action     .request_stamp&#10;stage      handle_pending&#10;" ++
             "cause      sidecar_failed (application)&#10;applied    nothing&#10;call took  ",
         // The SDK's text names where it threw after it.
         "&#10;error      [handle] .request_stamp: handle failed after its dispatch (at handle (",

@@ -284,7 +284,7 @@ pub fn ServerStreamsType(comptime Connection: type, comptime operations_count: u
                     .{ conn.fd, retry_ms },
                 ),
                 .paused => |retry_ms| log.mark.debug(
-                    "stream: refused, its operation is paused fd={d} retry={d}ms",
+                    "stream: refused, its action is paused fd={d} retry={d}ms",
                     .{ conn.fd, retry_ms },
                 ),
                 .session => |retry_ms| log.mark.debug(

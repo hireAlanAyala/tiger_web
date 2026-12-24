@@ -4,6 +4,13 @@ The sidecar communicates with the server over shared memory (SHM).
 This document is the complete adapter contract — everything a new
 language implementation needs.
 
+What this protocol calls an **operation** is what a user of the
+framework calls an **action**: the same thing, one name in the
+handlers, the browser and the guide, the other in the wire, the
+registry (`operations.json`), the manifest and the log. An adapter
+reads and writes the wire's names as they are below, and shows its
+users the word action.
+
 ## Startup
 
 The server creates two SHM regions:
@@ -794,7 +801,7 @@ failure  [flag: 0x01][text: 0 to worker_result_max bytes]
 ```
 
 `operation` is the value of the operation the worker named with
-`operation.x(id, data)`, as a CALL carries one. The server checks that
+`action.x(id, data)`, as a CALL carries one. The server checks that
 it names an operation and one this worker's source names; a RESULT
 that fails either check, or does not parse (bytes after operation 0,
 data under 2 bytes or over the limit, a flag that is neither), fails

@@ -12,9 +12,9 @@
 //   2. What a stream draws, nothing else touches: markup for an element a
 //      stream drew, for one inside it, or for one that holds it, is not
 //      applied unless it comes from that stream. Another stream's markup
-//      too: of two live operations, one drawing inside the other's
+//      too: of two live actions, one drawing inside the other's
 //      element, the first to draw keeps it and the other draws nothing.
-//   3. Of two calls of one read operation, an answer to the earlier is
+//   3. Of two calls of one read action, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
 // Within an answer: its markup in the list's order, each top-level element
@@ -37,19 +37,19 @@
 //                 sum of the key's last event if all its markup was applied,
 //                 else null. heard: an event of this instance has arrived
 //                 while it was current. A key is a live
-//                 operation's name: the server keys a stream by (visitor,
-//                 page, operation), and a document has one visitor and page.
+//                 action's name: the server keys a stream by (visitor,
+//                 page, action), and a document has one visitor and page.
 //   owner         element id -> the key of the stream that drew it. Ids, not
 //                 nodes: an id survives the swap, which may replace a node.
 //   documentOwner the key of the stream whose events are whole documents,
 //                 or null
-//   readApplied   read operation -> the highest order of its calls whose
+//   readApplied   read action -> the highest order of its calls whose
 //                 answer was applied (rule 3)
 //
 // The facts of one answer:
 //   build, sum    its stamp
 //   call          { op, order, read } when it answers a call (a call of a
-//                 live operation is answered by its stream's first event),
+//                 live action is answered by its stream's first event),
 //                 else null
 //   stream        { key, instance } for a stream's event, else null
 //   items         the answer's list, in order: { kind: 'js' }, { kind:
@@ -89,7 +89,7 @@ export function initial(build) {
   return { build, outOfDate: false, streams: {}, owner: {}, documentOwner: null, readApplied: {} }
 }
 
-// A stream is opened (a document stamped live, a call of a live operation,
+// A stream is opened (a document stamped live, a call of a live action,
 // a reopening): a new instance, whose start makes every older one's events
 // ignored. A live document's stream starts with the document's sum, so its
 // first event repeats nothing, and draws the body from the load.
@@ -192,7 +192,7 @@ export function arrive(state, facts) {
   if (facts.call !== null && facts.call.read) {
     const applied = next.readApplied[facts.call.op]
     if (applied !== undefined && applied > facts.call.order) {
-      return decided(next, false, 'rule 3: a later call of this read operation was applied', [],
+      return decided(next, false, 'rule 3: a later call of this read action was applied', [],
         true, false)
     }
   }

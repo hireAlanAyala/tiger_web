@@ -164,7 +164,7 @@ function outcomeKeysCheck(operation: string, outcome: object): void {
     if (key === "id") continue;
     if (key === "body") {
       throw new Error(`[route] .${operation}: route returned \`body\`: a route returns ` +
-        `the operation's data as \`data\` (\`req.body\` is the request's own)`);
+        `the action's data as \`data\` (\`req.body\` is the request's own)`);
     }
     throw new Error(`[route] .${operation}: route returned \`${key}\`, which nothing ` +
       `reads: a route returns ${outcomeKeys.map((name) => `\`${name}\``).join(", ")}`);

@@ -1,22 +1,22 @@
-// `operation`: what a worker's run did.
+// `action`: what a worker's run did.
 //
-//   import { operation } from "tigerweb-node";
+//   import { action } from "tigerweb-node";
 //
 //   // [worker] .charge_payment
 //   // timeout 30s
 //   // failed .payment_failed
 //   export async function charge_payment(ctx: WorkerContext, db: ReadDb) {
 //     const charge = await provider.charge(ctx.data.amount, { signal: ctx.signal });
-//     operation.payment_charged(ctx.id, { charge_id: charge.id });
+//     action.payment_charged(ctx.id, { charge_id: charge.id });
 //   }
 //
-// The call runs nothing. It records which operation the server is to
+// The call runs nothing. It records which action the server is to
 // run for this run, with what id and data, and the worker host sends
 // that in the run's RESULT once the function has returned
-// (worker_host.ts). A run names at most one operation; one that names
+// (worker_host.ts). A run names at most one action; one that names
 // none has done what it was for.
 //
-// `operation` itself holds nothing, as `worker` holds nothing
+// `action` itself holds nothing, as `worker` holds nothing
 // (worker.ts): which run a call belongs to is the execution it is made
 // in. The worker host runs each function inside a scope of its own
 // (`runWorker`), and a call finds the scope it is running in. A call
@@ -27,7 +27,7 @@
 // one run of this process, and a call that finds no scope while a run
 // is open is that run's, made from a callback that lost its scope.
 //
-// A call that breaks a rule (a second call, an operation the worker's
+// A call that breaks a rule (a second call, an action the worker's
 // body does not name, an id or data that is not one, a call that lost
 // its run's scope) throws, and marks the run: the run fails with that
 // error whatever the function does with the throw. A worker that
@@ -37,14 +37,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { worker_result_max } from "./protocol_generated.ts";
 import { bodyJson, idBytes, idPattern } from "./worker.ts";
-import { assert, type Operations } from "./types.ts";
+import { assert, type Actions } from "./types.ts";
 
-/** One `operation.<name>(id, data)` call, in wire form. */
+/** One `action.<name>(id, data)` call, in wire form. */
 export interface OperationCall {
-  /** The operation's name, for what is said of the call. */
+  /** The action's name, for what is said of the call. */
   name: string;
-  /** The operation's value (`OperationValues`): what the RESULT carries.
-   *  Never 0, which is no operation. */
+  /** The action's value (`OperationValues`): what the RESULT carries.
+   *  Never 0, which is no action. */
   operation: number;
   /** 16 bytes, little-endian: the encoding of a CALL's id. */
   id: Uint8Array;
@@ -55,10 +55,10 @@ export interface OperationCall {
 /** The run of one worker function: what it may name, and what it named. */
 export class RunScope {
   readonly worker: string;
-  /** The operations the worker's body names (the generated table's
+  /** The actions the worker's body names (the generated table's
    *  `operations`): the only ones it may call. */
   readonly operations: ReadonlySet<string>;
-  /** Every operation of the project, by name: the value a call is
+  /** Every action of the project, by name: the value a call is
    *  sent as. */
   readonly operationValues: Readonly<Record<string, number>>;
   /** False once the worker's function has settled. */
@@ -129,11 +129,11 @@ export async function runWorker<C, D>(
   if (returned !== undefined) {
     throw new Error(
       `the worker .${scope.worker} returned a value; a worker returns nothing: what it did ` +
-      `is the operation it names, operation.<name>(id, data)`);
+      `is the action it names, action.<name>(id, data)`);
   }
   // Set by the function's calls, which the checker cannot see.
   const named = scope.call as OperationCall | null;
-  assert(named === null || named.operation !== 0, "a call names an operation");
+  assert(named === null || named.operation !== 0, "a call names an action");
 }
 
 const encoder = new TextEncoder();
@@ -144,42 +144,42 @@ function call(name: string, id: unknown, data: unknown): void {
     const lost = open.scope;
     if (lost === null) {
       throw new Error(
-        `operation.${name}: only a worker can name an operation. This call is not inside a ` +
+        `action.${name}: only a worker can name an action. This call is not inside a ` +
         `[worker]'s run (a handle, a prefetch, a route, a render and code run at import cannot).`);
     }
     assert(lost.open, "the open run's scope is open until it settles");
     const error = new Error(
-      `operation.${name}: the worker .${lost.worker} is running, but this call lost its run: ` +
+      `action.${name}: the worker .${lost.worker} is running, but this call lost its run: ` +
       `it was made from a callback that a library ran outside the run's execution. Name the ` +
-      `operation from the worker's own code, after an await of that callback's result.`);
+      `action from the worker's own code, after an await of that callback's result.`);
     if (lost.refused === null) lost.refused = error;
     throw error;
   }
   if (!scope.open) {
     throw new Error(
-      `operation.${name}: the worker .${scope.worker} has already ended. A worker names its ` +
-      `operation before it returns, not from a callback that outlives its run.`);
+      `action.${name}: the worker .${scope.worker} has already ended. A worker names its ` +
+      `action before it returns, not from a callback that outlives its run.`);
   }
   const refuse = (reason: string): never => {
-    const error = new Error(`operation.${name}: ${reason}`);
+    const error = new Error(`action.${name}: ${reason}`);
     if (scope.refused === null) scope.refused = error;
     throw error;
   };
   if (scope.call !== null) {
-    refuse(`a run names one operation, and .${scope.worker} has named .${scope.call.name}`);
+    refuse(`a run names one action, and .${scope.worker} has named .${scope.call.name}`);
   }
   if (!scope.operations.has(name)) {
     refuse(`.${scope.worker}'s body does not name .${name}: a worker may name only the ` +
-      `operations written in its own body, operation.${name}(id, data)`);
+      `actions written in its own body, action.${name}(id, data)`);
   }
   const value = Object.hasOwn(scope.operationValues, name) ? scope.operationValues[name] : 0;
   if (!Number.isInteger(value) || value <= 0) {
-    refuse(`.${name} is not an operation of this project's build`);
+    refuse(`.${name} is not an action of this project's build`);
   }
   if (typeof id !== "string" || !idPattern.test(id)) {
     refuse(`the first argument is the id, 32 hex characters; got ${JSON.stringify(id)}`);
   }
-  const checked = bodyJson(data, "the data", "the operation's ctx.data");
+  const checked = bodyJson(data, "the data", "the action's ctx.data");
   if ("refused" in checked) return refuse(checked.refused);
   const dataBytes = encoder.encode(checked.json);
   if (dataBytes.length > worker_result_max) {
@@ -189,16 +189,16 @@ function call(name: string, id: unknown, data: unknown): void {
 }
 
 /**
- * `operation.<name>(id, data)`: name the operation the server runs for
+ * `action.<name>(id, data)`: name the action the server runs for
  * this worker's run, with this id and data, once the worker returns.
  * Returns nothing.
  */
-export const operation: Operations = new Proxy(Object.freeze({}) as Operations, {
+export const action: Actions = new Proxy(Object.freeze({}) as Actions, {
   get(_target, name) {
     if (typeof name !== "string") return undefined;
     return (id: string, data?: Record<string, unknown>) => call(name, id, data);
   },
   set() {
-    throw new Error("operation: nothing can be assigned to it");
+    throw new Error("action: nothing can be assigned to it");
   },
 });

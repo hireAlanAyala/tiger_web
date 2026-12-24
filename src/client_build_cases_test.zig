@@ -779,33 +779,63 @@ test "client_build cases: the mirrored-input rule: the tag goes on in another li
     try refused_at("h/a.ts", source, .client_mirror_unchecked, "<input", 1);
 }
 
-test "client_build cases: operation: an unknown name" {
+test "client_build cases: action: an unknown name" {
     const source = head_build ++
         "export function render(ctx) {\n" ++
         "  return `<div><script type=\"kissly\">\n" ++
         "    sig s = \"\";\n" ++
-        "    async function go() { s = await operation.save_nots(\"1\", {}); }\n" ++
+        "    async function go() { s = await action.save_nots(\"1\", {}); }\n" ++
         "  </script></div>`;\n" ++
         "}";
-    try refused_at("h/a.ts", source, .client_operation_unknown, "save_nots", 1);
+    try refused_at("h/a.ts", source, .client_action_unknown, "save_nots", 1);
 }
 
-test "client_build cases: operation[name]" {
+test "client_build cases: action[name]" {
     const source = head_build ++
         "export function render(ctx) {\n" ++
         "  return `<div><script type=\"kissly\">sig s = \"\";</script><button " ++
-        "onclick=\"operation[this.dataset.op]('1', {})\">x</button></div>`;\n" ++
+        "onclick=\"action[this.dataset.op]('1', {})\">x</button></div>`;\n" ++
         "}";
-    try refused_at("h/a.ts", source, .client_operation_computed, "operation[", 1);
+    try refused_at("h/a.ts", source, .client_action_computed, "action[", 1);
 }
 
-test "client_build cases: operation called inside {{ }}" {
+test "client_build cases: action called inside {{ }}" {
     const source = head_build ++
         "export function render(ctx) {\n" ++
         "  return `<div><script type=\"kissly\">sig s = " ++
-        "\"\";</script><p>{{operation.save_note(\"1\", {})}}</p></div>`;\n" ++
+        "\"\";</script><p>{{action.save_note(\"1\", {})}}</p></div>`;\n" ++
         "}";
-    try refused_at("h/a.ts", source, .client_operation_in_binding, "operation.save_note", 1);
+    try refused_at("h/a.ts", source, .client_action_in_binding, "action.save_note", 1);
+}
+
+test "client_build cases: operation, the global's old name, is refused with the new one" {
+    const script = head_build ++
+        "export function render(ctx) {\n" ++
+        "  return `<div><script type=\"kissly\">\n" ++
+        "    sig s = \"\";\n" ++
+        "    async function go() { s = await operation.save_note(\"1\", {}); }\n" ++
+        "  </script></div>`;\n" ++
+        "}";
+    try refused_at("h/a.ts", script, .client_operation_renamed, "operation", 1);
+    const handler = head_build ++
+        "export function render(ctx) {\n" ++
+        "  return `<div><script type=\"kissly\">sig s = \"\";</script><button " ++
+        "onclick=\"await operation.cancel_order('1', {})\">x</button></div>`;\n" ++
+        "}";
+    try refused_at("h/a.ts", handler, .client_operation_renamed, "operation", 1);
+
+    // A page's own `operation` that calls no action of the project is
+    // the page's: the old name is refused only where it called one.
+    const own = head_build ++
+        "export function render(ctx) {\n" ++
+        "  return `<div><script type=\"kissly\">\n" ++
+        "    sig s = \"\";\n" ++
+        "    const operation = { kind: \"x\" };\n" ++
+        "    function go() { s = operation.kind; }\n" ++
+        "  </script></div>`;\n" ++
+        "}";
+    const result = try built(&.{.{ .path = "h/a.ts", .content = own }}, &operations_build);
+    build_done(result);
 }
 
 test "client_build cases: positions: inside a multi-line template literal, holes before the piece" {
@@ -992,7 +1022,7 @@ test "client_build cases: positions: the same file without the hole" {
     const handler = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "n = n + 1\""),
         "  #: { w: \"h/m.ts:#:#\", e: \"click\", t: \"button\", " ++
-            "f: function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n} },",
+            "f: function ($ks, $kf, action, event) {\n$ks.n = $ks.n + 1\n} },",
     });
     try expect_pattern(table_section(table, "handlers"), handler);
 }
@@ -1607,7 +1637,7 @@ test "client_build cases: [3 helper] the helper's handler has one id in both pag
     const at = std.mem.indexOf(u8, handlers, entry).?;
     const rest = handlers[at..][0..std.mem.indexOf(u8, handlers[at..], "window.").?];
     try testing.expect(std.mem.endsWith(u8, rest, "\", e: \"click\", t: \"button\", " ++
-        "f: function ($ks, $kf, operation, event) {\n"));
+        "f: function ($ks, $kf, action, event) {\n"));
 }
 
 test "client_build cases: 4 markup built by .map(...).join(\"\")" {

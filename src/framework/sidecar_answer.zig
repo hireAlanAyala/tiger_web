@@ -488,8 +488,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 const revokes = slot.handle_session.revokes() != null;
                 if (write_count > 0 or dispatch_count > 0 or revokes) {
                     log.mark.warn("ref={x:0>32}: " ++
-                        "sidecar: read operation .{s} returned {d} writes, " ++
-                        "{d} dispatches and {s}. Refused: the operation is not marked as " ++
+                        "sidecar: read action .{s} returned {d} writes, " ++
+                        "{d} dispatches and {s}. Refused: the action is not marked as " ++
                         "a write. Rebuild the project.", .{
                         reference,
                         @tagName(slot.operation),
@@ -1171,7 +1171,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // (`registryCheck` in dispatch.ts).
             if (op.is_worker()) {
                 log.mark.warn("ref={x:0>32}: " ++
-                    "route_prefetch: route result names .{s}, a worker's operation", .{
+                    "route_prefetch: route result names .{s}, a worker's action", .{
                     reference,
                     @tagName(op),
                 });

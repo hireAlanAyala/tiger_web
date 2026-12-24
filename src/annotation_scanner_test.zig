@@ -1262,7 +1262,7 @@ const test_failed_phases =
     \\
 ;
 
-test "scan: a mistyped directive is one error, its annotation still the operation's phase" {
+test "scan: a mistyped directive is one error, its annotation still the action's phase" {
     // A mistyped `// match`: the [route] is still the operation's, so
     // it is not also said to have none.
     try test_scan_one_error(
@@ -1318,7 +1318,7 @@ test "scan: a mistyped directive is one error, its annotation still the operatio
     );
 }
 
-test "scan: a refused declaration is one error, its annotation still the operation's phase" {
+test "scan: a refused declaration is one error, its annotation still the action's phase" {
     // Not exported: the [route] is still the operation's.
     try test_scan_one_error(
         "// [route] .create_item\n// match POST /items\nfunction route() { return null; }\n" ++
@@ -2011,7 +2011,7 @@ fn test_registry_assign(
     return added;
 }
 
-test "registry: new operations are numbered by name, not by scan order" {
+test "registry: new actions are numbered by name, not by scan order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -2068,7 +2068,7 @@ test "registry: existing numbers are kept and a freed number is never reused" {
     try std.testing.expectEqual(@as(usize, 4), registry.items.len);
 }
 
-test "registry: an operation past the last number is an error, not a wrapped number" {
+test "registry: an action past the last number is an error, not a wrapped number" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -2089,13 +2089,13 @@ test "registry: an operation past the last number is an error, not a wrapped num
     registry.items[1].value = 1;
     const long = "a" ** (build_diagnostic.operation_name_size_max + 1);
     for ([_]struct { name: []const u8, kind: Kind }{
-        .{ .name = "BadName", .kind = .operation_name_uppercase },
-        .{ .name = "1st_order", .kind = .operation_name_starts_with_digit },
-        .{ .name = long, .kind = .operation_name_too_long },
-        .{ .name = "__proto__", .kind = .operation_name_reserved },
+        .{ .name = "BadName", .kind = .action_name_uppercase },
+        .{ .name = "1st_order", .kind = .action_name_starts_with_digit },
+        .{ .name = long, .kind = .action_name_too_long },
+        .{ .name = "__proto__", .kind = .action_name_reserved },
         // Of two rules, the first: its length, then its first digit.
-        .{ .name = "1" ++ long, .kind = .operation_name_too_long },
-        .{ .name = "1St", .kind = .operation_name_starts_with_digit },
+        .{ .name = "1" ++ long, .kind = .action_name_too_long },
+        .{ .name = "1St", .kind = .action_name_starts_with_digit },
     }) |case| {
         const content = try std.fmt.allocPrint(arena.allocator(), "// [handle] .{s}\n", .{
             case.name,
@@ -2197,7 +2197,7 @@ test "handle_may_write: naming db or worker is a write" {
     ));
 }
 
-test "registry_derive_mutations: root, body-less, worker, submitted and unscanned operations" {
+test "registry_derive_mutations: root, body-less, worker, submitted and unscanned actions" {
     var registry = [_]OperationEntry{
         .{ .name = "root", .value = 0 },
         .{ .name = "list_items", .value = 1 },
@@ -2579,7 +2579,7 @@ test "routes: a TypeScript handler's route is in the table, with no handler modu
     try expect(std.mem.endsWith(u8, text.items, "    return &.{};\n}\n"));
 }
 
-test "manifest: a sidecar operation's queries list each parameter's source" {
+test "manifest: a sidecar action's queries list each parameter's source" {
     // The sidecar reads this list to work out the parameters `route`'s
     // result calls for, and compares them with what the server used.
     const queries = [_]PrefetchQuery{
@@ -2920,8 +2920,8 @@ test "two_trips_report: a count of one trip, a line for each of two, by name" {
     };
     try scanner.two_trips_report(std.testing.allocator, report.writer(), &annotations);
     try std.testing.expectEqualStrings(
-        "One round trip: 2 operation(s).\n" ++
-            "Two round trips: 2 operation(s), whose queries the server cannot run ahead of " ++
+        "One round trip: 2 action(s).\n" ++
+            "Two round trips: 2 action(s), whose queries the server cannot run ahead of " ++
             "the sidecar:\n" ++
             "  .create_order  " ++ comptime scanner.TwoTrips.sql_built.reason() ++
             " (h/create_order.ts:47)\n" ++
@@ -2932,7 +2932,7 @@ test "two_trips_report: a count of one trip, a line for each of two, by name" {
     // All one trip: the count alone.
     report.clearRetainingCapacity();
     try scanner.two_trips_report(std.testing.allocator, report.writer(), annotations[0..1]);
-    try std.testing.expectEqualStrings("One round trip: 1 operation(s).\n", report.items);
+    try std.testing.expectEqualStrings("One round trip: 1 action(s).\n", report.items);
 
     // No sidecar: nothing.
     report.clearRetainingCapacity();
@@ -2970,13 +2970,13 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         \\// [worker] .charge
         \\// timeout 10s
         \\// failed .charge_failed
-        \\export async function charge(ctx) { operation.charged(ctx.id, {}); }
+        \\export async function charge(ctx) { action.charged(ctx.id, {}); }
         \\// [worker] .refund
         \\// timeout 1m
         \\// failed .charge_failed
         \\export async function refund(ctx) {
-        \\  operation.refunded(ctx.id, {});
-        \\  operation.charged(ctx.id, {});
+        \\  action.refunded(ctx.id, {});
+        \\  action.charged(ctx.id, {});
         \\}
         \\// [prefetch] .charge_failed
         \\export function prefetch(ctx, db) { return {}; }
@@ -5100,7 +5100,7 @@ test "live_check: a read's GET route with a page, not a worker or a cron" {
     }
 }
 
-test "emit_live_section: true for a live operation, false for the rest" {
+test "emit_live_section: true for a live action, false for the rest" {
     var live = test_annotation(.translate, "order_status");
     live.live = true;
     const annotations = [_]Annotation{
@@ -5131,7 +5131,7 @@ test "emit_live_section: true for a live operation, false for the rest" {
     , stream.getWritten());
 }
 
-test "emit_prefetch_keys_section: each operation's keys in order, empty for the rest" {
+test "emit_prefetch_keys_section: each action's keys in order, empty for the rest" {
     var dashboard = test_annotation(.prefetch, "dashboard");
     dashboard.prefetch_keys = &.{
         .{ .key = "products", .mode = .query_all },
@@ -5255,7 +5255,7 @@ test "function_declared: a Zig function is `pub fn name(`" {
     }
 }
 
-test "duplicate_check: a phase of an operation twice, in one file or in two" {
+test "duplicate_check: a phase of an action twice, in one file or in two" {
     // One operation's phases in two files, each once.
     {
         const files = [_]FileRecord{
@@ -5347,7 +5347,7 @@ fn test_route_operation(comptime name: []const u8, comptime match: []const u8) [
         "() { return \"\"; }\n\n";
 }
 
-test "routes: two operations on one method and path are an error, at the second's match" {
+test "routes: two actions on one method and path are an error, at the second's match" {
     try test_scan_one_error(
         comptime test_route_operation("list_items", "GET /items") ++
             test_route_operation("search_items", "GET /items"),

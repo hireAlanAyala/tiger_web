@@ -669,24 +669,31 @@ pub const texts_scripts = .{
 
 /// What client code may call and name, and what a page sends.
 pub const texts_code = .{
-    .client_operation_computed = error_text(
-        "`operation[...]`: the build cannot tell which operation this sends",
+    .client_action_computed = error_text(
+        "`action[...]`: the build cannot tell which action this sends",
         "computed",
-        "the build checks each operation a page calls against the server's",
-        "call it by name: `operation.save_note(id, data)`",
+        "the build checks each action a page calls against the server's",
+        "call it by name: `action.save_note(id, data)`",
     ),
-    .client_operation_unknown = error_text(
-        "the server has no operation of this name",
-        "`{name}` is not an operation",
-        "a page calls the operations the handlers route; their `[route]` annotations " ++
+    .client_action_unknown = error_text(
+        "the server has no action of this name",
+        "`{name}` is not an action",
+        "a page calls the actions the handlers route; their `[route]` annotations " ++
             "name them",
         "check `{name}` against the handlers' `[route]` annotations",
     ),
-    .client_operation_in_binding = error_text(
-        "an operation called inside `{{ }}`",
+    .client_action_in_binding = error_text(
+        "an action called inside `{{ }}`",
         "sent at every redraw",
         "a `{{ }}` is worked out again whenever any signal changes",
         "call it from a handler, or a function a handler calls",
+    ),
+    .client_operation_renamed = error_text(
+        "`operation` is now called `action`",
+        "the old name of `action`",
+        "a page calls the server's actions through `action`; `operation` was its name " ++
+            "before, and a page has no global of that name now",
+        "write `action.{name}(...)` instead of `operation.{name}(...)`",
     ),
     .client_document_write = error_text(
         "`document.write` in client code",
