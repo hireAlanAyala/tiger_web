@@ -576,6 +576,63 @@ test "mark: garbage bytes trigger invalid HTTP" {
     try mark.expect_hit();
 }
 
+test "a request target without a leading / closes its connection, and the server serves on" {
+    // `GET x HTTP/1.1`: the route matcher asserts a path that begins
+    // with `/`, and the parser let any target that was not empty
+    // through, so this one request stopped the server. Each of the
+    // forms a request line may carry beside a path is refused the same
+    // way: nothing answered, the connection closed.
+    const targets = [_][]const u8{ "x", "*", "http://shop.example/", "shop.example:443" };
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    for (targets) |target| {
+        io.connect_client(0, server.listen_fd);
+        run_ticks(&server, &io, 10);
+
+        var buf: [64]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\n\r\n", .{target});
+        const mark = marks.check("invalid HTTP");
+        io.inject_bytes(0, request);
+        run_ticks(&server, &io, 50);
+        try mark.expect_hit();
+        try std.testing.expect(io.clients[0].server_closed);
+        try std.testing.expectEqual(@as(usize, 0), io.clients[0].recv_len);
+        io.disconnect_client(0);
+        run_ticks(&server, &io, 10);
+    }
+
+    // The server is there: the next client is answered.
+    io.connect_client(1, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    io.inject_bytes(1, "GET /products HTTP/1.1\r\n\r\n");
+    const response = for (0..200) |_| {
+        run_ticks(&server, &io, 1);
+        if (io.read_response(1)) |response| break response;
+    } else return error.NoResponse;
+    try response.expect_ok();
+}
+
 test "headers: at most max_header_size bytes, however the bytes arrive" {
     // A request's headers, the request line and the blank line that
     // ends them included, are at most `http.max_header_size` bytes. The

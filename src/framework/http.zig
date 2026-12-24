@@ -276,6 +276,9 @@ pub const Request = struct {
 
     pub fn of(parsed: *const Parsed, comptime engine_built: bool) Request {
         assert(parsed.total_len > 0);
+        // The parser's: a path, never another form of target.
+        assert(parsed.path.len > 0);
+        assert(parsed.path[0] == '/');
         return .{
             .method = parsed.method,
             .path = parsed.path,
@@ -372,6 +375,16 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     const path_end = std.mem.indexOf(u8, after_method, " ") orelse return .invalid;
     const raw_path = after_method[0..path_end];
     if (raw_path.len == 0) return .invalid;
+    // Origin-form only: the target is a path, and begins with `/`. The
+    // other forms a request line may carry are refused as any malformed
+    // request is (nothing answered, the connection closed): `*` (of
+    // OPTIONS, a method this server has not), absolute-form
+    // (`http://host/path`, sent to proxies) and authority-form
+    // (`host:port`, of CONNECT). This is the one place the property is
+    // established: everything past the parser (the route matcher, the
+    // CALLs' arguments) asserts it, and one request without it stopped
+    // the server.
+    if (raw_path[0] != '/') return .invalid;
 
     // Parse HTTP version from the remainder of the request line.
     const version_str = after_method[path_end + 1 ..];
@@ -823,6 +836,36 @@ test "parse request with extra headers ignored" {
     try std.testing.expect(result == .complete);
     try std.testing.expectEqual(result.complete.method, .get);
     try std.testing.expectEqualSlices(u8, result.complete.path, "/key");
+}
+
+test "a request target that is not a path beginning with / is invalid" {
+    // Origin-form only. A target of any other form reached the route
+    // matcher, which asserts a leading `/`: one packet stopped the
+    // server.
+    const targets = [_][]const u8{
+        "x",
+        "*",
+        "http://shop.example/",
+        "https://shop.example/products",
+        "shop.example:443",
+        "?q=1",
+        "%2F",
+        "\\",
+    };
+    for (targets) |target| {
+        var buf: [128]u8 = undefined;
+        for ([_][]const u8{ "GET", "POST", "PUT", "DELETE" }) |method| {
+            const request = try std.fmt.bufPrint(
+                &buf,
+                "{s} {s} HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                .{ method, target },
+            );
+            try std.testing.expect(parse_request(request, body_max) == .invalid);
+        }
+    }
+    // The path every accepted request holds begins with `/`.
+    const accepted = parse_request("GET /?q=1 HTTP/1.1\r\n\r\n", body_max);
+    try std.testing.expectEqualSlices(u8, "/?q=1", accepted.complete.path);
 }
 
 test "parse request with path containing multiple segments" {

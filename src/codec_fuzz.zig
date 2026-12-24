@@ -43,6 +43,16 @@ const log = std.log.scoped(.fuzz);
 
 const Mode = enum { random_bytes, mostly_valid, boundary };
 
+/// The fixed shapes of `.boundary`; two generated ones follow them.
+const fixtures_count = 14;
+
+/// For its route matcher alone (`native_route`): no server is made.
+const Server = @import("framework/server.zig").ServerType(
+    app,
+    @import("sim_io.zig").SimIO,
+    app.Storage,
+);
+
 const methods = [_][]const u8{ "GET", "POST", "PUT", "DELETE" };
 const paths = [_][]const u8{
     "/",
@@ -121,6 +131,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var invalids: u64 = 0;
     var incompletes: u64 = 0;
     var translates_ok: u64 = 0;
+    var routes_matched: u64 = 0;
     var expectations_checked: u64 = 0;
 
     for (0..events_max) |_| {
@@ -143,6 +154,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 // or hand us slices outside the input buffer.
                 assert(c.total_len <= input.len);
                 assert(c.path.len > 0);
+                assert(c.path[0] == '/');
                 assert(c.path.len <= input.len);
                 assert(c.body.len <= app.request_body_max);
                 assert(c.body.len <= input.len);
@@ -159,6 +171,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 // parser admits.
                 const msg = app.translate(c.method, c.path, c.body);
                 if (msg != null) translates_ok += 1;
+                // Boundary check 3 — the server's own route matcher, the
+                // first code a server gives an accepted request's path
+                // to, which `translate` is not: it asserts what the
+                // parser must have established. Without this call a
+                // target with no leading `/` (a flipped byte makes one)
+                // was accepted here and found nothing, while it stopped
+                // a server.
+                if (Server.native_route(c.method, c.path) != null) routes_matched += 1;
             },
             .invalid => invalids += 1,
             .incomplete => incompletes += 1,
@@ -183,6 +203,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(completes > 0);
         assert(invalids > 0);
         assert(translates_ok > 0);
+        assert(routes_matched > 0);
         assert(expectations_checked > 0);
     }
 }
@@ -296,10 +317,10 @@ fn generate(
             // and two around the limits: headers of about
             // `max_header_size` bytes that end in the same buffer, and a
             // body of about the project's request body limit.
-            const shape = prng.range_inclusive(u32, 0, 11);
-            if (shape == 10) return generate_headers_near_limit(prng, out);
-            if (shape == 11) return generate_body_near_limit(prng, out);
-            const fixtures = [_][]const u8{
+            const shape = prng.range_inclusive(u32, 0, fixtures_count + 1);
+            if (shape == fixtures_count) return generate_headers_near_limit(prng, out);
+            if (shape == fixtures_count + 1) return generate_body_near_limit(prng, out);
+            const fixtures = [fixtures_count][]const u8{
                 // Empty.
                 "",
                 // Just a CR/LF salad.
@@ -314,6 +335,12 @@ fn generate(
                 "GET /\r\n\r\n",
                 // Empty path.
                 "GET  HTTP/1.1\r\n\r\n",
+                // Targets that are not a path: no leading `/`, and the
+                // asterisk, absolute and authority forms.
+                "GET x HTTP/1.1\r\n\r\n",
+                "GET * HTTP/1.1\r\n\r\n",
+                "GET http://shop.example/products HTTP/1.1\r\n\r\n",
+                "POST shop.example:443 HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
                 // Method with embedded space.
                 "GE T / HTTP/1.1\r\n\r\n",
                 // HTTP/1.0 (no keep-alive default).
