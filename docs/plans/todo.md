@@ -639,14 +639,18 @@ signals it").
 
 Owner: "the escaping just seems too confusing. I want it to feel like
 jsx", then "Can we defer excapijg for later? And keep it out of
-alpha?" So the alpha ships with `esc(x)` written by hand, as today,
-and the rule "what a render interpolates is escaped unless marked
-trusted" stays unenforced until this is built.
+alpha?" Then: "No pages are in prod so there's no risk of taking out
+eac" (`esc`). So the alpha ships with no `esc` in the examples, the
+scaffold or the guides, and with nothing escaped: a value a render
+interpolates reaches the page as written until this is built. The
+guides must say so plainly. To do once the `page.*` render has landed
+(same files): take the `esc` calls out, and say in the guide that
+escaping is not in the alpha.
 
 The goal, in the owner's words (2026-12-24): "I don't want the esc I
 want it to feel like the ideal world" out of sight, out of mind, "But
 deferred". So the end state has no `esc` in a developer's source at
-all; `esc` by hand is the alpha's stopgap, not the design.
+all, and the alpha's source already looks that way.
 
 The shape to build then (proposed, not ruled; the owner's "I want
 niceties like this" was said of it):
