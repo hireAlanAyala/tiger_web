@@ -28,7 +28,7 @@ def read(path):
 def write(path, text):
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
-GROUPS = [("Fast track", ['01-why-kissly.md', '02-operations.md', '03-constraints.md', '04-any-language.md', '05-a-bug-played-back.md', '06-fast-and-checked.md', '07-what-kissly-promises.md']),
+GROUPS = [("Fast track", ['01-why-kissly.md', '02-actions.md', '03-constraints.md', '04-any-language.md', '05-a-bug-played-back.md', '06-fast-and-checked.md', '07-what-kissly-promises.md']),
           ("Deep dive", ['08-software-that-cant-fail.md', '09-testing.md', '10-workers.md', '11-crons.md', '12-limits.md', '13-dev-tools-and-the-cli.md', '14-credits.md']),
           ("Essays", ['essays/determinism.md']),
           # Written from the code, not by hand: see the top of this file.

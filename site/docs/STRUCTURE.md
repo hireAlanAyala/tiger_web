@@ -4,7 +4,7 @@ The docs have three families written by hand, and a fourth written from the code
 
 ## Fast track
 High level. Hooks the reader and gives them enough value to stay. Short pages, read in order, the why and a gist of the how.
-Pages: Why Kissly, Operations, Constraints, Any language, Replay, Speed, Promises.
+Pages: Why Kissly, Actions, Constraints, Any language, Replay, Speed, Promises.
 No Get started yet: these are public docs for a private alpha.
 
 ## Deep dive

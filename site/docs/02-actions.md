@@ -1,21 +1,21 @@
-# Operations
+# Actions
 
-An operation is one thing a user can do, like adding a todo.
+An action is one thing a user can do, like adding a todo.
 
 If you've used other frameworks, it's an API route: a request comes in, and an answer goes back.
 
-You give each operation a name that starts with a dot, like `.add_todo`. It's like naming a variable: call it anything you want.
+You give each action a name that starts with a dot, like `.add_todo`. It's like naming a variable: call it anything you want.
 
-An operation is made of four small functions, called phases. You mark each one with a comment that names its phase and its operation:
+An action is made of four small functions, called phases. You mark each one with a comment that names its phase and its action:
 
 ```text
 // [handle] .add_todo
    ───┬──── ────┬────
-      │         └── the operation
+      │         └── the action
       └── the phase
 ```
 
-Here's a whole operation at a glance:
+Here's a whole action at a glance:
 
 ```rust
 // [route] .add_todo
@@ -36,7 +36,7 @@ The shared name, `.add_todo`, chains the four functions together. Call it anythi
 
 ## Phases
 
-Every operation moves through four phases. Each phase may do only certain things, so side effects happen only where they're safe.
+Every action moves through four phases. Each phase may do only certain things, so side effects happen only where they're safe.
 
 **1. Route:** takes in the user's input and names the action the other phases carry out.
 
@@ -81,4 +81,4 @@ pub fn render(ctx: &RenderCtx) -> String {
 ```
 
 !!! note "Notes"
-    An operation's phases can live in any file.
+    An action's phases can live in any file.

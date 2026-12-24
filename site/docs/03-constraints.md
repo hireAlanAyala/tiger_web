@@ -46,7 +46,7 @@ pub fn render(ctx: &RenderCtx) -> String {  // ← the answer
 
 Kissly checks these limits when it builds, so code that breaks one never runs.
 
-The result: every phase of an operation is a pure function. Given the same input, it gives the same output and touches nothing else, so you can test each one on its own.
+The result: every phase of an action is a pure function. Given the same input, it gives the same output and touches nothing else, so you can test each one on its own.
 
 Kissly runs the side effects between the phases, and safely passes the data from one phase to the next. Programmers have chased this for decades, and until now it has been a discipline you had to keep by hand.
 
@@ -55,7 +55,7 @@ Kissly runs the side effects between the phases, and safely passes the data from
 - **Exact playback:** Kissly keeps every phase's inputs and outputs, so any request can be played back exactly and inspected.
 - **Testing without a database:** give the handle phase some rows and check what it decides.
 - **Bug hunting at scale:** Kissly can run your code against simulated user inputs millions of times, because none of it touches the real world.
-- **Checks before you run:** Kissly knows every query an operation will make, so it can check them when it builds.
+- **Checks before you run:** Kissly knows every query an action will make, so it can check them when it builds.
 - **And more.**
 
 ## Why side effects spread
@@ -78,4 +78,4 @@ Every style of programming runs into this. Object-oriented code hides the side e
 
 Kissly gives side effects their own place, between the phases. Prefetch says what it needs and stays pure. Kissly runs the queries. Handle gets the rows and stays pure. Nothing on either side of a side effect has to change shape to use it.
 
-And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every operation, whoever wrote it.
+And it isn't a habit you have to keep. Kissly refuses any code that crosses the line, so it holds for every action, whoever wrote it.

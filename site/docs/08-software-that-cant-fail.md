@@ -18,7 +18,7 @@ Write down what must always be true. If it's ever false, the work stops and Kiss
 db.query_all("SELECT id, title FROM todos ORDER BY id LIMIT 50")
 ```
 
-Every list says how long it can get, and every operation has a time limit. A query with no `LIMIT` won't build.
+Every list says how long it can get, and every action has a time limit. A query with no `LIMIT` won't build.
 
 ## No hidden inputs
 

@@ -8,4 +8,4 @@ Each promise has an edge, and we'd rather tell you where it is.
 - **Bugs turn up before your users find them.** Kissly runs your code against simulated users, crashes and slow disks, days of traffic in minutes, and saves every failure as something you can play back.
 - **Whole families of mistakes never run.** Kissly catches them before your code starts. Your own checks catch the rest.
 - **Fixed bugs stay fixed.** Every recording you keep runs again after each change. It guards the bugs you kept.
-- **One bad case can't sink the rest.** Every operation has limits, so no single one can run forever or take everything down with it.
+- **One bad case can't sink the rest.** Every action has limits, so no single one can run forever or take everything down with it.
