@@ -17,8 +17,9 @@
 //   3. Of two calls of one read action, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
-// Within an answer: its markup in the list's order, each top-level element
-// by its own check; then its signals and js in the list's order. Before
+// Within an answer: its pieces in the list's order, the order the render
+// wrote them in, each top-level element of a markup piece by its own check
+// and each signals and js piece in its turn. Before
 // all of it, an answer of another build applies its notice alone, and a
 // stream's event whose sum is the last that stream's key applied repeats
 // nothing (section 5). A sum is remembered only for what the page shows:
@@ -67,11 +68,12 @@
 // The decision:
 //   apply        false: the answer is ignored whole, nothing of it applied
 //   reason       why, in words (development reports it; tests read it)
-//   steps        what to do, in order: { item, target, action } for each
-//                target of each html item ('apply', 'skip-no-id',
+//   steps        what to do, in the list's order: { item, target, action }
+//                for each target of an html item ('apply', 'skip-no-id',
 //                'skip-missing', 'skip-drawn', 'skip-nested' (a stream's
-//                markup where another stream drew), 'skip-out-of-date'), then
-//                { item, action: 'run' } for each js and signals item
+//                markup where another stream drew), 'skip-out-of-date'), and
+//                { item, action: 'run' } for a js or signals item, in its
+//                place among them
 //   resolve      the call's promise resolves: every answer the engine
 //                finished with, an ignored one too, but an event of a
 //                replaced stream (its call was resolved when it was replaced)
@@ -207,10 +209,32 @@ export function arrive(state, facts) {
   }
   if (key !== null)
     next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
+  return decided(next, true, 'applied', inOrder(facts, steps), true, false)
+}
+
+// The markup steps with a run step for each js and signals item, in the
+// list's order: the order the render wrote them in is the order they are
+// applied in (docs/internal/decision-render-writes-to-page.md).
+function inOrder(facts, markup) {
+  const steps = []
+  let next = 0
   facts.items.forEach((item, index) => {
-    if (item.kind !== 'html') steps.push({ item: index, action: 'run' })
+    if (item.kind !== 'html') { steps.push({ item: index, action: 'run' }); return }
+    for (; next < markup.length && markup[next].item === index; next++) steps.push(markup[next])
   })
-  return decided(next, true, 'applied', steps, true, false)
+  assert(next === markup.length)
+  return steps
+}
+
+// An answer whose application stopped at a piece that failed (engine.js,
+// `received`): the pieces after it were not applied, so the page does not
+// show its stream's render, and the same render sent again is applied
+// again, not taken for shown (as for markup not applied, above).
+export function unshown(state, key) {
+  assert(Object.hasOwn(state.streams, key))
+  const next = copy(state)
+  next.streams[key].lastSum = null
+  return next
 }
 
 // The check of one top-level element (section 7, step 2, and rule 2).

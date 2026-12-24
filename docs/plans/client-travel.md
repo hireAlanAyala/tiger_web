@@ -511,25 +511,28 @@ For one answer, in one uninterrupted step:
 
 1. If `build` is not the engine's own, the engine applies the notice
    the answer holds and opens no stream again.
-2. The `html` items, in the list's order, through the copied swap. A
-   top-level element with an id replaces the element of that id, if
-   it is still on the page when its turn comes. A whole document
-   replaces the page's `<body>` and sets the page's title; the rest of
-   `<head>` is left (a new stylesheet is a new build). A top-level
-   element with no id, or whose id is not on the page, is not applied,
-   and development says so.
-3. Then the `signals` and `js` items, in the list's order. A signal
-   no script on the page declares is not set; code the build never
-   compiled is not run; a function that throws is reported and the
-   rest is still applied; an item that is not what the server writes
-   (`null`, a list, a `js` with no code) is passed over and the rest
-   is still applied. Development says each.
-4. Then the redraw; then the promise resolves. It resolves for every
-   answer the engine finished with, an ignored one included.
+2. The items, in the list's order, the order the render wrote them
+   in (since 2026-12-24, `docs/internal/decision-render-writes-to-page.md`).
+   An `html` item through the copied swap: a top-level element with an
+   id replaces the element of that id, if it is still on the page when
+   its turn comes; a whole document replaces the page's `<body>` and
+   sets the page's title, the rest of `<head>` left (a new stylesheet
+   is a new build); a top-level element with no id, or whose id is not
+   on the page, is not applied, and development says so. After it the
+   page is read again (handlers, signals scripts, bindings). A
+   `signals` or `js` item in its turn. A signal no script on the page
+   declares is not set, and said. After each item the page is redrawn.
+3. An item that cannot be applied (a morph or a function that throws,
+   code the build never compiled, an item that is not what the server
+   writes) stops the answer: the items after it are not applied, what
+   was applied stays, and it is reported. Chosen, the owner's to
+   change; it replaced "reported, and the rest is still applied".
+4. Then the promise resolves. It resolves for every answer the engine
+   finished with, an ignored one included.
 
-Markup is applied before signals and script in every answer, so a
-list means the same in a document, where the markup is the document,
-as in an event.
+In a document every markup item is in place before the engine runs, so
+there the `signals` and `js` items come after all of it, in their
+order.
 
 For the guide: the swap closes a `<details>` a person opened unless
 it carries the swap's own `data-preserve-attr="open"`.

@@ -23,6 +23,8 @@ export const plain = {
   Object: '*', Function: '*', Node: '*',
   // Strings and arrays.
   list: ['length'], parts: ['length'], handlerPrefix: ['length'],
+  // A decision's steps and an answer's items, in the order written.
+  steps: ['length'], items: ['length'],
   // A signals script's text and the list parsed from it; the events kept
   // from before the first fill or from inside an answer's step.
   text: ['length'], sent: ['length'], kept: ['length'],

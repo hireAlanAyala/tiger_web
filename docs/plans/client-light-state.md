@@ -332,9 +332,13 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
    ignored whole** once a later one's has been applied.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
-5. **Within an answer, markup first**, then its `signals` and `js` in
-   the list's order, then the redraw, then the promise resolves. It
-   resolves for an answer that was ignored too.
+5. **Within an answer, the pieces in the order the render wrote
+   them**: after each markup piece the page is read again, after each
+   piece it is redrawn, then the promise resolves. A piece that cannot
+   be applied stops the rest (chosen, the owner's to change;
+   `docs/internal/decision-render-writes-to-page.md`). It resolves for
+   an answer that was ignored too. (Before 2026-12-24: markup first,
+   then the `signals` and `js`.)
 6. **A stream's event identical to the last from that stream is
    skipped**, by `sum`: the first event after a navigation repeats
    nothing, and `js` does not run again at each reconnect.

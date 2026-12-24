@@ -162,11 +162,13 @@ function runOne(run) {
 
   // The order within an answer, and each step against the model.
   function stepsCheck(step, items, decision, fromStream, label) {
+    // In the list's order: each html item's targets, each other item in
+    // its place among them.
     const expected = []
     items.forEach((item, index) => {
       if (item.kind === 'html') item.targets.forEach((target, t) => expected.push({ item: index, target: t, action: expectedAction(target, fromStream) }))
+      else expected.push({ item: index, action: 'run' })
     })
-    items.forEach((item, index) => { if (item.kind !== 'html') expected.push({ item: index, action: 'run' }) })
     if (JSON.stringify(decision.steps) !== JSON.stringify(expected)) {
       fail(step, `${label}: steps ${JSON.stringify(decision.steps)}, the model's ${JSON.stringify(expected)}`)
     }

@@ -64,12 +64,23 @@ const edgeAnswers = {
   'plain-form': () => [html('<form id="ef" action="/edge-submitted"><button id="ef-go">go</button></form>')],
   'js-null': () => [raw('js', 'null'), raw('signals', 'null'), raw('signals', '[1]'), raw('js', '{"values":{}}'), signals({ message: 'after them' })],
   'bad-signal': () => [raw('signals', '{"message":{"a":1},"q":"good"}')],
+  'set-q': () => [signals({ q: 'good' })],
   'gen-id': () => [js('window.__jsIds = (window.__jsIds || []).concat([genId()])', {})],
   'click-in-step': () => [js('document.getElementById(id).click()', { id: 'eb' }), signals({ message: 'clicked' })],
   'drop-script': () => [html('<div id="box"><p id="extra-text">no script</p></div>')],
   'remove-then-target': () => [html('<div id="parent"></div>'), html('<p id="child">new</p>')],
   'bring-then-target': () => [html('<div id="parent"><p id="child">old</p><p id="brought">first</p></div>'), html('<p id="brought">second</p>')],
+  // The pieces in the order written: each js piece records the message as
+  // the page draws it and whether markup written after it is there yet.
+  'order': () => [signals({ message: 'one' }), js(seenCode), html(laterMarkup), js(seenCode),
+    signals({ message: 'two' }), js(seenCode)],
+  'throw-middle': () => [signals({ message: 'before' }), js('throw new Error(why)', { why: 'planted' }),
+    signals({ message: 'after' }), html('<div id="parent"><p id="child">new</p></div>')],
+  'not-compiled-middle': () => [signals({ message: 'before' }), js('notCompiled()'), signals({ message: 'after' })],
+  'rejects': () => [js('return Promise.reject(new Error(why))', { why: 'later' }), signals({ message: 'after the promise' })],
 }
+const seenCode = 'window.__seen = (window.__seen || []).concat([[document.getElementById("e-message").textContent, document.getElementById("later") !== null]])'
+const laterMarkup = '<div id="parent"><p id="child">old</p><p id="later">later</p></div>'
 export const renderMade = (ctx) => [signals({ message: 'made ' + ctx.prefetched.made })]
 export const renderEdgeAnswer = (ctx) => edgeAnswers[ctx.prefetched.which]()
 
