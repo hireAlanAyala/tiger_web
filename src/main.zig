@@ -126,6 +126,8 @@ pub const ServerOptions = struct {
     log_trace: bool = false,
     /// Only warnings and errors are logged.
     log_quiet: bool = false,
+    /// Trace from the start (`trace_start`), to a file of at most
+    /// `trace_max` bytes: `--trace` and `--trace-max`, given together.
     trace: bool = false,
     trace_max: ?[]const u8 = null,
     /// Slots of the failure record (`<db>.failures`); 0 keeps none.
@@ -146,6 +148,10 @@ pub const ServerOptions = struct {
 /// Blocks indefinitely in the event loop until the process is killed.
 pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const secret_key = try validate_config_opts(opts);
+    const trace_max_bytes: ?u64 = if (opts.trace)
+        trace_size_parse("--trace-max", opts.trace_max.?) orelse return error.InvalidConfig
+    else
+        null;
 
     @import("framework/server.zig").batch_profile_init();
 
@@ -284,10 +290,13 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .supervision = Supervision.init(&server, sup),
             .tracer = &tracer,
             .admin = admin.Socket.init(actual_port),
-            .startup_trace_writer = null,
         };
         defer state.admin.deinit();
+        defer state.trace_close();
 
+        // Before the first child, which would be left running when the
+        // trace file cannot be made.
+        try trace_from_start(&state, trace_max_bytes);
         // Before the first child: from then on a stop takes them too.
         stop_signals_install();
         try state.supervision.?.start(&server);
@@ -302,14 +311,28 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             .supervision = null,
             .tracer = &tracer,
             .admin = admin.Socket.init(actual_port),
-            .startup_trace_writer = null,
         };
         defer state.admin.deinit();
+        defer state.trace_close();
 
+        try trace_from_start(&state, trace_max_bytes);
         log_startup_opts(opts, actual_port);
         emit_readiness_signal(actual_port);
         run_loop(&state);
     }
+}
+
+/// `start --trace`: the admin socket's `start_trace` (`tiger-web trace`)
+/// taken before the first tick, with no client to answer: one
+/// mechanism, one file rule, one bound (`trace_start`).
+fn trace_from_start(state: *RunState, trace_max_bytes: ?u64) !void {
+    assert(state.tracer.options.writer == null);
+    const max_bytes = trace_max_bytes orelse return;
+    _ = trace_start(state, null, max_bytes) catch |err| {
+        log.err("--trace: the trace file could not be made in the working directory: {}", .{err});
+        return error.InvalidConfig;
+    };
+    assert(state.tracer.options.writer != null);
 }
 
 /// The environment the supervisor starts a sidecar of `role` in: the
@@ -359,6 +382,10 @@ fn cmd_trace(cli: TraceArgs) void {
         std.process.exit(1);
     }
 
+    // Refused before the server is asked: the server holds the bound
+    // to the same rule (`trace_start`).
+    const max_bytes = trace_size_parse("--max", cli.max) orelse std.process.exit(1);
+
     // Connect to admin socket.
     var path_buf: admin.PathBuffer = undefined;
     const admin_path = admin.path_format(&path_buf, port);
@@ -379,8 +406,6 @@ fn cmd_trace(cli: TraceArgs) void {
         stdout.print("is the server running on port {d}?\n", .{port}) catch {};
         std.process.exit(1);
     };
-
-    const max_bytes = parse_size(cli.max);
 
     // Send start_trace command with max bytes.
     var cmd_buf: [48]u8 = undefined;
@@ -902,17 +927,25 @@ pub fn cmd_schema(cli: SchemaArgs) void {
 
 // --- Init helpers (each under 70 lines) ---
 
-/// Parse a size string (e.g. "50mb", "100kb", "1gb") to bytes.
-fn parse_size(raw: []const u8) u64 {
+/// The smallest bound a trace file is given: one event of the largest
+/// size the tracer writes. A smaller file could hold no event, and the
+/// trace would stop before it began.
+const trace_size_min: u64 = Trace.trace_span_size_max;
+
+/// The bound of a trace file, `trace --max` and `start --trace-max`
+/// alike: a size string (e.g. "50mb", "100kb", "1gb", or bytes) to
+/// bytes, at least `trace_size_min`. Null when refused, said in the log
+/// under the flag's name.
+fn trace_size_parse(flag: []const u8, raw: []const u8) ?u64 {
     var i: usize = 0;
     while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
     if (i == 0) {
-        log.err("invalid size '{s}' (e.g. 50mb, 100kb, 1gb)", .{raw});
-        std.process.exit(1);
+        log.err("{s}: invalid size '{s}' (e.g. 50mb, 100kb, 1gb)", .{ flag, raw });
+        return null;
     }
     const number = std.fmt.parseInt(u64, raw[0..i], 10) catch {
-        log.err("invalid number in size '{s}'", .{raw[0..i]});
-        std.process.exit(1);
+        log.err("{s}: invalid number in size '{s}'", .{ flag, raw[0..i] });
+        return null;
     };
     const suffix = raw[i..];
     const multiplier: u64 = if (std.ascii.eqlIgnoreCase(suffix, "kb"))
@@ -924,10 +957,23 @@ fn parse_size(raw: []const u8) u64 {
     else if (suffix.len == 0)
         1 // bare number = bytes
     else {
-        log.err("unknown unit '{s}' (use kb, mb, or gb)", .{suffix});
-        std.process.exit(1);
+        log.err("{s}: unknown unit '{s}' (use kb, mb, or gb)", .{ flag, suffix });
+        return null;
     };
-    return number * multiplier;
+    const size = std.math.mul(u64, number, multiplier) catch {
+        log.err("{s}: '{s}' is more bytes than can be counted", .{ flag, raw });
+        return null;
+    };
+    if (size < trace_size_min) {
+        log.err("{s}: a trace file holds at least {d} bytes (one event), given {d}", .{
+            flag,
+            trace_size_min,
+            size,
+        });
+        return null;
+    }
+    assert(size >= trace_size_min);
+    return size;
 }
 
 /// Generate a trace filename from the current timestamp.
@@ -1174,6 +1220,17 @@ fn validate_config_opts(opts: ServerOptions) error{InvalidConfig}!*const [auth.k
         log.err("--log-debug must be provided when using --log-trace", .{});
         return error.InvalidConfig;
     }
+    // As `trace --max` is: a trace file has a bound, and the bound is
+    // given with the trace it bounds.
+    if (opts.trace and opts.trace_max == null) {
+        log.err("--trace needs --trace-max=<size> (e.g. 50mb): a trace file has a bound", .{});
+        return error.InvalidConfig;
+    }
+    if (opts.trace_max != null and !opts.trace) {
+        log.err("--trace must be provided when using --trace-max (to trace a running " ++
+            "server: tiger-web trace --max=<size> :<port>)", .{});
+        return error.InvalidConfig;
+    }
     if (opts.log_quiet and opts.log_debug) {
         log.err("--log-quiet and --log-debug ask for opposite things", .{});
         return error.InvalidConfig;
@@ -1230,33 +1287,55 @@ const RunState = struct {
     tracer: *Trace.Tracer,
     admin: admin.Socket,
 
-    // Startup trace (--trace flag). Owned by cmd_start's stack.
-    startup_trace_writer: ?*TraceWriter,
+    // The trace being written, from the start (`--trace`) or from the
+    // admin socket's `start_trace` (`trace_start`): one at a time, and
+    // the tracer's writer is this one's while it lasts.
+    trace_file: ?std.fs.File = null,
+    trace_writer: ?TraceWriter = null,
+    /// The admin client that started the trace: told when it fills.
+    /// Null for a trace from the start, which no client asked for.
+    trace_client: ?admin.Client = null,
 
-    // Runtime trace (admin socket toggle). Owned by RunState.
-    runtime_trace_file: ?std.fs.File = null,
-    runtime_trace_writer: ?TraceWriter = null,
-    /// The admin client that started the runtime trace: told when it
-    /// fills.
-    runtime_trace_client: ?admin.Client = null,
-
-    trace_limit_logged: bool = false,
-
-    fn active_writer(self: *RunState) ?*TraceWriter {
-        if (self.runtime_trace_writer != null) return &self.runtime_trace_writer.?;
-        if (self.startup_trace_writer) |tw| return tw;
-        return null;
-    }
-
-    fn close_runtime_trace(self: *RunState) void {
-        self.runtime_trace_writer = null;
-        self.runtime_trace_client = null;
-        if (self.runtime_trace_file) |*f| {
+    fn trace_close(self: *RunState) void {
+        assert((self.trace_file == null) == (self.trace_writer == null));
+        self.tracer.options.writer = null;
+        self.trace_writer = null;
+        self.trace_client = null;
+        if (self.trace_file) |*f| {
             f.close();
-            self.runtime_trace_file = null;
+            self.trace_file = null;
         }
     }
 };
+
+/// A trace file's name: `trace-YYYY-MM-DD-HHMMSS.json`.
+const TracePath = [trace_path_len:0]u8;
+
+/// Begin writing the tracer's events to a new file in the working
+/// directory, named for the time it begins (`generate_trace_path`), of
+/// at most `max_bytes`: what `start --trace` does before the first tick
+/// and the admin socket's `start_trace` (`tiger-web trace`) does on a
+/// running server, for `client`. A file of that name is not written
+/// over: of two traces begun in one second, the second is refused.
+fn trace_start(state: *RunState, client: ?admin.Client, max_bytes: u64) !TracePath {
+    assert(state.tracer.options.writer == null);
+    assert(state.trace_file == null);
+    assert(state.trace_writer == null);
+    assert(max_bytes >= trace_size_min);
+
+    const path = generate_trace_path();
+    state.trace_file = try std.fs.cwd().createFile(&path, .{ .exclusive = true });
+    state.trace_writer = TraceWriter.init(state.trace_file.?, max_bytes);
+    const writer = state.trace_writer.?.any();
+    writer.writeAll("[\n") catch |err| {
+        state.trace_close();
+        return err;
+    };
+    state.trace_client = client;
+    state.tracer.options.writer = writer;
+    log.info("tracing started: {s}, at most {d} bytes", .{ @as([]const u8, &path), max_bytes });
+    return path;
+}
 
 fn run_loop(state: *RunState) void {
     while (true) {
@@ -1267,18 +1346,16 @@ fn run_loop(state: *RunState) void {
         sidecar_kills_carry_out(state);
 
         // Stop tracing when size limit reached.
-        if (state.active_writer()) |tw| {
-            if (tw.limit_reached() and !state.trace_limit_logged) {
+        if (state.trace_writer) |*tw| {
+            if (tw.limit_reached()) {
                 log.info(
                     "trace file limit reached ({d} bytes), tracing stopped",
                     .{tw.bytes_written},
                 );
-                state.tracer.options.writer = null;
-                state.trace_limit_logged = true;
-                if (state.runtime_trace_client) |client| {
+                if (state.trace_client) |client| {
                     state.admin.respond(client, "stopped: limit reached\n");
                 }
-                state.close_runtime_trace();
+                state.trace_close();
             }
         }
 
@@ -1315,9 +1392,8 @@ fn admin_command_run(state: *RunState, received: admin.Received) void {
     switch (received.command) {
         .start_trace => |max_bytes| runtime_trace_start(state, client, max_bytes),
         .stop_trace => {
-            if (state.runtime_trace_writer) |*tw| {
-                log.info("runtime tracing stopped ({d} bytes)", .{tw.bytes_written});
-                state.tracer.options.writer = null;
+            if (state.trace_writer) |*tw| {
+                log.info("tracing stopped ({d} bytes)", .{tw.bytes_written});
                 var resp_buf: [80]u8 = undefined;
                 const resp = std.fmt.bufPrint(
                     &resp_buf,
@@ -1325,7 +1401,7 @@ fn admin_command_run(state: *RunState, received: admin.Received) void {
                     .{tw.bytes_written},
                 ) catch "stopped\n";
                 state.admin.respond(client, resp);
-                state.close_runtime_trace();
+                state.trace_close();
             } else {
                 state.admin.respond(client, "error: tracing not active\n");
             }
@@ -1340,21 +1416,18 @@ fn runtime_trace_start(state: *RunState, client: admin.Client, max_bytes: u64) v
         state.admin.respond(client, "error: tracing already active\n");
         return;
     }
-    const path = generate_trace_path();
-    state.runtime_trace_file = std.fs.cwd().createFile(&path, .{}) catch |err| {
-        var resp_buf: [64]u8 = undefined;
+    // From outside the server: `tiger-web trace` refuses it first
+    // (`trace_size_parse`); anything else on the socket may not.
+    if (max_bytes < trace_size_min) {
+        state.admin.respond(client, "error: the bound is below one event\n");
+        return;
+    }
+    var resp_buf: [80]u8 = undefined;
+    const path = trace_start(state, client, max_bytes) catch |err| {
         const resp = std.fmt.bufPrint(&resp_buf, "error: {}\n", .{err}) catch "error\n";
         state.admin.respond(client, resp);
         return;
     };
-    state.runtime_trace_writer = TraceWriter.init(state.runtime_trace_file.?, max_bytes);
-    state.runtime_trace_client = client;
-    const writer = state.runtime_trace_writer.?.any();
-    writer.writeAll("[\n") catch {};
-    state.tracer.options.writer = writer;
-    state.trace_limit_logged = false;
-    log.info("runtime tracing started: {s}", .{@as([]const u8, &path)});
-    var resp_buf: [80]u8 = undefined;
     const resp = std.fmt.bufPrint(
         &resp_buf,
         "started: {s}\n",
