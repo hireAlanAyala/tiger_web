@@ -22,6 +22,7 @@
 //   scripts      scriptKey -> function ($ks, $kf, operation) -> its functions
 //   codes        a js item's code -> function (values)
 // $ks is the page's signals by name, $kf the signals scripts' functions.
+import * as dom from './dom.js'
 import { morph } from './vendor/morph.js'
 import { readSignals, scriptKey } from './signals_script.js'
 import { EventReader, WireError, answerRead, answerScriptRead } from './wire.js'
@@ -61,8 +62,11 @@ const booleanAttributes = new Set(['hidden', 'disabled', 'checked', 'selected', 
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 
 // A second copy of the engine on one page (a second head glued into a page)
-// does nothing.
-const second = globalThis.kissly !== undefined
+// does nothing. The first leaves its mark under a symbol: the window gives
+// an element its id as a name (`<html id="kissly">` is `window.kissly`
+// before the engine sets it), and no markup names a symbol.
+const mark = Symbol.for('kissly')
+const second = globalThis[mark] === true
 
 // --- development: reports and the record -----------------------------------
 
@@ -87,22 +91,22 @@ function report(kind, detail) {
   const line =
     `kissly (development): ${kind}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`
   console.warn(line)
-  if (!answerScriptDone || document.body === null) reportsHeld.push(line)
+  if (!answerScriptDone || dom.body(document) === null) reportsHeld.push(line)
   else reportLine(line)
 }
 
 function reportLine(line) {
-  let box = document.getElementById('kissly-development')
+  let box = dom.getElementById(document, 'kissly-development')
   if (box === null) {
-    box = document.createElement('div')
-    box.id = 'kissly-development'
-    box.setAttribute('role', 'status')
-    document.body.insertAdjacentElement('afterend', box)
+    box = dom.createElement(document, 'div')
+    dom.setAttribute(box, 'id', 'kissly-development')
+    dom.setAttribute(box, 'role', 'status')
+    dom.insertAdjacentElement(dom.body(document), 'afterend', box)
   }
-  const paragraph = document.createElement('p')
-  paragraph.textContent = line
-  box.append(paragraph)
-  while (box.childElementCount > reportLinesMax) box.firstElementChild.remove()
+  const paragraph = dom.createElement(document, 'p')
+  dom.textContentSet(paragraph, line)
+  dom.append(box, paragraph)
+  while (dom.childElementCount(box) > reportLinesMax) dom.remove(dom.firstElementChild(box))
 }
 
 function failed(what, error) {
@@ -154,13 +158,13 @@ const functionsByName = new Proxy(Object.create(null), { get: (_, name) => funct
 function declarations() {
   const values = new Map()
   const keys = []
-  for (const script of document.querySelectorAll('script[type="kissly" i]')) {
-    if (script.namespaceURI !== htmlNamespace) continue
-    const { sigs, code } = readSignals(script.textContent)
+  for (const script of dom.querySelectorAllOf(document, 'script[type="kissly" i]')) {
+    if (dom.namespaceURI(script) !== htmlNamespace) continue
+    const { sigs, code } = readSignals(dom.textContent(script))
     const key = scriptKey(sigs.map(([name]) => name), code)
     if (!has(scripts, key)) {
       report('a signals script the build never saw (nothing runs)',
-        script.textContent.slice(0, 80)); continue
+        dom.textContent(script).slice(0, 80)); continue
     }
     for (const [name, text] of sigs) {
       if (values.has(name))
@@ -208,7 +212,7 @@ const wired = new WeakMap() // element -> the event types listened to
 
 function listener(event) {
   const element = event.currentTarget
-  const text = element.getAttribute(handlerPrefix + event.type)
+  const text = dom.getAttribute(element, handlerPrefix + event.type)
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
@@ -225,22 +229,22 @@ function listener(event) {
 }
 
 function wire(element) {
-  if (!element.hasAttributes()) return
-  for (const attribute of element.attributes) {
+  if (!dom.hasAttributes(element)) return
+  for (const attribute of dom.attributes(element)) {
     if (!attribute.name.startsWith(handlerPrefix)) continue
     const type = attribute.name.slice(handlerPrefix.length)
     let types = wired.get(element)
     if (types === undefined) wired.set(element, (types = new Set()))
     if (types.has(type)) continue
     types.add(type)
-    element.addEventListener(type, listener)
+    dom.addEventListener(element, type, listener)
   }
 }
 
 function wireTree(node) {
-  if (node.nodeType !== Node.ELEMENT_NODE) return
+  if (dom.nodeType(node) !== Node.ELEMENT_NODE) return
   wire(node)
-  for (const element of node.querySelectorAll('*')) wire(element)
+  for (const element of dom.querySelectorAll(node, '*')) wire(element)
 }
 
 // --- {{ }} -----------------------------------------------------------------
@@ -268,7 +272,7 @@ function kindOf(element, name) {
 
 function attributeParts(element) {
   let byName = null
-  for (const attribute of element.attributes) {
+  for (const attribute of dom.attributes(element)) {
     if (!attribute.name.startsWith(attributePrefix)) continue
     const id = attributeMarker.exec(attribute.name)
     if (id === null || !has(attrs, id[1])) {
@@ -288,10 +292,10 @@ function attributeParts(element) {
 function scan(top) {
   textBindings = []
   attributeBindings = []
-  const walker = document.createTreeWalker(top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
+  const walker = dom.createTreeWalker(document, top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
   for (let node = walker.currentNode; node !== null; node = walker.nextNode()) {
-    if (node.nodeType === Node.COMMENT_NODE) textBindingFind(node)
-    else if (node.hasAttributes()) {
+    if (dom.nodeType(node) === Node.COMMENT_NODE) textBindingFind(node)
+    else if (dom.hasAttributes(node)) {
       const byName = attributeParts(node)
       if (byName === null) continue
       for (const [name, parts] of byName) {
@@ -309,16 +313,16 @@ function textBindingFind(comment) {
   if (!data.startsWith('k:')) return
   const id = markerId.exec(data.slice(2))
   if (id === null) return
-  let fill = comment.nextSibling
-  if (fill !== null && fill.nodeType === Node.COMMENT_NODE && fill.data === '/k') {
-    fill = document.createTextNode('')
-    comment.after(fill)
+  let fill = dom.nextSibling(comment)
+  if (fill !== null && dom.nodeType(fill) === Node.COMMENT_NODE && fill.data === '/k') {
+    fill = dom.createTextNode(document, '')
+    dom.insertBefore(dom.parentNode(comment), fill, dom.nextSibling(comment))
   }
-  if (fill === null || fill.nodeType !== Node.TEXT_NODE) return
-  const end = fill.nextSibling
-  if (end === null || end.nodeType !== Node.COMMENT_NODE || end.data !== '/k') return
+  if (fill === null || dom.nodeType(fill) !== Node.TEXT_NODE) return
+  const end = dom.nextSibling(fill)
+  if (end === null || dom.nodeType(end) !== Node.COMMENT_NODE || end.data !== '/k') return
   const part = textPart(id[1])
-  if (part !== null) textBindings.push({ node: fill, element: comment.parentElement, part })
+  if (part !== null) textBindings.push({ node: fill, element: dom.parentElement(comment), part })
 }
 
 function shown(value) {
@@ -350,7 +354,7 @@ function redraw() {
   try {
     for (const binding of textBindings) {
       const text = shown(evaluate(binding.part, binding.element))
-      if (binding.node.nodeValue !== text) binding.node.nodeValue = text
+      if (dom.nodeValue(binding.node) !== text) dom.nodeValueSet(binding.node, text)
     }
     for (const binding of attributeBindings) {
       const value = attributeValue(binding)
@@ -362,15 +366,17 @@ function redraw() {
         if (element.checked !== Boolean(value)) element.checked = Boolean(value)
       }
       else if (binding.kind === 'text') {
-        const text = shown(value); if (element.textContent !== text) element.textContent = text
+        const text = shown(value)
+        if (dom.textContent(element) !== text) dom.textContentSet(element, text)
       }
       else if (binding.kind === 'boolean') {
-        if (element.hasAttribute(binding.name) !== Boolean(value))
-          element.toggleAttribute(binding.name, Boolean(value))
+        if (dom.hasAttribute(element, binding.name) !== Boolean(value))
+          dom.toggleAttribute(element, binding.name, Boolean(value))
       }
       else {
-        const text = shown(value); if (element.getAttribute(binding.name) !== text)
-          element.setAttribute(binding.name, text)
+        const text = shown(value)
+        if (dom.getAttribute(element, binding.name) !== text)
+          dom.setAttribute(element, binding.name, text)
       }
     }
   } finally {
@@ -388,42 +394,39 @@ let state = arrival.initial('')
 // that swap and put back after.
 let failureBox = null
 function failureBoxKeep() {
-  if (document.getElementById(failureId) !== null) return
+  if (dom.getElementById(document, failureId) !== null) return
   if (failureBox === null) {
-    failureBox = document.createElement('div')
-    failureBox.id = failureId
-    failureBox.setAttribute('role', 'alert')
+    failureBox = dom.createElement(document, 'div')
+    dom.setAttribute(failureBox, 'id', failureId)
+    dom.setAttribute(failureBox, 'role', 'alert')
   }
-  document.body.append(failureBox)
+  dom.append(dom.body(document), failureBox)
 }
 
+// -> { document: the parsed document or null, tops: its top-level elements
+// (a document's: its body) }
 function markupParse(text) {
   if (documentStart.test(text)) {
     const parsed = new DOMParser().parseFromString(text, 'text/html')
-    return { document: parsed, tops: [parsed.body] }
+    return { document: parsed, tops: [dom.body(parsed)] }
   }
-  const template = document.createElement('template')
-  template.innerHTML = text
-  return { document: null, fragment: template.content, tops: [...template.content.children] }
+  const template = dom.createElement(document, 'template')
+  dom.innerHTMLSet(template, text)
+  const tops = []
+  for (let node = dom.firstChild(template.content); node !== null; node = dom.nextSibling(node))
+    if (dom.nodeType(node) === Node.ELEMENT_NODE) tops.push(node)
+  return { document: null, tops }
 }
 
-// The key of the stream that drew `element` or one of its ancestors.
-function ownerOf(element) {
-  for (let e = element; e !== null && e !== document.documentElement; e = e.parentElement) {
-    if (e === document.body) return state.documentOwner
-    if (e.id !== '' && has(state.owner, e.id)) return state.owner[e.id]
-  }
-  return null
-}
-
-// The keys of the streams that drew elements inside `element`.
-function heldBy(element) {
-  const keys = []
-  for (const [id, key] of Object.entries(state.owner)) {
-    const drawn = document.getElementById(id)
-    if (drawn !== null && drawn !== element && element.contains(drawn)) keys.push(key)
-  }
-  return keys
+// The page as the arrival rules read it (arrival.js, `targetFacts`): each
+// read is dom.js's, so no name in the markup stands between a rule and the
+// element it is about.
+const page = {
+  byId: (id) => dom.getElementById(document, id),
+  id: dom.id,
+  parent: dom.parentElement,
+  contains: dom.contains,
+  isBody: (element) => element === dom.body(document),
 }
 
 function factsOf(answer, call, stream) {
@@ -435,20 +438,15 @@ function factsOf(answer, call, stream) {
     const markup = markupParse(item.text)
     parsed[index] = markup
     if (markup.document !== null) {
-      items.push({ kind: 'html', targets: [{ kind: 'document', holds: heldBy(document.body) }] })
+      items.push({ kind: 'html', targets: [arrival.targetFacts(state, page, null, brought)] })
       return
     }
-    const targets = markup.tops.map((top) => {
-      const id = top.getAttribute('id')
-      if (id === null || id === '')
-        return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
-      const old = document.getElementById(id)
-      if (old === null)
-        return { kind: 'element', id, onPage: brought.has(id), owner: null, holds: [] }
-      return { kind: 'element', id, onPage: true, owner: ownerOf(old), holds: heldBy(old) }
-    })
-    items.push({ kind: 'html', targets })
-    for (const element of markup.fragment.querySelectorAll('[id]')) brought.add(element.id)
+    items.push({ kind: 'html',
+      targets: markup.tops.map((top) => arrival.targetFacts(state, page, dom.id(top), brought)) })
+    for (const top of markup.tops) {
+      brought.add(dom.id(top))
+      for (const element of dom.querySelectorAll(top, '[id]')) brought.add(dom.id(element))
+    }
   })
   return { parsed, facts: { build: answer.build, sum: answer.sum, call, stream, items } }
 }
@@ -462,29 +460,30 @@ const ignoreMorph = 'data-ignore-morph'
 // page's own element by the morph's own data-ignore-morph on both sides,
 // the engine's taken out and put back.
 function documentApply(parsed) {
-  const body = parsed.body
-  const failure = document.getElementById(failureId)
-  const failureNew = body.querySelector('#' + failureId)
+  const body = dom.body(parsed)
+  const old = dom.body(document)
+  const failure = dom.getElementById(document, failureId)
+  const failureNew = dom.getElementById(parsed, failureId)
   let detached = null
   if (failure !== null && failureNew !== null) {
-    failure.setAttribute(ignoreMorph, ''); failureNew.setAttribute(ignoreMorph, '')
+    dom.setAttribute(failure, ignoreMorph, ''); dom.setAttribute(failureNew, ignoreMorph, '')
   }
-  else if (failure !== null && failure === failureBox) { detached = failure; failure.remove() }
-  try { morph(document.body, fragmentOf(body), 'inner') } finally {
-    if (failure !== null) failure.removeAttribute(ignoreMorph)
+  else if (failure !== null && failure === failureBox) { detached = failure; dom.remove(failure) }
+  try { morph(old, fragmentOf(body), 'inner') } finally {
+    if (failure !== null) dom.removeAttribute(failure, ignoreMorph)
   }
-  for (const { name, value } of body.attributes)
-    if (document.body.getAttribute(name) !== value) document.body.setAttribute(name, value)
-  for (const { name } of [...document.body.attributes])
-    if (!body.hasAttribute(name)) document.body.removeAttribute(name)
-  if (detached !== null && document.getElementById(failureId) === null)
-    document.body.append(detached)
-  if (document.title !== parsed.title) document.title = parsed.title
+  for (const { name, value } of dom.attributes(body))
+    if (dom.getAttribute(old, name) !== value) dom.setAttribute(old, name, value)
+  for (const { name } of [...dom.attributes(old)])
+    if (!dom.hasAttribute(body, name)) dom.removeAttribute(old, name)
+  if (detached !== null && dom.getElementById(document, failureId) === null)
+    dom.append(old, detached)
+  if (dom.title(document) !== dom.title(parsed)) dom.titleSet(document, dom.title(parsed))
 }
 
 function fragmentOf(element) {
-  const fragment = document.createDocumentFragment()
-  fragment.append(...element.childNodes)
+  const fragment = dom.createDocumentFragment(document)
+  for (const child of [...dom.childNodes(element)]) dom.appendChild(fragment, child)
   return fragment
 }
 
@@ -493,14 +492,14 @@ function markupApply(parsed, step) {
   const top = markup.tops[step.target]
   if (step.action !== 'apply') {
     report(`markup not applied (${step.action})`,
-      top.getAttribute('id') ?? top.nodeName.toLowerCase()); return
+      dom.getAttribute(top, 'id') ?? dom.nodeName(top).toLowerCase()); return
   }
   if (markup.document !== null) { documentApply(markup.document); return }
   // Still on the page when its turn comes, or an earlier item removed it.
-  const old = document.getElementById(top.id)
+  const old = dom.getElementById(document, dom.id(top))
   if (old === null) {
     report('markup not applied (skip-missing: an earlier item of the answer removed it)',
-      top.id); return
+      dom.id(top)); return
   }
   morph(old, top, 'outer')
 }
@@ -569,16 +568,16 @@ function receive(answer, via, call, stream) {
   }
   redraw()
   remember(record.applyMs, performance.now() - started)
-  if (development) unmarkedBraces(document.body)
+  if (development) unmarkedBraces(dom.body(document))
   return decision
 }
 
 // The page's handlers, signals and bindings, read from what is on it.
 function pageRead() {
   failureBoxKeep()
-  wireTree(document.body)
+  wireTree(dom.body(document))
   declarationsApply()
-  scan(document.documentElement)
+  scan(dom.documentElement(document))
 }
 
 // --- calls (section 6) -----------------------------------------------------
@@ -734,7 +733,7 @@ function streamsStop() {
     stream.stopped = true
     if (stream.controller !== null) stream.controller.abort()
     if (stream.pending !== null) { stream.pending.resolve(); stream.pending = null }
-    if (state.streams[key].open) state = arrival.closed(state, key)
+    if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
   }
 }
 
@@ -803,7 +802,7 @@ function streamEvent(key, stream, instance, event) {
 // instance. A call riding on it waits through the retries until its time.
 function streamRetry(key, stream) {
   if (stream.stopped || streams[key] !== stream || state.outOfDate) return
-  if (state.streams[key].open) state = arrival.closed(state, key)
+  if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
   if (stream.pending !== null && performance.now() > stream.pending.deadline) {
     const pending = stream.pending
     stream.pending = null
@@ -857,7 +856,7 @@ function pageHide(event) {
     clearTimeout(stream.timer)
     stream.paused = true
     if (stream.controller !== null) stream.controller.abort()
-    if (state.streams[key].open) state = arrival.closed(state, key)
+    if (arrival.isOpen(state, key)) state = arrival.closed(state, key)
   }
 }
 
@@ -876,22 +875,22 @@ function pageShow(event) {
 
 function fatal(error) {
   failed('this page could not start', error)
-  const box = document.createElement('div')
-  box.id = 'kissly-error'
-  box.setAttribute('role', 'alert')
-  box.textContent = `This page could not start: ${error.message ?? error}`
-  document.body.prepend(box)
+  const box = dom.createElement(document, 'div')
+  dom.setAttribute(box, 'id', 'kissly-error')
+  dom.setAttribute(box, 'role', 'alert')
+  dom.textContentSet(box, `This page could not start: ${error.message ?? error}`)
+  dom.prepend(dom.body(document), box)
 }
 
 // The answer script the server appended: the document's last node, or none
 // (a script of that type anywhere else is not the server's).
 function answerScriptFind() {
-  const all = document.querySelectorAll('script[type="kissly-answer"]')
-  const script = all[all.length - 1]
-  if (script === undefined || script.namespaceURI !== htmlNamespace) return null
-  for (let node = script; node !== document.documentElement; node = node.parentNode)
-    if (node.nextSibling !== null) return null
-  try { return answerScriptRead(script.textContent) } catch (error) {
+  const all = [...dom.querySelectorAllOf(document, 'script[type="kissly-answer"]')]
+  const script = all.pop()
+  if (script === undefined || dom.namespaceURI(script) !== htmlNamespace) return null
+  for (let node = script; node !== dom.documentElement(document); node = dom.parentNode(node))
+    if (dom.nextSibling(node) !== null) return null
+  try { return answerScriptRead(dom.textContent(script)) } catch (error) {
     report('an answer script that does not parse', String(error)); return null
   }
 }
@@ -911,8 +910,8 @@ function init() {
     if (answer !== null) for (const item of answer.items) effectRun(item)
     redraw()
     remember(record.applyMs, performance.now() - started)
-    document.documentElement.style.visibility = ''
-    if (development) unmarkedBraces(document.body)
+    dom.style(dom.documentElement(document)).visibility = ''
+    if (development) unmarkedBraces(dom.body(document))
     if (answer !== null && answer.live) {
       const key = documentOperation()
       const request = { url: location.pathname + location.search,
@@ -922,7 +921,7 @@ function init() {
     }
   } catch (error) {
     fatal(error)
-    document.documentElement.style.visibility = ''
+    dom.style(dom.documentElement(document)).visibility = ''
   }
 }
 
@@ -930,7 +929,7 @@ function init() {
 // each answer. A handler the build never marked is refused by the policy,
 // which the browser reports.
 function unmarkedBraces(top) {
-  const walker = document.createTreeWalker(top, NodeFilter.SHOW_TEXT)
+  const walker = dom.createTreeWalker(document, top, NodeFilter.SHOW_TEXT)
   for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
     const open = node.data.indexOf('{{')
     if (open >= 0 && node.data.indexOf('}}', open) > open)
@@ -942,7 +941,8 @@ function policyViolation(event) {
   if (event.effectiveDirective === 'script-src-attr' ||
     (event.effectiveDirective === 'script-src-elem' && event.blockedURI === 'inline')) {
     report('markup with a handler the build never marked (the policy refused it)', {
-      element: event.target?.nodeName?.toLowerCase() ?? null, sample: event.sample,
+      element: event.target instanceof Node ? dom.nodeName(event.target).toLowerCase() : null,
+      sample: event.sample,
       directive: event.effectiveDirective })
   }
 }
@@ -952,16 +952,19 @@ const options = { replyBeginMs }
 
 if (!second) {
   // Hidden until the first fill (client-light-state.md, "The first load").
-  document.documentElement.style.visibility = 'hidden'
-  if (development) document.addEventListener('securitypolicyviolation', policyViolation, true)
+  dom.style(dom.documentElement(document)).visibility = 'hidden'
+  if (development)
+    dom.addEventListener(document, 'securitypolicyviolation', policyViolation, true)
   // Handlers on markup the developer's own code adds.
   new MutationObserver((mutations) => {
     for (const mutation of mutations) for (const node of mutation.addedNodes) wireTree(node)
   }).observe(document, { childList: true, subtree: true })
   addEventListener('pagehide', pageHide)
   addEventListener('pageshow', pageShow)
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
+  if (dom.readyState(document) === 'loading')
+    dom.addEventListener(document, 'DOMContentLoaded', init)
   else init()
+  globalThis[mark] = true
   globalThis.kissly = {
     operation,
     get ready() { return ready },

@@ -133,21 +133,17 @@ function runOne(run) {
     if (sum !== last) current.queue.push({ seq: ++current.seq, sum, call: null })
   }
 
-  // The facts, read off the abstract page the way the engine reads them
-  // off the DOM: from the function's own state.
-  function ownerFromState(id) {
-    for (const e of ancestry(id)) if (Object.hasOwn(state.owner, e)) return state.owner[e]
-    return state.documentOwner
+  // The facts, read off the abstract page by the function the engine reads
+  // them with (arrival.targetFacts): an element here is its id.
+  const page = {
+    byId: (id) => (present.has(id) ? id : null),
+    id: (element) => (element === 'body' ? '' : element),
+    parent: (element) => (element === 'body' ? null : parentOf[element]),
+    contains: (outer, inner) => outer === inner || descendantsOf(outer).includes(inner),
+    isBody: (element) => element === 'body',
   }
-  function heldFromState(id) {
-    return Object.entries(state.owner).filter(([d]) => d !== id && present.has(d) && (id === null || descendantsOf(id).includes(d))).map(([, key]) => key)
-  }
-  function targetFacts(target) {
-    if (target.kind === 'document') return { kind: 'document', holds: heldFromState(null) }
-    if (target.id === null) return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
-    if (!present.has(target.id)) return { kind: 'element', id: target.id, onPage: false, owner: null, holds: [] }
-    return { kind: 'element', id: target.id, onPage: true, owner: ownerFromState(target.id), holds: heldFromState(target.id) }
-  }
+  const targetFacts = (target) =>
+    arrival.targetFacts(state, page, target.kind === 'document' ? null : target.id ?? '', new Set())
   const factsOf = (sum, buildOf, call, stream, items) => ({
     build: buildOf, sum, call, stream,
     items: items.map((item) => (item.kind === 'html' ? { kind: 'html', targets: item.targets.map(targetFacts) } : { kind: item.kind })),

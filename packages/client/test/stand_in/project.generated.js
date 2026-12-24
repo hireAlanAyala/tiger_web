@@ -24,6 +24,11 @@ export const routes = {
   gone: {"method":"POST","path":"/gone","params":[],"live":false,"read":false},
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
+  get_clobber: {"method":"GET","path":"/clobber","params":["shape","root"],"live":false,"read":true},
+  clobber_swap: {"method":"GET","path":"/clobber/swap","params":[],"live":false,"read":true},
+  clobber_document: {"method":"GET","path":"/clobber/document","params":[],"live":false,"read":true},
+  get_clobber_live: {"method":"GET","path":"/clobber/live","params":["shape"],"live":true,"read":true},
+  clobber_write: {"method":"POST","path":"/clobber/write","params":[],"live":false,"read":false},
 }
 export const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
@@ -58,6 +63,9 @@ $kf.save()
   11: function ($ks, $kf, operation, event) {
 $ks.body = this.value
 },
+  20: function ($ks, $kf, operation, event) {
+$ks.q = 'submitted'
+},
 }
 export const texts = {
   0: function ($ks, $kf) { return ($ks.draft) },
@@ -78,6 +86,7 @@ export const attrs = {
   10: {"n":"_content","p":[12]},
   11: {"n":"disabled","p":[13]},
   12: {"n":"href","p":["/n/",14,"/view"]},
+  20: {"n":"class","p":["m-",3]},
 }
 export const scripts = {
   "note,draft\n\n": function ($ks, $kf, operation) {

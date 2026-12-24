@@ -18,6 +18,7 @@
 //   H  the back/forward cache
 //   J  timings on 1,020 elements
 //   K  a form: a signals script's functions, a submit, bound attributes
+//   L  names in markup that shadow a form's and a document's own properties
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -29,6 +30,7 @@ import * as itemsPage from './stand_in/pages/items.js'
 import * as chromium from './chromium.js'
 import * as firefox from './firefox.js'
 import * as webkit from './webkit.js'
+import { shadowed, pure } from './shadow_lint.js'
 
 const launchers = { chromium, firefox, webkit }
 const given = process.argv.slice(2)
@@ -113,6 +115,14 @@ async function nextDecision(before) { await until(`${record}.decisions.length > 
 const reports = () => js(`${record}.reports.map((r) => r.kind + ': ' + (typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail)))`)
 const streamOpens = (op) => ctl.log.filter((l) => l.kind === 'stream-open' && (op === undefined || l.op === op)).length
 const runs = (s) => sections === null || sections.has(s)
+// A page whose markup shadows `document.readyState` and the rest is read
+// past the shadows, as the engine reads it (src/dom.js).
+const past = {
+  byId: (id) => `Document.prototype.getElementById.call(document, ${JSON.stringify(id)})`,
+  text: (id) => `Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(${past.byId(id)})`,
+  attribute: (id, name) => `Element.prototype.getAttribute.call(${past.byId(id)}, ${JSON.stringify(name)})`,
+  title: `Object.getOwnPropertyDescriptor(Document.prototype, 'title').get.call(document)`,
+}
 // Where the browsers differ in something the design names
 // (docs/plans/client-travel.md, sections 5 and 6), measured:
 //   sends             how many times in all a request is sent when each
@@ -145,6 +155,7 @@ try {
   if (runs('H')) await sectionH()
   if (runs('J')) await sectionJ()
   if (runs('K')) await sectionK()
+  if (runs('L')) await sectionL()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -604,6 +615,77 @@ async function sectionK() {
   check('the write\'s render sets signals: the message and an empty body; the textarea\'s value follows; after await, sending is false and the empty body disables the button', await page(),
     { body: '', left: '20', disabled: true, href: '/n/n1/view', message: 'Saved: first draft', sending: false })
   check('the server received the body the signal held', ctl.db.notes, ['first draft'])
+}
+
+async function openPast(url) {
+  if (current !== null) await harvest(current)
+  current = section + ' ' + url
+  await js('window.__old = true').catch(() => {})
+  await navigate(base + url)
+  for (let t = 0; t < 4000; t += 15) {
+    try { if (await js(`!window.__old && typeof window.kissly === 'object' && kissly.ready === true`)) return true } catch {}
+    await sleep(15)
+  }
+  return false
+}
+
+async function sectionL() {
+  section = 'L'
+  control.reset()
+  await open('/shop')
+  // Every property a form and a document have, in this browser.
+  const names = await js(`(() => { const of = (start) => { const names = new Set(); for (let p = start; p !== null; p = Object.getPrototypeOf(p)) for (const n of Object.getOwnPropertyNames(p)) names.add(n); return [...names].sort() }
+    return { form: of(HTMLFormElement.prototype), document: of(Object.getPrototypeOf(document)) } })()`)
+  note('properties a form\'s controls can shadow, and a document\'s named elements', [names.form.length, names.document.length])
+  ctl.db.clobber.form = names.form
+  ctl.db.clobber.document = names.document
+  const started = await openPast('/clobber')
+  check('a page whose form has a control named for every property of a form, and an image named for every property of a document: the engine starts',
+    [started, started && await js(`[${past.text('cf-v')}, ${past.byId('kissly-error')} === null]`)], [true, ['old', true]])
+  let n = await start(`kissly.operation.clobber_swap(null, {})`)
+  check('... an answer\'s markup for that form is applied, its bound attribute and its text redrawn',
+    [await settle(n), await js(`[${past.text('cf-v')}, ${past.attribute('cf', 'class')}, ${past.text('c-message')}]`), await js(`${record}.decisions.at(-1).actions`)],
+    ['resolved', ['new', 'm-swapped', 'swapped'], ['apply']])
+  const location0 = await js('location.href')
+  await js(`HTMLElement.prototype.click.call(${past.byId('cf-go')})`)
+  await sleep(200)
+  check('... its submit handler runs, and the browser\'s own submit is stopped', [await js(`kissly.debug.value('q')`), await js('location.href')], ['submitted', location0])
+  n = await start(`kissly.operation.clobber_document(null, {})`)
+  check('... a whole document carrying the same names is applied: its body and its title',
+    [await settle(n), await js(`[${past.text('cf-v')}, ${past.title}]`)], ['resolved', ['doc', 'Clobber doc']])
+  check('... and nothing failed on the way', await js(`${record}.errors`), [])
+  // Rule 2 through a form: the stream's element is a form holding a control
+  // named `id`, or holds one.
+  for (const shape of ['div', 'form']) {
+    control.reset()
+    await open(`/clobber?shape=${shape}`)
+    n = await start(`kissly.operation.get_clobber_live(null, { shape: '${shape}' })`); await settle(n)
+    control.hold((i) => i.kind === 'call' && i.op === 'clobber_write', { once: true })
+    n = await start(`kissly.operation.clobber_write(null, {})`)
+    await control.waitHeld((i) => i.op === 'clobber_write')
+    control.commit(['clobber'], (db) => { db.clobber.qty--; db.clobber.version++ })
+    await until(`document.getElementById('lqty').textContent === '3'`, 'the stream\'s newest')
+    control.release(control.held((i) => i.op === 'clobber_write')[0])
+    await settle(n)
+    check(`rule 2 where the live part ${shape === 'form' ? 'is a form' : 'holds a form'} with a control named "id": an older write's markup, answered after the stream's newer event, is not applied`,
+      [await text('#lqty'), await js(`${record}.decisions.at(-1).actions`)], ['3', ['skip-drawn']])
+  }
+  control.reset()
+  const rooted = await openPast('/clobber?root=kissly')
+  check('<html id="kissly"> (the window\'s name for it is `kissly`): the engine still starts', [rooted, rooted && await js(`[typeof kissly.operation, ${past.text('cf-v')}]`)], [true, ['object', 'old']])
+  // The sources: no read of such a property but through src/dom.js.
+  const source = path.join(import.meta.dirname, '..', 'src')
+  const found = []
+  for (const file of ['engine.js', 'vendor/morph.js', 'dom.js']) {
+    const text = fs.readFileSync(path.join(source, file), 'utf8')
+    for (const { line, receiver, property } of shadowed(text, [...names.form, ...names.document])) found.push(`${file}:${line} ${receiver}.${property}`)
+  }
+  check('the engine\'s sources read no property a form or a document has, but through src/dom.js or from an object of the engine\'s own (shadow_lint.js)', found, [])
+  const others = fs.readdirSync(source).filter((file) => file.endsWith('.js') && !['engine.js', 'dom.js'].includes(file))
+  check('... and its other modules name no part of the DOM at all', others.map((file) => [file, pure(fs.readFileSync(path.join(source, file), 'utf8'))]),
+    [['arrival.js', null], ['signals_script.js', null], ['wire.js', null]])
+  check('... and the lint finds one that is planted', shadowed('const a = 1 // x.id\nif (form.id === `${top.name}`) e.parentElement?.closest("x.id")\n', names.form).map((f) => `${f.line} ${f.receiver}.${f.property}`),
+    ['2 form.id', '2 top.name', '2 e.parentElement', '2 parentElement.closest'])
 }
 
 async function sectionI() {

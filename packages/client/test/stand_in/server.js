@@ -26,6 +26,7 @@ import * as shop from './pages/shop.js'
 import * as itemsPage from './pages/items.js'
 import * as misc from './pages/misc.js'
 import * as form from './pages/form.js'
+import * as edge from './pages/edge.js'
 
 export const policy = "script-src 'self'; object-src 'none'; base-uri 'none'"
 export const hostile = '</script><!--<script>  "\'`\\ ${x} </SCRIPT ' + 'x'.repeat(30 * 1024)
@@ -40,6 +41,8 @@ function database() {
     big: { version: 0 },
     corpus: ['a', 'ab', 'abc', 'abcd', 'b', 'ba', 'bab', 'c'],
     notes: [],
+    // The names a page's markup gives its controls and images (section L).
+    clobber: { version: 1, qty: 5, form: ['id'], document: [] },
   }
 }
 
@@ -372,6 +375,8 @@ function routesOf(db) {
     return { q, hits: db().corpus.filter((word) => word.startsWith(q)) }
   }
   const items = ({ query }) => ({ shape: query.get('shape') ?? 'fragments', n: query.get('n') ?? '1', hostile })
+  const clobber = ({ query }) => ({ clobber: db().clobber, shape: query.get('shape') ?? 'div', root: query.get('root') ?? '' })
+  const clobberWrite = () => { const c = db().clobber; c.qty--; c.version++; return { qty: c.qty } }
   const noteSave = ({ body }) => { db().notes.push(String(body.body)); return { saved: String(body.body) } }
   return [
     route('get_board', 'GET', '/board', { live: true, reads: ['board'], prefetch: () => ({ board: db().board }), render: board.render }),
@@ -393,6 +398,11 @@ function routesOf(db) {
     route('get_live_big', 'GET', '/live-big', { live: true, reads: ['big'], prefetch: () => ({ big: db().big }), render: misc.renderLiveBig }),
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
+    route('get_clobber', 'GET', '/clobber', { prefetch: clobber, render: edge.renderClobber }),
+    route('clobber_swap', 'GET', '/clobber/swap', { prefetch: clobber, render: edge.renderClobberSwap }),
+    route('clobber_document', 'GET', '/clobber/document', { prefetch: clobber, render: edge.renderClobberDocument }),
+    route('get_clobber_live', 'GET', '/clobber/live', { live: true, reads: ['clobber'], prefetch: clobber, render: edge.renderClobberLive }),
+    route('clobber_write', 'POST', '/clobber/write', { writes: ['clobber'], handle: clobberWrite, render: edge.renderClobberWrite }),
   ]
 }
 

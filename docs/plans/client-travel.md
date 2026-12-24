@@ -474,6 +474,21 @@ step 6 removes it.
    - The reader of events holds at most 131,072 characters of one
      event (the largest buffer the server answers from); past it the
      response is read no further and the call has no reply.
+   - The engine and the swap read the page only through the
+     platform's own getters and methods, taken from the prototypes
+     when the engine loads (`src/dom.js`), never through a property of
+     the node. A form's controls shadow the form's properties
+     (`<input name="id">` is `form.id`) and a document's named
+     elements the document's (`<img name="body">`), so a read through
+     the property is a read markup can redirect: rule 2 was defeated
+     by a form with a control named `id`, and such a form at the top
+     of an answer was never applied (the tenth review). The test run
+     greps the sources for any such read (`test/shadow_lint.js`, with
+     the property names of the browser it runs in) and loads a page
+     that names a control for every property a form has and an image
+     for every property a document has. The swap is no longer
+     Datastar's text to the column: each of its reads is rewritten on
+     its line.
 4. **The server's answers**: the document with its appended script
    and policy; the call; the stream and its key; the notices; the
    request deadline.

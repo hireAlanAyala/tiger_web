@@ -48,7 +48,10 @@
 #   chmod +x .git/hooks/pre-commit
 set -u
 cd "$(git rev-parse --show-toplevel)"
-state=.git/tiger-gates
+# The git directory, asked of git: in a linked worktree `.git` is a file
+# that names it.
+git_dir=$(git rev-parse --git-dir)
+state=$git_dir/tiger-gates
 mkdir -p "$state/failures" "$state/logs"
 
 mode=all
@@ -57,7 +60,7 @@ mode=all
 # The index of the working tree as it is: .git/index with everything
 # added. Written to the file named by $1.
 index_of_worktree() {
-    cp .git/index "$1"
+    cp "$git_dir/index" "$1"
     GIT_INDEX_FILE=$1 git add -A >/dev/null 2>&1
 }
 

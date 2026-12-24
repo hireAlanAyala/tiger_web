@@ -14,7 +14,10 @@
 # accepted for a commit that changes only Markdown files.
 set -u
 cd "$(git rev-parse --show-toplevel)"
-state=.git/tiger-gates
+# The git directory, asked of git: in a linked worktree `.git` is a file
+# that names it.
+git_dir=$(git rev-parse --git-dir)
+state=$git_dir/tiger-gates
 
 refuse() {
     echo "pre-commit: refused: $1" >&2

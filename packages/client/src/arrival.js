@@ -97,6 +97,53 @@ export function closed(state, key) {
   return next
 }
 
+// The facts of one top-level element of an answer's markup, read off the
+// page: of the element with the id `id` (null or '': it has none), or of a
+// whole document (`id` null and `whole`). The engine and the model test
+// read them with this one function, each through its own `page`:
+//   byId(id)          the element of that id on the page, or null
+//   id(element)       its id, '' for none
+//   parent(element)   its parent element, null above the root
+//   contains(a, b)    whether b is a or inside it
+//   isBody(element)   whether it is the page's <body>
+// `brought`: the ids an earlier item of the same answer brings.
+export function targetFacts(state, page, id, brought) {
+  if (id === null) return { kind: 'document', holds: heldBy(state, page, null) }
+  if (id === '') return { kind: 'element', id: null, onPage: false, owner: null, holds: [] }
+  const element = page.byId(id)
+  if (element === null)
+    return { kind: 'element', id, onPage: brought.has(id), owner: null, holds: [] }
+  return { kind: 'element', id, onPage: true, owner: ownerOf(state, page, element),
+    holds: heldBy(state, page, element) }
+}
+
+// The key of the stream that drew `element` or one of its ancestors.
+function ownerOf(state, page, element) {
+  for (let e = element; e !== null; e = page.parent(e)) {
+    if (page.isBody(e)) return state.documentOwner
+    const id = page.id(e)
+    if (id !== '' && Object.hasOwn(state.owner, id)) return state.owner[id]
+  }
+  return null
+}
+
+// The keys of the streams that drew elements inside `element` (null: on the
+// page at all).
+function heldBy(state, page, element) {
+  const keys = []
+  for (const [id, key] of Object.entries(state.owner)) {
+    const drawn = page.byId(id)
+    if (drawn === null || drawn === element) continue
+    if (element === null || page.contains(element, drawn)) keys.push(key)
+  }
+  return keys
+}
+
+// Whether the stream of `key` is open: its current instance's events count.
+export function isOpen(state, key) {
+  return state.streams[key].open
+}
+
 export function arrive(state, facts) {
   assert(facts.call === null || (facts.call.order > 0 && typeof facts.call.read === 'boolean'))
   assert(facts.stream === null || facts.stream.instance > 0)
