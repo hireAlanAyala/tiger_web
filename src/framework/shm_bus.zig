@@ -135,6 +135,16 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             pub const CloseReason = enum { eof, recv_error, shutdown };
         };
 
+        /// A slot's answer header, as it was loaded: what a refused
+        /// answer is remembered by.
+        const Refused = struct {
+            sidecar_seq: u32 = 0,
+            response_len: u32 = 0,
+            response_crc: u32 = 0,
+            slot_state: u8 = 0,
+            set: bool = false,
+        };
+
         // =============================================================
         // Bus state
         // =============================================================
@@ -164,6 +174,22 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// write the header's lengths, for the failure record (`frames`).
         sent_request_lens: [slot_count]u32 = [_]u32{0} ** slot_count,
         delivered_response_lens: [slot_count]u32 = [_]u32{0} ** slot_count,
+
+        /// Each slot's answer, copied out of shared memory before
+        /// anything in it is checked: the CRC, the request id and every
+        /// parse after them read these bytes, which no other process can
+        /// write. A sidecar process can write the response area at any
+        /// time, and an answer checked there and then read there again
+        /// could have changed in between (a torn read, or a frame the
+        /// parser trusts with assertions on bytes it did not check).
+        /// Heap-allocated at create, `slot_count * frame_max` bytes.
+        answers: ?*[slot_count][slot_data_size]u8 = null,
+        /// The header of the last answer refused on each slot (a CRC
+        /// that did not match, a length out of range, a state other
+        /// than written): the same header is not copied and checked
+        /// again on every tick. A sidecar that writes its answer again
+        /// changes one of these words.
+        refused: [slot_count]Refused = [_]Refused{.{}} ** slot_count,
 
         // Message pool — heap-allocated to avoid 4MB inline in Server struct.
         message_pool: ?[*]Message = null,
@@ -209,6 +235,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
                 m.owner = 0;
             }
             self.message_pool = pool.ptr;
+            self.answers = std.heap.page_allocator.create([slot_count][slot_data_size]u8) catch
+                return error.PoolAllocFailed;
 
             stdx.copy_disjoint(.exact, u8, self.shm_name[0..name.len], name);
             self.shm_name_len = @intCast(name.len);
@@ -264,6 +292,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
                 std.heap.page_allocator.free(pool[0 .. slot_count * 2]);
                 self.message_pool = null;
             }
+            if (self.answers) |answers| {
+                std.heap.page_allocator.destroy(answers);
+                self.answers = null;
+            }
             if (self.region) |r| {
                 const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
                 posix.munmap(ptr[0..@sizeOf(Region)]);
@@ -284,6 +316,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Post: the bus is fully torn down — any re-use requires create() again.
             assert(self.region == null);
             assert(self.message_pool == null);
+            assert(self.answers == null);
             assert(self.shm_fd == -1);
         }
 
@@ -309,6 +342,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
                 m.owner = 0;
             }
             self.message_pool = pool.ptr;
+            self.answers = std.heap.page_allocator.create([slot_count][slot_data_size]u8) catch
+                @panic("shm_bus: test answers alloc failed");
 
             // Anonymous mmap — no /dev/shm, no cleanup needed.
             const ptr = posix.mmap(
@@ -391,6 +426,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             self.call_outstanding[slot_index] = true;
             self.sidecar_seqs_seen[slot_index] =
                 @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
+            self.refused[slot_index] = .{};
 
             // Extract request_id from CALL frame (offset 1, u64 BE) for
             // verification when the RESULT comes back.
@@ -430,6 +466,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             self.call_outstanding[slot_index] = true;
             self.sidecar_seqs_seen[slot_index] =
                 @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
+            self.refused[slot_index] = .{};
 
             // Write payload to request area.
             stdx.copy_disjoint(
@@ -467,8 +504,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             const region = self.region orelse return;
             const slot = &region.slots[slot_index];
 
-            const response_len = self.validate_pending_response(slot, slot_index) orelse return;
-            if (!self.verify_response_request_id(slot, slot_index, response_len)) return;
+            const answer = self.answer_take(slot, slot_index) orelse return;
+            assert(answer.len <= slot_data_size);
+            if (!self.verify_response_request_id(slot, slot_index, answer)) return;
 
             // Free the slot BEFORE the callback — the callback may send
             // a new CALL on this same slot. Freeing after would undo
@@ -478,16 +516,24 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // unfinished work — acceptable because a callback panic means
             // the server is crashing anyway (assert failure).
             self.slot_free(slot, slot_index);
-            self.delivered_response_lens[slot_index] = response_len;
+            self.delivered_response_lens[slot_index] = @intCast(answer.len);
 
+            // The callback reads the server's copy, never shared memory:
+            // what it parses is what was checked.
             if (self.on_frame_fn) |cb| {
-                cb(self.context.?, slot_index, slot.response[0..response_len]);
+                cb(self.context.?, slot_index, answer);
             }
         }
 
-        /// Check gate conditions, bounds, and CRC on the response area.
-        /// Returns `response_len` if a new valid response is ready for
-        /// delivery, null otherwise. Pure — no state mutation.
+        /// Take the slot's answer, if a new one is there: copied into
+        /// the server's own buffer (`answers`), and checked there.
+        /// Returns the copy, or null.
+        ///
+        /// Each header word is loaded once, and the checks and the copy
+        /// use those values: a sidecar process can write the header at
+        /// any time, and a length checked and then loaded again could be
+        /// another length. The bytes are copied before the CRC is
+        /// computed, so the CRC covers what is parsed.
         ///
         /// The gate has three layers:
         ///   Ownership — the server has a CALL out on this slot
@@ -501,61 +547,81 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         ///     (data → len → CRC → state → seq). Seq bumped but state
         ///     disagreeing means memory corruption or a broken write
         ///     order — refuse to read either way.
-        fn validate_pending_response(
-            self: *const SharedMemoryBus,
-            slot: *const SlotPair,
-            slot_index: u8,
-        ) ?u32 {
+        /// A refused answer is remembered by its header words
+        /// (`refused`), and not copied again until one of them changes.
+        fn answer_take(self: *SharedMemoryBus, slot: *const SlotPair, slot_index: u8) ?[]const u8 {
             assert(slot_index < slot_count);
             assert(self.server_seqs.len == slot_count);
+            const answers = self.answers.?;
 
             // Nothing was asked on this slot: whatever is in it is a
             // RESULT that came late or was never asked for.
             if (!self.call_outstanding[slot_index]) return null;
             const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
             if (sidecar_seq == self.sidecar_seqs_seen[slot_index]) return null;
-            if (slot.header.slot_state != .result_written) return null;
 
-            const response_len = slot.header.response_len;
-            if (response_len > slot_data_size) {
+            // Every word once, after the acquire above.
+            const header: Refused = .{
+                .sidecar_seq = sidecar_seq,
+                .response_len = @atomicLoad(u32, &slot.header.response_len, .monotonic),
+                .response_crc = @atomicLoad(u32, &slot.header.response_crc, .monotonic),
+                .slot_state = @intFromEnum(
+                    @atomicLoad(SlotState, &slot.header.slot_state, .monotonic),
+                ),
+                .set = true,
+            };
+            if (std.meta.eql(header, self.refused[slot_index])) return null;
+
+            if (header.slot_state != @intFromEnum(SlotState.result_written)) {
+                return self.answer_refused(slot_index, header);
+            }
+            if (header.response_len > slot_data_size) {
                 log.warn(
                     "shm: invalid response_len {d} on slot {d}",
-                    .{ response_len, slot_index },
+                    .{ header.response_len, slot_index },
                 );
-                return null;
+                return self.answer_refused(slot_index, header);
             }
-
             // CRC=0 sentinel: "not yet written" (partial crash). A
             // computed CRC that happens to equal 0 is treated as invalid
             // — one-in-2^32 false-positive rejection, acceptable cost.
-            const stored_crc = slot.header.response_crc;
-            if (stored_crc == 0) return null;
-            if (shm_layout.crc_frame(response_len, &slot.response) != stored_crc) {
-                log.warn("shm: CRC mismatch on slot {d}", .{slot_index});
-                return null;
-            }
+            if (header.response_crc == 0) return self.answer_refused(slot_index, header);
 
-            return response_len;
+            const answer = answers[slot_index][0..header.response_len];
+            stdx.copy_disjoint(.exact, u8, answer, slot.response[0..header.response_len]);
+            if (shm_layout.crc_frame(header.response_len, answer) != header.response_crc) {
+                log.warn("shm: CRC mismatch on slot {d}", .{slot_index});
+                return self.answer_refused(slot_index, header);
+            }
+            self.refused[slot_index] = .{};
+            return answer;
+        }
+
+        fn answer_refused(self: *SharedMemoryBus, slot_index: u8, header: Refused) ?[]const u8 {
+            assert(slot_index < slot_count);
+            assert(header.set);
+            self.refused[slot_index] = header;
+            return null;
         }
 
         /// Verify the RESULT's request_id matches what this slot sent.
         /// On mismatch the RESULT is skipped and the slot goes on
         /// waiting for its own (which a dispatch timeout bounds).
-        /// Returns true on match.
+        /// Returns true on match. `answer` is the server's copy.
         ///
         /// RESULT frame layout: [tag:1][request_id:8 BE][flag:1][payload].
         fn verify_response_request_id(
             self: *SharedMemoryBus,
             slot: *SlotPair,
             slot_index: u8,
-            response_len: u32,
+            answer: []const u8,
         ) bool {
             assert(slot_index < slot_count);
-            assert(response_len <= slot_data_size);
+            assert(answer.len <= slot_data_size);
 
-            if (response_len < 9) return true; // too short to carry a request_id
+            if (answer.len < 9) return true; // too short to carry a request_id
 
-            const resp_request_id = std.mem.readInt(u64, slot.response[1..9], .big);
+            const resp_request_id = std.mem.readInt(u64, answer[1..9], .big);
             if (resp_request_id == self.sent_request_ids[slot_index]) return true;
 
             // Not this CALL's answer: a late RESULT for a CALL that was
@@ -621,7 +687,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(answer_len <= slot_data_size);
             // Not this request's CALL any more, written over by a sidecar.
             if (std.mem.readInt(u64, slot.request[1..9], .big) != request_id) return .{};
-            return .{ .call = slot.request[0..call_len], .answer = slot.response[0..answer_len] };
+            // The answer is the server's copy of what it delivered, not
+            // the response area, which the sidecar may have written since.
+            return .{
+                .call = slot.request[0..call_len],
+                .answer = self.answers.?[slot_index][0..answer_len],
+            };
         }
 
         pub const Frames = struct {
@@ -644,3 +715,117 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
 pub const Options = struct {
     slot_count: u8 = 8,
 };
+
+// =====================================================================
+// Tests
+// =====================================================================
+
+const TestBus = SharedMemoryBusType(.{ .slot_count = 2 });
+
+const TestSeen = struct {
+    frames: u32 = 0,
+    /// The frame the callback was given, as it read it then, and the
+    /// slice itself, to look at again after the response area changed.
+    first: [64]u8 = undefined,
+    slice: []const u8 = "",
+    /// Rewrite the slot's response area and length while the callback
+    /// runs: a sidecar process writing at any moment.
+    bus: ?*TestBus = null,
+
+    fn on_frame(context: *anyopaque, slot_index: u8, frame: []const u8) void {
+        const seen: *TestSeen = @ptrCast(@alignCast(context));
+        seen.frames += 1;
+        assert(frame.len <= seen.first.len);
+        stdx.copy_disjoint(.exact, u8, seen.first[0..frame.len], frame);
+        seen.slice = frame;
+        if (seen.bus) |bus| {
+            const slot = &bus.region.?.slots[slot_index];
+            @memset(slot.response[0..frame.len], 0xAA);
+            slot.header.response_len = 3;
+        }
+    }
+};
+
+fn test_call(bus: *TestBus, slot_index: u8, request_id: u64) void {
+    const request = bus.get_slot_request_buf(slot_index).?;
+    request[0] = @intFromEnum(protocol.CallTag.call);
+    std.mem.writeInt(u64, request[1..9], request_id, .big);
+    bus.finalize_slot_send(slot_index, 9, 0x77);
+}
+
+/// A RESULT for `request_id`, written into the slot as a sidecar does:
+/// bytes, length, CRC, state, then the count. `crc` null: the right one.
+fn test_answer(bus: *TestBus, slot_index: u8, request_id: u64, crc: ?u32) void {
+    const slot = &bus.region.?.slots[slot_index];
+    slot.response[0] = @intFromEnum(protocol.CallTag.result);
+    std.mem.writeInt(u64, slot.response[1..9], request_id, .big);
+    slot.response[9] = 0;
+    @memset(slot.response[10..20], 0x5C);
+    slot.header.response_len = 20;
+    slot.header.response_crc = crc orelse shm_layout.crc_frame(20, &slot.response);
+    slot.header.slot_state = .result_written;
+    const answers = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
+    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(answers), .release);
+}
+
+test "shm_bus: the server reads an answer from its own copy, not shared memory" {
+    var seen: TestSeen = .{};
+    var bus: TestBus = .{};
+    bus.create_test(TestSeen.on_frame, &seen);
+    defer bus.deinit();
+
+    seen.bus = &bus;
+
+    test_call(&bus, 0, 41);
+    test_answer(&bus, 0, 41, null);
+    bus.poll_responses();
+    try std.testing.expectEqual(@as(u32, 1), seen.frames);
+
+    // The sidecar wrote over the response area and its length while the
+    // frame was being read: the slice the server was given is its own,
+    // and still the frame that was checked.
+    try std.testing.expectEqual(@as(usize, 20), seen.slice.len);
+    try std.testing.expectEqualSlices(u8, seen.first[0..20], seen.slice);
+    const region_start = @intFromPtr(bus.region.?);
+    const region_end = region_start + @sizeOf(TestBus.Region);
+    try std.testing.expect(@intFromPtr(seen.slice.ptr) < region_start or
+        @intFromPtr(seen.slice.ptr) >= region_end);
+
+    // The failure record reads the same copy.
+    const frames = bus.frames(0, 41);
+    try std.testing.expectEqualSlices(u8, seen.first[0..20], frames.answer);
+}
+
+test "shm_bus: a refused answer is not taken; the sidecar's answer written again is" {
+    var seen: TestSeen = .{};
+    var bus: TestBus = .{};
+    bus.create_test(TestSeen.on_frame, &seen);
+    defer bus.deinit();
+
+    test_call(&bus, 1, 42);
+    test_answer(&bus, 1, 42, 0xDEAD_BEEF);
+    bus.poll_responses();
+    bus.poll_responses();
+    try std.testing.expectEqual(@as(u32, 0), seen.frames);
+    try std.testing.expect(bus.refused[1].set);
+
+    // The same header is not copied again; a new write is.
+    test_answer(&bus, 1, 42, null);
+    bus.poll_responses();
+    try std.testing.expectEqual(@as(u32, 1), seen.frames);
+    try std.testing.expect(!bus.refused[1].set);
+}
+
+test "shm_bus: a length past the slot is refused without a copy" {
+    var seen: TestSeen = .{};
+    var bus: TestBus = .{};
+    bus.create_test(TestSeen.on_frame, &seen);
+    defer bus.deinit();
+
+    test_call(&bus, 0, 43);
+    test_answer(&bus, 0, 43, null);
+    bus.region.?.slots[0].header.response_len = protocol.frame_max + 1;
+    bus.poll_responses();
+    try std.testing.expectEqual(@as(u32, 0), seen.frames);
+    try std.testing.expectEqual(@as(u32, protocol.frame_max + 1), bus.refused[0].response_len);
+}

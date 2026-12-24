@@ -246,6 +246,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             };
         };
 
+        /// A slot's answer header, as it was loaded: what a refused
+        /// answer is remembered by.
+        const Refused = struct {
+            response_len: u32 = 0,
+            response_crc: u32 = 0,
+            set: bool = false,
+        };
+
         // =============================================================
         // Dispatch state
         // =============================================================
@@ -255,6 +263,21 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         region: ?*Region = null,
         shm_fd: posix.fd_t = -1,
         server_seqs: [max_entries]u32 = [_]u32{0} ** max_entries,
+        /// The server's copy of the frame it is reading from a slot:
+        /// every check and parse reads these bytes, which no other
+        /// process can write. One buffer: a frame is read, acted on and
+        /// done with inside one slot's turn of `poll_completions`
+        /// (`handle_result` copies what it keeps into its entry).
+        /// Heap-allocated, `frame_max` bytes.
+        answer: ?*[slot_data_size]u8 = null,
+        /// The header (length, CRC) of the last frame in each slot that
+        /// was read and not acted on: refused, of no use, or another
+        /// run's. Not copied and checked again on every tick; cleared
+        /// whenever the server's number for the slot moves.
+        refused: [max_entries]Refused = [_]Refused{.{}} ** max_entries,
+        /// The header of the frame `answer_take` last returned for each
+        /// slot, as it loaded it: what `answer_refused` remembers.
+        taken: [max_entries]Refused = [_]Refused{.{}} ** max_entries,
 
         // =============================================================
         // Init / deinit
@@ -296,6 +319,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 0,
             ) catch return error.MmapFailed;
             self.region = @ptrCast(@alignCast(ptr));
+            self.answer = std.heap.page_allocator.create([slot_data_size]u8) catch
+                return error.OutOfMemory;
 
             // Zero the region, then write header fields.
             // Struct defaults don't apply to mmap'd memory.
@@ -308,6 +333,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         pub fn deinit(self: *WorkerDispatch) void {
+            if (self.answer) |answer| {
+                std.heap.page_allocator.destroy(answer);
+                self.answer = null;
+            }
             if (self.region) |r| {
                 const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
                 posix.munmap(ptr[0..@sizeOf(Region)]);
@@ -331,6 +360,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 0,
             ) catch @panic("worker_dispatch: test mmap failed");
             self.region = @ptrCast(@alignCast(ptr));
+            self.answer = std.heap.page_allocator.create([slot_data_size]u8) catch
+                @panic("worker_dispatch: test answer alloc failed");
             const region = self.region.?;
             @memset(@as([*]u8, @ptrCast(region))[0..@sizeOf(Region)], 0);
             region.header.slot_count = max_entries;
@@ -339,6 +370,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         pub fn deinit_test(self: *WorkerDispatch) void {
+            if (self.answer) |answer| {
+                std.heap.page_allocator.destroy(answer);
+                self.answer = null;
+            }
             if (self.region) |r| {
                 const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(r));
                 posix.munmap(ptr[0..@sizeOf(Region)]);
@@ -407,6 +442,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             // Bump server_seq (release — visible to worker).
             self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
+            self.refused[slot_index] = .{};
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             // Mark entry.
@@ -458,12 +494,18 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     continue;
                 }
 
-                const bytes = validate_response(slot) orelse continue;
+                const bytes = self.answer_take(slot, @intCast(i)) orelse continue;
                 // Anything but a RESULT or a QUERY for this dispatch is
                 // not an answer to it: ignored, and the deadline ends
                 // the run if no answer comes.
-                const frame = protocol.parse_sidecar_frame(bytes) orelse continue;
-                if (frame.request_id != entry.request_id) continue;
+                const frame = protocol.parse_sidecar_frame(bytes) orelse {
+                    self.answer_refused(@intCast(i));
+                    continue;
+                };
+                if (frame.request_id != entry.request_id) {
+                    self.answer_refused(@intCast(i));
+                    continue;
+                }
                 switch (frame.tag) {
                     .result => handle_result(entry, frame.payload),
                     .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
@@ -498,11 +540,15 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(entry.stop_grace_ticks > 0);
             assert(!entry.settled);
             assert(!entry.kill_asked);
+            const slot_index = self.entry_index(entry);
             if (@atomicLoad(u32, &slot.header.response_len, .acquire) != 0) {
-                const bytes = validate_response(slot) orelse return;
-                const frame = protocol.parse_sidecar_frame(bytes) orelse return;
-                if (frame.request_id != entry.request_id) return;
-                if (frame.tag != .result) return;
+                const bytes = self.answer_take(slot, slot_index) orelse return;
+                const frame = protocol.parse_sidecar_frame(bytes) orelse {
+                    return self.answer_refused(slot_index);
+                };
+                if (frame.request_id != entry.request_id or frame.tag != .result) {
+                    return self.answer_refused(slot_index);
+                }
             }
             log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process has settled", .{
                 entry.reference,
@@ -604,13 +650,43 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// Validate CRC and bounds on the response area. Returns the frame
         /// slice on success, null on failure (CRC mismatch, zero length, etc.).
-        fn validate_response(slot: *const SlotPair) ?[]const u8 {
-            const response_length = slot.header.response_len;
-            if (response_length == 0 or response_length > slot_data_size) return null;
-            if (shm_layout.crc_frame(response_length, &slot.response) != slot.header.response_crc) {
+        /// The slot's frame, copied into the server's buffer (`answer`)
+        /// and checked there: its length and CRC loaded once, the bytes
+        /// copied, the CRC computed over the copy. A process can write
+        /// its slot at any time; what is checked is what is parsed.
+        /// Null for an empty frame, one out of range, one whose CRC does
+        /// not match, and one already read and not acted on.
+        fn answer_take(self: *WorkerDispatch, slot: *const SlotPair, slot_index: u8) ?[]const u8 {
+            assert(slot_index < max_entries);
+            const answer = self.answer.?;
+            const header: Refused = .{
+                .response_len = @atomicLoad(u32, &slot.header.response_len, .monotonic),
+                .response_crc = @atomicLoad(u32, &slot.header.response_crc, .monotonic),
+                .set = true,
+            };
+            if (std.meta.eql(header, self.refused[slot_index])) return null;
+            if (header.response_len == 0 or header.response_len > slot_data_size) {
+                self.refused[slot_index] = header;
                 return null;
             }
-            return slot.response[0..response_length];
+            const bytes = answer[0..header.response_len];
+            stdx.copy_disjoint(.exact, u8, bytes, slot.response[0..header.response_len]);
+            if (shm_layout.crc_frame(header.response_len, bytes) != header.response_crc) {
+                self.refused[slot_index] = header;
+                return null;
+            }
+            self.taken[slot_index] = header;
+            return bytes;
+        }
+
+        /// The frame `answer_take` returned is of no use to the run: it
+        /// is not read again until the slot's header changes.
+        /// The header it is remembered by is the one `answer_take`
+        /// loaded, never loaded again.
+        fn answer_refused(self: *WorkerDispatch, slot_index: u8) void {
+            assert(slot_index < max_entries);
+            assert(self.taken[slot_index].set);
+            self.refused[slot_index] = self.taken[slot_index];
         }
 
         /// Handle a RESULT: the entry is `completed`, with what the
@@ -713,6 +789,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             // Bump server_seq (release — visible to worker).
             self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
+            self.refused[slot_index] = .{};
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             if (over_limit) {
@@ -1427,6 +1504,45 @@ test "WorkerDispatch: a run's frames are answered across the sequence number's w
     simulate_named(&wd, 0, request_id, 7, 0xAB, "{}");
     wd.poll_completions(&storage, 10);
     try testing.expectEqual(EntryState.completed, wd.entries[0].state);
+    wd.invariants();
+}
+
+test "WorkerDispatch: a frame is read from the server's copy; a refused one is not read again" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    wd.dispatch(
+        0,
+        "process_image",
+        "",
+        .{ .op = 5, .index = 0 },
+        test_owner,
+        200,
+        test_timeout_ticks,
+    );
+    const slot = &wd.region.?.slots[0];
+
+    // A RESULT whose CRC does not match is refused, remembered by its
+    // header, and not copied again while the header stays.
+    simulate_named(&wd, 0, 1, 7, 0xAB, "{\"ok\":true}");
+    const crc = slot.header.response_crc;
+    slot.header.response_crc = crc ^ 1;
+    wd.poll_completions(&DummyStorage{}, 210);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+    try testing.expect(wd.refused[0].set);
+    try testing.expectEqual(crc ^ 1, wd.refused[0].response_crc);
+    wd.poll_completions(&DummyStorage{}, 211);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+
+    // The process writes its checksum again: a new header, read.
+    slot.header.response_crc = crc;
+    wd.poll_completions(&DummyStorage{}, 212);
+    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
+    try testing.expectEqualSlices(u8, "{\"ok\":true}", wd.entries[0].result_data_slice());
+
+    // What the entry holds is the server's, whatever the slot holds now.
+    @memset(slot.response[0..slot.header.response_len], 0xAA);
+    try testing.expectEqualSlices(u8, "{\"ok\":true}", wd.entries[0].result_data_slice());
     wd.invariants();
 }
 
