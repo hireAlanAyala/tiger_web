@@ -635,6 +635,23 @@ signals it").
 
 ---
 
+## The site's essays: one story each (2026-12-24)
+
+"Hidden control flow" and "Two copies of the truth" went live short on
+purpose (owner: "pick just a few key points... and just shoot for
+them"). Next to "Determinism" they assert where it proves. To do, at the
+same length and in the same three-point shape:
+
+- One short concrete story in each, in place of its most abstract
+  paragraph (a moment, not a category: "a message is sent twice" is a
+  category).
+- "Hidden control flow": give "code is written faster than anyone reads
+  it" an ending of its own; today it is half a sentence.
+- "Two copies of the truth": the opening ("wrong in one of them")
+  invites "not if you sync them"; consider "will disagree".
+- The closing line of both ("This is one of the problems that inspired
+  Kissly") ends on us after an essay about the reader.
+
 ## The client's build: found by its second review (2026-12-23)
 
 Fixed in that round: `src/client_build_review_test.zig`. Left:

@@ -36,7 +36,7 @@ Here's the whole page:
 
 You read and assign a signal like any other variable. When `text` changes, every `{{text}}` on the page changes with it.
 
-That is all client state is in Kissly. Keeping it this simple removes a whole class of footguns.
+That is all client state is in Kissly. Keeping it this simple removes a whole class of footguns: see [Hidden control flow](#hidden-control-flow).
 
 ## 3. A click starts an action
 
