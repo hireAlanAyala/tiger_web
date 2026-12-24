@@ -155,6 +155,12 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 assert(c.total_len <= input.len);
                 assert(c.path.len > 0);
                 assert(c.path[0] == '/');
+                // No control and no space: what the parser lets a
+                // target hold.
+                for (c.path) |byte| {
+                    assert(byte > 0x20);
+                    assert(byte != 0x7f);
+                }
                 assert(c.path.len <= input.len);
                 assert(c.body.len <= app.request_body_max);
                 assert(c.body.len <= input.len);

@@ -329,6 +329,49 @@ pub const CrossSiteHeaders = struct {
     host: HeaderValue,
 };
 
+/// No byte of a request target is a control or a space.
+fn target_bytes_valid(target: []const u8) bool {
+    for (target) |byte| {
+        if (byte < 0x21) return false;
+        if (byte == 0x7f) return false;
+    }
+    return true;
+}
+
+/// A header line (without its CR LF) is a name, a colon and a value:
+/// the name not empty and without a space, a tab or a control, and no
+/// lone CR, LF or NUL in the line.
+fn header_line_valid(line: []const u8) bool {
+    assert(line.len > 0);
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+    if (colon == 0) return false;
+    for (line[0..colon]) |byte| {
+        if (byte <= ' ') return false;
+        if (byte == 0x7f) return false;
+    }
+    for (line[colon + 1 ..]) |byte| {
+        if (byte == '\r') return false;
+        if (byte == '\n') return false;
+        if (byte == 0) return false;
+    }
+    return true;
+}
+
+/// A `Content-Length` value: one to ten decimal digits that are a u32.
+/// Null for anything else.
+fn content_length_parse(value: []const u8) ?u32 {
+    if (value.len == 0) return null;
+    if (value.len > 10) return null;
+    var length: u64 = 0;
+    for (value) |byte| {
+        if (byte < '0') return null;
+        if (byte > '9') return null;
+        length = length * 10 + (byte - '0');
+    }
+    if (length > std.math.maxInt(u32)) return null;
+    return @intCast(length);
+}
+
 pub const Method = enum {
     get,
     put,
@@ -385,10 +428,24 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     // CALLs' arguments) asserts it, and one request without it stopped
     // the server.
     if (raw_path[0] != '/') return .invalid;
+    // And it holds no control: no byte under 0x21 (NUL, a tab, a
+    // lone CR or LF; a space ends it) and no DEL. A proxy and this
+    // server could read a line with one as two different requests;
+    // neither is given the chance. A byte of 0x80 or over is let
+    // through, though RFC 9112 has none in a target: it is opaque to
+    // every reader of the line, clients that do not percent-encode
+    // send it, and the query reader already has its rule for it
+    // (`query_string.zig`: such a query is the sidecar's to read).
+    if (!target_bytes_valid(raw_path)) return .invalid;
 
-    // Parse HTTP version from the remainder of the request line.
+    // The version, exactly: the rest of the line is `HTTP/1.0` or
+    // `HTTP/1.1`. Anything else was once read as HTTP/1.1, so a line
+    // with a second space (`GET /a b HTTP/1.1`) gave the path `/a`, and
+    // a line with no version was a request shorter than
+    // `request_size_min`, which bounds the server's drain.
     const version_str = after_method[path_end + 1 ..];
     const is_http10 = std.mem.eql(u8, version_str, "HTTP/1.0");
+    if (!is_http10 and !std.mem.eql(u8, version_str, "HTTP/1.1")) return .invalid;
 
     // Single-pass header walk. Earlier shape ran four full
     // `find_header_value` scans (Connection, Content-Length, Cookie,
@@ -419,7 +476,15 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
             const line = rest[0..line_end];
             pos += line_end + 2;
 
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            // A header line is `name: value`, on one line: a name with
+            // no whitespace in it or after it, then the colon. A line
+            // with no colon, a name followed by a space (`Content-Length
+            // : 5`), a folded line and a lone CR, LF or NUL anywhere in
+            // it are refused (RFC 9112, 5.1 and 2.2): each is a line
+            // another reader of the same bytes may take another way,
+            // and a body's length must not be one of those.
+            if (!header_line_valid(line)) return .invalid;
+            const colon = std.mem.indexOfScalar(u8, line, ':').?;
             const hdr_name = line[0..colon];
             var val = line[colon + 1 ..];
             while (val.len > 0 and val[0] == ' ') val = val[1..];
@@ -448,7 +513,13 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                 },
                 14 => {
                     if (ascii_eql_ignore_case(hdr_name, "Content-Length")) {
-                        content_length_value = val;
+                        // Sent twice it must say the same both times,
+                        // or which one is the body's length is a guess.
+                        const stated = std.mem.trim(u8, val, " \t");
+                        if (content_length_value) |first| {
+                            if (!std.mem.eql(u8, first, stated)) return .invalid;
+                        }
+                        content_length_value = stated;
                     } else if (ascii_eql_ignore_case(hdr_name, "Sec-Fetch-Site")) {
                         cross_site.sec_fetch_site.add(std.mem.trim(u8, val, " \t"));
                     } else if (ascii_eql_ignore_case(hdr_name, dispatch_header_name)) {
@@ -464,6 +535,14 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                     if (ascii_eql_ignore_case(hdr_name, stream_header_name)) {
                         stream_value.add(std.mem.trim(u8, val, " \t"));
                     }
+                },
+                17 => {
+                    // No chunked body is read here: a body's length is
+                    // its `Content-Length` and nothing else. A request
+                    // that names a transfer coding is refused, whatever
+                    // it names, so that a proxy that honours the header
+                    // and this server never disagree on where it ends.
+                    if (ascii_eql_ignore_case(hdr_name, "Transfer-Encoding")) return .invalid;
                 },
                 16 => {
                     if (ascii_eql_ignore_case(hdr_name, "Datastar-Request"))
@@ -509,8 +588,11 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     };
 
     // Parse Content-Length from headers (already extracted above).
+    // Digits only, and a number that fits: a value that is not one
+    // (a sign, `1_0`, an overflow, nothing) was once read as 0, and the
+    // body it described as the next request.
     const content_length: u32 = if (content_length_value) |v|
-        std.fmt.parseInt(u32, v, 10) catch 0
+        content_length_parse(v) orelse return .invalid
     else
         0;
 
@@ -1287,6 +1369,85 @@ test "the shortest request is read whole, and nothing shorter is" {
     }
     try std.testing.expect(parse_request("GE / HTTP/1.1\r\n\r\n", body_max) != .complete);
     try std.testing.expect(parse_request("GET  HTTP/1.1\r\n\r\n", body_max) != .complete);
+    // Nor is a whole request with less of a version: each of these was
+    // once read as HTTP/1.1, and the first is 10 bytes.
+    const versions = [_][]const u8{
+        "",         "H",        "HTTP/1",    "HTTP/1.",   "HTTP/2",    "HTTP/1.2",
+        "HTTP/0.9", "http/1.1", "HTTP/1.1 ", " HTTP/1.1", "HTTP/1.10",
+    };
+    for (versions) |version| {
+        var buf: [64]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET / {s}\r\n\r\n", .{version});
+        try std.testing.expect(parse_request(request, body_max) == .invalid);
+    }
+    try std.testing.expect(parse_request("GET / HTTP/1.0\r\n\r\n", body_max) == .complete);
+}
+
+test "a request two readers could take two ways is invalid" {
+    // Each of these was accepted, and read here as something a proxy
+    // in front may read otherwise: where its body ends, or what its
+    // target is.
+    const refused = [_][]const u8{
+        // A length that is not digits that fit was read as 0, and the
+        // body as the next request.
+        "POST /x HTTP/1.1\r\nContent-Length: 4294967296\r\n\r\nGET /y HTTP/1.1\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 1_0\r\n\r\n0123456789",
+        "POST /x HTTP/1.1\r\nContent-Length: 5 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 0x5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: -0\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length:\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n",
+        // A name with whitespace before its colon was no header at all.
+        "POST /x HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length\t: 5\r\n\r\nhello",
+        // Two lengths that differ: the last one was taken.
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 05\r\n\r\nhello",
+        // A transfer coding: not read here, so not accepted.
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\ntransfer-encoding: chunked\r\n\r\nhello",
+        "GET /x HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
+        // Lines that are not `name: value` on one line.
+        "GET /x HTTP/1.1\r\nno colon\r\n\r\n",
+        "GET /x HTTP/1.1\r\nX: 1\r\n folded: 2\r\n\r\n",
+        "GET /x HTTP/1.1\r\n: empty name\r\n\r\n",
+        "POST /x HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nX: a\rContent-Length: 5\r\n\r\nhello",
+        "GET /x HTTP/1.1\r\nX: a\x00b\r\n\r\n",
+        // A target with a second space gave the path before it; a
+        // control or DEL in it was kept.
+        "GET /a b HTTP/1.1\r\n\r\n",
+        "GET /a\tb HTTP/1.1\r\n\r\n",
+        "GET /a\x00b HTTP/1.1\r\n\r\n",
+        "GET /a\rb HTTP/1.1\r\n\r\n",
+        "GET /a\nb HTTP/1.1\r\n\r\n",
+        "GET /a\x7f HTTP/1.1\r\n\r\n",
+    };
+    for (refused) |request| {
+        errdefer std.debug.print("accepted: {}\n", .{std.zig.fmtEscapes(request)});
+        try std.testing.expect(parse_request(request, body_max) == .invalid);
+    }
+
+    // What is still a request: a length with optional whitespace round
+    // it, the same length twice, and in a target every visible byte
+    // and those of 0x80 and over.
+    const spaced = parse_request(
+        "POST /x HTTP/1.1\r\nContent-Length: \t5 \t\r\n\r\nhello",
+        body_max,
+    );
+    try std.testing.expectEqualSlices(u8, "hello", spaced.complete.body);
+    const twice = parse_request(
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        body_max,
+    );
+    try std.testing.expectEqualSlices(u8, "hello", twice.complete.body);
+    const visible = parse_request(
+        "GET /a%20b?q=~!$&'()*+,;=:@[]{}|^`<>\"#\xc3\xa9 HTTP/1.1\r\n\r\n",
+        body_max,
+    );
+    try std.testing.expect(visible == .complete);
 }
 
 test "Request.of: which client a request is, with an engine and without" {
