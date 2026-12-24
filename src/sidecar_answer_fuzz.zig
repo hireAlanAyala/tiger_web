@@ -122,6 +122,8 @@ const pipeline_run = fuzz_streams.pipeline_run;
 const stream_adopt = fuzz_streams.stream_adopt;
 const stream_client_close = fuzz_streams.stream_client_close;
 const stream_client_end = fuzz_streams.stream_client_end;
+const stream_client_free = fuzz_streams.stream_client_free;
+const stream_end_client = fuzz_streams.stream_end_client;
 const stream_end_expect = fuzz_streams.stream_end_expect;
 const stream_ended = fuzz_streams.stream_ended;
 const stream_first_keep = fuzz_streams.stream_first_keep;
@@ -166,11 +168,17 @@ pub const stream_clients_count = 5;
 /// none.
 pub const park_client_first: usize = SimIO.client_small_first;
 pub const parks_max = constants.response_large_buffers_max + 1;
+/// The client of another tab of a planned stream request's browser,
+/// whose sign-out commits while that request's first render runs
+/// (`session_aside`): a small one, after the parks'. Ours, as the rest
+/// of this file.
+const aside_client: usize = park_client_first + parks_max;
 const http_listen_fd: SimIO.fd_t = 1;
 
 comptime {
     assert(stream_client_first > worker_client);
     assert(stream_client_first + stream_clients_count <= SimIO.clients_large);
+    assert(aside_client < SimIO.max_clients);
     // One more client than a visitor's places: the request a visitor's
     // full places refuse (`stream_room_refused`).
     assert(stream_clients_count > constants.live_streams_per_visitor_max);
@@ -944,6 +952,10 @@ pub const StreamPlan = struct {
     form: RequestForm,
     page: u128,
     order: u32,
+    /// Its answers drawn as any request's, never valid only: a call
+    /// whose handler fails (`stream_plan_call`). Ours: the plans of
+    /// `stream_plan_make` keep the default.
+    answers_any: bool = false,
 };
 
 /// The request in flight, and what its response must be.
@@ -1102,6 +1114,22 @@ const Stats = struct {
     streams_ended_session: u64 = 0,
     streams_ended_failing: u64 = 0,
     streams_ended_lifetime: u64 = 0,
+    /// Kept streams open, with no reason yet the server may end them,
+    /// when the run's end lived them out (`live_out`); none when it
+    /// did not.
+    streams_lived_out: u64 = 0,
+    /// Of those, the ones ended by their lifetime.
+    streams_lived_out_lifetime: u64 = 0,
+    /// Stream requests whose place the server ended while their first
+    /// render ran (`stream_place_check`, `session_aside`): told to ask
+    /// again; and the sign-outs of another tab that ended them.
+    streams_ended_rendering: u64 = 0,
+    sessions_aside: u64 = 0,
+    /// Requests whose client left while their CALL was out
+    /// (`request_abandon`), and of those, stream requests whose first
+    /// render ran.
+    requests_abandoned: u64 = 0,
+    streams_abandoned_rendering: u64 = 0,
     heartbeats: u64 = 0,
     /// The engine's stream requests that are calls, told their failure
     /// with the notice and the terminating chunk.
@@ -1279,6 +1307,9 @@ pub const Env = struct {
     email_next: u32,
     post_next: u32,
     stats: Stats,
+    /// The run's end keeps a stream to live it out (`live_out`): no
+    /// other tab signs its visitor out.
+    living_out: bool,
 
     dir_buf: [paths.path_max]u8,
     dir_len: usize,
@@ -1301,13 +1332,109 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     worker_connect(env);
     while (env.stats.results < events_max) step(env);
     request_finish(env);
-    // A long run keeps its streams to their lifetime's end, so the end
-    // by lifetime is reached; a short one ends them itself.
-    if (events_max >= 10_000) streams_live_out(env);
+    const ticks_requests = env.server.tick_count;
+    if (events_max >= 10_000 or env.prng.chance(live_out_ratio)) live_out(env);
     streams_close_all(env);
     parks_release_all(env);
     drain(env);
 
+    stats_log(env, ticks_requests);
+    coverage_check(env, events_max);
+}
+
+/// How often a run's end keeps its streams until the server ends them,
+/// at their lifetime's end at the latest (`streams_live_out`), so that
+/// the end by lifetime is reached; otherwise the driver ends them
+/// itself. A lifetime is 48,000 to 72,000 ticks (ten minutes, spread by
+/// a fifth), longer than a run's requests take (34,000 ticks on average
+/// at 2,000 events, 87,000 at 5,000), and those ticks cost: a run that
+/// lives a stream out took 3.8 s on average at 2,000 events against 2.3
+/// s (MEASURED, seeds 1 to 200). So one run in 8 pays it, and every run
+/// of 10,000 events and more.
+const live_out_ratio = PRNG.ratio(1, 8);
+
+/// The run's end lives a stream out (`streams_live_out`): one kept with
+/// no user and no reason yet for the server to end it. Then only its
+/// lifetime ends it: no request changes its session, and a revoke ends
+/// only a user's streams. Its client ends every other stream first,
+/// and planned stream requests are made until one such is kept,
+/// `live_out_keep_tries` at most. None fails its re-renders on purpose
+/// from now on.
+fn live_out(env: *Env) void {
+    assert(!env.request.active);
+    assert(!env.living_out);
+    env.living_out = true;
+    for (0..live_out_keep_tries) |_| {
+        if (streams_lifetime_only(env)) break;
+        // A first render past its time limit paused the operation
+        // (`live_pause_*`): every stream request of it is refused until
+        // the pause ends.
+        const operation = @intFromEnum(live_route_operation);
+        ticks_run(env, env.server.live.streams.pause_ticks(operation));
+        const plan = stream_plan_make(env);
+        sidecar_ensure(env);
+        request_start(env, plan);
+        request_finish(env);
+    }
+    _ = streams_lifetime_only(env);
+    var lived_out: u64 = 0;
+    for (&env.streams) |*stream| {
+        if (stream.state != .open) continue;
+        assert(stream.user == 0);
+        lived_out += 1;
+        stream.doomed = false;
+    }
+    const lifetime_before = env.stats.streams_ended_lifetime;
+    const failing_before = env.stats.streams_ended_failing;
+    streams_live_out(env);
+    // Each ended by its lifetime, or after re-renders that failed in a
+    // row: renders cut by a sidecar that went (a cron's answer that
+    // broke the protocol), not seen here (MEASURED: 1 run of 29 that
+    // lived a stream out ended it so, at 2,000 events, before
+    // `streams_lifetime_only` kept only streams of no user; none of 53
+    // since, at 2,000 and 5,000).
+    const lifetime = env.stats.streams_ended_lifetime - lifetime_before;
+    const failing = env.stats.streams_ended_failing - failing_before;
+    assert(lifetime + failing == lived_out);
+    env.stats.streams_lived_out = lived_out;
+    env.stats.streams_lived_out_lifetime = lifetime;
+}
+
+/// Every kept stream but those of no user that the server has no reason
+/// yet to end is ended by its client. True when one is left.
+fn streams_lifetime_only(env: *Env) bool {
+    var kept = false;
+    for (&env.streams, 0..) |*stream, index| {
+        if (stream.state != .open) continue;
+        if (stream.user == 0 and !stream.end_may and !stream.end_must) {
+            kept = true;
+        } else {
+            stream_end_client(env, index);
+        }
+    }
+    return kept;
+}
+
+/// `ticks` ticks, everything answered as a step does, but with no
+/// request.
+fn ticks_run(env: *Env, ticks: u32) void {
+    assert(!env.request.active);
+    for (0..ticks) |_| {
+        tick(env);
+        sidecar_ensure(env);
+        worker_ensure(env);
+        calls_answer(env);
+        worker_answer_maybe(env);
+        streams_poll(env);
+    }
+}
+
+/// A planned request's stream is kept with no user about 3 times in 8
+/// (its cookie names no user 1 time in 2, its answers are valid 3 times
+/// in 4): 16 tries keep none about once in 2,000 runs that live out.
+const live_out_keep_tries = 16;
+
+fn stats_log(env: *const Env, ticks_requests: u32) void {
     log.info("sidecar answer fuzz: requests={d} results={d} accepted={d} refused={d} " ++
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "submitted={d} submitted_accepted={d} crons={d} crons_accepted={d} " ++
@@ -1392,49 +1519,104 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.pipelined_engine,
         env.stats.pipelines_cut,
     });
+    log.info("sidecar answer fuzz: left: ticks={d} ticks_requests={d} " ++
+        "rerenders_another={d} streams_lived_out={d} streams_lived_out_lifetime={d} " ++
+        "streams_ended_rendering={d} " ++
+        "sessions_aside={d} requests_abandoned={d} streams_abandoned_rendering={d}", .{
+        env.server.tick_count,
+        ticks_requests,
+        env.stats.rerenders_another,
+        env.stats.streams_lived_out,
+        env.stats.streams_lived_out_lifetime,
+        env.stats.streams_ended_rendering,
+        env.stats.sessions_aside,
+        env.stats.requests_abandoned,
+        env.stats.streams_abandoned_rendering,
+    });
+}
+
+/// The run reached each of the server's paths it is for. The first
+/// asserts hold in any run. The rest were measured over seeds 1 to 200
+/// at 2,000 events (the default, which CFO runs) and at 5,000 (smoke),
+/// 2026-12-24: each count's least over those seeds, at each size, is
+/// beside it. A run shorter than the size an assert was measured at is
+/// not held to it.
+fn coverage_check(env: *const Env, events_max: usize) void {
     assert(env.stats.results >= events_max);
-    if (events_max >= 10_000) {
-        // A long run reached each of the server's paths it is for.
-        // A stream rendered again: the first page a re-render gives
-        // is the last one, and the next ones another until one is sent
-        // (`stream_rerender_answer`), so a seed with re-renders
-        // reaches both. Not every seed has them: in some no write
-        // touches a table a kept stream read (seed 95 after the
-        // submitted operations joined the draw: none in 10,000
-        // events), and the asserts here held by the seeds tried.
-        if (env.stats.rerenders_another > 0) assert(env.stats.rerenders_unchanged > 0);
-        if (env.stats.rerenders_another >= 8) assert(env.stats.rerenders_sent > 0);
-        assert(env.stats.streams_replaced > 0);
-        assert(env.stats.streams_server_ended > 0);
-        assert(env.stats.streams_room_refused > 0);
-        assert(env.stats.stream_events_engine > 0);
-        assert(env.stats.engine_events > 0);
-        assert(env.stats.out_of_date > 0);
-        assert(env.stats.http_1_0 > 0);
-        // Where a seed's weights send documents at all (some send only
-        // Datastar's or the engine's requests): both ways.
-        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
-            assert(env.stats.documents_closed > 0);
-            assert(env.stats.documents_kept > 0);
-        }
-        assert(env.stats.cross_site > 0);
-        assert(env.stats.native > 0);
-        assert(env.stats.stream_notices > 0);
-        assert(env.stats.invalid > 0);
-        assert(env.stats.parked > 0);
-        assert(env.stats.pipelined > 0);
-        // Written together, every client, and a batch cut short by an
-        // answer that closes its connection.
-        if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
-            assert(env.stats.pipelined_page > 0);
-        }
-        assert(env.stats.pipelined_datastar + env.stats.pipelined_engine > 0);
-        assert(env.stats.pipelines_cut > 0);
-    }
+    // By construction: a run's first re-render repeats the page sent
+    // last, and the next ones are another until one is sent
+    // (`rerender_handle_answer`).
+    if (env.stats.rerenders_another > 0) assert(env.stats.rerenders_unchanged > 0);
+    // Each sign-out of another tab ended the place of the request whose
+    // first render ran (`session_aside`); a revoke may end others.
+    assert(env.stats.streams_ended_rendering >= env.stats.sessions_aside);
+    // `live_out` holds each stream it lived out to an end by its
+    // lifetime or by failing; by its lifetime in every run that lived
+    // one out (22 of 200 at 2,000 events, 31 at 5,000).
+    assert(env.stats.streams_lived_out_lifetime <= env.stats.streams_lived_out);
     if (events_max >= 500) {
         // The run reached both halves of the property.
         assert(env.stats.accepted > 0);
         assert(env.stats.refused > 0);
+    }
+    if (events_max >= coverage_events_min) {
+        coverage_streams_check(env);
+        coverage_requests_check(env);
+    }
+    if (events_max >= coverage_room_events_min) {
+        // Least 15 at 5,000. Not at 2,000: one seed of 200 (171) had
+        // none. Its live operation was paused (a first render past its
+        // time limit) for most of the run, and a paused operation's
+        // stream requests are refused before their visitor's places
+        // are counted (`stream_fill_run` was refused 30 times).
+        assert(env.stats.streams_room_refused > 0);
+    }
+}
+
+/// The events from which a run is held to the paths it reaches: the
+/// default. No seed was measured below it.
+const coverage_events_min = 2_000;
+/// Smoke's count (`fuzz_tests.zig`), for the refusal for no place.
+const coverage_room_events_min = 5_000;
+
+fn coverage_streams_check(env: *const Env) void {
+    // A seed with 8 pages that were another sent one (142 seeds of 200
+    // at 2,000 events, 164 at 5,000); in some seeds no write touches a
+    // table a kept stream read, and few re-renders are drawn.
+    if (env.stats.rerenders_another >= 8) assert(env.stats.rerenders_sent > 0);
+    assert(env.stats.streams_replaced > 0); // Least 1 at 2,000, 13 at 5,000.
+    assert(env.stats.streams_server_ended > 0); // 6, 28.
+    assert(env.stats.stream_events_engine > 0); // 4, 33.
+    // `stream_plan_call` makes the engine's calls whose handler fails.
+    assert(env.stats.stream_notices > 0); // 4, 14.
+    // A request's client left while its CALL was out
+    // (`request_abandon`), and a stream's place ended while its first
+    // render ran (`session_aside`).
+    assert(env.stats.requests_abandoned > 0); // 4, 18.
+    assert(env.stats.sessions_aside > 0); // 2, 15.
+    // Not asserted: a stream request whose client left while its first
+    // render ran (`streams_abandoned_rendering`), in 177 seeds of 200 at
+    // 2,000 events and 199 at 5,000.
+}
+
+fn coverage_requests_check(env: *const Env) void {
+    assert(env.stats.engine_events > 0); // Least 3 at 2,000, 13 at 5,000.
+    assert(env.stats.out_of_date > 0); // 14, 40.
+    assert(env.stats.http_1_0 > 0); // 38, 96.
+    assert(env.stats.cross_site > 0); // 9, 26.
+    assert(env.stats.native > 0); // 11, 14.
+    assert(env.stats.invalid > 0); // 24, 63.
+    assert(env.stats.parked > 0); // 10, 29.
+    assert(env.stats.pipelined > 0); // 85, 222.
+    assert(env.stats.pipelines_cut > 0); // 38, 150.
+    assert(env.stats.pipelined_datastar + env.stats.pipelined_engine > 0);
+    // Where a seed's weights send documents (76 seeds of 200 sent 64 or
+    // more at 2,000 events, 111 at 5,000; some send only Datastar's or
+    // the engine's requests): both ways, and written together.
+    if (env.stats.documents_closed + env.stats.documents_kept >= 64) {
+        assert(env.stats.documents_closed > 0);
+        assert(env.stats.documents_kept > 0);
+        assert(env.stats.pipelined_page > 0);
     }
 }
 
@@ -1521,6 +1703,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.email_next = 0;
     env.post_next = 0;
     env.stats = .{};
+    env.living_out = false;
     env.process = 0x5100;
     env.handlers_fingerprint = 0;
     env.seen = @splat(0);
@@ -1623,6 +1806,7 @@ fn env_deinit(env: *Env) void {
         const client = park_client_first + index;
         if (env.io.clients[client].connected) env.io.disconnect_client(client);
     }
+    if (env.io.clients[aside_client].connected) env.io.disconnect_client(aside_client);
     if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
     if (env.io.clients[worker_client].connected) env.io.disconnect_client(worker_client);
     for (0..request_ticks_max) |_| {
@@ -1856,18 +2040,109 @@ fn step(env: *Env) void {
 fn scenario_run(env: *Env) void {
     const prng = &env.prng;
     if (!prng.chance(PRNG.ratio(1, 4))) return;
-    switch (prng.int_inclusive(u8, 11)) {
-        0...5 => {
-            const plan = stream_plan_make(env);
+    switch (prng.int_inclusive(u8, 13)) {
+        0...6 => |choice| {
+            const plan = switch (choice) {
+                0 => stream_plan_call(env),
+                1 => return stream_fill_run(env),
+                2 => stream_plan_replace(env) orelse stream_plan_make(env),
+                else => stream_plan_make(env),
+            };
             sidecar_ensure(env);
             request_start(env, plan);
         },
-        6 => stream_client_end(env),
-        7 => park_start(env),
-        8 => park_release(env),
-        9...11 => pipeline_run(env),
+        7 => stream_client_end(env),
+        8 => park_start(env),
+        9 => park_release(env),
+        10...13 => pipeline_run(env),
         else => unreachable,
     }
+}
+
+/// A stream request of the engine that is a call (an order not zero),
+/// its answers drawn as any request's: a failure is told with the
+/// engine's notice (rule 3). The plans of `stream_plan_make` are calls
+/// 1 in 8 and answered validly 3 in 4, so that the notice was missed
+/// by 3 seeds of 200 at 2,000 events (MEASURED).
+fn stream_plan_call(env: *Env) StreamPlan {
+    var plan = stream_plan_make(env);
+    if (plan.form != .engine) plan.page = pages_pool[env.prng.index(&pages_pool)];
+    plan.form = .engine;
+    plan.order = env.prng.range_inclusive(u32, 1, std.math.maxInt(u32));
+    plan.answers_any = true;
+    return plan;
+}
+
+/// The engine's stream request with the key of a kept stream of the
+/// engine (its visitor and page), if one is open: given its first
+/// event, it replaces that stream (rule 2). `stream_plan_make` asks
+/// for a held key 1 time in 4 at most, and the fills and sign-outs
+/// end streams: replacement was missed by 4 seeds of 200 at 2,000
+/// events (MEASURED).
+fn stream_plan_replace(env: *Env) ?StreamPlan {
+    const first = env.prng.index(&env.streams);
+    for (0..stream_clients_count) |offset| {
+        const stream = &env.streams[(first + offset) % stream_clients_count];
+        if (stream.state != .open or stream.form != .engine) continue;
+        const visitor = stream.visitor;
+        const page = stream.page;
+        // Freeing a client ends another visitor's stream, or none.
+        return .{
+            .client = stream_client_free(env, visitor),
+            .visitor = visitor,
+            .form = .engine,
+            .page = page,
+            .order = 0,
+        };
+    }
+    return null;
+}
+
+/// Datastar stream requests of one visitor, each run to its end, until
+/// one is refused for no place: its places filled, then one more
+/// (`stream_plan_fill`). At most `stream_fill_requests_max`, which a
+/// request not kept (its answer not valid, its cookie across a session
+/// change) may use up.
+fn stream_fill_run(env: *Env) void {
+    assert(!env.request.active);
+    for (0..stream_fill_requests_max) |_| {
+        const plan = stream_plan_fill(env);
+        sidecar_ensure(env);
+        request_start(env, plan);
+        const refused = env.request.room_refused;
+        request_finish(env);
+        if (refused) return;
+    }
+}
+
+/// A visitor's places and the one more, twice over.
+const stream_fill_requests_max = 2 * (constants.live_streams_per_visitor_max + 1);
+
+/// A Datastar stream request of the visitor that holds most kept
+/// streams the server has no reason to end: it fills that visitor's
+/// places, and once they are full is refused for no place
+/// (`stream_room_refused`). `stream_plan_make` asks mostly for the
+/// fullest visitor's too, but as often with the engine's key of a
+/// stream it holds, which replaces it and does not fill: the refusal
+/// was missed by 5 seeds of 200 at 2,000 events (MEASURED).
+fn stream_plan_fill(env: *Env) StreamPlan {
+    var certain: [visitors_pool.len]u32 = @splat(0);
+    for (&env.streams) |*stream| {
+        if (stream.state != .open or stream.end_may or stream.end_must) continue;
+        const index = std.mem.indexOfScalar(u128, &visitors_pool, stream.visitor).?;
+        certain[index] += 1;
+    }
+    const visitor = visitors_pool[std.mem.indexOfMax(u32, &certain)];
+    assert(certain[std.mem.indexOfMax(u32, &certain)] <= constants.live_streams_per_visitor_max);
+    // Freeing a client ends another visitor's stream when one is open,
+    // never one of this visitor's while it holds fewer than all.
+    return .{
+        .client = stream_client_free(env, visitor),
+        .visitor = visitor,
+        .form = .datastar,
+        .page = 0,
+        .order = 0,
+    };
 }
 
 pub fn calls_answer(env: *Env) void {
@@ -1939,7 +2214,10 @@ fn request_start(env: *Env, plan: ?StreamPlan) void {
         prng.enum_weighted(RequestKind, env.weights.request);
     const headers = if (plan) |planned| headers_planned(planned) else headers_draw(env);
     const form = client_model(headers);
-    const valid_only = plan != null and prng.chance(PRNG.ratio(3, 4));
+    const valid_only = if (plan) |planned|
+        !planned.answers_any and prng.chance(PRNG.ratio(3, 4))
+    else
+        false;
     const http_1_0 = plan == null and prng.chance(PRNG.ratio(1, 24));
     const native = plan == null and prng.chance(PRNG.ratio(1, 24));
     env.request = request_modelled(headers, http_1_0, native);
@@ -2363,6 +2641,7 @@ fn request_end(env: *Env) void {
     env.request.active = false;
     const request = &env.request;
     const client = &env.io.clients[request.client];
+    if (request.stream_ended) env.stats.streams_ended_rendering += 1;
     if (request.close_expected) {
         server_close_wait(env, request.client);
     } else if (request.stream_response == .none and request.expect != .invalid) {
@@ -2413,6 +2692,190 @@ fn server_close_wait(env: *Env, client_index: usize) void {
         env.request.http_1_0,
         if (client_connection(env, client_index)) |c| @tagName(c.state) else "none",
     });
+}
+
+/// How often the request in flight is left by its client at a CALL of
+/// it (`request_abandon`): every seed of 1 to 200 left 4 requests at
+/// least at the default 2,000 events, 13 at the median (MEASURED). At
+/// 1 in 64 they were twice as many, and the requests not answered thin
+/// out what the rest of the run reaches.
+const abandon_ratio = PRNG.ratio(1, 128);
+
+/// The request's client leaves while its CALL is out: after the server
+/// sent it, before its RESULT, which is never written. The server
+/// withdraws the CALL and lets go of the slot (`connection_closed`,
+/// `pipeline_reset`), the mutation turn and the stream's place with it,
+/// and applies nothing. Only ticks meanwhile: no other CALL is
+/// answered, so nothing else changes the database while it is watched.
+fn request_abandon(env: *Env, call: Call) void {
+    const request = &env.request;
+    assert(request.active);
+    assert(request.context != null);
+    const before = snapshot(env);
+    client_leave(env, request.client);
+    const after = snapshot_after(env, before);
+    nothing_changed(before, after, entry_appended(env, before, after));
+    // The slot is let go: idle, or another operation's now.
+    const slot = &env.server.pipeline_slots[call.slot];
+    if (slot.stage != .idle) assert(slot.sidecar.request_id != call.request_id);
+    assert(env.server.mutation_turn != call.slot);
+    // Every large buffer is back but the parked requests'.
+    assert(env.server.response_pool.free_count() ==
+        constants.response_large_buffers_max - parks_large(env));
+    env.stats.requests_abandoned += 1;
+    if (request.stream_held) env.stats.streams_abandoned_rendering += 1;
+    request.active = false;
+    env.io.clients[request.client].recv_len = 0;
+    // A stream client connects again when it is next given a request.
+    if (request.client == http_client) client_connect(env);
+}
+
+/// `client` leaves, and the server lets go of its connection, within a
+/// request's ticks. Only ticks: nothing is answered meanwhile.
+fn client_leave(env: *Env, client: usize) void {
+    assert(env.io.clients[client].connected);
+    env.io.disconnect_client(client);
+    for (0..request_ticks_max) |_| {
+        if (client_connection(env, client) == null) return;
+        tick(env);
+    }
+    @panic("sidecar answer fuzz: a client that left kept its connection");
+}
+
+/// How often a planned stream request's last CALL waits for another tab
+/// of its browser to sign out (`session_aside`), when its visitor holds
+/// at most one kept stream: every seed of 1 to 200 reached it twice at
+/// least at the default 2,000 events (MEASURED; 1 in 4 left some seeds
+/// at once or none).
+const session_aside_ratio = PRNG.ratio(1, 2);
+
+/// The CALL is a planned stream request's last, which holds its place:
+/// its handle_render, answered valid (no reroute follows).
+fn session_aside_wanted(env: *Env, call: Call) bool {
+    const request = &env.request;
+    if (call.kind != .handle_render) return false;
+    if (env.living_out) return false;
+    if (request.plan == null or !request.valid_only) return false;
+    if (!request.stream_held or request.stream_ended) return false;
+    // The sign-out ends every kept stream of the visitor too: only
+    // when it holds at most one, so that the kept streams, and the
+    // re-renders they draw, are not thinned out (MEASURED: with no such
+    // bound, 1 in 8 cut the seeds' kept streams by about a quarter).
+    var kept: u32 = 0;
+    for (&env.streams) |*stream| {
+        kept += @intFromBool(stream.state == .open and stream.visitor == request.plan.?.visitor);
+    }
+    if (kept > 1) return false;
+    return env.prng.chance(session_aside_ratio);
+}
+
+/// Another tab of the planned stream request's browser signs out while
+/// the request's first render runs, its CALL held. The sign-out commits,
+/// and the server ends the visitor's streams, this one's place with
+/// them (`ServerStreams.end`: `.ended`); the request is told to ask
+/// again, whatever its answer (`first_render_end`). Only the tab's CALL
+/// is answered meanwhile: an answer to another could close the sidecar,
+/// and the held CALL with it. False when the sidecar went meanwhile,
+/// for a CALL elsewhere that passed its time limit, the held CALL with
+/// it: the tab leaves.
+fn session_aside(env: *Env) bool {
+    const request = &env.request;
+    const visitor = request.context.?.visitor;
+    assert(visitor == request.plan.?.visitor);
+    assert(!env.io.clients[aside_client].connected);
+    client_connect_index(env, aside_client);
+    aside_request_send(env, visitor);
+    const call = aside_call_wait(env) orelse {
+        // Every slot held by CALLs not answered, or the sidecar gone.
+        client_leave(env, aside_client);
+        return env.server.sidecar_any_ready();
+    };
+    aside_answer(env, call);
+    // The commit ended the visitor's kept streams, and this one.
+    streams_visitor_end(env, visitor, true);
+    const place = env.server.live.place_of(env.server.connections, request_connection(env).?);
+    assert(place == .ended);
+    request.stream_ended = true;
+    env.stats.sessions_aside += 1;
+    aside_response_wait(env);
+    client_leave(env, aside_client);
+    return true;
+}
+
+/// The tab's request: a navigation to `list_collections` (one trip, a
+/// read), its cookie signed for `visitor` with no user.
+fn aside_request_send(env: *Env, visitor: u128) void {
+    const identity: auth.CookieIdentity = .{
+        .visitor = visitor,
+        .user = 0,
+        .issued_ms = env.server.state_machine.now_ms,
+    };
+    var cookie_value: [auth.cookie_value_max]u8 = undefined;
+    var cookie_buf: [512]u8 = undefined;
+    const cookie_len = sim_io.write_cookie_header(
+        .{ .raw = auth.sign_cookie(&cookie_value, identity, test_key) },
+        &cookie_buf,
+    );
+    var buf: [request_bytes_max]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    const cookie = cookie_buf[0..cookie_len];
+    request_bytes_write(stream.writer(), "GET", "/collections", false, cookie, &.{}, null);
+    env.io.inject_bytes(aside_client, stream.getWritten());
+}
+
+/// The tab's CALL, once the server sent it: a slot may have to come
+/// free first. Null when none does within a request's ticks, or the
+/// sidecar went.
+fn aside_call_wait(env: *Env) ?Call {
+    const fd = env.io.clients[aside_client].fd;
+    for (0..request_ticks_max) |_| {
+        tick(env);
+        if (!env.server.sidecar_any_ready()) return null;
+        for (env.server.pipeline_slots, 0..) |*slot, index| {
+            if (slot.stage == .idle or slot.kind != .request) continue;
+            const connection = slot.connection orelse continue;
+            if (connection.fd != fd) continue;
+            if (call_read(env, @intCast(index))) |call| return call;
+        }
+    }
+    return null;
+}
+
+/// The tab's answer: a page, and a sign-out; taken.
+fn aside_answer(env: *Env, call: Call) void {
+    assert(call.kind == .handle_render);
+    const seen = HandleRenderSeen.parse(call.args);
+    assert(answer_form_of(.page, @enumFromInt(seen.operation), false) == .page);
+    env.stats.results += 1;
+    var encoder: Encoder = .{ .buf = env.answer };
+    encoder.int(u16, 2);
+    encoder.bytes("ok");
+    encoder.int(u8, @intFromEnum(protocol.SessionByte.sign_out));
+    // No keep byte set, no write, no dispatch; one html item.
+    encoder.int(u8, 0);
+    encoder.int(u8, 0);
+    encoder.int(u8, 0);
+    encoder.int(u8, 1);
+    encoder.int(u8, @intFromEnum(protocol.ItemKind.html));
+    encoder.int(u32, 16);
+    encoder.letters(&env.prng, 16);
+    result_write(env, call, @intFromEnum(protocol.ResultFlag.success), env.answer[0..encoder.len]);
+    env.server.poll();
+    assert(!kills_take(env));
+}
+
+/// The tab's page, with the cookie its sign-out sets.
+fn aside_response_wait(env: *Env) void {
+    for (0..request_ticks_max) |_| {
+        tick(env);
+        streams_poll(env);
+        const response = env.io.read_response(aside_client) orelse continue;
+        assert(response.status_code == 200);
+        assert(response.failure() == null);
+        assert(response.set_cookie != null);
+        return;
+    }
+    @panic("sidecar answer fuzz: the tab's page was not sent");
 }
 
 /// Finish the request in flight, answering what comes, but with no new
@@ -2552,39 +3015,47 @@ pub const Call = struct {
 fn call_next(env: *Env) ?Call {
     // A process whose connection the server closed answers nothing more.
     if (!env.server.sidecar_any_ready()) return null;
-    const region = env.server.shm_bus.region orelse return null;
-    for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
-        const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
-        seen.* = server_seq;
-        if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
-        // A CRC of zero: no CALL here, or one withdrawn.
-        if (slot.header.request_crc == 0) continue;
-        const request_len = slot.header.request_len;
-        assert(request_len <= protocol.frame_max);
-        assert(shm_layout.crc_frame(request_len, &slot.request) == slot.header.request_crc);
-
-        // [tag][request_id: u64 BE][name_len: u16 BE][name][args]
-        const payload = slot.request[0..request_len];
-        assert(payload[0] == @intFromEnum(protocol.CallTag.call));
-        const name_len = std.mem.readInt(u16, payload[9..11], .big);
-        const name = payload[11..][0..name_len];
-        const kind = std.meta.stringToEnum(CallKind, name) orelse
-            @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
-        const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
-        // The time of the operation the slot holds, whichever CALL of
-        // it this is.
-        assert(context.now_ms == env.server.pipeline_slots[index].now_ms);
-        return .{
-            .slot = @intCast(index),
-            .server_seq = server_seq,
-            .request_id = std.mem.readInt(u64, payload[1..9], .big),
-            .kind = kind,
-            .context = context,
-            .args = payload[11 + name_len + protocol.operation_context_size ..],
-        };
+    for (0..Server.pipeline_slots_max) |index| {
+        if (call_read(env, @intCast(index))) |call| return call;
     }
     return null;
+}
+
+/// The CALL in slot `index` the process has not seen yet, if there is
+/// one: seen from now on.
+fn call_read(env: *Env, index: u8) ?Call {
+    const region = env.server.shm_bus.region orelse return null;
+    const slot = &region.slots[index];
+    const seen = &env.seen[index];
+    const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
+    if (!shm_layout.sequence_new(server_seq, seen.*)) return null;
+    seen.* = server_seq;
+    if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) return null;
+    // A CRC of zero: no CALL here, or one withdrawn.
+    if (slot.header.request_crc == 0) return null;
+    const request_len = slot.header.request_len;
+    assert(request_len <= protocol.frame_max);
+    assert(shm_layout.crc_frame(request_len, &slot.request) == slot.header.request_crc);
+
+    // [tag][request_id: u64 BE][name_len: u16 BE][name][args]
+    const payload = slot.request[0..request_len];
+    assert(payload[0] == @intFromEnum(protocol.CallTag.call));
+    const name_len = std.mem.readInt(u16, payload[9..11], .big);
+    const name = payload[11..][0..name_len];
+    const kind = std.meta.stringToEnum(CallKind, name) orelse
+        @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
+    const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
+    // The time of the operation the slot holds, whichever CALL of it
+    // this is.
+    assert(context.now_ms == env.server.pipeline_slots[index].now_ms);
+    return .{
+        .slot = index,
+        .server_seq = server_seq,
+        .request_id = std.mem.readInt(u64, payload[1..9], .big),
+        .kind = kind,
+        .context = context,
+        .args = payload[11 + name_len + protocol.operation_context_size ..],
+    };
 }
 
 /// Write a RESULT into the CALL's slot: `[tag][request_id][flag][data]`,
@@ -2836,6 +3307,15 @@ fn call_answer(env: *Env, call: Call) void {
         env.request.stream_ambiguous = false;
     }
     if (!env.request.stream_ambiguous) stream_place_check(env);
+    // Now and then its client leaves instead of waiting for the answer;
+    // or another tab of a planned stream request's browser signs out
+    // while its first render runs.
+    if (env.prng.chance(abandon_ratio)) return request_abandon(env, call);
+    if (session_aside_wanted(env, call)) {
+        // The sidecar went while the CALL was held (a CALL elsewhere
+        // passed its time limit): the CALL went with it, unanswered.
+        if (!session_aside(env)) return sidecar_gone_expect(env);
+    }
     switch (call.kind) {
         .handle_render => handle_render_answer(env, call),
         .route_prefetch => route_prefetch_answer(env, call),
@@ -3363,6 +3843,12 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     env.server.poll();
     assert(env.server.state_machine.now_ms == server_now_ms);
     const killed = kills_take(env);
+    // The operation with a Zig handler waits for the mutation turn
+    // behind this commit, and is run in the same poll: it finds the
+    // room this one left.
+    if (env.request.active and env.request.native and dispatch_room(env) == 0) {
+        env.request.native_room_none = true;
+    }
 
     // Taken: the slot's CALL is over, or the slot has the next one.
     const slot = &env.server.shm_bus.region.?.slots[call.slot];
@@ -3410,6 +3896,15 @@ fn close_check(env: *Env, verdict: Verdict, killed: bool) void {
     if (!closed) return;
     env.stats.violations += 1;
     if (!env.request.active) return;
+    sidecar_gone_expect(env);
+}
+
+/// The sidecar's connection closed while the request in flight was
+/// undecided: it ends with nothing applied, or, not yet given to the
+/// process that went, is served by the next.
+fn sidecar_gone_expect(env: *Env) void {
+    assert(env.request.active);
+    assert(!env.server.sidecar_any_ready());
     switch (env.request.expect) {
         .pending => request_expect(env, .pending_or_nothing_applied),
         // Its route result was taken: its slot waits on the process
