@@ -16,7 +16,7 @@
 //!   - An error a test expects: `log.mark.err` whose mark is active and
 //!     matches is logged at `warn`. The test runner fails a test that
 //!     logs an error; an error the code must log on a path a test drives
-//!     on purpose (a dispatch dead, `server_workers.zig`) is the test's
+//!     on purpose (a dispatch held, `server_workers.zig`) is the test's
 //!     to assert, by its mark (`expect_hit`), not the runner's to fail.
 //!     An error no mark expects still fails the test.
 //!   - `enabled` predicate adds an `enable_marks` opt-in for executables

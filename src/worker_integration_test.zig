@@ -283,7 +283,7 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     try testing.expect(worker_dispatch.expire_past_deadline(100 + timeout_ticks - 1) == null);
     const expired = worker_dispatch.expire_past_deadline(100 + timeout_ticks).?;
     try testing.expect(dispatch_id.eql(expired.dispatch_id()));
-    pd_mut.end_set(.{ .failed = .no_answer }, "");
+    pd_mut.end_set(.{ .failed = .{ .ended = .no_answer } }, "");
     const grace_ticks: u32 = 500;
     worker_dispatch.stop(expired, 100 + timeout_ticks, grace_ticks);
     try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
@@ -316,9 +316,20 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     try testing.expect(worker_dispatch.idle(test_owner));
     try testing.expect(worker_dispatch.stop_overdue(100 + timeout_ticks + grace_ticks) == null);
 
-    // Its failure operation does not commit either: the dispatch's end
-    // is a dead entry, kind 2, and nothing else is submitted for it.
-    wal.append_dispatch_end(.create_order, 2100, dispatch_id, .dead_dispatch, &scratch);
+    // Its failure operation commits: entry 4 resolves the dispatch.
+    wt.append_completion(
+        &wal,
+        &marker,
+        .create_order,
+        2100,
+        "",
+        0,
+        "",
+        0,
+        dispatch_id,
+        .completion_failure,
+        &scratch,
+    );
     pending.resolve(dispatch_id);
 
     try testing.expectEqual(@as(u8, 0), pending.pending_count());

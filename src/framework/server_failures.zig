@@ -589,13 +589,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         }
 
         /// A submitted operation's record names the dispatch it ends,
-        /// and which of its two submissions it is (`worker_attempt`).
+        /// and which of its submissions it is (`worker_attempt`).
         fn submitted_dispatch_set(record: *failure_record.Record, slot: *const PipelineSlot) void {
             assert(slot.kind == .submitted);
             assert(slot.sidecar.worker_completes_op != 0);
-            assert(slot.sidecar.worker_attempt == 1 or slot.sidecar.worker_attempt == 2);
-            // The second submission is the failure operation.
-            if (slot.sidecar.worker_attempt == 2) assert(slot.sidecar.worker_failure);
+            assert(slot.sidecar.worker_attempt >= 1);
             record.dispatch_op = slot.sidecar.worker_completes_op;
             record.dispatch_index = slot.sidecar.worker_completes_index;
             record.attempt = slot.sidecar.worker_attempt;

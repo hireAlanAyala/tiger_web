@@ -613,7 +613,13 @@ function requestOf(name, id, data) {
   } else if (id !== null && id !== undefined) {
     throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
   }
-  const init = { method: route.method, headers: {}, credentials: 'same-origin' }
+  // cache 'no-store': an answer is never the browser's cache's, and a request
+  // does not wait on the cache's entry for its address. Firefox holds a
+  // second request of an address until the first has ended, and a stream
+  // does not end: a second tab of a live page would have no stream. Without
+  // it Firefox's fetch also resolves at the first byte of a body, not at
+  // the headers, and a response would begin later there than elsewhere.
+  const init = { method: route.method, headers: {}, credentials: 'same-origin', cache: 'no-store' }
   if (route.method !== 'GET') {
     init.headers['content-type'] = 'application/json'
     init.body = JSON.stringify(data ?? {})
@@ -931,7 +937,7 @@ function init() {
     if (answer !== null && answer.live) {
       const key = documentOperation()
       const request = { url: location.pathname + location.search,
-        init: { method: 'GET', headers: {}, credentials: 'same-origin' } }
+        init: { method: 'GET', headers: {}, credentials: 'same-origin', cache: 'no-store' } }
       if (key === null) report('a live document whose address no route takes', location.pathname)
       else streamOpen(key, request, { sum: answer.sum, ownsDocument: true })
     }

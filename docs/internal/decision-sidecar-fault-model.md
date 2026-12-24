@@ -127,9 +127,11 @@ The server validates the version and stores the PID. Only after
 valid READY does `sidecar_connected = true`. This prevents the
 race between restart and first request.
 
-As built, the number in READY is a random 64-bit id the sidecar
-picks, not a pid: the server tells its processes apart by it, and
-never kills by it. The pid it kills comes from the kernel (below).
+As built, the number in READY is a 64-bit id, not a pid: the one the
+supervisor started the process with (`TIGERWEB_PROCESS`, protocol 22),
+or, for a sidecar someone else runs, one it drew. The server tells its
+processes apart by it and asks a kill by it; no pid is ever a kill
+target (below, "Killing a sidecar: only its parent signals it").
 
 No startup health-check CALL needed. The first real request IS
 the health check. If it fails, same recovery path: failure page +
@@ -188,6 +190,11 @@ it. It is now killed as well (below).
 
 ## Killing a sidecar the server gave up on (2026-12-10)
 
+Superseded on 2026-12-23 by "Killing a sidecar: only its parent
+signals it", below: the pid read at accept could be another process's
+by the time it was signalled. Kept for what it decided that stands
+(the server decides, main kills; who is not killed; workers).
+
 - **The pid comes from the kernel, at accept.** When the sidecar bus
   accepts a control connection it asks the kernel which process is
   on the other end (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS;
@@ -200,21 +207,31 @@ it. It is now killed as well (below).
   makes no kill syscall: the simulation has no processes, and the
   pipeline only updates state. main.zig takes the record after every
   call into the server (`sidecar_kill_take`) and kills.
-- **Who kills what.** With a supervisor (`start ... -- <command>`):
+- **Who kills what.** With a supervisor (`start ... -- <command>`,
+  and `tiger-web dev`, which starts the server so since 2026-12-23):
   the process group the sidecar runs in, when the supervisor started
   that group (`kill(-pgid, SIGKILL)`); the supervisor reaps it and
-  starts another after its backoff. With no supervisor (`tiger-web
-  dev`, or `--sidecar` with a sidecar started by someone else): the
-  pid itself; under `dev` the CLI sees its sidecar exit and starts
-  another. SIGKILL, because a process in a loop handles no signal.
+  starts another after its backoff. With no supervisor (`--sidecar`
+  with a sidecar started by someone else): the pid itself, and whoever
+  started it notices. SIGKILL, because a process in a loop handles no
+  signal.
 - **Not killed:** a refused READY (healthy, exits on the close), and
   a connection that closed from the sidecar's side or broke (EOF, a
   socket error): that process is gone or going.
-- **Workers.** On the close, `workers_of_ended_process` marks that
-  process's workers to run again. No worker CALL is sent while a kill
-  the server asked for is not yet taken (`dispatch_pending_workers`),
-  so a worker is not given to another process while the one given up
-  on may still be running it.
+- **Workers.** On the close of a worker process, the run it held ends
+  `no_answer` and is never run again; its failure operation records
+  it. No worker CALL is sent while a kill the server asked for is not
+  yet taken (`dispatch_pending_workers`), so a worker is not given to
+  another process while the one given up on may still be running it.
+- **A request process that ends under an operation a worker's end
+  submitted** (the one the run named, or its failure operation): the
+  operation did not commit, and that is not its doing. It is sent
+  again, to the next ready process, and counted
+  (`submitted_lost_max`, 2): at the second loss a named operation ends
+  `operation_failed` and its failure operation is sent, given what was
+  named; a failure operation is held until a process with other code
+  pairs, or the server restarts (`lifecycles.md`). The worker is not
+  run again.
 - **Pid reuse.** The pid is read when the process connects and used
   while its connection is still open from the server's side. A pid is
   reused only after its process exited and was reaped; the gap left
@@ -225,6 +242,118 @@ it. It is now killed as well (below).
 Held by the sidecar simulation (`sim_sidecar_lifecycle.zig`) and end
 to end, with a handler in a loop, by `zig build test-project`.
 
+## Killing a sidecar: only its parent signals it (2026-12-23)
+
+Worker gap 3 (PR #19's third gap): the kill could reach a reused pid.
+The pid read at accept is the pid of the process that connected
+(`node`, which the supervisor's child `sh`/`npx` started), not a child
+of the server's: nothing kept its number. Once it exited and its parent
+reaped it, the next process anyone started could have it, and the kill
+went to that process, or, through `getpgid`, to a healthy group. The
+supervisor could also signal a group after reaping its leader, whose
+number was free too.
+
+The primitive that is correct on every POSIX system is a parent's
+unreaped child: until the parent waits for it, neither its pid nor the
+number of the group it leads can be anyone else's. (pidfd is not it: a
+race-free pidfd from a socket needs Linux 6.5, a group signal through
+one 6.9, and macOS has neither.) So:
+
+- **The supervisor issues the identity.** Each process it starts gets a
+  random non-zero u64 in its environment (`TIGERWEB_PROCESS`), which the
+  SDK says as READY's `process`. Random, so that a process that is not
+  that child's cannot know it; distinct from every id the supervisor's
+  places hold.
+- **The server asks a kill by that id** (`sidecar_kills: ?u64`), and
+  names no pid. main.zig carries it out: `Supervisor.kill_process(id)`
+  finds the process last started with it, and while its child is not
+  reaped kills its group; one reaped already signals nothing.
+- **The reap keeps the group pinned.** The supervisor looks at an exit
+  without reaping it (waitid with `WNOWAIT`), kills the group while the
+  zombie still holds its number, then reaps. A member that outlives its
+  leader is killed with it, so no group runs on that no one can signal
+  with certainty. `kill_group` only in `.running`. SIGCHLD is set to its
+  default before the first child (`OS.children_wait_ensure`): a child
+  of a parent that ignores it is reaped by the kernel, and nothing pins
+  it.
+- **The kernel attests who pairs.** An id in the environment is a
+  claim, inherited by everything the process starts. At accept the
+  bus reads the peer's process group (the pid `SO_PEERCRED` or
+  `LOCAL_PEERPID` gives, then `getpgid`: `IO.peer_group`); main.zig
+  tells the server each process the supervisor starts and reaps (its
+  id, role and group: `Server.Processes.supervised_started`,
+  `supervised_reaped`, from `supervision.zig`, before the server runs
+  again). A READY pairs only if its id is one of those, in its role, and
+  the connection's peer group is that process's group
+  (`sidecar_ready_attested`). That has no race in the unsafe direction:
+  the group's number is the process's own while the server holds it, so
+  a stale or reused peer pid names another group, and is refused. It
+  replaces `sidecar_worker_unkillable` and keeps its meaning: a worker
+  process is paired only if a kill of it would reach it (I7, I8).
+- **One owner in every mode.** `tiger-web dev` runs the server
+  supervised (above). A server that started none (`--sidecar` without
+  `--`) pairs a request process unchecked, kills none (whoever runs it
+  ends it), and pairs no worker process.
+
+The limits, stated: a process that leaves its group after it paired
+(`setsid`, a start hook that daemonizes) is not reached by the kill. One
+that left before the server accepted its connection, or that runs in
+another pid namespace (`docker run`), is refused; one that leaves
+between the accept and its READY is read in the group it left, and is
+not reached either. Containers do not work this way: a sidecar runs as
+the server's child, in its pid namespace.
+
+Held by the sidecar simulation, which runs the real supervisor against
+a simulated OS that gives a freed pid to the next process at once
+(`sim_os.zig`, `sim_sidecar_harness.zig`), and by `supervisor_fuzz.zig`:
+no signal reaches a group whose leader is not the supervisor's unreaped
+child, nor a process outside that instance; each kill asked is one
+signal or, for a process reaped, none; no worker slot is freed while a
+process of its instance runs; no process pairs outside its group; no
+member outlives its leader's reap.
+
+## Restarting every sidecar process (2026-12-23)
+
+`tiger-web dev` used to start the sidecar and the worker processes
+itself, and restart them after a handler's edit by killing them and
+starting new ones. The server then knew of each death only when it read
+the connection's close, and the CLI slept twice (the bus deadline) so
+that a worker's failure operation would not go to a sidecar about to
+die. Now `dev` starts the server as production does, and asks it on
+its admin socket (`sidecars-restart`, `src/framework/admin.zig`) to
+replace them all:
+
+- **The server gives up on every connection at once**
+  (`Server.Processes.sidecars_restart`), as on one for cause: not ready
+  from that moment, so no CALL reaches the code being replaced, and
+  each process's kill asked, once. main.zig carries the kills out
+  before the server runs again, and the supervisor kills each process
+  it started that has no connection yet (still starting), and starts
+  each again at the tick after its reap, with no backoff
+  (`Supervisor.restart`). The answer is `restarting: <n> processes`; a
+  server that started none refuses.
+- **What the processes held** comes to what it comes to at any
+  process's end (the tables above, and `lifecycles.md`): a request
+  waiting on the sidecar is answered the failure page, nothing
+  applied; a worker's run ends `no_answer` and its failure operation is
+  submitted to a request process started in the sidecar's place; an
+  operation a run submitted is sent again and counted
+  (`submitted_lost_max`). Nothing is run again. No order of kills or
+  sleep is needed: the losses are the server's to count, and none
+  reaches a process that is going.
+- **A start that fails is backed off.** A process that exits before it
+  paired with the server, and that nobody killed, did not start (a
+  start command that does not run, handlers that do not load): the
+  next start waits 1, 2, 4 ... ticks, up to 5 s, as long as `dev`
+  waited. Its pairing, which main.zig tells the supervisor
+  (`Supervisor.notify_paired`, by the id it paired with), resets the
+  wait; so does a restart.
+- **The server stops its processes as it stops.** At SIGTERM or SIGINT
+  a server that started them kills each group and reaps it, then dies
+  by the signal (main.zig, `stop_signal_check`). A process stuck in a
+  handler's loop would not see its socket close, and `dev` stops a
+  server at every rebuild.
+
 ## Responsibility boundaries
 
 | Component | Responsibility |
@@ -233,10 +362,10 @@ to end, with a handler in a loop, by `zig build test-project`.
 | MessageBus | Re-accepts on reconnect (tick_accept) |
 | SidecarClient | Protocol state machine (CALL/RESULT, request_id) |
 | SidecarHandlers | Pipeline dispatch, prefetch phase sequencing |
-| Server | Binary state, failure page, render fallback, which process to kill, handshake |
-| main.zig | Kills the processes the server names (`supervisor.kill_sidecar`) |
+| Server | Binary state, failure page, render fallback, which process to kill (by id), who may pair (`sidecar_ready_attested`), handshake |
+| main.zig | Tells the server of each process started and reaped, kills the processes the server names (`Supervisor.kill_process`, `supervision.zig`); the admin socket (`sidecars-restart`); stops the processes at SIGTERM and SIGINT |
 | Sidecar process | READY handshake, handler execution, returns data |
-| Hypervisor | Restarts sidecar after SIGKILL |
+| Hypervisor (the supervisor) | Restarts sidecar after SIGKILL; replaces every process on `sidecars-restart` |
 
 ## Single sidecar is acceptable
 

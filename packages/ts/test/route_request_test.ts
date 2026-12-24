@@ -461,4 +461,33 @@ assert(
   "prefetch params: 256 queries are a difference, not a count of 0",
 );
 
+// The room a text parameter takes is its UTF-8 bytes, exactly: a value
+// that fits the buffer to the byte is written, one byte more is not.
+// [query_count][param_count][tag][length: u16] is 5 bytes before it.
+const by_name: PrefetchQuerySpec[] = [{ params: [{ source: "body_field", field: "name" }] }];
+const textUtf8 = (value: string): number[] => {
+  const bytes = new TextEncoder().encode(value);
+  return [0x03, bytes.length >> 8, bytes.length & 0xff, ...bytes];
+};
+for (const [what, name, bytes] of [
+  ["ASCII", "a".repeat(1000), 1000],
+  // Two bytes a character, and a lone surrogate, which the writer
+  // (a TextEncoder) encodes as U+FFFD: 3 bytes.
+  ["two-byte characters and a lone surrogate", "\u00e9".repeat(300) + "\ud800", 603],
+] as const) {
+  const expected = serverParams([textUtf8(name)]);
+  assertEq(expected.length, 5 + bytes, `prefetch params: ${what}: the bytes counted by hand`);
+  const exact = new Uint8Array(5 + bytes);
+  assertEq(expectedParams(by_name, routed(product_id, { name }), exact), 5 + bytes,
+    `prefetch params: ${what} that fits the buffer exactly is written`);
+  assertEq([...exact], [...expected], `prefetch params: ${what}: the bytes the server writes`);
+  assert(prefetchParamsMatch(by_name, routed(product_id, { name }), expected, exact),
+    `prefetch params: ${what} that fits the buffer exactly matches`);
+  assertEq(expectedParams(by_name, routed(product_id, { name }), new Uint8Array(4 + bytes)), -1,
+    `prefetch params: ${what} one byte over the buffer is a difference`);
+}
+// Text longer than its length can say is never what the server sent.
+assertEq(expectedParams(by_name, routed(product_id, { name: "a".repeat(0x10000) }),
+  new Uint8Array(0x10000 + 16)), -1, "prefetch params: text of 65536 bytes is a difference");
+
 console.log(`route_request_test: ${passed} assertions passed`);

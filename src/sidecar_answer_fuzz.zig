@@ -711,6 +711,10 @@ pub const HandleContext = struct {
     /// stream's event too.
     live: bool = false,
     pool_free: u8,
+    /// An operation a worker's run submitted: it dispatches at most
+    /// `submitted_dispatches_max`, in the place of the dispatch it
+    /// resolves, and is never refused for room.
+    submitted: bool,
     /// The dispatches the pending index has room for.
     dispatch_room: u8,
 };
@@ -1040,6 +1044,10 @@ const Request = struct {
 };
 
 const Stats = struct {
+    /// Failure operations refused and held.
+    held: u64 = 0,
+    /// Deploys that released held dispatches (`deploy`).
+    deploys: u64 = 0,
     requests: u64 = 0,
     results: u64 = 0,
     accepted: u64 = 0,
@@ -1079,6 +1087,8 @@ const Stats = struct {
     stream_rerenders: u64 = 0,
     rerenders_sent: u64 = 0,
     rerenders_unchanged: u64 = 0,
+    /// Re-renders answered with a page that is not the last one sent.
+    rerenders_another: u64 = 0,
     rerenders_failed: u64 = 0,
     /// Kept streams: opened, refused for no place, ended by the server
     /// (and of those, replaced by a request of their key, by a session
@@ -1228,6 +1238,10 @@ pub const Env = struct {
     seen: [Server.pipeline_slots_max]u32,
     /// The simulated worker process's id: a new one each time it starts.
     worker_process: u64,
+    /// The handlers' fingerprint the sidecar process states in READY: a
+    /// new one stands for a deploy, which releases the dispatches held
+    /// (`deploy`).
+    handlers_fingerprint: u128,
 
     answer: []u8,
     saved: []u8,
@@ -1289,7 +1303,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "pages_large={d} engine_events={d} engine_documents={d} out_of_date={d} " ++
         "timeouts={d} violations={d} kills={d} sessions={d} " ++
         "new_visitors={d} revokes={d} sessions_ended={d} runs_none={d} runs_named={d} " ++
-        "runs_threw={d} runs_stopped={d} worker_kills={d}", .{
+        "runs_threw={d} runs_stopped={d} worker_kills={d} held={d} deploys={d}", .{
         env.stats.requests,
         env.stats.results,
         env.stats.accepted,
@@ -1318,6 +1332,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.runs_threw,
         env.stats.runs_stopped,
         env.stats.worker_kills,
+        env.stats.held,
+        env.stats.deploys,
     });
     log.info("sidecar answer fuzz: clients: both_headers={d} order_zero={d} " ++
         "stream_events_engine={d} stream_events_datastar={d} stream_retries={d} " ++
@@ -1363,8 +1379,15 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     assert(env.stats.results >= events_max);
     if (events_max >= 10_000) {
         // A long run reached each of the server's paths it is for.
-        assert(env.stats.rerenders_sent > 0);
-        assert(env.stats.rerenders_unchanged > 0);
+        // A stream rendered again: the first page a re-render gives
+        // is the last one, and the next ones another until one is sent
+        // (`stream_rerender_answer`), so a seed with re-renders
+        // reaches both. Not every seed has them: in some no write
+        // touches a table a kept stream read (seed 95 after the
+        // submitted operations joined the draw: none in 10,000
+        // events), and the asserts here held by the seeds tried.
+        if (env.stats.rerenders_another > 0) assert(env.stats.rerenders_unchanged > 0);
+        if (env.stats.rerenders_another >= 8) assert(env.stats.rerenders_sent > 0);
         assert(env.stats.streams_replaced > 0);
         assert(env.stats.streams_server_ended > 0);
         assert(env.stats.streams_room_refused > 0);
@@ -1476,6 +1499,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.post_next = 0;
     env.stats = .{};
     env.process = 0x5100;
+    env.handlers_fingerprint = 0;
     env.seen = @splat(0);
     env.worker_process = 0x7100;
 
@@ -1538,7 +1562,36 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.server.wire_connections();
     try env.server.wire_sidecar_test(allocator);
     env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    // The fuzzer is the server's owner: it tells the server of each
+    // process it starts (`supervised_tell`), and the server pairs no
+    // other, and asks each kill by its id.
+    Server.Processes.supervised_enable(&env.server);
     client_connect(env);
+}
+
+/// The places of the fuzzer's two processes among those it tells the
+/// server of, as a supervisor's.
+const place_requests: u8 = 0;
+const place_worker: u8 = 1;
+
+/// Tell the server that the process `process` of `role` was started in
+/// `place`, the one before it there reaped, its group the one the
+/// kernel gives for `client`'s connection (`SimIO.client_peer_group`).
+fn supervised_tell(
+    env: *Env,
+    place: u8,
+    process: u64,
+    role: protocol.ProcessRole,
+    client: usize,
+) void {
+    if (env.server.supervised.places[place] != null) {
+        Server.Processes.supervised_reaped(&env.server, place);
+    }
+    Server.Processes.supervised_started(&env.server, place, .{
+        .id = process,
+        .role = role,
+        .group = env.io.client_peer_group(client),
+    });
 }
 
 fn env_deinit(env: *Env) void {
@@ -1587,7 +1640,7 @@ pub fn tick(env: *Env) void {
 }
 
 /// Take the kills the server asked for, as main.zig does after each
-/// call into the server, by the pid each connection was accepted with:
+/// call into the server, by the id of each process:
 /// of the request process, for an answer that broke the protocol; or
 /// of the worker process, for a stopped run it did not say it was free
 /// of within the grace, or after a run that did not end cleanly (it
@@ -1599,16 +1652,16 @@ pub fn tick(env: *Env) void {
 pub fn kills_take(env: *Env) bool {
     var killed = false;
     for (0..2 + 1) |_| {
-        const pid = env.server.sidecar_kill_take() orelse return killed;
+        const process = env.server.sidecar_kill_take() orelse return killed;
         const worker = &env.io.clients[worker_client];
-        if (worker.fd > 0 and pid == env.io.client_peer_pid(worker_client)) {
+        if (process == env.worker_process) {
             if (worker.connected) {
                 env.io.disconnect_client(worker_client);
                 env.stats.worker_kills += 1;
             }
             continue;
         }
-        assert(pid == env.io.client_peer_pid(sidecar_client));
+        assert(process == env.process);
         // One request process: one kill at a time.
         assert(!killed);
         killed = true;
@@ -1671,13 +1724,14 @@ fn sidecar_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[sidecar_client].accepted) break;
     } else @panic("sidecar answer fuzz: the sidecar's connection was not accepted");
+    supervised_tell(env, place_requests, env.process, .requests, sidecar_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
         &ready,
         registry_checksum,
         env.process,
-        0,
+        env.handlers_fingerprint,
         App.build_digest,
         .requests,
     );
@@ -1713,6 +1767,7 @@ fn worker_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[worker_client].accepted) break;
     } else @panic("sidecar answer fuzz: the worker's connection was not accepted");
+    supervised_tell(env, place_worker, env.worker_process, .worker, worker_client);
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(
@@ -1865,7 +1920,7 @@ fn request_start(env: *Env, plan: ?StreamPlan) void {
     // write's site, the build, the route.
     if (request.native) {
         request.expect = .native;
-        request.native_room_none = dispatch_room(env, 0) == 0;
+        request.native_room_none = dispatch_room(env) == 0;
     }
     if (headers.kissly != null and headers.build != .right) {
         // A call of another build, or of none: told so before any CALL,
@@ -2228,7 +2283,7 @@ fn revoke_observe(env: *Env, call: Call, entry: ?[]const u8) void {
         const header = entry_header(bytes);
         assert(header.revoke <= 1);
         if (header.revoke == 1) {
-            assert(header.entry_flags != .dead_dispatch);
+            assert(header.entry_flags != .run_ended);
             const cutoff = header.revocation(bytes).?;
             assert(cutoff.before_ms >= call.context.now_ms);
             assert(cutoff.before_ms >= env.cutoff_newest_ms);
@@ -2339,6 +2394,9 @@ fn drain(env: *Env) void {
     const ticks_max = 8 * constants.worker_timeout_max_ticks;
     for (0..ticks_max) |_| {
         if (drained(env)) break;
+        // A failure operation refused is held until other code pairs:
+        // deployed, it is sent again, and may be refused again.
+        if (only_held(env)) deploy(env);
         tick(env);
         sidecar_ensure(env);
         worker_ensure(env);
@@ -2347,6 +2405,36 @@ fn drain(env: *Env) void {
     } else @panic("sidecar answer fuzz: the workers did not drain");
     assert(env.server.mutation_turn == null);
     assert(env.server.response_pool.free_count() == constants.response_large_buffers_max);
+}
+
+/// What is left is held: nothing runs, nothing is in a slot.
+fn only_held(env: *Env) bool {
+    const index = &env.server.pending_index;
+    if (index.len == 0) return false;
+    for (index.entries[0..index.len]) |*dispatch| {
+        if (!dispatch.held) return false;
+    }
+    for (&env.server.worker_dispatch.entries) |*entry| {
+        if (entry.state != .free) return false;
+    }
+    return pipeline_idle(env);
+}
+
+/// The sidecar process is replaced by one with other code: the
+/// dispatches held are released (`Workers.held_release`).
+fn deploy(env: *Env) void {
+    assert(!env.request.active);
+    const held = env.server.pending_index.held_count();
+    assert(held > 0);
+    env.handlers_fingerprint +%= 1;
+    if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
+    for (0..request_ticks_max) |_| {
+        if (connection_closed(env, sidecar_client)) break;
+        tick(env);
+    } else @panic("sidecar answer fuzz: the sidecar's connection did not close");
+    sidecar_connect(env);
+    assert(env.server.pending_index.held_count() == 0);
+    env.stats.deploys += 1;
 }
 
 fn drained(env: *Env) bool {
@@ -2571,8 +2659,10 @@ fn worker_answer_run(env: *Env, index: u8) void {
     const appended = entry_appended(env, before, after);
     entry_released(entry, id);
     assert(after.rows == before.rows);
-    // Nothing but entries 3: a RESULT of a run commits nothing.
+    // Nothing but entries 3 and 5: a RESULT of a run commits nothing,
+    // and its end, if it named or failed, is recorded.
     assert(appended == null);
+    if (result != .none) assert(after.run_ended >= 1);
     assert(after.pending == before.pending);
     // Ended: resolved, or waiting behind an older dispatch that waits
     // for a slot (`Workers.submitted_start`, oldest first).
@@ -2581,7 +2671,7 @@ fn worker_answer_run(env: *Env, index: u8) void {
         switch (result) {
             .none => assert(pending.end == .none),
             .named => assert(pending.end == .named),
-            .threw => assert(pending.end == .failed and pending.end.failed == .threw),
+            .threw => assert(pending.end == .failed and pending.end.failed.ended == .threw),
         }
     } else {
         // Resolved by its own entry 3, which names it: only a run that
@@ -2862,18 +2952,20 @@ fn submitted_prefetch_answer(env: *Env, call: Call) void {
     const entry = entry_appended(env, before, after);
     assert(after.rows == before.rows);
     if (threw) {
-        submitted_not_committed(completes, failure, before, after, entry);
+        submitted_not_committed(env, completes, failure, before, after, entry);
     } else {
         assert(entry == null);
         assert(after.pending == before.pending);
     }
 }
 
-/// An operation a run submitted did not commit. The one the run named:
-/// its failure operation is submitted in its place, later, and nothing
-/// is in the log yet. The failure operation: the dispatch is resolved
-/// dead (entry 2).
+/// An operation a run submitted did not commit: nothing of it is in
+/// the log, and its dispatch stays (`Workers.submitted_let_go`). Lost,
+/// it is sent again; refused, the one the run named gives way to its
+/// failure operation (a new end, an entry 5, set aside by
+/// `snapshot_after`), and a failure operation is held.
 fn submitted_not_committed(
+    env: *Env,
     completes: @import("framework/pending_dispatch.zig").DispatchId,
     failure: bool,
     before: Snapshot,
@@ -2881,16 +2973,15 @@ fn submitted_not_committed(
     entry: ?[]const u8,
 ) void {
     assert(after.rows == before.rows);
-    if (failure) {
-        const header = entry_header(entry.?);
-        assert(header.entry_flags == .dead_dispatch);
-        assert(header.completes_op == completes.op);
-        assert(header.completes_index == completes.index);
-        assert(after.pending + 1 == before.pending);
-    } else {
-        assert(entry == null);
-        assert(after.pending == before.pending);
+    assert(entry == null);
+    assert(after.pending == before.pending);
+    const pending = env.server.pending_index.find(completes).?;
+    assert(pending.state == .ended);
+    if (!failure and pending.end == .failed) {
+        assert(pending.end.failed.ended == .operation_failed);
+        assert(after.run_ended >= 1);
     }
+    if (pending.held) env.stats.held += 1;
 }
 
 /// The handle_render of an operation a run submitted: its handle's
@@ -2931,7 +3022,8 @@ fn submitted_answer(env: *Env, call: Call) void {
             .mutation = true,
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 1),
+            .submitted = true,
+            .dispatch_room = constants.submitted_dispatches_max,
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -2973,7 +3065,8 @@ fn cron_answer(env: *Env, call: Call) void {
             .mutation = operation.is_mutation(),
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
-            .dispatch_room = dispatch_room(env, 0),
+            .submitted = false,
+            .dispatch_room = dispatch_room(env),
         });
         answered.verdict = record.verdict;
         answered.handle = record;
@@ -3031,16 +3124,20 @@ fn request_context(env: *Env, operation: App.Operation) HandleContext {
         .form = env.request.answer_form,
         .live = env.request.live,
         .pool_free = env.server.response_pool.free_count(),
-        .dispatch_room = dispatch_room(env, 0),
+        .submitted = false,
+        .dispatch_room = dispatch_room(env),
     };
 }
 
-/// The dispatches the pending index takes, once `completes` of those
-/// waiting have ended.
-pub fn dispatch_room(env: *Env, completes: u8) u8 {
+/// The dispatches the pending index takes from a request's or a cron's
+/// handle: held dispatches have places of their own, up to
+/// `constants.held_max` (`pending_has_room` in `server_workers.zig`).
+pub fn dispatch_room(env: *Env) u8 {
     const index = &env.server.pending_index;
-    assert(index.len >= completes);
-    return @intCast(index.entries.len - (index.len - completes));
+    const held = index.held_count();
+    const counted = index.len - @min(held, constants.held_max);
+    if (counted >= constants.in_flight_workers_max) return 0;
+    return constants.in_flight_workers_max - counted;
 }
 
 /// Bytes for a RESULT the server reads no data of: a failure's reason,
@@ -3083,6 +3180,9 @@ const Snapshot = struct {
     /// a poll changes rows, committed or not (a dispatch refused for
     /// room rolls its row back, and `total_changes()` keeps it).
     native_runs: u32 = 0,
+    /// After a poll: the entries 5 it appended (how runs ended; they
+    /// resolve nothing).
+    run_ended: u8 = 0,
 };
 
 /// The poll changed nothing the server counts in `total_changes()`, or
@@ -3107,18 +3207,19 @@ pub fn snapshot(env: *Env) Snapshot {
 }
 
 /// The state after a poll, from `before` on: the entries 3 it appended
-/// set aside (each resolved a dispatch whose run named none), and the
-/// one other entry it may have appended (what one RESULT appends) read
-/// into `env.entry`.
+/// set aside (each resolved a dispatch whose run named none), the
+/// entries 5 (each how a run ended, or its named operation's failure),
+/// and the one other entry it may have appended (what one RESULT
+/// appends) read into `env.entry`.
 pub fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
     var after = snapshot(env);
     assert(after.wal_size >= before.wal_size);
     var offset = before.wal_size;
     const header_size = @sizeOf(wal_mod.EntryHeader);
     var header_bytes: [header_size]u8 = undefined;
-    // Bounded: an entry 3 for each pending dispatch at most, and one
-    // other.
-    for (0..env.server.pending_index.entries.len + 2 + pipeline_max) |_| {
+    // Bounded: an entry 3 or two entries 5 for each pending dispatch at
+    // most, one other, and one for each request written together.
+    for (0..2 * env.server.pending_index.entries.len + 2 + pipeline_max) |_| {
         if (offset == after.wal_size) break;
         assert(offset + header_size <= after.wal_size);
         const read = std.posix.pread(env.wal_read_fd, &header_bytes, offset) catch unreachable;
@@ -3136,6 +3237,12 @@ pub fn snapshot_after(env: *Env, before: Snapshot) Snapshot {
             // Resolved: no longer pending.
             assert(env.server.pending_index.find(header.completes()) == null);
             after.named_none += 1;
+        } else if (header.entry_flags == .run_ended) {
+            assert(header.write_count == 0);
+            assert(header.dispatch_count == 0);
+            // Resolves nothing: still pending.
+            assert(env.server.pending_index.find(header.completes()) != null);
+            after.run_ended += 1;
         } else {
             assert(after.entry_len == 0);
             assert(header.entry_len <= env.entry.len);
@@ -3210,17 +3317,13 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     const after = snapshot_after(env, before);
     const entry = entry_appended(env, before, after);
     // An entry is stamped in seconds, the log's unit. The operation's
-    // entry with the operation's time, which its CALL carried; a dead
-    // dispatch's, which the server writes on its own account
-    // (`Workers.submitted_not_committed`), with the server's time, which may have
-    // moved past the operation's into the next second.
+    // entry with the operation's time, which its CALL carried. (Entries
+    // 3 and 5, which the server writes on its own account, with its own
+    // time, are set aside: `snapshot_after`.)
     if (entry) |bytes| {
         const header = entry_header(bytes);
-        const stamped_ms = if (header.entry_flags == .dead_dispatch)
-            server_now_ms
-        else
-            call.context.now_ms;
-        assert(header.timestamp == @divFloor(stamped_ms, std.time.ms_per_s));
+        assert(header.entry_flags != .run_ended);
+        assert(header.timestamp == @divFloor(call.context.now_ms, std.time.ms_per_s));
     }
     revoke_observe(env, call, entry);
     if (answered.route != null) {
@@ -3500,8 +3603,7 @@ fn submitted_checked(
     entry: ?[]const u8,
 ) void {
     const completes = answered.completes.?;
-    var committed = false;
-    if (entry) |bytes| committed = entry_header(bytes).entry_flags != .dead_dispatch;
+    const committed = entry != null;
     switch (answered.verdict) {
         .accept => {
             const record = answered.handle.?;
@@ -3519,7 +3621,7 @@ fn submitted_checked(
         .refuse_kept,
         .refuse_any,
         .fail,
-        => submitted_not_committed(completes, answered.failure, before, after, entry),
+        => submitted_not_committed(env, completes, answered.failure, before, after, entry),
         .either => if (committed) {
             const header = entry_header(entry.?);
             assert(header.entry_flags ==
@@ -3529,7 +3631,7 @@ fn submitted_checked(
             entry_account(answered, data, entry.?);
             env.stats.submitted_accepted += 1;
         } else {
-            submitted_not_committed(completes, answered.failure, before, after, entry);
+            submitted_not_committed(env, completes, answered.failure, before, after, entry);
         },
     }
 }

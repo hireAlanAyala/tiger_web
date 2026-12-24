@@ -14,7 +14,11 @@ const PRNG = @import("stdx").PRNG;
 const time_mod = @import("framework/time.zig");
 const init_time = time_mod.init_time;
 const auth = @import("framework/auth.zig");
-const SimIO = @import("sim_io.zig").SimIO;
+pub const SimIO = @import("sim_io.zig").SimIO;
+const SimOS = @import("sim_os.zig").SimOS;
+const supervisor_framework = @import("framework/supervisor.zig");
+pub const Supervisor = supervisor_framework.SupervisorType(SimOS);
+pub const Supervision = @import("framework/supervision.zig").SupervisionType(Server, Supervisor);
 /// What a failure page says is known (`framework/failure_page.zig`):
 /// the tests assert it from the response (`SimIO.HttpResponse.failure`).
 pub const FailureOutcome = @import("framework/failure_page.zig").Outcome;
@@ -136,6 +140,8 @@ comptime {
 /// that one run can be out while another process is idle, and a test
 /// of the processes being full needs only two runs.
 pub const sim_worker_processes = 2;
+/// The supervisor's places: the request processes, then the workers.
+pub const supervised_places = App.sidecar_count + sim_worker_processes;
 /// What the simulated handler dispatches: an id and a JSON body
 /// (`pending_dispatch.dispatch_args_id_size`).
 pub const worker_dispatch_id: u128 = 0x0f0e0d0c0b0a09080706050403020100;
@@ -222,6 +228,8 @@ pub const CronAnswer = enum {
 
 pub const SimSidecar = struct {
     io: *SimIO,
+    /// The simulated OS its process runs in (`SimOS`).
+    os: *SimOS,
     shm_bus: *ShmBus,
     slot: usize,
     listen_fd: SimIO.fd_t,
@@ -321,9 +329,21 @@ pub const SimSidecar = struct {
     /// or not (`Answer`).
     handle_result_data: ?[]const u8,
 
-    /// The id this process gives in READY. Its own, and another one
-    /// each time it is restarted as a new process.
+    /// The id this process gives in READY: the one its supervisor
+    /// started it with (`TIGERWEB_PROCESS`), taken by the harness each
+    /// time the supervisor starts its place again
+    /// (`TestHarness.actors_follow`); 0 before.
     process: u64,
+    /// The simulated process that is this sidecar (`SimOS`), by its
+    /// serial: the supervisor's child, or what it started, which
+    /// connects (`TestHarness.actor_descendant`); 0 before the first.
+    os_serial: u64,
+    /// The pid that process had when it connected: what the kernel
+    /// recorded for its connection, whose group is read at accept
+    /// (`TestHarness.peer_group_of_client`).
+    connected_pid: std.posix.pid_t,
+    /// Its place among the supervisor's processes.
+    place: u8,
     /// The fingerprint of the code it states in READY: one of its own
     /// per sidecar, so records name the process that answered. A test
     /// sets another before a READY to stand for edited handlers.
@@ -374,6 +394,31 @@ pub const SimSidecar = struct {
     /// of `worker_dispatch_args`. No correct sidecar sends args
     /// without an id.
     dispatch_args_override: ?[]const u8,
+    /// When set, a request's second dispatch carries these args in
+    /// place of the first's: two dispatches of one entry told apart by
+    /// their data (`worker_lifecycle_fuzz.zig`, I5).
+    dispatch_args_second_override: ?[]const u8,
+    /// When set, the dispatch a submitted operation's handle makes
+    /// (`submitted_dispatch_name`) carries these args.
+    submitted_dispatch_args: ?[]const u8,
+    /// Every submitted operation's handle RESULT dispatches this many
+    /// workers (0 to 2: `worker_name`, then `worker_name_second`), each
+    /// with data of its own (`post` from `submitted_fan_out_post`, `i`
+    /// its place): a chain of workers, or a fan-out. Unlike
+    /// `submitted_dispatch_name`, kept when used: what the handle of a
+    /// project's named operation does every time it runs.
+    submitted_fan_out: u8,
+    submitted_fan_out_post: u64,
+    submitted_fan_out_args: [2][128]u8,
+    /// The answers sent under `submitted_fan_out` with two dispatches:
+    /// a count its reader takes and zeroes.
+    submitted_fan_outs: u64,
+    /// When set, the handle of a worker's failure operation writes its
+    /// body into `worker_failures_seen` (first of its writes, in its
+    /// transaction): the failure, recorded as an application records
+    /// it, once per commit (`worker_lifecycle_fuzz.zig`, I5). The
+    /// table, with no unique constraint, is the test's to create.
+    submitted_failure_rows: bool,
 
     /// Count of submitted_prefetch CALLs: operations a worker's end
     /// submitted, at their first trip. The last of them, and the
@@ -476,9 +521,12 @@ pub const SimSidecar = struct {
 
     pub const Function = enum { handle_render, route_prefetch, submitted_prefetch };
 
-    const process_first: u64 = 0x5100;
-    const process_step: u64 = 0x1_0000;
     const handlers_fingerprint_first: u128 = 0xf1f2_0000_0000_0000_0000_0000_0000_5100;
+
+    /// The first `post` of a fan-out's data (`submitted_fan_out`): past
+    /// any a test or fuzzer counts from 1, so that no two dispatches
+    /// name the same data.
+    pub const submitted_fan_out_post_first: u64 = 1 << 40;
 
     const RouteDecline = enum {
         never,
@@ -522,9 +570,17 @@ pub const SimSidecar = struct {
         }
     };
 
-    fn init(io: *SimIO, shm_bus: *ShmBus, slot: usize, listen_fd: SimIO.fd_t) SimSidecar {
+    fn init(
+        io: *SimIO,
+        os: *SimOS,
+        shm_bus: *ShmBus,
+        slot: usize,
+        listen_fd: SimIO.fd_t,
+        place: u8,
+    ) SimSidecar {
         return .{
             .io = io,
+            .os = os,
             .shm_bus = shm_bus,
             .slot = slot,
             .listen_fd = listen_fd,
@@ -562,9 +618,19 @@ pub const SimSidecar = struct {
             .answer_last_len = 0,
             .frames_seen = undefined,
             .frames_seen_count = 0,
-            .process = process_first + slot,
+            .process = 0,
+            .os_serial = 0,
+            .connected_pid = 0,
+            .place = place,
             .handlers_fingerprint = handlers_fingerprint_first + slot,
             .dispatch_args_override = null,
+            .dispatch_args_second_override = null,
+            .submitted_dispatch_args = null,
+            .submitted_fan_out = 0,
+            .submitted_fan_out_post = submitted_fan_out_post_first,
+            .submitted_fan_out_args = undefined,
+            .submitted_fan_outs = 0,
+            .submitted_failure_rows = false,
             .submitted_prefetch_calls = 0,
             .submitted_prefetch_last = null,
             .submitted_operations = undefined,
@@ -599,6 +665,9 @@ pub const SimSidecar = struct {
     /// accept to complete, then call inject_ready().
     pub fn connect(self: *SimSidecar) void {
         assert(!self.io.clients[self.slot].connected);
+        // Only a process that runs connects: its pid is what the kernel
+        // records for the connection.
+        self.connected_pid = self.os.running(self.os_serial).?.pid;
         self.io.connect_client(self.slot, self.listen_fd);
         self.enabled = true;
     }
@@ -638,16 +707,20 @@ pub const SimSidecar = struct {
         self.enabled = false;
     }
 
-    /// The process died and another was started in its place. Unlike a
-    /// connection that drops, a new process remembers nothing: it has
-    /// seen no CALL, so whatever CALL the shared memory still holds
-    /// looks new to it. The real sidecar keeps what it has seen in
-    /// process memory (`lastSeenSeqs`, shm_client.ts).
-    pub fn restart_as_new_process(self: *SimSidecar) void {
+    /// Another process was started in this one's place, with id
+    /// `process` (`TestHarness.actors_follow`). Unlike a connection that
+    /// drops, a new process remembers nothing: it has seen no CALL, so
+    /// whatever CALL the shared memory still holds looks new to it. The
+    /// real sidecar keeps what it has seen in process memory
+    /// (`lastSeenSeqs`, shm_client.ts).
+    fn process_new(self: *SimSidecar, process: u64, os_serial: u64) void {
         assert(!self.enabled);
         assert(!self.io.clients[self.slot].connected);
+        assert(process != 0);
+        assert(process != self.process);
         self.last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count;
-        self.process += process_step;
+        self.process = process;
+        self.os_serial = os_serial;
     }
 
     /// Process one tick. Scans SHM slots for new CALLs (server_seq
@@ -843,11 +916,12 @@ pub const SimSidecar = struct {
                 data_pos = answer.len;
             } else if (flag == .success or self.handle_fails) {
                 const writes = !self.writes_mutations_only or operation.is_mutation();
+                const args_first = self.dispatch_args_override orelse worker_dispatch_args;
                 data_pos += build_handle_result(
                     data_buf[data_pos..],
                     self.session,
                     dispatch_names,
-                    self.dispatch_args_override orelse worker_dispatch_args,
+                    .{ args_first, self.dispatch_args_second_override orelse args_first },
                     if (writes) self.write_sql else null,
                     if (writes) self.write_sql_second else null,
                 );
@@ -1014,7 +1088,7 @@ pub const SimSidecar = struct {
             &data_buf,
             if (scripted) self.cron_session else .none,
             .{ if (scripted) self.cron_dispatch_name else null, null },
-            worker_dispatch_args,
+            .{ worker_dispatch_args, worker_dispatch_args },
             if (scripted) self.cron_write_sql else null,
             null,
         );
@@ -1077,15 +1151,33 @@ pub const SimSidecar = struct {
                 self.submitted_handle_last = submitted_handle_parse(args);
                 self.submitted_handle_calls += 1;
                 if (self.submitted_silent) return;
-                const dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
+                var dispatch_names = [2]?[]const u8{ self.submitted_dispatch_name, null };
                 self.submitted_dispatch_name = null;
+                var dispatch_args = [2][]const u8{
+                    self.submitted_dispatch_args orelse worker_dispatch_args,
+                    self.submitted_dispatch_args orelse worker_dispatch_args,
+                };
+                // A one-time dispatch (`submitted_dispatch_name`) comes
+                // first.
+                const fan_out = self.submitted_fan_out > 0 and dispatch_names[0] == null;
+                if (fan_out) self.submitted_fan_out_build(
+                    &dispatch_names,
+                    &dispatch_args,
+                );
+                var row_buf: [protocol.sql_max]u8 = undefined;
+                const failure = failure_operation_is(self.submitted_handle_last.?.operation);
+                const writes = if (self.submitted_failure_rows and failure) writes: {
+                    assert(self.write_sql_second == null);
+                    const row = failure_row_sql(&row_buf, self.submitted_handle_last.?.body());
+                    break :writes [2]?[]const u8{ row, self.write_sql };
+                } else [2]?[]const u8{ self.write_sql, self.write_sql_second };
                 data_pos += build_handle_result(
                     &data_buf,
                     self.submitted_session,
                     dispatch_names,
-                    worker_dispatch_args,
-                    self.write_sql,
-                    self.write_sql_second,
+                    dispatch_args,
+                    writes[0],
+                    writes[1],
                 );
                 data_pos += items_unrendered_write(data_buf[data_pos..], self.submitted_page);
                 if (self.handle_result_cut_short) data_pos = 1;
@@ -1102,6 +1194,36 @@ pub const SimSidecar = struct {
         self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
         self.answer_last_len = response_len;
         self.calls_processed += 1;
+    }
+
+    /// The dispatches of a submitted operation's handle under
+    /// `submitted_fan_out`: each names its own data, `post` counted
+    /// from `submitted_fan_out_post_first` and `i` its place, in the
+    /// shape `worker_lifecycle_fuzz.zig` reads (`dispatch_args`).
+    fn submitted_fan_out_build(
+        self: *SimSidecar,
+        names: *[2]?[]const u8,
+        args: *[2][]const u8,
+    ) void {
+        assert(self.submitted_fan_out >= 1);
+        assert(self.submitted_fan_out <= 2);
+        assert(names[0] == null);
+        const names_fan_out = [2][]const u8{ worker_name, worker_name_second };
+        const post = self.submitted_fan_out_post;
+        self.submitted_fan_out_post += 1;
+        self.submitted_fan_outs += @intFromBool(self.submitted_fan_out == 2);
+        for (0..self.submitted_fan_out) |index| {
+            const buf = &self.submitted_fan_out_args[index];
+            const id_bytes = worker_dispatch_args[0..pd.dispatch_args_id_size];
+            stdx.copy_disjoint(.exact, u8, buf[0..id_bytes.len], id_bytes);
+            const data = std.fmt.bufPrint(
+                buf[id_bytes.len..],
+                "{{\"amount\":1299,\"post\":{d},\"i\":{d}}}",
+                .{ post, index },
+            ) catch unreachable;
+            names[index] = names_fan_out[index];
+            args[index] = buf[0 .. id_bytes.len + data.len];
+        }
     }
 
     /// submitted_prefetch args, after the context:
@@ -1366,11 +1488,31 @@ pub const SimSidecar = struct {
     /// and the user: 16 LE][keep: 0][write_count: u8][rows: unstated
     /// each] then per write [sql_len: u16 BE][sql][param_count: 0]
     /// [dispatch_count: u8][name_len: u8][name][args_len: u16 BE][args]
+    /// Whether `operation` is a worker's failure operation.
+    fn failure_operation_is(operation: App.Operation) bool {
+        for (std.enums.values(App.Operation)) |worker| {
+            if (!worker.is_worker()) continue;
+            if (App.worker_failure(worker) == operation) return true;
+        }
+        return false;
+    }
+
+    /// The write that records a failure operation's body
+    /// (`submitted_failure_rows`): its body as a text literal.
+    fn failure_row_sql(buf: []u8, body: []const u8) []const u8 {
+        assert(std.mem.indexOfScalar(u8, body, '\'') == null);
+        return std.fmt.bufPrint(
+            buf,
+            "INSERT INTO worker_failures_seen (body) VALUES ('{s}');",
+            .{body},
+        ) catch unreachable;
+    }
+
     fn build_handle_result(
         buf: []u8,
         session: App.SessionAction,
         dispatch_names: [2]?[]const u8,
-        dispatch_args: []const u8,
+        dispatch_args: [2][]const u8,
         write_sql: ?[]const u8,
         write_sql_second: ?[]const u8,
     ) usize {
@@ -1404,7 +1546,7 @@ pub const SimSidecar = struct {
         const dispatch_count_pos = pos;
         buf[dispatch_count_pos] = 0;
         pos += 1;
-        for (dispatch_names) |dispatch_name| {
+        for (dispatch_names, dispatch_args) |dispatch_name, args| {
             const name = dispatch_name orelse continue;
             assert(name.len > 0);
             buf[dispatch_count_pos] += 1;
@@ -1412,10 +1554,10 @@ pub const SimSidecar = struct {
             pos += 1;
             stdx.copy_disjoint(.exact, u8, buf[pos..][0..name.len], name);
             pos += name.len;
-            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(dispatch_args.len), .big);
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(args.len), .big);
             pos += 2;
-            stdx.copy_disjoint(.exact, u8, buf[pos..][0..dispatch_args.len], dispatch_args);
-            pos += dispatch_args.len;
+            stdx.copy_disjoint(.exact, u8, buf[pos..][0..args.len], args);
+            pos += args.len;
         }
         return pos;
     }
@@ -1429,30 +1571,34 @@ pub const SimSidecar = struct {
 /// IO, from the last down: it reads and writes one frame, READY.
 const SimWorkerProcess = struct {
     io: *SimIO,
+    os: *SimOS,
     client: usize,
     listen_fd: SimIO.fd_t,
-    /// The id it gives in READY: its own, another each time it is
-    /// started again (`restart_as_new_process`), and none a request
-    /// process has (`SimSidecar.process_first`).
+    /// The id it gives in READY: the one its supervisor started it
+    /// with, taken each time its place is started again
+    /// (`TestHarness.actors_follow`); 0 before.
     process: u64,
+    /// The simulated process that is this worker process, and the pid
+    /// it connected from, as `SimSidecar`'s.
+    os_serial: u64,
+    connected_pid: std.posix.pid_t,
+    /// Its place among the supervisor's processes.
+    place: u8,
 
-    const process_first: u64 = 0x7700;
-    const process_step: u64 = 0x1_0000;
     const handlers_fingerprint: u128 = 0xf1f2_0000_0000_0000_0000_0000_0000_7700;
 
-    comptime {
-        assert(process_first > SimSidecar.process_first + TestHarness.sidecar_slot_b);
-        assert(process_first + sim_worker_processes < SimSidecar.process_step);
-    }
-
-    fn init(io: *SimIO, index: usize, listen_fd: SimIO.fd_t) SimWorkerProcess {
+    fn init(io: *SimIO, os: *SimOS, index: usize, listen_fd: SimIO.fd_t) SimWorkerProcess {
         assert(index < sim_worker_processes);
         comptime assert(SimIO.max_clients - sim_worker_processes >= SimIO.client_small_first);
         return .{
             .io = io,
+            .os = os,
             .client = SimIO.max_clients - 1 - index,
             .listen_fd = listen_fd,
-            .process = process_first + index,
+            .process = 0,
+            .os_serial = 0,
+            .connected_pid = 0,
+            .place = @intCast(App.sidecar_count + index),
         };
     }
 
@@ -1462,6 +1608,7 @@ const SimWorkerProcess = struct {
 
     fn connect(self: *SimWorkerProcess) void {
         assert(!self.connected());
+        self.connected_pid = self.os.running(self.os_serial).?.pid;
         self.io.connect_client(self.client, self.listen_fd);
     }
 
@@ -1483,10 +1630,14 @@ const SimWorkerProcess = struct {
         self.io.disconnect_client(self.client);
     }
 
-    /// The process ended and its supervisor started another: a new id.
-    fn restart_as_new_process(self: *SimWorkerProcess) void {
+    /// Its supervisor started another in its place, with id `process`
+    /// (`TestHarness.actors_follow`).
+    fn process_new(self: *SimWorkerProcess, process: u64, os_serial: u64) void {
         assert(!self.connected());
-        self.process += process_step;
+        assert(process != 0);
+        assert(process != self.process);
+        self.process = process;
+        self.os_serial = os_serial;
     }
 };
 
@@ -1496,6 +1647,31 @@ const SimWorkerProcess = struct {
 
 pub const TestHarness = struct {
     io: SimIO,
+    /// The machine the server runs on: the processes its supervisor
+    /// starts, what they start, and everyone else's (`sim_os.zig`, which
+    /// takes a pid again the moment it is free). Kept across the
+    /// server's restarts, as a machine is.
+    os: SimOS,
+    /// The server and the supervisor of its sidecar processes, wired as
+    /// main.zig wires them (`framework/supervision.zig`): the request
+    /// processes (`sidecar`, `sidecar_b`) and the worker processes
+    /// (`workers`) are its children, each the place it starts again. One
+    /// per server.
+    supervision: Supervision,
+    /// Whether the server's sidecar processes are its supervisor's
+    /// (`start ... -- <command>`): every test's but those of a server
+    /// whose sidecars someone else runs (`--sidecar` without `--`,
+    /// `init_with`'s `supervised`), where each sidecar is a process of
+    /// its own, started by no one the server knows, that draws its id,
+    /// and `supervision` is not set.
+    supervised: bool,
+    /// The environments the supervisor starts its processes in.
+    env_requests: std.process.EnvMap,
+    env_workers: std.process.EnvMap,
+    /// The supervisor's ticks: one after each of the server's, as
+    /// main.zig ticks it, and as many as a test waits for a place to be
+    /// started again (`place_restarted_wait`).
+    supervisor_ticks: u64,
     /// The clock the server and the tracer read. A field, because both
     /// keep a pointer to it for as long as they live.
     time_sim: time_mod.TimeSim,
@@ -1534,10 +1710,16 @@ pub const TestHarness = struct {
     /// a fuzzer's model checks the server between any two ticks,
     /// those the harness's helpers run included. None in the tests.
     tick_observer: ?*const fn (h: *TestHarness) void,
-    /// The sidecar processes the server asked to kill, by pid, in the
+    /// Called around each carrying out of the kills the server asked
+    /// for (`kills_take`): before it, with `before` set, and after it. A
+    /// fuzzer checks what the supervisor signalled against what was
+    /// asked. None in the tests.
+    kills_observer: ?*const fn (h: *TestHarness, before: bool) void,
+    /// The sidecar processes the server asked to kill, by id, in the
     /// order it asked: taken after every call into the server, as
-    /// main.zig takes them. The simulation has no processes to kill.
-    killed: [killed_max]std.posix.pid_t,
+    /// main.zig takes them, and carried out by the supervisor against
+    /// the simulated OS (`kills_take`).
+    killed: [killed_max]u64,
     killed_count: u8,
     /// The failure record, in memory, for the tests that ask for it
     /// (`failures_record`): no file is made.
@@ -1547,7 +1729,7 @@ pub const TestHarness = struct {
     failure_development: failure_page.Development,
 
     /// A worker process is killed after each run that did not end
-    /// cleanly (`worker_killed`): a test of several has several.
+    /// cleanly (`kills_take`): a test of several has several.
     const killed_max = 32;
     const worker_calls_max = 64;
 
@@ -1585,11 +1767,15 @@ pub const TestHarness = struct {
         try h.init_options(.{ .wal = false });
     }
 
-    pub fn init_options(h: *TestHarness, options: struct { wal: bool }) !void {
+    pub fn init_options(
+        h: *TestHarness,
+        options: struct { wal: bool, supervised: bool = true },
+    ) !void {
         try h.init_with(std.testing.allocator, .{
             .wal = options.wal,
             .wal_path = wal_path_test(),
             .seed = std.testing.random_seed,
+            .supervised = options.supervised,
         });
     }
 
@@ -1599,14 +1785,27 @@ pub const TestHarness = struct {
     pub fn init_with(
         h: *TestHarness,
         allocator: std.mem.Allocator,
-        options: struct { wal: bool, wal_path: [:0]const u8, seed: u64 },
+        options: struct {
+            wal: bool,
+            wal_path: [:0]const u8,
+            seed: u64,
+            supervised: bool = true,
+        },
     ) !void {
         h.allocator = allocator;
+        h.supervised = options.supervised;
         h.wal_path = options.wal_path;
         h.seed = options.seed;
         h.tick_observer = null;
+        h.kills_observer = null;
         h.storage = try Storage.init(":memory:");
         h.storage.script_execute(project_schema);
+        h.os = SimOS.init(options.seed ^ 0x05);
+        h.env_requests = std.process.EnvMap.init(allocator);
+        h.env_workers = std.process.EnvMap.init(allocator);
+        try supervisor_framework.env_role_put(&h.env_requests, .requests);
+        try supervisor_framework.env_role_put(&h.env_workers, .worker);
+        h.supervisor_ticks = 0;
         h.post_count = 0;
         h.wal = null;
         h.killed_count = 0;
@@ -1639,6 +1838,7 @@ pub const TestHarness = struct {
             const lineage = seed_prng.int(u128) | 1;
             h.wal = try App.Wal.open(h.wal_path, &pending_index, &h.storage, lineage);
         }
+        h.storage.test_log_fd = if (h.wal) |*log_file| log_file.fd else null;
 
         h.server = try Server.init(
             h.allocator,
@@ -1655,18 +1855,77 @@ pub const TestHarness = struct {
         try h.server.wire_sidecar_test(h.allocator);
         h.server.sidecar_bus.listen_fd = sidecar_listen_fd;
 
-        h.sidecar = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot, sidecar_listen_fd);
-        h.sidecar_b = SimSidecar.init(&h.io, &h.server.shm_bus, sidecar_slot_b, sidecar_listen_fd);
+        h.sidecar = SimSidecar.init(
+            &h.io,
+            &h.os,
+            &h.server.shm_bus,
+            sidecar_slot,
+            sidecar_listen_fd,
+            0,
+        );
+        h.sidecar_b = SimSidecar.init(
+            &h.io,
+            &h.os,
+            &h.server.shm_bus,
+            sidecar_slot_b,
+            sidecar_listen_fd,
+            1,
+        );
         for (&h.workers, 0..) |*worker, index| {
-            worker.* = SimWorkerProcess.init(&h.io, index, sidecar_listen_fd);
+            worker.* = SimWorkerProcess.init(&h.io, &h.os, index, sidecar_listen_fd);
         }
+        // The kernel's answer for a connection's peer: the group, now,
+        // of the pid that connected it.
+        h.io.peer_groups = .{ .context = h, .group_of_client = peer_group_of_client };
+        if (!h.supervised) {
+            // Each sidecar a process of someone else's, with an id of its
+            // own drawing.
+            for ([_]*SimSidecar{ &h.sidecar, &h.sidecar_b }) |sidecar| {
+                h.unsupervised_start(sidecar);
+            }
+            for (&h.workers) |*worker| {
+                const pid = h.os.stranger_start();
+                worker.process = h.os.id_draw() | 1;
+                worker.os_serial = h.os.process_of_pid(pid).?.serial;
+            }
+            h.server_generation += 1;
+            h.standby_connection = null;
+            return;
+        }
+        // The supervisor starts every process as the server starts, as
+        // main.zig's does.
+        const supervisor = try Supervisor.init(
+            h.allocator,
+            &h.os,
+            &.{"sidecar"},
+            &h.env_requests,
+            &h.env_workers,
+            App.sidecar_count,
+            sim_worker_processes,
+        );
+        h.supervision = Supervision.init(&h.server, supervisor);
+        try h.supervision.start(&h.server);
+        h.actors_follow();
         h.server_generation += 1;
         h.standby_connection = null;
     }
 
     /// Everything of the running server but its database and the log
-    /// file on disk.
+    /// file on disk. The process ends here: what the ticks below make it
+    /// do (its processes' closes, ended as a stop ends them) reaches
+    /// neither file, as nothing of a process that has ended does
+    /// (`Storage.test_log_fd`): its log takes no more writes, and every
+    /// COMMIT rolls back.
     fn server_stop(h: *TestHarness) void {
+        if (h.wal) |*log_file| {
+            h.storage.test_died = true;
+            const full = std.posix.open("/dev/full", .{ .ACCMODE = .WRONLY }, 0) catch
+                @panic("server_stop: /dev/full");
+            defer std.posix.close(full);
+
+            std.posix.dup2(full, log_file.fd) catch @panic("server_stop: dup2");
+        }
+        defer h.storage.test_died = false;
         // Disconnect both sidecars and drain until bus connections close.
         if (h.io.clients[sidecar_slot].connected) {
             h.sidecar.disconnect();
@@ -1679,6 +1938,19 @@ pub const TestHarness = struct {
         }
         if (!all_bus_connections_closed(h)) {
             h.run_server_until(all_bus_connections_closed);
+        }
+        // Its supervisor dies with it: its children are orphans, and
+        // each exits as its server's socket is gone.
+        if (h.supervised) {
+            h.supervision.supervisor.deinit();
+            h.os.supervised_orphan();
+        } else {
+            for ([_]u64{ h.sidecar.os_serial, h.sidecar_b.os_serial }) |serial| {
+                if (h.os.running(serial)) |process| h.os.exit(process.pid);
+            }
+            for (&h.workers) |*worker| {
+                if (h.os.running(worker.os_serial)) |process| h.os.exit(process.pid);
+            }
         }
         h.server.deinit(h.allocator);
         h.tracer.deinit(h.allocator);
@@ -1699,6 +1971,8 @@ pub const TestHarness = struct {
     pub fn deinit(h: *TestHarness) void {
         const wal = h.wal != null;
         h.server_stop();
+        h.env_requests.deinit();
+        h.env_workers.deinit();
         h.storage.deinit();
         if (h.failures != null) h.calls_as_text_check();
         if (h.failures_memory) |memory| h.allocator.free(memory);
@@ -1851,9 +2125,15 @@ pub const TestHarness = struct {
 
     /// Connect every worker process that is not connected, each with
     /// its READY as a worker, and wait until the server has it ready.
+    /// One whose process ended waits for its place to be started again
+    /// (`actors_follow`).
     pub fn connect_workers(h: *TestHarness) void {
         for (&h.workers, 0..) |*worker, index| {
             if (worker.connected()) continue;
+            for (0..max_wait_ticks) |_| {
+                if (h.os.running(worker.os_serial) != null) break;
+                h.tick_all();
+            } else @panic("connect_workers: the worker process's place was not started again");
             h.worker_connect_ready_sent(index);
             for (0..max_wait_ticks) |_| {
                 h.tick_all();
@@ -1865,13 +2145,82 @@ pub const TestHarness = struct {
     /// Connect the worker process `index` and send its READY, and no
     /// more: whether the server makes it ready is the caller's to see.
     pub fn worker_connect_ready_sent(h: *TestHarness, index: usize) void {
+        h.worker_connect_accepted(index);
+        h.workers[index].inject_ready();
+    }
+
+    /// Connect the worker process `index`, and wait until the server
+    /// has accepted the connection: no READY.
+    pub fn worker_connect_accepted(h: *TestHarness, index: usize) void {
         const worker = &h.workers[index];
         worker.connect();
         for (0..max_wait_ticks) |_| {
             h.tick_all();
             if (h.io.clients[worker.client].accepted) break;
-        } else @panic("worker_connect_ready_sent: the worker process was not accepted");
-        worker.inject_ready();
+        } else @panic("worker_connect_accepted: the worker process was not accepted");
+    }
+
+    /// A READY on the socket of the worker process `index` that says
+    /// what the caller says: an id and a role that need not be its own.
+    pub fn worker_ready_inject(
+        h: *TestHarness,
+        index: usize,
+        process: u64,
+        role: protocol.ProcessRole,
+    ) void {
+        const worker = &h.workers[index];
+        assert(worker.connected());
+        var ready_payload: [protocol.ready_frame_size]u8 = undefined;
+        protocol.build_ready_frame(
+            &ready_payload,
+            registry_checksum_compiled,
+            process,
+            SimWorkerProcess.handlers_fingerprint,
+            build_digest_compiled,
+            role,
+        );
+        var wire_buf: [8 + protocol.ready_frame_size]u8 = undefined;
+        h.io.inject_bytes(worker.client, build_wire_frame(&wire_buf, &ready_payload));
+    }
+
+    /// The worker process `index`, not connected, starts a process of
+    /// its own (`npx` starts `node`), in its group, which is the worker
+    /// process the harness plays from now on: what connects, and runs
+    /// the runs. Its parent, the supervisor's child, stays.
+    pub fn worker_descendant_become(h: *TestHarness, index: usize) void {
+        const worker = &h.workers[index];
+        assert(!worker.connected());
+        const parent = h.os.running(worker.os_serial).?;
+        const pid = h.os.descendant_start(parent.pid);
+        worker.os_serial = h.os.process_of_pid(pid).?.serial;
+    }
+
+    /// The worker process `index` is the supervisor's child again: what
+    /// it started has ended, and it connects next.
+    pub fn worker_leader_become(h: *TestHarness, index: usize) void {
+        const worker = &h.workers[index];
+        assert(!worker.connected());
+        const place = &h.supervision.supervisor.processes[worker.place];
+        if (place.state != .running or place.id != worker.process) return;
+        worker.os_serial = h.os.process_of_pid(place.child.?).?.serial;
+    }
+
+    /// The worker process `index`'s socket closes: its process stays.
+    pub fn worker_disconnect(h: *TestHarness, index: usize) void {
+        if (h.workers[index].connected()) h.workers[index].disconnect();
+    }
+
+    /// Whether the worker process `index` is connected.
+    pub fn worker_connected(h: *const TestHarness, index: usize) bool {
+        return h.workers[index].connected();
+    }
+
+    /// The simulated process the worker process `index` is, while it
+    /// runs.
+    pub fn worker_os_process(h: *const TestHarness, index: usize) ?*const SimOS.Process {
+        const worker = &h.workers[index];
+        if (worker.os_serial == 0) return null;
+        return h.os.running(worker.os_serial);
     }
 
     /// The worker process `process` sends `payload` as a frame on its
@@ -1934,8 +2283,8 @@ pub const TestHarness = struct {
     /// The worker process `process` ends, and the server sees it end.
     /// Its supervisor starts another, with a new id: connected by the
     /// next `connect_workers`. One the server had killed has ended
-    /// already (`worker_killed`): no worker has its id, and the server
-    /// is only waited for.
+    /// already (`kills_take`): no worker has its id, and the server is
+    /// only waited for.
     pub fn worker_process_close(h: *TestHarness, process: u64) void {
         assert(process != 0);
         const live: ?*SimWorkerProcess = for (&h.workers) |*worker| {
@@ -1943,13 +2292,18 @@ pub const TestHarness = struct {
         } else null;
         if (live) |worker| {
             if (worker.connected()) worker.disconnect();
+            // The process ends with its socket (the server asks its
+            // kill at the close too, which finds it gone).
+            if (h.os.running(worker.os_serial)) |os_process| h.os.exit(os_process.pid);
         }
         for (0..max_wait_ticks) |_| {
             if (h.worker_channel_index(process) == null and
                 h.server.worker_dispatch.entry_of(process) == null) break;
             h.tick_server();
         } else @panic("worker_process_close: the server did not see the process end");
-        if (live) |worker| worker.restart_as_new_process();
+        if (live) |worker| {
+            if (h.supervised) h.place_restarted_wait(worker.place, process);
+        }
     }
 
     /// Connect primary sidecar and complete READY handshake: the crons
@@ -2124,6 +2478,7 @@ pub const TestHarness = struct {
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
+        h.supervision_tick();
         // After the server's tick and again after the IO: work the
         // tick sent can end in the IO of the same tick (its process's
         // close read there), and an observer that looked only at the
@@ -2139,12 +2494,31 @@ pub const TestHarness = struct {
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
+        h.supervision_tick();
         if (h.tick_observer) |observe| observe(h);
         h.sidecar.tick();
         h.sidecar_b.tick();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
         if (h.tick_observer) |observe| observe(h);
+    }
+
+    /// Keep, of the worker CALLs recorded (`worker_calls_take`), only
+    /// those of runs not over, of this server: for a fuzzer or a test
+    /// that runs more than `worker_calls_max` and counts runs itself.
+    /// The record then no longer shows I2 across a restart.
+    pub fn worker_calls_forget(h: *TestHarness) void {
+        var kept: u32 = 0;
+        for (h.worker_calls[0..h.worker_calls_count]) |call| {
+            if (call.server_generation != h.server_generation) continue;
+            const live = for (&h.server.worker_dispatch.entries) |*entry| {
+                if (entry.state != .free and entry.request_id == call.request_id) break true;
+            } else false;
+            if (!live) continue;
+            h.worker_calls[kept] = call;
+            kept += 1;
+        }
+        h.worker_calls_count = kept;
     }
 
     /// Record the worker CALLs the server sent since the last look:
@@ -2180,41 +2554,167 @@ pub const TestHarness = struct {
         return count;
     }
 
-    /// Take the kills the server asked for, as main.zig does after each
-    /// call into the server, and record them. A worker process killed
-    /// ends (`worker_killed`); a request process is the test's to end.
+    /// Take the kills the server asked for and carry them out, as
+    /// main.zig does after each call into the server
+    /// (`Supervision.kills_carry_out`: the supervisor kills each
+    /// process's group, against the simulated OS), and record them. A
+    /// process killed ends: its socket closes with it, and its place is
+    /// started again (`actors_follow`).
     pub fn kills_take(h: *TestHarness) void {
-        while (h.server.sidecar_kill_take()) |pid| {
+        for (h.server.sidecar_kills) |kill| {
+            const id = kill orelse continue;
             assert(h.killed_count < killed_max);
-            h.killed[h.killed_count] = pid;
+            h.killed[h.killed_count] = id;
             h.killed_count += 1;
-            h.worker_killed(pid);
         }
-    }
-
-    /// The worker process with `pid`, if one is, is killed: its socket
-    /// closes with it, and its supervisor starts another, with a new id
-    /// (`restart_as_new_process`), connected by the next
-    /// `connect_workers`. The server asks a worker's kill after its run
-    /// did not end cleanly, to replace it
-    /// (`Server.Processes.worker_process_replace`), after it did not stop within
-    /// the grace, or at a close of its connection it did not ask for,
-    /// which leaves the process running until then (the bus refused
-    /// what it wrote: `worker_socket_break`): the test does not end it
-    /// by hand. One whose socket the test closed has ended already, and
-    /// is connected to no client: its kill reaches none.
-    fn worker_killed(h: *TestHarness, pid: std.posix.pid_t) void {
-        for (&h.workers) |*worker| {
-            if (!worker.connected()) continue;
-            if (h.io.client_peer_pid(worker.client) != pid) continue;
-            worker.disconnect();
-            worker.restart_as_new_process();
+        if (!h.supervised) {
+            // A server that started no process asks no kill.
+            assert(h.server.sidecar_kill_take() == null);
             return;
         }
+        if (h.kills_observer) |observe| observe(h, true);
+        const count = h.supervision.kills_carry_out(&h.server, .server_asked);
+        assert(count <= killed_max);
+        if (h.kills_observer) |observe| observe(h, false);
+        h.actors_follow();
     }
 
-    /// The pids the server asked to kill, in order.
-    pub fn kills(h: *const TestHarness) []const std.posix.pid_t {
+    /// The admin socket's `sidecars-restart`, as main.zig carries it out
+    /// (`Supervision.restart`): every process replaced. How many
+    /// connections were given up on.
+    pub fn sidecars_restart(h: *TestHarness) u8 {
+        const connections = h.supervision.restart(&h.server, h.supervisor_ticks);
+        h.actors_follow();
+        return connections;
+    }
+
+    /// The supervisor's tick, as main.zig runs it after the server's
+    /// (`Supervision.tick`): what paired is told to it, what exited is
+    /// reaped (its group killed first) and started again after its
+    /// backoff, and the server is told of each.
+    pub fn supervision_tick(h: *TestHarness) void {
+        if (!h.supervised) return;
+        h.supervisor_ticks += 1;
+        h.supervision.tick(&h.server, h.supervisor_ticks);
+        h.actors_follow();
+    }
+
+    /// What the simulated processes did, seen by the harness's sidecars:
+    /// one whose process runs no more has its socket closed (the kernel
+    /// closes it as the last process holding it ends), and a place the
+    /// supervisor started again is a new process, with the id it was
+    /// started with. A place's new process is taken only once the
+    /// sidecar's socket is closed: a socket still open is the old
+    /// process's.
+    pub fn actors_follow(h: *TestHarness) void {
+        if (!h.supervised) return;
+        const processes = h.supervision.supervisor.processes;
+        for ([_]*SimSidecar{ &h.sidecar, &h.sidecar_b }) |sidecar| {
+            const connected = &h.io.clients[sidecar.slot].connected;
+            if (sidecar.os_serial != 0 and h.os.running(sidecar.os_serial) == null) {
+                if (connected.*) h.io.disconnect_client(sidecar.slot);
+                sidecar.enabled = false;
+            }
+            const process = &processes[sidecar.place];
+            if (process.state != .running or process.id == sidecar.process) continue;
+            if (connected.*) continue;
+            sidecar.enabled = false;
+            sidecar.process_new(process.id, h.os.process_of_pid(process.child.?).?.serial);
+        }
+        for (&h.workers) |*worker| {
+            const process = &processes[worker.place];
+            if (worker.os_serial != 0 and h.os.running(worker.os_serial) == null) {
+                if (worker.connected()) worker.disconnect();
+                // What the supervisor's child started has ended: the
+                // child ends with it, as npx does when node exits.
+                if (process.state == .running and process.id == worker.process) {
+                    const leader = h.os.process_of_pid(process.child.?).?;
+                    if (leader.state == .running and leader.serial != worker.os_serial) {
+                        h.os.exit(leader.pid);
+                    }
+                }
+            }
+            if (process.state != .running or process.id == worker.process) continue;
+            if (worker.connected()) continue;
+            worker.process_new(process.id, h.os.process_of_pid(process.child.?).?.serial);
+        }
+    }
+
+    /// The group, now, of the pid that connected `client_index`'s socket:
+    /// what the kernel answers at accept (`SimIO.peer_groups`). Null for
+    /// a client that is none of the sidecars', and when no process has
+    /// that pid any more.
+    fn peer_group_of_client(context: *anyopaque, client_index: usize) ?std.posix.pid_t {
+        const h: *TestHarness = @ptrCast(@alignCast(context));
+        const pid: std.posix.pid_t = pid: {
+            if (client_index == h.sidecar.slot) break :pid h.sidecar.connected_pid;
+            if (client_index == h.sidecar_b.slot) break :pid h.sidecar_b.connected_pid;
+            for (&h.workers) |*worker| {
+                if (client_index == worker.client) break :pid worker.connected_pid;
+            }
+            return null;
+        };
+        assert(pid > 0);
+        return h.os.group_of(pid);
+    }
+
+    /// Wait, ticking the supervisor alone, until its `place` runs a
+    /// process other than `id_before`: it was reaped, and started again
+    /// after its backoff, which is at most `max_backoff_ticks`.
+    fn place_restarted_wait(h: *TestHarness, place: u8, id_before: u64) void {
+        const process = &h.supervision.supervisor.processes[place];
+        for (0..Supervisor.Process.max_backoff_ticks + 2) |_| {
+            if (process.state == .running and process.id != id_before) return;
+            h.supervision_tick();
+        }
+        @panic("place_restarted_wait: the supervisor did not start the place again");
+    }
+
+    /// The process of `sidecar` ends, and its supervisor starts another
+    /// in its place, which `sidecar` is from now on: a new id, and no
+    /// CALL seen. Its socket is closed already.
+    pub fn sidecar_restart_as_new_process(h: *TestHarness, sidecar: *SimSidecar) void {
+        assert(!h.io.clients[sidecar.slot].connected);
+        assert(!sidecar.enabled);
+        const id_before = sidecar.process;
+        if (h.os.running(sidecar.os_serial)) |process| h.os.exit(process.pid);
+        if (!h.supervised) {
+            // Whoever runs it starts another.
+            sidecar.process = 0;
+            h.unsupervised_start(sidecar);
+            return;
+        }
+        h.place_restarted_wait(sidecar.place, id_before);
+        assert(sidecar.process != id_before);
+    }
+
+    /// No sidecar of the harness with id `process` runs: its process
+    /// ended (a kill reached it), whether or not its place was started
+    /// again since.
+    pub fn process_gone(h: *const TestHarness, process: u64) bool {
+        assert(process != 0);
+        for ([_]*const SimSidecar{ &h.sidecar, &h.sidecar_b }) |sidecar| {
+            if (sidecar.process != process) continue;
+            if (h.os.running(sidecar.os_serial) != null) return false;
+        }
+        for (&h.workers) |*worker| {
+            if (worker.process != process) continue;
+            if (h.os.running(worker.os_serial) != null) return false;
+        }
+        return true;
+    }
+
+    /// A sidecar of a server that supervises none: a process of its own,
+    /// started by someone else, with an id it drew.
+    fn unsupervised_start(h: *TestHarness, sidecar: *SimSidecar) void {
+        assert(!h.supervised);
+        const pid = h.os.stranger_start();
+        sidecar.enabled = false;
+        sidecar.process_new(h.os.id_draw() | 1, h.os.process_of_pid(pid).?.serial);
+    }
+
+    /// The ids the server asked to kill, in order.
+    pub fn kills(h: *const TestHarness) []const u64 {
         return h.killed[0..h.killed_count];
     }
 
@@ -2299,7 +2799,13 @@ pub const TestHarness = struct {
             const call_name = call[11..][0..call_name_len];
             assert(App.Operation.from_string(call_name).?.is_worker());
             // The worker is given what the handler dispatched: id and body.
-            assert(std.mem.eql(u8, call[11 + call_name_len ..], worker_dispatch_args));
+            const entry = &dispatch.entries[index];
+            // (A stopped run's dispatch may be resolved already.)
+            if (entry.state != .free and entry.request_id == request_id) {
+                if (h.server.pending_index.find(entry.dispatch_id())) |pending| {
+                    assert(std.mem.eql(u8, call[11 + call_name_len ..], pending.args_slice()));
+                }
+            }
         }
 
         var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
@@ -2366,7 +2872,7 @@ pub const TestHarness = struct {
     /// The request whose handler dispatches the worker, up to the
     /// worker's CALL being out. Returns the log's next op.
     pub fn dispatch_worker(h: *TestHarness) !u64 {
-        // Those killed since are started again (`worker_killed`).
+        // Those killed since are started again (`actors_follow`).
         h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
@@ -2483,7 +2989,7 @@ pub const TestHarness = struct {
         if (h.io.clients[sidecar_slot].connected) h.io.disconnect_client(sidecar_slot);
         h.sidecar.enabled = false;
         h.run_server_until(TestHarness.primary_closed);
-        h.sidecar.restart_as_new_process();
+        h.sidecar_restart_as_new_process(&h.sidecar);
         h.connect_sidecar();
     }
 
@@ -2491,7 +2997,7 @@ pub const TestHarness = struct {
     pub fn sidecar_replace(h: *TestHarness) void {
         h.sidecar.disconnect();
         h.run_server_until(TestHarness.sidecar_disconnected);
-        h.sidecar.restart_as_new_process();
+        h.sidecar_restart_as_new_process(&h.sidecar);
         h.connect_sidecar();
     }
 
@@ -2571,7 +3077,7 @@ pub const TestHarness = struct {
         const submitted_before = h.sidecar.submitted_prefetch_calls;
         const handled_before = h.sidecar.submitted_handle_calls;
 
-        // Those killed since are started again (`worker_killed`).
+        // Those killed since are started again (`actors_follow`).
         h.connect_workers();
         h.sidecar.dispatch_worker_name = worker_name;
         h.inject_post();
@@ -2590,14 +3096,15 @@ pub const TestHarness = struct {
         h.run_until(worker_lifecycle_settled);
 
         // One terminal entry resolved it: the submitted operation's
-        // commit, or entry 3 for a run that named none.
+        // commit, or entry 3 for a run that named none; a run that named
+        // one or failed has its end recorded before (entry 5).
         const submitted: u32 = if (answer == .none) 0 else 1;
         try std.testing.expectEqual(
             submitted_before + submitted,
             h.sidecar.submitted_prefetch_calls,
         );
         try std.testing.expectEqual(handled_before + submitted, h.sidecar.submitted_handle_calls);
-        try std.testing.expectEqual(wal_op_dispatched + 1, h.wal.?.op);
+        try std.testing.expectEqual(wal_op_dispatched + 1 + submitted, h.wal.?.op);
         h.prepare_next_request();
     }
 
@@ -3095,7 +3602,8 @@ pub fn expect_rows_inserted(h: *TestHarness, code_lens: []const usize) !void {
 /// Requests whose handlers dispatch two workers each, until the table
 /// of pending dispatches is full.
 pub fn fill_pending_index(h: *TestHarness) !void {
-    const pending_max = h.server.pending_index.entries.len;
+    // The places dispatches in flight share; the rest are held ones'.
+    const pending_max = constants.in_flight_workers_max;
     comptime assert(constants.in_flight_workers_max % 2 == 0);
     h.sidecar.dispatch_worker_name = worker_name;
     h.sidecar.dispatch_worker_name_second = worker_name_second;

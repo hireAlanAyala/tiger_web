@@ -455,7 +455,7 @@ test "WAL: a write that fails stops the writing, not the counting" {
             .charge_payment,
             1002,
             .{ .op = 1, .index = 0 },
-            .dead_dispatch,
+            .run_named_none,
             &scratch,
         );
         wt.append_writes(
@@ -831,13 +831,7 @@ test "WAL dead-dispatch resolves dispatch in pending index" {
         );
 
         // Op 2: dead-dispatch entry referencing dispatch at op 1.
-        wal.append_dispatch_end(
-            .slow_worker,
-            5100,
-            .{ .op = 1, .index = 0 },
-            .dead_dispatch,
-            &scratch,
-        );
+        wt.append_dead_dispatch(&wal, .slow_worker, 5100, .{ .op = 1, .index = 0 });
         try testing.expectEqual(@as(u64, 3), wal.op);
     }
 
@@ -999,13 +993,7 @@ test "WAL: the dispatches of one entry are recovered and resolved one by one" {
         try testing.expectEqualSlices(u8, "charge_payment", first.name_slice());
 
         // The first one is given up on.
-        wal.append_dispatch_end(
-            .charge_payment,
-            7002,
-            .{ .op = 1, .index = 0 },
-            .dead_dispatch,
-            &scratch,
-        );
+        wt.append_dead_dispatch(&wal, .charge_payment, 7002, .{ .op = 1, .index = 0 });
     }
     {
         var pending = Wal.PendingIndex{};

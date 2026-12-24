@@ -130,7 +130,8 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
     try std.testing.expectEqual(sidecar_harness.worker_named, seen.operation);
     try std.testing.expectEqual(worker_dispatch_id, seen.id);
     try std.testing.expectEqualStrings("{\"charge_id\":\"ch_1\"}", seen.body());
-    try std.testing.expectEqual(op_before + 2, h.wal.?.op);
+    // The dispatch, its run's end (entry 5), and the commit.
+    try std.testing.expectEqual(op_before + 3, h.wal.?.op);
 
     // Again, and the log holds it: another process finds the same
     // dispatch, and does not run it again.
@@ -154,7 +155,7 @@ test "native worker: a Zig handle's dispatch is the one a sidecar's handle makes
     const failed = &h.sidecar.submitted_handle_last.?;
     try std.testing.expectEqual(App.worker_failure(worker_operation), failed.operation);
     try std.testing.expectEqual(worker_dispatch_id, failed.id);
-    try std.testing.expectEqual(op_second + 2, h.wal.?.op);
+    try std.testing.expectEqual(op_second + 3, h.wal.?.op);
 
     try h.restart();
     try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
@@ -315,7 +316,8 @@ test "native worker: a dispatch there is no room for is refused before it is log
 
     try h.restart();
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
-    try std.testing.expectEqual(wal_op_full, h.wal.?.op);
+    // Each ended at the start, `no_answer`: an entry 5 each.
+    try std.testing.expectEqual(wal_op_full + pending_max, h.wal.?.op);
 }
 
 test "native worker: a marker the database refuses fails the request, and nothing is dispatched" {
@@ -353,7 +355,12 @@ test "native worker: a marker the database refuses fails the request, and nothin
     try std.testing.expect(h.worker_lifecycle_settles());
 }
 
-test "native worker: the Zig handle whose log write fails dispatches; later ones are refused" {
+test "native worker: the Zig handle whose log write fails is refused whole; later ones too" {
+    // Nothing worker-related commits without its log entry: the entry
+    // whose own write fails rolls its transaction back (its row and its
+    // dispatch), and the client is told asking again will not help
+    // until the server is restarted (`no_log`). Before, it committed
+    // and its worker ran unrecorded.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var h: TestHarness = undefined;
@@ -369,33 +376,23 @@ test "native worker: the Zig handle whose log write fails dispatches; later ones
     const mark = marks.check("the server keeps running without its log");
     const resp = try native_request(&h);
     try mark.expect_hit();
-    try resp.expect_ok();
+    try resp.expect_failure(.failed);
     try std.testing.expect(h.wal.?.disabled);
-    try std.testing.expect(native_row_committed(&h));
-
-    // It has the place its entry would have had, and is counted as
-    // one the log does not hold.
+    try std.testing.expect(!native_row_committed(&h));
+    // Its place was taken by the write that failed; nothing is pending.
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
-    try std.testing.expectEqual(@as(u8, 1), h.server.pending_index.len);
-    try std.testing.expectEqual(op_before, h.server.pending_index.entries[0].id.op);
-    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
+    try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        try std.testing.expect(!h.worker_in_flight());
+    }
 
-    h.run_until(TestHarness.worker_in_flight);
-    h.worker_answer(.{ .named = .{
-        .operation = sidecar_harness.worker_named,
-        .id = worker_dispatch_id,
-        .data = "{}",
-    } });
-    try std.testing.expect(h.worker_lifecycle_settles());
-    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
-
-    // With the log off, the next run's dispatch would be recorded
-    // nowhere: the handle is refused whole, as a sidecar's is (its row
-    // rolled back, no dispatch), and a mutation of the sidecar's that
-    // dispatches nothing is still served (`native_refused`).
+    // With the log off, the next handle that dispatches is refused
+    // whole before its entry, as a sidecar's is, and a mutation of the
+    // sidecar's that dispatches nothing is still served
+    // (`native_refused`).
     h.prepare_next_request();
     try native_refused(&h, "handle refused: no log: .", .failed);
-    try std.testing.expectEqual(@as(u64, 1), h.server.log_off_dispatches);
 }
 
 test "native worker: a Zig handle that dispatches on a server with no log is refused" {
@@ -470,7 +467,8 @@ fn native_applied(h: *TestHarness, name_len: usize, dispatch_count: u8) !void {
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
     try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
     try h.restart();
-    try std.testing.expectEqual(op_before + 1, h.wal.?.op);
+    // Each dispatch ended at the start, `no_answer`: an entry 5 each.
+    try std.testing.expectEqual(op_before + 1 + dispatch_count, h.wal.?.op);
     try std.testing.expectEqual(dispatch_count, h.server.pending_index.len);
 }
 

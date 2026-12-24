@@ -25,6 +25,7 @@ const assert = std.debug.assert;
 const message = @import("project").message;
 const auth = @import("framework/auth.zig");
 const App = @import("app.zig");
+const state_machine = @import("state_machine.zig");
 const tiger_worker = @import("framework/worker.zig");
 const TestStateMachine = App.SM;
 const PRNG = @import("stdx").PRNG;
@@ -453,6 +454,36 @@ test "create order — success" {
     // Verify inventories were decremented.
     _ = test_execute(&sm, message.Message.init(.get_product, id_a, {}));
     _ = test_execute(&sm, message.Message.init(.get_product, id_b, {}));
+}
+
+test "create order — the most items an order holds keeps to the write limit" {
+    // Two writes per item and one for the order: `order_items_max` items
+    // is the most a handle's writes allow (`message.writes_max`).
+    // `test_execute` asserts no write was refused.
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+
+    var order = std.mem.zeroes(message.OrderRequest);
+    order.id = 0xeeee00000000000000000000000000ff;
+    order.items_len = message.order_items_max;
+    for (order.items[0..message.order_items_max], 1..) |*item, i| {
+        var product = make_test_product(@as(u128, 0xaaaa0000000000000000000000000100) + i, "Item", 100);
+        product.inventory = 10;
+        const created = test_execute(&sm, message.Message.init(.create_product, 0, product));
+        try std.testing.expectEqual(created.status, .ok);
+        item.* = .{ .product_id = product.id, .quantity = 1, .reserved = .{0} ** 12 };
+    }
+
+    const resp = test_execute(&sm, message.Message.init(.create_order, order.id, order));
+    try std.testing.expectEqual(resp.status, .ok);
+
+    // One item more is not an order: the request is invalid.
+    order.items_len = message.order_items_max + 1;
+    try std.testing.expect(!state_machine.input_valid(
+        message.Message.init(.create_order, order.id, order),
+    ));
 }
 
 test "create order — insufficient inventory rolls back all" {

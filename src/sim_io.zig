@@ -102,9 +102,15 @@ pub const SimIO = struct {
     /// key signed for these ids (by default a visitor and a user, both
     /// 1), these bytes as they are (a forged or old cookie), or none.
     cookie: RequestCookie,
-    /// When false, the kernel gives no process for a peer
-    /// (`peer_pid` is null), as for a peer in another pid namespace.
-    peer_pid_known: bool,
+    /// When false, the kernel gives no process group for a peer
+    /// (`peer_group` is null), as for a peer in another pid namespace.
+    peer_group_known: bool,
+    /// Where the group of a client's peer is read, at accept, when a
+    /// test runs processes of its own (`sim_os.zig`, through the
+    /// harness): the group, now, of the process that connected the
+    /// client, or null when no process has its pid. Without it, each
+    /// connection's peer has a group of its own (`client_peer_group`).
+    peer_groups: ?PeerGroups,
 
     /// Logical tick counter for completion scheduling.
     current_tick: u64,
@@ -116,6 +122,13 @@ pub const SimIO = struct {
         /// when current_tick >= ready_at. New submissions from callbacks
         /// get ready_at = current_tick + 1, preventing infinite cascade.
         ready_at: u64 = 0,
+    };
+
+    /// What `peer_groups` holds: a context and the function that reads
+    /// the group of the process on a client.
+    pub const PeerGroups = struct {
+        context: *anyopaque,
+        group_of_client: *const fn (context: *anyopaque, client_index: usize) ?std.posix.pid_t,
     };
 
     pub const SimClient = struct {
@@ -181,7 +194,8 @@ pub const SimIO = struct {
         sim.send_now_fault_probability = PRNG.Ratio.zero();
         sim.recv_whole = false;
         sim.cookie = .{ .signed = .{ .visitor = 1, .user = 1, .issued_ms = cookie_issued_ms } };
-        sim.peer_pid_known = true;
+        sim.peer_group_known = true;
+        sim.peer_groups = null;
         sim.current_tick = 0;
         for (&sim.pending) |*p| {
             p.* = .{ .completion = undefined, .active = false };
@@ -639,30 +653,36 @@ pub const SimIO = struct {
         return null;
     }
 
-    /// The process on the other end of an accepted client, as the
-    /// kernel would give it (`IO.peer_pid`): a pid of its own for each
-    /// connection the test makes, the same for a given seed and order
-    /// of connections, or null when `peer_pid_known` is false.
-    pub fn peer_pid(self: *SimIO, fd: fd_t) ?std.posix.pid_t {
+    /// The process group of the process on the other end of an
+    /// accepted client, as the kernel would give it (`IO.peer_group`):
+    /// read from `peer_groups` when a test runs processes of its own;
+    /// otherwise a group of its own for each connection the test makes,
+    /// the same for a given seed and order of connections; null when
+    /// `peer_group_known` is false.
+    pub fn peer_group(self: *SimIO, fd: fd_t) ?std.posix.pid_t {
         assert(fd > 0);
-        if (!self.peer_pid_known) return null;
+        if (!self.peer_group_known) return null;
         for (&self.clients, 0..) |*client, index| {
             if (client.fd != fd) continue;
             assert(client.accepted);
-            return self.client_peer_pid(index);
+            if (self.peer_groups) |groups| {
+                return groups.group_of_client(groups.context, index);
+            }
+            return self.client_peer_group(index);
         }
         unreachable; // Only an fd `try_accept` returned is asked about.
     }
 
-    /// What `peer_pid` gives for the client's present connection.
-    pub fn client_peer_pid(self: *const SimIO, client_index: usize) std.posix.pid_t {
+    /// What `peer_group` gives for the client's present connection, when
+    /// no test's processes say (`peer_groups`).
+    pub fn client_peer_group(self: *const SimIO, client_index: usize) std.posix.pid_t {
         assert(client_index < max_clients);
         assert(self.clients[client_index].fd > 0);
-        return peer_pid_base + self.clients[client_index].fd;
+        return peer_group_base + self.clients[client_index].fd;
     }
 
-    /// Far from every fd: a pid is not mistaken for an fd in a test.
-    const peer_pid_base: std.posix.pid_t = 40_000;
+    /// Far from every fd: a group is not mistaken for an fd in a test.
+    const peer_group_base: std.posix.pid_t = 40_000;
 
     pub fn recv(
         self: *SimIO,

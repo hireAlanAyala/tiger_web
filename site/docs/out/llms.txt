@@ -1,3 +1,0 @@
-# Kissly docs
-
-- [Kissly docs](kissly-docs.md): Why Kissly, Operations, Constraints, Any language, Replay, Speed, Promises, Don't fail, Testing, Workers, Crons, Limits, Dev tools, Credits, Determinism

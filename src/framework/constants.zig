@@ -703,6 +703,40 @@ comptime {
 /// and says what it bounds (the build names it).
 pub const in_flight_workers_max: u8 = protocol.in_flight_workers_max;
 
+/// The most dispatches held, beyond `in_flight_workers_max`: a
+/// dispatch whose failure operation was answered and refused, or lost
+/// twice, waits for new handler code or a restart
+/// (`PendingDispatch.held`, `docs/internal/lifecycles.md`). What it
+/// bounds: the pending index's places past the 16 (`pending_dispatches_max`),
+/// so that one worker's broken failure operation does not take the
+/// places every other worker needs. Why 16: as many as can be in flight,
+/// so that every dispatch in flight can be held and the next sixteen
+/// still dispatched. What going over gets: a held dispatch past these
+/// counts against `in_flight_workers_max`, and a request's or a cron's
+/// handle that dispatches is refused for room sooner. Released, the
+/// held count against it too, and such a handle is refused until
+/// enough resolve; the operations submitted for them never are, as
+/// each takes the place it resolves (`submitted_dispatches_max`). What
+/// it costs: a place each, about 8 KiB, 132 KiB static. Who checks:
+/// admission (`pending_has_room` in `server_workers.zig`).
+pub const held_max: u8 = 16;
+
+/// The places of the pending index: in flight and held. Recovery reads
+/// as many unresolved dispatches from the log.
+pub const pending_dispatches_max: u8 = in_flight_workers_max + held_max;
+
+/// How many times an operation submitted for a dispatch may be lost
+/// (its request process closed, the time limit passed, its CALL was not
+/// sent, the marker not written) before the loss is taken for its own
+/// doing. Why 2: one loss can be an accident of a process many
+/// operations share; a second for the same dispatch is not. What going
+/// over gets: a failure operation is held; a named operation ends its
+/// run `operation_failed`, its failure operation owed. What it costs:
+/// a failure operation that kills its process costs two process
+/// restarts per release. Who checks: `submitted_let_go` in
+/// `server_workers.zig`.
+pub const submitted_lost_max: u8 = 2;
+
 // These four are wire limits: `protocol.zig` holds them, and the
 // cross-language vectors carry them to the sidecar.
 
@@ -717,6 +751,11 @@ pub const worker_result_max: u16 = protocol.worker_result_max;
 
 /// Maximum worker dispatches per handler invocation.
 pub const dispatches_per_handle_max: u8 = protocol.dispatches_per_handle_max;
+
+/// The most workers an operation submitted for a dispatch dispatches
+/// (`protocol.zig` says why: it takes the place of the dispatch it
+/// resolves).
+pub const submitted_dispatches_max: u8 = protocol.submitted_dispatches_max;
 
 /// Maximum queries one worker may make.
 pub const worker_queries_max: u8 = protocol.worker_queries_max;
@@ -765,6 +804,10 @@ pub const worker_stop_grace_ticks: u32 = worker_stop_grace_ms / tick_ms;
 comptime {
     assert(in_flight_workers_max >= 1);
     assert(in_flight_workers_max <= 64); // bounded — static allocation
+    assert(held_max >= 1);
+    assert(held_max <= in_flight_workers_max);
+    assert(pending_dispatches_max == in_flight_workers_max + held_max);
+    assert(submitted_lost_max >= 1);
     assert(worker_processes_default >= 1);
     assert(worker_processes_default <= worker_processes_max);
     // A process runs one run, and a run holds a place: a process past

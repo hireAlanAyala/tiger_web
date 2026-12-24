@@ -10,6 +10,7 @@
 import { matchRoute } from "./routing.ts";
 import { writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
+import { cell_value_max } from "./protocol_generated.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
 import { phaseRun } from "./ambient.ts";
 import { assert, type DispatchOrder, type Random } from "./types.ts";
@@ -273,6 +274,27 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
   return pos + 1;
 }
 
+/**
+ * The bytes `writeParam` writes for `value`, exactly; -1 for text or a
+ * blob over `cell_value_max` (65535), which its u16 length cannot say.
+ * Text is its UTF-8 bytes as the writer encodes them (`writeText16`, a
+ * TextEncoder): a lone surrogate is U+FFFD, 3 bytes, as
+ * `Buffer.byteLength` counts it.
+ * Exact, not a bound: a bound of 3 bytes per UTF-16 unit refused long
+ * ASCII text that fits.
+ */
+export function paramSize(value: unknown): number {
+  switch (typeof value) {
+    case "number": case "bigint": case "boolean": return 1 + 8;
+    case "string": {
+      const bytes = Buffer.byteLength(value, "utf8");
+      return bytes > cell_value_max ? -1 : 1 + 2 + bytes;
+    }
+  }
+  if (value instanceof Uint8Array) return value.length > cell_value_max ? -1 : 1 + 2 + value.length;
+  return 1;
+}
+
 /** The message a handler's own `prefetch` would be given: what `route`
  *  returned, and the operation's time and who is asking. */
 export interface RoutedMessage {
@@ -321,9 +343,6 @@ export function expectedParams(
   queries: PrefetchQuerySpec[], msg: RoutedMessage, out: Uint8Array,
 ): number {
   const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  // A string parameter is at most 3 bytes per UTF-16 unit, plus its header.
-  const room = (value: unknown) => typeof value === "string" ? 3 + value.length * 3
-    : value instanceof Uint8Array ? 3 + value.length : 9;
   let pos = 0;
   // Each count is one byte, as the server writes it: a count it cannot
   // say is not what the server sent either.
@@ -336,8 +355,14 @@ export function expectedParams(
     out[pos] = query.params.length; pos += 1;
     for (const spec of query.params) {
       const value = paramValue(spec, msg);
-      if (pos + room(value) > out.length) return -1;
-      pos = writeParam(out, dv, pos, value);
+      const size = paramSize(value);
+      // Text or a blob longer than its u16 length can say is not what
+      // the server sent: its values are at most `cell_value_max`.
+      if (size < 0) return -1;
+      if (pos + size > out.length) return -1;
+      const end = writeParam(out, dv, pos, value);
+      assert(end === pos + size, "a parameter's size is the bytes written");
+      pos = end;
     }
   }
   return pos;

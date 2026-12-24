@@ -404,7 +404,17 @@ pub fn rerender_handle_answer(env: *Env, call: Call, stream: *StreamClient) void
     answer_head_write(&encoder);
     const list_at = encoder.len;
     assert(stream.last_len > 0);
-    if (prng.chance(PRNG.ratio(1, 3))) {
+    // The run's first page is the one sent last, and the next ones
+    // another until one is sent, so that a seed with few re-renders
+    // reaches both; then either.
+    const drawn = prng.chance(PRNG.ratio(1, 3));
+    const repeat = if (env.stats.rerenders_unchanged == 0)
+        true
+    else if (env.stats.rerenders_sent == 0)
+        false
+    else
+        drawn;
+    if (repeat) {
         encoder.bytes(stream.last[0..stream.last_len]);
     } else {
         list_write(prng, &encoder, prng.int_inclusive(u32, 1_500));
@@ -419,6 +429,7 @@ pub fn rerender_handle_answer(env: *Env, call: Call, stream: *StreamClient) void
         env.stats.rerenders_unchanged += 1;
         return;
     }
+    env.stats.rerenders_another += 1;
     stdx.copy_disjoint(.exact, u8, stream.pending[0..list.len], list);
     stream.pending_len = @intCast(list.len);
 }
@@ -895,7 +906,7 @@ pub fn pipeline_run(env: *Env) void {
     // The least room for dispatches seen while they run: crons and
     // submitted runs answered meanwhile take room, and completions give
     // it back.
-    var room = dispatch_room(env, 0);
+    var room = dispatch_room(env);
     var buf: [pipeline_max * 128]u8 = undefined;
     var stream = std.io.fixedBufferStream(&buf);
     const writer = stream.writer();
@@ -920,11 +931,11 @@ pub fn pipeline_run(env: *Env) void {
         tick(env);
         sidecar_ensure(env);
         worker_ensure(env);
-        room = @min(room, dispatch_room(env, 0));
+        room = @min(room, dispatch_room(env));
         calls_answer(env);
-        room = @min(room, dispatch_room(env, 0));
+        room = @min(room, dispatch_room(env));
         worker_answer_maybe(env);
-        room = @min(room, dispatch_room(env, 0));
+        room = @min(room, dispatch_room(env));
         streams_poll(env);
         while (read < pipeline.count) {
             const response = env.io.read_response(http_client) orelse break;

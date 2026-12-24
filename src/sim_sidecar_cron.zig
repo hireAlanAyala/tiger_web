@@ -142,7 +142,7 @@ test "cron: intervals missed while no sidecar is ready are not made up" {
     h.run_server_until(TestHarness.sidecar_disconnected);
     run_server_ticks(&h, 3 * second_interval_ticks);
 
-    h.sidecar.restart_as_new_process();
+    h.sidecar_restart_as_new_process(&h.sidecar);
     h.connect_sidecar_unsettled();
     h.run_until(TestHarness.crons_settled);
     // One run each, for six and three intervals missed.
@@ -440,7 +440,7 @@ fn backoff_check(h: *TestHarness, failure: Failure) !void {
             .handler, .write => {},
             .violation, .timeout => h.sidecar_replace_closed(),
             .closed => {
-                h.sidecar.restart_as_new_process();
+                h.sidecar_restart_as_new_process(&h.sidecar);
                 h.connect_sidecar();
             },
         }

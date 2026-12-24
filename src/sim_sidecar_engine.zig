@@ -832,7 +832,7 @@ test "engine stream: a replacement with no sidecar ready leaves the old one draw
     try replacement_send(&h, client_first + 1);
     try wait_closed(&h, client_first + 1);
     try std.testing.expectEqual(@as(u32, 1), h.server.live.open_count());
-    h.sidecar.restart_as_new_process();
+    h.sidecar_restart_as_new_process(&h.sidecar);
     h.connect_sidecar();
     try expect_old_drawing(&h, client_first);
 }

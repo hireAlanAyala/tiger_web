@@ -1478,3 +1478,76 @@ in development, not by the build. Bounds: 4 MiB a file, 16 MiB in
 all.
 
 Questions 1 to 3 were built at once (`build-sql-rules`).
+
+## The audit of the fixes, 2026-12-23: patch or primitive
+
+The owner, after two review rounds on each branch: "Make sure that
+for all the problems we found, we implement the most primitive
+fundamental fix that would make it impossible instead of just
+implementing a patch job." An audit of each branch's fixes followed.
+
+The build: the JavaScript side was fixed at the root (the generated
+file is parsed by node on every build). The markup side was still a
+hand model of the browser's tree builder, patched where a review had
+found a disagreement, and the audit built four more inputs that
+passed: CDATA inside svg, `<xmp>` inside `<select>`, a regular
+expression after `if (...)` that put the hand reader of TypeScript
+out of step (the project was then judged not to use the client: no
+copy, no error), and a text binding in a table that opens in another
+literal. The fixes, built on `client-build`: raw text must be safe
+under both of the tokenizer's readings wherever it sits, so the tree
+need not be modelled; the handler files are read by tree-sitter's
+TypeScript grammar, not a hand lexer; the fuzzer's oracle is a real
+HTML parser (parse5), not the code under test.
+
+The server: admitting a request in more than one place, and a parsed
+request held as loose fields, were what made the pipelining crash
+and the ignored `Connection: close` possible. Built on
+`client-server-answers`: a request is admitted once, at the
+boundary; one parsed request, one place that decides keep-alive.
+
+## The advisers' seventh round, 2026-12-23: three questions the audit left
+
+Asked of the same three (two simulated: the Zig founder's view,
+TigerBeetle's view from TIGER_STYLE; and the architecture chat).
+
+1. The signals script is read twice, by the build and by the engine,
+   with a copy of the engine's reader in the build to keep them in
+   step. All three: the build rewrites the script into its table
+   (`data-k-s="N"` and the first values as JSON), and the engine runs
+   `JSON.parse` and nothing else. Deleted with it: the engine's
+   reader, its copy in the build, the lookup of a script by its text.
+   TigerBeetle's view adds: the engine checks the number of values
+   against the table's count for N. Chosen.
+2. Which files hold a page, and whether a project "uses the client",
+   are guessed today (the handlers' directory; a switch set by what
+   the strings look like). Two of three: read the import closure of
+   the files that hold a render, drop the switch, one set of names
+   for checking and compiling. A string with `{{x}}` in the closure
+   that names no signal is a build error whose help is to move it to
+   a file no render imports. The chat disagreed: reachability does
+   not say which strings are markup; it would have the developer mark
+   them, `html(\`...\`)`. Chosen, the owner's to change: the import
+   closure. It adds nothing to learn, and the mark is a new piece of
+   syntax, which is the owner's to add. If the closure's refusals
+   turn out to hit ordinary strings, the mark is the next step.
+3. Markers are not authenticated: markup that reaches a page
+   unescaped can name a compiled handler. All three: no per-visitor
+   token now. It needs a protocol field, a secret and a rewrite of
+   every answer, for a hole that needs an escaping bug first, and it
+   does not stop an attacker changing the attributes a real handler
+   reads. Instead: the table records each marker's event and tag (and
+   each binding's kind) and the engine refuses a marker that does not
+   match; the build refuses a marker a developer wrote; operations
+   authorize every action whatever the browser sent (they do). The
+   remaining risk is written in the guide in step 6. Chosen.
+
+The simulated advisers corrected the brief: the build's copy of the
+engine's reader is run on every script and a disagreement refused,
+so it was not "kept in step by hand"; the engine finds a page's
+script by its names and whole text, so today every page carries the
+code as a key; and a signals script, like a marker, can be added by
+injected markup, so question 3's check covers it too.
+
+Questions 1 and 2 are built after the audit's round lands on
+`client-build`; question 3's check with them.

@@ -56,7 +56,11 @@ comptime {
     _ = @import("annotation_binding_test.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
+    _ = @import("reference.zig");
+    _ = @import("framework/limits.zig");
+    _ = @import("docs_check.zig");
     _ = @import("framework/supervisor.zig");
+    _ = @import("framework/admin.zig");
 
     // SQLite-backed modules.
     _ = @import("framework/storage.zig");
@@ -82,6 +86,7 @@ comptime {
     _ = @import("framework/multiversion.zig");
     _ = @import("framework/parse.zig");
     _ = @import("framework/pending_dispatch.zig");
+    _ = @import("framework/json_check.zig");
     _ = @import("framework/prefetch_params.zig");
     _ = @import("framework/query_string.zig");
     _ = @import("framework/queue.zig");
@@ -220,6 +225,9 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_sql_values.zig",
     "src/sim_sidecar_streams.zig",
     "src/sim_sidecar_workers.zig",
+    // The sidecar simulation's OS: its test runs with the simulation
+    // (`sim_sidecar.zig` imports it), whose project it is compiled with.
+    "src/sim_os.zig",
     "src/sim_io.zig",
     "src/sim_connection_streams.zig",
     // Benchmark files — compiled as separate binaries by build.zig.

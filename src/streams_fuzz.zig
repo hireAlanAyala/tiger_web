@@ -799,6 +799,10 @@ fn server_init(env: *Env, seed: u64) !void {
     env.server.wire_connections();
     try env.server.wire_sidecar_test(env.allocator);
     env.server.sidecar_bus.listen_fd = sidecar_listen_fd;
+    // The fuzzer is the server's owner: it tells the server of each
+    // sidecar process it starts (in `sidecar_connect`), and the server
+    // pairs no other, and asks its kill by its id.
+    Server.Processes.supervised_enable(&env.server);
     for (0..env.swarm.clients_count) |index| {
         env.io.connect_client(index + 1, http_listen_fd);
     }
@@ -879,8 +883,8 @@ fn answers_observe(env: *Env) void {
 
 /// Take the kills the server asked for, as main.zig does.
 fn kills_take(env: *Env) void {
-    const pid = env.server.sidecar_kill_take() orelse return;
-    assert(pid == env.io.client_peer_pid(sidecar_client));
+    const process = env.server.sidecar_kill_take() orelse return;
+    assert(process == env.process);
     assert(env.server.sidecar_kill_take() == null);
     env.stats.kills += 1;
     env.epoch += 1;
@@ -2124,6 +2128,15 @@ fn sidecar_connect(env: *Env) void {
         tick(env);
         if (env.io.clients[sidecar_client].accepted) break;
     } else @panic("streams fuzz: the sidecar's connection was not accepted");
+    // Started now, in the one place there is; the one before reaped.
+    if (env.server.supervised.places[0] != null) {
+        Server.Processes.supervised_reaped(&env.server, 0);
+    }
+    Server.Processes.supervised_started(&env.server, 0, .{
+        .id = env.process,
+        .role = .requests,
+        .group = env.io.client_peer_group(sidecar_client),
+    });
 
     var ready: [protocol.ready_frame_size]u8 = undefined;
     protocol.build_ready_frame(

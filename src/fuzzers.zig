@@ -35,6 +35,7 @@ pub const names = [_][]const u8{
     "failure_record",
     "call_text",
     "json_validate",
+    "json_check",
     "prefetch_params",
 };
 
@@ -45,4 +46,5 @@ pub const names_sidecar = [_][]const u8{
     "mutation_turn",
     "streams",
     "worker_lifecycle",
+    "supervisor",
 };

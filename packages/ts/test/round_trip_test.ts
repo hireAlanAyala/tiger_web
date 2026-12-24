@@ -126,7 +126,7 @@ let passed = 0;
   assert(buf[0] === CallTag.ready, "READY tag");
   const dv = new DataView(buf.buffer);
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
-  assert(protocol_version === 20, "protocol 20: the order of dispatch ends the operation's context");
+  assert(protocol_version === 22, "protocol 22: READY's process is the id the supervisor started it with");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
   assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
   // The fingerprint, big-endian, as protocol.zig's test builds it.

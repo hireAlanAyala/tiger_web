@@ -1043,22 +1043,6 @@ error[worker_failed_not_one_name]: a worker's `// failed` is not one operation's
   = help: write one name with its dot and nothing after it: `// failed .payment_failed`
 ```
 
-## `body_max_too_small`
-
-the project's body limit is smaller than a worker's failure operation is given.
-
-```
-error[body_max_too_small]: the project's body limit is smaller than a worker's failure operation is given
- --> src/orders.ts:1:4
-  |
-1 | // [worker] .charge_payment
-  |    ^^^^^^^^^^^^^^^^^^^^^^^^ a worker, and a body limit of 4096 (the default)
-  |
-  = in: [worker] .charge_payment
-  = why: a worker's failure operation is given the data the worker was dispatched with, its name and how it ended, as its `data`
-  = help: set `body_max = 4208` or more in `.tigerweb`
-```
-
 ## `cron_every_missing`
 
 a [cron] has no `// every`.

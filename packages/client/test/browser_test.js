@@ -1,9 +1,11 @@
 // The engine in a real browser: headless Chromium over the DevTools
-// protocol (chromium.js), the engine as the one file bundle.js makes from
-// the stand-in's table, against the stand-in server (stand_in/server.js).
-// No browser: the run fails, naming where it looked.
+// protocol (chromium.js), headless Firefox over WebDriver BiDi
+// (firefox.js) or WebKitGTK over its inspector's socket (webkit.js), the
+// engine as the one file bundle.js makes from the stand-in's table, against
+// the stand-in server (stand_in/server.js). The browser asked for is not
+// there: the run fails, naming where it looked.
 //
-//   node packages/client/test/browser_test.js [sections]
+//   node packages/client/test/browser_test.js [--browser=chromium|firefox|webkit] [sections]
 //
 // sections: a comma-separated subset of A to K; all when none is given.
 //   A  a live operation whose render is a whole document
@@ -24,9 +26,20 @@ import zlib from 'node:zlib'
 import { bundle } from '../bundle.js'
 import { standIn, hostile, policy } from './stand_in/server.js'
 import * as itemsPage from './stand_in/pages/items.js'
-import { launch } from './chromium.js'
+import * as chromium from './chromium.js'
+import * as firefox from './firefox.js'
+import * as webkit from './webkit.js'
 
-const sections = process.argv[2] === undefined ? null : new Set(process.argv[2].split(','))
+const launchers = { chromium, firefox, webkit }
+const given = process.argv.slice(2)
+const browserArgument = given.find((a) => a.startsWith('--browser='))
+const browserName = browserArgument === undefined ? 'chromium' : browserArgument.slice('--browser='.length)
+if (!Object.hasOwn(launchers, browserName)) {
+  console.log(`--browser=${browserName}: not one of ${Object.keys(launchers).join(', ')}`)
+  process.exit(2)
+}
+const sectionsArgument = given.find((a) => !a.startsWith('--'))
+const sections = sectionsArgument === undefined ? null : new Set(sectionsArgument.split(','))
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kissly-engine-'))
 const engineFile = path.join(scratch, 'kissly.js')
 fs.writeFileSync(engineFile, bundle(path.join(import.meta.dirname, 'stand_in', 'project.generated.js')))
@@ -34,8 +47,8 @@ const { server, control } = standIn(engineFile)
 const ctl = control.ctl
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const base = `http://127.0.0.1:${server.address().port}`
-const { browser, cdp, js, logs, close, on } = await launch()
-console.log(`browser: ${browser}`)
+const { name, browser, js, logs, close, navigate, back, type, preload, newPage, notRestored: bfcacheNotUsed } = await launchers[browserName].launch({ pages: 2 })
+console.log(`browser: ${name}, ${browser}`)
 
 const results = []
 let section = ''
@@ -59,15 +72,13 @@ async function untilServer(fn, what, ms = 8000) {
 }
 
 // Before any script of a page: the policy's violations, and pageshow.
-await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+await preload(`
   window.__violations = [];
   document.addEventListener('securitypolicyviolation', (e) => window.__violations.push({ directive: e.effectiveDirective, blocked: e.blockedURI, sample: e.sample }), true);
   window.__shows = [];
   addEventListener('pageshow', (e) => window.__shows.push(e.persisted));
   window.__promises = {};
-` })
-const bfcacheNotUsed = []
-on('Page.backForwardCacheNotUsed', (params) => bfcacheNotUsed.push(params.notRestoredExplanations.map((x) => x.reason)))
+`)
 
 const violations = []
 const consoleErrors = []
@@ -88,7 +99,7 @@ async function open(url) {
   if (current !== null) await harvest(current)
   current = section + ' ' + url
   await js('window.__old = true').catch(() => {})
-  await cdp('Page.navigate', { url: base + url })
+  await navigate(base + url)
   await until('!window.__old && document.readyState !== "loading" && (!document.querySelector("script[src^=\'/kissly-\']") || (window.kissly && kissly.ready))', `page ${url}`)
   if (streamRetryMs !== null) await js(`window.kissly ? (kissly.debug.options.streamRetryMs = ${streamRetryMs}) : null`)
 }
@@ -107,7 +118,26 @@ async function nextDecision(before) { await until(`${record}.decisions.length > 
 const reports = () => js(`${record}.reports.map((r) => r.kind + ': ' + (typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail)))`)
 const streamOpens = (op) => ctl.log.filter((l) => l.kind === 'stream-open' && (op === undefined || l.op === op)).length
 const runs = (s) => sections === null || sections.has(s)
-const networkError = /^log\.error: Failed to load resource: net::ERR_(INCOMPLETE_CHUNKED_ENCODING|CONTENT_LENGTH_MISMATCH|EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_CLOSED)$/
+// Where the browsers differ in something the design names
+// (docs/plans/client-travel.md, sections 5 and 6), measured:
+//   sends             how many times in all a request is sent when each
+//                     connection closes before any byte of a reply, a POST
+//                     too. Chromium sends it once more, and only when it went
+//                     out on a connection kept from an earlier request;
+//                     Firefox up to 10 times (network.http.request.max-attempts);
+//                     WebKitGTK never again.
+//   cachedWithStream  whether a page with a stream open goes into the
+//                     back/forward cache. Chromium takes it (the engine
+//                     closes the stream at pagehide); Firefox decides before
+//                     pagehide and does not take a page with a request open.
+const differs = {
+  chromium: { sends: 2, cachedWithStream: true },
+  firefox: { sends: 10, cachedWithStream: false },
+  webkit: { sends: 1, cachedWithStream: true },
+}[name]
+// How a browser's console says a response this run cut on purpose:
+// Chromium's words, then WebKitGTK's. Firefox says nothing.
+const networkError = /^log\.error: Failed to load resource: (net::ERR_(INCOMPLETE_CHUNKED_ENCODING|CONTENT_LENGTH_MISMATCH|EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_CLOSED)|Connection terminated unexpectedly)$/
 
 try {
   if (runs('A')) await sectionA()
@@ -147,9 +177,9 @@ async function sectionA() {
   check('the document\'s js item ran once', await js('window.__liveRuns'), [1])
   // What a person does to the page.
   await js(`document.getElementById('more').open = true; document.getElementById('more2').open = true; document.getElementById('scroller').scrollTop = 200`)
-  await js(`document.getElementById('memo').focus()`); await cdp('Input.insertText', { text: 'memo text' })
-  await js(`document.getElementById('draft').focus()`); await cdp('Input.insertText', { text: 'drafted' })
-  await js(`document.getElementById('plain').focus()`); await cdp('Input.insertText', { text: 'typed text' })
+  await js(`document.getElementById('memo').focus()`); await type('memo text')
+  await js(`document.getElementById('draft').focus()`); await type('drafted')
+  await js(`document.getElementById('plain').focus()`); await type('typed text')
   await js(`document.getElementById('plain').setSelectionRange(3, 5)`)
   const before = await decisions()
   control.commit(['board'], (db) => { db.board.version++; db.board.cards.push({ id: 'c2', text: 'Second card' }) })
@@ -169,6 +199,16 @@ async function sectionA() {
   const head = await js(`({ title: document.title, link: document.querySelector('link[rel=stylesheet]').getAttribute('href'), style: getComputedStyle(document.body).getPropertyValue('--style-version').trim(), headScripts: document.querySelectorAll('head script').length })`)
   check('a whole document sets the title and leaves the rest of <head> (the stylesheet stays the first document\'s)', head, { title: 'Board (2)', link: '/style-1.css', style: '1', headScripts: 1 })
   check('the engine\'s own failure place survives the whole-document event', await js(`document.querySelectorAll('#kissly-failure').length`), 1)
+  // A second tab of the same profile on the same address. Firefox holds a
+  // second request of an address until the first has ended, unless the
+  // request says cache 'no-store', as the engine's do.
+  const boards = () => control.streams().filter((s) => s.op === 'get_board').length
+  const tab = await newPage()
+  await tab.navigate(base + '/board')
+  await untilServer(() => boards() === 2, 'the second tab\'s stream', 5000).catch(() => {})
+  check('a second tab of the same live page has a stream of its own while the first\'s is open', boards(), 2)
+  await tab.navigate('about:blank')
+  await untilServer(() => boards() === 1, 'the second tab gone', 5000).catch(() => {})
 }
 
 async function sectionB() {
@@ -260,7 +300,11 @@ async function sectionC() {
   const rule2 = control.hold((i) => i.kind === 'first' && i.op === 'get_inventory')
   const filters = []
   for (const filter of ['a', 'an', 'ana']) filters.push(await start(`kissly.operation.get_inventory(null, { filter: '${filter}' })`))
-  await control.waitHeld((i) => i.kind === 'first' && i.op === 'get_inventory', 3)
+  // A request aborted before the browser sent it never reaches the server
+  // (Firefox, where a fetch leaves the page's process later than in
+  // Chromium): the last call's is the one that must be there.
+  await untilServer(() => ctl.log.some((l) => l.kind === 'stream-open' && l.url === '/inventory?filter=ana'), 'the last filter\'s stream')
+  await control.waitHeld((i) => i.kind === 'first' && i.op === 'get_inventory')
   control.unhold(rule2)
   for (const entry of control.held((i) => i.kind === 'first').reverse()) control.release(entry)
   const states = []
@@ -320,17 +364,28 @@ async function sectionE() {
   await idleConnection()
   control.hold((i) => i.op === 'search', { once: true, drop: true })
   n = await start(`kissly.operation.search(null, { q: 'ab' })`)
-  check('closed before any byte of a reply, once: Chromium sends the GET again by itself, and the engine sees an answer (section 6)', [await settle(n), calls('search') - c0], ['resolved', 2])
-  c0 = calls('board_add')
-  const cards0 = ctl.db.board.cards.length
+  if (differs.sends > 1) {
+    check('closed before any byte of a reply, once: the browser sends the GET again by itself, and the engine sees an answer (section 6)', [await settle(n), calls('search') - c0], ['resolved', 2])
+    c0 = calls('board_add')
+    const cards0 = ctl.db.board.cards.length
+    await idleConnection()
+    control.hold((i) => i.op === 'board_add', { once: true, drop: true })
+    n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
+    check('... a POST too: the write runs twice, which only the operation\'s own rows can tell (section 6)', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['resolved', 2, 2])
+  } else {
+    check('closed before any byte of a reply, once: this browser does not send the GET again: NoReply', [await settle(n), calls('search') - c0], ['rejected:NoReply:connection', 1])
+    c0 = calls('board_add')
+    const cards0 = ctl.db.board.cards.length
+    await idleConnection()
+    control.hold((i) => i.op === 'board_add', { once: true, drop: true })
+    n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
+    check('... nor a POST: the write ran once, and the page is not told whether it did', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['rejected:NoReply:connection', 1, 1])
+  }
+  c0 = calls('search')
   await idleConnection()
-  control.hold((i) => i.op === 'board_add', { once: true, drop: true })
-  n = await start(`kissly.operation.board_add(null, { text: 'once' })`)
-  check('... a POST too: the write runs twice, which only the operation\'s own rows can tell (section 6)', [await settle(n), calls('board_add') - c0, ctl.db.board.cards.length - cards0], ['resolved', 2, 2])
-  await idleConnection()
-  control.hold((i) => i.op === 'search', { times: 2, drop: true })
+  control.hold((i) => i.op === 'search', { times: differs.sends, drop: true })
   n = await start(`kissly.operation.search(null, { q: 'ab' })`)
-  check('closed before any byte twice (the browser\'s resend too): NoReply', await settle(n), 'rejected:NoReply:connection')
+  check(`closed before any byte ${differs.sends} times (every resend of this browser too): NoReply, after ${differs.sends} requests`, [await settle(n), calls('search') - c0], ['rejected:NoReply:connection', differs.sends])
   await js('kissly.debug.options.replyBeginMs = 300')
   control.hold((i) => i.op === 'search', { once: true, early: true })
   n = await start(`kissly.operation.search(null, { q: 'abc' })`)
@@ -518,20 +573,41 @@ async function sectionH() {
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
   const opened = streamOpens()
   await js('window.__mark = 1')
-  await cdp('Page.navigate', { url: base + '/own-failure' })
+  await navigate(base + '/own-failure')
   await until(`window.__mark === undefined && location.pathname === '/own-failure' && window.kissly && kissly.ready`, 'away')
   await sleep(300)
-  const history = await cdp('Page.getNavigationHistory')
   const reasons0 = bfcacheNotUsed.length
-  await cdp('Page.navigateToHistoryEntry', { entryId: history.entries[history.currentIndex - 1].id })
+  await back()
   await until(`location.pathname !== '/own-failure' && document.readyState === 'complete'`, 'back')
   await sleep(400)
   const restored = (await js('window.__mark === 1')) && (await js('window.__shows.at(-1)')) === true
-  check('a live page (its stream closed by the engine as it went) enters the back/forward cache and is restored', { restored, reasons: bfcacheNotUsed.slice(reasons0).flat() }, { restored: true, reasons: [] })
+  check(differs.cachedWithStream
+    ? 'a live page (its stream closed by the engine as it went) enters the back/forward cache and is restored'
+    : 'a live page with its stream open is not taken into this browser\'s back/forward cache (decided before pagehide): going back loads it again',
+  { restored, reasons: bfcacheNotUsed.slice(reasons0) }, { restored: differs.cachedWithStream, reasons: [] })
   await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the reopened stream')
   check('its stream was closed when it went in and opened again when it came back', [ctl.log.some((l) => l.kind === 'stream-close' && l.why === 'client'), streamOpens() - opened], [true, 1])
   await sleep(200)
   check('the reopened stream\'s first event repeats nothing', await js(`${record}.decisions.at(-1).reason`), 'the same sum as the last event of this stream')
+  // Between two openings no request is open: every browser caches the page,
+  // and the engine opens the stream when it comes back, not at the timer.
+  ctl.retryMs = 60000
+  await open('/board')
+  await untilServer(() => control.streams().some((s) => s.op === 'get_board'), 'the board stream')
+  await until(`${record}.decisions.length >= 1`, 'its first event')
+  ctl.retryMs = 100
+  control.kill()
+  await sleep(300)
+  const opened2 = streamOpens()
+  await js('window.__mark = 2')
+  await navigate(base + '/own-failure')
+  await until(`window.__mark === undefined && location.pathname === '/own-failure' && window.kissly && kissly.ready`, 'away')
+  await sleep(300)
+  await back()
+  await until(`location.pathname !== '/own-failure' && document.readyState === 'complete'`, 'back')
+  await untilServer(() => streamOpens() > opened2, 'the stream opened at the return')
+  check('a live page left between two openings of its stream is restored from the cache in every browser, and its stream opened when it comes back',
+    [await js('window.__mark === 2'), await js('window.__shows.at(-1)'), streamOpens() - opened2], [true, true, 1])
 }
 
 async function sectionJ() {
@@ -544,7 +620,7 @@ async function sectionJ() {
   check('20 calls applied', await js(`document.getElementById('grid').dataset.n`), '20')
   await open('/live-big')
   await untilServer(() => control.streams().some((s) => s.op === 'get_live_big'), 'the stream')
-  await js(`document.getElementById('typed').focus()`); await cdp('Input.insertText', { text: 'kept' })
+  await js(`document.getElementById('typed').focus()`); await type('kept')
   for (let k = 1; k <= 20; k++) {
     const b0 = await decisions()
     control.commit(['big'], (db) => { db.big.version++ })
@@ -567,7 +643,7 @@ async function sectionK() {
   check('the first fill: a textarea from its signal, a function of a signals script, a true-or-false attribute, an attribute of text and an expression', await page(),
     { body: 'first', left: '15', disabled: false, href: '/n/n1/view', message: '', sending: false })
   await js(`(() => { const box = document.getElementById('body'); box.focus(); box.setSelectionRange(box.value.length, box.value.length) })()`)
-  await cdp('Input.insertText', { text: ' draft' })
+  await type(' draft')
   check('typing assigns the signal in the handler and redraws what reads it at once', await page(),
     { body: 'first draft', left: '9', disabled: false, href: '/n/n1/view', message: '', sending: false })
   control.hold((i) => i.op === 'save_note', { once: true })
