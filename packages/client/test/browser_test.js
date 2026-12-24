@@ -335,6 +335,25 @@ async function sectionD() {
   check('the event applied: adjacent items each replaced their element; the textarea follows the copied swap', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-2', x2: '2-2', x3: 't2', x4: 'a2\nb\nc' })
   check('the event\'s js values arrive exact', await js(`[window.__edge[2] === ${JSON.stringify(hostile)}, window.__edge[3] === 'raw\\u2028and\\u2029']`), [true, true])
   check('the empty item has no element and is not reported', (await reports()).filter((r) => r.includes('skip')).length, 0)
+  // An answer is applied whole or not at all: its signals scripts are
+  // checked against the page's before any of its markup is in place.
+  await open('/items?shape=fragments&n=1')
+  const whole = async (shape) => {
+    const before = await decisions()
+    const m = await start(`kissly.operation.get_items(null, { shape: '${shape}', n: '7' })`)
+    const settled = await settle(m)
+    const decision = await nextDecision(before)
+    return [settled, decision.apply, decision.reason, await text('#a span'), await text('#c'), await js(`kissly.debug.value('d')`), await js(`document.querySelectorAll('script[data-k-s]').length`)]
+  }
+  const stays = (reason) => ['resolved', false, 'refused whole: ' + reason, 'A1', 'C1', 'after1', 1]
+  check('an answer that brings a signals script the page has: refused whole, nothing of it applied', await whole('script-twice'), stays('the signals script 1 is on this page twice'))
+  check('... a second declaration of a live signal\'s name', await whole('name-twice'), stays('the signal "d" is declared twice on this page'))
+  check('... a signals script the build never wrote', await whole('unknown'), stays('a signals script the build never wrote: data-k-s="99"'))
+  check('... a list of first values that is not as long as the table says', await whole('count'), stays('the signals script 5 takes 2 first values from the server'))
+  check('... a list that is not JSON (nothing but JSON.parse reads it)', await whole('not-json'), stays('the first values of the signals script 5 are not JSON'))
+  check('... a first value that is not a boolean, a number or a string', await whole('not-a-value'), stays('the first value of "body" is not a boolean, a finite number or a string'))
+  check('an answer whose later item replaces what its earlier item brought has the script once: applied', (await whole('replaced-in-answer')).slice(1), [true, 'applied', 'A1', '["n2","y"]inner7', 'replaced7', 2])
+  check('... and its signals have the values of the item that stayed', await js(`[kissly.debug.value('noteId'), kissly.debug.value('body')]`), ['n2', 'y'])
 }
 
 async function sectionE() {

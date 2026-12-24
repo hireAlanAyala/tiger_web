@@ -107,24 +107,24 @@ export const attrs = {
   12: {"n":"href","b":false,"p":["/n/",14,"/view"]},
 }
 export const scripts = {
-  "note,draft\n\n": function ($ks, $kf, operation) {
+  0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, operation) {
 
 return {  }
-},
-  "d\n": function ($ks, $kf, operation) {
+} },
+  1: { names: ["d"], first: ["before"], functions: [], make: function ($ks, $kf, operation) {
 return {  }
-},
-  "tick\n": function ($ks, $kf, operation) {
+} },
+  2: { names: ["tick"], first: [0], functions: [], make: function ($ks, $kf, operation) {
 return {  }
-},
-  "message,resultsFor,q\n\n": function ($ks, $kf, operation) {
+} },
+  3: { names: ["message", "resultsFor", "q"], first: ["", "", ""], functions: [], make: function ($ks, $kf, operation) {
 
 return {  }
-},
-  "seen\n": function ($ks, $kf, operation) {
+} },
+  4: { names: ["seen"], first: [""], functions: [], make: function ($ks, $kf, operation) {
 return {  }
-},
-  "noteId,body,message,sending\n\n    function left() { return 20 - body.length; }\n    async function save() {\n      sending = true;\n      try { await operation.save_note(null, { body }); }\n      finally { sending = false; }\n    }\n  ": function ($ks, $kf, operation) {
+} },
+  5: { names: ["noteId", "body", "message", "sending"], first: [null, null, "", false], functions: ["left", "save"], make: function ($ks, $kf, operation) {
     function left() { return 20 - $ks.body.length; }
     async function save() {
       $ks.sending = true;
@@ -132,5 +132,8 @@ return {  }
       finally { $ks.sending = false; }
     }
 return { left, save }
-},
+} },
+  6: { names: ["d"], first: ["other"], functions: [], make: function ($ks, $kf, operation) {
+return {  }
+} },
 }

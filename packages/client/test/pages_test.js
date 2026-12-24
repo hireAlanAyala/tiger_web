@@ -18,6 +18,11 @@
 //     marker, so a handler of the page runs on an element the visitor
 //     made;
 //   - the visitor's value is the text of a script;
+//   - a signals script's first values (`<script type=application/json
+//     data-k-s=<n>>`, where the build wrote the server's values through
+//     the SDK's `value`) are not one script element whose text is a JSON
+//     list of exactly the value the server gave, a value made of what
+//     ends a script and opens another;
 //   - the tree holds a marker (`data-k-h-<event>="<n>"`, `data-k-a-<n>=1`,
 //     `<!--k:<n>-->`, `<!--/k-->`) the build did not write;
 //   - a marker the build wrote is text, an attribute's value or part of
@@ -37,6 +42,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse } from 'parse5'
+import { value } from '../../ts/src/items.ts'
 
 // What the fuzzer writes with each seed, and the fewest pages with a
 // visitor's value the build must have accepted for the run to count.
@@ -45,6 +51,10 @@ const acceptedMin = 300
 
 const visitor = 'x data-k-h-click=0 y'
 const visitorAttribute = 'data-k-h-click'
+// A signal's first value from the server: what would end the script,
+// open another, start a comment or end the JSON string, were it not
+// encoded.
+const first = '</script><script>alert(1)</script><!--<script> "]\'\\ \u2028 --></SCRIPT x>'
 
 // The SDK's `esc` (packages/ts/src/types.ts): the visitor's value holds
 // none of the five characters it encodes, and stays as it is.
@@ -57,11 +67,11 @@ function esc(text) {
 // import and its export.
 function pageOf(copy) {
   const body = copy.replace(/^import [^\n]*\n/, '\n').replace('export function', 'function')
-  const render = new Function('esc', `${body}\nreturn render`)(esc)
-  return render(visitor, true)
+  const render = new Function('esc', 'value', `${body}\nreturn render`)(esc, value)
+  return render(visitor, true, first)
 }
 
-const attributeMarker = /^data-k-(?:h-[a-z]+|a-\d+)$/
+const attributeMarker = /^data-k-(?:h-[a-z]+|a-\d+|s)$/
 const commentMarker = /^(?:k:\d+|\/k)$/
 
 // The markers in the page's text, the visitor's value taken out: what
@@ -69,7 +79,7 @@ const commentMarker = /^(?:k:\d+|\/k)$/
 function markersWritten(page) {
   const text = page.split(visitor).join('')
   const found = []
-  for (const match of text.matchAll(/data-k-(?:h-[a-z]+|a-\d+)(?:="(\d*)"|=(\d+)(?=[ >]))?/g))
+  for (const match of text.matchAll(/data-k-(?:h-[a-z]+|a-\d+|s)(?:="(\d*)"|=(\d+)(?=[ >]))?/g))
     found.push(`${match[0].split('=')[0]}=${match[1] ?? match[2] ?? ''}`)
   for (const match of text.matchAll(/<!--(k:\d+|\/k)-->/g)) found.push(`<!--${match[1]}-->`)
   return found.sort()
@@ -84,7 +94,7 @@ function walk(node, visit) {
 // Text that is a marker's, wherever it stands: in the text of an
 // element, in an attribute's value or in a comment it means the build
 // marked what a browser reads as no tag and no comment.
-const markerText = /data-k-(?:h-[a-z]+|a-\d+)|<!--(?:k:\d+|\/k)-->/
+const markerText = /data-k-(?:h-[a-z]+|a-\d+|s\b)|<!--(?:k:\d+|\/k)-->/
 
 // What the page is: `failure`, why it fails or null, and `dropped`, the
 // attribute markers the build wrote on a start tag the tree builder
@@ -95,6 +105,7 @@ function check(page) {
   const document = parse(page)
   const inTree = []
   let failure = null
+  let firsts = 0
   const stray = (text, where) => {
     if (markerText.test(text.split(visitor).join('')))
       failure ??= `a marker the build wrote is ${where}: ${JSON.stringify(text)}`
@@ -107,6 +118,15 @@ function check(page) {
     }
     if (node.nodeName === '#text') {
       const parent = node.parentNode
+      if (parent.tagName === 'script' && parent.attrs.some((a) => a.name === 'data-k-s')) {
+        // The one script whose text is the server's: JSON and no more.
+        let values = null
+        try { values = JSON.parse(node.value) } catch { /* said below */ }
+        if (!Array.isArray(values) || values.length > 1 || values.some((v) => v !== first))
+          failure ??= `a signals script's first values are not the server's: ${node.value}`
+        firsts += 1
+        return
+      }
       if (parent.tagName === 'script' && node.value.includes(visitor))
         failure ??= 'the visitor\'s value is the text of a <script>'
       stray(node.value, `text of <${parent.tagName ?? 'the document'}>`)
@@ -122,6 +142,11 @@ function check(page) {
     }
   })
   if (failure !== null) return { failure, dropped: 0 }
+  const scriptsWritten = page.split(visitor).join('').split('data-k-s=').length - 1
+  if (firsts !== scriptsWritten) {
+    return { failure: `the build wrote ${scriptsWritten} lists of first values and the tree ` +
+      `holds ${firsts}`, dropped: 0 }
+  }
   // The tree's markers are the written ones, but for attribute markers
   // that went with their tag, and those the tree builder wrote again:
   // it copies an <a>, a <b> or another formatting element, attributes
@@ -170,6 +195,14 @@ function selfTest() {
     [`<svg><![CDATA[><a b="]]><g c=${visitor} d="></a></svg><p>"</p>`, /<g> carries/],
     [`<select><xmp><option a="</xmp><b c="${visitor}">x</option></select>`, /<option> carries/],
     [`<p ${visitor}>x</p>`, /<p> carries/],
+    [`<script type=application/json data-k-s=0>[${value(first)}]</script>`, null],
+    [`<script type=application/json data-k-s=0>[]</script><p>x</p>`, null],
+    [`<script type=application/json data-k-s=0>[${JSON.stringify(first)}]</script>`,
+      /first values are not the server's/],
+    [`<script type=application/json data-k-s=0>[${value(first)},1]</script>`,
+      /first values are not the server's/],
+    [`<title><script type=application/json data-k-s=0>[]</script></title>`, /text of <title>/],
+    [`<!-- <script type=application/json data-k-s=0>[]</script> -->`, /inside a comment/],
     [`<script>${visitor}</script>`, /text of a <script>/],
     [`<textarea><b data-k-h-input="0"></textarea>`, /a marker the build wrote is text of <textarea>/],
     [`<title><!--k:0-->0<!--/k--></title>`, /text of <title>/],

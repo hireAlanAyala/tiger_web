@@ -61,11 +61,6 @@ pub fn example_place(kind: Kind) ?Example {
             .source = page("<script type=\"Kissly\">sig n = 1;</script>"),
             .at = "Kissly",
         },
-        .client_script_markup_open => .{
-            .path = ts,
-            .source = script("sig n = 1;\nfunction more(a) { return n<a; }"),
-            .at = "<a",
-        },
         .client_script_comment_open => .{
             .path = ts,
             .source = page("<script type=\"application/json\"><!-- {\"a\": 1} --></script>"),
@@ -393,12 +388,6 @@ pub fn example_script(kind: Kind) ?Example {
             .source = script("sig a = 1, b = 2;"),
             .at = "sig a",
         },
-        .client_sig_without_semicolon => .{
-            .path = ts,
-            .source = script("sig n = 1\nfunction f() {}"),
-            .at = "sig n",
-            .name = "n",
-        },
         .client_sig_declared_twice => .{
             .path = ts,
             .source = script("sig n = 1; sig n = 2;"),
@@ -435,11 +424,6 @@ pub fn example_script(kind: Kind) ?Example {
             .at = "a;",
             .after = "b = ",
             .name = "a",
-        },
-        .client_sig_unreadable => .{
-            .path = ts,
-            .source = script("sig s = \"a\" ;"),
-            .at = "sig s",
         },
         .client_name_collides => .{
             .path = ts,

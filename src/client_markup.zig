@@ -33,7 +33,10 @@
 //! - Never entered, because what begins them is refused:
 //!   the script data escaped and double escaped states (all of them
 //!   begin with `<!--` in script data: `client_script_comment_open`,
-//!   for every script element); PLAINTEXT (`<plaintext>`:
+//!   for every script element a browser is sent. A signals script is
+//!   not sent: the build takes it out and writes in its place a script
+//!   whose text is `[`, `,`, `]` and what the SDK's `value` wrote,
+//!   which holds no `<`); PLAINTEXT (`<plaintext>`:
 //!   `client_plaintext`); the CDATA section states (`<![CDATA[`, as
 //!   every `<!` that opens neither a comment nor the doctype:
 //!   `client_markup_declaration`, which also refuses `<?`, a bogus
@@ -688,6 +691,12 @@ fn raw_contents_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.
     for (tokens.tags) |*tag| {
         if (tag.synthetic or tag.closing) continue;
         const content = tag.content orelse continue;
+        // A signals script is compiled and taken out of the page, its
+        // values left in an element the build writes
+        // (`client_build.zig`, `script_replace`), or the build fails
+        // (one that is not closed, not of the exact type, or in a
+        // tagged template): nothing of its text is read by a browser.
+        if (signals_script(literal, tokens, tag)) continue;
         const a = content.start;
         const b = if (content.end == none) @as(u32, @intCast(literal.text.len)) else content.end;
         if (std.mem.eql(u8, tag.name, "script")) {
@@ -703,37 +712,12 @@ fn raw_contents_check(pass: *Pass, index: u32, tokens: *const html.Tokens) Pass.
                 );
             }
         }
-        if (signals_script(literal, tokens, tag)) {
-            try script_markup_check(pass, literal, a, b);
-        }
         try raw_content_check(pass, index, .{
             .name = tag.name,
             .span = span_of(literal, tag.start, b),
             .a = a,
             .b = b,
         }, 0);
-    }
-}
-
-/// A signals script holds no `<` that a markup reading begins a tag, an
-/// end tag, a comment or a declaration with: its text is then the same
-/// text to the engine wherever the script stands, and after `<!--` a
-/// browser's tokenizer reads a script otherwise than this one does (the
-/// script data escaped states: a later `<script` makes the next
-/// `</script>` part of the text).
-fn script_markup_check(pass: *Pass, literal: *const Literal, a: u32, b: u32) Pass.Error!void {
-    const text = literal.text;
-    var at: usize = a;
-    while (std.mem.indexOfScalarPos(u8, text[0..b], at, '<')) |found| : (at = found + 1) {
-        if (found + 1 == b) break;
-        const next = text[found + 1];
-        const opens = std.ascii.isAlphabetic(next) or next == '/' or next == '!' or next == '?';
-        if (!opens) continue;
-        return pass.refuse(
-            .client_script_markup_open,
-            span_of(literal, found, found + 2),
-            "",
-        );
     }
 }
 

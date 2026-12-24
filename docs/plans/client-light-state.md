@@ -415,23 +415,44 @@ rewrite of source was thought ruled out by "every language"; it is
 not built. Markup that is in no literal of the project is shown and
 runs nothing.
 
-**The engine ties text to code in the browser.** At load, and in the
-one step when an answer arrives, it reads each signals script for its
-first values, listens on each `data-` handler with the compiled
-function of its text, and fills each marker with the compiled function
-of its text. A text the build never saw has no function: it does
-nothing, and in development the page says so. Only code the build read
-ever runs.
+**The engine ties markers to code in the browser.** At load, and in
+the one step when an answer arrives, it reads each signals script's
+element for the first values the server sent, listens on each `data-`
+handler with its compiled function, and fills each marker with its
+compiled function. A marker the build never wrote has no function: it
+does nothing, and in development the page says so. Only code the build
+read ever runs.
 
 **The policy.** The framework sends a strict content security policy
 on every page: no inline script, no code made at run time. Before the
 engine binds a handler, the browser itself refuses to run it.
 
-**The signals script is inert in the browser**, by a type the browser
-does not run (`<script type="kissly">`). Its `sig` declarations come
-first, each `sig name = <literal or the encoder's hole>;`, so the
-engine reads the first values with a few lines and no parser;
-functions follow, compiled by the build.
+**The signals script does not reach the browser.** The developer
+writes `<script type="kissly">`; its `sig` declarations come first,
+each `sig name = <literal or the encoder's hole>;`, and functions
+follow. The build takes all of it out of the page: the names, the
+literal first values and the compiled code go in the table under the
+script's number N, and the page keeps one inert element in its place,
+`<script type=application/json data-k-s=N>[...]</script>`, whose text
+is the JSON list of the first values the server sends, in the names'
+order (`[]` when every first value is a literal). The engine reads
+that list with `JSON.parse` and reads nothing else of a script: it has
+no reader of `sig`s, and the build has no copy of one. `value` writes
+each value with every `<` escaped, so no data ends the element or
+changes how a browser reads it (checked by another parser,
+`packages/client/test/pages_test.js`).
+
+The engine refuses a page, and refuses an answer whole before any of
+its markup is in place, when an element names no script of the table,
+a script is there twice, its list is not JSON, is longer than 256 KiB,
+has not as many values as the table says the server sends or holds
+anything but a boolean, a finite number or a string, or two scripts
+declare one signal or one function. An answer is applied whole or not
+at all. The build's side: each N is given once (`Project.put`,
+asserted when the table is written), the number of values a list
+holds is the table's (the count of `null`s in `first`), and the text
+the build writes between the server's values is `[`, `,` and `]`
+only.
 
 **What it asks of the developer's markup:** data through the encoder,
 in quoted attribute values; handlers quoted; a signals script before
@@ -509,11 +530,11 @@ In the build's format (`build_diagnostic.zig`).
 16. **A text `{{ }}` directly inside `table`, `tbody`, `thead`,
     `tfoot`, `tr`, `colgroup`, `select` or `head`**: a browser moves
     text out of them, and the marker with it. Help: put it in a cell.
-17. **In a signals script**: a `<` before a letter, `/`, `!` or `?`
-    (read as markup it begins a tag or a comment, and after `<!--` the
-    browser reads the script's text another way; help: a space after
-    the `<`), a `sig` whose number is not finite (`1e999`), a `return`
-    outside a function, a type that is not exactly `kissly`.
+17. **In a signals script**: a `sig` whose number is not finite
+    (`1e999`), a `return` outside a function, a type that is not
+    exactly `kissly`. Its code is never in the page, so `a<b`, a `<`
+    in a string and `<!--` are written as in any JavaScript; the
+    script ends at its first `</script>`.
 18. **`return false` in a handler that awaits** (above).
 19. **An import the build cannot follow to a file it reads.** The
     build reads the handler files and every file they import by a

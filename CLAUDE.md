@@ -424,7 +424,6 @@ the stand-in's.
 | `packages/client/src/engine.js` | The engine: signals and `{{ }}` from the build's markers and compiled functions (the table's shape at its top), handlers, `operation.<name>(id, data)` with `Kissly-Request` and `Kissly-Build`, NoReply, live streams (instances, reopening, the back/forward cache), the failure notice's place, and each answer applied in one step as `arrival.js` decides |
 | `packages/client/src/arrival.js` | The arrival rules as one pure function (`arrive`, with `opened` and `closed`): rule 1 (a replaced or closed instance's events ignored), rule 2 (what a stream drew, nothing else touches), rule 3 (an older read's answer ignored, by operation), rule 4, the order within an answer, the check of each top-level element, the sum-skip, another build |
 | `packages/client/src/wire.js` | Server-sent events (bounded by `eventSizeMax`), the `kissly` event's lines, the document's answer script |
-| `packages/client/src/signals_script.js` | Reads a signals script's `sig`s; `scriptKey`, shared with the build |
 | `packages/client/src/vendor/morph.js` | Datastar 1.0.5's morph, copied (licence: `LICENSE.txt` beside it) |
 | `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
 | `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |

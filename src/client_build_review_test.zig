@@ -480,11 +480,6 @@ test "review 7: `value(...)` in an attribute, and anything in srcdoc" {
 
 test "review 9: what a signals script may not hold or be" {
     try refused(
-        page("<script type=\"kissly\">sig a = \"<!--<script>\";</script>"),
-        .client_script_comment_open,
-        "<!--",
-    );
-    try refused(
         page("<script type=\"kissly\">sig big = 1e999;</script>"),
         .client_sig_not_finite,
         "1e999",
@@ -509,25 +504,22 @@ test "review 9: what a signals script may not hold or be" {
         .client_script_type_not_exact,
         "KISSLY",
     );
-    // A `<` that a markup reading (a script inside svg) begins a tag
-    // with: the engine would read another text than the build compiled.
-    try refused(
-        page("<script type=\"kissly\">sig n = 0;\nfunction f(a) { return n<a; }</script>"),
-        .client_script_markup_open,
-        "<a",
-    );
-    try refused(
-        page("<script type=\"kissly\">sig n = 0;\nconst t = \"</b>\";</script>"),
-        .client_script_markup_open,
-        "</b",
-    );
-    // A `return` in a function of the script, a `<` before a space or a
-    // digit, and a script wherever it stands (in svg the engine reads
-    // the same text, since no reading makes a tag of any of it).
+    // A `return` in a function of the script, and a `<` before
+    // anything: the script's text is compiled into the client file and
+    // taken out of the page, so no browser reads it as markup, wherever
+    // the script stands.
     const fine = try built(page("<svg><foreignObject><script type=\"kissly\">sig k = 0;\n" ++
-        "function f(a) { return k < a || k <1 || a <= k; }</script></foreignObject>" ++
-        "<script type=\"kissly\">sig j = 0;</script></svg>"));
-    build_done(fine);
+        "function f(a) { return k<a || k <1 || a <= k; }\nconst t = \"</b><!--\";" ++
+        "</script></foreignObject><script type=\"kissly\">sig j = \"<!--<script>\";" ++
+        "</script></svg>"));
+    defer build_done(fine);
+
+    const copy = fine.output.copies[0];
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, copy, "<script type=" ++
+        "application/json data-k-s="));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, copy, ">[]</script>"));
+    try testing.expect(std.mem.indexOf(u8, copy, "k<a") == null);
+    try testing.expect(std.mem.indexOf(u8, copy, "<!--<script>") == null);
 }
 
 // ---------------------------------------------------------------------

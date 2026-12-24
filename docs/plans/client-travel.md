@@ -106,16 +106,23 @@ handlers that run are the rewritten copy:
 
 - A literal is markup when it holds a tag, a comment or a doctype,
   or sits in a hole of one that does, and is not one the build
-  already knows as SQL. A project is the client's when a literal that
-  is markup holds a signals script or a handler attribute; `{{` alone
-  does not make it one, and a string with no tag is never read for
-  either. In a project that is the client's, a `{{ }}` that reads no
-  signal of it is refused (a mail's merge tag is written
-  `&#123;&#123;`).
+  already knows as SQL. Every page is read the same way: there is no
+  kind of project that "uses the client". The pages are the files a
+  render reaches by its imports (`src/client_closure.zig`); in one, a
+  `{{ }}` that reads no signal or function of its own file is refused
+  (a mail's merge tag in a page is written `&#123;&#123;`; a mail
+  template no render imports is not a page). The engine's tag is
+  written, and an inline script refused, when the table holds a
+  piece.
 - The copy is written from the bytes the build read, beside the one
   that runs, and changes places with it only after the project's
   codegen succeeded: a build that stops leaves the copy and the
   client file that ran, which agree.
+- A signals script becomes `<script type=application/json
+  data-k-s=N>[...]</script>`: the first values the server sends, as a
+  JSON list; its names, literal first values and code are the table's
+  (client-light-state.md, "The signals script does not reach the
+  browser").
 - The markers: `{{x}}` in text becomes `<!--k:N-->first value<!--/k-->`,
   on an attribute `data-k-a-N=1` (the value is read by nobody: it ends
   the name, so that nothing after it in the tag is taken for its

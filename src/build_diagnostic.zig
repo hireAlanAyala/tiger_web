@@ -719,7 +719,6 @@ pub const Kind = enum(u8) {
     client_value_outside_sig,
     client_srcdoc,
     client_script_type_not_exact,
-    client_script_markup_open,
     client_script_comment_open,
     client_import_leaves_project,
     client_import_alias,
@@ -754,7 +753,6 @@ pub const Kind = enum(u8) {
     // A signals script.
     client_sig_not_first,
     client_sig_not_one_name,
-    client_sig_without_semicolon,
     client_sig_declared_twice,
     client_sig_without_value,
     client_sig_encoder_required,
@@ -763,7 +761,6 @@ pub const Kind = enum(u8) {
     client_sig_not_finite,
     client_script_return,
     client_sig_reads_signal,
-    client_sig_unreadable,
     client_name_collides,
     client_script_name_not_function,
     client_signal_redeclared,

@@ -11,7 +11,10 @@
 //   <!--k:<id>-->text<!--/k-->       a `{{ }}` in text
 //   data-k-a-<id>=1                  an attribute with `{{ }}` in its value
 //                                    (the 1 is not read: it ends the name)
-//   <script type="kissly">           a signals script, its `sig`s first
+//   <script type=application/json data-k-s=<id>>[...]</script>
+//                                    where a signals script was written:
+//                                    the first values the server sends,
+//                                    in the names' order, as a JSON list
 // The build's table (`project.generated.js`, made in the single file
 // beside this one by bundle.js) gives:
 //   development  true in development: reports, and the record tests read
@@ -20,11 +23,13 @@
 //   texts        id -> function ($ks, $kf), `this` the element
 //   attrs        id -> { n: the attribute's name (`_content`: the
 //                element's text), p: its parts, text and the ids of texts }
-//   scripts      scriptKey -> function ($ks, $kf, operation) -> its functions
+//   scripts      id -> { names: the script's signals, first: each one's
+//                first value (null: the page's list brings it),
+//                functions: its functions' names, make:
+//                function ($ks, $kf, operation) -> its functions }
 //   codes        a js item's code -> function (values)
 // $ks is the page's signals by name, $kf the signals scripts' functions.
 import { morph } from './vendor/morph.js'
-import { readSignals, scriptKey } from './signals_script.js'
 import { EventReader, WireError, answerRead, answerScriptRead } from './wire.js'
 import * as arrival from './arrival.js'
 import { development, routes, handlers, texts, attrs, scripts, codes } from './project.generated.js'
@@ -52,6 +57,11 @@ const handlerPrefix = 'data-k-h-'
 const attributePrefix = 'data-k-a-'
 const markerId = /^\s*(\d{1,9})\s*$/
 const attributeMarker = /^data-k-a-(\d{1,9})$/
+const scriptAttribute = 'data-k-s'
+// The list of first values one signals script's element holds, in UTF-16
+// units. An answer is at most the server's large response (128 KiB), so a
+// longer list is not the build's page: refused before it is parsed.
+const scriptValuesMax = 256 * 1024
 // A whole document, as the SDK says (packages/ts/src/items.ts).
 const documentStart = /^\s*<(?:!doctype|html)/i
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
@@ -110,7 +120,7 @@ function failed(what, error) {
 
 const store = new Map() // name -> { value }
 let functions = Object.create(null)
-let instances = new Map() // scriptKey -> { functions }
+let instances = new Map() // a script's id -> { functions }
 let ready = false
 let inStep = false
 let redrawing = false
@@ -145,57 +155,118 @@ const signalsByName = new Proxy(Object.create(null), {
 })
 const functionsByName = new Proxy(Object.create(null), { get: (_, name) => functions[name] })
 
-// Every signals script on the page, read: its first values and its key.
-// A script the build never compiled declares nothing.
-function declarations() {
+// The signals scripts' elements under `root` (a document, an element or a
+// fragment), `root` itself included.
+function scriptElements(root) {
+  const found = [...root.querySelectorAll(`script[${scriptAttribute}]`)]
+  if (root.nodeType === Node.ELEMENT_NODE && root.matches(`script[${scriptAttribute}]`))
+    found.unshift(root)
+  return found.filter((script) => script.namespaceURI === htmlNamespace)
+}
+
+// What the signals scripts' elements declare: each signal's first value,
+// and the scripts' ids. The engine parses JSON and nothing else: the names
+// and the code are the table's. Refused whole (a PageError) when an element
+// names no script of the table, a script is there twice, its list is not
+// the list the table says (a JSON list of as many values as the script has
+// from the server, each a boolean, a finite number or a string), or two
+// scripts declare one signal or one function.
+function declarations(elements) {
   const values = new Map()
-  const keys = []
-  for (const script of document.querySelectorAll('script[type="kissly" i]')) {
-    if (script.namespaceURI !== htmlNamespace) continue
-    const { sigs, code } = readSignals(script.textContent)
-    const key = scriptKey(sigs.map(([name]) => name), code)
-    if (!has(scripts, key)) {
-      report('a signals script the build never saw (nothing runs)',
-        script.textContent.slice(0, 80)); continue
+  const ids = []
+  const functionsSeen = new Set()
+  for (const script of elements) {
+    const id = markerId.exec(script.getAttribute(scriptAttribute))
+    if (id === null || !has(scripts, id[1])) throw new PageError(
+      `a signals script the build never wrote: ${scriptAttribute}="${script.getAttribute(scriptAttribute)}"`)
+    if (ids.includes(id[1])) throw new PageError(
+      `the signals script ${id[1]} is on this page twice`)
+    const { names, first, functions: declared } = scripts[id[1]]
+    const text = script.textContent
+    if (text.length > scriptValuesMax) throw new PageError(
+      `the first values of the signals script ${id[1]} are longer than ${scriptValuesMax}`)
+    let sent
+    try { sent = JSON.parse(text) } catch {
+      throw new PageError(`the first values of the signals script ${id[1]} are not JSON`)
     }
-    for (const [name, text] of sigs) {
+    const expected = first.filter((value) => value === null).length
+    if (!Array.isArray(sent) || sent.length !== expected) throw new PageError(
+      `the signals script ${id[1]} takes ${expected} first values from the server`)
+    let next = 0
+    names.forEach((name, index) => {
       if (values.has(name))
         throw new PageError(`the signal "${name}" is declared twice on this page`)
-      let value
-      try { value = JSON.parse(text) } catch {
-        throw new PageError(`the first value of "${name}" is not JSON: ${text}`)
-      }
+      const value = first[index] === null ? sent[next++] : first[index]
       if (!primitive(value)) throw new PageError(
         `the first value of "${name}" is not a boolean, a finite number or a string`)
       values.set(name, value)
+    })
+    for (const name of declared) {
+      if (functionsSeen.has(name)) throw new PageError(
+        `the function "${name}" is declared by two signals scripts on this page`)
+      functionsSeen.add(name)
     }
-    keys.push(key)
+    ids.push(id[1])
   }
-  return { values, keys }
+  return { values, ids }
 }
 
-// A signal not yet live is made with its `sig` value; a live one keeps its
+// A signal not yet live is made with its first value; a live one keeps its
 // value; one no script declares any more ends (client-light-state.md,
 // "When an answer arrives", 7). A script's functions are made once while it
 // is on the page.
 function declarationsApply() {
-  const { values, keys } = declarations()
+  const { values, ids } = declarations(scriptElements(document))
   for (const [name, value] of values) if (!store.has(name)) store.set(name, { value })
   for (const name of [...store.keys()]) if (!values.has(name)) store.delete(name)
   const next = new Map()
   const nextFunctions = Object.create(null)
-  for (const key of keys) {
-    const instance = instances.get(key) ??
-      { functions: scripts[key](signalsByName, functionsByName, operation) }
-    next.set(key, instance)
-    for (const [name, fn] of Object.entries(instance.functions)) {
-      if (name in nextFunctions) throw new PageError(
-        `the function "${name}" is declared by two signals scripts on this page`)
-      nextFunctions[name] = fn
-    }
+  for (const id of ids) {
+    const instance = instances.get(id) ??
+      { functions: scripts[id].make(signalsByName, functionsByName, operation) }
+    next.set(id, instance)
+    Object.assign(nextFunctions, instance.functions)
   }
   instances = next
   functions = nextFunctions
+}
+
+// What the page's signals scripts will be once an answer's markup is in
+// place, checked before any of it is: the elements the page keeps (those
+// outside what the answer replaces) and the ones the answer brings. An
+// answer whose scripts cannot stand together (a script twice, a signal or
+// a function declared twice, a list that is not the table's) is refused
+// whole, and the page stays as it was. Returns why, or null.
+function declarationsRefusal(parsed, steps) {
+  const replaced = []
+  const brought = []
+  for (const step of steps) {
+    if (step.action !== 'apply') continue
+    const markup = parsed[step.item]
+    if (markup.document !== null) {
+      replaced.push(document.body); brought.push(markup.document.body); continue
+    }
+    const top = markup.tops[step.target]
+    // The element it replaces: the page's, or one an earlier item of this
+    // answer brings.
+    let old = document.getElementById(top.id)
+    for (const root of brought) {
+      if (old !== null) break
+      old = root.id === top.id ? root :
+        [...root.querySelectorAll('[id]')].find((element) => element.id === top.id) ?? null
+    }
+    if (old !== null) replaced.push(old)
+    brought.push(top)
+  }
+  const stay = [...scriptElements(document), ...brought.flatMap((root) => scriptElements(root))]
+    .filter((script) => !replaced.some((element) => element.contains(script)))
+  try {
+    declarations(stay)
+  } catch (error) {
+    if (error instanceof PageError) return error.message
+    throw error
+  }
+  return null
 }
 
 // --- handlers --------------------------------------------------------------
@@ -620,8 +691,13 @@ function receive(answer, via, call, stream) {
   const started = performance.now()
   const { parsed, facts } = factsOf(answer, call, stream)
   const result = arrival.arrive(state, facts)
-  state = result.state
-  const decision = result.decision
+  let decision = result.decision
+  // An answer is applied whole or not at all: one whose signals scripts
+  // cannot stand with the page's is refused before any of it is in place,
+  // and the page and what it knows of its streams stay as they were.
+  const refusal = decision.apply ? declarationsRefusal(parsed, decision.steps) : null
+  if (refusal === null) state = result.state
+  else decision = { ...decision, apply: false, reason: `refused whole: ${refusal}`, steps: [] }
   remember(record.decisions, {
     via, op: call === null ? null : call.op, order: call === null ? null : call.order,
     key: stream === null ? null : stream.key, sum: answer.sum, apply: decision.apply,

@@ -18,11 +18,7 @@ export function render(ctx) {
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Shop</title></head>
 <body>
-<script type="kissly">
-  sig message = "";
-  sig resultsFor = "";
-  sig q = "";
-</script>
+<script type=application/json data-k-s=3>[]</script>
 <section id="shop-main" class="v1">
   <h2 id="shop-h">Shop</h2>
   ${inventoryMarkup(ctx.prefetched.inventory, '', 'page')}

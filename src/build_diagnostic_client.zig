@@ -185,8 +185,8 @@ pub const texts_place = .{
     .client_script_type_encoded = error_text(
         "a character reference in a script's type",
         "encoded",
-        "the browser decodes it (`&#107;issly` is `kissly`) and the engine would take " ++
-            "the script for a signals script the build never read",
+        "the browser decodes it (`&#107;issly` is `kissly`); the build takes a signals " ++
+            "script by its type as written, and would leave this one in the page unread",
         "write the type as plain text",
     ),
     .client_answer_script = error_text(
@@ -229,8 +229,8 @@ pub const texts_place = .{
         "a signals script is not closed in its literal",
         "ends before `</script>`",
         "the build compiles a signals script from one literal; the rest is glued on " ++
-            "with `+` or comes from another function, so the engine would find code the " ++
-            "build never read",
+            "with `+` or comes from another function, so the build cannot take the script " ++
+            "out of the page",
         "open and close the script in one string or template literal; glue the page " ++
             "around it, not through it",
     ),
@@ -253,19 +253,10 @@ pub const texts_place = .{
     .client_script_type_not_exact = error_text(
         "a signals script whose type is not exactly `kissly`",
         "not `type=\"kissly\"`",
-        "the engine finds a signals script by its type as written, lower case and " ++
-            "without spaces; this one it would not find, and its signals would not exist",
+        "the build takes a signals script by its type as written, lower case and " ++
+            "without spaces; this one it would leave in the page, and its signals would " ++
+            "not exist",
         "write `<script type=\"kissly\">`",
-    ),
-    .client_script_markup_open = error_text(
-        "a `<` that begins a tag or a comment in a signals script",
-        "read as markup where a script is not text",
-        "a browser reads a script's content as markup inside <svg> and <math>, and " ++
-            "after `<!--` it takes a later `<script` for part of the script's text: the " ++
-            "engine would find another script than the build compiled. A `<` before a " ++
-            "letter, `/`, `!` or `?` is where the two readings part",
-        "put a space after the `<` (`a < b`); in a string, write the `<` apart " ++
-            "(`\"<\" + \"b\"`), or take the text from the server (`sig t = ${value(t)};`)",
     ),
     .client_script_comment_open = error_text(
         "`<!--` inside a script",
@@ -519,8 +510,8 @@ pub const texts_scripts = .{
     .client_sig_not_first = error_text(
         "a `sig` after the script's code, or inside it",
         "not in the first values",
-        "the engine reads a script's first values with a few lines and no parser, so " ++
-            "every `sig` comes first, at the top level, with only space between them",
+        "a script declares its signals, then its code: the build takes the `sig`s out " ++
+            "of the page and every signal has its first value before any of the code runs",
         "move the `sig` to the top of the script; use `let` for a function's own variable",
     ),
     .client_sig_not_one_name = error_text(
@@ -528,12 +519,6 @@ pub const texts_scripts = .{
         "one name, one value",
         "a signal is a name and a primitive value",
         "write one `sig name = value;` per signal",
-    ),
-    .client_sig_without_semicolon = error_text(
-        "a `sig` does not end with `;`",
-        "`{name}` has no `;`",
-        "the engine finds the end of a first value at its `;`",
-        "write `sig {name} = value;`",
     ),
     .client_sig_declared_twice = error_text(
         "a signal is declared twice in one script",
@@ -550,9 +535,9 @@ pub const texts_scripts = .{
     .client_sig_encoder_required = error_text(
         "a signal's first value is a server value not written by the encoder",
         "`{name}` is not `value(...)`",
-        "the engine reads a first value as JSON; only `value()` writes the server's value " ++
-            "as JSON a script can hold (a `</script>`, a quote or a line break in the " ++
-            "data would end the script, end the string or run as code)",
+        "the server's first values travel in the page as a JSON list; only `value()` " ++
+            "writes a value as JSON a script element can hold (a `</script>` or a quote " ++
+            "in the data would end the element or the string)",
         "write `sig {name} = ${value(...)};`",
     ),
     .client_sig_not_a_value = error_text(
@@ -566,8 +551,9 @@ pub const texts_scripts = .{
     .client_sig_not_json = error_text(
         "a signal's first value is not written as JSON",
         "`{name}` is not JSON",
-        "the engine reads first values with `JSON.parse`: single quotes, a leading `.`, " ++
-            "`+`, `_` separators, hex and JavaScript's own escapes are not JSON",
+        "a first value is data, written one way whether it is a literal or the " ++
+            "server's: single quotes, a leading `.`, `+`, `_` separators, hex and " ++
+            "JavaScript's own escapes are not JSON",
         "write the first value of `{name}` as JSON: `\"text\"`, `12`, `true`",
     ),
     .client_sig_not_finite = error_text(
@@ -591,14 +577,6 @@ pub const texts_scripts = .{
         "a `sig` is a value, set once: not a formula, and not a copy taken once in silence",
         "show the formula with `{{...}}`, or write a function and show `{{f()}}`; " ++
             "`{name}` itself is shown with `{{{name}}}`",
-    ),
-    .client_sig_unreadable = error_text(
-        "the engine would read these first values otherwise",
-        "read otherwise by the engine",
-        "the engine reads each `sig name = <JSON>;` with a few lines and no parser: a " ++
-            "value spread over lines, or space before its `;` after a string, is read " ++
-            "otherwise than the build read it",
-        "write each `sig` on one line, its `;` right after its value",
     ),
     .client_name_collides = error_text(
         "a name is a signal and a script's top-level name in one file",

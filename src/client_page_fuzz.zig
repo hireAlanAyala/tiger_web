@@ -58,11 +58,12 @@ pub const pages_variable = "TIGER_CLIENT_PAGES";
 /// The fragments of a page that follows no recipe, at most.
 const fragments_max = 12;
 
-/// The page's first literal, alone in its statement: what makes the
-/// project one that writes the client, whatever the rest of the page
-/// is. Its handler is no `click`: the test takes any `data-k-h-click`
-/// for the visitor's.
-const client_literal = "`<script type=\"kissly\">sig n = 0;</script>" ++
+/// The page's first literal, alone in its statement: a signals script
+/// whose second signal's first value is the server's (`w`, which the
+/// test makes as hostile to a script as it can), whatever the rest of
+/// the page is. Its handler is no `click`: the test takes any
+/// `data-k-h-click` for the visitor's.
+const client_literal = "`<script type=\"kissly\">sig n = 0; sig first = ${value(w)};</script>" ++
     "<button oninput=\"n++\">{{n}}</button>`";
 
 const names = [_][]const u8{
@@ -479,8 +480,8 @@ const Writer = struct {
 fn file_write(arena: std.mem.Allocator, prng: *PRNG, pieces: []const Piece) !File {
     var writer: Writer = .{ .arena = arena, .prng = prng };
     const out = &writer.out;
-    try out.appendSlice(arena, "import { esc } from \"tigerweb-node\";\n" ++
-        "export function render(v, c) {\n  const s = " ++ client_literal ++ ";\n");
+    try out.appendSlice(arena, "import { esc, value } from \"tigerweb-node\";\n" ++
+        "export function render(v, c, w) {\n  const s = " ++ client_literal ++ ";\n");
     var literals: u32 = 0;
     var index: usize = 0;
     while (index < pieces.len) {

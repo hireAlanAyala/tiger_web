@@ -312,6 +312,7 @@ const Project = struct {
     codes: std.StringArrayHashMapUnmanaged(Code) = .{},
     handler_next: u32 = 0,
     text_next: u32 = 0,
+    script_next: u32 = 0,
     attribute_next: u32 = 0,
     /// The signals the browser's code assigns, in any file.
     assigned: std.StringHashMapUnmanaged(void) = .{},
@@ -455,6 +456,12 @@ const ScriptRead = struct {
     /// which says more.
     not_values: []const Sig,
     names: []const []const u8,
+    /// One per name: the first value as JSON when the script writes it
+    /// (`sig n = 1;`), null when the server sends it
+    /// (`sig n = ${value(n)};`).
+    firsts: []const ?[]const u8,
+    /// The holes of the values the server sends, in the names' order.
+    sent: []const literals_reader.Hole,
     functions: []const []const u8,
     key: []const u8,
 };
@@ -516,9 +523,18 @@ const FileBuild = struct {
         b: usize,
         text: []const u8,
     ) !u32 {
+        return file.replace_offsets(literal, literal.offset_of(a), literal.offset_of(b), text);
+    }
+
+    /// The same, from `start` to `end` in the file.
+    fn replace_offsets(
+        file: *FileBuild,
+        literal: *const Literal,
+        start: u32,
+        end: u32,
+        text: []const u8,
+    ) !u32 {
         assert(rewrite_safe(text));
-        const start = literal.offset_of(a);
-        const end = literal.offset_of(b);
         assert(start <= end);
         const lines: u32 = @intCast(std.mem.count(u8, file.content[start..end], "\n"));
         var padded: std.ArrayListUnmanaged(u8) = .{};
@@ -670,6 +686,8 @@ const FileBuild = struct {
         var sigs: std.ArrayListUnmanaged(Sig) = .{};
         var not_values: std.ArrayListUnmanaged(Sig) = .{};
         var names: std.ArrayListUnmanaged([]const u8) = .{};
+        var firsts: std.ArrayListUnmanaged(?[]const u8) = .{};
+        var sent: std.ArrayListUnmanaged(literals_reader.Hole) = .{};
         var previous: u32 = 0;
         var code_start: u32 = 0;
         for (tree.children_of(tree.root)) |statement| {
@@ -691,8 +709,17 @@ const FileBuild = struct {
             if (try file.sig_value(literal, read, sig)) |value| {
                 const entry = try file.values.getOrPut(arena, sig.name);
                 if (!entry.found_existing) entry.value_ptr.* = value;
+                switch (value) {
+                    .server => {
+                        try firsts.append(arena, null);
+                        try sent.append(arena, hole_named(literal, tree.text(sig.value)).?);
+                    },
+                    // JSON, as `sig_value` checked it.
+                    .value => try firsts.append(arena, tree.text(sig.value)),
+                }
             } else {
                 try not_values.append(arena, sig);
+                try firsts.append(arena, "0");
             }
             try sigs.append(arena, sig);
         }
@@ -712,7 +739,11 @@ const FileBuild = struct {
         read.sigs = sigs.items;
         read.not_values = not_values.items;
         read.names = names.items;
+        read.firsts = firsts.items;
+        read.sent = sent.items;
         read.code_start = code_start;
+        assert(read.firsts.len == read.names.len);
+        assert(read.sent.len <= read.names.len);
     }
 
     fn sig_read(
@@ -747,13 +778,6 @@ const FileBuild = struct {
             base + tree.node(name_node.?).start,
             base + tree.node(name_node.?).end,
         );
-        if (read.content[node.end - 1] != ';') {
-            return file.refuse(
-                .client_sig_without_semicolon,
-                span_of(literal, base + node.start, base + node.end),
-                name,
-            );
-        }
         for (declared) |other| {
             if (std.mem.eql(
                 u8,
@@ -781,8 +805,7 @@ const FileBuild = struct {
         const value = tree.node(sig.value);
         const text = tree.text(sig.value);
         if (value.kind == .identifier) {
-            for (literal.holes) |hole| {
-                if (!std.mem.eql(u8, hole.name, text)) continue;
+            if (hole_named(literal, text)) |hole| {
                 if (hole.value != .one) {
                     return file.refuse(.client_sig_encoder_required, hole_span(hole), sig.name);
                 }
@@ -853,25 +876,12 @@ const FileBuild = struct {
                 "",
             );
         }
-        // The engine reads the `sig`s with a few lines and no parser:
-        // what it reads must be what the build read.
-        const engine = try engine_signals_read(arena, read.content, literal.holes);
-        const agrees = engine.names.len == read.names.len and
-            std.mem.eql(u8, engine.code, code) and
-            for (engine.names, read.names) |a, b| {
-                if (!std.mem.eql(u8, a, b)) break false;
-            } else true;
-        if (!agrees) {
-            return file.refuse(
-                .client_sig_unreadable,
-                span_of(literal, base, base + read.code_start),
-                "",
-            );
-        }
+        // A script is the same script when its names, the first
+        // values it writes and its code are: two such are one entry of
+        // the table.
         var key: std.ArrayListUnmanaged(u8) = .{};
-        for (read.names, 0..) |name, index| {
-            if (index > 0) try key.append(arena, ',');
-            try key.appendSlice(arena, name);
+        for (read.names, read.firsts) |name, first| {
+            try key.writer(arena).print("{s}={s};", .{ name, first orelse "?" });
         }
         try key.append(arena, '\n');
         try key.appendSlice(arena, code);
@@ -989,21 +999,87 @@ const FileBuild = struct {
             if (index > 0) try returned.appendSlice(arena, ", ");
             try returned.appendSlice(arena, name);
         }
-        const code = try std.fmt.allocPrint(
+        const make = try std.fmt.allocPrint(
             arena,
             "function ($ks, $kf, operation) {{{s}\nreturn {{ {s} }}\n}}",
             .{ compiled, returned.items },
         );
-        try file.function_check(literal, base, code, .client_script_syntax, "");
-        _ = try file.project.put(
+        try file.function_check(literal, base, make, .client_script_syntax, "");
+        // The table's entry: the names, each one's first value (null:
+        // the page brings it), the functions' names (what the engine
+        // checks before an answer is put in place) and the script's code.
+        // JSON is JavaScript.
+        var code: std.ArrayListUnmanaged(u8) = .{};
+        const writer = code.writer(arena);
+        try writer.writeAll("{ names: [");
+        for (read.names, 0..) |name, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try std.json.stringify(name, .{}, writer);
+        }
+        try writer.writeAll("], first: [");
+        for (read.firsts, 0..) |first, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try writer.writeAll(first orelse "null");
+        }
+        try writer.writeAll("], functions: [");
+        for (read.functions, 0..) |name, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try std.json.stringify(name, .{}, writer);
+        }
+        try writer.print("], make: {s} }}", .{make});
+        const entry = try file.project.put(
             &file.project.scripts,
-            null,
+            &file.project.script_next,
             read.key,
-            code,
+            code.items,
             file.file,
             span_of(literal, base, base + 1),
             try named_of(arena, edits.references),
         );
+        try file.script_replace(literal, read, entry.id);
+    }
+
+    /// The script, from its `<script` to past its `</script>`, taken
+    /// out of the page: in its place an element no browser runs, which
+    /// names the table's entry and holds the values the server sends,
+    /// in the names' order, as a JSON list
+    /// (`<script type=application/json data-k-s=3>[${value(a)}]</script>`).
+    /// Nothing of the script's own text reaches a browser. `value`
+    /// writes no `<` (`packages/ts/src/items.ts`, `scriptSafe`), so the
+    /// element's content is `[`, `,`, `]`, space and JSON without `<`:
+    /// it ends at the `</script>` written here to every reader.
+    fn script_replace(
+        file: *FileBuild,
+        literal: *const Literal,
+        read: *const ScriptRead,
+        id: u32,
+    ) Errors!void {
+        const arena = file.project.arena;
+        const tokens = file.pass.pieces.tokens[read.script.literal].?;
+        const tag = tokens.tags[read.script.tag];
+        const content_end = tag.content.?.end;
+        const close_end = for (tokens.tags) |other| {
+            if (other.closing and other.start == content_end) break other.end;
+        } else unreachable;
+        assert(close_end != html.none);
+        var text: []const u8 = try std.fmt.allocPrint(
+            arena,
+            "<script type=application/json data-k-s={d}>[",
+            .{id},
+        );
+        var at: u32 = literal.offset_of(tag.start);
+        var lines: u32 = 0;
+        for (read.sent) |hole| {
+            const span = hole_span(hole);
+            assert(span.start >= at);
+            lines += try file.replace_offsets(literal, at, span.start, text);
+            at = span.end;
+            text = ",";
+        }
+        const last = if (read.sent.len == 0) text else "";
+        const closed = try std.mem.concat(arena, u8, &.{ last, "]</script>" });
+        lines += try file.replace_offsets(literal, at, literal.offset_of(close_end), closed);
+        try file.lines_keep(literal, tag.start, lines, .text);
     }
 
     fn handler_compile(file: *FileBuild, handler: markup.Handler) Errors!void {
@@ -1847,6 +1923,14 @@ fn only_child(tree: *const js.Tree, index: u32, kind: js.Kind) ?u32 {
     return found;
 }
 
+/// The hole whose placeholder is `text`, if `text` is one.
+fn hole_named(literal: *const Literal, text: []const u8) ?literals_reader.Hole {
+    for (literal.holes) |hole| {
+        if (std.mem.eql(u8, hole.name, text)) return hole;
+    }
+    return null;
+}
+
 /// Where `sig` may begin a declaration: at the start, or after `;`,
 /// `{`, `}` or a line break, before space and a name.
 fn sig_candidates(arena: std.mem.Allocator, text: []const u8) ![]const u32 {
@@ -1952,83 +2036,6 @@ fn json_number(text: []const u8) bool {
     return at == text.len;
 }
 
-/// The engine's reader of a signals script (`packages/client/src/
-/// signals_script.js`), written again: `sig name = <JSON>;` repeated,
-/// then the code. The build runs it on every script and refuses one it
-/// reads otherwise than the build did. Holes are the encoder's JSON,
-/// read here as a string.
-fn engine_signals_read(
-    arena: std.mem.Allocator,
-    content: []const u8,
-    holes: []const literals_reader.Hole,
-) !struct { names: []const []const u8, code: []const u8 } {
-    var sample: std.ArrayListUnmanaged(u8) = .{};
-    var code_map: std.ArrayListUnmanaged(u32) = .{};
-    var at: usize = 0;
-    // The content's placeholders as `"x"`, and where each sample byte
-    // came from, so the code is the content's own.
-    while (at < content.len) {
-        const hole = for (holes) |hole| {
-            if (hole.name.len > 0 and std.mem.startsWith(u8, content[at..], hole.name)) break hole;
-        } else null;
-        if (hole) |found| {
-            try sample.appendSlice(arena, "\"x\"");
-            try code_map.appendNTimes(arena, @intCast(at), 3);
-            at += found.name.len;
-            continue;
-        }
-        try sample.append(arena, content[at]);
-        try code_map.append(arena, @intCast(at));
-        at += 1;
-    }
-    var names: std.ArrayListUnmanaged([]const u8) = .{};
-    var rest: usize = 0;
-    const text = sample.items;
-    while (true) {
-        var pos = rest;
-        while (pos < text.len and js_space(text[pos])) pos += 1;
-        if (!std.mem.startsWith(u8, text[pos..], "sig")) break;
-        pos += 3;
-        const spaces = pos;
-        while (pos < text.len and js_space(text[pos])) pos += 1;
-        if (pos == spaces or pos == text.len or !identifier_start(text[pos])) break;
-        const name_start = pos;
-        while (pos < text.len and
-            (std.ascii.isAlphanumeric(text[pos]) or text[pos] == '_' or text[pos] == '$')) pos += 1;
-        const name = text[name_start..pos];
-        while (pos < text.len and js_space(text[pos])) pos += 1;
-        if (pos == text.len or text[pos] != '=') break;
-        pos += 1;
-        while (pos < text.len and js_space(text[pos])) pos += 1;
-        if (pos < text.len and text[pos] == '"') {
-            pos += 1;
-            while (pos < text.len and text[pos] != '"' and text[pos] != '\n') {
-                if (text[pos] == '\\') {
-                    if (pos + 1 == text.len or text[pos + 1] == '\n') break;
-                    pos += 1;
-                }
-                pos += 1;
-            }
-            if (pos == text.len or text[pos] != '"') break;
-            pos += 1;
-        } else {
-            while (pos < text.len and text[pos] != ';' and text[pos] != '"' and
-                text[pos] != '\n') pos += 1;
-        }
-        if (pos == text.len or text[pos] != ';') break;
-        try names.append(arena, name);
-        rest = pos + 1;
-    }
-    const code_start = if (rest < code_map.items.len) code_map.items[rest] else content.len;
-    return .{ .names = names.items, .code = content[code_start..] };
-}
-
-/// JavaScript's `\s` as far as markup gives it: the ASCII spaces.
-fn js_space(char: u8) bool {
-    return char == ' ' or char == '\t' or char == '\n' or char == '\r' or
-        char == 0x0B or char == 0x0C;
-}
-
 /// A first value as text any literal of any language holds unescaped,
 /// the rest as numeric character references.
 fn fallback_text(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -2052,7 +2059,7 @@ fn fallback_text(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 fn rewrite_safe(text: []const u8) bool {
     for (text) |char| {
         const plain = std.ascii.isAlphanumeric(char) or
-            std.mem.indexOfScalar(u8, " .,:;!?()_*@%+-/<>=&#", char) != null;
+            std.mem.indexOfScalar(u8, " .,:;!?()_*@%+-/<>=&#[]", char) != null;
         if (!plain) return false;
     }
     return true;
@@ -2102,9 +2109,9 @@ fn table_write_of(project: *Project) ![]const u8 {
         });
     }
     try writer.writeAll("}\nexport const handlers = {\n");
-    try entries_write(project, &out, &project.handlers, false);
+    try entries_write(project, &out, &project.handlers);
     try writer.writeAll("}\nexport const texts = {\n");
-    try entries_write(project, &out, &project.texts, false);
+    try entries_write(project, &out, &project.texts);
     try writer.writeAll("}\nexport const attrs = {\n");
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
@@ -2114,7 +2121,11 @@ fn table_write_of(project: *Project) ![]const u8 {
         );
     }
     try writer.writeAll("}\nexport const scripts = {\n");
-    try entries_write(project, &out, &project.scripts, true);
+    // Each script's number is its place in the table: one entry a
+    // number, which the page's element names (`data-k-s`).
+    for (project.scripts.values(), 0..) |entry, index| assert(entry.id == index);
+    assert(project.scripts.count() == project.script_next);
+    try entries_write(project, &out, &project.scripts);
     try writer.writeAll("}\n");
     return out.items;
 }
@@ -2123,19 +2134,12 @@ fn entries_write(
     project: *Project,
     out: *std.ArrayListUnmanaged(u8),
     map: *const Map,
-    keyed: bool,
 ) !void {
     const writer = out.writer(project.arena);
-    for (map.keys(), map.values()) |key, entry| {
+    for (map.values()) |entry| {
         const start: u32 = @intCast(out.items.len);
         try place_write(project, writer, entry.file, entry.offset);
-        if (keyed) {
-            try writer.writeAll("  ");
-            try std.json.stringify(key, .{}, writer);
-            try writer.print(": {s},\n", .{entry.code});
-        } else {
-            try writer.print("  {d}: {s},\n", .{ entry.id, entry.code });
-        }
+        try writer.print("  {d}: {s},\n", .{ entry.id, entry.code });
         try project.pieces.append(project.arena, .{
             .start = start,
             .end = @intCast(out.items.len),
@@ -2389,6 +2393,59 @@ pub fn test_build_roots(
     // whether or not the build refused some piece.
     try module_check(arena, &result.list, &result.output, stderr);
     return result;
+}
+
+test "client_build: a signals script is taken out; its server values stay as a JSON list" {
+    const source =
+        \\import { value } from "tigerweb-node";
+        \\export function render(ctx) {
+        \\  return `<html><head></head><body>
+        \\<script type="kissly">
+        \\  sig a = ${value(ctx.a)};
+        \\  sig b = "x<y";
+        \\  sig c = ${value(ctx.c)};
+        \\  function both() { return a < c; }
+        \\</script>
+        \\<p>{{both()}}{{b}}</p>
+        \\</body></html>`;
+        \\}
+    ;
+    const result = try test_build(&.{.{ .path = "handlers/page.ts", .content = source }}, &.{});
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    const copy = result.output.copies[0];
+    try testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, copy, "\n"));
+    // The page: one element, the server's values in the names' order
+    // and nothing else of the script.
+    const element = "<script type=application/json data-k-s=0>[";
+    const at = std.mem.indexOf(u8, copy, element).?;
+    const end = std.mem.indexOfPos(u8, copy, at, "</script>").?;
+    // The lines the script had are kept as line continuations, which
+    // a template literal reads as nothing.
+    const list = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        copy[at + element.len - 1 .. end],
+        "\\\n",
+        "",
+    );
+    defer testing.allocator.free(list);
+
+    try testing.expectEqualStrings("[${value(ctx.a)},${value(ctx.c)}]", list);
+    try testing.expect(std.mem.indexOf(u8, copy, "sig ") == null);
+    try testing.expect(std.mem.indexOf(u8, copy, "both") == null);
+    try testing.expect(std.mem.indexOf(u8, copy, "kissly\"") == null);
+    // The table: the names, the literal first values (null: the page's
+    // list brings it), the functions' names and the code.
+    const table = result.output.table;
+    try testing.expect(std.mem.indexOf(u8, table, "  0: { names: [\"a\", \"b\", \"c\"], " ++
+        "first: [null, \"x<y\", null], functions: [\"both\"], " ++
+        "make: function ($ks, $kf, operation) {") != null);
+    try testing.expect(std.mem.indexOf(u8, table, "return $ks.a < $ks.c;") != null);
 }
 
 test "client_build: a page's pieces compiled and its literal rewritten on its lines" {

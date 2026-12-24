@@ -17,10 +17,7 @@ export function render(ctx) {
 <link rel="stylesheet" href="/style-${board.version}.css">
 </head>
 <body data-version="${board.version}">
-<script type="kissly">
-  sig note = "";
-  sig draft = "";
-</script>
+<script type=application/json data-k-s=0>[]</script>
 <h1 id="title" class="v${board.version}">Board ${board.version}</h1>
 <details id="more"><summary>More</summary><p id="more-text">Hidden text ${board.version}</p></details>
 <details id="more2" data-preserve-attr="open"><summary>More, kept</summary><p>Kept ${board.version}</p></details>

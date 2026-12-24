@@ -12,18 +12,7 @@ export function render() {
 <head>${engineElement}<meta charset="utf-8"><title>Note</title></head>
 <body>
 <div id="note">
-  <script type="kissly">
-    sig noteId = "n1";
-    sig body = "first";
-    sig message = "";
-    sig sending = false;
-    function left() { return 20 - body.length; }
-    async function save() {
-      sending = true;
-      try { await operation.save_note(null, { body }); }
-      finally { sending = false; }
-    }
-  </script>
+  <script type=application/json data-k-s=5>["n1","first"]</script>
   <form id="note-form" data-k-h-submit="10">
     <textarea id="body" data-k-h-input="11" data-k-a-10=1 >first</textarea>
     <span id="left"><!--k:10-->15<!--/k--></span>
@@ -48,7 +37,7 @@ export function renderEvents() {
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Events</title></head>
 <body data-k-h-load="21" data-k-h-resize="20" data-k-h-hashchange="22">
-<script type="kissly">sig seen = "";</script>
+<script type=application/json data-k-s=4>[]</script>
 <img id="ok" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" data-k-h-load="23">
 <img id="bad" alt="" src="data:image/gif;base64,AAAA" data-k-h-error="24">
 <button id="plain" data-k-h-click="25">Plain</button>
@@ -67,7 +56,7 @@ export function renderTable() {
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Table</title></head>
 <body>
-<script type="kissly">sig seen = "";</script>
+<script type=application/json data-k-s=4>[]</script>
 <table id="rows"><tbody><!--k:20-->first<!--/k--><tr><td>cell <!--k:20--><!--/k--></td></tr></tbody></table>
 <select id="pick"><!--k:20-->second<!--/k--><option>one <!--k:20--><!--/k--></option></select>
 <p id="fine"><!--k:20--><!--/k--></p>

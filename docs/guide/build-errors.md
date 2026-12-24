@@ -2471,7 +2471,7 @@ error[client_script_type_encoded]: a character reference in a script's type
 2 |   return `<script type="&#107;issly">sig n = 1;</script>`;
   |                         ^^^^^^ encoded
   |
-  = why: the browser decodes it (`&#107;issly` is `kissly`) and the engine would take the script for a signals script the build never read
+  = why: the browser decodes it (`&#107;issly` is `kissly`); the build takes a signals script by its type as written, and would leave this one in the page unread
   = help: write the type as plain text
 ```
 
@@ -2567,7 +2567,7 @@ error[client_script_not_closed]: a signals script is not closed in its literal
 2 |   return `<script type="kissly">sig n = 1;`;
   |           ^^^^^^^ ends before `</script>`
   |
-  = why: the build compiles a signals script from one literal; the rest is glued on with `+` or comes from another function, so the engine would find code the build never read
+  = why: the build compiles a signals script from one literal; the rest is glued on with `+` or comes from another function, so the build cannot take the script out of the page
   = help: open and close the script in one string or template literal; glue the page around it, not through it
 ```
 
@@ -2615,24 +2615,8 @@ error[client_script_type_not_exact]: a signals script whose type is not exactly 
 2 |   return `<script type="Kissly">sig n = 1;</script>`;
   |                         ^^^^^^ not `type="kissly"`
   |
-  = why: the engine finds a signals script by its type as written, lower case and without spaces; this one it would not find, and its signals would not exist
+  = why: the build takes a signals script by its type as written, lower case and without spaces; this one it would leave in the page, and its signals would not exist
   = help: write `<script type="kissly">`
-```
-
-## `client_script_markup_open`
-
-a `<` that begins a tag or a comment in a signals script.
-
-```
-error[client_script_markup_open]: a `<` that begins a tag or a comment in a signals script
- --> src/notes.ts:3:28
-  |
-2 |   return `<script type="kissly">sig n = 1;
-3 | function more(a) { return n<a; }</script>`;
-  |                            ^^ read as markup where a script is not text
-  |
-  = why: a browser reads a script's content as markup inside <svg> and <math>, and after `<!--` it takes a later `<script` for part of the script's text: the engine would find another script than the build compiled. A `<` before a letter, `/`, `!` or `?` is where the two readings part
-  = help: put a space after the `<` (`a < b`); in a string, write the `<` apart (`"<" + "b"`), or take the text from the server (`sig t = ${value(t)};`)
 ```
 
 ## `client_script_comment_open`
@@ -3120,7 +3104,7 @@ error[client_sig_not_first]: a `sig` after the script's code, or inside it
 3 | sig n = 1;</script>`;
   | ^^^^^ not in the first values
   |
-  = why: the engine reads a script's first values with a few lines and no parser, so every `sig` comes first, at the top level, with only space between them
+  = why: a script declares its signals, then its code: the build takes the `sig`s out of the page and every signal has its first value before any of the code runs
   = help: move the `sig` to the top of the script; use `let` for a function's own variable
 ```
 
@@ -3138,22 +3122,6 @@ error[client_sig_not_one_name]: a `sig` declares something other than one name
   |
   = why: a signal is a name and a primitive value
   = help: write one `sig name = value;` per signal
-```
-
-## `client_sig_without_semicolon`
-
-a `sig` does not end with `;`.
-
-```
-error[client_sig_without_semicolon]: a `sig` does not end with `;`
- --> src/notes.ts:2:33
-  |
-1 | export function render() {
-2 |   return `<script type="kissly">sig n = 1
-  |                                 ^^^^^ `n` has no `;`
-  |
-  = why: the engine finds the end of a first value at its `;`
-  = help: write `sig n = value;`
 ```
 
 ## `client_sig_declared_twice`
@@ -3200,7 +3168,7 @@ error[client_sig_encoder_required]: a signal's first value is a server value not
 2 |   return `<script type="kissly">sig body = ${note.body};</script>`;
   |                                            ^^^^^^^^^^^^ `body` is not `value(...)`
   |
-  = why: the engine reads a first value as JSON; only `value()` writes the server's value as JSON a script can hold (a `</script>`, a quote or a line break in the data would end the script, end the string or run as code)
+  = why: the server's first values travel in the page as a JSON list; only `value()` writes a value as JSON a script element can hold (a `</script>` or a quote in the data would end the element or the string)
   = help: write `sig body = ${value(...)};`
 ```
 
@@ -3232,7 +3200,7 @@ error[client_sig_not_json]: a signal's first value is not written as JSON
 2 |   return `<script type="kissly">sig s = 'hi';</script>`;
   |                                         ^^^^ `s` is not JSON
   |
-  = why: the engine reads first values with `JSON.parse`: single quotes, a leading `.`, `+`, `_` separators, hex and JavaScript's own escapes are not JSON
+  = why: a first value is data, written one way whether it is a literal or the server's: single quotes, a leading `.`, `+`, `_` separators, hex and JavaScript's own escapes are not JSON
   = help: write the first value of `s` as JSON: `"text"`, `12`, `true`
 ```
 
@@ -3282,22 +3250,6 @@ error[client_sig_reads_signal]: a signal's first value reads a signal
   |
   = why: a `sig` is a value, set once: not a formula, and not a copy taken once in silence
   = help: show the formula with `{{...}}`, or write a function and show `{{f()}}`; `a` itself is shown with `{{a}}`
-```
-
-## `client_sig_unreadable`
-
-the engine would read these first values otherwise.
-
-```
-error[client_sig_unreadable]: the engine would read these first values otherwise
- --> src/notes.ts:2:33
-  |
-1 | export function render() {
-2 |   return `<script type="kissly">sig s = "a" ;</script>`;
-  |                                 ^^^^^ read otherwise by the engine
-  |
-  = why: the engine reads each `sig name = <JSON>;` with a few lines and no parser: a value spread over lines, or space before its `;` after a string, is read otherwise than the build read it
-  = help: write each `sig` on one line, its `;` right after its value
 ```
 
 ## `client_name_collides`

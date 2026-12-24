@@ -72,13 +72,15 @@ test "scaffolded project: a page of the client's runs from the rewritten copy, a
     const holds = [_][]const u8{
         "<head><script src=/kissly-",
         "<button data-k-h-click=\"0\">Clicked <!--k:0-->0<!--/k--> times</button>",
-        "<script type=\"kissly\">sig count = 0;",
+        // The signals script is the table's; the page keeps its place.
+        "<script type=application/json data-k-s=0>[",
     };
     for (holds) |text| {
         try std.testing.expect(std.mem.indexOf(u8, page.body, text) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, page.body, "onclick=") == null);
     try std.testing.expect(std.mem.indexOf(u8, page.body, "{{") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "sig count") == null);
 
     // The developer's file is as written; the copy runs.
     const source = try dir.readFileAlloc(shell.arena.allocator(), "src/counter.ts", 1 << 20);

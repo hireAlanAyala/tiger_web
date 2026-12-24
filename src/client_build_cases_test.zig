@@ -1010,9 +1010,6 @@ test "client_build cases: the client code's own backtick and ${ written as \\` a
 
     const scripts = table_section(result.output.table, "scripts");
     try testing.expectEqual(@as(usize, 1), entries_count(result.output.table, "scripts"));
-    // ... the key is the cooked text (what the browser hands the engine).
-    // The compiled code names `$ks.name`: `hi ${name}` is the key's.
-    try testing.expect(std.mem.indexOf(u8, scripts, "`hi ${name}`") != null);
     // ... compiled with the signal inside the client's template literal.
     try testing.expect(std.mem.indexOf(u8, scripts, "return `hi ${$ks.name}`;") != null);
 }
@@ -1638,7 +1635,18 @@ test "client_build cases: 6 onclick in a comment, script, textarea, style, value
     const result = try built_project();
     defer build_done(result);
 
-    try expect_copy_tagged(result, c_ctx, copy_of(result, "c_ctx"), "<head>");
+    // Its signals script alone is rewritten: out of the page.
+    const copy = copy_of(result, "c_ctx");
+    const script = "<script type=\"kissly\">sig k1 = \"onclick='x()'\";</script>";
+    const arena = result.arena.allocator();
+    const tag = try client_build.engine_tag(arena, result.output.digest);
+    const at = std.mem.indexOf(u8, c_ctx, script).? + tag.len;
+    const written_end = std.mem.indexOfPos(u8, copy, at, "</script>").? + "</script>".len;
+    try expect_pattern(copy[at..], "<script type=application/json data-k-s=#>[]</script>");
+    const as_written = try std.mem.concat(arena, u8, &.{
+        copy[0..at], script, copy[written_end..],
+    });
+    try expect_copy_tagged(result, c_ctx, as_written, "<head>");
 }
 
 // The experiment built a tag with a handler written inside a style's
@@ -1653,9 +1661,14 @@ test "client_build cases: 6 a tag with onclick in a style, a signals script, a t
     const textarea = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
         "<textarea><b onclick=\"window.__no = 3\">t</b></textarea>`;\n";
     try refused("handlers/x.ts", textarea, .client_raw_text_read_two_ways);
-    const script = head_rewrite ++ "export const a = `<p>{{n}}</p>" ++
+    // A signals script is not in the page: its `sig`'s string is a
+    // value of the client file, and where the page shows it, text.
+    const script = head_rewrite ++ "export const a = `<p>{{k1}}</p>" ++
         "<script type=\"kissly\">sig k1 = \"<b onclick='x()'>\";</script>`;\n";
-    try refused("handlers/x.ts", script, .client_script_markup_open);
+    const result = try built(&.{.{ .path = "handlers/x.ts", .content = script }}, &.{});
+    defer build_done(result);
+
+    try testing.expect(std.mem.indexOf(u8, result.output.copies[0], "<b onclick") == null);
 }
 
 test "client_build cases: a bound value glued to the next attribute (title=\"{{x}}\"onclick=...)" {
@@ -1708,7 +1721,13 @@ test "client_build cases: 3/10 controls and attributes: literal and server first
     // engine (the experiment's no-engine expectations).
     const copy = copy_of(result, "c_controls");
     try expect_engine_at(result, copy, "<head>", "</head>");
-    try testing.expect(std.mem.indexOf(u8, copy, "sig hv = ${value(ctx.hv)};") != null);
+    // The signals script is out of the page: an element that names
+    // its entry of the table and holds the one value the server sends.
+    try expect_pattern(
+        copy[std.mem.indexOf(u8, copy, "<body>").? + "<body>".len ..],
+        "<script type=application/json data-k-s=#>[${value(ctx.hv)}]</script>",
+    );
+    try testing.expect(std.mem.indexOf(u8, copy, "sig ") == null);
     try expect_pattern(copy, "<input id=\"v\" data-k-h-input=\"#\" value=\"server text\" " ++
         "data-k-a-#=1 >");
     try expect_pattern(copy, "<button id=\"d\" disabled data-k-a-#=1 >d</button>");
@@ -1801,7 +1820,7 @@ test "client_build cases: the copy keeps every line, and only the pieces' lines 
     try std.testing.expect(copy_lines.next() == null);
     try std.testing.expectEqualSlices(
         u32,
-        &.{ 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 },
+        &.{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 },
         changed.items,
     );
 }
