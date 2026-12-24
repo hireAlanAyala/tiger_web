@@ -314,7 +314,11 @@ pub fn build(b: *std.Build) void {
             "fuzz-sidecar:build",
             "Build the fuzz binary of the sidecar's project (tiger-fuzz-sidecar)",
         ),
-        .cli = b.step("cli", "Run the tiger-web CLI (new, build, dev)"),
+        // Building the CLI and running it are two steps: `cli` with no
+        // arguments is a build that succeeds, never a run that asks for
+        // a subcommand.
+        .cli = b.step("cli", "Build the tiger-web CLI into zig-out/dist/tiger-web"),
+        .cli_run = b.step("cli-run", "Run the tiger-web CLI (new, build, dev): cli-run -- <args>"),
         .scripts = b.step("scripts", "Run automation scripts"),
         .scan = b.step("scan", "Scan handlers for annotation and status exhaustiveness"),
         .build_errors = b.step(
@@ -409,7 +413,7 @@ pub fn build(b: *std.Build) void {
             .print_exe = print_exe,
         },
     );
-    build_cli(b, .{ .install = steps.install, .cli = steps.cli }, .{
+    build_cli(b, .{ .install = steps.install, .cli = steps.cli, .cli_run = steps.cli_run }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -912,7 +916,11 @@ const cli_install_dir: std.Build.InstallDir = .{ .custom = "dist" };
 /// below its module's root.
 fn build_cli(
     b: *std.Build,
-    steps: struct { install: *std.Build.Step, cli: *std.Build.Step },
+    steps: struct {
+        install: *std.Build.Step,
+        cli: *std.Build.Step,
+        cli_run: *std.Build.Step,
+    },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -963,14 +971,19 @@ fn build_cli(
     client_engine_add(b, cli_exe);
 
     cli_exe.step.dependOn(options.native_addon_step);
-    steps.install.dependOn(&b.addInstallArtifact(cli_exe, .{
+    const cli_install = b.addInstallArtifact(cli_exe, .{
         .dest_dir = .{ .override = cli_install_dir },
-    }).step);
+    });
+    steps.install.dependOn(&cli_install.step);
+    // `cli` is the CLI built and installed, and nothing run.
+    steps.cli.dependOn(&cli_install.step);
 
+    // `cli-run` runs it with the arguments after `--`; with none, the
+    // CLI says which subcommands it has, as it does on a user's machine.
     const cli_cmd = b.addRunArtifact(cli_exe);
     cli_cmd.step.dependOn(steps.install);
     if (b.args) |args| cli_cmd.addArgs(args);
-    steps.cli.dependOn(&cli_cmd.step);
+    steps.cli_run.dependOn(&cli_cmd.step);
 }
 
 /// `zig-sidecar` benchmark tool — pure-Zig sidecar speaking SHM

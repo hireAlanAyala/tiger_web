@@ -86,7 +86,8 @@ npm run build               # tiger-web build: scan, generate dispatch, compile 
 npm run dev                 # tiger-web dev: server + sidecar + watch + reload
 
 # --- The CLI (what a user is handed; in this repository it is zig-out/dist/tiger-web) ---
-./zig/zig build cli -- new --ts /path/to/project   # scaffold a project
+./zig/zig build cli                                    # build it, nothing run
+./zig/zig build cli-run -- new --ts /path/to/project   # build it and run it: scaffold a project
 
 # --- Runtime commands (tiger-web binary) ---
 #
