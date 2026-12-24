@@ -345,6 +345,53 @@ The limit is the one above: a descendant that leaves the group
 guard is a fork that does not exec, so it holds the server's memory as
 it was at the fork, copy-on-write, while it lives.
 
+## The process the server reaps is the command (2026-12-24)
+
+Shared memory a process was given is to be given out again only when
+that process is reaped: a closed socket or a kill asked is not a
+death, and `kill()` returns when the signal is queued, while a thread
+of the process may still run on another processor. `waitpid` proves the
+death of the one process waited for, every thread of it. So the
+process the server waits for must be the one that maps the region, and
+under the guard above it was not: after a SIGKILL of the group the
+guard's reap said nothing of the command.
+
+- **The command is the server's child.** The server forks it, it makes
+  its group and leads it, and it executes the command itself. Its reap
+  reads the command's own status; only an exec that failed writes on
+  the link (execvp's errno), and that report is how it ended even when
+  a kill of the group lands between the write and its `_exit`.
+- **The watcher is the server's second child, beside it.** It does the
+  guard's work: it joins the command's group, waits on its end of the
+  link and on the command (a pidfd the server opened while the command
+  was its unreaped child, so it is the command's; kqueue on macOS), and
+  kills the group at either. It is not the command's child: a child of
+  the command is reparented, at the command's exit, to the namespace's
+  reaper, which is the server itself when it is PID 1 (the template's
+  Dockerfile, a pod), and the server, which waits only for what it
+  forked, left one zombie for every restart of a process. The server
+  reaps the watcher with the command, killed by its pid first, so the
+  wait is bounded. A watcher that ends alone (the OOM killer picks a
+  fork of the server) is seen, as the server's child, and its group is
+  killed: no command runs unwatched.
+- **No command executes before its watcher watches.** It waits, before
+  its exec, for a byte the watcher writes on a pipe once it is in the
+  group and armed. A server that dies before it forks the watcher, or a
+  watcher that cannot join, leaves the pipe closed with no byte: the
+  command exits before its exec.
+- **The kill reaches the command by its pid too.** A group's leader may
+  move itself to another group of its session (`setpgid`; only `setsid`
+  is refused it), and the kill of its old group would miss it, and
+  `shutdown`'s wait would hang. Both numbers are the command's while it
+  is not reaped.
+
+The cost: two pids for each process, one more `waitid` for each at each
+tick. The limit: a process the command started that outlives it is
+reparented to the namespace's reaper, and, the server being PID 1, its
+zombie is not reaped (a start line that execs the handlers' process
+starts none). A descendant that leaves the group is reached by no kill
+of it, as above.
+
 ## Restarting every sidecar process (2026-12-23)
 
 `tiger-web dev` used to start the sidecar and the worker processes
