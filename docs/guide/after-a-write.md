@@ -206,6 +206,40 @@ code throws, say) stops the answer there: the pieces after it are not
 applied, and it is reported. A `page.run` whose code returns a promise
 is not waited for.
 
+### Placing new markup, and removing
+
+To add to what is already on the page without sending it again, mark
+the spot in your markup (an id, a class) and name it with a selector,
+as `document.querySelector` takes:
+
+```ts
+// [render] .post_message
+export function render(ctx, page) {
+  page.html(`<li id="message-${ctx.id}">${esc(ctx.data.text)}</li>`, { append: "#messages" });
+  page.remove("#messages-empty");
+  page.set({ draft: "" });
+}
+```
+
+- `{ append: selector }` puts the markup at the end inside the element,
+  `prepend` at its start, `before` and `after` beside it.
+- `page.remove(selector)` removes the element.
+
+The selector must name exactly one element when its turn comes: none,
+or several, stops the answer there, saying how many it found. So does
+markup whose element has an id already on the page (an append of a row
+that is there already). A selector the build can read in your source
+and no browser takes is a build error; any other is the browser's to
+read when the piece is applied. A selector is at most 256 bytes.
+
+What a live page's stream draws stays its own: a placement into or
+beside it, or a removal of it or of what holds it, from anything else
+is not applied and is reported, and the rest of the answer goes on.
+A navigation's answer is the page whole, with nothing yet to place
+into: a render that places or removes for one fails, nothing saved
+(cause `items_unplaceable`). Write the whole list when `ctx.dispatch`
+is null.
+
 The parameter is named `page`: the build reads what a render writes by
 that name, and refuses another. A helper that writes on the page is
 given it under the same name (`function notice(page, text) { ... }`).
@@ -219,11 +253,13 @@ a render that writes nothing, one that returns a value (the build
 refuses the ones it can see), and a call on `page` after the render
 has returned.
 
-**Only the page's script delivers set and run.** A `page.set` or
-`page.run` reaches the browser only when the page's script (the
+**Only the page's script delivers set, run, placements and
+removals.** A `page.set`, a `page.run`, a placement or a removal
+reaches the browser only when the page's script (the
 engine) sent the request: a call of `action.<name>(...)`, or the first
-load of a page that has the script, where they are applied once the
-page is read, after all of its markup. A request that came without it
+load of a page that has the script, where set and run are applied
+once the page is read, after all of its markup (a placement or a
+removal never is, above). A request that came without it
 (a form or a link while the page's script is off, another program such
 as curl, a Datastar request) cannot carry one, so a render that writes
 one for it fails before the commit: nothing is saved, the page says it

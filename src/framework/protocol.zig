@@ -614,7 +614,13 @@ pub const CallTag = enum(u8) {
 /// drew itself; the server pairs a process only if it started it and the
 /// kernel puts the connection's peer in its process group, and kills by
 /// that id alone. The layout is 21's.
-pub const protocol_version: u16 = 22;
+/// Version 23 is placement: a render's list may hold items that put
+/// markup beside one element a selector names (`ItemKind`: append,
+/// prepend, before, after; their bytes the selector, a line feed and
+/// the markup) and that remove one (remove; its bytes the selector), at
+/// most `selector_max` bytes of selector (`sidecar_answer.zig`,
+/// `item_check`).
+pub const protocol_version: u16 = 23;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -1899,6 +1905,8 @@ test "cross-language primitives vector: type tags, constants, CRC spec, as commi
         // The most items of a render's list, and how deep the JSON of a
         // js or signals item may nest.
         "\"items_max\":{d},\"json_depth_max\":{d}," ++
+        // The most bytes of a placement's or a removal's selector.
+        "\"selector_max\":{d}," ++
         // The largest buffer the server writes an answer from: what
         // bounds one event the browser's engine holds
         // (`packages/client/src/wire.js`, `eventSizeMax`).
@@ -1927,6 +1935,7 @@ test "cross-language primitives vector: type tags, constants, CRC spec, as commi
         worker_failure_body_max,
         items_max,
         @import("json_validate.zig").depth_max,
+        selector_max,
         @import("http.zig").response_large_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
@@ -2579,11 +2588,62 @@ pub const session_user_size = 16;
 /// it is folded into in a document. Every SDK writes `<` as `\u003c`.
 /// Their JSON is checked by `json_validate.zig`, nested at most
 /// `json_validate.depth_max` deep.
+///
+/// Placement and removal (protocol 23; `page.html(markup, { append:
+/// selector })` and its kin, `page.remove(selector)`):
+/// - `append`, `prepend`, `before`, `after`: markup put at that place
+///   of the one element `selector` names, as the DOM's methods of those
+///   names put it; its bytes are the selector, one line feed, then the
+///   markup. The selector holds no control byte (its line feed is the
+///   first byte that is one) and is 1 to `selector_max` bytes; the
+///   markup is held to an html item's rules.
+/// - `remove`: the element `selector` names, taken away; its bytes are
+///   the selector alone.
+/// Only a call's answer and a stream's event carry one: a navigation's
+/// document is the page whole, and a page that does not run the engine
+/// cannot apply one (`items_undeliverable`, `items_unplaceable`).
 pub const ItemKind = enum(u8) {
     html = 1,
     js = 2,
     signals = 3,
+    append = 4,
+    prepend = 5,
+    before = 6,
+    after = 7,
+    remove = 8,
+
+    /// Whether an item of the kind is a placement: a selector, a line
+    /// feed, then markup.
+    pub fn places(kind: ItemKind) bool {
+        return switch (kind) {
+            .append, .prepend, .before, .after => true,
+            .html, .js, .signals, .remove => false,
+        };
+    }
+
+    /// Whether an item of the kind names an element by a selector: a
+    /// placement or a removal.
+    pub fn targets(kind: ItemKind) bool {
+        return kind.places() or kind == .remove;
+    }
 };
+
+/// The most bytes of the selector of a placement or a removal.
+///
+/// What it bounds: the line the selector is on in an event
+/// (`kissly.event_write`), the server's walk of it (`item_check`) and
+/// the build's (`client_selector.zig`).
+/// Why 256: a selector names one element its page marked beforehand
+/// (`#order-7`, `.cart > li:last-child`, `[data-row="..."]`); a mark
+/// is an id or a class, and an id in the example is a short prefix and
+/// 32 hex digits. 256 holds such an id several times over, with
+/// combinators and classes around it, and keeps 16 of them small
+/// beside a page.
+/// What an excess gets: the SDK refuses it at the call that wrote it,
+/// in the render's name; the build refuses a literal one; the server
+/// refuses an answer with one whole, as a violation, nothing applied.
+/// Who checks: the build, the SDK at the call, the server at the RESULT.
+pub const selector_max = 256;
 
 /// The most items of a render's list (`ItemKind`), the count byte
 /// after a handle answer's dispatches.

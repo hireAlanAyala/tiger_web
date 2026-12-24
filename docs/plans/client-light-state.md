@@ -200,6 +200,11 @@ browser applies the list in the order written
 
 - `page.html(markup)`: markup put in place by its elements' ids,
   through the copied swap; a whole document is `page.html(document)`;
+- `page.html(markup, { append | prepend | before | after: selector })`:
+  new markup placed beside the one element the selector names, and
+  `page.remove(selector)`: that element removed (the owner's ruling on
+  placement, above; the option's form and the names are chosen, the
+  owner's to change);
 - `page.run(code, values)`: JavaScript the browser runs when its turn
   in the answer comes;
 - `page.set({ name: value, ... })`: new values for signals.

@@ -24,7 +24,7 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import {
-  sumOf, digest, itemsCheck, eventOf, documentOf, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
+  sumOf, digest, itemsCheck, eventOf, documentOf, targets, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
   streamHead, streamEndChunk, chunkOf, streamRefusalOf,
 } from './wire.js'
 import { pageMake, pageSeal } from '../../../ts/src/items.ts'
@@ -408,6 +408,11 @@ export function standIn(engineFile) {
       commitsFlush()
       res.sendDate = false
       if (result.failed) return failureDocumentSend(req, res, result.reference)
+      // A navigation's answer is the page whole: one that places or
+      // removes fails, nothing applied (`items_unplaceable`).
+      if (result.items.some((item) => targets(item.kind))) {
+        return failureDocumentSend(req, res, failureReference('a navigation\'s answer places or removes'))
+      }
       const sum = sumOf(result.items)
       const document = Buffer.from(documentOf(engineBuild, `${ctl.build} ${sum}`, found.route.live, result.items))
       return documentSendWhole(res, document, cookies(req).kv === undefined ? visitorCookie() : null, found.route.policy)

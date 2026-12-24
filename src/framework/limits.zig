@@ -148,8 +148,12 @@ pub const met = [_]Limit{
             "stream's whole life.",
     }),
     of(.pages, protocol, "items_max", .count, .{
-        .what = "Items in a render's list",
+        .what = "Pieces a render writes on `page`",
         .why = "A render sends a picture, an instruction or two and a few values.",
+    }),
+    of(.pages, protocol, "selector_max", .bytes, .{
+        .what = "The selector of `page.html(markup, { append: selector })` and `page.remove`",
+        .why = "A selector names one element its page marked beforehand, by an id or a class.",
     }),
 
     // A project's files.

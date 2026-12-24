@@ -2334,6 +2334,15 @@ error[client_js_code_two_ways]: the same code of `page.run` with other values
   = why: the engine finds a code's function by its text, and its values' names are its parameters
   = help: give both the same names, or write the two codes apart
 
+error[client_selector_invalid]: a selector of a placement or a removal is not one a browser reads
+ --> src/notes.ts:1:51
+  |
+1 | page.html(`<li>${esc(item.name)}</li>`, { append: "#list >" });
+  |                                                   ^^^^^^^^^ a `>`, `+` or `~` has nothing after it
+  |
+  = why: the browser finds the element to place beside, or to remove, with `document.querySelectorAll`, which refuses this selector: the answer would stop at this piece
+  = help: name one element the page marked: `"#list"`, `".cart > li:last-child"`, `"[data-row='7']"`
+
 error[client_code_refused_by_browser]: client code a browser refuses to load
  --> src/notes.ts:2:31
   |

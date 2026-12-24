@@ -578,6 +578,12 @@ pub fn example_code(kind: Kind) ?Example {
             .source = "page.run(code, { url });\n",
             .at = "(code",
         },
+        .client_selector_invalid => .{
+            .path = ts,
+            .source = "page.html(`<li>${esc(item.name)}</li>`, { append: \"#list >\" });\n",
+            .at = "\"#list >\"",
+            .name = "a `>`, `+` or `~` has nothing after it",
+        },
         .client_js_values_not_object => .{
             .path = ts,
             .source = "page.run(\"location.assign(url)\", values);\n",

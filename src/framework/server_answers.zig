@@ -77,6 +77,22 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             };
         }
 
+        /// Set, before the answer of `slot` is read, whether it keeps its
+        /// list whole (`items_kept`) and whether it may place or remove
+        /// (`items_placeable`): one event of the engine's, a call's or a
+        /// stream's, and not a navigation's document.
+        pub fn items_form_set(slot: *PipelineSlot) void {
+            slot.sidecar.items_kept = items_kept(slot);
+            const conn = slot.connection orelse {
+                assert(!slot.sidecar.items_kept);
+                slot.sidecar.items_placeable = false;
+                return;
+            };
+            const placeable = form(conn, slot.sidecar.operation) == .engine_event;
+            if (placeable) assert(slot.sidecar.items_kept);
+            slot.sidecar.items_placeable = placeable;
+        }
+
         /// The items of the kept list of `slot`.
         pub fn items(
             slot: *const PipelineSlot,
@@ -109,13 +125,12 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
             };
         }
 
-        /// The html bytes of the list: what the SDK held to `page_max`
-        /// (`answer.ts`), to tell a violation from a failure.
+        /// The markup bytes of the list, its html items' and its
+        /// placements' past their selectors: what the SDK held to
+        /// `page_max` (`answer.ts`), to tell a violation from a failure.
         fn html_size(list: []const kissly.Item) usize {
             var total: usize = 0;
-            for (list) |item| {
-                if (item.kind == .html) total += item.bytes.len;
-            }
+            for (list) |item| total += kissly.markup_of(item).len;
             return total;
         }
 
@@ -190,9 +205,20 @@ pub fn ServerAnswersType(comptime App: type, comptime Server: type) type {
         /// called with `constants.verify` only.
         fn items_verify(list: []const kissly.Item) void {
             for (list) |item| {
-                if (item.kind == .html) continue;
-                assert(std.mem.indexOfAny(u8, item.bytes, "\r\n") == null);
-                assert(std.mem.indexOfScalar(u8, item.bytes, '<') == null);
+                switch (item.kind) {
+                    .html => {},
+                    .js, .signals => {
+                        assert(std.mem.indexOfAny(u8, item.bytes, "\r\n") == null);
+                        assert(std.mem.indexOfScalar(u8, item.bytes, '<') == null);
+                    },
+                    // Its selector is one line (`selector_length`).
+                    .append, .prepend, .before, .after, .remove => {
+                        const selector = kissly.selector_of(item);
+                        assert(selector.len >= 1);
+                        assert(selector.len <= protocol.selector_max);
+                        assert(std.mem.indexOfAny(u8, selector, "\r\n") == null);
+                    },
+                }
             }
         }
 

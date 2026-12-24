@@ -751,6 +751,15 @@ pub const texts_code = .{
         "write the code as one string literal: " ++
             "`page.run(\"location.assign(url)\", { url })`",
     ),
+    .client_selector_invalid = error_text(
+        "a selector of a placement or a removal is not one a browser reads",
+        "{name}",
+        "the browser finds the element to place beside, or to remove, with " ++
+            "`document.querySelectorAll`, which refuses this selector: the answer would " ++
+            "stop at this piece",
+        "name one element the page marked: `\"#list\"`, `\".cart > li:last-child\"`, " ++
+            "`\"[data-row='7']\"`",
+    ),
     .client_js_values_not_object = error_text(
         "the values of `page.run(code, values)` are not an object written in place",
         "not `{ name, ... }`",

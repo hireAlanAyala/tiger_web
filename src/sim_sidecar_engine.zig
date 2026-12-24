@@ -1963,3 +1963,125 @@ test "connection: HTTP/1.0 asking keep-alive keeps its connection for a page" {
     try std.testing.expect(head_has(&h, "\r\nConnection: keep-alive\r\n"));
     try std.testing.expect(!result.closed);
 }
+
+/// Protocol 23: a list that places beside, and removes, elements its
+/// selectors name.
+const items_placed = [_]kissly.Item{
+    .{ .kind = .append, .bytes = "#list\n<li id=\"r3\">three\nlines</li>" },
+    .{ .kind = .signals, .bytes = "{\"count\":3}" },
+    .{ .kind = .remove, .bytes = "#row-1" },
+    .{ .kind = .before, .bytes = "ul > li:first-child\n" },
+};
+
+test "engine: a call's placements and removal are its event's, in the list's order" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var list_buf: [512]u8 = undefined;
+    h.sidecar.items = list_encode(&list_buf, &items_placed);
+    h.sidecar.write_sql = row_insert;
+    const rows_before = sidecar_harness.rows_count(&h);
+    call_post(&h);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+    var event_buf: [1024]u8 = undefined;
+    const event = event_of(&event_buf, &items_placed);
+    try std.testing.expectEqualStrings(event, response.body);
+    for ([_][]const u8{
+        "data: append #list\ndata: + <li id=\"r3\">three\ndata: + lines</li>\n",
+        "data: remove #row-1\n",
+        "data: before ul > li:first-child\ndata: +\n",
+    }) |part| try std.testing.expect(std.mem.indexOf(u8, response.body, part) != null);
+    try std.testing.expectEqual(rows_before + 1, sidecar_harness.rows_count(&h));
+}
+
+test "engine: a navigation's answer that places or removes fails, nothing applied" {
+    // A navigation's document is the page whole: there is no page yet to
+    // place into. The engine's page and one that is no engine's alike;
+    // the second as for any item that is not html.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    var list_buf: [512]u8 = undefined;
+    const items = [_]kissly.Item{ html("<main id=\"m\">Sign in</main>"), items_placed[2] };
+    h.sidecar.items = list_encode(&list_buf, &items);
+    const mark = marks.check("placements or removals to a navigation");
+    h.io.inject_get(TestHarness.http_slot, login_path);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try response.expect_failure(.failed);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "needs its script") == null);
+    const found = h.failure_find(response.reference().?) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(
+        @intFromEnum(failure_record.Cause.items_unplaceable),
+        found.header.cause,
+    );
+    h.prepare_next_request();
+
+    h.sidecar.write_sql = row_insert;
+    const rows_before = sidecar_harness.rows_count(&h);
+    h.inject_post();
+    const plain = h.wait_response() orelse return error.TestUnexpectedResult;
+    try plain.expect_failure(.failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    const undelivered = h.failure_find(plain.reference().?) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(
+        @intFromEnum(failure_record.Cause.items_undeliverable),
+        undelivered.header.cause,
+    );
+}
+
+test "engine: a placement's or a removal's selector out of the protocol is a violation" {
+    const cases = [_]struct { kind: protocol.ItemKind, bytes: []const u8, mark: []const u8 }{
+        .{ .kind = .append, .bytes = "#list", .mark = "not ended by a line feed" },
+        .{ .kind = .after, .bytes = "\n<b>x</b>", .mark = "its selector is empty" },
+        .{ .kind = .remove, .bytes = "", .mark = "its selector is empty" },
+        .{ .kind = .remove, .bytes = "#a\n", .mark = "holds a control byte" },
+        .{ .kind = .prepend, .bytes = "#a\t#b\nx", .mark = "not ended by a line feed" },
+        .{
+            .kind = .remove,
+            .bytes = "a" ** (protocol.selector_max + 1),
+            .mark = "over selector_max",
+        },
+        .{ .kind = .before, .bytes = "#a\n<b>\x01</b>", .mark = "holds byte 0x01" },
+    };
+    for (cases) |case| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        h.connect_sidecar();
+        h.connect_http();
+        var list_buf: [512]u8 = undefined;
+        const items = [_]kissly.Item{.{ .kind = case.kind, .bytes = case.bytes }};
+        h.sidecar.items = list_encode(&list_buf, &items);
+        const mark = marks.check("handle RESULT refused: item");
+        call_post(&h);
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, mark.message(), case.mark) != null);
+        try mark.expect_hit();
+        try std.testing.expect(response.body.len > 0);
+    }
+    // At the limit, taken.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    var list_buf: [512]u8 = undefined;
+    const items = [_]kissly.Item{.{ .kind = .remove, .bytes = "a" ** protocol.selector_max }};
+    h.sidecar.items = list_encode(&list_buf, &items);
+    call_post(&h);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_ok();
+}

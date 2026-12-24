@@ -799,7 +799,11 @@ pub const items_fault_room = 256;
 /// and for a live page's document a stream's event), when it reads.
 pub const List = struct {
     count: u8,
+    /// The markup of its html items and its placements together.
     page_len: u32,
+    /// Whether it places or removes: the engine's document fails it
+    /// (`items_unplaceable`).
+    placed: bool = false,
     engine_size: usize = 0,
     engine_fits: bool = true,
 };
@@ -4702,8 +4706,10 @@ const engine_policy_header = "Content-Security-Policy: script-src 'self'; " ++
 /// it (`items_read`, `item_check`): the count, then each item's kind,
 /// length and bytes, nothing after the last; each item UTF-8, html with
 /// no control byte but TAB, LF and CR, a js or signals item with no
-/// control byte and no `<`, and JSON of its shape. Null when the server
-/// must refuse it.
+/// control byte and no `<`, and JSON of its shape; a placement's or a
+/// removal's selector 1 to `selector_max` bytes with no control byte, a
+/// placement's ended by a line feed, its markup as html's. Null when
+/// the server must refuse it.
 pub fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]const ModelItem {
     if (list.len == 0) return null;
     const count = list[0];
@@ -4717,15 +4723,19 @@ pub fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]con
         if (list.len - pos < len) return null;
         const bytes = list[pos..][0..len];
         if (!std.unicode.utf8ValidateSlice(bytes)) return null;
-        for (bytes) |byte| {
+        const markup_start = if (kind.targets()) selector_model(kind, bytes) orelse
+            return null else 0;
+        for (bytes[markup_start..]) |byte| {
             const control = byte < 0x20 or byte == 0x7f;
             const allowed = switch (kind) {
-                .html => !control or byte == '\t' or byte == '\n' or byte == '\r',
+                .html, .append, .prepend, .before, .after => !control or
+                    byte == '\t' or byte == '\n' or byte == '\r',
                 .js, .signals => !control and byte != '<',
+                .remove => unreachable,
             };
             if (!allowed) return null;
         }
-        if (kind != .html) {
+        if (kind == .js or kind == .signals) {
             if (json_validate.validate(bytes, script_shape(kind)) != null) return null;
         }
         item.* = .{ .kind = kind, .bytes = bytes };
@@ -4733,6 +4743,24 @@ pub fn items_parse(list: []const u8, out: *[protocol.items_max]ModelItem) ?[]con
     }
     if (pos != list.len) return null;
     return out[0..count];
+}
+
+/// Where a placement's markup begins (past its selector and line feed)
+/// or a removal's end, as the server must read its selector: up to the
+/// first control byte, a placement's a line feed, a removal's none, of
+/// 1 to `selector_max` bytes. Null when the server must refuse it.
+fn selector_model(kind: protocol.ItemKind, bytes: []const u8) ?usize {
+    assert(kind.targets());
+    const end = for (bytes, 0..) |byte, at| {
+        if (byte < 0x20 or byte == 0x7f) break at;
+    } else bytes.len;
+    if (end == 0 or end > protocol.selector_max) return null;
+    if (kind.places()) {
+        if (end == bytes.len or bytes[end] != '\n') return null;
+        return end + 1;
+    }
+    if (end != bytes.len) return null;
+    return end;
 }
 
 /// Where the model writes, or, with no buffer, only counts.
@@ -4763,7 +4791,9 @@ pub const ModelOut = struct {
 /// the build and the sum; each item in the list's order, markup one
 /// data line a line of it (cut at CR LF, CR or LF; `html` begins an
 /// item, `+` continues it, the line after one space, none for an empty
-/// line), a js or signals item one data line of its kind and bytes;
+/// line), a placement one data line of its kind and selector and then
+/// its markup's lines, each `+`, a removal one data line of its kind and
+/// selector, a js or signals item one data line of its kind and bytes;
 /// then the blank line.
 pub fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) void {
     out.raw("event: kissly\ndata: at ");
@@ -4771,23 +4801,16 @@ pub fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) v
     out.raw("\n");
     for (items) |item| {
         switch (item.kind) {
-            .html => {
-                var start: usize = 0;
-                // Bounded: a line for each line break, and the last.
-                for (0..item.bytes.len + 1) |line_index| {
-                    const end = std.mem.indexOfAnyPos(u8, item.bytes, start, "\r\n");
-                    const line = item.bytes[start .. end orelse item.bytes.len];
-                    out.raw(if (line_index == 0) "data: html" else "data: +");
-                    if (line.len > 0) {
-                        out.raw(" ");
-                        out.raw(line);
-                    }
-                    out.raw("\n");
-                    const at = end orelse break;
-                    const crlf = item.bytes[at] == '\r' and at + 1 < item.bytes.len and
-                        item.bytes[at + 1] == '\n';
-                    start = at + @as(usize, if (crlf) 2 else 1);
-                } else unreachable;
+            .html => markup_lines_model(out, item.bytes, "data: html"),
+            .append, .prepend, .before, .after, .remove => {
+                const end = selector_model(item.kind, item.bytes).?;
+                const selector_len = if (item.kind.places()) end - 1 else end;
+                out.raw("data: ");
+                out.raw(@tagName(item.kind));
+                out.raw(" ");
+                out.raw(item.bytes[0..selector_len]);
+                out.raw("\n");
+                if (item.kind.places()) markup_lines_model(out, item.bytes[end..], "data: +");
             },
             .js, .signals => {
                 out.raw("data: ");
@@ -4801,11 +4824,35 @@ pub fn engine_event_model(out: *ModelOut, sum: u128, items: []const ModelItem) v
     out.raw("\n");
 }
 
+/// Markup a data line a line of it, cut at CR LF, CR or LF: the first
+/// `first`, the rest `+`, the line after one space, none for an empty
+/// line.
+fn markup_lines_model(out: *ModelOut, markup: []const u8, first: []const u8) void {
+    var start: usize = 0;
+    // Bounded: a line for each line break, and the last.
+    for (0..markup.len + 1) |line_index| {
+        const end = std.mem.indexOfAnyPos(u8, markup, start, "\r\n");
+        const line = markup[start .. end orelse markup.len];
+        out.raw(if (line_index == 0) first else "data: +");
+        if (line.len > 0) {
+            out.raw(" ");
+            out.raw(line);
+        }
+        out.raw("\n");
+        const at = end orelse break;
+        const crlf = markup[at] == '\r' and at + 1 < markup.len and markup[at + 1] == '\n';
+        start = at + @as(usize, if (crlf) 2 else 1);
+    } else unreachable;
+}
+
 /// A navigation's document: the html items as they are, inside the
 /// document that loads the engine unless their markup begins (after
 /// spaces, tabs and line breaks, in any case) with `<!doctype` or
 /// `<html`; then the inert answer script, its stamp, ` live` for a live
-/// page, and each js or signals item a line of its kind and bytes.
+/// page, and each js or signals item a line of its kind and bytes. A list
+/// that places or removes is never a document's (`items_unplaceable`):
+/// measured here, as `engine_measure` measures every list, its
+/// placements and removals are left out.
 fn engine_document_model(out: *ModelOut, sum: u128, live: bool, items: []const ModelItem) void {
     if (engine_document_wraps(items)) {
         out.raw("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-");
@@ -4821,6 +4868,7 @@ fn engine_document_model(out: *ModelOut, sum: u128, live: bool, items: []const M
     out.raw("\n");
     for (items) |item| {
         if (item.kind == .html) continue;
+        if (item.kind.targets()) continue;
         out.raw(@tagName(item.kind));
         out.raw(" ");
         out.raw(item.bytes);

@@ -64,6 +64,8 @@ export const closest = method(ofElement, 'closest')
 export const matches = method(ofElement, 'matches')
 export const append = method(ofElement, 'append')
 export const prepend = method(ofElement, 'prepend')
+export const before = method(ofElement, 'before')
+export const after = method(ofElement, 'after')
 export const remove = method(ofElement, 'remove')
 export const insertAdjacentElement = method(ofElement, 'insertAdjacentElement')
 // Moving a node without resetting its state, where the browser has it.

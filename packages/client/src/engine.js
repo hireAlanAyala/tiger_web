@@ -308,10 +308,15 @@ function declarationsRefusal(parsed, steps) {
   const replaced = []
   const brought = []
   for (const [index, step] of steps.entries()) {
-    if (step.action === 'run') continue
-    if (step.action === 'apply') declarationsStep(parsed, step, replaced, brought)
-    const last = index + 1 === steps.length || steps[index + 1].item !== step.item
-    if (!last) continue
+    const placement = step.action === 'run' ? parsed[step.item] : undefined
+    if (step.action === 'run' && placement === undefined) continue
+    if (placement !== undefined) {
+      if (!declarationsPlacement(placement, replaced, brought)) continue
+    } else {
+      if (step.action === 'apply') declarationsStep(parsed, step, replaced, brought)
+      const last = index + 1 === steps.length || steps[index + 1].item !== step.item
+      if (!last) continue
+    }
     const stay = [...scriptElements(document), ...brought.flatMap((root) => scriptElements(root))]
       .filter((script) => !replaced.some((element) => dom.contains(element, script)))
     try {
@@ -322,6 +327,20 @@ function declarationsRefusal(parsed, steps) {
     }
   }
   return null
+}
+
+// What a placement brings, and a removal takes away, for
+// `declarationsRefusal`: a removal's element as its selector names it
+// now, when it names one (one that names none or several stops the
+// answer at its turn). False when it changes no signals script.
+function declarationsPlacement(placement, replaced, brought) {
+  if (placement.malformed) return false
+  if (placement.kind !== 'remove') { brought.push(...placement.tops); return true }
+  let found
+  try { found = [...dom.querySelectorAllOf(document, placement.selector)] } catch { return false }
+  if (found.length !== 1) return false
+  replaced.push(found[0])
+  return true
 }
 
 // What one markup step replaces and brings, for `declarationsRefusal`.
@@ -714,6 +733,14 @@ function factsOf(answer, call, stream) {
   const items = []
   const brought = new Set() // ids an earlier item of this answer brings
   answer.items.forEach((item, index) => {
+    if (placed(item.kind)) {
+      // Its elements are known to the pieces after it, as markup's are.
+      const placement = placementParse(item)
+      parsed[index] = placement
+      items.push({ kind: item.kind })
+      if (!placement.malformed) for (const id of placementIds(placement)) brought.add(id)
+      return
+    }
     if (item.kind !== 'html') { items.push({ kind: item.kind }); return }
     const markup = markupParse(item.text)
     parsed[index] = markup
@@ -837,6 +864,102 @@ function signalsSet(value) {
   remember(record.effects, ['signals', value])
 }
 
+// --- placement and removal ---------------------------------------------------
+
+// The kinds that put markup next to one element a selector names
+// (`page.html(markup, { append | prepend | before | after: selector })`),
+// and the one that takes an element away (`page.remove(selector)`).
+const placements = new Set(['append', 'prepend', 'before', 'after'])
+const placed = (kind) => placements.has(kind) || kind === 'remove'
+
+// A placement's or a removal's item as the wire carries it: its selector, a
+// line feed and its markup; a removal's selector alone. The markup is
+// parsed with the answer's (`factsOf`), so that its elements' ids are known
+// to the pieces after it. -> { kind, selector, markup, tops, nodes, fragment } or
+// { kind, malformed } for an item that is not what the server writes.
+function placementParse(item) {
+  if (item.kind === 'remove') {
+    if (item.text.includes('\n')) return { kind: item.kind, malformed: true }
+    return { kind: item.kind, selector: item.text, markup: null, tops: [], nodes: [], fragment: null }
+  }
+  const at = item.text.indexOf('\n')
+  if (at < 1) return { kind: item.kind, malformed: true }
+  const markup = item.text.slice(at + 1)
+  const template = dom.createElement(document, 'template')
+  dom.innerHTMLSet(template, markup)
+  const fragment = template.content
+  const tops = []
+  const nodes = [] // its top elements and comments, for `markersMissing`
+  for (let node = dom.firstChild(fragment); node !== null; node = dom.nextSibling(node)) {
+    if (dom.nodeType(node) === Node.ELEMENT_NODE) tops.push(node)
+    if (dom.nodeType(node) !== Node.TEXT_NODE) nodes.push(node)
+  }
+  return { kind: item.kind, selector: item.text.slice(0, at), markup, tops, nodes, fragment }
+}
+
+// The ids of a placement's elements, its top ones and those inside them.
+function placementIds(placement) {
+  const ids = []
+  for (const top of placement.tops) {
+    if (dom.id(top) !== '') ids.push(dom.id(top))
+    for (const element of dom.querySelectorAll(top, '[id]')) ids.push(dom.id(element))
+  }
+  return ids
+}
+
+// The one element `selector` names on the page now. A selector the browser
+// does not read, or one that names none or several, stops the answer: the
+// render wrote it for one element it marked.
+function placementTarget(placement) {
+  let found
+  try { found = [...dom.querySelectorAllOf(document, placement.selector)] } catch (error) {
+    throw new PieceError(`${placement.kind}: ${JSON.stringify(placement.selector)} is no ` +
+      `selector this browser reads (${error.message})`)
+  }
+  if (found.length !== 1) {
+    throw new PieceError(`${placement.kind}: ${JSON.stringify(placement.selector)} matched ` +
+      `${found.length} elements; it names exactly one`)
+  }
+  return found[0]
+}
+
+// A placement or a removal, in its turn. Rule 2 holds as for markup: what a
+// stream drew, a call does not change (arrival.js, `placementAction`); one
+// it may not is said and not applied, as markup is, and the answer goes on.
+// Returns whether it was applied.
+function placementApply(placement, key) {
+  if (placement.malformed) {
+    throw new PieceError(`a ${placement.kind} item that is not what the server writes`)
+  }
+  const target = placementTarget(placement)
+  const action = arrival.placementAction(state, page, target, placement.kind, key)
+  if (action !== 'apply') {
+    const words = placement.kind === 'remove' ? 'removal' : 'placement'
+    report(`${words} not applied (${action})`, `${placement.kind} ${placement.selector}`)
+    return false
+  }
+  if (placement.kind === 'remove') {
+    dom.remove(target)
+    remember(record.effects, ['remove', placement.selector])
+    return true
+  }
+  // An id is one element's: markup placed with an id the page has already
+  // would make two. Markup that replaces an element by its id is
+  // `page.html(markup)` with no place.
+  for (const id of placementIds(placement)) {
+    if (dom.getElementById(document, id) !== null) {
+      throw new PieceError(`${placement.kind}: the markup holds an element of id ` +
+        `${JSON.stringify(id)}, and the page has one; page.html(markup) with no place ` +
+        `replaces an element by its id`)
+    }
+  }
+  if (development) markersMissing(placement.markup, placement.nodes)
+  const insert = { append: dom.append, prepend: dom.prepend, before: dom.before, after: dom.after }
+  insert[placement.kind](target, placement.fragment)
+  remember(record.effects, [placement.kind, placement.selector])
+  return true
+}
+
 // One answer, in one uninterrupted step. `via` names how it came, for the
 // record. Returns the decision, always: an answer the engine could not
 // read off the page or decide on is said, and is an answer it is done with.
@@ -881,6 +1004,7 @@ function received(answer, via, call, stream) {
     return decision
   }
   if (development) {
+    // A placement's are checked at its turn (`placementApply`).
     const applied = new Set(
       decision.steps.filter((step) => step.action === 'apply').map((step) => step.item))
     for (const item of applied) {
@@ -892,8 +1016,8 @@ function received(answer, via, call, stream) {
   // The engine's own line in the failure notice's element is not markup an
   // answer may morph: taken out, and put back after (liveNotice).
   if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
-  const stopped = piecesApply(answer, parsed, decision.steps)
-  if (stopped !== null && stream !== null) state = arrival.unshown(state, stream.key)
+  const { stopped, partial } = piecesApply(answer, parsed, decision.steps, stream)
+  if ((stopped !== null || partial) && stream !== null) state = arrival.unshown(state, stream.key)
   liveNotice()
   remember(record.applyMs, performance.now() - started)
   if (development) unmarkedBraces(dom.body(document))
@@ -909,15 +1033,22 @@ function received(answer, via, call, stream) {
 // draw, and markup after a js piece is not yet there when the code runs. A
 // piece that cannot be applied stops the answer there: the pieces after it
 // are not applied, because each was written assuming the ones before it
-// worked; what was applied stays, nothing is undone. Returns the error it
-// stopped at, or null.
-function piecesApply(answer, parsed, steps) {
+// worked; what was applied stays, nothing is undone. A placement or a
+// removal is read again after as markup is. Returns the error it stopped
+// at, or null, and whether a placement or a removal was not applied (rule
+// 2), which leaves a stream's event unshown as markup not applied does.
+function piecesApply(answer, parsed, steps, stream) {
   inStep = true
   let index = 0
+  let partial = false
   try {
     while (index < steps.length) {
       const step = steps[index]
-      if (step.action === 'run') {
+      if (step.action === 'run' && placed(answer.items[step.item].kind)) {
+        if (!placementApply(parsed[step.item], stream === null ? null : stream.key)) partial = true
+        index += 1
+        pageRead()
+      } else if (step.action === 'run') {
         effectApply(answer.items[step.item])
         index += 1
       } else {
@@ -928,7 +1059,7 @@ function piecesApply(answer, parsed, steps) {
       }
       redraw()
     }
-    return null
+    return { stopped: null, partial }
   } catch (error) {
     const piece = index < steps.length ? steps[index].item + 1 : steps.length
     const what = `piece ${piece} of ${answer.items.length} could not be applied; the pieces after it were not`
@@ -936,7 +1067,7 @@ function piecesApply(answer, parsed, steps) {
     report(what, error instanceof PieceError ? error.message : String(error))
     // What was applied before it is on the page: read and drawn as it is.
     try { pageRead(); redraw() } catch (again) { failed('the page could not be read again', again) }
-    return error
+    return { stopped: error, partial }
   } finally {
     inStep = false
   }

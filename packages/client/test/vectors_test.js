@@ -24,7 +24,7 @@ import net from 'node:net'
 import assert from 'node:assert/strict'
 import { EventReader, answerRead, answerScriptRead, eventSizeMax } from '../src/wire.js'
 import {
-  eventOf, answerScriptOf, documentOf, chunkOf, streamOpenOf, streamEndChunk, streamRefusalOf, noticeItems,
+  eventOf, answerScriptOf, documentOf, targets, chunkOf, streamOpenOf, streamEndChunk, streamRefusalOf, noticeItems,
 } from './stand_in/wire.js'
 import { callSendWhole, documentSendWhole, streamRefusalSend } from './stand_in/server.js'
 
@@ -43,12 +43,20 @@ for (const answer of vectors.answers) {
 
   // The stand-in writes the bytes the server writes.
   assert.equal(eventOf(stamp, answer.items), answer.event, where('the stand-in\'s event'))
-  assert.equal(answerScriptOf(stamp, answer.live, answer.items), answer.script, where('the stand-in\'s answer script'))
-  assert.equal(documentOf(vectors.build, stamp, answer.live, answer.items), answer.document, where('the stand-in\'s document'))
+  // A list that places or removes has no document (protocol 23): the
+  // server refuses a navigation's answer with one, and so does the stand-in.
+  const documentless = answer.items.some((item) => targets(item.kind))
+  assert.equal(answer.document === null, documentless, where('a document, unless it places'))
+  if (documentless) {
+    assert.throws(() => answerScriptOf(stamp, answer.live, answer.items), /places or removes nothing/, where('no script'))
+  } else {
+    assert.equal(answerScriptOf(stamp, answer.live, answer.items), answer.script, where('the stand-in\'s answer script'))
+    assert.equal(documentOf(vectors.build, stamp, answer.live, answer.items), answer.document, where('the stand-in\'s document'))
+  }
 
   // The engine reads the event back to the items: markup with CR LF and CR
   // as LF, every boundary kept. Fed whole, and a byte at a time.
-  const want = answer.items.map((item) => ({ kind: item.kind, text: item.kind === 'html' ? asLF(item.text) : item.text }))
+  const want = answer.items.map((item) => ({ kind: item.kind, text: item.kind === 'html' || targets(item.kind) ? asLF(item.text) : item.text }))
   for (const chunks of [[answer.event], [...answer.event]]) {
     const reader = new EventReader()
     const events = chunks.flatMap((chunk) => reader.feed(chunk))
@@ -61,6 +69,12 @@ for (const answer of vectors.answers) {
 
   // The answer script, as the browser hands the engine its text, and the
   // document ends with it.
+  if (documentless) {
+    assert.equal(streamOpenOf(answer.event), answer.stream_open, where('the stand-in\'s stream opening'))
+    assert.equal(chunkOf(answer.event), answer.stream_event, where('the stand-in\'s stream event'))
+    checks += 1
+    continue
+  }
   assert.ok(answer.document.endsWith(answer.script), where('the document ends with its script'))
   const text = answer.script.slice('<script type="kissly-answer">'.length, -'</script>'.length)
   const scriptRead = answerScriptRead(text)
@@ -105,8 +119,10 @@ let http_checks = 0
 for (const answer of vectors.answers) {
   const where = (what) => `${answer.name}: ${what}`
   assert.equal(await bytesOf(`/call/${encodeURIComponent(answer.name)}`, { kind: 'call', event: answer.event }), answer.call_response, where('the stand-in\'s call response'))
+  http_checks += 1
+  if (answer.document === null) { assert.equal(answer.document_response, null, where('no document response')); continue }
   assert.equal(await bytesOf(`/document/${encodeURIComponent(answer.name)}`, { kind: 'document', document: answer.document }), answer.document_response, where('the stand-in\'s document response'))
-  http_checks += 2
+  http_checks += 1
 }
 assert.equal(await bytesOf('/refusal', { kind: 'refusal', retryMs: vectors.stream_refusal_retry_ms }), vectors.stream_refusal, 'the stand-in\'s refusal, written')
 http_checks += 1

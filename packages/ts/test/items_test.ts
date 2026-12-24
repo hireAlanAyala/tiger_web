@@ -11,7 +11,9 @@
 
 import { pageMake, pageSeal, value, type Page, type RenderItem } from "../src/items.ts";
 import { handleAnswerEncode } from "../src/answer.ts";
-import { ItemKind, items_max, json_depth_max, page_max } from "../src/protocol_generated.ts";
+import {
+  ItemKind, items_max, json_depth_max, page_max, selector_max,
+} from "../src/protocol_generated.ts";
 
 let passed = 0;
 
@@ -172,5 +174,55 @@ throws(() => handleAnswerEncode(large, largeView, 0, "op", "ok", { kind: "none" 
   `the page is ${page_max + 1} bytes`, "two html items over page_max together, at the encoder too");
 throws(() => encode([html("a".repeat(2000))]), "its items are 2005 bytes, and the answer has " +
   `room for ${1024 - head - 1}`, "items over the buffer");
+
+// --- placement and removal (protocol 23)
+for (const kind of ["append", "prepend", "before", "after"] as const) {
+  const item = one((page) => page.html("<li id=\"r\">x</li>", { [kind]: "#list" } as any));
+  check(item.kind === kind && item.text === "#list\n<li id=\"r\">x</li>",
+    `${kind}: its selector, a line feed, its markup`, item);
+}
+check(one((page) => page.remove("ul > li:last-child")).text === "ul > li:last-child",
+  "remove: its selector alone");
+const placedOrder = (() => {
+  const page = pageMake();
+  page.html("<b id=\"a\">a</b>");
+  page.html("<i>n</i>", { append: "#a" });
+  page.set({ n: 1 });
+  page.remove("#old");
+  page.html("<hr>", { before: ".x" });
+  return pageSeal(page).map((item) => item.kind);
+})();
+check(JSON.stringify(placedOrder) === '["html","append","signals","remove","before"]',
+  "placements and removals keep their place in the order written", placedOrder);
+throws(() => one((page) => page.html("x", { append: "" })), "the selector is empty",
+  "placement: an empty selector");
+throws(() => one((page) => page.remove("a\nb")), "control character U+000A",
+  "remove: a line feed in the selector");
+throws(() => one((page) => page.remove("x".repeat(selector_max + 1))),
+  `the selector is ${selector_max + 1} bytes; a selector is at most ${selector_max}`,
+  "remove: a selector past selector_max");
+check(one((page) => page.remove("é".repeat(selector_max / 2))).kind === "remove",
+  "remove: a selector of selector_max bytes, counted in UTF-8");
+throws(() => one((page) => page.remove("\ud800")), "lone surrogate", "remove: a lone surrogate");
+throws(() => one((page) => page.remove(7 as any)), "selector is a number", "remove: not a string");
+throws(() => one((page) => page.html("x", { append: "#a", before: "#b" } as any)),
+  'place has "append", "before"', "placement: two places");
+throws(() => one((page) => page.html("x", { inside: "#a" } as any)), 'place has "inside"',
+  "placement: a key that is no place");
+throws(() => one((page) => page.html("x", "#a" as any)), "place is a string",
+  "placement: a selector with no place");
+throws(() => one((page) => page.html("<!doctype html><p>x</p>", { append: "#a" })),
+  "is not placed", "placement: a whole document");
+throws(() => one((page) => { page.html("<!doctype html><p>x</p>"); page.html("y", { append: "#a" }); }),
+  "is the only markup of its page", "placement: beside a document");
+// Its markup counts toward page_max; its selector does not.
+throws(() => one((page) => { page.html("a".repeat(page_max)); page.html("b", { after: "#a" }); }),
+  `the page's markup would be ${page_max + 1} bytes`, "placement: markup over page_max");
+check(one((page) => page.html("a".repeat(page_max), { after: "#" + "s".repeat(200) })).kind === "after",
+  "placement: page_max of markup beside its selector");
+// The encoder counts its markup as the server does.
+throws(() => handleAnswerEncode(large, largeView, 0, "op", "ok", { kind: "none" }, false, [], [],
+  [{ kind: "html", text: "a".repeat(page_max - 1) }, { kind: "append", text: "#x\nbb" }]),
+  `the page is ${page_max + 1} bytes`, "a placement's markup over page_max, at the encoder too");
 
 console.log(`items_test: ${passed} assertions passed`);

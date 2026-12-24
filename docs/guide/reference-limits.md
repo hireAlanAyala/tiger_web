@@ -54,8 +54,11 @@ whole reasoning is written beside it.
 - **A live page, as one event of its stream:** 65,095 bytes. A stream never
   borrows a larger buffer: one per stream would be held for the stream's whole
   life. `stream_page_max`
-- **Items in a render's list:** 16. A render sends a picture, an instruction
-  or two and a few values. `items_max`
+- **Pieces a render writes on `page`:** 16. A render sends a picture, an
+  instruction or two and a few values. `items_max`
+- **The selector of `page.html(markup, { append: selector })` and
+  `page.remove`:** 256 bytes. A selector names one element its page marked
+  beforehand, by an id or a class. `selector_max`
 
 ## A project's files
 

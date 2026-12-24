@@ -328,7 +328,8 @@ export function handleAnswerEncode(
 
 /// The render's items, each `[kind:1][len:4 BE][bytes]`, encoded where
 /// they go, from `start`, just past their count. Returns where they
-/// end. The html items together are the page, held to `page_max`.
+/// end. The markup of the html items and the placements together is
+/// the page, held to `page_max`.
 function itemsEncode(
   buf: Uint8Array, dv: DataView, start: number, operation: string,
   items: readonly RenderItem[],
@@ -346,6 +347,11 @@ function itemsEncode(
       : { read: 0, written: 0 };
     if (entry.kind === "html") pageBytes += read < entry.text.length
       ? Buffer.byteLength(entry.text, "utf8") : written;
+    // A placement's markup is past its selector and line feed (items.ts).
+    if (placementIs(entry.kind)) {
+      const markup = entry.text.slice(entry.text.indexOf("\n") + 1);
+      pageBytes += Buffer.byteLength(markup, "utf8");
+    }
     if (pageBytes > page_max) throw pageOverLimit(operation, pageBytes);
     if (pos > buf.length || read < entry.text.length) {
       let needed = 0;
@@ -359,6 +365,10 @@ function itemsEncode(
     pos += written;
   }
   return pos;
+}
+
+function placementIs(kind: RenderItem["kind"]): boolean {
+  return kind === "append" || kind === "prepend" || kind === "before" || kind === "after";
 }
 
 /// A page over what one response carries: `page_max`, the page of one

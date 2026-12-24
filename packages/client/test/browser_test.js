@@ -201,6 +201,7 @@ try {
   if (runs('T')) await sectionT()
   if (runs('U')) await sectionU()
   if (runs('V')) await sectionV()
+  if (runs('W')) await sectionW()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -1245,6 +1246,67 @@ async function sectionV() {
     [await value('message'), (await reports()).slice(r0)],
     ['after the promise', ["a js item's promise rejected (after the answer was applied): Error: later"]])
   quiet(/could not be applied|promise rejected/)
+}
+
+// Placement and removal (protocol 23): page.html(markup, { append |
+// prepend | before | after: selector }) and page.remove(selector), each at
+// its turn among the other pieces; a selector that names no element, two,
+// or none a browser reads, and markup with an id the page has, stop the
+// answer; rule 2 holds for them; and the build's selector check agrees with
+// this browser (packages/vectors/selector_vectors.json).
+async function sectionW() {
+  section = 'W'
+  const answer = async (which) => settle(await start(`kissly.action.edge_answer(null, { which: '${which}' })`))
+  const value = (name) => js(`kissly.debug.value('${name}') ?? null`)
+  const quiet = (pattern) => { for (let i = logs.length - 1; i >= 0; i--) if (pattern.test(logs[i])) logs.splice(i, 1) }
+  const stops = 'piece 2 of 3 could not be applied; the pieces after it were not: '
+  control.reset()
+  await open('/edge')
+  check('each placement and a removal, in the order written: a run between them sees the page as the pieces before it left it',
+    [await answer('place-each'), await js('window.__lists')],
+    ['resolved', [['one', 'two', 'a', 'b'], ['before', 'zero', 'two', 'after', 'a', 'b']]])
+  for (const [which, words] of [
+    ['place-none', 'append: "#nothing" matched 0 elements; it names exactly one'],
+    ['place-two', 'after: ".twin" matched 2 elements; it names exactly one'],
+    ['remove-none', 'remove: "#gone" matched 0 elements; it names exactly one'],
+    ['place-duplicate', 'append: the markup holds an element of id "child", and the page has one; ' +
+      'page.html(markup) with no place replaces an element by its id'],
+  ]) {
+    const r0 = (await reports()).length
+    check(`${which}: the answer stops there, the piece before it applied and the one after not, and it is said`,
+      [await answer(which), await value('message'), (await reports()).slice(r0)], ['resolved', 'before', [stops + words]])
+  }
+  check('... and the duplicate was not placed', await js(`document.querySelectorAll('#child').length`), 1)
+  const r1 = (await reports()).length
+  const unread = [await answer('place-unread'), await value('message'), (await reports()).slice(r1)]
+  check('a selector this browser does not read stops the answer the same way, in the browser\'s words',
+    [unread[0], unread[1], unread[2].length, unread[2][0]?.startsWith(stops + 'append: "ul >" is no selector this browser reads (')],
+    ['resolved', 'before', 1, true])
+  check('an element a placement brought is there for a later piece that names it by id',
+    [await answer('place-then-target'), await text('#l9')], ['resolved', 'replaced by id'])
+  quiet(/could not be applied/)
+  const navigation = await fetch(base + '/edge/answer?which=place-each')
+  check('a navigation\'s answer that places is refused: its document is the page whole',
+    (await navigation.text()).includes('<h1>This could not be done</h1>'), true)
+
+  // Rule 2: a call's placement inside the live part, and its removal of an
+  // element the stream drew, are not applied, and said; the answer goes on.
+  control.reset()
+  await open('/clobber?shape=div')
+  await settle(await start(`kissly.action.get_clobber_live(null, { shape: 'div' })`))
+  const r2 = (await reports()).length
+  check('rule 2: a call does not place into, or remove from, what a stream drew; beside it, it does, and the answer goes on',
+    [await answer('place-live'), await js(`document.getElementById('pl')`), await text('#lqty') !== null,
+      await text('#pl2'), await value('message'), (await reports()).slice(r2)],
+    ['resolved', null, true, 'beside', 'went on',
+      ['placement not applied (skip-drawn): append #live-part', 'removal not applied (skip-drawn): remove #lqty']])
+
+  // The build's check of a literal selector against this browser: what it
+  // refuses, the browser refuses; what it passes, the browser reads.
+  const cases = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'vectors', 'selector_vectors.json'), 'utf8'))
+  const verdicts = await js(`${JSON.stringify(cases)}.map((c) => { try { document.querySelectorAll(c.selector); return false } catch { return true } })`)
+  check(`the build's selector check agrees with this browser on each of its ${cases.length} cases`,
+    cases.filter((c, i) => c.refused !== verdicts[i]).map((c) => c.selector), [])
 }
 
 async function sectionI() {

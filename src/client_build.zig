@@ -38,6 +38,7 @@ const diagnostic = @import("build_diagnostic.zig");
 const html = @import("client_html.zig");
 const js = @import("client_js.zig");
 const literals_reader = @import("client_literals.zig");
+const client_selector = @import("client_selector.zig");
 const closure_reader = @import("client_closure.zig");
 const markup = @import("client_markup.zig");
 const client_engine = @import("client_engine.zig");
@@ -153,6 +154,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
             .literals = read.items,
             .calls = read.calls,
             .returns = read.returns,
+            .selectors = read.selectors,
             .failure = read.failure,
             .pass = try markup.pass_run(arena, content, read.items),
         };
@@ -165,6 +167,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     for (files) |*file| try file.scripts_read();
     for (files) |*file| try file.compile();
     for (files) |*file| try file.codes_read();
+    for (files) |*file| file.selectors_check();
     try project.renders_check(files);
     // The one thing that depends on whether anything compiled: a page
     // of a project with a piece loads the engine, under a policy that
@@ -509,6 +512,7 @@ const FileBuild = struct {
     literals: []const Literal,
     calls: []const literals_reader.Call,
     returns: []const literals_reader.Return,
+    selectors: []const literals_reader.Selector,
     failure: ?literals_reader.Failure,
     pass: markup.Pass,
     /// The signals the file's scripts declare, and where first.
@@ -1785,6 +1789,19 @@ const FileBuild = struct {
     // -----------------------------------------------------------------
     // page.run(code, values)
     // -----------------------------------------------------------------
+
+    /// Each selector of a placement or a removal written as a string
+    /// (`client_literals.Selector`), against what every browser refuses
+    /// (`client_selector.zig`): one the build refuses would stop its
+    /// answer at its piece in the browser.
+    fn selectors_check(file: *FileBuild) void {
+        for (file.selectors) |selector| {
+            const refusal = client_selector.check(selector.text) orelse continue;
+            file.refuse(.client_selector_invalid, selector.span, client_selector.words(
+                refusal.reason,
+            )) catch {};
+        }
+    }
 
     fn codes_read(file: *FileBuild) !void {
         for (file.calls) |call| {

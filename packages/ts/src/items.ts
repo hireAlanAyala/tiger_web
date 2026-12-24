@@ -11,6 +11,15 @@
 // - `page.run(code, values)`: code the browser runs, the text fixed in
 //   the source, a server value beside it in `values`: one line of JSON,
 //   `{"code":...,"values":{...}}`.
+// - `page.html(markup, { append | prepend | before | after: selector })`:
+//   markup put at that place of the one element `selector` names, the
+//   selector, a line feed, then the markup (protocol 23).
+// - `page.remove(selector)`: the one element `selector` names, taken
+//   away; the selector alone.
+//
+// A selector is anything `document.querySelector` takes, 1 to
+// `selector_max` bytes with no control character; the browser reads it
+// at the piece's turn, and it must match exactly one element there.
 //
 // The render returns nothing. The SDK encodes the list as the items of
 // the handle answer (answer.ts, `handleAnswerEncode`, protocol 19); the
@@ -31,12 +40,16 @@
 // one as an escape, which the server refuses as no JSON a browser reads
 // alike.
 //
-// Only the engine's answers carry a set or run piece: to a request the
-// page's script did not send (a navigation of a page without the
-// engine, a Datastar request) an answer with one fails, nothing of it
-// applied (`items_undeliverable`).
+// Only the engine's answers carry a set, run, placement or removal
+// piece: to a request the page's script did not send (a navigation of a
+// page without the engine, a Datastar request) an answer with one fails,
+// nothing of it applied (`items_undeliverable`). A navigation's answer
+// is the page whole: one that places or removes fails too
+// (`items_unplaceable`).
 
-import { ItemKind, items_max, json_depth_max, page_max } from "./protocol_generated.ts";
+import {
+  ItemKind, items_max, json_depth_max, page_max, selector_max,
+} from "./protocol_generated.ts";
 
 export type RenderItemKind = keyof typeof ItemKind;
 
@@ -53,7 +66,11 @@ export interface RenderItem {
 export interface Page {
   /// Markup, put in place by its elements' ids; a whole document (it
   /// begins with `<!doctype` or `<html`) is the only markup of its page.
-  html(markup: string): void;
+  /// With a place, new markup put beside the one element its selector
+  /// names: inside it, last or first, or before or after it.
+  html(markup: string, place?: Place): void;
+  /// The one element `selector` names, taken away.
+  remove(selector: string): void;
   /// New values for signals, by name.
   set(values: Record<string, boolean | number | string>): void;
   /// JavaScript the browser runs when its turn in the answer comes, with
@@ -62,6 +79,16 @@ export interface Page {
   /// `values`.
   run(code: string, values?: Record<string, unknown>): void;
 }
+
+/// Where `page.html` puts its markup, relative to one element the page
+/// marked beforehand: exactly one of the four, its value a selector.
+export type Place =
+  | { readonly append: string }
+  | { readonly prepend: string }
+  | { readonly before: string }
+  | { readonly after: string };
+
+const placeKeys = ["append", "prepend", "before", "after"] as const;
 
 /// The list a page holds, and whether it may still be written. Kept
 /// beside the page and not on it: a render sees only its methods.
@@ -86,28 +113,41 @@ export function pageMake(): Page {
     items: [], markupBytes: 0, document: false, sealed: false, refused: null,
   };
   const page: Page = Object.freeze({
-    html(markup: string): void {
+    html(markup: string, place?: Place): void {
+      const what = place === undefined ? "page.html(markup)" : "page.html(markup, place)";
       if (typeof markup !== "string") {
-        throw new Error(`page.html(markup): markup is ${describe(markup)}; it is a string`);
+        throw new Error(`${what}: markup is ${describe(markup)}; it is a string`);
       }
+      const where = place === undefined ? null : placeRead(place);
       const refusal = markupRefusal(markup);
-      if (refusal !== null) throw new Error(`page.html(markup): ${refusal}`);
+      if (refusal !== null) throw new Error(`${what}: ${refusal}`);
       const document = documentIs(markup);
-      const markupAny = state.items.some((each) => each.kind === "html");
+      if (document && where !== null) {
+        throw new Error(
+          `${what}: a whole document (markup that begins with <!doctype or <html) is not ` +
+          `placed; page.html(document), with no place, is the page`);
+      }
+      const markupAny = state.items.some((each) => each.kind === "html" || placed(each.kind));
       if (document && markupAny || state.document) {
         throw refuse(state, new Error(
-          `page.html(markup): a whole document (markup that begins with <!doctype or <html) ` +
+          `${what}: a whole document (markup that begins with <!doctype or <html) ` +
           `is the only markup of its page, and this page has other markup`));
       }
       const bytes = state.markupBytes + Buffer.byteLength(markup, "utf8");
       if (bytes > page_max) {
         throw refuse(state, new Error(
-          `page.html(markup): the page's markup would be ${bytes} bytes; the most a response ` +
+          `${what}: the page's markup would be ${bytes} bytes; the most a response ` +
           `carries is ${page_max}. Paginate, or render less`));
       }
-      push(state, "html", markup, "page.html(markup)");
+      if (where === null) push(state, "html", markup, what);
+      else push(state, where.kind, `${where.selector}\n${markup}`, what);
       state.markupBytes = bytes;
       state.document = document;
+    },
+    remove(selector: string): void {
+      const refusal = selectorRefusal(selector);
+      if (refusal !== null) throw new Error(`page.remove(selector): ${refusal}`);
+      push(state, "remove", selector, "page.remove(selector)");
     },
     set(values: Record<string, boolean | number | string>): void {
       if (!plainObject(values)) {
@@ -184,6 +224,55 @@ function push(state: PageState, kind: RenderItemKind, text: string, what: string
       `pieces`));
   }
   state.items.push(Object.freeze({ kind, text }));
+}
+
+/// Whether an item of the kind is a placement (protocol 23).
+function placed(kind: RenderItemKind): boolean {
+  return kind === "append" || kind === "prepend" || kind === "before" || kind === "after";
+}
+
+/// The place `page.html` was given: one of the four keys, its value a
+/// selector.
+function placeRead(place: unknown): { kind: typeof placeKeys[number]; selector: string } {
+  const words = `one of { append: selector }, { prepend: selector }, { before: selector } ` +
+    `and { after: selector }`;
+  if (!plainObject(place)) {
+    throw new Error(`page.html(markup, place): place is ${describe(place)}; it is ${words}`);
+  }
+  const keys = Object.keys(place);
+  const kind = placeKeys.find((key) => key === keys[0]);
+  if (keys.length !== 1 || kind === undefined) {
+    throw new Error(
+      `page.html(markup, place): place has ${keys.length === 0 ? "no key" :
+        keys.map((key) => JSON.stringify(key)).join(", ")}; it is ${words}`);
+  }
+  const selector = (place as Record<string, unknown>)[kind];
+  const refusal = selectorRefusal(selector);
+  if (refusal !== null) throw new Error(`page.html(markup, { ${kind}: selector }): ${refusal}`);
+  return { kind, selector: selector as string };
+}
+
+const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/// What is wrong with a selector the browser would be given, or null:
+/// a string of 1 to `selector_max` bytes with no control character.
+/// What it says is the browser's to read; the build checks a literal
+/// one (src/client_selector.zig).
+function selectorRefusal(selector: unknown): string | null {
+  if (typeof selector !== "string") return `selector is ${describe(selector)}; it is a string`;
+  if (selector.length === 0) return "the selector is empty; it names the one element to change";
+  const bytes = Buffer.byteLength(selector, "utf8");
+  if (bytes > selector_max) {
+    return `the selector is ${bytes} bytes; a selector is at most ${selector_max}`;
+  }
+  const control = /[\x00-\x1f\x7f]/.exec(selector);
+  if (control !== null) {
+    const code = control[0].charCodeAt(0).toString(16).padStart(4, "0").toUpperCase();
+    return `the selector holds the control character U+${code} at ${control.index}; it holds none`;
+  }
+  // Encoded as UTF-8 it would be U+FFFD: another selector than written.
+  if (loneSurrogate.test(selector)) return "the selector holds a lone surrogate";
+  return null;
 }
 
 function refuse(state: PageState, error: Error): Error {

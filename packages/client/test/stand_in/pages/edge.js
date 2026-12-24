@@ -56,6 +56,7 @@ ${script}
 <p id="e-q"><!--k:33--><!--/k--></p>
 ${ctx.prefetched.assign ? '<p id="assign"><!--k:30--><!--/k--></p>' : ''}
 <div id="parent"><p id="child">old</p></div>
+<section id="places"><ul id="list"><li id="l1">one</li></ul><p class="twin">a</p><p class="twin">b</p></section>
 </body>
 </html>`)
 }
@@ -115,11 +116,58 @@ const edgeAnswers = {
     page.run('notCompiled()')
     page.set({ message: 'after' })
   },
+  // Placement and removal (protocol 23), each at its turn among the rest.
+  'place-each': (page) => {
+    page.html('<li id="l2">two</li>', { append: '#list' })
+    page.run(listCode)
+    page.html('<li id="l0">zero</li>', { prepend: '#list' })
+    page.html('<p id="lb">before</p>', { before: '#list' })
+    page.html('<p id="la">after</p>', { after: '#list' })
+    page.remove('#l1')
+    page.run(listCode)
+  },
+  'place-none': (page) => {
+    page.set({ message: 'before' })
+    page.html('<li>x</li>', { append: '#nothing' })
+    page.set({ message: 'after' })
+  },
+  'place-two': (page) => {
+    page.set({ message: 'before' })
+    page.html('<b>x</b>', { after: '.twin' })
+    page.set({ message: 'after' })
+  },
+  'remove-none': (page) => {
+    page.set({ message: 'before' })
+    page.remove('#gone')
+    page.set({ message: 'after' })
+  },
+  'place-duplicate': (page) => {
+    page.set({ message: 'before' })
+    page.html('<div><p id="child">a second</p></div>', { append: '#places' })
+    page.set({ message: 'after' })
+  },
+  'place-unread': (page) => {
+    page.set({ message: 'before' })
+    page.html('<b>x</b>', { append: 'ul >' })
+    page.set({ message: 'after' })
+  },
+  'place-then-target': (page) => {
+    page.html('<li id="l9">placed</li>', { append: '#list' })
+    page.html('<li id="l9">replaced by id</li>')
+  },
+  // On the clobber page, whose live part a stream draws: rule 2.
+  'place-live': (page) => {
+    page.html('<span id="pl">x</span>', { append: '#live-part' })
+    page.remove('#lqty')
+    page.html('<p id="pl2">beside</p>', { after: '#named' })
+    page.set({ message: 'went on' })
+  },
   'rejects': (page) => {
     page.run('return Promise.reject(new Error(why))', { why: 'later' })
     page.set({ message: 'after the promise' })
   },
 }
+const listCode = 'window.__lists = (window.__lists || []).concat([[...document.getElementById("places").querySelectorAll("li, p")].map((e) => e.textContent)])'
 const seenCode = 'window.__seen = (window.__seen || []).concat([[document.getElementById("e-message").textContent, document.getElementById("later") !== null]])'
 const laterMarkup = '<div id="parent"><p id="child">old</p><p id="later">later</p></div>'
 export const renderMade = (ctx, page) => {

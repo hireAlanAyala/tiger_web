@@ -846,6 +846,7 @@ fn section_write(
     }
     out.raw("</pre>");
     if (shown.cause == .items_undeliverable) out.raw(items_undeliverable_help);
+    if (shown.cause == .items_unplaceable) out.raw(items_unplaceable_help);
     const written = shown.written orelse {
         out.raw("<p>Not recorded: this server keeps no failure record (there was no room " ++
             "for it when it started; its log says so).</p></section>");
@@ -885,16 +886,28 @@ fn section_write(
 /// What a developer can do about `items_undeliverable`: what happened,
 /// why nothing was saved, and the two ways on. Words alone, so that the
 /// section's bound (`section_words_max`) holds it.
-const items_undeliverable_help = "<p>Its render returned a <code>js</code> or " ++
-    "<code>signals</code> item. Only the page&#39;s script, the engine, applies one, " ++
+const items_undeliverable_help = "<p>Its render wrote <code>page.set</code>, " ++
+    "<code>page.run</code>, a placement or <code>page.remove</code>. Only the " ++
+    "page&#39;s script, the engine, applies one, " ++
     "when its call (<code>action.&lt;name&gt;(...)</code>) sent the request; this " ++
     "request did not come from it: a form or a link with no script, another program " ++
     "such as curl, or a Datastar request. The answer was checked before the commit, " ++
     "so nothing was saved, and the reader was told so. If the action is only ever " ++
     "called by the page&#39;s script, nothing needs to change. If it should work " ++
-    "without it too, return its markup alone (strings or <code>html</code> items) " ++
+    "without it too, write its markup alone (<code>page.html(markup)</code>) " ++
     "when <code>ctx.dispatch</code> is null: it is for every request no call of the " ++
     "page&#39;s script made.</p>";
+
+/// What a developer can do about `items_unplaceable`, in the same
+/// bound.
+const items_unplaceable_help = "<p>Its render placed or removed an element " ++
+    "(<code>page.html(markup, { append: selector })</code> and its kin, " ++
+    "<code>page.remove(selector)</code>) in the answer to a navigation. A " ++
+    "navigation&#39;s answer is the whole page, put in place at once, so there is no " ++
+    "page yet to place into; only a call&#39;s answer or a live page&#39;s event places " ++
+    "or removes. The answer was checked before the commit, so nothing was saved. Write " ++
+    "the whole page with <code>page.html(markup)</code> when <code>ctx.dispatch</code> " ++
+    "is null: it is for every request no call of the page&#39;s script made.</p>";
 
 /// `failure_record.Duration.write`, for `Out.print`.
 const DurationText = struct {
@@ -1699,6 +1712,12 @@ test "failure page: the record's section: the worst case fits" {
     section_write(&words, .failed, &development.shown.?, development.db_path(), .page);
     try testing.expect(std.mem.indexOf(u8, words.written(), items_undeliverable_help) != null);
     try testing.expect(words.written().len <= section_words_max);
+    least.cause = .items_unplaceable;
+    development.shown_set(least);
+    words = Out{ .buffer = &section_buffer };
+    section_write(&words, .failed, &development.shown.?, development.db_path(), .page);
+    try testing.expect(std.mem.indexOf(u8, words.written(), items_unplaceable_help) != null);
+    try testing.expect(words.written().len <= section_words_max);
 
     // Every value at its longest, each byte the one that grows most.
     const path = "'" ** db_path_max;
@@ -1744,6 +1763,20 @@ test "failure page: the record's section: the worst case fits" {
     );
     try testing.expect(len <= development_response_size_max);
     try testing.expect(len <= http.send_buf_max);
+    // The other cause with words of its own, on the page of its outcome.
+    most.cause = .items_unplaceable;
+    development.shown_set(most);
+    const unplaceable_len = write_development(
+        buffer,
+        .failed,
+        .outcome,
+        false,
+        cookie,
+        most.reference,
+        &development,
+    );
+    try testing.expect(unplaceable_len <= development_response_size_max);
+    try testing.expect(unplaceable_len <= http.send_buf_max);
 }
 
 test "failure page: a navigation that needs its page's script: its words, the outcome failed" {

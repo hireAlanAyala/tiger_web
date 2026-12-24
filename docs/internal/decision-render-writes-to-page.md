@@ -30,6 +30,10 @@ export function render(ctx: RenderContext, page: Page) {
 ```
 
 - `page.html(markup)`: markup put in place by its elements' ids.
+- `page.html(markup, { append | prepend | before | after: selector })`:
+  new markup placed relative to the one element the selector names
+  (see "Placement").
+- `page.remove(selector)`: that element removed.
 - `page.set(values)`: new values for signals (was `signals(values)`).
 - `page.run(code, values)`: code the browser runs in its turn (was
   `js(code, values)`).
@@ -38,8 +42,9 @@ The names are chosen, the owner's to change. Each call pushes one
 piece onto one list (`packages/ts/src/items.ts`, `pageMake`); the
 render returns nothing. The list is made fresh for each CALL and
 sealed when the render returns (`pageSeal`): a call after that throws,
-in the call's name. The wire is unchanged: each piece is one item of
-the handle answer, in the order of the calls (protocol 22).
+in the call's name. Each piece is one item of the handle answer, in
+the order of the calls; placements and removals are item kinds 4 to 8
+(protocol 23, `docs/guide/sidecar-protocol.md`).
 
 Removed, with no alias: the returned string, the returned list, and
 the SDK's exports `html`, `js` and `signals`. A render that returns a
@@ -74,6 +79,15 @@ The build refuses:
   undefined` and `return void ...` pass, and so does a return of a
   call (`return helper(ctx, page)`), which may be a helper that writes
   and returns nothing.
+- `client_selector_invalid`: a selector written as a literal
+  (`page.remove("...")`, `page.html(m, { append: "..." })`) that no
+  browser reads (`src/client_selector.zig`). The check is
+  conservative: it refuses only what all three browsers refuse, so a
+  selector it passes may still be one a browser does not take (Firefox
+  alone refuses `:is(a]`), and inside brackets and parentheses it
+  checks nothing, as CSS Syntax closes them at the end. Its cases are
+  `packages/vectors/selector_vectors.json`, which the browser tests
+  run in Chromium, Firefox and WebKit.
 - The existing rules, now on `page.run` and `page.set`: the code of
   `page.run` is compiled and its `values` named literally; a read's
   render may not `page.set` a signal the browser's code assigns.
@@ -88,6 +102,8 @@ What it cannot see, and what catches it instead:
   engine refuses it ("js code the build never compiled"). The read
   render's `page.set` rule looks at the render's own body only.
 - A branch that writes nothing: the run time.
+- A selector that is not a literal, and whether a selector matches
+  exactly one element: the engine, at the piece's turn.
 
 ## The order of an answer
 
@@ -134,6 +150,41 @@ same render sent again is applied again, not taken for shown.
 A `run` whose code returns a promise is not awaited: what follows an
 `await` inside it runs after the answer, outside its order, and its
 rejection is caught and reported.
+
+## Placement
+
+From the owner's ruling: markup that goes beside what is on the page
+names the spot by a selector of an element the page marked. Chosen,
+the owner's to change: the option object on `page.html`
+(`{ append: selector }`, one key of `append`, `prepend`, `before`,
+`after`), `remove` as its own call, and the names.
+
+- The selector is read at the piece's turn, after the pieces before it
+  are applied, with `querySelectorAll`: it must match exactly one
+  element. None or several stops the answer there, saying how many
+  (`packages/client/src/engine.js`, `placementApply`), as a piece that
+  fails does.
+- Markup placed whose element has an id already on the page stops the
+  answer the same way: the page's ids are how markup finds its place,
+  and two elements of one id would leave the next answer for it
+  ambiguous.
+- What a live stream draws stays its own (rule 2 of `arrival.js`,
+  `placementAction`): a placement into a stream's element (or beside
+  one, in a parent it drew) or a removal of it or of what holds one,
+  from a call or another stream, is not applied, and it is reported;
+  the answer goes on (chosen: the same as markup for a stream's element
+  today). A stream's event that is not applied whole leaves no sum.
+  What a stream places is not claimed for it: its next event draws its
+  part again whole.
+- A navigation's answer never places or removes: the document is the
+  page whole, and there is nothing yet to place into. The server fails
+  it before the commit, nothing applied, cause `items_unplaceable`
+  (chosen over moving placements into the answer script: a placement
+  in a page's first load is markup the render can write in place).
+  Datastar's and other pages without the engine fail it as for a
+  `set` or `run` (`items_undeliverable`).
+- A placement's markup counts toward `page_max` with the html pieces'.
+  A selector is at most `selector_max` (256) bytes, no control byte.
 
 ## The first load
 

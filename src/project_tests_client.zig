@@ -231,6 +231,7 @@ const tally_source =
     \\  state = "answered";
     \\}</script>
     \\<p id="last">Nothing added yet.</p>
+    \\<ul id="log">${total === 0 ? `<li id="hint">Nothing yet</li>` : ""}</ul>
     \\<button id="add" onclick="add('pear')">Add ({{total}} so far, {{state}})</button>
     \\<button id="quiet" onclick="/*
     \\export const evil = 1 */ void 0">Quiet</button>
@@ -262,8 +263,11 @@ const tally_source =
     \\
     \\// [render] .add_tally
     \\export function add_render(ctx: RenderContext, page: Page): void {
+    \\  const total = Number(ctx.prefetched.tally.total);
     \\  page.html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`);
-    \\  page.set({ total: Number(ctx.prefetched.tally.total) + 1 });
+    \\  page.html(`<li>${esc(ctx.data.name)}</li>`, { append: "#log" });
+    \\  if (total === 0) page.remove("#hint");
+    \\  page.set({ total: total + 1 });
     \\}
     \\
 ;
@@ -529,7 +533,8 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
     try std.testing.expect(other.header("Cache-Control") == null);
 
     // The engine's call, as the engine sends it: one `kissly` event,
-    // stamped with the build, the render's items in order.
+    // stamped with the build, the render's pieces in the order it wrote
+    // them: its markup, a placement, a removal and its signals.
     const body = "{\"id\":\"" ++ "a" ** 32 ++ "\",\"name\":\"pear\"}";
     const call_format = "POST /tally/add HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
         "Content-Type: application/json\r\nContent-Length: {d}\r\n" ++
@@ -541,6 +546,8 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
     try std.testing.expectEqualStrings("text/event-stream", call.header("Content-Type").?);
     try expect_holds(call.body, try shell.fmt("event: kissly\ndata: at {s} ", .{&build}));
     try expect_holds(call.body, "\ndata: html <p id=\"last\">Added pear.</p>\n" ++
+        "data: append #log\ndata: + <li>pear</li>\n" ++
+        "data: remove #hint\n" ++
         "data: signals {\"total\":1}\n\n");
 
     // A page of another build is told so, and nothing is written.

@@ -57,6 +57,7 @@ comptime {
     _ = @import("tree_sitter.zig");
     _ = @import("client_html.zig");
     _ = @import("client_literals.zig");
+    _ = @import("client_selector.zig");
     _ = @import("client_closure.zig");
     _ = @import("client_js.zig");
     _ = @import("client_markup.zig");

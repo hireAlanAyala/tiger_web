@@ -233,9 +233,22 @@ pub const Import = struct {
     text: ?[]const u8,
 };
 
+/// The selector of a placement or a removal written as one plain
+/// string: `page.html(markup, { append: "#list" })` (prepend, before,
+/// after alike) and `page.remove("#row")`. The build checks its syntax
+/// (`client_selector.zig`); one written any other way is the browser's
+/// to read at the piece's turn.
+pub const Selector = struct {
+    /// The string, its quotes included.
+    span: Span,
+    text: []const u8,
+};
+
 pub const Literals = struct {
     items: []const Literal,
     calls: []const Call,
+    /// In the order they begin.
+    selectors: []const Selector = &.{},
     /// In the order they begin.
     returns: []const Return = &.{},
     /// In no order.
@@ -296,6 +309,7 @@ pub fn read(arena: std.mem.Allocator, content: []const u8, language: Language) !
         .calls = reader.calls.items,
         .returns = reader.returns.items,
         .imports = reader.imports.items,
+        .selectors = reader.selectors.items,
         .failure = null,
     };
 }
@@ -356,6 +370,7 @@ const Reader = struct {
     calls: std.ArrayListUnmanaged(Call) = .{},
     returns: std.ArrayListUnmanaged(Return) = .{},
     imports: std.ArrayListUnmanaged(Import) = .{},
+    selectors: std.ArrayListUnmanaged(Selector) = .{},
     frames: std.ArrayListUnmanaged(Frame) = .{},
     failure: ?Failure = null,
     holes_named: u32 = 0,
@@ -712,6 +727,13 @@ const Reader = struct {
         const receiver = function.child_by_field("object") orelse return;
         const property = function.child_by_field("property") orelse return;
         if (!text_is(receiver, content, "identifier", page_name)) return;
+        if (text_is(property, content, "property_identifier", "html")) {
+            return reader.selector_of_place(arguments);
+        }
+        if (text_is(property, content, "property_identifier", "remove")) {
+            const first = argument(arguments, 0) orelse return;
+            return reader.selector_read(first);
+        }
         const call_name: CallName = if (text_is(property, content, "property_identifier", "run"))
             .run
         else if (text_is(property, content, "property_identifier", "set"))
@@ -723,6 +745,51 @@ const Reader = struct {
             .open = arguments.start(),
             .literal = null,
             .object = try reader.object_of(call_name, arguments),
+        });
+    }
+
+    /// The selector of `page.html(markup, { place: "..." })`: an object
+    /// written in place of one member, a place's name and a string.
+    fn selector_of_place(reader: *Reader, arguments: ts.Node) Error!void {
+        const given_place = argument(arguments, 1) orelse return;
+        if (!std.mem.eql(u8, given_place.kind(), "object")) return;
+        var pair: ?ts.Node = null;
+        for (0..given_place.named_count()) |index| {
+            const member = given_place.named_child(@intCast(index));
+            if (std.mem.eql(u8, member.kind(), "comment")) continue;
+            if (pair != null or !std.mem.eql(u8, member.kind(), "pair")) return;
+            pair = member;
+        }
+        const given = pair orelse return;
+        const key = given.child_by_field("key") orelse return;
+        const places = [_][]const u8{ "append", "prepend", "before", "after" };
+        const named = for (places) |name| {
+            if (text_is(key, reader.content, "property_identifier", name)) break true;
+        } else false;
+        if (!named) return;
+        const value = given.child_by_field("value") orelse return;
+        try reader.selector_read(value);
+    }
+
+    /// A selector written as one plain string, recorded; anything else
+    /// is not read.
+    fn selector_read(reader: *Reader, node: ts.Node) Error!void {
+        if (!std.mem.eql(u8, node.kind(), "string")) return;
+        const start = node.start();
+        const decoded = sql.part_decode(
+            reader.content,
+            start + 1,
+            node.end(),
+            reader.content[start],
+            reader.scratch_bytes,
+            null,
+        ) catch return reader.stop(.unreadable, start);
+        if (decoded.substitution or decoded.stop != node.end() - 1) {
+            return reader.stop(.unreadable, start);
+        }
+        try reader.selectors.append(reader.arena, .{
+            .span = .{ .start = start, .end = node.end() },
+            .text = try reader.arena.dupe(u8, reader.scratch_bytes[0..decoded.len]),
         });
     }
 
@@ -1286,6 +1353,30 @@ test "client_literals: a function's returns, each with the body it is in" {
         try testing.expectEqualStrings(want[0], content[got.span.start..got.span.end]);
         try testing.expectEqual(want[1], got.value);
         try testing.expect(std.mem.startsWith(u8, content[got.function_body..], want[2]));
+    }
+}
+
+test "client_literals: the selectors of placements and removals written as strings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const content =
+        \\page.html(m, { append: "#list" }); page.html(m, { after: '.a > b' });
+        \\page.remove("#r\x31"); page.remove(id); page.html(m, { before: `#t` });
+        \\page.html(m, { prepend: x }); page.html(m, { append: "#a", before: "#b" });
+        \\page.html(m, { inside: "#c" }); other.remove("#d"); page.html("#e");
+    ;
+    const literals = try read_test(arena.allocator(), content);
+    try testing.expect(literals.failure == null);
+    const expected = [_]struct { []const u8, []const u8 }{
+        .{ "\"#list\"", "#list" },
+        .{ "'.a > b'", ".a > b" },
+        .{ "\"#r\\x31\"", "#r1" },
+    };
+    try testing.expectEqual(expected.len, literals.selectors.len);
+    for (expected, literals.selectors) |want, got| {
+        try testing.expectEqualStrings(want[0], content[got.span.start..got.span.end]);
+        try testing.expectEqualStrings(want[1], got.text);
     }
 }
 

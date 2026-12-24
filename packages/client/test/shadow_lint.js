@@ -28,6 +28,8 @@ export const plain = {
   // A signals script's text and the list parsed from it; the events kept
   // from before the first fill or from inside an answer's step.
   text: ['length'], sent: ['length'], kept: ['length'],
+  // The elements a placement's selector matched, spread into an array.
+  found: ['length'],
   // An attribute node, an event, a response, a URLSearchParams, a number.
   attribute: ['name'], event: ['target'], response: ['body'], query: ['toString'], b: ['toString'],
   // The engine's records: a binding and its part, a step of a decision, a
