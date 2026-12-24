@@ -11,6 +11,7 @@ from the example shop (`examples/ecommerce-ts`) for each.
 | One row, or something that must be unique | The schema: `CHECK`, `UNIQUE` | The database refuses the write; nothing of the request is saved |
 | What a handler expects of the rows it was given | An `assert` in the handler | The handler throws; nothing is saved |
 | A value that depends on the current one | A relative write: `SET inventory = inventory - ?2` | |
+| Two calls from one page that may cross | The design of the operation: a relative write, the version the page saw, or one call at a time | |
 | Time: what may follow what | The handler that decides the change, or rows that keep the history | |
 | Who may see what | Your `prefetch` and `render`, with `ctx.visitor` and `ctx.user` | |
 
@@ -212,6 +213,60 @@ A value the user sets is the exception. The shop's `update_product`
 writes the price and stock the user typed, as they typed them: that is
 the point of an edit. It refuses an edit made on an older page by its
 version (`version_conflict`).
+
+## Two calls from one page that may cross
+
+A page sends a call when it is made, and does not wait for the one
+before it: two writes from quick clicks may reach the server in either
+order. The framework does not reorder them. An operation is designed so
+that the order does not matter, or so that the late one is refused.
+
+The case that goes wrong is a call that sends a result: "set the
+quantity to 3" from a page that showed 2, then "set it to 4". If the
+first arrives last, the cart says 3. No ordering by the framework makes
+a result computed on an old page right. Three designs make it
+impossible.
+
+**Send the change, not the result.** "One more" and "one fewer" give
+the same total in either order, and the write is the relative one
+above, as in the shop's `transfer_inventory`:
+
+```sql
+UPDATE products SET inventory = inventory - ?2, version = version + 1 WHERE id = ?1
+```
+
+**Send what the page saw.** Where the user sets a value (a typed
+number, an edited price), the call carries the version of the row the
+page showed, and the handler refuses a call made on an older one. The
+shop's `update_product` does this and answers `version_conflict`. The
+late call is refused out loud, not applied over the newer one.
+
+**Send one at a time.** A signal says a call is in flight, and the
+control waits for it. This is the page's own code:
+
+```html
+<script type="kissly">
+sig state = "idle";
+async function save() {
+  state = "saving";
+  await operation.add_note(genId(), { text });
+  state = "idle";
+}
+</script>
+<button disabled="{{state === 'saving'}}">Save</button>
+```
+
+It holds for one tab. Another tab, or another device, is another page:
+only the first two designs hold across them.
+
+Where the order of one page's calls is itself the rule (a draft saved
+as it is typed: an older save must not replace a newer one), each call
+states its place: `ctx.dispatch` is `{ page, order }`, the page that
+made the call and the call's number among that page's, or `null` for a
+request no page's call started. Keep the last `order` you applied
+beside the row and refuse a lower one for the same `page`. It is what
+the page claims, for one tab: use it to drop a stale save, never to
+decide what someone may do.
 
 ## A rule over time
 
