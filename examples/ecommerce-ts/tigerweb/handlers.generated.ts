@@ -246,4 +246,4 @@ export const crons = table<number>({"purge_login_codes":60000});
 /** The build this table was generated in: the scanner's digest of the
  *  project file the server is compiled with and of the manifest. The
  *  sidecar states it in READY; a server of another build refuses it. */
-export const buildDigest = 0xe24d6df3f111a3b0081701bf3ea0ad5cn;
+export const buildDigest = 0x2e941d8f5f446601eb136cb51d074db3n;
