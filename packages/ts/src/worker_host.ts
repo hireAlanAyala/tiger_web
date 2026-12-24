@@ -43,7 +43,7 @@ import {
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams } from "./serde.ts";
 import { statementRefusal } from "./answer.ts";
-import { crcFrame } from "./shm_layout.ts";
+import { crcFrame, sequenceNext } from "./shm_layout.ts";
 import { shmAddon, idle_after_ms } from "./shm_client.ts";
 import {
   workerCallOwned, workerSlotAnswered, workerSlotHolds, workerSlotOwner, workerSlotStopped,
@@ -405,16 +405,18 @@ export class WorkerHost {
     buf.writeUInt32LE(length, header + response_len_offset);
     buf.writeUInt32LE(crcFrame(length, buf.subarray(responseAt, responseAt + length)),
       header + response_crc_offset);
-    // The server answers by raising server_seq, and may have done so by
-    // the time the line after this one runs: read what it is first.
-    const answeredSeq = workerSlotAnswered(buf, header) + 1;
+    // The server answers by moving server_seq to its next number, and
+    // may have done so by the time the line after this one runs: read
+    // what it is first. Its next number wraps and skips 0, so the wait
+    // is for that number, never for a greater one.
+    const answeredSeq = sequenceNext(workerSlotAnswered(buf, header));
     return new Promise<any>((resolve, reject) => {
       const look = () => {
         if (run.controller.signal.aborted) {
           reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
           return;
         }
-        if (buf.readUInt32LE(header + server_seq_offset) < answeredSeq) {
+        if (buf.readUInt32LE(header + server_seq_offset) !== answeredSeq) {
           setImmediate(look);
           return;
         }

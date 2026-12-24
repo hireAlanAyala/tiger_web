@@ -406,7 +406,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             @atomicStore(u64, &slot.header.owner, owner, .release);
 
             // Bump server_seq (release — visible to worker).
-            self.server_seqs[slot_index] +%= 1;
+            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             // Mark entry.
@@ -444,11 +444,14 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 }
 
                 // An active entry has had a CALL: a non-zero server_seq.
-                assert(self.server_seqs[i] > 0);
+                assert(self.server_seqs[i] != 0);
 
                 const slot = &region.slots[i];
                 const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
-                if (sidecar_seq < self.server_seqs[i]) continue;
+                // Answered when the process has written the number of the
+                // server's last frame (worker_slot.ts): equality, never
+                // order, which fails at the wrap (`shm_layout.sequence_next`).
+                if (sidecar_seq != self.server_seqs[i]) continue;
 
                 if (entry.state == .stopping) {
                     self.stop_answered(entry, slot);
@@ -709,7 +712,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
 
             // Bump server_seq (release — visible to worker).
-            self.server_seqs[slot_index] +%= 1;
+            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
             @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
 
             if (over_limit) {
@@ -1386,6 +1389,44 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     wd.release(settled);
     try testing.expect(wd.idle(test_owner));
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
+    wd.invariants();
+}
+
+test "WorkerDispatch: a run's frames are answered across the sequence number's wrap" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    var calls: u32 = 0;
+    const storage = CountingStorage{ .calls = &calls };
+    const slot = &wd.region.?.slots[0];
+
+    // The slot has carried 2^32 - 2 frames: the CALL takes the most
+    // number, the server's answer to the query the next, which skips 0.
+    const most = std.math.maxInt(u32);
+    wd.server_seqs[0] = most - 1;
+    wd.dispatch(
+        0,
+        "asks_across_the_wrap",
+        "",
+        .{ .op = 31, .index = 0 },
+        test_owner,
+        100,
+        test_timeout_ticks,
+    );
+    try testing.expectEqual(most, slot.header.server_seq);
+    const request_id = wd.entries[0].request_id;
+
+    simulate_query(&wd, 0, request_id, 0, .query);
+    wd.poll_completions(&storage, 0);
+    try testing.expectEqual(@as(u32, 1), calls);
+    try testing.expectEqual(@as(u32, 1), slot.header.server_seq);
+    try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
+    wd.invariants();
+
+    // The answer to the frame numbered 1 is read, as it was at 2^32 - 1.
+    simulate_named(&wd, 0, request_id, 7, 0xAB, "{}");
+    wd.poll_completions(&storage, 10);
+    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
     wd.invariants();
 }
 

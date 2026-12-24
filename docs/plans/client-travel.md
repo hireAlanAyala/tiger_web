@@ -343,11 +343,32 @@ a browser fetch, and a build that passes it is refused by name.
 - The document's own stream and every reopening send order 0 in
   `Kissly-Request`: they are not calls.
 - A stream that ends is opened again with the same request, after the
-  wait the server gave or a second. The engine skips an event whose
+  wait the server gave, held to between 1 and 120 seconds (1 second
+  when it gave none).
+- A stream that gives no byte for 70 seconds is closed by the engine
+  and opened again: the server writes to every stream each 30 seconds
+  at least, a heartbeat when it has no event.
+- An opening that fails (it ends without an event: refused for room,
+  cut, an error; or an event is over the size the engine reads; or it
+  was silent) is followed more slowly each time in a row: a second,
+  doubled per failure up to 60 seconds, spread by a fifth either way,
+  and never less than the server said. After two in a row the page
+  says "This page is not receiving live updates." in the failure
+  notice's element, and development says which stream. The line goes
+  when the stream gives an event; after a silent opening, when it is
+  heard from again after that event, since something that lets the
+  first event through and holds the rest is silent every time.
+- The engine skips an event whose
   `sum` is the last it applied from that stream's key, so a `js` item
   does not run again at each reconnect and the first event after a
   navigation repeats nothing. The skip is exact because only the
-  stream draws what the stream drew (section 7).
+  stream draws what the stream drew (section 7), and because a sum is
+  remembered only when all of the event's markup was applied: an
+  event whose element was not on the page, or was another stream's,
+  leaves no sum, and is applied when it is sent again. (A write once
+  removed a live part before its stream's first event; a read then
+  brought an old copy of it, and the page kept the old copy, taking
+  the stream's render for shown.)
 - A refusal for room carries `retry:` and no answer. The call's
   promise waits through the retries and rejects with `NoReply` when
   its time is up.
@@ -375,6 +396,18 @@ string; a number or boolean is written as JSON writes it; a key the
 route does not declare, or a value that is not one of those, throws in
 the browser before anything is sent.
 
+An id is what the server reads as one in a path: 32 lowercase
+hexadecimal digits, with dashes anywhere among them. Anything else
+throws a `TypeError` naming the operation before anything is sent, so
+the id is always exactly the one segment it was written into: no
+slash, no percent sign, and never `.` or `..`, which a URL resolves
+away into another operation's path. The server matched no route for
+such an id anyway; the engine now sends none. A query value that is
+not well-formed text (a lone surrogate, which a URL would carry as
+another character) throws the same way. A route whose path has a
+second parameter (`:sub_id`) cannot be called from the engine yet: the
+call throws.
+
 It carries:
 
 ```
@@ -396,7 +429,23 @@ Kissly-Build: <build : 32 hex>
 without a whole event, or when none has begun within 30 seconds. A
 response that has begun and not ended is waited for: a slow answer is
 an answer, and rejecting it would invite a second press of a write
-that was applied.
+that was applied. A response begins at the first byte of its body,
+which the engine reads itself: the time is then the same in every
+browser (Firefox gives a chunked response's headers only with its
+first byte; Chromium gives them at once).
+
+Every promise the engine hands out is made in one place and settled
+by one function, from one list of the calls still open, so each has
+exactly one end. A live call has one clock, the same 30 seconds: with
+no response begun it has no reply and its stream goes on as the
+page's; with one begun it is waited for, and has no reply if that
+response ends without the answer. In development the engine checks,
+after every change to a stream, that each open call still has
+something that will settle it (a request under way, a wait, the
+page's return from the back/forward cache), and says so and rejects
+the call if not. A page that was told it is out of date opens no
+stream, so its call of a live operation goes as a plain call and is
+answered like any other.
 
 **A request a browser sends twice.** Chromium sends a request again,
 a POST too, when its connection closes before any byte of a reply:
@@ -415,7 +464,10 @@ What goes stale in a browser is a picture arriving after a newer one.
 Four rules keep that from happening where the framework can know, with
 no commit number in the browser. They are one pure function in the
 engine, tested against a model (the fifth experiment: 5,000 random
-runs, seven planted faults all caught).
+runs, seven planted faults all caught), and searched through every
+order of arrival of a small world with two streams, one drawing inside
+the other (`packages/client/test/explore_test.js`, from the tenth
+review's explorer; its bounds are at its end).
 
 1. **A stream's events are applied in the order they arrive.** They
    come over one connection, so that is the order the server made
@@ -430,12 +482,18 @@ runs, seven planted faults all caught).
    and the live update shows the new state: the two cannot cross,
    whichever arrives first. A live page that is a whole document has
    nothing beside it: there a write answers with `signals` and `js`.
+   The rule holds between two streams too (Chosen here).
 3. **Of two calls of one read operation, an answer to the earlier is
    ignored whole once a later one's has been applied**: its markup,
    its signals and its script. (A filter typed quickly; one item
    chosen, then another.) Reads only, and by operation, not by id:
    the experiment showed a write's message lost by the first form and
-   a detail pane showing the older choice by the second.
+   a detail pane showing the older choice by the second. The later
+   answer counts whatever it holds: when it is a failure's notice, the
+   earlier call's good answer is still ignored. Left so: the later
+   call is the person's newer wish, and the page says what became of
+   it; showing the older result beside that notice would say two
+   things.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
 
@@ -458,7 +516,9 @@ For one answer, in one uninterrupted step:
 3. Then the `signals` and `js` items, in the list's order. A signal
    no script on the page declares is not set; code the build never
    compiled is not run; a function that throws is reported and the
-   rest is still applied. Development says each.
+   rest is still applied; an item that is not what the server writes
+   (`null`, a list, a `js` with no code) is passed over and the rest
+   is still applied. Development says each.
 4. Then the redraw; then the promise resolves. It resolves for every
    answer the engine finished with, an ignored one included.
 
@@ -523,6 +583,29 @@ step 6 removes it.
    - The reader of events holds at most 131,072 characters of one
      event (the largest buffer the server answers from); past it the
      response is read no further and the call has no reply.
+   - A `{{ }}` or a bound attribute that assigns a signal does not
+     set it, and development says so: a binding drawn earlier in the
+     same pass would show the value from before.
+   - An element whose handler an answer's markup took away is the
+     browser's again: a form's own submit is prevented only while the
+     form has a submit handler.
+   - An event an answer's own `js` dispatches while the answer is
+     applied runs no handler.
+   - The engine and the swap read the page only through the
+     platform's own getters and methods, taken from the prototypes
+     when the engine loads (`src/dom.js`), never through a property of
+     the node. A form's controls shadow the form's properties
+     (`<input name="id">` is `form.id`) and a document's named
+     elements the document's (`<img name="body">`), so a read through
+     the property is a read markup can redirect: rule 2 was defeated
+     by a form with a control named `id`, and such a form at the top
+     of an answer was never applied (the tenth review). The test run
+     greps the sources for any such read (`test/shadow_lint.js`, with
+     the property names of the browser it runs in) and loads a page
+     that names a control for every property a form has and an image
+     for every property a document has. The swap is no longer
+     Datastar's text to the column: each of its reads is rewritten on
+     its line.
 4. **The server's answers**: the document with its appended script
    and policy; the call; the stream and its key; the notices; the
    request deadline. Built: `framework/server_answers.zig` (the form
@@ -623,6 +706,38 @@ step 6 removes it.
   2). It is what lets the browser hold no commit number. Its cost: on
   a live page a write's render cannot send markup into the live part,
   nor for an element around it.
+- **Two live operations, one drawing inside the other's element: the
+  first to draw keeps it** (rule 2 as it stands, between streams).
+  The other's markup is not applied, at any of its events, and
+  development says which (`skip-nested`); its `signals` and `js`
+  still run, and its call's promise resolves. Its cost: which of the
+  two draws depends on whose event arrives first, so one page can
+  show either; and the one refused never has its sum remembered, so
+  its `js` runs again at each event and each opening. The other
+  rules looked at were new ones: the outer always wins (an inner
+  stream that drew first would have its element taken from it, the
+  one thing rule 2 forbids), or the inner always wins (the outer's
+  render could never be shown whole). A page should not nest them;
+  whether the build should refuse it is the owner's.
+- **A stream's waits** (section 5; each number's reasoning is beside
+  it in `packages/client/src/engine.js`, from the server's `live_*`
+  constants):
+  - Silence, 70 s: two heartbeats of 30 s and 10 s for a late one and
+    the network. Its cost: a stream through something that holds
+    bytes for longer is opened again every 70 s, each time a render
+    for the server.
+  - The server's `retry:` held to 1 s at least (the least the server
+    says; `retry: 0` is not a loop) and 120 s at most (above the 72 s
+    that is the most the server says; a larger number is not its).
+  - After a failed opening: 1 s doubled per failure in a row, to 60 s
+    (the server's own longest wait for room), spread by 20 % as the
+    server spreads. Its cost: a page whose server was down for a
+    minute may show the old state for up to 72 s after it is back.
+  - The page says it after two failures in a row, in the failure
+    notice's element, in words the developer cannot change yet. Two,
+    because one is an ordinary cut or a deploy. Its cost: a visitor's
+    fifth tab says so after about ten seconds, and a short outage of
+    the network shows the line until the stream is back.
 - The developer writes no script element for the engine; the build
   adds it.
 - A request a browser sends twice is not remembered by the framework.
@@ -635,6 +750,23 @@ step 6 removes it.
   rewritten by the build (section 4). The advisers split three ways
   (`client-light-state-history.md`, the sixth round); the owner:
   "Use your own judgment".
+
+## The owner's choices
+
+- **`genId()`**, the one function page code is given beside
+  `operation`: a new id in the shape the server reads (32 lowercase
+  hexadecimal digits, never all zero), from `crypto.getRandomValues`,
+  which a page on plain http has where `crypto.randomUUID` is missing.
+  The name is the owner's: "I think I like genId better" (over
+  `newId`; `id()` is shadowed by a local `const id` into a
+  temporal-dead-zone error, and `operation.id()` collides with an
+  operation named `id`). How it is given was chosen in building it: a
+  name of the page's (a global, as `kissly` is, and `kissly.genId`),
+  so a handler, a signals script's function and an answer's `js` all
+  read it bare, with no word of the build's; a project's own `genId`
+  (a `sig`, a function, a local) shadows it by the language's own
+  scoping, as its own `operation` would. Making it a parameter beside
+  `operation` is the build's to do if a global is not wanted.
 
 ## Open
 
@@ -672,8 +804,13 @@ step 6 removes it.
      that. The rule must stay under six over HTTP/1.1: at six a
      visitor's every request to the origin waits, navigations too
      (the reasoning beside `live_streams_per_visitor_max`, measured).
-   - Open, the owner's: the fifth tab is not told. And a tab nobody
-     looks at holds one of the four places for as long as it is open.
+   - The fifth tab is told (2026-12-23): after its second refusal
+     it says "This page is not receiving live updates." and asks
+     again more slowly, once a minute at most (section 5; in the
+     stand-in, `browser_test.js` section P). Not measured again with
+     `deployment_measure.js`.
+   - Open, the owner's: a tab nobody looks at holds one of the four
+     places for as long as it is open.
 6. Firefox and WebKit; the stream through a real proxy. Run
    2026-12-23. The 89 browser checks pass in Chromium 159, Firefox
    162 (`zig build test-client` runs both) and WebKitGTK 2.54 (by
@@ -722,7 +859,11 @@ step 6 removes it.
      the 30 seconds, having run on the server; the engine asks once
      more and waits. A document's own stream has no call and no
      clock: the page is only stale. Calls that are not live are
-     answered as ever (4 to 6 ms). Open: whether a stream with no
-     byte for two heartbeats should be said to the developer.
+     answered as ever (4 to 6 ms). Since 2026-12-23 a stream with
+     no byte for 70 s is closed and opened again, and after two such
+     the page says it is not receiving live updates (section 5), so
+     behind such a proxy the page says so after about two and a half
+     minutes. Tested against the stand-in with the heartbeats
+     stopped; not run again through caddy.
    - Not run: nginx with the engine (it was measured with Datastar's
      stream, `decision-live-updates.md`), Safari, a phone's browser.

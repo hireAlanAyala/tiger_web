@@ -32,6 +32,20 @@ export function crcFrame(len: number, payload: Uint8Array): number {
 /// Canonical field offsets inside a slot header. Mirrors the contract
 /// in `packages/vectors/shm_layout.json` and the pair-assertion in
 /// `framework/shm_layout.zig:assert_slot_header_layout`.
+/**
+ * The number a slot's sequence takes next: one more, wrapping past
+ * 2^32, and 0 skipped (shm_layout.zig, sequence_next). A reader asks
+ * only whether a number differs from the one it took, never whether it
+ * is greater, or it stops at the wrap.
+ */
+export function sequenceNext(sequence: number): number {
+  if (!Number.isInteger(sequence) || sequence < 0 || sequence > 0xffff_ffff) {
+    throw new Error(`a sequence number of 32 bits, not ${sequence}`);
+  }
+  const next = (sequence + 1) >>> 0;
+  return next === 0 ? 1 : next;
+}
+
 export const HEADER_OFFSETS = Object.freeze({
   SERVER_SEQ: 0,
   SIDECAR_SEQ: 4,

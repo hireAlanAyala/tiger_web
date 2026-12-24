@@ -1010,7 +1010,7 @@ fn workers_act(env: *Env) void {
 fn worker_turn(h: *TestHarness, slot: u8) bool {
     const dispatch = &h.server.worker_dispatch;
     const header = &dispatch.region.?.slots[slot].header;
-    return @atomicLoad(u32, &header.sidecar_seq, .acquire) < dispatch.server_seqs[slot];
+    return @atomicLoad(u32, &header.sidecar_seq, .acquire) != dispatch.server_seqs[slot];
 }
 
 /// The slot names the process: its run is not over. A stopped run's

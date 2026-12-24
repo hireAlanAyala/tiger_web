@@ -11,6 +11,7 @@ export const routes = {
   fail: {"method":"POST","path":"/fail","params":[],"live":false,"read":false},
   get_shop: {"method":"GET","path":"/shop","params":[],"live":false,"read":true},
   get_inventory: {"method":"GET","path":"/inventory","params":["filter"],"live":true,"read":true},
+  get_shop_live: {"method":"GET","path":"/shop/live","params":[],"live":true,"read":true},
   buy: {"method":"POST","path":"/buy/:id","params":[],"live":false,"read":false},
   restock: {"method":"POST","path":"/restock","params":[],"live":false,"read":false},
   restyle_shop: {"method":"POST","path":"/shop/restyle","params":[],"live":false,"read":false},
@@ -27,6 +28,15 @@ export const routes = {
   get_events: {"method":"GET","path":"/events","params":[],"live":false,"read":true},
   get_table: {"method":"GET","path":"/table","params":[],"live":false,"read":true},
   get_markers: {"method":"GET","path":"/markers","params":["part"],"live":false,"read":true},
+  get_trusted: {"method":"GET","path":"/trusted","params":[],"live":false,"read":true},
+  create_thing: {"method":"POST","path":"/thing/create/:id","params":[],"live":false,"read":false},
+  get_edge: {"method":"GET","path":"/edge","params":["assign"],"live":false,"read":true},
+  edge_answer: {"method":"GET","path":"/edge/answer","params":["which"],"live":false,"read":false},
+  get_clobber: {"method":"GET","path":"/clobber","params":["shape","root"],"live":false,"read":true},
+  clobber_swap: {"method":"GET","path":"/clobber/swap","params":[],"live":false,"read":true},
+  clobber_document: {"method":"GET","path":"/clobber/document","params":[],"live":false,"read":true},
+  get_clobber_live: {"method":"GET","path":"/clobber/live","params":["shape"],"live":true,"read":true},
+  clobber_write: {"method":"POST","path":"/clobber/write","params":[],"live":false,"read":false},
 }
 export const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
@@ -43,6 +53,12 @@ window.__invRuns = (window.__invRuns || []).concat([tag])
 },
   "window.__searchJs = (window.__searchJs || []).concat([q])": function (values) { const { q } = values;
 window.__searchJs = (window.__searchJs || []).concat([q])
+},
+  "window.__jsIds = (window.__jsIds || []).concat([genId()])": function (values) { const {  } = values;
+window.__jsIds = (window.__jsIds || []).concat([genId()])
+},
+  "document.getElementById(id).click()": function (values) { const { id } = values;
+document.getElementById(id).click()
 },
   "kissly.operation.get_inventory(null, { filter: next })": function (values) { const { next } = values;
 kissly.operation.get_inventory(null, { filter: next })
@@ -85,6 +101,15 @@ await null; $ks.seen += 'later '; throw new Error('later threw')
   27: { e: "click", t: "a", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'stay '; return false
 } },
+  30: { e: "submit", t: "form", f: function ($ks, $kf, operation, event) {
+$ks.q = 'submitted'
+} },
+  31: { e: "click", t: "button", f: function ($ks, $kf, operation, event) {
+$ks.q = 'submitted'
+} },
+  32: { e: "click", t: "button", f: function ($ks, $kf, operation, event) {
+window.__made = genId(); operation.create_thing(window.__made, {})
+} },
 }
 export const texts = {
   0: { k: "a", f: function ($ks, $kf) { return ($ks.draft) } },
@@ -100,6 +125,10 @@ export const texts = {
   14: { k: "a", f: function ($ks, $kf) { return ($ks.noteId) } },
   20: { w: "pages/form.js:53:14", k: "t", f: function ($ks, $kf) { return ($ks.seen) } },
   21: { k: "a", f: function ($ks, $kf) { return ($ks.seen) } },
+  30: { k: "t", f: function ($ks, $kf) { return ($ks.q = 'set by a binding') } },
+  31: { k: "t", f: function ($ks, $kf) { return ($ks.extra) } },
+  32: { k: "a", f: function ($ks, $kf) { return ($ks.message) } },
+  33: { k: "t", f: function ($ks, $kf) { return ($ks.q) } },
 }
 export const attrs = {
   0: { n: "value", t: "input", b: false, p: [0] },
@@ -109,6 +138,7 @@ export const attrs = {
   12: { n: "href", t: "a", b: false, p: ["/n/",14,"/view"] },
   15: { n: "href", t: "a", b: false, p: ["/other/",14] },
   16: { n: "title", t: "p", b: false, p: ["seen: ",21] },
+  20: { n: "class", t: "form", b: false, p: ["m-",32] },
 }
 export const scripts = {
   0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, operation) {
@@ -138,6 +168,9 @@ return {  }
 return { left, save }
 } },
   6: { names: ["d"], first: ["other"], functions: [], make: function ($ks, $kf, operation) {
+return {  }
+} },
+  7: { names: ["extra"], first: ["e"], functions: [], make: function ($ks, $kf, operation) {
 return {  }
 } },
 }

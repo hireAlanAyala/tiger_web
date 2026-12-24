@@ -23,6 +23,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
@@ -147,14 +148,14 @@ fn refusal_retry(h: *TestHarness, client: usize) !u32 {
 fn call_hold(h: *TestHarness, slot: usize) u32 {
     const header = &h.server.shm_bus.region.?.slots[slot].header;
     const server_seq = @atomicLoad(u32, &header.server_seq, .acquire);
-    assert(h.sidecar.last_seen_server_seq[slot] < server_seq);
+    assert(shm_layout.sequence_new(server_seq, h.sidecar.last_seen_server_seq[slot]));
     h.sidecar.last_seen_server_seq[slot] = server_seq;
     return server_seq;
 }
 
 fn call_release(h: *TestHarness, slot: usize, server_seq: u32) void {
     assert(h.sidecar.last_seen_server_seq[slot] == server_seq);
-    h.sidecar.last_seen_server_seq[slot] = server_seq - 1;
+    h.sidecar.last_seen_server_seq[slot] = server_seq -% 1;
 }
 
 /// The slot that runs a stream's first render.
