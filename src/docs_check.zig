@@ -42,6 +42,7 @@ const generated = reference.pages ++ [_][]const u8{"docs/guide/build-errors.md"}
 const flags_foreign = [_]struct { flag: []const u8, whose: []const u8 }{
     .{ .flag = "--security-opt", .whose = "docker run" },
     .{ .flag = "--inspect-brk", .whose = "node" },
+    .{ .flag = "--image", .whose = "CSS: a custom property" },
 };
 
 /// What a mention is, when it is not the framework's.
@@ -68,6 +69,7 @@ const derived = "worked out from limits (a sum, a product or a spread of them), 
 const tick = "the server's tick, the grain a CALL's time is counted in";
 
 const excused = [_]Excused{
+    .{ .path = "docs/guide/assets.md", .text = "16 bytes", .why = field_size },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "49 MB", .why = measurement },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "340 MB", .why = measurement },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "132 MiB", .why = derived },

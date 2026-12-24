@@ -399,6 +399,68 @@ test "operation uses: outside a worker's body, renamed, passed on, indexed, in a
     });
 }
 
+test "operation uses: a template's text may name a call, the code of its holes may not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    // A page's markup: the handler attribute and the script call the
+    // browser's `operation`, and are text to the server.
+    try test_operation_uses(arena,
+        \\// [handle] .create
+        \\export function handle(ctx, db) {
+        \\  const note = `call operation.create_item({}) from the page`;
+        \\  return "ok";
+        \\}
+        \\
+        \\// [render] .create
+        \\export function render(ctx) {
+        \\  return `<button onclick="operation.create_item({ name: 'x' })">Add</button>
+        \\<p>${ctx.count} of ${"operation.create_item(1)"} // operation.x(1)</p>
+        \\<p>${ctx.items.map((item) => `<i>${item.operation.name(1)} ${`}`}</i>`)}</p>`;
+        \\}
+    , "src/a.ts", &.{});
+
+    // The code of a hole runs on the server, in whichever function the
+    // template is made: a request's handle, a render, a helper, a
+    // template in a hole of another.
+    try test_operation_uses(arena,
+        \\// [handle] .create
+        \\export function handle(ctx, db) {
+        \\  const note = `made ${operation.create_item(ctx.id, {})}`;
+        \\  return "ok";
+        \\}
+        \\
+        \\// [render] .create
+        \\export function render(ctx) {
+        \\  return `<p onclick="operation.create_item({})">${
+        \\    ctx.items.map((item) => `<i>${ operation.create_item(item.id, {}) }</i>`)
+        \\  }</p>`;
+        \\}
+        \\
+        \\const label = (id) => `${"}"}${/* } */ operation.create_item(id, {})}`;
+    , "src/a.ts", &.{
+        .{
+            .kind = .operation_call_in_template,
+            .path = "src/a.ts",
+            .line = 3,
+            .column = 16,
+            .operation = "create",
+        },
+        // The reader goes into a hole that holds a template: the call
+        // is found as code.
+        .{
+            .kind = .operation_used_outside_worker,
+            .path = "src/a.ts",
+            .line = 10,
+            .column = 36,
+            .operation = "create",
+        },
+        .{ .kind = .operation_call_in_template, .path = "src/a.ts", .line = 14, .column = 23 },
+    });
+}
+
 test "operation uses: another module's name, renamed or not, is refused" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

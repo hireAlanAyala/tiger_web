@@ -18,6 +18,7 @@ const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const ServerStreamRendersType = @import("server_stream_renders.zig").ServerStreamRendersType;
 const ServerAnswersType = @import("server_answers.zig").ServerAnswersType;
+const ServerFilesType = @import("server_files.zig").ServerFilesType;
 const ServerProcessesType = @import("server_processes.zig").ServerProcessesType;
 const FailureWriter = @import("failure_record.zig").Writer;
 const FailureCause = @import("failure_record.zig").Cause;
@@ -273,6 +274,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub const StreamRenders = ServerStreamRendersType(App, Server);
         /// The engine's answers (`server_answers.zig`).
         pub const Answers = ServerAnswersType(App, Server);
+        const Files = ServerFilesType(App, Server);
         /// Its sidecar processes' kills, recorded for its owner to carry
         /// out (`server_processes.zig`).
         pub const Processes = ServerProcessesType(Server);
@@ -859,14 +861,61 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Callback: a receive, or the completion of a send, left the
         /// connection with a complete HTTP request. Never from inside a
-        /// call of the server's (`Connection.Responded`): it is admitted,
-        /// once (`request_admit`), and dispatched.
+        /// call of the server's (`Connection.Responded`): it is taken
+        /// (`request_take`: a file's answered, any other admitted, once)
+        /// and dispatched.
         fn on_connection_ready(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             assert(conn.state == .ready);
             assert(!server.commit_dispatch_entered);
-            if (server.request_admit(conn) == .answered) return;
+            if (server.request_take(conn) == .answered) return;
             server.try_dispatch(conn);
+        }
+
+        /// Take the request `conn` has read whole, where it is read:
+        /// the one way a request enters the server. A file's, or a
+        /// HEAD, is answered from the binary before it is anyone's
+        /// (`server_files.zig`): no visitor, no deadline, no slot, no
+        /// queue. Any other is admitted (`request_admit`). So a request
+        /// that waits anywhere was admitted, and a file's never waits.
+        ///
+        /// A file all sent within the call leaves the connection with
+        /// the request written behind it, if that one is whole
+        /// (`Responded.ready`): it is taken here in turn, in a loop and
+        /// not by a callback or a recursion. `.admitted`: the last
+        /// request read is admitted and `conn` is `.ready`, for the
+        /// caller to dispatch or to queue. `.answered`: nothing is left
+        /// to do for `conn` now (it sends, receives, or is closed).
+        ///
+        /// The bound: every pass answers one whole request of the
+        /// receive buffer and nothing is received inside the loop, so
+        /// there are at most `http.requests_per_buffer_max` passes. They
+        /// are not passes of the drain and are not counted in
+        /// `drain_passes_max`: a file's answer takes no slot and ends no
+        /// dispatch, so it gives the drain nothing to do. The one
+        /// request this hands back admitted is a request of the buffer
+        /// like any other, which that bound already counts.
+        fn request_take(server: *Server, conn: *Connection) enum { admitted, answered } {
+            const requests_max = comptime http.requests_per_buffer_max(App.request_body_max);
+            for (0..requests_max) |_| {
+                assert(conn.state == .ready);
+                assert(conn.identity == null);
+                const result = Files.respond(server, conn) orelse {
+                    return switch (server.request_admit(conn)) {
+                        .admitted => .admitted,
+                        .answered => .answered,
+                    };
+                };
+                switch (result) {
+                    .pending, .receiving => return .answered,
+                    .closed => {
+                        server.connection_closed(conn);
+                        return .answered;
+                    },
+                    // The next request of the buffer.
+                    .ready => {},
+                }
+            } else unreachable;
         }
 
         /// Start the send of the answer written in the connection's
@@ -887,17 +936,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// What a response sent within the call that started it left
         /// the server to do: the connection closed, as `on_close_fn`
         /// says of one closed later; or the request written behind the
-        /// one answered is read, and is admitted here as `on_ready_fn`'s
-        /// is. It is not dispatched from here: only a page's answer
-        /// keeps its connection, a page is answered inside a dispatch,
-        /// and the request waits for the drain after it.
+        /// one answered is read, and is taken here as `on_ready_fn`'s
+        /// is (`request_take`: files behind a page are answered at
+        /// once). It is not dispatched from here: of the answers sent
+        /// through here only a page's keeps its connection, a page is
+        /// answered inside a dispatch, and the request waits for the
+        /// drain after it. A file's answer keeps its connection too,
+        /// outside any dispatch, and is not sent through here:
+        /// `request_take` reads its result itself.
         fn responded(server: *Server, conn: *Connection, result: Connection.Responded) void {
             switch (result) {
                 .pending, .receiving => {},
                 .closed => server.connection_closed(conn),
                 .ready => {
                     assert(server.commit_dispatch_entered);
-                    if (server.request_admit(conn) == .answered) return;
+                    if (server.request_take(conn) == .answered) return;
                     log.mark.debug("connection: a request written with the one before waits " ++
                         "for its slot fd={d}", .{conn.fd});
                     server.suspend_connection(conn);
@@ -911,7 +964,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (conn.state) {
                 .streaming => server.live.sent(server.connections, conn, server.tick_count),
                 .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .ending, .closing => unreachable,
+                .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
+                    unreachable;
+                },
             }
         }
 
@@ -972,6 +1027,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// buffer, retried when resources free up.
         fn try_dispatch(server: *Server, conn: *Connection) void {
             assert(conn.state == .ready);
+            // A request pipelined behind the response a dispatch is
+            // sending (`Connection.send_complete` found it whole in the
+            // receive buffer): the dispatch has not ended, and its slot
+            // is still this connection's. It waits where a request with
+            // no slot waits; the drain after the dispatch takes it.
+            if (server.commit_dispatch_entered) return server.suspend_connection(conn);
             defer if (constants.verify) server.invariants();
 
             // Experiment: pipeline-saturation counters. Gated by env var
@@ -4631,7 +4692,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 switch (conn.state) {
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
-                    .sending => connections_sending += 1,
+                    .sending, .sending_file => connections_sending += 1,
                     .streaming, .refusing, .ending, .closing, .free => {},
                 }
             }

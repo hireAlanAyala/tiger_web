@@ -4,8 +4,8 @@
 // pages, and the form page's entries (ids 10 and up) written to the shape
 // that build gives; it is the fixture until the build generates it from
 // pages/ itself. bundle.js joins it with the engine.
-export const development = true
-export const routes = {
+const development = true
+const routes = {
   get_board: {"method":"GET","path":"/board","params":[],"live":true,"read":true},
   board_add: {"method":"POST","path":"/board/add","params":[],"live":false,"read":false},
   fail: {"method":"POST","path":"/fail","params":[],"live":false,"read":false},
@@ -38,7 +38,7 @@ export const routes = {
   get_clobber_live: {"method":"GET","path":"/clobber/live","params":["shape"],"live":true,"read":true},
   clobber_write: {"method":"POST","path":"/clobber/write","params":[],"live":false,"read":false},
 }
-export const codes = {
+const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
 window.__liveRuns = (window.__liveRuns || []).concat([v])
 },
@@ -64,7 +64,7 @@ document.getElementById(id).click()
 kissly.operation.get_inventory(null, { filter: next })
 },
 }
-export const handlers = {
+const handlers = {
   0: { e: "input", t: "input", f: function ($ks, $kf, operation, event) {
 $ks.draft = this.value
 } },
@@ -111,7 +111,7 @@ $ks.q = 'submitted'
 window.__made = genId(); operation.create_thing(window.__made, {})
 } },
 }
-export const texts = {
+const texts = {
   0: { k: "a", f: function ($ks, $kf) { return ($ks.draft) } },
   1: { k: "t", f: function ($ks, $kf) { return ($ks.note) } },
   2: { k: "t", f: function ($ks, $kf) { return ($ks.tick) } },
@@ -130,7 +130,7 @@ export const texts = {
   32: { k: "a", f: function ($ks, $kf) { return ($ks.message) } },
   33: { k: "t", f: function ($ks, $kf) { return ($ks.q) } },
 }
-export const attrs = {
+const attrs = {
   0: { n: "value", t: "input", b: false, p: [0] },
   1: { n: "value", t: "input", b: false, p: [4] },
   10: { n: "_content", t: "textarea", b: false, p: [12] },
@@ -140,7 +140,7 @@ export const attrs = {
   16: { n: "title", t: "p", b: false, p: ["seen: ",21] },
   20: { n: "class", t: "form", b: false, p: ["m-",32] },
 }
-export const scripts = {
+const scripts = {
   0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, operation) {
 
 return {  }
@@ -174,3 +174,4 @@ return {  }
 return {  }
 } },
 }
+export { development, routes, codes, handlers, texts, attrs, scripts }

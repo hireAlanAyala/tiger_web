@@ -612,6 +612,7 @@ const coverage_events_max = .{
     .mutation_turn = 10_000, // 2.6 s without kcov.
     .streams = 10_000,
     .worker_lifecycle = 10_000, // Not measured.
+    .files = 20_000, // Its default: most events are a tick.
     .supervisor = 3_000, // Not measured.
 };
 

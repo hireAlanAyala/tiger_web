@@ -224,7 +224,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 // The engine's, sent whole within the call: ended, and
                 // freed when the kernel gives its receive back.
                 .closing => assert(conn.stream_client() == .engine),
-                .free, .receiving, .ready, .sending, .streaming => unreachable,
+                .free, .receiving, .ready, .sending, .sending_file, .streaming => unreachable,
             }
         }
 

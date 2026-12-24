@@ -20,6 +20,7 @@ const assert = std.debug.assert;
 
 const constants = @import("constants.zig");
 const failure_record = @import("failure_record.zig");
+const files = @import("files.zig");
 const http = @import("http.zig");
 const http_response = @import("http_response.zig");
 const protocol = @import("protocol.zig");
@@ -30,6 +31,7 @@ pub const Unit = enum { count, bytes, milliseconds };
 pub const Group = enum {
     requests,
     pages,
+    files,
     database,
     workers,
     crons,
@@ -41,6 +43,7 @@ pub const Group = enum {
         return switch (group) {
             .requests => "Requests",
             .pages => "Pages",
+            .files => "A project's files",
             .database => "Database",
             .workers => "Workers",
             .crons => "Crons",
@@ -147,6 +150,28 @@ pub const met = [_]Limit{
     of(.pages, protocol, "items_max", .count, .{
         .what = "Items in a render's list",
         .why = "A render sends a picture, an instruction or two and a few values.",
+    }),
+
+    // A project's files.
+    of(.files, files, "file_size_max", .bytes, .{
+        .what = "One file of a project's `assets/`",
+        .why = "What a page should make a browser fetch in one piece; a larger file wants " ++
+            "ranges and a server made for files, and the build refuses it by name.",
+    }),
+    of(.files, files, "files_size_max", .bytes, .{
+        .what = "A project's files together, as they are served",
+        .why = "The files are compiled into the server and held in its memory; the build " ++
+            "refuses a project over it, with the sizes.",
+    }),
+    of(.files, files, "assets_max", .count, .{
+        .what = "The files of a project's `assets/`",
+        .why = "A project with more is serving a tree, not a page's files; the build refuses " ++
+            "it.",
+    }),
+    of(.files, files, "path_size_max", .bytes, .{
+        .what = "A file's address: `/assets/`, its path, the digest and its extension",
+        .why = "A path under `assets/` of 200 bytes is deeper than any tree of a page's files; " ++
+            "the build refuses a longer name.",
     }),
 
     // Database.

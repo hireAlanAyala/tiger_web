@@ -315,6 +315,7 @@ fn tidy_file(
         tidy_type_functions(file, errors);
         tidy_benchmark_discipline(file, errors);
         tidy_framework_imports(file, errors);
+        tidy_process_exit(file, errors);
         tidy_shared_paths(file, errors);
         tidy_vector_writes(file, errors);
         tidy_assert_cost(file, errors);
@@ -364,6 +365,12 @@ fn tidy_control_characters(file: SourceFile, errors: *Errors) void {
     for (binary_file_extensions) |extension| {
         if (file.has_extension(extension)) return;
     }
+
+    // Tiger-web addition: a fixture of another project, fetched whole
+    // and held to the digest of the file as fetched
+    // (`css_tokenizer.zig`'s test): its tabs are its authors', and a
+    // byte changed here would be a fixture nobody published.
+    if (std.mem.endsWith(u8, file.path, "testdata/css_component_value_list.json")) return;
 
     const allowed = .{
         .@"\r" = file.has_extension(".bat"),
@@ -531,6 +538,68 @@ fn tidy_framework_imports(file: SourceFile, errors: *Errors) void {
         } else false;
         if (!excepted) errors.add_framework_import(file, found, import_path);
     }
+}
+
+/// Tiger-web addition (no TB analog): only a program's entry file ends
+/// the process. Code below an entry is also called in-process by a
+/// program that has more to do: the scanner by `tiger-web dev`, which
+/// holds a server and a sidecar that an exit in the scanner left
+/// running with nobody to stop them. Below an entry a refusal is a
+/// returned error. The entry files are named, each with what it is.
+fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
+    const entry_files = [_][]const u8{
+        // The programs: each file holds a `main` and nothing another
+        // program calls after it has started children.
+        "cli.zig",
+        "src/main.zig",
+        "src/replay.zig",
+        "src/zig_sidecar.zig",
+        "src/fuzz_tests.zig",
+        "src/source_archive.zig",
+        "src/docs_check.zig",
+        "src/scripts/cfo.zig",
+        "src/scripts/perf.zig",
+        // cp of TigerBeetle's: `fatal` while a program reads its
+        // arguments, a child after `fork`, and a re-exec that failed.
+        "src/framework/stdx/flags.zig",
+        "src/framework/stdx/unshare.zig",
+        "src/framework/multiversion.zig",
+    };
+    for (entry_files) |entry| {
+        if (std.mem.eql(u8, file.path, entry)) return;
+    }
+    // This file's own test writes one.
+    if (std.mem.eql(u8, file.path, "src/tidy.zig")) return;
+    const banned = "process.exit(";
+    if (std.mem.indexOf(u8, file.text, banned)) |offset| {
+        errors.add_banned(file, offset, banned, "a returned error");
+    }
+}
+
+test tidy_process_exit {
+    try check_tidy_file(
+        \\src/annotation_scanner.zig
+    ,
+        \\pub fn refuse() void {
+        \\    std.process.exit(1);
+        \\}
+    ,
+        snap(@src(),
+            \\src/annotation_scanner.zig:2: error: process.exit( is banned, use a returned error
+            \\
+        ),
+    );
+    try check_tidy_file(
+        \\cli.zig
+    ,
+        \\pub fn refuse() void {
+        \\    std.process.exit(1);
+        \\}
+    ,
+        snap(@src(),
+            \\
+        ),
+    );
 }
 
 /// Tiger-web addition (no TB analog): a test, a fuzzer or a script
@@ -1746,6 +1815,9 @@ const DeadFilesDetector = struct {
             "sim_sidecar.zig",
             // The root of the sidecar simulation's project module.
             "sim_sidecar_project.zig",
+            // The root of the module that holds the browser engine's
+            // sources (packages/client/), named by build.zig.
+            "kissly_engine_sources.zig",
             "fuzz_tests.zig",
             "integration_tests.zig",
             "project_tests.zig",

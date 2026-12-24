@@ -783,6 +783,8 @@ comptime {
     _ = @import("project_tests_build_digest.zig");
     _ = @import("project_tests_query_param.zig");
     _ = @import("project_tests_client.zig");
+    _ = @import("project_tests_assets.zig");
+    _ = @import("project_tests_dev_refusal.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {

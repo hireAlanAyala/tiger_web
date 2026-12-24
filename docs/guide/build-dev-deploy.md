@@ -70,6 +70,10 @@ compiles anything and says where, why and what to write instead, once
 for each mistake: [What the build says when it refuses a
 project](build-errors.md).
 
+A stylesheet, a font or an image goes in the project's `assets/`
+directory and is compiled into the server too: [A project's own
+files](assets.md).
+
 In `tigerweb/`:
 
 | File | Commit it? |

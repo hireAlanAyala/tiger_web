@@ -66,6 +66,12 @@ comptime {
     _ = @import("client_build_cases_test.zig");
     _ = @import("client_build_review_test.zig");
     _ = @import("annotation_client.zig");
+    _ = @import("annotation_files.zig");
+    _ = @import("client_engine.zig");
+    _ = @import("client_engine_check.zig");
+    _ = @import("client_assets_css.zig");
+    _ = @import("client_assets_test.zig");
+    _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("reference.zig");
@@ -108,6 +114,7 @@ comptime {
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
+    _ = @import("framework/files.zig");
     _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");
     _ = @import("framework/auth.zig");
@@ -230,6 +237,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_cron.zig",
     "src/sim_sidecar_engine.zig",
     "src/sim_sidecar_failures.zig",
+    "src/sim_sidecar_files.zig",
     "src/sim_sidecar_lifecycle.zig",
     "src/sim_sidecar_native.zig",
     "src/sim_sidecar_random.zig",
@@ -263,6 +271,8 @@ const excluded_files = [_][]const u8{
     "src/project_tests_build_digest.zig",
     "src/project_tests_query_param.zig",
     "src/project_tests_client.zig",
+    "src/project_tests_assets.zig",
+    "src/project_tests_dev_refusal.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").

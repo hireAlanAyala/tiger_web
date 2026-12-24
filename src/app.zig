@@ -23,6 +23,7 @@ const log = marks.wrap_log(std.log.scoped(.app));
 // project it is.
 const project = @import("project");
 const project_shapes = @import("framework/project.zig");
+const framework_files = @import("framework/files.zig");
 const fw_message = @import("framework/message.zig");
 const SqliteStorageType = @import("framework/storage.zig").SqliteStorageType;
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
@@ -387,10 +388,10 @@ pub fn is_live(operation: Operation) bool {
 /// document. Zero and none when the project declares neither: every
 /// request is answered as before the engine.
 ///
-/// The seam the build fills: `tiger-web build` is to write both into the
-/// project file, from the engine's file it generates and the pages it
-/// rewrote (step 2 of the plan). Until it does, the project of the
-/// sidecar simulation declares them (`src/sim_sidecar_project.zig`).
+/// `tiger-web build` writes both into the project file of a project
+/// that writes the client's syntax, from the engine's file it joins
+/// (`annotation_files.zig`); the project of the sidecar simulation
+/// declares its own (`src/sim_sidecar_project.zig`).
 pub const engine_build: u128 = if (@hasDecl(project, "engine_build")) project.engine_build else 0;
 pub const engine_pages: [live_operations.len]bool = if (@hasDecl(project, "engine_pages"))
     project.engine_pages
@@ -412,6 +413,18 @@ comptime {
         }
     }
 }
+
+/// The files the server serves from its own binary
+/// (`framework/files.zig`): the engine's one file and the files of the
+/// project's `assets/` directory, each at an address that holds its
+/// digest, sorted by address. The build writes the table into the
+/// project file with the files beside it; none when the project
+/// declares none. Checked where the server binds it
+/// (`framework/server_files.zig`).
+pub const files: []const framework_files.File = if (@hasDecl(project, "files"))
+    project.files(framework_files.File)
+else
+    &.{};
 
 /// Whether a navigation routed to `operation` is answered with the
 /// engine's document.

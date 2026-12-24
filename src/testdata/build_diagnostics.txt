@@ -245,6 +245,17 @@ error[route_pattern_empty_segment]: a route's path has an empty segment, `//`
   = why: a path is matched segment by segment, and an empty one matches only a request whose path has `//`, which links and forms do not make
   = help: write one `/` between segments: `// match GET /orders/:id`
 
+error[route_pattern_reserved]: a route's path is one of the server's own files'
+ --> src/orders.ts:2:14
+  |
+1 | // [route] .get_order
+2 | // match GET /assets/:name
+  |              ^^^^^^^^^^^^^ under `/assets/`, or beginning `/kissly-`
+  |
+  = in: [route] .get_order
+  = why: the server answers every request under `/assets/` and every path that begins `/kissly-` from the files compiled into it, before it matches any route: this route would never be reached
+  = help: give the route another path: `// match GET /files/:name`
+
 error[route_parameter_name_empty]: a route's path has a `:` with no name after it
  --> src/orders.ts:2:14
   |
@@ -2281,5 +2292,175 @@ error[client_code_refused_by_browser]: client code a browser refuses to load
 2 |   return `<button onclick="x = a ?? b || c">x</button>`;
   |                            ^^^^^ Unexpected token '||'
   |
-  = why: the client file is one JavaScript module, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets many such errors through (a name declared twice, `await` outside an async function, an octal literal), so it gives the whole file to node's, which is a browser's
+  = why: the client file is one JavaScript file, and a browser that finds one error of syntax in it runs none of it: no page would have a handler, a signal or a `{{ }}`. The build reads client code with a parser that lets many such errors through (a name declared twice, `await` outside an async function, an octal literal), so it gives the whole file to node's, which is a browser's
   = help: fix the code here; the words are the JavaScript parser's own
+
+error[asset_not_found]: a path under /assets/ that names no file
+ --> src/page.ts:2:40
+  |
+1 | export function render() {
+2 |   return `<link rel="stylesheet" href="/assets/ap.css">`;
+  |                                        ^^^^^^^^^^^^^^ `/assets/ap.css` is not a file of `assets/`
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; a file that is not there has no address, and the server serves nothing at the plain path
+  = help: put the file in the project's `assets/` directory under this path, or correct the path: it is taken as written, capitals included (`/Assets/` names nothing)
+
+error[asset_path_query]: a query on a path under /assets/
+ --> src/page.ts:2:21
+  |
+1 | export function render() {
+2 |   return `<img src="/assets/logo.png?v=3" alt="">`;
+  |                     ^^^^^^^^^^^^^^^^^^^^ `/assets/logo.png?v=3` has a `?`
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; a query that told one version of a file from another has nothing left to do, and the server serves a file at its whole address only
+  = help: write the path without the `?` and what follows it; a `#fragment` is kept
+
+error[asset_url_outside]: a stylesheet names a file outside assets/
+ --> assets/css/site.css:3:12
+  |
+2 |   font-family: Inter;
+3 |   src: url(../../fonts/inter.woff2);
+  |            ^^^^^^^^^^^^^^^^^^^^^^^ `../../fonts/inter.woff2` leaves `assets/`
+  |
+  = why: the server serves the files of the project's `assets/` directory and no other; a relative path is read from the stylesheet's own place, and this one climbs out of the directory
+  = help: move the file under `assets/` and name it from there, by a relative path or by `/assets/...`
+
+error[asset_path_escaped]: a path under /assets/ that is not written as it is read
+ --> assets/css/site.css:2:15
+  |
+1 | .hero {
+2 |   background: url(\2e\2e/logo.png);
+  |               ^^^^^^^^^^^^^^^^^^^^ a browser reads `../logo.png` as a path of `assets/`
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it, replacing the path's bytes where they are written; so it takes a path written as a browser asks for it, with no escape or character reference, no `\`, no `.` or `..` part past the first of a relative path, and no white space in or round it
+  = help: write the path plainly, from `/assets/` to the file's extension (in a stylesheet a relative path does too), in quotes where CSS would want an escape
+
+error[asset_path_built]: a path under /assets/ put together when the page is made
+ --> src/page.ts:2:21
+  |
+1 | export function render(ctx) {
+2 |   return `<img src="/assets/${ctx.theme}.png" alt="">`;
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^ `/assets/${ctx.theme}.png` is a path only once its parts are joined
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; a path with a `${}` in it or beside it, or a string that is a part of one, names no file the build can find, and the server serves nothing at the plain path it becomes
+  = help: write each file's path whole, as a string of its own, and choose among the strings: `${dark ? "/assets/dark.css" : "/assets/light.css"}`; a string that is a whole path is rewritten wherever it is used
+
+error[asset_path_in_code]: a path under /assets/ in code
+ --> src/page.ts:2:54
+  |
+1 | export function render() {
+2 |   return `<img id="logo" alt="" onclick="logo.src = '/assets/logo.png'">`;
+  |                                                      ^^^^^^^^^^^^^^^^ `/assets/logo.png` is in code, where the build rewrites no path
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it; the code of a handler attribute, a `{{ }}`, a `<script>` or `js()` reaches the browser as it is written, and the server serves nothing at the plain path
+  = help: name the file in the markup, in an attribute the code reads (`data-src="/assets/..."` is rewritten), or give the code the path as a value: a string that is the whole path and nothing else is rewritten
+
+error[asset_path_left]: a path under /assets/ where the build rewrites none
+ --> assets/css/site.css:2:12
+  |
+1 | .hero::after {
+2 |   content: "/assets/logo.png";
+  |            ^^^^^^^^^^^^^^^^^^ `"/assets/logo.png"` is not rewritten here
+  |
+  = why: the build gives each file of `assets/` an address that holds the digest of its bytes, which a browser keeps for good, and rewrites the plain path to it, where the path stands whole and a browser takes a URL; here it is a part of something else (a string of other text, a CSS value outside `url()`, a word after a `=` or a `(`), and would reach the browser as written
+  = help: write the path where it is read as one: alone in an attribute's value or as one of a `srcset`'s; in CSS in `url("...")`, `@import "..."` or `image-set("...")`; or as a string that holds the path and nothing else. Text a visitor reads, between tags, may name any path
+
+error[asset_cycle]: stylesheets that name each other in a circle
+ --> assets/theme.css:1:10
+  |
+1 | @import "base.css";
+  |          ^^^^^^^^ base.css -> theme.css -> base.css
+  |
+  = why: a stylesheet's address holds the digest of its bytes, and its bytes hold the addresses of the files it names; in a circle each address would have to hold the other's
+  = help: move what the stylesheets share into one that both import and that imports neither
+
+error[asset_extension_unknown]: a file of assets/ the server has no content type for
+ --> assets/logo.bmp:1:1
+  |
+1 |
+  | ^ its extension is .bmp
+  |
+  = why: the content type tells a browser what to do with a file, so the server never guesses it: it has a fixed table of extensions, and the build takes no file outside it
+  = help: the extensions are avif, css, gif, ico, jpeg, jpg, js, json, map, mjs, otf, png, svg, ttf, txt, webp, woff, woff2, in lowercase; a file that is not for a browser does not belong in `assets/`, and a name that begins with a dot is passed over
+
+error[asset_too_large]: a file of assets/ is too large
+ --> assets/hero.png:1:1
+  |
+1 |
+  | ^ 5242880 bytes; the most is 4194304 (4 MiB)
+  |
+  = why: a file is compiled into the server and sent whole from its memory; a larger one wants ranges and downloads that resume, which a server made for files gives
+  = help: make the file smaller, or serve it from a store made for files and name it by its whole URL, which the build leaves as written
+
+error[assets_too_large]: the files of assets/ are too large together
+ --> assets/photos/4.jpg:1:1
+  |
+1 |
+  | ^ with this file they pass 16777216 bytes (16 MiB): 20971547 in all
+  |
+  = why: every file is compiled into the server: together they are what the files add to its binary, to its memory, and to every build
+  = help: take out what no page loads, or serve the largest files from a store made for files and name them by their whole URLs
+
+error[assets_too_many]: too many files in assets/
+ --> assets/tiles/1021.png:1:1
+  |
+1 |
+  | ^ the project has more than 1023 files
+  |
+  = why: the server finds a file by its address in a table compiled into it; a project with more files than this is serving a tree, which a server made for files does
+  = help: keep in `assets/` what the project's pages load
+
+error[asset_name_refused]: a file of assets/ whose name an address cannot hold as written
+ --> assets/hero image.png:1:1
+  |
+1 |
+  | ^ a name holds letters, digits, `.`, `_` and `-`
+  |
+  = why: the file's name is part of its address, which markup and stylesheets hold as written; a space or any other character is written differently in a URL, in an attribute and in a stylesheet, and the build would have to guess which
+  = help: rename the file, and name it by its new path
+
+error[asset_name_too_long]: a file of assets/ whose address is too long
+ --> assets/icons/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.svg:1:1
+  |
+1 |
+  | ^ its address would be 257 bytes; the most is 256
+  |
+  = why: the address is the path under `assets/` and the digest; the server holds a request's address and its answer's headers in fixed room
+  = help: shorten the file's name or the directories above it
+
+error[asset_not_file]: something in assets/ that is not a file
+ --> assets/shared.css:1:1
+  |
+1 |
+  | ^ a link, or something else that is not a file
+  |
+  = why: the build compiles the bytes of each file of `assets/` into the server; it follows no link, which may lead outside the project or back into it
+  = help: put the file itself in `assets/`
+
+error[asset_unreadable]: a file of assets/ the build cannot read
+ --> assets/private.css:1:1
+  |
+1 |
+  | ^ the system refused: AccessDenied
+  |
+  = why: the build compiles the bytes of every file of `assets/` into the server, so it reads each; a file it left out would be missing from the server with no word
+  = help: let the build read the file and the directories above it (their permissions), or take it out of `assets/`
+
+error[assets_not_directory]: `assets` is not a directory
+ --> assets:1:1
+  |
+1 |
+  | ^ a file or a link, where the project's directory of files goes
+  |
+  = why: the build compiles the files of the project's `assets/` directory into the server; it follows no link, which may lead outside the project
+  = help: make `assets` a directory of the project and put the files in it, or remove it
+
+error[engine_file_refused]: the browser's file does not parse
+ --> tigerweb/kissly.generated.js:3:25
+  |
+2 |   // src/page.ts:3:27
+3 |   1: function (event) { /assets/a.txt },
+  |                         ^ a browser stops here: Invalid regular expression flags
+  |
+  = why: every page of the project loads one file, the engine and the project's handlers, bindings and scripts in it, and a browser that cannot parse it runs none of it; the build parses the file as it is served, whole, before it serves it
+  = help: the place is in no piece of the project's code that the build can name (an error in a piece is said at its handler file): read the line in `tigerweb/kissly.generated.js`; a comment above it, if there is one, names the handler file, line and column it came from

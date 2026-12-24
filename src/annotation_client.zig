@@ -54,6 +54,7 @@ const assert = std.debug.assert;
 const scanner = @import("annotation_scanner.zig");
 const client_build = @import("client_build.zig");
 const closure_reader = @import("client_closure.zig");
+const client_assets = @import("client_assets.zig");
 const diagnostic = @import("build_diagnostic.zig");
 
 const Annotation = scanner.Annotation;
@@ -66,6 +67,10 @@ pub const Options = struct {
     table_path: []const u8 = table_path_default,
     /// `dev`: the engine says more when a page breaks a rule.
     development: bool,
+    /// The project's own files, which the scan reads before the client's
+    /// checks (`annotation_files.zig`): the paths that name them are
+    /// rewritten in the copy.
+    assets: ?*const client_assets.Table = null,
 };
 
 pub const run_dir_default = "tigerweb/run";
@@ -121,6 +126,7 @@ pub fn check(
             .given = if (scan_path != null) scan_dir_trimmed(scan_dir) else null,
             .project = scan_path orelse "",
         },
+        .assets = options.assets,
     }, stderr) catch |err| switch (err) {
         error.ClosureRefused => return error.ClientFileNotChecked,
         else => return err,
@@ -128,7 +134,7 @@ pub fn check(
     assert(closed.output.copies.len == closed.sources.len);
     assert(closed.members.len >= roots.items.len);
     // The client file, parsed as a browser parses it: on every build.
-    try client_build.module_check(arena, diagnostics, &closed.output, stderr);
+    try client_build.module_check(arena, diagnostics, files, &closed.output, stderr);
     return .{
         .output = closed.output,
         .sources = closed.sources,

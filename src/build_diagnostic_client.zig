@@ -756,7 +756,7 @@ pub const texts_code = .{
     .client_code_refused_by_browser = error_text(
         "client code a browser refuses to load",
         "{name}",
-        "the client file is one JavaScript module, and a browser that finds one error " ++
+        "the client file is one JavaScript file, and a browser that finds one error " ++
             "of syntax in it runs none of it: no page would have a handler, a signal or " ++
             "a `{{ }}`. The build reads client code with a parser that lets many such errors " ++
             "through (a name declared twice, `await` outside an async function, an octal " ++

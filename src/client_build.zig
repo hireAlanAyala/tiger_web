@@ -40,6 +40,9 @@ const js = @import("client_js.zig");
 const literals_reader = @import("client_literals.zig");
 const closure_reader = @import("client_closure.zig");
 const markup = @import("client_markup.zig");
+const client_engine = @import("client_engine.zig");
+const client_engine_check = @import("client_engine_check.zig");
+const client_assets = @import("client_assets.zig");
 
 const Span = diagnostic.Span;
 const Kind = diagnostic.Kind;
@@ -76,6 +79,10 @@ pub const Input = struct {
     /// (`client_closure.zig`: a file is read once), in `sources`'
     /// order. Empty: read here.
     reads: []const literals_reader.Literals = &.{},
+    /// The project's own files (`client_assets.zig`): a plain path that
+    /// names one is rewritten to its address in the copy, and one that
+    /// cannot be is refused. Null: the build reads no such path.
+    assets: ?*const client_assets.Table = null,
 };
 
 pub const Output = struct {
@@ -83,9 +90,15 @@ pub const Output = struct {
     /// joined with. Without a piece when the project writes none.
     table: []const u8,
     /// The engine's file, the bytes served at `/kissly-<digest>.js`:
-    /// null until the engine is joined (`engine_file`).
+    /// the engine joined with the table (`client_engine.join`). Null in
+    /// a project whose table holds no piece: its pages load no engine,
+    /// and its server serves none.
     engine: ?[]const u8,
-    /// The digest the engine's script element names, 32 hex.
+    /// Where the table's text is in `engine`, as it is in `table`
+    /// (`client_engine.Joined`). Of no meaning without an engine.
+    engine_table_start: u32 = 0,
+    /// The digest the engine's script element names, 32 hex: the
+    /// engine's file's.
     digest: [32]u8,
     /// One per source, in `Input.sources`' order: the source as the
     /// copy that runs holds it.
@@ -104,18 +117,6 @@ pub const TablePiece = struct { start: u32, end: u32, file: u16, offset: u32 };
 /// The engine's script element, written after every page's `<head>`.
 pub fn engine_tag(arena: std.mem.Allocator, digest: [32]u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "<script src=/kissly-{s}.js></script>", .{&digest});
-}
-
-/// The seam where the engine's bytes go: the engine of
-/// `packages/client/` joined with the table into the one file a browser
-/// loads (`packages/client/bundle.js` does it in node today). Null
-/// until that join is built into the tool; the digest is then the
-/// table's, which changes exactly when the compiled pieces or the
-/// routes do.
-pub fn engine_file(arena: std.mem.Allocator, table: []const u8) !?[]const u8 {
-    _ = arena;
-    _ = table;
-    return null;
 }
 
 /// What a handler is wrapped in to be read as JavaScript: the function
@@ -159,6 +160,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     for (files) |*file| file.failure_report();
     const copies = try arena.alloc([]const u8, files.len);
     for (files) |*file| try file.pass_one_report();
+    for (files) |*file| try file.assets_read();
     for (files) |*file| try file.scripts_read();
     for (files) |*file| try file.compile();
     for (files) |*file| try file.codes_read();
@@ -175,17 +177,24 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     }
 
     const table = try table_write_of(&project);
-    const engine = try engine_file(arena, table);
-    var digest: [32]u8 = undefined;
-    digest_hex(engine orelse table, &digest);
-    const tag = try engine_tag(arena, digest);
-    // The engine's script element, in a project that has something for
-    // the engine to do.
-    const head = if (project.pieces_any()) tag else "";
+    // The engine's bytes: the engine of `packages/client/` joined with
+    // the table into the one file a browser loads. Its digest changes
+    // exactly when the engine, the compiled pieces or the routes do.
+    // Joined, and served, only in a project that has something for the
+    // engine to do.
+    const joined: ?client_engine.Joined = if (project.pieces_any())
+        try client_engine.join(arena, table)
+    else
+        null;
+    var digest: [32]u8 = @splat('0');
+    if (joined) |engine| digest_hex(engine.file, &digest);
+    // The engine's script element, in the same projects.
+    const head = if (joined != null) try engine_tag(arena, digest) else "";
     for (files, copies) |*file, *copy| copy.* = try file.rewrite(head);
     return .{
         .table = table,
-        .engine = engine,
+        .engine = if (joined) |engine| engine.file else null,
+        .engine_table_start = if (joined) |engine| engine.table_start else 0,
         .digest = digest,
         .copies = copies,
         .pieces = project.pieces.items,
@@ -198,6 +207,7 @@ pub const ClosedInput = struct {
     renders: []const Render,
     development: bool,
     closure: closure_reader.Options = .{},
+    assets: ?*const client_assets.Table = null,
 };
 
 pub const Closed = struct {
@@ -256,6 +266,7 @@ pub fn build_closed(
         .renders = input.renders,
         .development = input.development,
         .reads = reads.items,
+        .assets = input.assets,
     });
     return .{ .output = output, .members = closure.members, .sources = sources.items };
 }
@@ -519,6 +530,61 @@ const FileBuild = struct {
     /// and a line break are both part of the value: its line breaks are
     /// returned, for the caller to write where markup ignores them
     /// (`lines_keep`).
+    /// The paths of the file's literals that name the project's files
+    /// (`client_assets.zig`): each is an edit of the copy, or a
+    /// refusal. Read from the markup this file's one pass found
+    /// (`markup.pass_run`): what is a tag, an attribute, a script or a
+    /// style is the pass's word, read nowhere else.
+    fn assets_read(file: *FileBuild) !void {
+        const table = file.project.input.assets orelse return;
+        const arena = file.project.arena;
+        var rewrites: std.ArrayListUnmanaged(client_assets.Rewrite) = .{};
+        var refusals: std.ArrayListUnmanaged(client_assets.MarkupRefusal) = .{};
+        for (file.literals, file.pass.pieces.tokens, 0..) |*literal, *found, index| {
+            // SQL and the values bound to it reach a database, not a
+            // browser.
+            if (file.sql_literal(@intCast(index))) continue;
+            // In a place the pass refused: the build is refused there.
+            if (file.pass.pieces.unread[index]) continue;
+            rewrites.clearRetainingCapacity();
+            refusals.clearRetainingCapacity();
+            try client_assets.literal_read(arena, table, .{
+                .text = literal.text,
+                .holes = literal.holes,
+                .tokens = if (found.*) |*tokens| tokens else null,
+                .js_code = literal.js_code,
+            }, &rewrites, &refusals);
+            for (rewrites.items) |found_path| {
+                _ = try file.replace(
+                    literal,
+                    found_path.start,
+                    found_path.end,
+                    found_path.address,
+                );
+            }
+            for (refusals.items) |refusal| {
+                // Said as it is written: a hole as its `${...}`.
+                var span = span_of(literal, refusal.start, refusal.end);
+                for (literal.holes) |hole| {
+                    // A hole that ends it, to its `}`.
+                    if (hole.end == refusal.end) span.end = hole.expression.end + 1;
+                }
+                file.refuse(refusal.kind, span, file.content[span.start..span.end]) catch {};
+            }
+        }
+    }
+
+    /// Whether literal `index` is SQL's: in the arguments of a query,
+    /// or in a hole of a literal that is.
+    fn sql_literal(file: *const FileBuild, index: u32) bool {
+        var at = index;
+        for (0..literals_reader.nesting_max + 1) |_| {
+            if (file.literals[at].sql) return true;
+            at = (file.literals[at].parent orelse return false).literal;
+        }
+        unreachable;
+    }
+
     fn replace(
         file: *FileBuild,
         literal: *const Literal,
@@ -2101,8 +2167,8 @@ fn table_write_of(project: *Project) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .{};
     const writer = out.writer(arena);
     try writer.writeAll(table_header);
-    try writer.print("export const development = {}\n", .{project.input.development});
-    try writer.writeAll("export const routes = {\n");
+    try writer.print("const development = {}\n", .{project.input.development});
+    try writer.writeAll("const routes = {\n");
     for (project.input.operations) |operation| {
         try writer.print("  {s}: {{\"method\":", .{operation.name});
         try std.json.stringify(operation.method, .{}, writer);
@@ -2112,7 +2178,7 @@ fn table_write_of(project: *Project) ![]const u8 {
         try std.json.stringify(operation.params, .{}, writer);
         try writer.print(",\"live\":{},\"read\":{}}},\n", .{ operation.live, operation.read });
     }
-    try writer.writeAll("}\nexport const codes = {\n");
+    try writer.writeAll("}\nconst codes = {\n");
     for (project.codes.keys(), project.codes.values()) |code, entry| {
         const piece_start: u32 = @intCast(out.items.len);
         try place_write(project, writer, entry.file, entry.offset);
@@ -2131,11 +2197,11 @@ fn table_write_of(project: *Project) ![]const u8 {
             .offset = entry.offset,
         });
     }
-    try writer.writeAll("}\nexport const handlers = {\n");
+    try writer.writeAll("}\nconst handlers = {\n");
     try entries_write(project, &out, &project.handlers);
-    try writer.writeAll("}\nexport const texts = {\n");
+    try writer.writeAll("}\nconst texts = {\n");
     try entries_write(project, &out, &project.texts);
-    try writer.writeAll("}\nexport const attrs = {\n");
+    try writer.writeAll("}\nconst attrs = {\n");
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
         try writer.print("  {d}: {{ ", .{entry.id});
@@ -2145,13 +2211,17 @@ fn table_write_of(project: *Project) ![]const u8 {
             .{ entry.name_json, entry.tag, entry.boolean, entry.parts_json },
         );
     }
-    try writer.writeAll("}\nexport const scripts = {\n");
+    try writer.writeAll("}\nconst scripts = {\n");
     // Each script's number is its place in the table: one entry a
     // number, which the page's element names (`data-k-s`).
     for (project.scripts.values(), 0..) |entry, index| assert(entry.id == index);
     assert(project.scripts.count() == project.script_next);
     try entries_write(project, &out, &project.scripts);
     try writer.writeAll("}\n");
+    // The table's one line of module syntax, its last, the same for
+    // every project: the joiner takes it off by its length and reads
+    // nothing of the table (`client_engine.table_exports`).
+    try writer.writeAll(client_engine.table_exports);
     return out.items;
 }
 
@@ -2224,157 +2294,84 @@ const table_header =
 
 pub const ModuleCheckError = error{ ClientFileNotChecked, OutOfMemory };
 
-/// The client file given to a JavaScript parser that is a browser's:
-/// node's, in module mode (`node --input-type=module --check`, the file
-/// on its input). The build reads client code with tree-sitter, which
-/// reads without a word much that a browser refuses before it runs
-/// anything (`a ?? b || c`, `delete x`, a reserved word as a name, a
-/// regular expression that does not compile, `break` outside a loop...),
-/// and one such error in the one module stops every page. So every
-/// build of a project that writes the client's syntax parses the whole
-/// file, and what the parser refuses is refused at the piece it is in,
-/// in the parser's own words. A project in TypeScript has node: the
-/// build's own codegen runs on it.
+/// The engine's file given to a JavaScript parser that is a browser's:
+/// node's (V8), as the classic script it is served as
+/// (`client_engine_check.zig`). The build reads client code with
+/// tree-sitter, which reads without a word much that a browser refuses
+/// before it runs anything (`a ?? b || c`, `delete x`, a reserved word
+/// as a name, a regular expression that does not compile, `break`
+/// outside a loop...), and one such error in the one file stops every
+/// page.
 ///
-/// Never skipped: when node cannot be run, or says something this does
-/// not read, the build stops (`error.ClientFileNotChecked`, said on
-/// `stderr`).
+/// What is parsed is the bytes that are served, whole: the engine
+/// joined with the table (`Output.engine`), not the table alone and not
+/// the same text in another form. A check of anything else says nothing
+/// about what a browser is sent. There is one such check, this one.
+///
+/// What the parser refuses is refused in its own words, at the piece
+/// it is in (`client_code_refused_by_browser`: the table's text is in
+/// the file as it is in the table, so a place in the file is a place in
+/// a handler); outside every piece, against the file itself
+/// (`engine_file_refused`), which joins `files` for the report.
+///
+/// A project with no piece serves no engine, and nothing is parsed.
+/// Otherwise never skipped: when node cannot be run, or says something
+/// this does not read, the build stops (`error.ClientFileNotChecked`,
+/// said on `stderr`). A project in TypeScript has node: the build's own
+/// codegen runs on it.
 pub fn module_check(
     arena: std.mem.Allocator,
     list: *diagnostic.List,
+    files: *std.ArrayList(File),
     output: *const Output,
     stderr: anytype,
 ) !void {
     assert(output.table.len > 0);
-    const said = node_check(arena, output.table) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try stderr.print("error: the client file could not be checked: `node` could " ++
-                "not be run ({s}). The build gives the page's compiled code to node's " ++
-                "parser before a browser gets it; install node, or put it on the PATH.\n", .{
-                @errorName(err),
-            });
+    const engine = output.engine orelse return;
+    assert(output.engine_table_start > 0);
+    assert(output.engine_table_start < engine.len);
+    const checked = client_engine_check.check(arena, engine) catch |err| switch (err) {
+        error.EngineCheckNotRun => {
+            try stderr.print("error: the browser's file could not be checked: `node` could " ++
+                "not be run, or said something the build does not read. The build gives " ++
+                "the file a page loads to node's parser before a browser gets it; " ++
+                "install node, or put it on the PATH.\n", .{});
             return error.ClientFileNotChecked;
         },
     };
-    const refused = switch (said) {
+    const refused = switch (checked) {
         .parsed => return,
         .refused => |refused| refused,
-        .unread => |text| {
-            try stderr.print("error: the client file could not be checked: node said " ++
-                "something the build does not read:\n{s}\n", .{text});
-            return error.ClientFileNotChecked;
-        },
     };
-    const at = table_offset(output.table, refused.line, refused.column);
-    const piece = for (output.pieces) |piece| {
-        if (at >= piece.start and at < piece.end) break piece;
-    } else {
-        // Outside every piece: the build's own lines of the file.
-        try stderr.print("error: the client file the build wrote does not parse, at " ++
-            "line {d}, outside any piece of the project: {s}\n", .{
-            refused.line, refused.message,
-        });
-        return error.ClientFileNotChecked;
-    };
+    const span = client_engine_check.span_of(engine, refused);
+    const start = output.engine_table_start;
+    if (span.start >= start and span.start - start < output.table.len) {
+        const at = span.start - start;
+        for (output.pieces) |piece| {
+            if (at < piece.start or at >= piece.end) continue;
+            list.add(diagnostic.make(
+                .client_code_refused_by_browser,
+                piece.file,
+                .{ .start = piece.offset, .end = piece.offset + 1 },
+                .{ .annotation = null, .name = refused.message, .related = null },
+            ));
+            return;
+        }
+    }
+    // Outside every piece: the build's own lines, or the engine's.
+    const index: u16 = @intCast(files.items.len);
+    try files.append(.{ .path = "tigerweb/" ++ engine_file_name, .content = engine });
     list.add(diagnostic.make(
-        .client_code_refused_by_browser,
-        piece.file,
-        .{ .start = piece.offset, .end = piece.offset + 1 },
-        .{ .annotation = null, .name = refused.message, .related = null },
+        .engine_file_refused,
+        index,
+        .{ .start = span.start, .end = span.end },
+        .{ .annotation = null, .name = refused.message },
     ));
 }
 
-const NodeSaid = union(enum) {
-    parsed,
-    refused: struct { line: u32, column: u32, message: []const u8 },
-    unread: []const u8,
-};
-
-/// The most node writes of a syntax error that is read: the line it is
-/// in is written whole, and a table's line is a piece's code.
-const node_output_max = 4 * 1024 * 1024;
-
-fn node_check(arena: std.mem.Allocator, table: []const u8) !NodeSaid {
-    var child = std.process.Child.init(
-        &.{ "node", "--input-type=module", "--check" },
-        arena,
-    );
-    child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
-    // Node reads its whole input before it says anything.
-    child.stdin.?.writeAll(table) catch |err| switch (err) {
-        error.BrokenPipe => {},
-        else => {
-            _ = child.kill() catch {};
-            return err;
-        },
-    };
-    child.stdin.?.close();
-    child.stdin = null;
-    const said = child.stderr.?.readToEndAlloc(arena, node_output_max) catch |err| {
-        _ = child.kill() catch {};
-        return err;
-    };
-    const term = try child.wait();
-    const code = switch (term) {
-        .Exited => |code| code,
-        else => return .{ .unread = said },
-    };
-    if (code == 0) return .parsed;
-    return node_said_read(said) orelse .{ .unread = said };
-}
-
-/// Node's report of a syntax error in its input:
-///
-///     [stdin]:3
-///       let package = 1
-///       ^^^
-///
-///     SyntaxError: Unexpected strict mode reserved word
-///
-/// The line, the column of the first caret (the line is written as it
-/// is), and the message.
-fn node_said_read(said: []const u8) ?NodeSaid {
-    const prefix = "[stdin]:";
-    if (!std.mem.startsWith(u8, said, prefix)) return null;
-    var lines = std.mem.splitScalar(u8, said, '\n');
-    const first = lines.next().?;
-    const line = std.fmt.parseInt(u32, first[prefix.len..], 10) catch return null;
-    if (line == 0) return null;
-    var column: u32 = 0;
-    var message: ?[]const u8 = null;
-    while (lines.next()) |text| {
-        const error_prefix = "SyntaxError: ";
-        if (std.mem.startsWith(u8, text, error_prefix)) {
-            message = text[error_prefix.len..];
-            break;
-        }
-        const carets = std.mem.trimLeft(u8, text, " ");
-        if (carets.len > 0 and std.mem.trim(u8, carets, "^").len == 0) {
-            column = @intCast(text.len - carets.len);
-        }
-    }
-    const reason = message orelse return null;
-    return .{ .refused = .{ .line = line, .column = column, .message = reason } };
-}
-
-/// The offset in `table` of `column` in its line `line` (from 1), or of
-/// the line's end when the line is shorter.
-fn table_offset(table: []const u8, line: u32, column: u32) u32 {
-    assert(line > 0);
-    var start: usize = 0;
-    for (1..line) |_| {
-        const line_end = std.mem.indexOfScalarPos(u8, table, start, '\n') orelse {
-            return @intCast(table.len);
-        };
-        start = line_end + 1;
-    }
-    const end = std.mem.indexOfScalarPos(u8, table, start, '\n') orelse table.len;
-    return @intCast(@min(start + column, end));
-}
+/// The engine's file as the build writes it beside the project file
+/// (`annotation_files.zig`), which embeds it.
+pub const engine_file_name = "kissly.generated.js";
 
 // =====================================================================
 // Tests
@@ -2443,11 +2440,11 @@ pub fn test_build_roots(
         .development = true,
     }, stderr);
     assert(closed.sources.len <= closed.members.len);
-    result.files = all.items;
     result.output = closed.output;
-    // Every table a test builds is parsed as the build parses it,
+    // Every file a test builds is parsed as the build parses it,
     // whether or not the build refused some piece.
-    try module_check(arena, &result.list, &result.output, stderr);
+    try module_check(arena, &result.list, &all, &result.output, stderr);
+    result.files = all.items;
     return result;
 }
 
