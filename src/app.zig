@@ -117,7 +117,7 @@ comptime {
 }
 
 pub const Message = fw_message.MessageType(Operation, body_max, project.handlers);
-pub const SessionAction = fw_message.SessionAction;
+pub const SessionChange = fw_message.SessionChange;
 pub const Identity = fw_message.Identity;
 pub const PipelineResponse = fw_message.PipelineResponseType(Status);
 
@@ -822,7 +822,7 @@ pub fn encode_response(
     send_buf: []u8,
     is_datastar_request: bool,
     identity: *const Identity,
-    session: SessionAction,
+    session: SessionChange,
     secret_key: *const [auth.key_length]u8,
 ) CommitResult {
     const cookie_hdr = http_response.format_cookie_header(identity, session, secret_key);

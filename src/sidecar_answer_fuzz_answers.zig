@@ -731,7 +731,7 @@ pub fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) void
 /// The session part, `[byte]` or `[byte][user 16 LE]`; returns the
 /// change the server takes from it (none for one it refuses). A revoke
 /// names a user of the pool; a sign-in now and then one too.
-pub fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.SessionAction {
+pub fn session_build(prng: *PRNG, encoder: *Encoder, shape: SessionShape) App.SessionChange {
     const unknown_min = @intFromEnum(protocol.SessionByte.revoke_sign_in) + 1;
     switch (shape) {
         .none, .sign_out, .unknown_byte => {
@@ -887,7 +887,7 @@ pub fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
     };
     prng.fill(encoder.buf[0..len]);
     // Now and then a header the server reads past: a short status, no
-    // session action, keep now and then, a few writes.
+    // session change, keep now and then, a few writes.
     if (len >= 7 and prng.boolean()) {
         const status_len = prng.int_inclusive(u16, 2);
         std.mem.writeInt(u16, encoder.buf[0..2], status_len, .big);

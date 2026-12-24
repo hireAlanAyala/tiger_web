@@ -238,7 +238,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             server: *Server,
             conn: *Connection,
             outcome: failure_page.Outcome,
-            session: App.SessionAction,
+            session: App.SessionChange,
             reference: ?u128,
         ) void {
             assert(conn.state == .ready);

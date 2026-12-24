@@ -131,7 +131,7 @@ const log = marks.wrap_log(std.log.scoped(.wal));
 /// `protocol.frame_max` bytes: the shared-memory slot that holds it,
 /// where `shm_bus` refuses a longer one. At least 14 bytes of every
 /// RESULT are not logged (tag, request id, flag, status length,
-/// session action, write count), and the dispatch count, which the
+/// session change, write count), and the dispatch count, which the
 /// server's parser requires, makes 15: the bound has 15 to spare. They
 /// are not subtracted: one bound for the frame and the entry body is
 /// simpler to check than a figure that follows the RESULT's layout.

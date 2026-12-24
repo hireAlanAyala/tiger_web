@@ -1,5 +1,5 @@
 //! Reads what a sidecar answered, out of the bytes of its RESULT, into
-//! the slot's sidecar state: the handle answer (status, session action,
+//! the slot's sidecar state: the handle answer (status, session change,
 //! writes, dispatches, the render's list of items, whose html items are
 //! the page) and the route result of a two-trip
 //! prefetch (operation, id, body, declarations). An answer is refused
@@ -18,7 +18,7 @@ const log = marks.wrap_log(std.log.scoped(.sidecar_answer));
 pub fn SidecarAnswerType(comptime App: type) type {
     return struct {
         /// The most bytes of a handle answer: the data of a handle
-        /// RESULT (status, session action, writes, dispatches, page),
+        /// RESULT (status, session change, writes, dispatches, page),
         /// as `parse_handle_answer` copies it into a slot.
         ///
         /// What it bounds: the four parts together, in one budget with
@@ -132,7 +132,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// The handle's session change: sign in (with the user id
             /// the answer carried) or out, or none. Written into the
             /// response's cookie after the commit (`commit_render_sidecar`).
-            handle_session: App.SessionAction = .none,
+            handle_session: App.SessionChange = .none,
             /// The handle said a refusal's writes and dispatches are
             /// kept (`keep: true`; protocol 17). Never with `ok`.
             handle_keep: bool = false,

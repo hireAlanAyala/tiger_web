@@ -11,7 +11,7 @@ pub const maybe = stdx.maybe;
 /// status a scanned `[handle]` returns.
 pub const Status = @import("generated/project.generated.zig").Status;
 
-pub const SessionAction = fw_message.SessionAction;
+pub const SessionChange = fw_message.SessionChange;
 pub const PipelineResponse = fw_message.PipelineResponseType(Status);
 
 /// Operation enum — generated from operations.json by the scanner.

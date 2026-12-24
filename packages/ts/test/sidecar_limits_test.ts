@@ -84,7 +84,7 @@ const declarationSql = "SELECT name FROM items WHERE name = ?1";
 const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 1 + 2 * 3;
 
 // An answer's bytes besides its page, with status "ok" and no writes or
-// dispatches: the status (2 + 2), the session action, keep, write
+// dispatches: the status (2 + 2), the session change, keep, write
 // count, dispatch count and item count (1 each).
 const answerNoWrites = 4 + 5;
 

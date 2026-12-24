@@ -24,7 +24,7 @@ const log = marks.wrap_log(std.log.scoped(.state_machine));
 pub const StorageResult = enum { ok, not_found, err, busy, corruption };
 
 /// Handler's decision — status + optional session change (sign in as a
-/// user, or sign out; `App.SessionAction`). Only logout.zig sets one in
+/// user, or sign out; `App.SessionChange`). Only logout.zig sets one in
 /// the shop; all other handlers return bare status.
 ///
 /// Defined here (not in handlers) because it's the interface contract
@@ -32,7 +32,7 @@ pub const StorageResult = enum { ok, not_found, err, busy, corruption };
 /// return this type.
 pub const HandleResult = struct {
     status: App.Status = .ok,
-    session: App.SessionAction = .none,
+    session: App.SessionChange = .none,
 };
 
 /// Validate a message's body for a given operation: the `input_valid`
@@ -222,7 +222,7 @@ pub fn StateMachineType(comptime Storage: type) type {
         /// the cache in between (`Revocations.cutoff`).
         pub fn revoke_cutoff(
             self: *const StateMachine,
-            session: App.SessionAction,
+            session: App.SessionChange,
             now_ms: i64,
         ) ?revocations.Cutoff {
             assert(now_ms > 0);

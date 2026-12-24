@@ -4012,7 +4012,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const answer: ?struct {
                 conn: *Connection,
                 reference: u128,
-                session: App.SessionAction,
+                session: App.SessionChange,
                 stream_request: bool,
             } = switch (slot.kind) {
                 .request => answer: {
@@ -4091,7 +4091,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// conn.send_buf. Replaces encode_shm_response. Per A/A/A audit
         /// Q3: html lives at slot.sidecar.html() (slice into stable
         /// handle_buf); pass directly to App.encode_response with no
-        /// intermediate render_buf. Per Q2: read status/session_action/
+        /// intermediate render_buf. Per Q2: read status/session_change/
         /// user_id from slot.sidecar/slot.msg directly — no
         /// PipelineResponse materialization.
         fn commit_render_sidecar(server: *Server, slot: *PipelineSlot) bool {
@@ -4105,7 +4105,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (conn_opt == null) {
                 // A submitted operation or a cron's run: no client. Its
                 // page is not sent (nothing was reserved), and its
-                // status and session action go nowhere but the log.
+                // status and session change go nowhere but the log.
                 assert(slot.kind == .submitted or slot.kind == .cron);
                 // Pair: its writes committed and resolved its dispatch
                 // (`commit_execute_writes`).
@@ -4781,7 +4781,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             conn: *Connection,
             outcome: failure_page.Outcome,
             words: failure_page.Words,
-            session: App.SessionAction,
+            session: App.SessionChange,
             reference: ?u128,
         ) void {
             assert(conn.state == .ready);
@@ -4813,7 +4813,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// The session change a slot's handle answered, for the page
         /// of writes saved and not shown: a native handle's
         /// (`pipeline_resp`), else a sidecar's.
-        fn slot_session(slot: *const PipelineSlot) App.SessionAction {
+        fn slot_session(slot: *const PipelineSlot) App.SessionChange {
             assert(slot.kind == .request);
             if (slot.pipeline_resp) |pipeline_resp| return pipeline_resp.session;
             if (slot.channel != null) return slot.sidecar.handle_session;
@@ -4830,7 +4830,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn session_committed(
             server: *Server,
             slot: *PipelineSlot,
-            session: App.SessionAction,
+            session: App.SessionChange,
         ) void {
             const sm = server.state_machine;
             assert(!sm.storage.in_transaction());

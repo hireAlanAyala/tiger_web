@@ -296,7 +296,7 @@ pub const native_script = struct {
     /// refusal does: its commit keeps no write.
     pub var write_row: bool = true;
     /// The session change the handle answers.
-    pub var session: tiger_web.message.SessionAction = .none;
+    pub var session: tiger_web.message.SessionChange = .none;
     /// Who the last run of the handle was told is asking.
     pub var identity_seen: ?tiger_web.message.Identity = null;
     /// The seed of the last run's `ctx.fw.random`, and the id it gave

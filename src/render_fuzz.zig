@@ -1,5 +1,5 @@
 //! Render fuzzer — exercises `app.encode_response` over the full
-//! cross-product of (Status, SessionAction, identity (new visitor or not, signed in or not),
+//! cross-product of (Status, SessionChange, identity (new visitor or not, signed in or not),
 //! is_datastar_request, html size). Sim tests cover the realistic
 //! combinations; this hits the cross-product including the boundary
 //! shapes a real handler would never produce.
@@ -93,7 +93,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
 
 const Input = struct {
     status: message.Status,
-    session: message.SessionAction,
+    session: message.SessionChange,
     is_datastar: bool,
     identity: message.Identity,
     html_len: usize,
@@ -340,8 +340,8 @@ fn random_status(prng: *PRNG) message.Status {
     unreachable;
 }
 
-fn random_session(prng: *PRNG) message.SessionAction {
-    return switch (prng.enum_uniform(std.meta.Tag(message.SessionAction))) {
+fn random_session(prng: *PRNG) message.SessionChange {
+    return switch (prng.enum_uniform(std.meta.Tag(message.SessionChange))) {
         .none => .none,
         // A user id of zero is never signed in (`format_cookie_header`
         // asserts it): the low bit forced.

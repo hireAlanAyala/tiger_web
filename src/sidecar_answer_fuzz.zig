@@ -850,7 +850,7 @@ pub const HandleRecord = struct {
     page_len: u32 = 0,
     rows: [writes_built_max]Row = undefined,
     /// The session change it carries, when it is one the server takes.
-    session: App.SessionAction = .none,
+    session: App.SessionChange = .none,
     /// Each write's SQL length, and each dispatch's name length.
     write_at: [writes_built_max]u32 = undefined,
     dispatch_at: [dispatches_built_max]u32 = undefined,
@@ -1040,7 +1040,7 @@ pub const Request = struct {
     /// The cookie's bytes, which the client sends.
     cookie_buf: [auth.cookie_value_max]u8 = undefined,
     /// The session change of the answer `.page` shows.
-    session: App.SessionAction = .none,
+    session: App.SessionChange = .none,
     /// The user the cookie's session names when the request starts:
     /// its user, or zero when the session is over (the model's).
     user_expected: u128 = 0,
@@ -4252,7 +4252,7 @@ fn response_check(env: *Env, response_sent: SimIO.HttpResponse) void {
     }
     // The session change the response shows: a taken answer's, when its
     // page is sent.
-    const session: App.SessionAction = switch (request.expect) {
+    const session: App.SessionChange = switch (request.expect) {
         .page => request.session,
         .either_handle => if (response.failure() == null)
             answer_session(env.saved[0..request.saved_len])
@@ -4383,7 +4383,7 @@ pub fn native_check(env: *Env, response: SimIO.HttpResponse) void {
 /// otherwise sent exactly when the session changes or the visitor is
 /// new, signed with the key, naming the visitor every CALL named (the
 /// request's cookie's, or a new one) and the user after the change.
-pub fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionAction) void {
+pub fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.SessionChange) void {
     const request = &env.request;
     // Refused before anyone was resolved: no cookie.
     if (request.expect == .cross_site) {
@@ -4449,7 +4449,7 @@ fn answer_write_count_at(answer: []const u8) usize {
 }
 
 /// The session change of a handle answer the server took.
-fn answer_session(answer: []const u8) App.SessionAction {
+fn answer_session(answer: []const u8) App.SessionChange {
     const session_at = 2 + @as(usize, std.mem.readInt(u16, answer[0..2], .big));
     const byte: protocol.SessionByte = @enumFromInt(answer[session_at]);
     if (!byte.names_user()) return if (byte == .sign_out) .sign_out else .none;

@@ -21,7 +21,7 @@ const handler = @import("handler.zig");
 /// the commit, from the request's identity with this applied
 /// (`http_response.format_cookie_header`, `revocations.zig`);
 /// docs/internal/decision-sessions.md.
-pub const SessionAction = union(enum) {
+pub const SessionChange = union(enum) {
     none,
     sign_in: u128,
     sign_out,
@@ -29,7 +29,7 @@ pub const SessionAction = union(enum) {
     revoke_sign_in: u128,
 
     /// The user whose cookies this revokes, or null.
-    pub fn revokes(session: SessionAction) ?u128 {
+    pub fn revokes(session: SessionChange) ?u128 {
         return switch (session) {
             .none, .sign_in, .sign_out => null,
             .revoke, .revoke_sign_in => |user| user,
@@ -38,7 +38,7 @@ pub const SessionAction = union(enum) {
 
     /// The change sets this browser's cookie: it signs in or out. A
     /// plain revoke changes no browser's cookie by itself.
-    pub fn changes_browser(session: SessionAction) bool {
+    pub fn changes_browser(session: SessionChange) bool {
         return switch (session) {
             .none, .revoke => false,
             .sign_in, .sign_out, .revoke_sign_in => true,
@@ -47,7 +47,7 @@ pub const SessionAction = union(enum) {
 
     /// The user this browser has after the change, when it changes it:
     /// the one signed in, or zero after a sign-out.
-    pub fn user_after(session: SessionAction) u128 {
+    pub fn user_after(session: SessionChange) u128 {
         assert(session.changes_browser());
         return switch (session) {
             .none, .revoke => unreachable,
@@ -63,7 +63,7 @@ pub const SessionAction = union(enum) {
 pub fn PipelineResponseType(comptime Status: type) type {
     return struct {
         status: Status,
-        session: SessionAction,
+        session: SessionChange,
     };
 }
 
