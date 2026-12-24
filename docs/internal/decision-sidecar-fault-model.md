@@ -345,7 +345,7 @@ The limit is the one above: a descendant that leaves the group
 guard is a fork that does not exec, so it holds the server's memory as
 it was at the fork, copy-on-write, while it lives.
 
-## The process the server reaps is the command (2026-12-24)
+## The process the server reaps is the command, and the one a READY comes from (2026-12-24)
 
 Shared memory a process was given is to be given out again only when
 that process is reaped: a closed socket or a kill asked is not a
@@ -379,6 +379,19 @@ guard's reap said nothing of the command.
   group and armed. A server that dies before it forks the watcher, or a
   watcher that cannot join, leaves the pipe closed with no byte: the
   command exits before its exec.
+- **A READY is paired only from that child** (contract clause P9,
+  `Server.Processes.sidecar_ready_child`): the peer's pid, as the
+  kernel recorded it at the connect, must be the pid `fork` returned,
+  which no one else can have while the child is not reaped. A wrapper
+  (`sh -c` without `exec`, which dash forks for; `npx`) would map the
+  region from a process below the child, and run on when the child is
+  reaped. It is a fixed property of the launch line, so the server
+  stops at the first such READY and says the line to use (`Server.stop`;
+  main.zig kills the sidecars it started and exits 1): a supervisor's
+  restart loop would serve nothing for ever. Not caught: a process that
+  forks after it connected and leaves the mapping to its child (a wrong
+  adapter; Linux reports the connector, macOS the last user of the
+  socket).
 - **The kill reaches the command by its pid too.** A group's leader may
   move itself to another group of its session (`setpgid`; only `setsid`
   is refused it), and the kill of its old group would miss it, and

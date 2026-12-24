@@ -240,17 +240,21 @@ pub const IO = struct {
     /// the group of whoever took it, which matches a supervised group
     /// only if that process runs in it. The syscall is called directly:
     /// `posix.getsockopt` leaves its length argument unset on the way in.
-    pub fn peer_group(_: *IO, fd: fd_t) ?posix.pid_t {
+    pub fn peer_group(io: *IO, fd: fd_t) ?posix.pid_t {
         assert(fd >= 0);
-        const pid = peer_pid(fd) orelse return null;
+        const pid = io.peer_pid(fd) orelse return null;
         const group = getpgid(pid);
         if (group <= 0) return null;
         return group;
     }
 
     /// The pid of the process that connected the Unix socket `fd`, as
-    /// the kernel recorded it then; null when it gives none.
-    fn peer_pid(fd: fd_t) ?posix.pid_t {
+    /// the kernel recorded it then; null when it gives none. Read once,
+    /// at accept, beside its group: the server compares it with the pid
+    /// of its own child, the process the READY names, which no other
+    /// process can have while that child is not reaped (contract clause
+    /// P9, `Server.Processes.sidecar_ready_child`). Never signalled.
+    pub fn peer_pid(_: *IO, fd: fd_t) ?posix.pid_t {
         assert(fd >= 0);
         const pid: posix.pid_t = switch (builtin.target.os.tag) {
             .linux => pid: {
@@ -496,7 +500,7 @@ pub const IO = struct {
     }
 };
 
-test "peer_group: the group of the process that connected a socket" {
+test "peer_group, peer_pid: the process that connected a socket, and its group" {
     var fds: [2]posix.fd_t = undefined;
     const result = std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
     try std.testing.expectEqual(@as(c_int, 0), result);
@@ -508,6 +512,8 @@ test "peer_group: the group of the process that connected a socket" {
     try std.testing.expect(self_group > 0);
     try std.testing.expectEqual(@as(?posix.pid_t, self_group), io.peer_group(fds[0]));
     try std.testing.expectEqual(@as(?posix.pid_t, self_group), io.peer_group(fds[1]));
+    const self_pid: posix.pid_t = @intCast(std.c.getpid());
+    try std.testing.expectEqual(@as(?posix.pid_t, self_pid), io.peer_pid(fds[0]));
 }
 
 /// What the kernel does with a socket's operations in flight when it is

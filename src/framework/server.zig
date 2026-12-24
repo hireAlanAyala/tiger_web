@@ -286,6 +286,16 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Sidecar handlers use N slots (one per bus connection).
         pub const pipeline_slots_max: u8 = slots_max;
 
+        /// Why a server stops (`stop`): a fixed property of how it was
+        /// started, which no restart of a sidecar changes. Said in the
+        /// log where it was found, with what to change.
+        pub const Stop = enum {
+            /// A READY came from a process the server's supervisor did
+            /// not start itself: one its child started (contract clause
+            /// P9, `Processes.sidecar_ready_child`).
+            sidecar_not_child,
+        };
+
         comptime {
             assert(connections_max <= std.math.maxInt(u32));
             assert(pipeline_slots_max >= 1);
@@ -692,6 +702,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// (`Processes.sidecar_ready_attested`).
         supervised: @import("server_processes.zig").SupervisedTableType(sidecar_connections_max) =
             .{},
+
+        /// Why the server stops, once it found that it cannot go on
+        /// serving correctly; null while it can. Set once, by the server
+        /// alone (`Processes.stop_ask`), and read by whoever runs it
+        /// after each call into it: main.zig kills the sidecars it
+        /// started and exits non-zero, before the server runs again.
+        stop: ?Stop = null,
 
         /// Whether any sidecar connection is ready.
         ///
@@ -4341,6 +4358,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.sidecar_bus.terminate_connection(connection_index);
                 return;
             }
+            // Not a transient: the launch line wraps the process, and
+            // every process it starts would be refused the same way.
+            if (!Processes.sidecar_ready_child(server, connection_index, ready)) {
+                Processes.stop_ask(server, .sidecar_not_child);
+                server.sidecar_bus.terminate_connection(connection_index);
+                return;
+            }
             server.sidecar_channels[connection_index] = .{
                 .ready = true,
                 .process = ready.process,
@@ -4354,6 +4378,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const process = server.supervised.of_id(ready.process).?;
                 const connection = &server.sidecar_bus.connections[connection_index];
                 assert(process.group == connection.peer_group.?);
+                assert(process.group == connection.peer_pid.?);
             }
             // A worker process is idle until given a run: it holds no
             // entry from a process that had its id before (ids are

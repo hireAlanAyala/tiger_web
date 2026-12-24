@@ -1,8 +1,13 @@
-#!/usr/bin/env -S npx tsx
+#!/usr/bin/env -S node --import tsx
 // tigerweb-sidecar — loads generated handler registry and starts the SHM sidecar.
 //
 // Usage: tigerweb-sidecar <shm-name> <socket-path>
-// Called by the .tigerweb start hook: start = npx tigerweb-sidecar $SHM $SOCK
+// Called by the .tigerweb start hook:
+//   start = exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts $SHM $SOCK
+// node itself, with the TypeScript loader in it: no npx and no tsx
+// process around it, and `exec` so that the hook's shell becomes it.
+// The server pairs only the process it started (contract clause P9),
+// and refuses, and stops, when a process it started started this one.
 //
 // What the process is, the server says in the environment, beside SHM
 // and SOCK, so the start line is the same for both: TIGERWEB_ROLE=requests

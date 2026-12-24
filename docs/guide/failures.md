@@ -613,7 +613,7 @@ your handlers' process could not start. To make it part of your tests:
    ```
    tiger-web build src/
    tiger-web schema --db=test.db apply schema.sql
-   tiger-web start --port=3000 --db=test.db --failures-calls --failures=4096 -- sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'
+   tiger-web start --port=3000 --db=test.db --failures-calls --failures=4096 -- sh -c 'exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts "$SHM" "$SOCK"'
    ```
 
 2. Run your tests against it.
