@@ -749,6 +749,7 @@ pub const Kind = enum(u8) {
     client_mirror_unchecked,
     client_binding_reads_no_signal,
     client_binding_text_moved,
+    client_binding_in_template,
     client_handler_async_returns_false,
     // A signals script.
     client_sig_not_first,

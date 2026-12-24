@@ -332,8 +332,10 @@ pub const texts_pieces = .{
     .client_attribute_duplicate = error_text(
         "an attribute twice on one tag",
         "`{name}` again",
-        "the browser keeps the first and drops the rest; the build would mark both",
-        "write `{name}` once",
+        "the browser keeps the first and drops the rest; the build would mark both. " ++
+            "Across literals too: an attribute in a `${...}` of a tag is on that tag",
+        "write `{name}` once; choose between two values inside the one attribute, or " ++
+            "between two literals in one `${...}`",
     ),
     .client_handler_unquoted = error_text(
         "a handler's value is not quoted",
@@ -494,6 +496,15 @@ pub const texts_pieces = .{
             "no text to change",
         "put the `{{ }}` in an element that holds text: a cell (`<td>`), an `<option>`, " ++
             "or after the element",
+    ),
+    .client_binding_in_template = error_text(
+        "a `{{ }}` inside a <template>",
+        "in a template's content",
+        "a template's content is no part of the page: a browser shows none of it and " ++
+            "the engine fills nothing there, so the `{{ }}` would never change, there or " ++
+            "in a copy of the content",
+        "write the markup where it is shown; to show it only at times, bind `hidden`: " ++
+            "`<div hidden=\"{{!open}}\">`",
     ),
     .client_handler_async_returns_false = error_text(
         "`return false` in a handler that awaits",

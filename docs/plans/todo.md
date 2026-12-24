@@ -710,6 +710,26 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   one (checked as markup and rewritten, where a tagged one is left
   alone). No project file writes it today.
 
+- **Markers, left by the third round** (2026-12-23):
+  - A handler in a `<template>`'s content is not refused by the build
+    (a `{{ }}` there is): the engine listens to nothing in a template,
+    and development reports the marker as missing when the template
+    arrives in an answer.
+  - An attribute written plainly in one hole of a tag and bound in
+    another (`<p ${a ? ` title="x"` : ``} ${b ? ` title="{{n}}"` :
+    ``}>`) is not seen as twice: the browser keeps the plain one and
+    the engine then writes the bound value over it.
+  - The page a navigation loads is not counted for missing markers
+    (the engine has its tree, never its text); answers are.
+  - A signal's literal first value is still JSON only
+    (`client_sig_not_json`). The engine no longer reads it (the build
+    copies it into the table), so `'x'`, `.5` or `0x10` could be let
+    through as JavaScript; left as it was because the same value in a
+    template literal has a second layer of escapes the build would
+    have to decode exactly.
+  - A `sig` after the script's code is still refused
+    (`client_sig_not_first`), though no reader needs the order now.
+
 ## Review of the month's decisions (2026-12-11)
 
 Two reviews of everything decided from 2026-12-04 to 2026-12-10: the

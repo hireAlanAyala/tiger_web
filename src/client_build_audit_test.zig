@@ -274,3 +274,120 @@ test "review 3: a handler the build does not compile is refused, in a project of
         }
     }
 }
+
+test "review 5: an attribute the build marks, twice on one tag across literals" {
+    // A browser keeps the first `onclick` and drops the second; the
+    // build wrote two markers of other names, and both stayed.
+    try refused(
+        project("const t = `<p onclick=\"n++\" ${v ? ` onclick=\"n--\"` : ``}>x</p>`;"),
+        .client_attribute_duplicate,
+        "onclick=\"n--\"",
+    );
+    // Through two holes of one tag.
+    try refused(
+        project("const t = `<p ${v ? ` onclick=\"n++\"` : ``} ${v ? `onclick=\"n--\"` : ``}>" ++
+            "x</p>`;"),
+        .client_attribute_duplicate,
+        "onclick=\"n--\"",
+    );
+    // A bound attribute too, and a nested one over the tag's own that
+    // is not bound.
+    try refused(
+        project("const t = `<p title=\"{{n}}\" ${v ? ` title=\"{{n + 1}}\"` : ``}>x</p>`;"),
+        .client_attribute_duplicate,
+        "title=\"{{n + 1}}\"",
+    );
+    try refused(
+        project("const t = `<p title=\"t\" ${v ? ` title=\"{{n + 1}}\"` : ``}>x</p>`;"),
+        .client_attribute_duplicate,
+        "title=\"{{n + 1}}\"",
+    );
+
+    // Not refused: two literals in one hole are alternatives, two
+    // `{{ }}` in one value are one attribute, and the same name on
+    // another tag is another attribute.
+    const built = [_][]const u8{
+        project("const t = `<p ${v ? ` onclick=\"n++\"` : ` onclick=\"n--\"`}>x</p>`;"),
+        project("const t = `<p ${v ? ` title=\"{{n}} and {{n + 1}}\"` : ``}>x</p>`;"),
+        project("const t = `<p onclick=\"n++\" ${v ? ` title=\"t\"` : ``}>x</p>" ++
+            "<p onclick=\"n--\">y</p>`;"),
+    };
+    for (built) |source| {
+        const result = try client_build.test_build(
+            &.{.{ .path = "handlers/page.ts", .content = source }},
+            &.{},
+        );
+        defer build_done(result);
+
+        if (result.list.errors_total != 0) {
+            std.debug.print("refused ({s}):\n{s}", .{
+                @tagName(result.list.errors_slice()[0].kind), source,
+            });
+            return error.TestRefused;
+        }
+    }
+}
+
+test "review 5: a `{{ }}` in a template's content" {
+    try refused(
+        project("const t = `<template><p>{{n}}</p></template>`;"),
+        .client_binding_in_template,
+        "{{n}}",
+    );
+    try refused(
+        project("const t = `<template><p title=\"{{n}}\">x</p></template>`;"),
+        .client_binding_in_template,
+        "{{n}}",
+    );
+    try refused(
+        project("const t = `<template>${v ? `<b>{{n}}</b>` : ``}</template>`;"),
+        .client_binding_in_template,
+        "{{n}}",
+    );
+    // On the template's own tag, and after its end, it is in the page.
+    const result = try client_build.test_build(&.{.{
+        .path = "handlers/page.ts",
+        .content = project("const t = `<template class=\"{{n}}\"><p>x</p></template>{{n}}`;"),
+    }}, &.{});
+    defer build_done(result);
+
+    for (result.list.errors_slice()) |found| {
+        std.debug.print("  {s} at {d} '{s}'\n", .{
+            @tagName(found.kind), found.span.start, found.name.slice(),
+        });
+    }
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+}
+
+test "review 4: the table names each marker's element, event and kind" {
+    const result = try client_build.test_build(&.{.{
+        .path = "handlers/page.ts",
+        .content = project("const t = `<a href=\"/x/{{n}}\" onclick=\"n++\">{{n}}</a>" ++
+            "<textarea oninput=\"n++\">{{n}}</textarea><image onerror=\"n++\">`;"),
+    }}, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    const table = result.output.table;
+    const wanted = [_][]const u8{
+        // One text compiled once for each element and event it is on.
+        "e: \"click\", t: \"button\", f: function ($ks, $kf, operation, event) {\n$ks.n++\n}",
+        "e: \"click\", t: \"a\", f: function ($ks, $kf, operation, event) {\n$ks.n++\n}",
+        "e: \"input\", t: \"textarea\", f: function",
+        // HTML's parser makes an `<image>` an `<img>`.
+        "e: \"error\", t: \"img\", f: function",
+        // In text, and as a part of an attribute's value.
+        "k: \"t\", f: function ($ks, $kf) { return ($ks.n) }",
+        "k: \"a\", f: function ($ks, $kf) { return ($ks.n) }",
+        "n: \"href\", t: \"a\", b: false, p: [\"/x/\",",
+        "n: \"_content\", t: \"textarea\", b: false, p: [",
+        // In development, where each piece is written.
+        "w: \"handlers/page.ts:",
+    };
+    for (wanted) |text| {
+        if (std.mem.indexOf(u8, table, text) == null) {
+            std.debug.print("the table does not hold:\n{s}\nit is:\n{s}\n", .{ text, table });
+            return error.TestTableDiffers;
+        }
+    }
+}

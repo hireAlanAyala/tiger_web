@@ -26,6 +26,7 @@ export const routes = {
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
   get_events: {"method":"GET","path":"/events","params":[],"live":false,"read":true},
   get_table: {"method":"GET","path":"/table","params":[],"live":false,"read":true},
+  get_markers: {"method":"GET","path":"/markers","params":["part"],"live":false,"read":true},
 }
 export const codes = {
   "window.__liveRuns = (window.__liveRuns || []).concat([v])": function (values) { const { v } = values;
@@ -48,63 +49,66 @@ kissly.operation.get_inventory(null, { filter: next })
 },
 }
 export const handlers = {
-  0: function ($ks, $kf, operation, event) {
+  0: { e: "input", t: "input", f: function ($ks, $kf, operation, event) {
 $ks.draft = this.value
-},
-  1: function ($ks, $kf, operation, event) {
+} },
+  1: { e: "input", t: "input", f: function ($ks, $kf, operation, event) {
 $ks.q = this.value
-},
-  10: function ($ks, $kf, operation, event) {
+} },
+  10: { e: "submit", t: "form", f: function ($ks, $kf, operation, event) {
 $kf.save()
-},
-  11: function ($ks, $kf, operation, event) {
+} },
+  11: { e: "input", t: "textarea", f: function ($ks, $kf, operation, event) {
 $ks.body = this.value
-},
-  20: function ($ks, $kf, operation, event) {
+} },
+  20: { e: "resize", t: "body", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'resize:' + (this === window) + ' '
-},
-  21: function ($ks, $kf, operation, event) {
+} },
+  21: { e: "load", t: "body", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'load:' + (this === window) + ' '
-},
-  22: function ($ks, $kf, operation, event) {
+} },
+  22: { e: "hashchange", t: "body", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'hashchange:' + (this === window) + ' '
-},
-  23: function ($ks, $kf, operation, event) {
+} },
+  23: { e: "load", t: "img", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'img-load:' + this.id + ' '
-},
-  24: function ($ks, $kf, operation, event) {
+} },
+  24: { e: "error", t: "img", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'img-error:' + this.id + ' '
-},
-  25: function ($ks, $kf, operation, event) {
+} },
+  25: { w: "pages/form.js:50:20", e: "click", t: "button", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'plain '; throw new Error('plain threw')
-},
-  26: async function ($ks, $kf, operation, event) {
+} },
+  26: { e: "click", t: "button", f: async function ($ks, $kf, operation, event) {
 await null; $ks.seen += 'later '; throw new Error('later threw')
-},
-  27: function ($ks, $kf, operation, event) {
+} },
+  27: { e: "click", t: "a", f: function ($ks, $kf, operation, event) {
 $ks.seen += 'stay '; return false
-},
+} },
 }
 export const texts = {
-  0: function ($ks, $kf) { return ($ks.draft) },
-  1: function ($ks, $kf) { return ($ks.note) },
-  2: function ($ks, $kf) { return ($ks.tick) },
-  3: function ($ks, $kf) { return ($ks.message) },
-  4: function ($ks, $kf) { return ($ks.q) },
-  5: function ($ks, $kf) { return ($ks.resultsFor) },
-  10: function ($ks, $kf) { return ($kf.left()) },
-  11: function ($ks, $kf) { return ($ks.message) },
-  12: function ($ks, $kf) { return ($ks.body) },
-  13: function ($ks, $kf) { return ($ks.sending || $ks.body.length === 0) },
-  14: function ($ks, $kf) { return ($ks.noteId) },
-  20: function ($ks, $kf) { return ($ks.seen) },
+  0: { k: "a", f: function ($ks, $kf) { return ($ks.draft) } },
+  1: { k: "t", f: function ($ks, $kf) { return ($ks.note) } },
+  2: { k: "t", f: function ($ks, $kf) { return ($ks.tick) } },
+  3: { k: "t", f: function ($ks, $kf) { return ($ks.message) } },
+  4: { k: "a", f: function ($ks, $kf) { return ($ks.q) } },
+  5: { k: "t", f: function ($ks, $kf) { return ($ks.resultsFor) } },
+  10: { k: "t", f: function ($ks, $kf) { return ($kf.left()) } },
+  11: { k: "t", f: function ($ks, $kf) { return ($ks.message) } },
+  12: { k: "a", f: function ($ks, $kf) { return ($ks.body) } },
+  13: { k: "a", f: function ($ks, $kf) { return ($ks.sending || $ks.body.length === 0) } },
+  14: { k: "a", f: function ($ks, $kf) { return ($ks.noteId) } },
+  20: { w: "pages/form.js:53:14", k: "t", f: function ($ks, $kf) { return ($ks.seen) } },
+  21: { k: "a", f: function ($ks, $kf) { return ($ks.seen) } },
 }
 export const attrs = {
-  0: {"n":"value","b":false,"p":[0]},
-  1: {"n":"value","b":false,"p":[4]},
-  10: {"n":"_content","b":false,"p":[12]},
-  11: {"n":"disabled","b":true,"p":[13]},
-  12: {"n":"href","b":false,"p":["/n/",14,"/view"]},
+  0: { n: "value", t: "input", b: false, p: [0] },
+  1: { n: "value", t: "input", b: false, p: [4] },
+  10: { n: "_content", t: "textarea", b: false, p: [12] },
+  11: { n: "disabled", t: "button", b: true, p: [13] },
+  12: { n: "href", t: "a", b: false, p: ["/n/",14,"/view"] },
+  15: { n: "href", t: "a", b: false, p: ["/other/",14] },
+  16: { n: "title", t: "p", b: false, p: ["seen: ",21] },
 }
 export const scripts = {
   0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, operation) {

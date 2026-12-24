@@ -129,6 +129,36 @@ handlers that run are the rewritten copy:
   value), a handler `data-k-h-<event>="N"`. A
   visitor's text through `esc` can write neither a comment nor an
   attribute.
+- A marker is the build's only where the build wrote it. The table
+  says, for each handler, its event and its element's tag (`e`, `t`);
+  for each bound attribute, its name and its element's tag (`n`, `t`);
+  for each `{{ }}`, whether it is text or a part of an attribute's
+  value (`k`). One handler text on two tags, or for two events, is two
+  entries. In every mode the engine runs a handler only for a marker on
+  an element of that tag for that event, binds an attribute only on an
+  element of that tag, fills a comment marker only with a text entry,
+  and binds nothing when two markers name one attribute of an element.
+  So markup that is not the build's (a value sent without the encoder,
+  a page of another program) cannot point a marker at a handler written
+  for something else. What it can still do is repeat a marker where the
+  build wrote one like it: an element of the same tag carrying the same
+  handler's marker for the same event runs that handler, with `this`
+  the foreign element. For most events that takes the visitor's own
+  click or key. For the events a browser fires by itself (`error` and
+  `load` of an image, a frame or media, `toggle`, the `animation*` and
+  `transition*` events, `focus` with `autofocus`), it takes no gesture:
+  a page whose own markup has `<img onerror="...">` and which sends
+  markup it did not encode lets that markup run that handler at will.
+  The same holds for a text's comment marker, which shows that
+  `{{ }}`'s value wherever it is repeated. The engine builds no inert
+  container for such markup; the encoder is what keeps it out.
+- In development every entry says where its piece is written (`w`),
+  and the engine counts the markers of each html item of an answer as
+  the server sent it against the ones in the tree the browser made: one
+  that went missing (its tag was dropped, as a `<caption>` outside a
+  table; it is in a `<template>`) is reported with its piece. Not
+  counted: the page a navigation loads, of which the engine has the
+  tree and never the text.
 
 The server holds no tokenizer and does not read markup. The sixth
 experiment (2026-12-23) ran this: every check of the fifth still

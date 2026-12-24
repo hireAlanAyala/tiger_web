@@ -19,10 +19,19 @@
 // beside this one by bundle.js) gives:
 //   development  true in development: reports, and the record tests read
 //   routes       operation -> { method, path, params, live, read }
-//   handlers     id -> function ($ks, $kf, operation, event), `this` the element
-//   texts        id -> function ($ks, $kf), `this` the element
+//   handlers     id -> { e: the event, t: the element's tag,
+//                f: function ($ks, $kf, operation, event), `this` the element }
+//   texts        id -> { k: 't' in text (a comment marker) or 'a' in an
+//                attribute's value, f: function ($ks, $kf), `this` the element }
 //   attrs        id -> { n: the attribute's name (`_content`: the
-//                element's text), p: its parts, text and the ids of texts }
+//                element's text), t: the element's tag, b: true-or-false,
+//                p: its parts, text and the ids of texts }
+//   In development every entry also says where its piece is written
+//   (`w`: file:line:column).
+// A marker is the build's only where the build wrote it: a handler's on
+// the element and for the event of its entry, an attribute's on the
+// element of its entry, a text's as the kind of its entry. Anywhere else
+// it runs and binds nothing, in every mode (`placeOf`).
 //   scripts      id -> { names: the script's signals, first: each one's
 //                first value (null: the page's list brings it),
 //                functions: its functions' names, make:
@@ -56,6 +65,14 @@ const failureId = arrival.failureId
 const handlerPrefix = 'data-k-h-'
 const attributePrefix = 'data-k-a-'
 const markerId = /^\s*(\d{1,9})\s*$/
+// The element a marker is on, as the table names it: its tag in lower
+// case, an svg `<image>` as `img` (HTML's parser makes an `<image>` an
+// `<img>` outside svg; the build writes `img` for both).
+function placeOf(element) {
+  const name = element.localName.toLowerCase()
+  return name === 'image' ? 'img' : name
+}
+const whereOf = (entry) => (typeof entry.w === 'string' ? ` (${entry.w})` : '')
 const attributeMarker = /^data-k-a-(\d{1,9})$/
 const scriptAttribute = 'data-k-s'
 // The list of first values one signals script's element holds, in UTF-16
@@ -340,9 +357,16 @@ function handlerRun(holder, self, event) {
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
   }
+  const entry = handlers[id[1]]
+  if (entry.e !== event.type || entry.t !== placeOf(holder)) {
+    report('a handler\'s marker on another element or event than the build wrote it for ' +
+      '(nothing runs)', `${handlerPrefix}${event.type}="${id[1]}" on <${placeOf(holder)}>: ` +
+      `the handler is on${entry.e} of <${entry.t}>${whereOf(entry)}`)
+    return
+  }
   let result
   try {
-    result = handlers[id[1]].call(self, signalsByName, functionsByName, operation, event)
+    result = entry.f.call(self, signalsByName, functionsByName, operation, event)
   } catch (error) { failed('a handler threw', error); return }
   if (result === false) event.preventDefault()
   else if (result instanceof Promise) result.catch((error) => failed('a handler threw', error))
@@ -384,10 +408,16 @@ function wireTree(node) {
 let textBindings = [] // { node, element, part }
 let attributeBindings = [] // { element, name, kind, parts }
 
-function textPart(id) {
-  if (has(texts, id)) return { id, fn: texts[id] }
-  report('a {{ }} the build never marked (left as the server wrote it)', id)
-  return null
+// `kind`: 't' for a comment marker, 'a' for a part of a bound attribute.
+function textPart(id, kind) {
+  if (!has(texts, id)) {
+    report('a {{ }} the build never marked (left as the server wrote it)', id); return null
+  }
+  if (texts[id].k !== kind) {
+    report('a {{ }}\'s marker where the build did not write it (left as the server wrote it)',
+      `${id}${whereOf(texts[id])}`); return null
+  }
+  return { id, fn: texts[id].f }
 }
 
 // `_content` is the build's name for a textarea's text, which is its value,
@@ -414,11 +444,27 @@ function attributeParts(element) {
         attribute.name); continue
     }
     const entry = attrs[id[1]]
-    const parts = entry.p.map((part) => (typeof part === 'number' ? textPart(String(part)) : part))
+    if (entry.t !== placeOf(element)) {
+      report('a bound attribute\'s marker on another element than the build wrote it for ' +
+        '(nothing bound)', `${attribute.name} on <${placeOf(element)}>: the attribute is ` +
+        `${entry.n} of <${entry.t}>${whereOf(entry)}`)
+      continue
+    }
+    const parts = entry.p.map((part) =>
+      (typeof part === 'number' ? textPart(String(part), 'a') : part))
     if (parts.includes(null)) continue
     byName ??= new Map()
+    // One attribute of an element is bound by one marker: a second is
+    // not the build's (it refuses the attribute twice on a tag), and
+    // neither binds.
+    if (byName.has(entry.n)) {
+      report('two markers bind one attribute of an element (neither bound)',
+        `${entry.n} of <${placeOf(element)}>${whereOf(entry)}`)
+      byName.set(entry.n, null); continue
+    }
     byName.set(entry.n, { parts, boolean: entry.b === true })
   }
+  if (byName !== null) for (const [name, bound] of byName) if (bound === null) byName.delete(name)
   return byName
 }
 
@@ -455,7 +501,7 @@ function textBindingFind(comment) {
   if (fill === null || fill.nodeType !== Node.TEXT_NODE) return
   const end = fill.nextSibling
   if (end === null || end.nodeType !== Node.COMMENT_NODE || end.data !== '/k') return
-  const part = textPart(id[1])
+  const part = textPart(id[1], 't')
   if (part === null) return
   const parent = comment.parentElement
   if (development && parent !== null && textless.has(parent.localName)) {
@@ -710,6 +756,15 @@ function receive(answer, via, call, stream) {
       answer.build)
   }
   if (!decision.apply) { report('answer ignored', decision.reason); return decision }
+  if (development) {
+    const applied = new Set(
+      decision.steps.filter((step) => step.action === 'apply').map((step) => step.item))
+    for (const item of applied) {
+      const markup = parsed[item]
+      markersMissing(answer.items[item].text,
+        markup.document !== null ? [markup.document.documentElement] : markup.tops)
+    }
+  }
   inStep = true
   try {
     // The markup first, then the page read again from what it put in
@@ -1079,6 +1134,54 @@ function init() {
   } catch (error) {
     fatal(error)
     document.documentElement.style.visibility = ''
+  }
+}
+
+// Development: the markers of one html item as the server sent it, against
+// the ones in the tree the browser made of it. One that is in the text and
+// not in the tree is where a browser keeps no element or reads no markup
+// (a tag the parser drops, such as a <caption> outside a table; the content
+// of a <template>, which is no part of the page): its piece does nothing,
+// and the page says which. Counted in the text by the forms the build
+// writes; a visitor's text that spells an attribute's marker
+// (`data-k-a-3=1`) is counted too, and reported as missing.
+const markersWritten =
+  /data-k-h-([a-z]+)="(\d{1,9})"|data-k-a-(\d{1,9})=1(?=[ >])|<!--k:(\d{1,9})-->/g
+function markersMissing(text, tops) {
+  const counts = new Map() // 'h:<event>:<id>' | 'a:<id>' | 't:<id>' -> how many
+  const add = (key, by) => counts.set(key, (counts.get(key) ?? 0) + by)
+  for (const match of text.matchAll(markersWritten)) {
+    if (match[1] !== undefined) add(`h:${match[1]}:${match[2]}`, 1)
+    else if (match[3] !== undefined) add(`a:${match[3]}`, 1)
+    else add(`t:${match[4]}`, 1)
+  }
+  if (counts.size === 0) return
+  for (const top of tops) {
+    const walker = document.createTreeWalker(top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
+    for (let node = walker.currentNode; node !== null; node = walker.nextNode()) {
+      if (node.nodeType === Node.COMMENT_NODE) {
+        const id = node.data.startsWith('k:') ? markerId.exec(node.data.slice(2)) : null
+        if (id !== null) add(`t:${id[1]}`, -1)
+        continue
+      }
+      for (const attribute of node.attributes) {
+        if (attribute.name.startsWith(handlerPrefix))
+          add(`h:${attribute.name.slice(handlerPrefix.length)}:${attribute.value}`, -1)
+        else if (attributeMarker.test(attribute.name))
+          add(`a:${attributeMarker.exec(attribute.name)[1]}`, -1)
+      }
+    }
+  }
+  for (const [key, count] of counts) {
+    if (count <= 0) continue
+    const [kind, ...rest] = key.split(':')
+    const id = rest.at(-1)
+    const table = kind === 'h' ? handlers : kind === 'a' ? attrs : texts
+    const what = kind === 'h' ? `the handler on${rest[0]}` :
+      kind === 'a' ? 'the bound attribute' : 'the {{ }}'
+    report('a marker the server sent is not in the page as the browser read it (its tag ' +
+      'was dropped, or it is inside a <template>): its piece does nothing',
+    `${what} ${id}${has(table, id) ? whereOf(table[id]) : ''}`)
   }
 }
 

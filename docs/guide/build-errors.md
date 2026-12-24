@@ -2739,8 +2739,8 @@ error[client_attribute_duplicate]: an attribute twice on one tag
 2 |   return `<button onclick="a()" onclick="b()">x</button>`;
   |                   ^^^^^^^ `onclick` again
   |
-  = why: the browser keeps the first and drops the rest; the build would mark both
-  = help: write `onclick` once
+  = why: the browser keeps the first and drops the rest; the build would mark both. Across literals too: an attribute in a `${...}` of a tag is on that tag
+  = help: write `onclick` once; choose between two values inside the one attribute, or between two literals in one `${...}`
 ```
 
 ## `client_handler_unquoted`
@@ -3074,6 +3074,22 @@ error[client_binding_text_moved]: a `{{ }}` in text where a browser keeps no tex
   |
   = why: text is not allowed directly inside this element: the browser moves it elsewhere and leaves the build's markers behind, so the engine would find no text to change
   = help: put the `{{ }}` in an element that holds text: a cell (`<td>`), an `<option>`, or after the element
+```
+
+## `client_binding_in_template`
+
+a `{{ }}` inside a <template>.
+
+```
+error[client_binding_in_template]: a `{{ }}` inside a <template>
+ --> src/notes.ts:2:65
+  |
+1 | export function render() {
+2 |   return `<script type="kissly">sig n = 0;</script><template><p>{{n}}</p></template>`;
+  |                                                                 ^^^^^ in a template's content
+  |
+  = why: a template's content is no part of the page: a browser shows none of it and the engine fills nothing there, so the `{{ }}` would never change, there or in a copy of the content
+  = help: write the markup where it is shown; to show it only at times, bind `hidden`: `<div hidden="{{!open}}">`
 ```
 
 ## `client_handler_async_returns_false`

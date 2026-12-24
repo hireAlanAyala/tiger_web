@@ -144,6 +144,9 @@ pub const Pass = struct {
     /// Said after the file's other refusals: a more particular one
     /// says more about the same place.
     deferred: std.ArrayListUnmanaged(Refusal) = .{},
+    /// The attributes the build marks on tags written across literals
+    /// (`family_duplicate`).
+    family: std.ArrayListUnmanaged(FamilyAttribute) = .{},
 
     const Error = error{ Refused, OutOfMemory };
 
@@ -1149,6 +1152,69 @@ fn hole_in(literal: *const Literal, a: u32, b: u32) ?literals_reader.Hole {
     return null;
 }
 
+/// An attribute the build marks (a handler, a bound attribute), by the
+/// tag it is written on: the tag's own literal and index, and the hole
+/// of that tag it came through when it is written in a nested literal.
+const FamilyAttribute = struct { literal: u32, tag: u32, branch: ?u32, name: []const u8 };
+
+/// Whether the attribute `name`, which the build marks, is written a
+/// second time on its element where the literals show it. A browser
+/// keeps the first of two attributes of one name and drops the rest,
+/// and the build's markers have other names: both would stay, and the
+/// engine would find two handlers of one event, or two bindings of one
+/// attribute, on one element.
+///
+/// In one literal the tag's own attributes show it (the callers'
+/// count). Here: a tag that goes on in nested literals
+/// (`<p onclick="a" ${c ? ` onclick="b"` : ``}>`). The nested literal's
+/// attribute is looked for among the attributes of the tag it is
+/// written into, at every level up; and among the marked attributes
+/// that reached the same tag through another of its holes. Two literals
+/// in one hole are taken for alternatives (`c ? ` onclick="a"` : `
+/// onclick="b"``), of which one is written.
+fn family_duplicate(
+    pass: *Pass,
+    index: u32,
+    tokens: *const html.Tokens,
+    tag_index: u32,
+    name: []const u8,
+) error{OutOfMemory}!bool {
+    var literal_index = index;
+    var tag = tag_index;
+    var branch: ?u32 = null;
+    var level = tokens.*;
+    // Up the literals it is nested in: fewer than there are.
+    for (0..pass.literals.len) |_| {
+        if (!level.tags[tag].synthetic) break;
+        const parent = pass.literals[literal_index].parent orelse break;
+        const outer = pass.pieces.tokens[parent.literal] orelse break;
+        const outer_tag = outer.holes[parent.hole].tag orelse break;
+        for (outer.tag_attributes(&outer.tags[outer_tag])) |other| {
+            if (std.mem.eql(u8, other.name, name)) return true;
+        }
+        branch = parent.hole;
+        literal_index = parent.literal;
+        tag = outer_tag;
+        level = outer;
+    }
+    for (pass.family.items) |seen| {
+        if (seen.literal != literal_index or seen.tag != tag) continue;
+        if (!std.mem.eql(u8, seen.name, name)) continue;
+        // The tag's own attribute twice is the callers' count; one
+        // attribute asked about twice (two `{{ }}` in its value) is one.
+        if (seen.branch == null and branch == null) continue;
+        if (seen.branch == null or branch == null) return true;
+        if (seen.branch.? != branch.?) return true;
+    }
+    try pass.family.append(pass.arena, .{
+        .literal = literal_index,
+        .tag = tag,
+        .branch = branch,
+        .name = name,
+    });
+    return false;
+}
+
 fn handlers_check(
     pass: *Pass,
     index: u32,
@@ -1170,6 +1236,9 @@ fn handlers_check(
             if (std.mem.eql(u8, other.name, attribute.name)) count += 1;
         }
         if (count > 1) return pass.refuse(.client_attribute_duplicate, name_span, attribute.name);
+        if (try family_duplicate(pass, index, tokens, attribute.tag, attribute.name)) {
+            return pass.refuse(.client_attribute_duplicate, name_span, attribute.name);
+        }
         if (attribute.quote == .unquoted) {
             const end = if (attribute.value_end == none) length else attribute.value_end;
             return pass.refuse(
@@ -1244,6 +1313,9 @@ fn binding_place(
 ) Pass.Error!Binding {
     const literal = &pass.literals[index];
     const whole = span_of(literal, start, end);
+    if (inside_template(pass, index, start)) {
+        return pass.refuse(.client_binding_in_template, whole, "");
+    }
     switch (tokens.coarse[start]) {
         .tag => return pass.refuse(.client_binding_in_tag, whole, ""),
         .value => return binding_in_value(pass, index, tokens, start, end),
@@ -1271,6 +1343,40 @@ fn text_moved_out(name: []const u8) bool {
     };
     for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
     return false;
+}
+
+/// Whether `at` in literal `index` is in the content of a `<template>`,
+/// as far as the literals show: a template open in this literal, or in
+/// one this literal is nested in, at its hole. A template's content is
+/// no part of the page: nothing there is shown, and the engine binds
+/// nothing there.
+fn inside_template(pass: *const Pass, index: u32, at: u32) bool {
+    var literal_index = index;
+    var position = at;
+    // Up the literals it is nested in: fewer than there are.
+    for (0..pass.literals.len) |_| {
+        const tokens = pass.pieces.tokens[literal_index] orelse return false;
+        var open: u32 = 0;
+        for (tokens.tags) |tag| {
+            if (tag.synthetic) continue;
+            // A tag `position` is in is not yet content.
+            if (tag.end == none or tag.end > position) break;
+            if (!std.mem.eql(u8, tag.name, "template")) continue;
+            if (tag.closing) {
+                // One that closes a template opened before this
+                // literal: what is open outside it is not known.
+                if (open == 0) return false;
+                open -= 1;
+            } else if (!tag.self_closing) {
+                open += 1;
+            }
+        }
+        if (open > 0) return true;
+        const parent = pass.literals[literal_index].parent orelse return false;
+        position = pass.literals[parent.literal].holes[parent.hole].start;
+        literal_index = parent.literal;
+    }
+    unreachable;
 }
 
 /// The element open at `at` in literal `index`, by its tags alone (an
@@ -1348,7 +1454,7 @@ fn binding_in_value(
     for (tokens.tag_attributes(tag)) |other| {
         if (std.mem.eql(u8, other.name, attribute.name)) count += 1;
     }
-    if (count > 1) {
+    if (count > 1 or try family_duplicate(pass, index, tokens, attribute.tag, attribute.name)) {
         const name_span = span_of(literal, attribute.name_start, attribute.name_end);
         return pass.refuse(.client_attribute_duplicate, name_span, attribute.name);
     }

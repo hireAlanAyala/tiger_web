@@ -553,8 +553,21 @@ In the build's format (`build_diagnostic.zig`).
     the parser's words. A build that cannot run node stops and says
     so.
 
-Refused at load, in development: a name declared as a signal twice on
-one page. Not checked: a bare name that nothing declares (it needs the
+21. **A `{{ }}` in a `<template>`'s content**, where the literals show
+    it: nothing there is part of the page.
+22. **An attribute the build marks, twice on one tag** (a handler, a
+    bound attribute): in one literal, and where a tag goes on in the
+    literals of its holes (`<p onclick="a" ${c ? ` onclick="b"` :
+    ``}>`). Two literals in one hole are alternatives and are not
+    refused.
+
+Refused by the engine in every mode: a marker that is not where the
+build wrote it (client-travel.md, "A marker is the build's only where
+the build wrote it"), and a page or an answer whose signals scripts
+cannot stand together (above).
+
+A name declared as a signal twice on one page is refused in every
+mode, at load and before an answer is put in place. Not checked: a bare name that nothing declares (it needs the
 scopes tree-sitter does not give).
 
 ## Large data

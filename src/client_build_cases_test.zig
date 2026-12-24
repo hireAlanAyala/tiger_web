@@ -984,14 +984,15 @@ test "client_build cases: positions: the same file without the hole" {
     // positions: the {{ }} after four holes is placed at its text.
     const text = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "{{n + 1}}"),
-        "  #: function ($ks, $kf) { return ($ks.n + 1) }",
+        "  #: { w: \"h/m.ts:#:#\", k: \"t\", f: function ($ks, $kf) { return ($ks.n + 1) } },",
     });
     try expect_pattern(table_section(table, "texts"), text);
     // positions: a handler key is the text, the position the attribute
     // value.
     const handler = try std.mem.concat(arena, u8, &.{
         try place_line(result, "h/m.ts", multi_fixed, "n = n + 1\""),
-        "  #: function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n}",
+        "  #: { w: \"h/m.ts:#:#\", e: \"click\", t: \"button\", " ++
+            "f: function ($ks, $kf, operation, event) {\n$ks.n = $ks.n + 1\n} },",
     });
     try expect_pattern(table_section(table, "handlers"), handler);
 }
@@ -1601,9 +1602,12 @@ test "client_build cases: [3 helper] the helper's handler has one id in both pag
     const entry = try std.mem.concat(result.arena.allocator(), u8, &.{
         "\n  ",
         copy[start..end],
-        ": function ($ks, $kf, operation, event) {\nwindow.__rows = ",
+        ": { w: \"",
     });
-    try testing.expect(std.mem.indexOf(u8, handlers, entry) != null);
+    const at = std.mem.indexOf(u8, handlers, entry).?;
+    const rest = handlers[at..][0..std.mem.indexOf(u8, handlers[at..], "window.").?];
+    try testing.expect(std.mem.endsWith(u8, rest, "\", e: \"click\", t: \"button\", " ++
+        "f: function ($ks, $kf, operation, event) {\n"));
 }
 
 test "client_build cases: 4 markup built by .map(...).join(\"\")" {
@@ -1681,8 +1685,8 @@ test "client_build cases: a bound value glued to the next attribute (title=\"{{x
     try expect_pattern(copy, "<button id=\"g2\" data-k-a-#=1 data-k-h-click=\"#\">h");
     try testing.expect(std.mem.indexOf(u8, copy, "onclick") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"title\",\"b\":false,\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"hidden\",\"b\":true,\"p\":[#]}");
+    try expect_pattern(attrs, "n: \"title\", t: \"button\", b: false, p: [#] }");
+    try expect_pattern(attrs, "n: \"hidden\", t: \"button\", b: true, p: [#] }");
 }
 
 test "client_build cases: 7 single-quoted handler and binding; uppercase ONCLICK" {
@@ -1707,8 +1711,8 @@ test "client_build cases: 9 SVG: a handler, bound attributes (viewBox keeps its 
     try expect_pattern(copy, "<circle id=\"c\" data-k-h-click=\"#\" r=\"10\" data-k-a-#=1  cx=");
     try expect_pattern(copy, "<text id=\"t\" x=\"1\" y=\"20\"><!--k:#-->L<!--/k--></text>");
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"viewBox\",\"b\":false,\"p\":[#]}");
-    try expect_pattern(attrs, "{\"n\":\"r\",\"b\":false,\"p\":[#]}");
+    try expect_pattern(attrs, "n: \"viewBox\", t: \"svg\", b: false, p: [#] }");
+    try expect_pattern(attrs, "n: \"r\", t: \"circle\", b: false, p: [#] }");
 }
 
 // The experiment's name: 3/10 controls and attributes: value, disabled,
@@ -1743,7 +1747,7 @@ test "client_build cases: 3/10 controls and attributes: literal and server first
         "data-k-a-#=1 >");
     try testing.expect(std.mem.indexOf(u8, copy, "{{") == null);
     const attrs = table_section(result.output.table, "attrs");
-    try expect_pattern(attrs, "{\"n\":\"class\",\"b\":false,\"p\":[\"btn \",#,\" x\"]}");
+    try expect_pattern(attrs, "n: \"class\", t: \"p\", b: false, p: [\"btn \",#,\" x\"] }");
 }
 
 test "client_build cases: a document with no <head>: the engine's script after <html>" {

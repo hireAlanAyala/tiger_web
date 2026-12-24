@@ -242,6 +242,12 @@ pub fn example_piece(kind: Kind) ?Example {
             .at = "{{total}}",
             .name = "table",
         },
+        .client_binding_in_template => .{
+            .path = ts,
+            .source = page("<script type=\"kissly\">sig n = 0;</script>" ++
+                "<template><p>{{n}}</p></template>"),
+            .at = "{{n}}",
+        },
         .client_handler_async_returns_false => .{
             .path = ts,
             .source = page("<form onsubmit=\"await operation.save_note(null, {}); " ++

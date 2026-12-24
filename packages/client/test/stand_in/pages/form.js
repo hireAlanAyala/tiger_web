@@ -3,7 +3,7 @@
 // textarea that mirrors a signal, a true-or-false attribute and an
 // attribute of text and an expression; the write's render answers with
 // signals alone.
-import { signals } from '../../../../ts/src/items.ts'
+import { html, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
 export function render() {
@@ -44,6 +44,40 @@ export function renderEvents() {
 <button id="later" data-k-h-click="26">Later</button>
 <a id="stay" href="/board" data-k-h-click="27">Stay</a>
 <p id="seen"><!--k:20--><!--/k--></p>
+</body>
+</html>`
+}
+
+// Markers where the build did not write them, as markup that is not the
+// build's would carry them (a server value sent unencoded, a page of
+// another program): a handler's on another element or for another event
+// than its entry's, a bound attribute's on another element, a text's
+// marker of an attribute's part, two markers for one attribute. And the
+// build's own, which run: the image's handler 24 is `error` on an <img>.
+// The part (`?part=1`) is an answer whose markers the browser drops.
+export function renderMarkers(ctx) {
+  const bad = 'data:image/gif;base64,AAAA'
+  const ok = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
+  if (ctx.prefetched.part === '1') {
+    return [html(`<div id="part"><caption data-k-h-click="25">dropped</caption>` +
+      `<template><p><!--k:20--><!--/k--></p><b data-k-a-11=1 >x</b></template>` +
+      `<button id="part-ok" data-k-h-click="25">kept</button></div>`)]
+  }
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Markers</title></head>
+<body>
+<script type=application/json data-k-s=4>[]</script>
+<img id="own" alt="" src="${bad}" data-k-h-error="24">
+<img id="other-handler" alt="" src="${bad}" data-k-h-error="25" data-id="victim-42">
+<img id="other-event" alt="" src="${ok}" data-k-h-load="24">
+<button id="other-element" data-k-h-click="27">27 is an a's</button>
+<input id="other-attribute" title="as written" data-k-a-16=1 >
+<p id="own-attribute" title="as written" data-k-a-16=1 >bound</p>
+<p id="part-as-text"><!--k:21-->as written<!--/k--></p>
+<a id="twice-two" href="/as-written" data-k-a-12=1 data-k-a-15=1 >two markers</a>
+<p id="seen"><!--k:20--><!--/k--></p>
+<div id="part"></div>
 </body>
 </html>`
 }

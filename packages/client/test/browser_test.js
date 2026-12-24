@@ -149,6 +149,7 @@ try {
   if (runs('K')) await sectionK()
   if (runs('L')) await sectionL()
   if (runs('M')) await sectionM()
+  if (runs('N')) await sectionN()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -669,6 +670,34 @@ async function sectionM() {
   const told = (await reports()).filter((r) => r.startsWith('a {{ }} where a browser keeps no text'))
   check('in development the engine says so, naming the {{ }} and the element, for the table\'s body and the select; not for a cell, an option or a paragraph',
     told.map((r) => r.slice(r.lastIndexOf(': ') + 2)).sort(), ['{{ }} 20 in <select>', '{{ }} 20 in <tbody>'])
+}
+
+async function sectionN() {
+  section = 'N'
+  control.reset()
+  await open('/markers')
+  await until(`document.getElementById('seen').textContent.includes('img-error:own')`, 'the image\'s own handler')
+  await sleep(200)
+  await js(`document.getElementById('other-element').click()`)
+  const seen = (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
+  check('a handler runs for a marker on the element and event the build wrote it for, and for no other: not another handler\'s marker on an image that fails, not the image\'s handler for another event, not a link\'s handler on a button',
+    seen, ['img-error:own'])
+  check('a bound attribute\'s marker on another element binds nothing; a text marker naming an attribute\'s part is left as written; two markers for one attribute bind neither',
+    await js(`({ own: document.getElementById('own-attribute').title, other: document.getElementById('other-attribute').title, text: document.getElementById('part-as-text').textContent, href: document.getElementById('twice-two').getAttribute('href') })`),
+    { own: 'seen: img-error:own ', other: 'as written', text: 'as written', href: '/as-written' })
+  const told = (await reports()).map((r) => r.slice(0, r.indexOf(': ')))
+  check('in development each is said',
+    ['a handler\'s marker on another element or event than the build wrote it for (nothing runs)', 'a bound attribute\'s marker on another element than the build wrote it for (nothing bound)', 'a {{ }}\'s marker where the build did not write it (left as the server wrote it)', 'two markers bind one attribute of an element (neither bound)'].filter((kind) => !told.includes(kind)), [])
+  const before = (await reports()).length
+  const n = await start(`kissly.operation.get_markers(null, { part: '1' })`)
+  await settle(n)
+  const missing = (await reports()).slice(before).filter((r) => r.startsWith('a marker the server sent is not in the page'))
+  check('in development a marker the server sent and the browser dropped (a <caption> outside a table, the content of a <template>) is reported, naming its piece; one that arrived is not',
+    missing.map((r) => r.slice(r.lastIndexOf(': ') + 2)).sort(),
+    ['the bound attribute 11', 'the handler onclick 25 (pages/form.js:50:20)', 'the {{ }} 20 (pages/form.js:53:14)'])
+  await js(`document.getElementById('part-ok').click()`)
+  check('the marker that arrived runs its handler', (await text('#seen')).includes('plain'), true)
+  for (let i = logs.length - 1; i >= 0; i--) if (/a handler threw/.test(logs[i])) logs.splice(i, 1)
 }
 
 async function sectionI() {

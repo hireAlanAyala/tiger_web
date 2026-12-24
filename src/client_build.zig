@@ -290,6 +290,9 @@ const Attribute = struct {
     file: u16,
     offset: u32,
     name_json: []const u8,
+    /// The element the attribute is on, as the engine compares it
+    /// (`marker_place`).
+    tag: []const u8,
     /// One of HTML's true-or-false attributes: the engine sets it
     /// present or absent. The build's word (`html.boolean_attribute`);
     /// the engine keeps no list of them.
@@ -1011,7 +1014,7 @@ const FileBuild = struct {
         // JSON is JavaScript.
         var code: std.ArrayListUnmanaged(u8) = .{};
         const writer = code.writer(arena);
-        try writer.writeAll("{ names: [");
+        try writer.writeAll("names: [");
         for (read.names, 0..) |name, index| {
             if (index > 0) try writer.writeAll(", ");
             try std.json.stringify(name, .{}, writer);
@@ -1026,7 +1029,7 @@ const FileBuild = struct {
             if (index > 0) try writer.writeAll(", ");
             try std.json.stringify(name, .{}, writer);
         }
-        try writer.print("], make: {s} }}", .{make});
+        try writer.print("], make: {s}", .{make});
         const entry = try file.project.put(
             &file.project.scripts,
             &file.project.script_next,
@@ -1149,16 +1152,24 @@ const FileBuild = struct {
             .client_handler_syntax,
             attribute.name,
         );
+        // The entry is the handler of this event on this element: the
+        // engine runs it for a marker on nothing else (`marker_place`).
+        const tag_name = tokens.tags[attribute.tag].name;
+        const event = attribute.name[2..];
         const entry = try file.project.put(
             &file.project.handlers,
             &file.project.handler_next,
-            decoded.text,
-            compiled,
+            try std.mem.concat(arena, u8, &.{ tag_name, "\x00", event, "\x00", decoded.text }),
+            try std.fmt.allocPrint(
+                arena,
+                "e: \"{s}\", t: {s}, f: {s}",
+                .{ event, try marker_place(arena, tag_name), compiled },
+            ),
             file.file,
             span_of(literal, attribute.value_start, attribute.value_end),
             try named_of(arena, edits.references),
         );
-        const marker = try std.fmt.allocPrint(arena, "data-k-h-{s}", .{attribute.name[2..]});
+        const marker = try std.fmt.allocPrint(arena, "data-k-h-{s}", .{event});
         const name_lines = try file.replace(
             literal,
             attribute.name_start,
@@ -1466,11 +1477,15 @@ const FileBuild = struct {
             .{applied},
         );
         try file.function_check(literal, binding.start, compiled, .client_binding_syntax, "");
+        // A `{{ }}` in text and the same one in an attribute's value
+        // are two entries: the engine fills a comment marker with the
+        // first kind only, and an attribute with the second.
+        const kind: []const u8 = if (binding.context == .text) "t" else "a";
         const entry = try file.project.put(
             &file.project.texts,
             &file.project.text_next,
-            decoded.text,
-            compiled,
+            try std.mem.concat(arena, u8, &.{ kind, "\x00", decoded.text }),
+            try std.fmt.allocPrint(arena, "k: \"{s}\", f: {s}", .{ kind, compiled }),
             file.file,
             span_of(literal, binding.start, binding.end),
             try named_of(arena, edits.references),
@@ -1534,7 +1549,9 @@ const FileBuild = struct {
         var value_end: u32 = undefined;
         var name: []const u8 = "_content";
         var boolean = false;
+        var tag_name: []const u8 = undefined;
         if (textarea) {
+            tag_name = tokens.tags[first.target].name;
             const content = tokens.tags[first.target].content.?;
             value_start = content.start;
             value_end = content.end;
@@ -1546,6 +1563,7 @@ const FileBuild = struct {
             value_end = attribute.value_end;
             name = attribute.raw_name;
             boolean = html.boolean_attribute(attribute.name);
+            tag_name = tokens.tags[attribute.tag].name;
         }
         var name_json: std.ArrayListUnmanaged(u8) = .{};
         try std.json.stringify(name, .{}, name_json.writer(arena));
@@ -1582,7 +1600,11 @@ const FileBuild = struct {
             parts += 1;
         }
         try writer.writeAll("]");
-        const key = try std.mem.concat(arena, u8, &.{ name_json.items, json.items });
+        const key = try std.mem.concat(
+            arena,
+            u8,
+            &.{ tag_name, "\x00", name_json.items, json.items },
+        );
         const project = file.project;
         const entry = try project.attributes.getOrPut(arena, key);
         if (!entry.found_existing) {
@@ -1591,6 +1613,7 @@ const FileBuild = struct {
                 .file = file.file,
                 .offset = literal.offset_of(value_start),
                 .name_json = name_json.items,
+                .tag = try marker_place(arena, tag_name),
                 .boolean = boolean,
                 .parts_json = json.items,
             };
@@ -2115,9 +2138,11 @@ fn table_write_of(project: *Project) ![]const u8 {
     try writer.writeAll("}\nexport const attrs = {\n");
     for (project.attributes.values()) |entry| {
         try place_write(project, writer, entry.file, entry.offset);
+        try writer.print("  {d}: {{ ", .{entry.id});
+        try where_write(project, writer, entry.file, entry.offset);
         try writer.print(
-            "  {d}: {{\"n\":{s},\"b\":{},\"p\":{s}}},\n",
-            .{ entry.id, entry.name_json, entry.boolean, entry.parts_json },
+            "n: {s}, t: {s}, b: {}, p: {s} }},\n",
+            .{ entry.name_json, entry.tag, entry.boolean, entry.parts_json },
         );
     }
     try writer.writeAll("}\nexport const scripts = {\n");
@@ -2139,7 +2164,9 @@ fn entries_write(
     for (map.values()) |entry| {
         const start: u32 = @intCast(out.items.len);
         try place_write(project, writer, entry.file, entry.offset);
-        try writer.print("  {d}: {s},\n", .{ entry.id, entry.code });
+        try writer.print("  {d}: {{ ", .{entry.id});
+        try where_write(project, writer, entry.file, entry.offset);
+        try writer.print("{s} }},\n", .{entry.code});
         try project.pieces.append(project.arena, .{
             .start = start,
             .end = @intCast(out.items.len),
@@ -2154,6 +2181,35 @@ fn place_write(project: *Project, writer: anytype, file: u16, offset: u32) !void
     const source = project.input.files[file];
     const at = diagnostic.location(source.content, offset);
     try writer.print("  // {s}:{d}:{d}\n", .{ source.path, at.line, at.column });
+}
+
+/// In development, where an entry's piece is in its file (`w`): what the
+/// engine names when a marker of the entry is refused or went missing.
+fn where_write(project: *Project, writer: anytype, file: u16, offset: u32) !void {
+    if (!project.input.development) return;
+    const source = project.input.files[file];
+    const at = diagnostic.location(source.content, offset);
+    const place = try std.fmt.allocPrint(
+        project.arena,
+        "{s}:{d}:{d}",
+        .{ source.path, at.line, at.column },
+    );
+    try writer.writeAll("w: ");
+    try std.json.stringify(place, .{}, writer);
+    try writer.writeAll(", ");
+}
+
+/// The element a marker is on, as the table names it (a JSON string):
+/// the tag's name in lower case, which the engine compares with the
+/// element's own in lower case. One name differs between what is
+/// written and the tree: HTML's parser makes an `<image>` an `<img>`
+/// outside svg and leaves it inside, so both are `img` here and in the
+/// engine.
+fn marker_place(arena: std.mem.Allocator, tag_name: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    const name = if (std.mem.eql(u8, tag_name, "image")) "img" else tag_name;
+    try std.json.stringify(name, .{}, out.writer(arena));
+    return out.items;
 }
 
 const table_header =
@@ -2442,7 +2498,7 @@ test "client_build: a signals script is taken out; its server values stay as a J
     // The table: the names, the literal first values (null: the page's
     // list brings it), the functions' names and the code.
     const table = result.output.table;
-    try testing.expect(std.mem.indexOf(u8, table, "  0: { names: [\"a\", \"b\", \"c\"], " ++
+    try testing.expect(std.mem.indexOf(u8, table, "names: [\"a\", \"b\", \"c\"], " ++
         "first: [null, \"x<y\", null], functions: [\"both\"], " ++
         "make: function ($ks, $kf, operation) {") != null);
     try testing.expect(std.mem.indexOf(u8, table, "return $ks.a < $ks.c;") != null);
