@@ -604,6 +604,7 @@ const coverage_events_max = .{
     .call_text = 10_000,
     .json_validate = 100_000, // Bytes against std.json: no server, no file.
     .json_check = 10_000,
+    .prefetch_params = 100_000, // Bytes through the parameter builder: no server, no file.
     // Each event is a request through the whole server: fewer of them.
     .sidecar_answer = 10_000, // 3.7 s.
     .mutation_turn = 10_000, // 2.6 s without kcov.

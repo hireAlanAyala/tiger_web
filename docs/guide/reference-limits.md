@@ -34,6 +34,11 @@ whole reasoning is written beside it.
   with its render):** 5 seconds. A handler runs synchronously and its process
   answers one call at a time, so a handler allowed longer would hold every
   request queued behind it. `sidecar_response_timeout_ms`
+- **The time a request waits for its turn (a free slot, a sidecar that is
+  starting, the mutation before it) before its last call to a handler:** 10
+  seconds. Past it the request is told nothing was applied, and may be sent
+  again; a request that waited longer would be answered after its visitor gave
+  up. `request_deadline_ms`
 - **One call to a handler (the request and the rows its prefetch read), and
   one answer (status, writes, dispatches and page):** 262,144 bytes (256 KiB).
   The query whose rows do not fit fails, and the request with it; an answer
@@ -44,7 +49,7 @@ whole reasoning is written beside it.
 
 ## Pages
 
-- **A page a handler renders:** 130,688 bytes. A page over a connection's own
+- **A page a handler renders:** 130,560 bytes. A page over a connection's own
   64 KiB borrows a 128 KiB buffer; a larger page fills a response the client
   waits on whole, so paginate. `http_response.page_max`
 - **A live page, as one event of its stream:** 65,095 bytes. A stream never

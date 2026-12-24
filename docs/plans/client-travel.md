@@ -280,9 +280,10 @@ a browser fetch, and a build that passes it is refused by name.
   address when the document is stamped live, and for a call of a live
   operation. Nothing else opens one.
 - The server keeps a stream's place by (visitor, page, operation). A
-  request with the key of a stream that is open ends that stream in
-  the same tick and takes its place, so replacing one never meets the
-  four-a-visitor limit.
+  request with the key of a stream that is open replaces it when its
+  first event is sent: until then the old stream keeps its place and
+  draws. The pair is never refused for the four-a-visitor limit: the
+  old one is not counted for its visitor while a request replaces it.
 - A call of a page's live operation (a filter, a sort) is such a
   request: the page's stream is replaced by one with the call's
   request, whose first event is the call's answer. A live page that
@@ -559,7 +560,91 @@ step 6 removes it.
      its line.
 4. **The server's answers**: the document with its appended script
    and policy; the call; the stream and its key; the notices; the
-   request deadline.
+   request deadline. Built: `framework/server_answers.zig` (the form
+   of each answer, its size, its bytes), `framework/kissly.zig` (the
+   wire form and its vectors), the engine's notices in
+   `failure_page.zig`, the engine's stream in `server_streams.zig`
+   and `connection.zig` (`.ending`), `constants.request_deadline_ms`;
+   tested by `src/sim_sidecar_engine.zig`, the sidecar answer fuzzer's
+   engine form, and the vectors. Chosen in building it, where this
+   document is silent:
+   - The seam the build fills: the project file declares
+     `engine_build` (the digest of the engine's file, which is served
+     at `/kissly-<build>.js`) and `engine_pages` (by operation, whether
+     a navigation's answer is the engine's document); `src/app.zig`
+     reads both, zero and none when absent. Until the build writes
+     them, the sidecar simulation's project declares them. A page of
+     the engine is a sidecar's GET operation; a Zig handler still
+     answers an engine's call, its page an event of one html item
+     (Open 4).
+   - A server with no engine answers `Kissly-Request` as any request:
+     the header gives only the order of dispatch. With an engine, an
+     engine's request wins over `Datastar-Request` beside it, decided
+     in one place (`http.Client.of`) for the dispatch and every answer
+     alike.
+   - Another build, or a call that states none: the out-of-date
+     notice, after the cross-site check and the visitor, before the
+     route ("This page is out of date." / "Nothing was changed. Reload
+     to continue."). An address no route takes: "This could not be
+     done" / "Nothing was changed.". A cross-site refusal to the
+     engine: its failure notice; in development the notice holds the
+     section the other clients' refusals show (the cause, the three
+     headers), from the one writer.
+   - A stream's request over HTTP/1.0 (nginx's default to the server)
+     cannot be a stream: there is no chunked response. It is answered
+     once, as a call is, and its answer, whatever it is (the page, a
+     notice), begins with a `retry` event of a refusal's wait
+     (`http.Request.polls`, `StreamRenders.poll_retry`): the engine
+     opens a stream that ended again, so without it the page would ask
+     every second. With it the page is live as a slow poll. The retry
+     is written by the event stream's headers' writer
+     (`sse.encode_headers`), which every answer to the engine goes
+     through and must say yes or no to, inside the room the headers
+     already keep for a cookie: no answer's budget changed.
+   - A navigation of an engine's page that fails gets today's failure
+     document, not the engine's element.
+   - The engine's refusal for room sends its retry and the terminating
+     chunk at once and ends cleanly, held as a refusal is. A stream the
+     server ends (its time, a session change, a replacement, failing
+     renders) is sent the terminating chunk after any send in progress;
+     one whose send is overdue is cut without it.
+   - A request of a stream's key replaces it only when its open will
+     be taken (`live.zig`, `open_decide`: not paused, the session the
+     same, a free place, the old one not counted for its visitor);
+     refused, the old stream is kept and the request is told why.
+   - Taken, the two are a pair (`replaces`, `replaced_by`): the old
+     stream keeps its place and draws until the new one's first event
+     is sent, and ends then, with the terminating chunk
+     (`replaced_end`). A new one whose first page is not given (the
+     handler threw, no sidecar, the time limit, its client gone)
+     leaves the old one as it was. A second request of the key while
+     the first waits ends the first and replaces the old one in its
+     place. Chosen over ending the old one at once because a page
+     whose call fails would otherwise lose its stream.
+   - A stream request with an order is a call: when its first page is
+     not given it is answered with the failure notice, as any call's,
+     then the terminating chunk; the engine resolves the call, opens
+     no stream of its key and does not send the call again. Order 0
+     (the page's own stream, a reopening) is still told to ask again.
+     A refusal for room is told to ask again whatever the order: it
+     ran nothing.
+   - Several requests written together on one keep-alive connection
+     are answered in order: one found while a dispatch runs, or while
+     its connection is still on a slot, waits on the suspended list
+     and is dispatched once the slot is reset (`on_connection_ready`).
+   - A live page's document is also held to a stream event's size, so
+     that a page that loads is a page whose updates fit.
+   - `page_max` is one number for every form, the least of their
+     budgets for a page of one line (130,320, the live document's),
+     generated into the SDK's constants. A page over it is a protocol
+     violation where the answer is read, whatever the form; within it,
+     an answer that does not fit its form is the render's failure, the
+     sidecar kept. It was 130,672 (Datastar's budget), and the header
+     reserve grew from 384 to 512 for the policy.
+   - `request_deadline_ms` is checked once a tick over the connections
+     waiting for a slot or a handshake, those waiting for the mutation
+     turn, and the slots waiting for it after their route; past it the
+     request is told nothing was changed (cause `request_deadline`).
 5. **One live page of the example moved over**, end to end: the
    first thing that runs. Then the rest of the example and the
    template, run through a proxy that buffers, a restart and a deploy

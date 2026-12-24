@@ -722,3 +722,62 @@ test "native page: a mutation that changed nothing, its page over the limit, has
     const resp_next = try native_request(&h);
     try resp_next.expect_ok();
 }
+
+test "native: four requests written together are answered while others wait for a sidecar" {
+    // Found by a review of another branch's fix for a request written
+    // behind one that is answered inside its dispatch: a sidecar that
+    // has connected and not said READY, two clients whose page is the
+    // sidecar's (they wait), then one client that writes four requests
+    // of the Zig handler in one write. Each of the four is answered
+    // inside its dispatch, with the next already in the buffer; there
+    // the fix parked the next request among the waiting ones with no
+    // identity, and the deadline check, which reads it, stopped the
+    // server. Here a request that waits has always been admitted
+    // (`request_admit`), and one in the buffer is not a request yet.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+    defer native_script.reset();
+
+    native_script.dispatch_count = 0;
+    const runs_before = native_project.native_run;
+    h.sidecar.connect();
+    for (0..20) |_| h.tick_all();
+    try std.testing.expect(!h.server.sidecar_any_ready());
+
+    h.connect_http();
+    h.connect_http_b();
+    h.io.inject_get(TestHarness.http_slot, "/login");
+    h.io.inject_get(TestHarness.http_slot_b, "/login");
+    for (0..5) |_| h.tick_all();
+    try std.testing.expect(h.io.read_response(TestHarness.http_slot) == null);
+    try std.testing.expect(h.io.read_response(TestHarness.http_slot_b) == null);
+
+    const third: usize = 4;
+    h.io.connect_client(third, TestHarness.http_listen_fd);
+    for (0..10) |_| h.tick_all();
+    try std.testing.expect(h.io.clients[third].accepted);
+    const one = "POST " ++ native_path ++ " HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    h.io.recv_whole = true;
+    h.io.inject_bytes(third, one ** 4);
+
+    // Past the deadline of the two that wait: the check runs every
+    // tick, over every waiting connection.
+    var answered: u32 = 0;
+    for (0..constants.request_deadline_ticks + 50) |_| {
+        h.tick_all();
+        while (h.io.read_response(third)) |response| {
+            try response.expect_ok();
+            try std.testing.expectEqualStrings("<div>cancelled</div>", response.body);
+            h.io.clear_response(third);
+            answered += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 4), answered);
+    try std.testing.expectEqual(@as(u32, 4), native_project.native_run - runs_before);
+    // The two that waited are told nothing was applied.
+    for ([_]usize{ TestHarness.http_slot, TestHarness.http_slot_b }) |slot| {
+        const response = h.io.read_response(slot) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?FailureOutcome, .nothing_applied), response.failure());
+    }
+}

@@ -57,10 +57,49 @@ pub const Dispatch = struct {
 /// so another is no request of the engine's.
 pub const dispatch_header_name = "Kissly-Request";
 
+/// The build a page of the engine was made with, which a call states
+/// beside `Kissly-Request`: 32 lowercase hexadecimal digits, the digest
+/// of the engine's file (`docs/plans/client-travel.md`, section 6). The
+/// server answers a call whose build is not its own, or absent or of
+/// another shape, with the notice that the page is out of date, before
+/// any route runs. Sent twice, the request is invalid HTTP.
+pub const build_header_name = "Kissly-Build";
+
+/// The engine asks for a live operation's stream by name: this header
+/// with the value `1` (section 5). Any other value is no stream; sent
+/// twice, the request is invalid HTTP.
+pub const stream_header_name = "Kissly-Stream";
+
 comptime {
     // Read beside Content-Length and Sec-Fetch-Site (`parse_request`).
     assert(dispatch_header_name.len == 14);
+    assert(build_header_name.len == 12);
+    assert(stream_header_name.len == 13);
 }
+
+/// A request of the browser's engine: it carried `Kissly-Request`
+/// (`docs/plans/client-travel.md`, sections 5 and 6). Its answer is the
+/// engine's (one `kissly` event, or a stream of them), never a document.
+pub const EngineRequest = struct {
+    /// The page that asked, never zero: a stream's key is (visitor,
+    /// page, operation).
+    page: u128,
+    /// Its place among the page's calls; zero for the page's own stream
+    /// and each reopening of it, which are not calls.
+    order: u32,
+    /// The build it states (`build_header_name`), or null when it states
+    /// none or one of another shape.
+    build: ?u128,
+    /// It asks for a live operation's stream (`stream_header_name`).
+    stream: bool,
+
+    /// The order of dispatch it gives the CALLs of its operation.
+    pub fn dispatch(request: EngineRequest) Dispatch {
+        assert(request.page != 0);
+        if (request.order == 0) return Dispatch.none;
+        return .{ .page = request.page, .order = request.order };
+    }
+};
 
 /// A connection's receive buffer: a request's headers and its body, held
 /// whole at once.
@@ -68,6 +107,18 @@ pub fn recv_buf_size(comptime request_body_max: u32) u32 {
     comptime assert(request_body_max >= body_max_floor);
     comptime assert(request_body_max <= body_max_ceiling);
     return max_header_size + request_body_max;
+}
+
+/// The shortest request the parser reads whole: the shortest method, the
+/// shortest path, and no header. What bounds how many requests one
+/// receive buffer can hold (`requests_per_buffer_max`).
+pub const request_size_min = "GET / HTTP/1.1\r\n\r\n".len;
+
+/// The most whole requests a connection's receive buffer holds at once:
+/// a client that writes many short ones together. The server's drain
+/// after a dispatch is bounded by it (`Server.drain_passes_max`).
+pub fn requests_per_buffer_max(comptime request_body_max: u32) u32 {
+    return recv_buf_size(request_body_max) / request_size_min;
 }
 
 /// Maximum send buffer: HTTP response headers + body.
@@ -85,9 +136,11 @@ pub const send_buf_max = 64 * 1024;
 ///
 /// What it bounds: the bytes of one HTTP response, headers and page,
 /// of a sidecar's handler. The most page each kind of response carries
-/// is `http_response.page_max`: 130,688 for a full page, 130,672 for a
-/// Datastar request's page of one line (less with line breaks:
-/// `http_response.page_fits`).
+/// is `http_response.page_max`: 130,560 for a full page (its header
+/// reserve holds the engine's policy), 130,672 for a Datastar request's
+/// page of one line (less with line breaks: `http_response.page_fits`).
+/// A sidecar's page is held to the smallest of every form's,
+/// `http_response.answer_page_max` (130,320).
 ///
 /// Why 128 KiB: twice a connection's own. A sidecar's handle answer is
 /// 256 KiB at most (`Server.handle_answer_max`, 262,134 bytes),
@@ -141,10 +194,113 @@ pub const ParseResult = union(enum) {
         /// The order of dispatch its `Kissly-Request` header states, or
         /// `Dispatch.none` without one (`dispatch_parse`).
         dispatch: Dispatch,
+        /// The engine's request, when it carried `Kissly-Request`; null
+        /// otherwise.
+        engine: ?EngineRequest,
         /// The headers that say where a request comes from, for the
         /// cross-site refusal (`cross_site.zig`).
         cross_site: CrossSiteHeaders,
     },
+};
+
+/// What `parse_request` read of a complete request.
+pub const Parsed = @FieldType(ParseResult, "complete");
+
+/// Which client sent a request, by what it asks to be answered with:
+/// exactly one. Decided once, where the request is parsed
+/// (`Client.of`), from its headers and from whether the project's
+/// pages use the browser's engine.
+pub const Client = union(enum) {
+    /// A browser's navigation, or anything that names no client: a
+    /// whole document.
+    navigation,
+    /// `Datastar-Request: true`: a Datastar event, or a stream of them.
+    datastar,
+    /// The engine's call (`Kissly-Request`, no `Kissly-Stream`): one
+    /// `kissly` event.
+    engine_call: EngineRequest,
+    /// The engine asks for a live operation's stream (`Kissly-Stream`):
+    /// a stream of `kissly` events where one can be given, else a
+    /// call's answer.
+    engine_stream: EngineRequest,
+
+    /// With an engine, a request that carries `Kissly-Request` is the
+    /// engine's, and a `Datastar-Request` beside it is ignored; without
+    /// one, `Kissly-Request` gives only the order of dispatch
+    /// (`Request.dispatch`), and the request is Datastar's or a
+    /// navigation as its other headers say.
+    pub fn of(parsed: *const Parsed, comptime engine_built: bool) Client {
+        if (engine_built) {
+            if (parsed.engine) |request| {
+                return if (request.stream)
+                    .{ .engine_stream = request }
+                else
+                    .{ .engine_call = request };
+            }
+        }
+        return if (parsed.is_datastar_request) .datastar else .navigation;
+    }
+
+    /// The engine's request, or null for a client that is not the
+    /// engine.
+    pub fn engine(client: Client) ?EngineRequest {
+        return switch (client) {
+            .navigation, .datastar => null,
+            .engine_call, .engine_stream => |request| request,
+        };
+    }
+};
+
+/// A complete request as its connection holds it, from the moment it is
+/// read until its answer is sent (a stream's: for the stream's life).
+/// Parsed once (`Request.of`); nothing reads the receive buffer for it
+/// again. Its slices point into the connection's receive buffer, which
+/// does not move while the request is held.
+pub const Request = struct {
+    method: Method,
+    path: []const u8,
+    body: []const u8,
+    /// HTTP/1.0: no chunked response, so no stream.
+    http_1_0: bool,
+    /// What the request asks of its connection after the answer: closed
+    /// (`Connection: close`, or HTTP/1.0 without `Connection:
+    /// keep-alive`) or kept. The connection decides, with the
+    /// response's own wish (`ConnectionType.set_response`).
+    close: bool,
+    identity_cookie: ?[]const u8,
+    cross_site: CrossSiteHeaders,
+    /// The order of dispatch its `Kissly-Request` states, with or
+    /// without an engine; `Dispatch.none` without the header.
+    dispatch: Dispatch,
+    client: Client,
+
+    pub fn of(parsed: *const Parsed, comptime engine_built: bool) Request {
+        assert(parsed.total_len > 0);
+        // The parser's: a path, never another form of target.
+        assert(parsed.path.len > 0);
+        assert(parsed.path[0] == '/');
+        return .{
+            .method = parsed.method,
+            .path = parsed.path,
+            .body = parsed.body,
+            .http_1_0 = parsed.http_1_0,
+            .close = !parsed.keep_alive,
+            .identity_cookie = parsed.identity_cookie,
+            .cross_site = parsed.cross_site,
+            .dispatch = parsed.dispatch,
+            .client = Client.of(parsed, engine_built),
+        };
+    }
+
+    /// Whether the request asks for a stream that cannot be one: the
+    /// engine's, over HTTP/1.0, which has no chunked response. It is
+    /// answered once, as a call is, and its answer tells the engine
+    /// when to ask again (`sse.encode_headers`): the engine opens a
+    /// stream that ended again, so without the wait it would ask in a
+    /// loop.
+    pub fn polls(request: *const Request) bool {
+        return request.http_1_0 and request.client == .engine_stream;
+    }
 };
 
 /// A header the server reads for one decision and that a request may
@@ -172,6 +328,49 @@ pub const CrossSiteHeaders = struct {
     origin: HeaderValue,
     host: HeaderValue,
 };
+
+/// No byte of a request target is a control or a space.
+fn target_bytes_valid(target: []const u8) bool {
+    for (target) |byte| {
+        if (byte < 0x21) return false;
+        if (byte == 0x7f) return false;
+    }
+    return true;
+}
+
+/// A header line (without its CR LF) is a name, a colon and a value:
+/// the name not empty and without a space, a tab or a control, and no
+/// lone CR, LF or NUL in the line.
+fn header_line_valid(line: []const u8) bool {
+    assert(line.len > 0);
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+    if (colon == 0) return false;
+    for (line[0..colon]) |byte| {
+        if (byte <= ' ') return false;
+        if (byte == 0x7f) return false;
+    }
+    for (line[colon + 1 ..]) |byte| {
+        if (byte == '\r') return false;
+        if (byte == '\n') return false;
+        if (byte == 0) return false;
+    }
+    return true;
+}
+
+/// A `Content-Length` value: one to ten decimal digits that are a u32.
+/// Null for anything else.
+fn content_length_parse(value: []const u8) ?u32 {
+    if (value.len == 0) return null;
+    if (value.len > 10) return null;
+    var length: u64 = 0;
+    for (value) |byte| {
+        if (byte < '0') return null;
+        if (byte > '9') return null;
+        length = length * 10 + (byte - '0');
+    }
+    if (length > std.math.maxInt(u32)) return null;
+    return @intCast(length);
+}
 
 pub const Method = enum {
     get,
@@ -219,10 +418,34 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     const path_end = std.mem.indexOf(u8, after_method, " ") orelse return .invalid;
     const raw_path = after_method[0..path_end];
     if (raw_path.len == 0) return .invalid;
+    // Origin-form only: the target is a path, and begins with `/`. The
+    // other forms a request line may carry are refused as any malformed
+    // request is (nothing answered, the connection closed): `*` (of
+    // OPTIONS, a method this server has not), absolute-form
+    // (`http://host/path`, sent to proxies) and authority-form
+    // (`host:port`, of CONNECT). This is the one place the property is
+    // established: everything past the parser (the route matcher, the
+    // CALLs' arguments) asserts it, and one request without it stopped
+    // the server.
+    if (raw_path[0] != '/') return .invalid;
+    // And it holds no control: no byte under 0x21 (NUL, a tab, a
+    // lone CR or LF; a space ends it) and no DEL. A proxy and this
+    // server could read a line with one as two different requests;
+    // neither is given the chance. A byte of 0x80 or over is let
+    // through, though RFC 9112 has none in a target: it is opaque to
+    // every reader of the line, clients that do not percent-encode
+    // send it, and the query reader already has its rule for it
+    // (`query_string.zig`: such a query is the sidecar's to read).
+    if (!target_bytes_valid(raw_path)) return .invalid;
 
-    // Parse HTTP version from the remainder of the request line.
+    // The version, exactly: the rest of the line is `HTTP/1.0` or
+    // `HTTP/1.1`. Anything else was once read as HTTP/1.1, so a line
+    // with a second space (`GET /a b HTTP/1.1`) gave the path `/a`, and
+    // a line with no version was a request shorter than
+    // `request_size_min`, which bounds the server's drain.
     const version_str = after_method[path_end + 1 ..];
     const is_http10 = std.mem.eql(u8, version_str, "HTTP/1.0");
+    if (!is_http10 and !std.mem.eql(u8, version_str, "HTTP/1.1")) return .invalid;
 
     // Single-pass header walk. Earlier shape ran four full
     // `find_header_value` scans (Connection, Content-Length, Cookie,
@@ -237,6 +460,8 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     var identity_cookie_found: HeaderValue = .absent;
     var datastar_value: ?[]const u8 = null;
     var dispatch_value: HeaderValue = .absent;
+    var build_value: HeaderValue = .absent;
+    var stream_value: HeaderValue = .absent;
     var cross_site: CrossSiteHeaders = .{
         .sec_fetch_site = .absent,
         .origin = .absent,
@@ -251,7 +476,15 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
             const line = rest[0..line_end];
             pos += line_end + 2;
 
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            // A header line is `name: value`, on one line: a name with
+            // no whitespace in it or after it, then the colon. A line
+            // with no colon, a name followed by a space (`Content-Length
+            // : 5`), a folded line and a lone CR, LF or NUL anywhere in
+            // it are refused (RFC 9112, 5.1 and 2.2): each is a line
+            // another reader of the same bytes may take another way,
+            // and a body's length must not be one of those.
+            if (!header_line_valid(line)) return .invalid;
+            const colon = std.mem.indexOfScalar(u8, line, ':').?;
             const hdr_name = line[0..colon];
             var val = line[colon + 1 ..];
             while (val.len > 0 and val[0] == ' ') val = val[1..];
@@ -280,12 +513,36 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                 },
                 14 => {
                     if (ascii_eql_ignore_case(hdr_name, "Content-Length")) {
-                        content_length_value = val;
+                        // Sent twice it must say the same both times,
+                        // or which one is the body's length is a guess.
+                        const stated = std.mem.trim(u8, val, " \t");
+                        if (content_length_value) |first| {
+                            if (!std.mem.eql(u8, first, stated)) return .invalid;
+                        }
+                        content_length_value = stated;
                     } else if (ascii_eql_ignore_case(hdr_name, "Sec-Fetch-Site")) {
                         cross_site.sec_fetch_site.add(std.mem.trim(u8, val, " \t"));
                     } else if (ascii_eql_ignore_case(hdr_name, dispatch_header_name)) {
                         dispatch_value.add(std.mem.trim(u8, val, " \t"));
                     }
+                },
+                12 => {
+                    if (ascii_eql_ignore_case(hdr_name, build_header_name)) {
+                        build_value.add(std.mem.trim(u8, val, " \t"));
+                    }
+                },
+                13 => {
+                    if (ascii_eql_ignore_case(hdr_name, stream_header_name)) {
+                        stream_value.add(std.mem.trim(u8, val, " \t"));
+                    }
+                },
+                17 => {
+                    // No chunked body is read here: a body's length is
+                    // its `Content-Length` and nothing else. A request
+                    // that names a transfer coding is refused, whatever
+                    // it names, so that a proxy that honours the header
+                    // and this server never disagree on where it ends.
+                    if (ascii_eql_ignore_case(hdr_name, "Transfer-Encoding")) return .invalid;
                 },
                 16 => {
                     if (ascii_eql_ignore_case(hdr_name, "Datastar-Request"))
@@ -296,11 +553,28 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         }
     }
 
-    const dispatch: Dispatch = switch (dispatch_value) {
-        .absent => Dispatch.none,
-        .one => |value| dispatch_parse(value) orelse return .invalid,
+    const engine: ?EngineRequest = switch (dispatch_value) {
+        .absent => null,
+        .one => |value| engine: {
+            const stated = request_parse(value) orelse return .invalid;
+            break :engine .{
+                .page = stated.page,
+                .order = stated.order,
+                .build = switch (build_value) {
+                    .absent => null,
+                    .one => |build| build_parse(build),
+                    .repeated => return .invalid,
+                },
+                .stream = switch (stream_value) {
+                    .absent => false,
+                    .one => |stream| std.mem.eql(u8, stream, "1"),
+                    .repeated => return .invalid,
+                },
+            };
+        },
         .repeated => return .invalid,
     };
+    const dispatch: Dispatch = if (engine) |request| request.dispatch() else Dispatch.none;
     assert(dispatch.valid());
 
     // Determine keep_alive based on HTTP version and Connection header.
@@ -314,8 +588,11 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     };
 
     // Parse Content-Length from headers (already extracted above).
+    // Digits only, and a number that fits: a value that is not one
+    // (a sign, `1_0`, an overflow, nothing) was once read as 0, and the
+    // body it described as the next request.
     const content_length: u32 = if (content_length_value) |v|
-        std.fmt.parseInt(u32, v, 10) catch 0
+        content_length_parse(v) orelse return .invalid
     else
         0;
 
@@ -363,6 +640,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .identity_cookie = identity_cookie,
         .is_datastar_request = is_datastar_request,
         .dispatch = dispatch,
+        .engine = engine,
         .cross_site = cross_site,
     } };
 }
@@ -375,6 +653,20 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
 /// `Dispatch.none`, whatever its page. Bounded by the value's length,
 /// at most a header's.
 pub fn dispatch_parse(value: []const u8) ?Dispatch {
+    const stated = request_parse(value) orelse return null;
+    const request: EngineRequest = .{
+        .page = stated.page,
+        .order = stated.order,
+        .build = null,
+        .stream = false,
+    };
+    return request.dispatch();
+}
+
+/// The page and order `Kissly-Request` states, the order zero for a
+/// request that is not a call; null under the rules `dispatch_parse`
+/// says.
+fn request_parse(value: []const u8) ?struct { page: u128, order: u32 } {
     const page_digits = 32;
     // The page, a space, and an order of 1 to 10 digits.
     if (value.len < page_digits + 2) return null;
@@ -394,7 +686,7 @@ pub fn dispatch_parse(value: []const u8) ?Dispatch {
     assert(order_digits.len >= 1);
     assert(order_digits.len <= 10);
     // The engine's stream and its reopenings: not calls.
-    if (std.mem.eql(u8, order_digits, "0")) return Dispatch.none;
+    if (std.mem.eql(u8, order_digits, "0")) return .{ .page = page, .order = 0 };
     if (order_digits[0] == '0') return null;
     var order: u64 = 0;
     for (order_digits) |digit| {
@@ -404,6 +696,22 @@ pub fn dispatch_parse(value: []const u8) ?Dispatch {
     if (order > std.math.maxInt(u32)) return null;
     assert(order > 0);
     return .{ .page = page, .order = @intCast(order) };
+}
+
+/// `Kissly-Build`'s value as the build it names: exactly 32 lowercase
+/// hexadecimal digits; null for anything else, which no build of ours is.
+pub fn build_parse(value: []const u8) ?u128 {
+    if (value.len != 32) return null;
+    var build: u128 = 0;
+    for (value) |digit| {
+        const nibble: u128 = switch (digit) {
+            '0'...'9' => digit - '0',
+            'a'...'f' => digit - 'a' + 10,
+            else => return null,
+        };
+        build = (build << 4) | nibble;
+    }
+    return build;
 }
 
 /// Read one Cookie header's pairs (`name=value; name=value`) into
@@ -612,6 +920,36 @@ test "parse request with extra headers ignored" {
     try std.testing.expectEqualSlices(u8, result.complete.path, "/key");
 }
 
+test "a request target that is not a path beginning with / is invalid" {
+    // Origin-form only. A target of any other form reached the route
+    // matcher, which asserts a leading `/`: one packet stopped the
+    // server.
+    const targets = [_][]const u8{
+        "x",
+        "*",
+        "http://shop.example/",
+        "https://shop.example/products",
+        "shop.example:443",
+        "?q=1",
+        "%2F",
+        "\\",
+    };
+    for (targets) |target| {
+        var buf: [128]u8 = undefined;
+        for ([_][]const u8{ "GET", "POST", "PUT", "DELETE" }) |method| {
+            const request = try std.fmt.bufPrint(
+                &buf,
+                "{s} {s} HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                .{ method, target },
+            );
+            try std.testing.expect(parse_request(request, body_max) == .invalid);
+        }
+    }
+    // The path every accepted request holds begins with `/`.
+    const accepted = parse_request("GET /?q=1 HTTP/1.1\r\n\r\n", body_max);
+    try std.testing.expectEqualSlices(u8, "/?q=1", accepted.complete.path);
+}
+
 test "parse request with path containing multiple segments" {
     const req = "GET /api/v1/products/123 HTTP/1.1\r\n\r\n";
     const result = parse_request(req, body_max);
@@ -711,6 +1049,53 @@ test "Kissly-Request: the order of dispatch, or the request is invalid" {
     // Absent: none.
     const absent = parse_request("GET / HTTP/1.1\r\n\r\n", body_max).complete;
     try std.testing.expectEqual(Dispatch.none, absent.dispatch);
+}
+
+test "an engine's request: its page, order, build and stream" {
+    const page_hex = "0123456789abcdef0123456789abcdef";
+    const build_hex = "00112233445566778899aabbccddeeff";
+    const call = "POST /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 3\r\n" ++
+        "kissly-build: " ++ build_hex ++ " \r\n\r\n";
+    const parsed = parse_request(call, body_max).complete;
+    const engine = parsed.engine.?;
+    try std.testing.expectEqual(@as(u128, 0x0123456789abcdef0123456789abcdef), engine.page);
+    try std.testing.expectEqual(@as(u32, 3), engine.order);
+    try std.testing.expectEqual(@as(?u128, 0x00112233445566778899aabbccddeeff), engine.build);
+    try std.testing.expect(!engine.stream);
+    try std.testing.expectEqual(engine.dispatch(), parsed.dispatch);
+
+    // Its page's stream: order 0 keeps the page (the stream's key) and
+    // gives no order of dispatch.
+    const stream = "GET /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 0\r\n" ++
+        "Kissly-Stream: 1\r\n\r\n";
+    const streamed = parse_request(stream, body_max).complete;
+    try std.testing.expect(streamed.engine.?.stream);
+    try std.testing.expectEqual(engine.page, streamed.engine.?.page);
+    try std.testing.expectEqual(@as(?u128, null), streamed.engine.?.build);
+    try std.testing.expectEqual(Dispatch.none, streamed.dispatch);
+
+    // A build of another shape is none; a stream header of another value
+    // asks for none.
+    const odd = "GET /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 1\r\n" ++
+        "Kissly-Build: " ++ build_hex[0..31] ++ "\r\nKissly-Stream: true\r\n\r\n";
+    const odd_parsed = parse_request(odd, body_max).complete;
+    try std.testing.expectEqual(@as(?u128, null), odd_parsed.engine.?.build);
+    try std.testing.expect(!odd_parsed.engine.?.stream);
+    try std.testing.expectEqual(@as(?u128, null), build_parse("00112233445566778899AABBCCDDEEFF"));
+
+    // Either sent twice: invalid.
+    const builds = "GET /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 1\r\n" ++
+        "Kissly-Build: " ++ build_hex ++ "\r\nKissly-Build: " ++ build_hex ++ "\r\n\r\n";
+    try std.testing.expect(parse_request(builds, body_max) == .invalid);
+    const streams = "GET /a HTTP/1.1\r\nKissly-Request: " ++ page_hex ++ " 0\r\n" ++
+        "Kissly-Stream: 1\r\nKissly-Stream: 1\r\n\r\n";
+    try std.testing.expect(parse_request(streams, body_max) == .invalid);
+
+    // Without Kissly-Request, no engine's request, whatever else it sends.
+    const plain = "GET /a HTTP/1.1\r\nKissly-Build: " ++ build_hex ++
+        "\r\nKissly-Stream: 1\r\n\r\n";
+    const plain_parsed = parse_request(plain, body_max);
+    try std.testing.expectEqual(@as(?EngineRequest, null), plain_parsed.complete.engine);
 }
 
 test "Datastar-Request header parsed" {
@@ -970,5 +1355,162 @@ test "fuzz — parse_request at every truncation point" {
         const result = parse_request(req, body_max);
         try std.testing.expect(result == .complete);
         try std.testing.expectEqual(result.complete.total_len, @as(u32, @intCast(req.len)));
+    }
+}
+
+test "the shortest request is read whole, and nothing shorter is" {
+    const shortest = "GET / HTTP/1.1\r\n\r\n";
+    comptime assert(shortest.len == request_size_min);
+    try std.testing.expect(parse_request(shortest, body_max) == .complete);
+    // No method is shorter than GET, no path than "/", no version than
+    // HTTP/1.x: one byte less is not a request.
+    for (0..shortest.len) |cut| {
+        try std.testing.expect(parse_request(shortest[0..cut], body_max) != .complete);
+    }
+    try std.testing.expect(parse_request("GE / HTTP/1.1\r\n\r\n", body_max) != .complete);
+    try std.testing.expect(parse_request("GET  HTTP/1.1\r\n\r\n", body_max) != .complete);
+    // Nor is a whole request with less of a version: each of these was
+    // once read as HTTP/1.1, and the first is 10 bytes.
+    const versions = [_][]const u8{
+        "",         "H",        "HTTP/1",    "HTTP/1.",   "HTTP/2",    "HTTP/1.2",
+        "HTTP/0.9", "http/1.1", "HTTP/1.1 ", " HTTP/1.1", "HTTP/1.10",
+    };
+    for (versions) |version| {
+        var buf: [64]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET / {s}\r\n\r\n", .{version});
+        try std.testing.expect(parse_request(request, body_max) == .invalid);
+    }
+    try std.testing.expect(parse_request("GET / HTTP/1.0\r\n\r\n", body_max) == .complete);
+}
+
+test "a request two readers could take two ways is invalid" {
+    // Each of these was accepted, and read here as something a proxy
+    // in front may read otherwise: where its body ends, or what its
+    // target is.
+    const refused = [_][]const u8{
+        // A length that is not digits that fit was read as 0, and the
+        // body as the next request.
+        "POST /x HTTP/1.1\r\nContent-Length: 4294967296\r\n\r\nGET /y HTTP/1.1\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 1_0\r\n\r\n0123456789",
+        "POST /x HTTP/1.1\r\nContent-Length: 5 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 0x5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: -0\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length:\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n",
+        // A name with whitespace before its colon was no header at all.
+        "POST /x HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length\t: 5\r\n\r\nhello",
+        // Two lengths that differ: the last one was taken.
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 05\r\n\r\nhello",
+        // A transfer coding: not read here, so not accepted.
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\ntransfer-encoding: chunked\r\n\r\nhello",
+        "GET /x HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
+        // Lines that are not `name: value` on one line.
+        "GET /x HTTP/1.1\r\nno colon\r\n\r\n",
+        "GET /x HTTP/1.1\r\nX: 1\r\n folded: 2\r\n\r\n",
+        "GET /x HTTP/1.1\r\n: empty name\r\n\r\n",
+        "POST /x HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nX: a\rContent-Length: 5\r\n\r\nhello",
+        "GET /x HTTP/1.1\r\nX: a\x00b\r\n\r\n",
+        // A target with a second space gave the path before it; a
+        // control or DEL in it was kept.
+        "GET /a b HTTP/1.1\r\n\r\n",
+        "GET /a\tb HTTP/1.1\r\n\r\n",
+        "GET /a\x00b HTTP/1.1\r\n\r\n",
+        "GET /a\rb HTTP/1.1\r\n\r\n",
+        "GET /a\nb HTTP/1.1\r\n\r\n",
+        "GET /a\x7f HTTP/1.1\r\n\r\n",
+    };
+    for (refused) |request| {
+        errdefer std.debug.print("accepted: {}\n", .{std.zig.fmtEscapes(request)});
+        try std.testing.expect(parse_request(request, body_max) == .invalid);
+    }
+
+    // What is still a request: a length with optional whitespace round
+    // it, the same length twice, and in a target every visible byte
+    // and those of 0x80 and over.
+    const spaced = parse_request(
+        "POST /x HTTP/1.1\r\nContent-Length: \t5 \t\r\n\r\nhello",
+        body_max,
+    );
+    try std.testing.expectEqualSlices(u8, "hello", spaced.complete.body);
+    const twice = parse_request(
+        "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        body_max,
+    );
+    try std.testing.expectEqualSlices(u8, "hello", twice.complete.body);
+    const visible = parse_request(
+        "GET /a%20b?q=~!$&'()*+,;=:@[]{}|^`<>\"#\xc3\xa9 HTTP/1.1\r\n\r\n",
+        body_max,
+    );
+    try std.testing.expect(visible == .complete);
+}
+
+test "Request.of: which client a request is, with an engine and without" {
+    const page = "0123456789abcdef0123456789abcdef";
+    const head = "GET /x HTTP/1.1\r\n";
+    const Case = struct { request: []const u8, built: Client, plain: Client, order: u32 };
+    const cases = [_]Case{
+        .{ .request = head ++ "\r\n", .built = .navigation, .plain = .navigation, .order = 0 },
+        .{
+            .request = head ++ "Datastar-Request: true\r\n\r\n",
+            .built = .datastar,
+            .plain = .datastar,
+            .order = 0,
+        },
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n\r\n",
+            .built = .{ .engine_call = undefined },
+            .plain = .navigation,
+            .order = 3,
+        },
+        // The engine's wins over a Datastar header beside it; without
+        // an engine the Datastar header is all that names a client.
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n" ++
+                "Datastar-Request: true\r\n\r\n",
+            .built = .{ .engine_call = undefined },
+            .plain = .datastar,
+            .order = 3,
+        },
+        .{
+            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 0\r\n" ++
+                stream_header_name ++ ": 1\r\n\r\n",
+            .built = .{ .engine_stream = undefined },
+            .plain = .navigation,
+            .order = 0,
+        },
+    };
+    for (cases) |case| {
+        const parsed = parse_request(case.request, body_max).complete;
+        const built = Request.of(&parsed, true);
+        const plain = Request.of(&parsed, false);
+        const Tag = std.meta.Tag(Client);
+        try std.testing.expectEqual(@as(Tag, case.built), @as(Tag, built.client));
+        try std.testing.expectEqual(@as(Tag, case.plain), @as(Tag, plain.client));
+        // The order of dispatch is the header's, with or without an engine.
+        try std.testing.expectEqual(case.order, built.dispatch.order);
+        try std.testing.expectEqual(case.order, plain.dispatch.order);
+        try std.testing.expect(plain.client.engine() == null);
+        if (built.client.engine()) |engine| {
+            try std.testing.expectEqual(case.order, engine.order);
+            try std.testing.expectEqual(built.client == .engine_stream, engine.stream);
+        }
+        try std.testing.expect(!built.close);
+    }
+    // What a request asks of its connection: the parser's reading.
+    const closes = [_]struct { request: []const u8, close: bool }{
+        .{ .request = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", .close = true },
+        .{ .request = "GET / HTTP/1.0\r\n\r\n", .close = true },
+        .{ .request = "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", .close = false },
+        .{ .request = "GET / HTTP/1.1\r\n\r\n", .close = false },
+    };
+    for (closes) |case| {
+        const parsed = parse_request(case.request, body_max).complete;
+        try std.testing.expectEqual(case.close, Request.of(&parsed, false).close);
     }
 }

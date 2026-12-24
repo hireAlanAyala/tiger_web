@@ -104,6 +104,22 @@ pub const live_operations = live: {
     break :live live;
 };
 
+/// The browser engine (`src/app.zig`, `engine_build`): declared here,
+/// as the build is to declare it in a project file, so that every test
+/// of the simulation runs with a server whose pages may use the engine.
+/// A request with no `Kissly-Request` is answered as before, but a
+/// navigation of one of `engine_pages`: the login page, which no other
+/// test navigates to, and `live_operation_two_trips`, a live page,
+/// which the stream tests ask for only as Datastar or the engine.
+pub const engine_build: u128 = 0x0123456789abcdef0011223344556677;
+pub const engine_page: Operation = .page_load_login;
+pub const engine_pages = pages: {
+    var pages = [_]bool{false} ** live_operations.len;
+    pages[@intFromEnum(engine_page)] = true;
+    pages[@intFromEnum(live_operation_two_trips)] = true;
+    break :pages pages;
+};
+
 /// The crons: the example's (`purge_login_codes`, every minute), and a
 /// second for the tests of two crons (`sim_sidecar_cron.zig`):
 /// `list_items`, an operation the registry keeps with no handler and no
@@ -355,11 +371,13 @@ const native_handler = struct {
             return .{ .session = native_script.session };
         }
         db.execute(native_insert_sql, .{ @as(u128, native_run), native_insert_name });
+        native_changes += 1;
         for (native_script.update_text_lens) |text_len| {
             db.execute(native_update_sql, .{
                 @as(u128, native_run),
                 @as([]const u8, native_update_text[0..text_len]),
             });
+            native_changes += 1;
         }
         return .{ .session = native_script.session };
     }
@@ -391,3 +409,10 @@ const native_handler = struct {
 /// Runs of the native handle since the process began: the id of the
 /// row each writes.
 pub var native_run: u32 = 0;
+
+/// Rows the native handle's statements changed since the process began,
+/// committed or rolled back: each statement changes its one row (the
+/// insert a new id's, an update that row). What SQLite's
+/// `total_changes()` moved by for them, for a test that accounts for
+/// every change.
+pub var native_changes: u64 = 0;

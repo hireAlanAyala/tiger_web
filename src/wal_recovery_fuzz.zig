@@ -37,6 +37,7 @@
 //! `sim_sidecar_workers.zig` tests.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const constants = @import("framework/constants.zig");
@@ -236,11 +237,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     const events_max = args.events_max orelse 2_000;
     var prng = PRNG.from_seed(args.seed);
 
-    var dir_buf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/tiger_wal_recovery_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        args.seed,
-    });
+    var dir_buf: [paths.path_max]u8 = undefined;
+    const dir = paths.temporary_seeded(&dir_buf, "wal_recovery_fuzz", args.seed, "");
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
     defer std.fs.cwd().deleteTree(dir) catch {};

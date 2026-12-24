@@ -219,6 +219,103 @@ test "pipelining — back-to-back requests on one connection" {
     try std.testing.expect(body_contains(get_resp.body, "PipeWidget"));
 }
 
+test "requests together: two and three in one write, each answered in order" {
+    // The answer to the first is sent inside its dispatch; the next is
+    // found then, and is dispatched after the slot is reset.
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    const request = "GET /products HTTP/1.1\r\n\r\n";
+    for ([_]u32{ 2, 3 }) |count| {
+        io.clients[0].recv_len = 0;
+        for (0..count) |_| io.inject_bytes(0, request);
+        var answered: u32 = 0;
+        for (0..500) |_| {
+            run_ticks(&server, &io, 1);
+            const bytes = io.clients[0].recv_buf[0..io.clients[0].recv_len];
+            answered = @intCast(std.mem.count(u8, bytes, "HTTP/1.1 200 OK\r\n"));
+            if (answered == count and server.suspended_head == null) break;
+        }
+        run_ticks(&server, &io, 10);
+        try std.testing.expectEqual(count, answered);
+        try std.testing.expect(server.suspended_head == null);
+        try std.testing.expect(!io.clients[0].server_closed);
+    }
+}
+
+/// A native page asked with `request_line_rest` after the path: its
+/// response's head, and whether the server closed the connection.
+fn native_page_connection(comptime request_line_rest: []const u8, keep: bool) !void {
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    io.inject_bytes(0, "GET /products " ++ request_line_rest ++ "\r\n\r\n");
+    var head_end: ?usize = null;
+    for (0..500) |_| {
+        run_ticks(&server, &io, 1);
+        const bytes = io.clients[0].recv_buf[0..io.clients[0].recv_len];
+        head_end = std.mem.indexOf(u8, bytes, "\r\n\r\n");
+        if (head_end != null and (!keep or io.clients[0].recv_len > head_end.? + 4)) break;
+    }
+    run_ticks(&server, &io, 20);
+    const head = io.clients[0].recv_buf[0..head_end.?];
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK\r\n"));
+    const said = if (keep) "\r\nConnection: keep-alive" else "\r\nConnection: close";
+    try std.testing.expect(std.mem.indexOf(u8, head, said) != null);
+    try std.testing.expectEqual(!keep, io.clients[0].server_closed);
+}
+
+test "connection: a native page asked closed says so and closes; one not asked is kept" {
+    try native_page_connection("HTTP/1.1\r\nConnection: close", false);
+    try native_page_connection("HTTP/1.0", false);
+    try native_page_connection("HTTP/1.1", true);
+    try native_page_connection("HTTP/1.0\r\nConnection: keep-alive", true);
+}
+
 test "connection drops and reconnects — state machine survives" {
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));
@@ -477,6 +574,63 @@ test "mark: garbage bytes trigger invalid HTTP" {
     io.inject_bytes(0, "GARBAGE\x00\x01\x02\r\n\r\n");
     run_ticks(&server, &io, 50);
     try mark.expect_hit();
+}
+
+test "a request target without a leading / closes its connection, and the server serves on" {
+    // `GET x HTTP/1.1`: the route matcher asserts a path that begins
+    // with `/`, and the parser let any target that was not empty
+    // through, so this one request stopped the server. Each of the
+    // forms a request line may carry beside a path is refused the same
+    // way: nothing answered, the connection closed.
+    const targets = [_][]const u8{ "x", "*", "http://shop.example/", "shop.example:443" };
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    for (targets) |target| {
+        io.connect_client(0, server.listen_fd);
+        run_ticks(&server, &io, 10);
+
+        var buf: [64]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\n\r\n", .{target});
+        const mark = marks.check("invalid HTTP");
+        io.inject_bytes(0, request);
+        run_ticks(&server, &io, 50);
+        try mark.expect_hit();
+        try std.testing.expect(io.clients[0].server_closed);
+        try std.testing.expectEqual(@as(usize, 0), io.clients[0].recv_len);
+        io.disconnect_client(0);
+        run_ticks(&server, &io, 10);
+    }
+
+    // The server is there: the next client is answered.
+    io.connect_client(1, server.listen_fd);
+    run_ticks(&server, &io, 10);
+    io.inject_bytes(1, "GET /products HTTP/1.1\r\n\r\n");
+    const response = for (0..200) |_| {
+        run_ticks(&server, &io, 1);
+        if (io.read_response(1)) |response| break response;
+    } else return error.NoResponse;
+    try response.expect_ok();
 }
 
 test "headers: at most max_header_size bytes, however the bytes arrive" {
@@ -798,6 +952,85 @@ test "cross-site: a write from another site is refused and changes nothing; othe
     for (writes) |write| {
         try std.testing.expectEqual(write.applied, body_contains(resp.body, write.name));
     }
+}
+
+test "no engine: the engine's headers name no engine call; with Datastar's, Datastar's" {
+    // The shop's build has no engine (`App.engine_build` is 0):
+    // `Kissly-Request` gives only the order of dispatch
+    // (`Answers.client_of`). With `Datastar-Request` beside it the
+    // request is Datastar's; alone, a navigation. No notice of the
+    // engine's is ever written, nor its build checked.
+    comptime assert(App.engine_build == 0);
+    var seed_prng = PRNG.from_seed_testing();
+    var io = SimIO.init(seed_prng.int(u64));
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = StateMachine.init(&storage, 0, test_key);
+    var time_sim = init_time(.{});
+    var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
+    defer tracer.deinit(std.testing.allocator);
+
+    var server = try Server.init(
+        std.testing.allocator,
+        &io,
+        &sm,
+        &tracer,
+        1,
+        time_sim.time(),
+        null,
+        .{},
+    );
+    server.wire_connections();
+    defer server.deinit(std.testing.allocator);
+
+    io.connect_client(0, server.listen_fd);
+    run_ticks(&server, &io, 10);
+
+    // A build that is no build of this server: not told it is out of date.
+    const kissly_headers = "Kissly-Request: 0000000000000000000000000000a11e 3\r\n" ++
+        "Kissly-Build: 00000000000000000000000000000001\r\n";
+    io.inject_get_with_headers(0, "/products", kissly_headers ++ "Datastar-Request: true\r\n");
+    const datastar = run_until_close_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try datastar.expect_ok();
+    const patch = "event: datastar-patch-elements\n";
+    try std.testing.expect(std.mem.startsWith(u8, datastar.body, patch));
+    try std.testing.expect(!body_contains(datastar.body, "event: kissly"));
+    try std.testing.expect(failure_page.notice_of(datastar.body) == null);
+    clear_and_reconnect(&io, &server, 0);
+
+    // Alone: the navigation's page, as without them.
+    io.inject_get(0, "/products");
+    const plain = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try plain.expect_ok();
+    var plain_buf: [4096]u8 = undefined;
+    assert(plain.body.len <= plain_buf.len);
+    const plain_body = plain_buf[0..plain.body.len];
+    stdx.copy_disjoint(.exact, u8, plain_body, plain.body);
+    clear_and_reconnect(&io, &server, 0);
+    io.inject_get_with_headers(0, "/products", kissly_headers);
+    const page = run_until_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try page.expect_ok();
+    try std.testing.expectEqualStrings(plain_body, page.body);
+    try std.testing.expect(!body_contains(page.body, "event:"));
+    clear_and_reconnect(&io, &server, 0);
+
+    // A cross-site write with both: Datastar's failure page, not a notice.
+    const mark = marks.check("cross-site write refused");
+    io.inject_post_with_headers(
+        0,
+        "/collections",
+        "{\"id\":\"c2000000000000000000000000000001\",\"name\":\"Refused\"}",
+        kissly_headers ++ "Datastar-Request: true\r\nSec-Fetch-Site: cross-site\r\n",
+    );
+    const refused = run_until_close_response(&server, &io, 0, 300) orelse
+        return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try refused.expect_failure_datastar(.failed);
+    try std.testing.expect(failure_page.notice_of(refused.body) == null);
 }
 
 test "mark: accept failure logs warning" {

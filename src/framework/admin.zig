@@ -139,7 +139,7 @@ pub const Socket = struct {
         @memset(&address.path, 0);
         stdx.copy_disjoint(.exact, u8, address.path[0..socket_path.len], socket_path);
 
-        const flags = posix.SOCK.STREAM | posix.SOCK.NONBLOCK;
+        const flags = posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC;
         const fd = posix.socket(posix.AF.UNIX, flags, 0) catch |err| {
             log.warn("admin socket failed: {}", .{err});
             return socket;
@@ -208,7 +208,8 @@ pub const Socket = struct {
     fn accept(socket: *Socket) void {
         assert(socket.listen_fd >= 0);
         const index = std.mem.indexOfScalar(posix.fd_t, &socket.clients, -1) orelse return;
-        const fd = posix.accept(socket.listen_fd, null, null, posix.SOCK.NONBLOCK) catch return;
+        const flags = posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC;
+        const fd = posix.accept(socket.listen_fd, null, null, flags) catch return;
         assert(fd >= 0);
         socket.clients[index] = fd;
         socket.generations[index] +%= 1;

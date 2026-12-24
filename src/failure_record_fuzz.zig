@@ -29,6 +29,7 @@
 //!   it still find every record: the reservation keeps the file's bytes.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const failure_record = @import("framework/failure_record.zig");
 const failures_command = @import("failures_command.zig");
@@ -98,11 +99,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     const events_max = args.events_max orelse 2_000;
     var prng = PRNG.from_seed(args.seed);
 
-    var dir_buf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/tiger_failure_record_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        args.seed,
-    });
+    var dir_buf: [paths.path_max]u8 = undefined;
+    const dir = paths.temporary_seeded(&dir_buf, "failure_record_fuzz", args.seed, "");
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
     defer std.fs.cwd().deleteTree(dir) catch {};

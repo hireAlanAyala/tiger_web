@@ -76,6 +76,7 @@ comptime {
     _ = @import("framework/handler_dispatch_test.zig");
     _ = @import("framework/handler_random.zig");
     _ = @import("framework/http.zig");
+    _ = @import("framework/http_response.zig");
     _ = @import("framework/io.zig");
     _ = @import("framework/io/test.zig");
     _ = @import("framework/iops.zig");
@@ -94,6 +95,8 @@ comptime {
     _ = @import("framework/revocations.zig");
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/sse.zig");
+    _ = @import("framework/kissly.zig");
+    _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");
     _ = @import("framework/auth.zig");
     _ = @import("framework/checksum.zig");
@@ -213,6 +216,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_concurrency.zig",
     "src/sim_sidecar_harness.zig",
     "src/sim_sidecar_cron.zig",
+    "src/sim_sidecar_engine.zig",
     "src/sim_sidecar_failures.zig",
     "src/sim_sidecar_lifecycle.zig",
     "src/sim_sidecar_native.zig",

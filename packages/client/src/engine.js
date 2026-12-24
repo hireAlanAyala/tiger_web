@@ -1089,7 +1089,31 @@ function streamEvent(stream, instance, event) {
   if (entry === null) return
   settle(entry, decision.resolve ? undefined : new NoReply(
     `operation.${entry.call.op}: its stream was closed before its answer`, 'stream'))
+  // A live call answered with the failure notice failed as any call
+  // does: the server opened no stream and ended its answer. The call is
+  // not sent again, and no stream of its key is opened again.
+  if (decision.resolve && streams[stream.key] === stream && !stream.stopped && noticeOnly(answer))
+    streamDrop(stream, entry.call)
   callsCheck()
+}
+
+// The framework's failure notice alone: one html item, its one element.
+function noticeOnly(answer) {
+  const [item, second] = answer.items
+  if (item === undefined || second !== undefined || item.kind !== 'html') return false
+  const markup = markupParse(item.text)
+  const [top, other] = markup.tops
+  return markup.document === null && top !== undefined && other === undefined &&
+    dom.id(top) === failureId
+}
+
+function streamDrop(stream, call) {
+  streamQuiet(stream)
+  stream.stopped = true
+  if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
+  remember(record.decisions, { via: 'stream', op: call.op, order: call.order, key: stream.key,
+    reason: 'a live call answered with the notice: no stream opened' })
+  liveNotice()
 }
 
 // How long before the stream is opened again (the numbers' reasons are

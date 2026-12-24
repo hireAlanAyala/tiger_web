@@ -1372,3 +1372,34 @@ test "sidecar: when the kernel gives no group, a request process is not paired" 
     h.connect_sidecar();
     try std.testing.expect(h.server.sidecar_any_ready());
 }
+
+test "request deadline: a request waiting for a sidecar's handshake is answered at it" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Connected, no READY: the request is suspended, and nothing else
+    // would ever answer it.
+    h.sidecar.connect();
+    h.run_until(TestHarness.sidecar_accepted);
+    h.connect_http();
+    h.inject_post();
+    h.run_server_until(request_suspended);
+    const dispatched_tick = h.server.suspended_head.?.dispatched_tick;
+    const mark = marks.check("request deadline: waited");
+    while (h.server.tick_count -% dispatched_tick < constants.request_deadline_ticks - 1) {
+        h.tick_server();
+    }
+    try std.testing.expect(h.io.read_response(TestHarness.http_slot) == null);
+    try std.testing.expect(h.server.suspended_head != null);
+    h.tick_server();
+    try mark.expect_hit();
+    try std.testing.expect(h.server.suspended_head == null);
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_failure(.nothing_applied);
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+}
+
+fn request_suspended(h: *TestHarness) bool {
+    return h.server.suspended_head != null;
+}

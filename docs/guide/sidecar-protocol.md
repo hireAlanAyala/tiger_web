@@ -498,11 +498,34 @@ is the only html item of its list. The server checks all of this
 before any write is applied and refuses the answer whole, as a broken
 protocol, when an item is not what it says.
 
-The page the server sends is the html items joined in order, held to
-`page_max`. Until the browser's engine lands, the server cannot deliver
-js or signals items: an answer with one fails, nothing applied (the
-failure page, "nothing was changed", cause `items_undeliverable`), and
-the sidecar is kept.
+What the server sends depends on who asked
+(`docs/plans/client-travel.md`, sections 3 to 5):
+
+- **The browser's engine** (a request with `Kissly-Request` and the
+  server's own `Kissly-Build`): the list whole, as one `kissly` event,
+  every item in its order and apart from the others. A page of the
+  engine (a navigation of an operation the project lists among its
+  engine's pages): the html items joined, the script of the answer
+  appended (its js and signals items, the build and the list's sum,
+  `live` for a live page) and the page's script policy in a header. A
+  live page's stream: each render one `kissly` event, nothing sent when
+  the list's sum is the last one's.
+- **Datastar, or a page that does not use the engine**: the html items
+  joined in order, held to `page_max`. Neither can deliver a js or
+  signals item: an answer with one fails, nothing applied (the failure
+  page, "nothing was changed", cause `items_undeliverable`), and the
+  sidecar is kept.
+
+The engine's answer is measured on the items before any write is
+applied: one over the largest buffer the server answers from (131,072
+bytes with its headers) is refused, nothing applied, and the browser is
+told it failed; a live page's document must also fit as an event of its
+stream. It is a broken protocol only when its html is over `page_max`,
+which the adapter refuses at the call.
+
+An engine request of another build, or of none, is told its page is out
+of date before any route runs: no CALL is sent. One that no route takes
+is told "This could not be done".
 
 `dispatch_count` is required, 0 when there are none. The server reads
 the answer whole and refuses it whole, nothing applied, when it is cut
@@ -863,7 +886,7 @@ A column has no type of its own: read each value by its own tag.
 | `body_max_default` | 4096 | A route body's limit unless the project sets `body_max` (1,024 to 65,535) in `.tigerweb` |
 | `items_max` | 16 | Max items of a render's list in one handle answer |
 | `json_depth_max` | 16 | Max nesting of a js or signals item, its own object counted |
-| `page_max` | 130688 | Max page of a full-page response (130,672 framed for Datastar); over 65,152 it borrows a large buffer, refused when none is free |
+| `page_max` | 130320 | Max page of a response: the page of one line every form of answer carries from a large buffer (a full page 130,560, Datastar's 130,672, the engine's event 130,618, its live document 130,320); over a connection's own buffer it borrows a large one, refused when none is free. A page of many lines, or a live page's over a stream's event, can still be refused as the render's failure |
 
 These limits come from `packages/vectors` (the TypeScript SDK reads
 them from its generated `protocol_generated.ts`): take them from there,

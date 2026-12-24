@@ -845,7 +845,7 @@ pub fn WalType(comptime Operation: type) type {
             if (identity.marker_op == 0) assert(identity.marker_checksum == 0);
             const fd = std.posix.open(
                 path,
-                .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
                 0o644,
             ) catch |err| {
                 log.err("open failed: {}", .{err});

@@ -1697,7 +1697,7 @@ test "read_value rejects truncated text" {
     try std.testing.expect(read_value(buf[0..1], 0) == null);
 }
 
-test "cross-language test vector — write to /tmp for TS reader" {
+test "cross-language row sets vector: the committed file, for the TS reader" {
     // Write a known row set to a file. The TS test (serde_test.ts) reads
     // the same file and verifies agreement. This is a direct cross-language
     // test — not transitive through the spec.
@@ -1755,14 +1755,10 @@ test "cross-language test vector — write to /tmp for TS reader" {
         for (row) |value| pos = write_value(buf, pos, value) orelse unreachable;
     }
 
-    // Write to file.
-    const file = std.fs.cwd().createFile("packages/vectors/row_sets.bin", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(buf[0..pos]) catch unreachable;
+    try @import("vectors.zig").check("packages/vectors/row_sets.bin", .binary, buf[0..pos]);
 }
 
-test "cross-language primitives vector — write type tags, constants, CRC spec" {
+test "cross-language primitives vector: type tags, constants, CRC spec, as committed" {
     // Generate primitives.json from Zig definitions. This is the source
     // of truth — not hand-written. CI asserts committed == generated.
     var buf: [4096]u8 = undefined;
@@ -1887,11 +1883,12 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         // none has it, and the SDK refuses a route body over it at the
         // `route` that returned it, as the server does at the RESULT.
         "\"body_max_default\":{d}," ++
-        // The most bytes of page a handle answer can carry: a full
-        // page's in a large response buffer (`http_response.page_max`).
-        // The CALL does not say whether the request is Datastar's, so
-        // the SDK checks the larger of the two budgets; the server
-        // refuses a Datastar page in the 16 bytes between them.
+        // The most bytes of page a handle answer can carry: the page of
+        // one line every form of answer delivers from a large response
+        // buffer, the smallest of their budgets
+        // (`http_response.answer_page_max`, 130,320). The CALL does not
+        // say which form its request is answered in, so the SDK and the
+        // server hold a page to this one number.
         "\"page_max\":{d}," ++
         // The bytes of the operation's context (time, visitor, user,
         // seed) that start the args of an operation's CALLs.
@@ -1901,7 +1898,11 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         "\"worker_processes_max\":{d},\"worker_failure_body_max\":{d}," ++
         // The most items of a render's list, and how deep the JSON of a
         // js or signals item may nest.
-        "\"items_max\":{d},\"json_depth_max\":{d}", .{
+        "\"items_max\":{d},\"json_depth_max\":{d}," ++
+        // The largest buffer the server writes an answer from: what
+        // bounds one event the browser's engine holds
+        // (`packages/client/src/wire.js`, `eventSizeMax`).
+        "\"response_large_max\":{d}", .{
         frame_max,
         columns_max,
         column_name_max,
@@ -1920,21 +1921,20 @@ test "cross-language primitives vector — write type tags, constants, CRC spec"
         queries_max,
         declarations_max,
         @import("http.zig").body_max,
-        @import("http_response.zig").page_max(.large, false),
+        @import("http_response.zig").answer_page_max,
         operation_context_size,
         worker_processes_max,
         worker_failure_body_max,
         items_max,
         @import("json_validate.zig").depth_max,
+        @import("http.zig").response_large_max,
     }) catch unreachable;
     w.writeAll("}\n") catch unreachable;
 
     w.writeAll("}\n") catch unreachable;
 
-    const file = std.fs.cwd().createFile("packages/vectors/primitives.json", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(fbs.getWritten()) catch unreachable;
+    const vectors = @import("vectors.zig");
+    try vectors.check("packages/vectors/primitives.json", .text, fbs.getWritten());
 }
 
 test "registry checksum: comptime and runtime paths agree, order is by value" {
@@ -2124,7 +2124,7 @@ test "READY frame rejects empty" {
     try std.testing.expect(parse_ready_frame(&[_]u8{}) == null);
 }
 
-test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
+test "cross-language CALL/RESULT vector: the committed file, for the TS reader" {
     // Write known CALL/RESULT/QUERY/QUERY_RESULT frames to a file.
     // The TS test reads the same file and verifies agreement.
     //
@@ -2280,10 +2280,7 @@ test "cross-language CALL/RESULT vector — write to /tmp for TS reader" {
         fpos += len;
     }
 
-    const file = std.fs.cwd().createFile("packages/vectors/frames.bin", .{}) catch unreachable;
-    defer file.close();
-
-    file.writeAll(file_buf[0..fpos]) catch unreachable;
+    try @import("vectors.zig").check("packages/vectors/frames.bin", .binary, file_buf[0..fpos]);
 }
 
 /// A row of `packages/vectors/worker_result_vectors.json`: a worker's

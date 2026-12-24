@@ -111,6 +111,12 @@ pub const met = [_]Limit{
         .why = "A handler runs synchronously and its process answers one call at a time, so a " ++
             "handler allowed longer would hold every request queued behind it.",
     }),
+    of(.requests, constants, "request_deadline_ms", .milliseconds, .{
+        .what = "The time a request waits for its turn (a free slot, a sidecar that is " ++
+            "starting, the mutation before it) before its last call to a handler",
+        .why = "Past it the request is told nothing was applied, and may be sent again; a " ++
+            "request that waited longer would be answered after its visitor gave up.",
+    }),
     of(.requests, protocol, "frame_max", .bytes, .{
         .what = "One call to a handler (the request and the rows its prefetch read), and one " ++
             "answer (status, writes, dispatches and page)",
@@ -345,6 +351,7 @@ const not_met = [_][]const u8{
     "response_large_buffers_max",
     "session_issued_ahead_max_ms",
     "revocations_cache_max",
+    "live_streams_per_visitor_open_max",
     "tick_ms",
     "rtt_multiple",
     "releases_max",
@@ -370,6 +377,7 @@ const not_met = [_][]const u8{
     "live_refusal_hold_ms",
     "live_spread_percent",
     // http.zig
+    "request_size_min",
     "send_buf_max",
     "response_large_max",
 };
@@ -449,6 +457,6 @@ comptime {
 
 test "limits: a developer's limits are the constants' values" {
     try std.testing.expectEqual(@as(u64, 21), met_find("writes_max").?.value);
-    try std.testing.expectEqual(@as(u64, 130_688), met_find("http_response.page_max").?.value);
+    try std.testing.expectEqual(@as(u64, 130_560), met_find("http_response.page_max").?.value);
     try std.testing.expect(met_find("tick_ms") == null);
 }

@@ -115,7 +115,7 @@ first render that fails (the same causes, or no sidecar ready) ends
 its stream, and the request is answered as a refusal is: the stream's
 headers, one `retry: N` chunk, the connection held and then ended
 without the terminating chunk (`stream_first_render_failed` in
-`server.zig`). So is
+`server_stream_renders.zig`). So is
 a request whose stream the server ended before its first page was sent.
 N is the retry a refusal would be told at that moment
 (`Streams.retry_now`), but it is not counted as a refusal: a failing

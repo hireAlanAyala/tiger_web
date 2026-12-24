@@ -10,6 +10,7 @@ const PRNG = @import("stdx").PRNG;
 const marks = @import("framework/marks.zig");
 const App = @import("app.zig");
 const http = @import("framework/http.zig");
+const http_response = @import("framework/http_response.zig");
 const two_trips_path = sidecar_harness.two_trips_path;
 const Server = sidecar_harness.Server;
 const constants = @import("framework/constants.zig");
@@ -168,7 +169,10 @@ test "1-RT: the combined CALL carries the request's method and path" {
 /// Why `expect_answer_refused`'s answer is refused: it breaks the
 /// protocol (the failure page, `.failed`, and the sidecar's connection
 /// closed), or the server lacks room now (`.nothing_applied`).
-const Refusal = enum { violation, nothing_applied };
+/// Why an answer is refused: it breaks the protocol (the sidecar's
+/// connection is closed), the server lacks room now, or the request's
+/// own budget does not fit what the SDK allowed (the render's failure).
+const Refusal = enum { violation, nothing_applied, failed };
 
 fn expect_answer_refused(
     h: *TestHarness,
@@ -184,19 +188,20 @@ fn expect_answer_refused(
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp.expect_failure(switch (refusal) {
-        .violation => .failed,
+        .violation, .failed => .failed,
         .nothing_applied => .nothing_applied,
     });
     // Counted by why: the page says only "failed" or "nothing applied".
     try expect_failures_counted(h, failures_before, .requests, switch (refusal) {
         .violation => .violation,
         .nothing_applied => .no_room,
+        .failed => .failed,
     }, 1);
     try std.testing.expectEqual(rows_before, rows_count(h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
     // A violation closes the sidecar's connection; what the server
     // lacks for now does not.
-    try std.testing.expectEqual(refusal == .nothing_applied, h.server.sidecar_any_ready());
+    try std.testing.expectEqual(refusal != .violation, h.server.sidecar_any_ready());
 
     h.sidecar.handle_result_data = null;
     if (refusal == .violation) h.sidecar_replace_closed();
@@ -364,10 +369,10 @@ test "handle answer: a write with no SQL is refused" {
 
 /// The most bytes of page a response carries, worked out here and not
 /// taken from `App.response_body_max`, so these tests check it: the
-/// send buffer (65,536) less the full page's header reserve (384), or
+/// send buffer (65,536) less the full page's header reserve (512), or
 /// less the event stream's headers with room for a cookie (352) and
 /// one patch event's framing (48).
-const page_max_full = 65_536 - 384;
+const page_max_full = 65_536 - 512;
 const page_max_datastar = 65_536 - 352 - 48;
 
 /// A POST whose answer inserts the row of `email` and renders a page of
@@ -380,7 +385,7 @@ fn answer_with_page(email: []const u8, page_len: usize) !Answer {
     return answer;
 }
 
-test "handle answer: a page one byte over the large budget is refused with nothing applied" {
+test "handle answer: a page one byte over the SDK's limit breaks the protocol" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -388,7 +393,10 @@ test "handle answer: a page one byte over the large budget is refused with nothi
     h.connect_sidecar();
     h.connect_http();
 
-    var page_over = try answer_with_page("a", page_large_max_full + 1);
+    // Over the SDK's `page_max`: no correct sidecar sends it, whatever
+    // the form's own budget (a full page's is larger).
+    comptime assert(page_sdk_max + 1 <= page_large_max_full);
+    var page_over = try answer_with_page("a", page_sdk_max + 1);
     defer page_over.deinit();
 
     try expect_answer_refused(
@@ -397,18 +405,7 @@ test "handle answer: a page one byte over the large budget is refused with nothi
         "the page of .{s} is {d} bytes, the limit",
         .violation,
     );
-
-    // A Datastar request's page has less room: the event's framing.
-    var datastar_over = try answer_with_page("b", page_large_max_datastar + 1);
-    defer datastar_over.deinit();
-
-    h.sidecar.handle_result_data = datastar_over.data();
-    const mark = marks.check("the page of .{s} is {d} bytes, the limit");
-    h.inject_post_datastar();
-    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try mark.expect_hit();
-    try resp.expect_failure_datastar(.failed);
-    try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "b", "code"));
+    try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "a", "code"));
     try std.testing.expectEqual(pool_count, pool_free(&h));
 }
 
@@ -545,8 +542,19 @@ test "Datastar: a page of only line breaks fits by its size once encoded" {
 /// The most page a response from a large buffer (131,072) carries,
 /// worked out here as `page_max_full` is: less the header reserve, or
 /// less the event stream's headers and one patch event's framing.
-const page_large_max_full = 131_072 - 384;
+const page_large_max_full = 131_072 - 512;
 const page_large_max_datastar = 131_072 - 352 - 48;
+/// The SDK's `page_max`: the least of every form's budget, the engine's
+/// live document's (131,072 less the header reserve and the document's
+/// wrapping with its answer script, 240). Over it, a sidecar broke the
+/// protocol; within it, a page of one line fits every form.
+const page_sdk_max = 131_072 - 512 - 240;
+
+comptime {
+    assert(page_sdk_max == http_response.answer_page_max);
+    assert(page_sdk_max < page_large_max_full);
+    assert(page_sdk_max < page_large_max_datastar);
+}
 const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
 
 /// The sidecar-sim build's count (`build.zig`): small, so that a test
@@ -612,13 +620,13 @@ test "large page: a page of 100 KB is delivered byte for byte, full page and Dat
     try expect_page_delivered(&h, "d", 100_000, true);
 }
 
-/// A page at each large budget is delivered whole; one byte over is
-/// refused, its row not written.
+/// A page at the SDK's limit is delivered whole, full page and
+/// Datastar; one byte over broke the protocol, its row not written.
 fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
-    try expect_page_delivered(h, emails[0], page_large_max_full, false);
-    try expect_page_delivered(h, emails[1], page_large_max_datastar, true);
+    try expect_page_delivered(h, emails[0], page_sdk_max, false);
+    try expect_page_delivered(h, emails[1], page_sdk_max, true);
 
-    var over = try answer_with_page(emails[2], page_large_max_full + 1);
+    var over = try answer_with_page(emails[2], page_sdk_max + 1);
     defer over.deinit();
 
     try expect_answer_refused(
@@ -629,7 +637,7 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     );
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[2], "code"));
 
-    var datastar_over = try answer_with_page(emails[3], page_large_max_datastar + 1);
+    var datastar_over = try answer_with_page(emails[3], page_sdk_max + 1);
     defer datastar_over.deinit();
 
     h.sidecar.handle_result_data = datastar_over.data();
@@ -638,13 +646,16 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
     try mark.expect_hit();
+    // Over the SDK's `page_max`: the sidecar broke the protocol.
     try resp.expect_failure_datastar(.failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[3], "code"));
+    try std.testing.expect(!h.server.sidecar_any_ready());
+    h.sidecar_replace_closed();
     h.prepare_next_request();
     try std.testing.expectEqual(pool_count, pool_free(h));
 }
 
-test "large page: at each large budget delivered, one byte over refused, whole or in parts" {
+test "large page: at the SDK's limit delivered, one byte over refused, whole or in parts" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -861,8 +872,8 @@ const random_page_lens = [_]usize{
     page_max_datastar,
     page_max_full + 1,
     100_000,
-    page_large_max_datastar,
-    page_large_max_datastar + 1,
+    page_sdk_max,
+    page_sdk_max + 1,
     page_large_max_full,
     page_large_max_full + 1,
     100_000,

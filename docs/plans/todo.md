@@ -896,6 +896,46 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
 - **A session table now** (the chat). Not for the MVP: live streams
   are in the one process's memory, so a sign-out closes them directly.
 
+## The server's engine answers: structural work left (2026-12-23)
+
+Left out of the structural round on the server's answers (one admission
+of a request, one parsed request, a stream decided then carried out).
+Each is the same kind of change: a rule written once where it is now
+written twice. What each would delete is said with it.
+
+- **The streams' rules as a table in the vectors.** What ends a stream,
+  what replaces one, when a refused one is told to ask again and with
+  what wait are written in `live.zig`, again in the engine
+  (`packages/client/src`) and a third time in the stand-in server the
+  browser checks run against. One table in `packages/vectors/`, written
+  by `live.zig` under `TIGER_WEB_VECTORS_WRITE` (`framework/vectors.zig`)
+  and read by the engine's tests and the stand-in. It would delete: the
+  stand-in's own copy of the rules (`stand_in/server.js`: its `retry`
+  values, its replace and end cases) and the constants the engine's
+  tests restate.
+
+- **A dozen of the engine's browser checks against the real server.**
+  `test-client` runs the engine against the stand-in; `test-project`
+  runs the real server with no browser. The checks that are about the
+  wire (a stream opened, replaced, refused and reopened; a call's
+  notice; a build out of date; a poll over HTTP/1.0) run in
+  `test-project` against the example's server. It would delete: the
+  stand-in's answers for those cases, and with them the question of
+  whether the stand-in still answers as the server does (it has
+  drifted once: `eventSizeMax`, now asserted against the vectors).
+
+- **A stream takes its entry only when its first page is sent.** A
+  stream's request holds its place from its decision
+  (`Streams.open_decide`, `open_commit`) through its first render; a
+  render that fails gives the place back. If the entry were made when
+  the first event is written, a request that never renders would never
+  have held a place. It would delete: the place's state between the
+  decision and the first event (`pending` and its end-before-first-event
+  cases in `live.zig` and `server_stream_renders.zig`), the answer
+  fuzzer's `replaced_early` and `stream_ended` request fields, and the
+  per-visitor count of streams still opening
+  (`live_streams_per_visitor_open_max`).
+
 ## Found while fixing the example's bugs (2026-12-11)
 
 The review of the example's handlers found bugs of the shop's own, now

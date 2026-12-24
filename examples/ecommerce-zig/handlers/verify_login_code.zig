@@ -43,6 +43,8 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     const email = t.parse.json_string_field(body, "email") orelse return null;
     const code = t.parse.json_string_field(body, "code") orelse return null;
     if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
+    // The message holds `email_max` bytes: a longer one is no request.
+    if (email.len > message.email_max) return null;
     if (code.len != message.code_length) return null;
     for (code) |c| {
         if (c < '0' or c > '9') return null;
@@ -74,4 +76,18 @@ pub fn handle(ctx: Context, db: anytype) t.HandleResult {
 pub fn render(ctx: Context) []const u8 {
     _ = ctx;
     return "<script>window.location.href='/'</script>";
+}
+
+test "verify_login_code route: an email over email_max is no request" {
+    // As `request_login_code`: 129 bytes were copied into 128.
+    const code = "\",\"code\":\"" ++ "1" ** message.code_length ++ "\"}";
+    const long = "{\"email\":\"" ++ "a" ** (message.email_max - 1) ++ "@x" ++ code;
+    try std.testing.expect(route(.{}, long) == null);
+    const longest = "{\"email\":\"" ++ "a" ** (message.email_max - 2) ++ "@x" ++ code;
+    const msg = route(.{}, longest).?;
+    try std.testing.expectEqual(
+        @as(usize, message.email_max),
+        msg.body_as(message.LoginVerification).email_len,
+    );
+    try std.testing.expect(route(.{}, "{\"email\":\"" ++ "a" ** 300 ++ "@x" ++ code) == null);
 }

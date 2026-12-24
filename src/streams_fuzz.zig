@@ -69,6 +69,7 @@
 //! (`server_streams.zig`, `live.zig`) as a browser sees it.
 
 const std = @import("std");
+const test_paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -573,7 +574,7 @@ const Env = struct {
     answer: []u8,
     stats: Stats,
 
-    dir_buf: [128]u8,
+    dir_buf: [test_paths.path_max]u8,
     dir_len: usize,
     db_path_buf: [160]u8,
     wal_path_buf: [160]u8,
@@ -752,10 +753,7 @@ fn watcher_init(env: *Env, watcher: *Watcher, index: u8) void {
 }
 
 fn server_init(env: *Env, seed: u64) !void {
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_streams_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = test_paths.temporary_seeded(&env.dir_buf, "streams_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);
