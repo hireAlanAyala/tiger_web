@@ -203,18 +203,11 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !void {
         .renders = &.{},
         .development = true,
     });
-    // The generator's word on the client's syntax, against the build's:
-    // a file alone that holds no handler attribute is not the client's,
-    // whatever its strings look like; a page in one literal with a
-    // handler in a tag is.
-    if (alone and generator.handlers == 0 and output.active) {
-        std.debug.print("no client syntax written, and the build found some:\n{s}\n", .{
-            file.content,
-        });
-        @panic("client_markup fuzz: a project switched on by what is not the client's syntax");
-    }
+    // A page in one literal with a handler in a tag is never passed
+    // over in silence: the handler is compiled, or the build refuses
+    // something, in a project of this one file too.
     if (alone and generator.handlers_in_tags > 0 and file.literals == 1) {
-        if (!output.active) {
+        if (output.pieces.len == 0 and list.errors_total == 0) {
             std.debug.print("a handler in a tag, and the build found none:\n{s}\n", .{
                 file.content,
             });
@@ -232,12 +225,10 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !void {
             @panic("client_markup fuzz: a refusal at a string that is not markup");
         }
     }
-    if (!output.active) {
-        // A project that writes none of the client's syntax is built as
-        // it was: nothing refused, nothing rewritten.
+    if (list.errors_total == 0 and output.pieces.len == 0) {
+        // Nothing compiled and nothing refused: nothing rewritten.
         stats.inactive += 1;
         if (file.decoys_total > 0) stats.inactive_decoys += 1;
-        assert(list.errors_total == 0);
         for (files, output.copies) |source, copy| assert(std.mem.eql(u8, source.content, copy));
         return;
     }
@@ -607,7 +598,7 @@ fn file_write(
     const holes = generator.holes.items;
     var out: std.ArrayListUnmanaged(u8) = .{};
     const offsets = try arena.alloc(u32, holes.len);
-    try out.appendSlice(arena, "import { esc } from \"../sdk.ts\";\n");
+    try out.appendSlice(arena, "import { esc } from \"tigerweb-node\";\n");
     if (!alone) {
         try out.appendSlice(arena, "export const signals = " ++
             "`<script type=\"kissly\">sig n = 0;</script>`;\n");

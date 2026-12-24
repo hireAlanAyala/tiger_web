@@ -515,8 +515,18 @@ In the build's format (`build_diagnostic.zig`).
     the `<`), a `sig` whose number is not finite (`1e999`), a `return`
     outside a function, a type that is not exactly `kissly`.
 18. **`return false` in a handler that awaits** (above).
-19. **An import that leaves the project's directory** from a handler
-    file: the copy that runs cannot follow it.
+19. **An import the build cannot follow to a file it reads.** The
+    build reads the handler files and every file they import by a
+    relative path, and the copy that runs holds those files and no
+    other code. Refused at the specifier: a path outside the project,
+    into `node_modules/` or `tigerweb/`; one that finds no file; a file
+    that is not TypeScript or JavaScript (`.tsx`, `.jsx`, `.json`); an
+    alias (`#name`, an absolute path, a URL); an `import()` or
+    `require()` of anything but one plain string; and `paths` or
+    `baseUrl` in `tsconfig.json`. A package's name is the one import
+    not followed. A handler file no render imports (a worker's, and
+    the mail template it imports) is read for its imports and never as
+    a page.
 20. **Code a browser refuses.** The client file is parsed by node as
     a module on every build, and a refusal is reported at its piece in
     the parser's words. A build that cannot run node stops and says

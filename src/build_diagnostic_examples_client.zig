@@ -12,12 +12,19 @@ const Kind = diagnostic.Kind;
 
 const ts = "src/notes.ts";
 
-/// What a client example's file is built beside when it holds no piece
-/// of its own: a page that writes the client, so that the project does.
+/// A second page of the examples' project, and of the tests' that want
+/// a project of more than the file they look at.
 pub const beside: diagnostic.File = .{
     .path = "src/page.ts",
     .content = "export const shown = `<script type=\"kissly\">sig shown = 1;</script>" ++
         "<p>{{shown}}</p>`;\n",
+};
+
+/// A file the examples' project holds that is no TypeScript: what
+/// `client_import_no_grammar`'s example imports.
+pub const chart: diagnostic.File = .{
+    .path = "src/chart.tsx",
+    .content = "export const chart = <svg></svg>;\n",
 };
 
 /// The operations the examples' pages may call.
@@ -68,6 +75,38 @@ pub fn example_place(kind: Kind) ?Example {
             .path = ts,
             .source = "import { layout } from \"../../shared/layout.ts\";\n",
             .at = "\"../../shared",
+            .name = "outside the project",
+        },
+        .client_import_alias => .{
+            .path = ts,
+            .source = "import { layout } from \"#lib/layout\";\n",
+            .at = "\"#lib",
+            .name = "a `#` import",
+        },
+        .client_import_not_found => .{
+            .path = ts,
+            .source = "import { layout } from \"./layuot.ts\";\n",
+            .at = "\"./layuot",
+            .name = "src/layuot.ts",
+        },
+        .client_import_no_grammar => .{
+            .path = ts,
+            .source = "import { chart } from \"./chart.tsx\";\n",
+            .at = "\"./chart",
+            .name = "src/chart.tsx",
+        },
+        .client_import_not_literal => .{
+            .path = ts,
+            .source = "export async function report(name: string) {\n" ++
+                "  return await import(\"./reports/\" + name + \".ts\");\n}\n",
+            .at = "(\"./reports/",
+        },
+        .client_tsconfig_paths => .{
+            .path = "tsconfig.json",
+            .source = "{\n  \"compilerOptions\": {\n" ++
+                "    \"paths\": { \"@lib/*\": [\"./src/lib/*\"] }\n  }\n}\n",
+            .at = "\"paths\"",
+            .name = "paths",
         },
         .client_literal_starts_in_tag => .{
             .path = ts,
@@ -176,7 +215,8 @@ pub fn example_place(kind: Kind) ?Example {
         },
         .client_inline_script => .{
             .path = ts,
-            .source = page("<script>start()</script>"),
+            .source = page("<button onclick=\"start()\">Start</button>" ++
+                "<script>function start() {}</script>"),
             .at = "<script>",
         },
         .client_sig_in_plain_script => .{
@@ -504,14 +544,15 @@ pub fn example_code(kind: Kind) ?Example {
         },
         .client_same_text_two_ways => .{
             .path = "src/orders.ts",
-            .source = page("<p>{{label}}</p>"),
-            .at = "{{label}}",
+            .source = page("<script type=\"kissly\">sig count = 0;</script>" ++
+                "<p>{{label + count}}</p>"),
+            .at = "{{label",
             .name = "label",
             .related = .{
                 .path = ts,
-                .source = page("<script type=\"kissly\">sig label = \"Notes\";</script>" ++
-                    "<p>{{label}}</p>"),
-                .at = "{{label}}",
+                .source = page("<script type=\"kissly\">sig label = \"Notes\"; " ++
+                    "sig count = 0;</script><p>{{label + count}}</p>"),
+                .at = "{{label",
             },
         },
         .client_signal_sent_by_read => .{

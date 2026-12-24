@@ -1228,6 +1228,7 @@ fn build_unit_tests(
         "src/annotation_client.zig",
         "src/tree_sitter.zig",
         "src/client_literals.zig",
+        "src/client_closure.zig",
         "src/client_markup.zig",
         "src/client_js.zig",
         "src/client_build.zig",
@@ -1513,6 +1514,7 @@ fn build_adapter_tests(
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",
         "packages/ts/test/fingerprint_test.ts",
+        "packages/ts/test/import_resolution_test.ts",
         "packages/ts/test/binding_test.ts",
     }) |test_file| {
         const cmd = b.addSystemCommand(&.{ "npx", "--no", "--", "tsx", test_file });

@@ -722,6 +722,11 @@ pub const Kind = enum(u8) {
     client_script_markup_open,
     client_script_comment_open,
     client_import_leaves_project,
+    client_import_alias,
+    client_import_not_found,
+    client_import_no_grammar,
+    client_import_not_literal,
+    client_tsconfig_paths,
     // A handler attribute and a `{{ }}`.
     client_attribute_duplicate,
     client_handler_unquoted,

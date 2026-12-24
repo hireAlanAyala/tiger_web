@@ -76,19 +76,18 @@ fn built(source: []const u8) !*TestBuild {
     return error.TestRefused;
 }
 
-/// A project whose one file is `source` is not the client's: nothing
-/// refused, nothing rewritten.
+/// A project whose one file is `source`: nothing refused, nothing
+/// compiled, nothing rewritten.
 fn left_alone(source: []const u8) !void {
     const result = try build_alone(source);
     defer build_done(result);
 
-    if (result.output.active or result.list.errors_total > 0) {
+    if (result.output.pieces.len > 0 or result.list.errors_total > 0) {
         std.debug.print("not left alone:\n{s}\nthe build said:\n", .{source});
         errors_print(result);
         return error.TestNotLeftAlone;
     }
     try testing.expectEqualStrings(source, result.output.copies[0]);
-    try testing.expectEqual(@as(usize, 0), result.output.table.len);
 }
 
 fn page(comptime markup: []const u8) []const u8 {
@@ -130,7 +129,6 @@ test "review 1: code tree-sitter reads and a browser refuses is refused at its p
         const result = try build_alone(source);
         defer build_done(result);
 
-        try testing.expect(result.output.active);
         const at: u32 = @intCast(std.mem.indexOf(u8, source, code).?);
         var found_at = false;
         for (result.list.errors_slice()) |found| {
@@ -210,9 +208,40 @@ test "review 2: a string of attributes glued into a tag is refused where it is g
 const mail = "export function body(first_name) {\n" ++
     "  return \"<p>Hello {{first_name}}</p><a href=\\\"{{unsubscribe_url}}\\\">x</a>\";\n}\n";
 
-test "review 3: braces alone do not make a project the client's" {
-    try left_alone(mail);
-    try left_alone("export const docs = `<code>{{ value }}</code>`;\n");
+test "review 3: braces in a file no render reaches are another program's, and left alone" {
+    // A worker's file (it holds no render) and the template it imports:
+    // read for their imports, never as pages. The same two files in a
+    // project with a page that writes the client.
+    const worker = "import { body } from \"./mail.ts\";\nexport function handle() {}\n";
+    const files = [_]diagnostic.File{
+        .{ .path = "src/send.ts", .content = worker },
+        .{ .path = "src/mail.ts", .content = mail },
+        examples_client.beside,
+    };
+    const result = try client_build.test_build_roots(&files, &.{
+        .{ .file = 0, .page = false },
+        .{ .file = 2, .page = true },
+    }, &operations, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    // The page's script and its one text: the mail's braces are not
+    // in the table.
+    try testing.expectEqual(@as(usize, 2), result.output.pieces.len);
+    try testing.expectEqual(@as(usize, 1), result.output.copies.len);
+
+    // The moment a render's file imports the template it is a page's.
+    const imported = try client_build.test_build_roots(&.{
+        .{ .path = "src/page.ts", .content = "import { body } from \"./mail.ts\";\n" },
+        .{ .path = "src/mail.ts", .content = mail },
+    }, &.{.{ .file = 0, .page = true }}, &operations, &.{});
+    defer build_done(imported);
+
+    try testing.expectEqual(@as(u32, 2), imported.list.errors_total);
+    for (imported.list.errors_slice()) |found| {
+        try testing.expectEqual(Kind.client_binding_reads_no_signal, found.kind);
+        try testing.expectEqual(@as(u16, 1), found.file);
+    }
 }
 
 test "review 3: a `{{ }}` that reads no signal of the project is refused, not erased" {
@@ -574,6 +603,7 @@ test "review 8: an import that leaves the project's directory is refused" {
         const result = try client_build.test_build(&.{
             .{ .path = case.path, .content = case.source },
             examples_client.beside,
+            .{ .path = "lib/x.ts", .content = "export const x = 1;\n" },
         }, &operations);
         defer build_done(result);
 

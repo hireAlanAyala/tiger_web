@@ -16,8 +16,8 @@ zig/
 # freshness in CI.
 examples/*/tigerweb/bin/
 examples/*/tigerweb/dev/
-# The copy of a project's handlers with its pages rewritten, which runs
-# when the project writes the client's syntax (src/annotation_client.zig).
+# The copy of a project's handlers and of what they import, with its
+# pages rewritten: what runs (src/annotation_client.zig).
 examples/*/tigerweb/run/
 examples/*/tigerweb/project.generated.js
 # generated/ is committed — scanner outputs are checked for freshness in CI.

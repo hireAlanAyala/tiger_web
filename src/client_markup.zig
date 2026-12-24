@@ -118,23 +118,18 @@ pub const Pieces = struct {
     handlers: std.ArrayListUnmanaged(Handler) = .{},
     bindings: std.ArrayListUnmanaged(Binding) = .{},
     heads: std.ArrayListUnmanaged(Head) = .{},
-    /// The file writes the client's syntax: a signals script or a
-    /// handler attribute with a value, in a literal that is markup. A
-    /// project none of whose files does (and none of whose renders
-    /// calls `js`) is built as it was before the client existed: no
-    /// refusal of this pass and no rewrite (`client_build.zig`). A `{{`
-    /// is not enough: with no signals script it reads nothing, and it is
-    /// more often another program's (a mail merge, a template shown as
-    /// text). Nor is `on<letters>=` in a string that holds no tag
-    /// (`"UPDATE presence SET online='1'"`, `"once='daily'"`): an
-    /// attribute lives in a tag, and a string glued into one is refused
-    /// where it is glued (the literal that ends in the tag, the hole
-    /// between its attributes).
-    syntax: bool = false,
+    /// Each inline script a browser would run (`<script>go()</script>`),
+    /// by its tag's span. Refused by the build in a project whose table
+    /// holds a piece (`client_inline_script`): its pages load the
+    /// engine and are sent with a policy that runs no inline script. A
+    /// project with no piece loads no engine, and its scripts run as
+    /// written. That is one fact the build has (did anything compile),
+    /// and nothing of this pass depends on it: every other refusal is
+    /// made for every project.
+    inline_scripts: std.ArrayListUnmanaged(Span) = .{},
 };
 
-/// A refusal, as the pass makes it: it is added to the build's list
-/// only when the project writes the client's syntax.
+/// A refusal, as the pass makes it: the build adds each to its list.
 pub const Refusal = struct { kind: Kind, span: Span, name: []const u8 = "" };
 
 pub const Pass = struct {
@@ -301,7 +296,6 @@ fn pieces_find(pass: *Pass, index: u32) Pass.Error!void {
     const markup = start != null or real;
     if (!markup) return text_lt_check(pass, literal, &tokens);
     pass.pieces.tokens[index] = tokens;
-    syntax_seen(pass, literal, &tokens);
     // A tagged template: the tag function may do anything with its
     // parts, so its server values are held to every rule of place a
     // plain template's are, and its pieces are not read.
@@ -401,19 +395,6 @@ fn holes_of(arena: std.mem.Allocator, literal: *const Literal) ![]html.Hole {
     const holes = try arena.alloc(html.Hole, literal.holes.len);
     for (literal.holes, holes) |hole, *out| out.* = .{ .start = hole.start, .end = hole.end };
     return holes;
-}
-
-/// Whether the literal writes the client's syntax: a signals script
-/// or a handler attribute with a value (`Pieces.syntax`).
-fn syntax_seen(pass: *Pass, literal: *const Literal, tokens: *const html.Tokens) void {
-    for (tokens.attributes) |attribute| {
-        if (handler_name(attribute.name) and
-            attribute.value_start != none) pass.pieces.syntax = true;
-    }
-    for (tokens.tags) |*tag| {
-        if (tag.closing) continue;
-        if (signals_script(literal, tokens, tag)) pass.pieces.syntax = true;
-    }
 }
 
 /// Where a literal begins and ends, when nothing around it in the
@@ -1058,7 +1039,7 @@ fn script_check(
         if (sig_found(literal.text[content.start..end])) {
             return pass.refuse(.client_sig_in_plain_script, tag_span(literal, tag), "");
         }
-        return pass.refuse(.client_inline_script, tag_span(literal, tag), "");
+        try pass.pieces.inline_scripts.append(pass.arena, tag_span(literal, tag));
     }
     return false;
 }
@@ -1144,7 +1125,8 @@ test "client_markup: the script types a browser runs" {
     };
     for (refused) |source| {
         const pass = try test_pass(arena.allocator(), source);
-        try testing.expectEqual(Kind.client_inline_script, pass.refusals.items[0].kind);
+        try testing.expectEqual(@as(usize, 0), pass.refusals.items.len);
+        try testing.expectEqual(@as(usize, 1), pass.pieces.inline_scripts.items.len);
     }
     const allowed = [_][]const u8{
         "const a = `<p></p><script type=\"application/json\">{}</script>`;",
@@ -1154,6 +1136,7 @@ test "client_markup: the script types a browser runs" {
     for (allowed) |source| {
         const pass = try test_pass(arena.allocator(), source);
         try testing.expectEqual(@as(usize, 0), pass.refusals.items.len);
+        try testing.expectEqual(@as(usize, 0), pass.pieces.inline_scripts.items.len);
     }
 }
 
@@ -1470,7 +1453,6 @@ test "client_markup: the pieces of a page" {
         \\<textarea>{{n}}</textarea></body></html>`;
     );
     try testing.expectEqual(@as(usize, 0), pass.refusals.items.len);
-    try testing.expect(pass.pieces.syntax);
     try testing.expectEqual(@as(usize, 1), pass.pieces.scripts.items.len);
     try testing.expectEqual(@as(usize, 1), pass.pieces.handlers.items.len);
     try testing.expectEqual(@as(usize, 3), pass.pieces.bindings.items.len);
@@ -1480,16 +1462,15 @@ test "client_markup: the pieces of a page" {
     try testing.expectEqual(@as(usize, 1), pass.pieces.heads.items.len);
 }
 
-test "client_markup: a page with none of the pieces writes no syntax" {
+test "client_markup: an inline script is no refusal of the pass, and is told to the build" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
     const pass = try test_pass(arena.allocator(),
         \\const page = `<div data-on-click="@post('/x')">${esc(name)}</div><script>go()</script>`;
     );
-    try testing.expect(!pass.pieces.syntax);
-    // Refused, and dropped by the build for a project without the syntax.
-    try testing.expectEqual(Kind.client_inline_script, pass.refusals.items[0].kind);
+    try testing.expectEqual(@as(usize, 0), pass.refusals.items.len);
+    try testing.expectEqual(@as(usize, 1), pass.pieces.inline_scripts.items.len);
 }
 
 test "client_markup: a string with no tag is no markup, and holes out of place" {
@@ -1507,16 +1488,8 @@ test "client_markup: a string with no tag is no markup, and holes out of place" 
     };
     for (plain) |source| {
         const pass = try test_pass(arena.allocator(), source);
-        try testing.expect(!pass.pieces.syntax);
         try testing.expectEqual(@as(usize, 0), pass.refusals.items.len);
     }
-    // Braces alone do not make a project the client's.
-    const merge = try test_pass(
-        arena.allocator(),
-        "const mail = `<p>Hello {{first_name}}</p><a href=\"{{unsubscribe_url}}\">x</a>`;",
-    );
-    try testing.expect(!merge.pieces.syntax);
-
     const unquoted = try test_pass(arena.allocator(), "const a = `<p title=${t}>x</p>`;");
     try testing.expectEqual(Kind.client_hole_unquoted, unquoted.refusals.items[0].kind);
 

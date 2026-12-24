@@ -1,0 +1,411 @@
+{
+ "loader": "tsx 4.21.0",
+ "files": [
+  "src/a.ts",
+  "src/b.js",
+  "src/c.mts",
+  "src/d.mjs",
+  "src/e.cts",
+  "src/f.cjs",
+  "src/g.tsx",
+  "src/dir/index.ts",
+  "src/both.ts",
+  "src/both.js",
+  "src/both/index.ts",
+  "src/h.ts",
+  "src/h.mts",
+  "src/d2/index.js",
+  "src/k.json",
+  "src/p.ts",
+  "src/p.tsx",
+  "src/q.tsx",
+  "src/q.js",
+  "src/r.js",
+  "src/r.jsx",
+  "src/r2.js",
+  "src/r2/index.ts",
+  "src/s.jsx",
+  "src/m/index.tsx",
+  "src/m/index.js",
+  "src/n/index.mts",
+  "src/t.ts",
+  "src/t.js",
+  "src/t.jsx",
+  "src/t.tsx",
+  "src/u.mts",
+  "src/u.mjs",
+  "src/v.d.ts",
+  "src/w/index.jsx",
+  "src/w/index.js",
+  "src/x.json.ts",
+  "lib/y.ts",
+  "lib/z/index.js",
+  "src/importer.ts"
+ ],
+ "cases": [
+  {
+   "specifier": "./a.ts",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": "./a.js",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": "./a",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": "./a.mjs",
+   "loads": null
+  },
+  {
+   "specifier": "./a.cjs",
+   "loads": null
+  },
+  {
+   "specifier": "./a.jsx",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": "./a.mts",
+   "loads": null
+  },
+  {
+   "specifier": "./b.js",
+   "loads": "src/b.js"
+  },
+  {
+   "specifier": "./b.ts",
+   "loads": null
+  },
+  {
+   "specifier": "./b",
+   "loads": "src/b.js"
+  },
+  {
+   "specifier": "./b.jsx",
+   "loads": "src/b.js"
+  },
+  {
+   "specifier": "./c.mts",
+   "loads": "src/c.mts"
+  },
+  {
+   "specifier": "./c.mjs",
+   "loads": "src/c.mts"
+  },
+  {
+   "specifier": "./c",
+   "loads": null
+  },
+  {
+   "specifier": "./c.js",
+   "loads": null
+  },
+  {
+   "specifier": "./c.ts",
+   "loads": null
+  },
+  {
+   "specifier": "./d.mjs",
+   "loads": "src/d.mjs"
+  },
+  {
+   "specifier": "./d",
+   "loads": null
+  },
+  {
+   "specifier": "./d.mts",
+   "loads": null
+  },
+  {
+   "specifier": "./d.js",
+   "loads": null
+  },
+  {
+   "specifier": "./e.cts",
+   "loads": "src/e.cts"
+  },
+  {
+   "specifier": "./e.cjs",
+   "loads": "src/e.cts"
+  },
+  {
+   "specifier": "./e",
+   "loads": null
+  },
+  {
+   "specifier": "./f.cjs",
+   "loads": "src/f.cjs"
+  },
+  {
+   "specifier": "./f",
+   "loads": null
+  },
+  {
+   "specifier": "./f.cts",
+   "loads": null
+  },
+  {
+   "specifier": "./g.tsx",
+   "loads": "src/g.tsx"
+  },
+  {
+   "specifier": "./g.jsx",
+   "loads": "src/g.tsx"
+  },
+  {
+   "specifier": "./g",
+   "loads": "src/g.tsx"
+  },
+  {
+   "specifier": "./g.js",
+   "loads": "src/g.tsx"
+  },
+  {
+   "specifier": "./g.ts",
+   "loads": null
+  },
+  {
+   "specifier": "./dir",
+   "loads": "src/dir/index.ts"
+  },
+  {
+   "specifier": "./dir/",
+   "loads": "src/dir/index.ts"
+  },
+  {
+   "specifier": "./dir/index",
+   "loads": "src/dir/index.ts"
+  },
+  {
+   "specifier": "./dir/index.js",
+   "loads": "src/dir/index.ts"
+  },
+  {
+   "specifier": "./dir/index.ts",
+   "loads": "src/dir/index.ts"
+  },
+  {
+   "specifier": "./both",
+   "loads": "src/both.ts"
+  },
+  {
+   "specifier": "./both.js",
+   "loads": "src/both.ts"
+  },
+  {
+   "specifier": "./both.ts",
+   "loads": "src/both.ts"
+  },
+  {
+   "specifier": "./both/",
+   "loads": "src/both/index.ts"
+  },
+  {
+   "specifier": "./both/index.js",
+   "loads": "src/both/index.ts"
+  },
+  {
+   "specifier": "./h",
+   "loads": "src/h.ts"
+  },
+  {
+   "specifier": "./h.js",
+   "loads": "src/h.ts"
+  },
+  {
+   "specifier": "./h.mjs",
+   "loads": "src/h.mts"
+  },
+  {
+   "specifier": "./h.mts",
+   "loads": "src/h.mts"
+  },
+  {
+   "specifier": "./d2",
+   "loads": "src/d2/index.js"
+  },
+  {
+   "specifier": "./d2/",
+   "loads": "src/d2/index.js"
+  },
+  {
+   "specifier": "./k.json",
+   "loads": "src/k.json"
+  },
+  {
+   "specifier": "./k",
+   "loads": "src/k.json"
+  },
+  {
+   "specifier": "./p",
+   "loads": "src/p.ts"
+  },
+  {
+   "specifier": "./p.js",
+   "loads": "src/p.ts"
+  },
+  {
+   "specifier": "./p.jsx",
+   "loads": "src/p.tsx"
+  },
+  {
+   "specifier": "./q",
+   "loads": "src/q.tsx"
+  },
+  {
+   "specifier": "./q.js",
+   "loads": "src/q.tsx"
+  },
+  {
+   "specifier": "./q.jsx",
+   "loads": "src/q.tsx"
+  },
+  {
+   "specifier": "./r",
+   "loads": "src/r.jsx"
+  },
+  {
+   "specifier": "./r.js",
+   "loads": "src/r.js"
+  },
+  {
+   "specifier": "./r.jsx",
+   "loads": "src/r.jsx"
+  },
+  {
+   "specifier": "./r2",
+   "loads": "src/r2.js"
+  },
+  {
+   "specifier": "./r2.js",
+   "loads": "src/r2.js"
+  },
+  {
+   "specifier": "./r2/",
+   "loads": "src/r2/index.ts"
+  },
+  {
+   "specifier": "./s",
+   "loads": "src/s.jsx"
+  },
+  {
+   "specifier": "./s.js",
+   "loads": "src/s.jsx"
+  },
+  {
+   "specifier": "./s.jsx",
+   "loads": "src/s.jsx"
+  },
+  {
+   "specifier": "./m",
+   "loads": "src/m/index.tsx"
+  },
+  {
+   "specifier": "./m/",
+   "loads": "src/m/index.tsx"
+  },
+  {
+   "specifier": "./n",
+   "loads": null
+  },
+  {
+   "specifier": "./n/index.mjs",
+   "loads": "src/n/index.mts"
+  },
+  {
+   "specifier": "./t",
+   "loads": "src/t.ts"
+  },
+  {
+   "specifier": "./t.js",
+   "loads": "src/t.ts"
+  },
+  {
+   "specifier": "./t.jsx",
+   "loads": "src/t.tsx"
+  },
+  {
+   "specifier": "./u.mjs",
+   "loads": "src/u.mts"
+  },
+  {
+   "specifier": "./u.mts",
+   "loads": "src/u.mts"
+  },
+  {
+   "specifier": "./u",
+   "loads": null
+  },
+  {
+   "specifier": "./v",
+   "loads": null
+  },
+  {
+   "specifier": "./v.d",
+   "loads": "src/v.d.ts"
+  },
+  {
+   "specifier": "./v.js",
+   "loads": null
+  },
+  {
+   "specifier": "./v.d.ts",
+   "loads": "src/v.d.ts"
+  },
+  {
+   "specifier": "./w",
+   "loads": "src/w/index.jsx"
+  },
+  {
+   "specifier": "./x.json",
+   "loads": "src/x.json.ts"
+  },
+  {
+   "specifier": "./missing",
+   "loads": null
+  },
+  {
+   "specifier": "./missing.js",
+   "loads": null
+  },
+  {
+   "specifier": "./A.ts",
+   "loads": null
+  },
+  {
+   "specifier": "../lib/y",
+   "loads": "lib/y.ts"
+  },
+  {
+   "specifier": "../lib/y.js",
+   "loads": "lib/y.ts"
+  },
+  {
+   "specifier": "../lib/z",
+   "loads": "lib/z/index.js"
+  },
+  {
+   "specifier": "../lib/z/",
+   "loads": "lib/z/index.js"
+  },
+  {
+   "specifier": "../lib",
+   "loads": null
+  },
+  {
+   "specifier": "./dir/../a.ts",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": ".//a.ts",
+   "loads": "src/a.ts"
+  },
+  {
+   "specifier": "./a.ts/",
+   "loads": null
+  }
+ ]
+}

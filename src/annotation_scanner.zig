@@ -2433,7 +2433,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             allocator,
             &diagnostics,
             annotations.items,
-            files.items,
+            &files,
             scan_dir,
             client_options,
         ) catch |err| switch (err) {
@@ -2509,17 +2509,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         var run_dir: ?[]const u8 = null;
         if (client) |result| {
             const client_options = opts.client.?;
-            annotation_client.write(
+            try annotation_client.write(
                 allocator,
                 scan_dir,
                 files.items,
                 result,
                 client_options,
-            ) catch |err| switch (err) {
-                error.ScanDirectoryRefused => std.process.exit(1),
-                else => return err,
-            };
-            if (result.output.active) run_dir = client_options.run_dir;
+            );
+            if (result.scan_path != null) run_dir = client_options.run_dir;
         }
         try generated_write(
             allocator,

@@ -2529,13 +2529,13 @@ an inline <script> the page's policy refuses.
 
 ```
 error[client_inline_script]: an inline <script> the page's policy refuses
- --> src/notes.ts:2:11
+ --> src/notes.ts:2:51
   |
 1 | export function render() {
-2 |   return `<script>start()</script>`;
-  |           ^^^^^^^^ runs nowhere
+2 |   return `<button onclick="start()">Start</button><script>function start() {}</script>`;
+  |                                                   ^^^^^^^^ runs nowhere
   |
-  = why: every page with the client is sent with a strict content security policy (no inline script): the browser will not run this and logs an error at every load
+  = why: this project writes the client's syntax (a handler, a `{{ }}`, a signals script or `js`), so its pages load the engine and are sent with a strict content security policy (no inline script): the browser will not run this and logs an error at every load
   = help: move it to a file of `assets/` and load it with `<script src="/assets/...">`, or write it as a signals script, `<script type="kissly">`
 ```
 
@@ -2653,17 +2653,94 @@ error[client_script_comment_open]: `<!--` inside a script
 
 ## `client_import_leaves_project`
 
-an import that leaves the project's directory.
+an import of a file that is not the project's own.
 
 ```
-error[client_import_leaves_project]: an import that leaves the project's directory
+error[client_import_leaves_project]: an import of a file that is not the project's own
  --> src/notes.ts:1:24
   |
 1 | import { layout } from "../../shared/layout.ts";
   |                        ^^^^^^^^^^^^^ outside the project
   |
-  = why: the handlers that run are a copy under `tigerweb/run/`, where the project's own files are found by the same relative path; a file outside the project's directory is not, and the import would fail when the server starts
+  = why: the build reads every file the handlers import, and the handlers that run are a copy under `tigerweb/run/` of exactly the files it read; a file outside the project's directory, in `node_modules/` or in `tigerweb/` is not one of them, and the import would fail when the server starts
   = help: import it by a package's name (`node_modules` is found from the copy), or keep the file inside the project's directory
+```
+
+## `client_import_alias`
+
+an import the build cannot follow.
+
+```
+error[client_import_alias]: an import the build cannot follow
+ --> src/notes.ts:1:24
+  |
+1 | import { layout } from "#lib/layout";
+  |                        ^^^^^ a `#` import
+  |
+  = why: the build follows each import to the file and reads it, so that every page's code is code it checked; this name is resolved from configuration (a `package.json`'s `imports`, a URL, the file system's root), which the build does not read
+  = help: import the project's own file by its relative path (`./lib/layout.ts`), and a package by its name
+```
+
+## `client_import_not_found`
+
+an import of a file that is not there.
+
+```
+error[client_import_not_found]: an import of a file that is not there
+ --> src/notes.ts:1:24
+  |
+1 | import { layout } from "./layuot.ts";
+  |                        ^^^^^^^^^ no file for `src/layuot.ts`
+  |
+  = why: the build tried the names the loader tries (the path as written, `x.ts` for `x.js`, `.ts` and `.js` added to a path without one, a directory's `index`) and none is a file
+  = help: check the path against the file's name; an import is relative to the file it is written in
+```
+
+## `client_import_no_grammar`
+
+an import of a file the build does not read.
+
+```
+error[client_import_no_grammar]: an import of a file the build does not read
+ --> src/notes.ts:1:23
+  |
+1 | import { chart } from "./chart.tsx";
+  |                       ^^^^^^^^ `src/chart.tsx`
+  |
+  = why: the build reads TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`) and copies what it read to where the handlers run; a `.tsx`, a `.jsx`, a `.json` or any other file it does not read, and code or text from it would reach a page unchecked
+  = help: write the file as `.ts` (markup is written in template literals, not JSX); data goes in a `.ts` file as `export const`, or is read from the database
+```
+
+## `client_import_not_literal`
+
+an `import()` or `require()` of a path worked out when the code runs.
+
+```
+error[client_import_not_literal]: an `import()` or `require()` of a path worked out when the code runs
+ --> src/notes.ts:2:22
+  |
+1 | export async function report(name: string) {
+2 |   return await import("./reports/" + name + ".ts");
+  |                      ^^^^^^^^^^^^ not one plain string
+  |
+  = why: the build follows each import to the file and reads it; a path made when the code runs can name a file the build never read
+  = help: write the path as one string (`await import("./report.ts")`); to choose between files, write one `import()` for each and choose between those
+```
+
+## `client_tsconfig_paths`
+
+`paths` or `baseUrl` in a `tsconfig.json`.
+
+```
+error[client_tsconfig_paths]: `paths` or `baseUrl` in a `tsconfig.json`
+ --> tsconfig.json:3:5
+  |
+2 |   "compilerOptions": {
+3 |     "paths": { "@lib/*": ["./src/lib/*"] }
+  |     ^^^^^^^ `paths` gives imports other meanings
+  |
+  = why: with it the loader finds a project file under a name that reads as a package's (`@lib/layout`), and the build, which follows relative paths only, would never read that file
+  = help: delete `paths` and import the project's files by their relative paths
 ```
 
 ## `client_attribute_duplicate`
@@ -2996,7 +3073,7 @@ error[client_binding_reads_no_signal]: a `{{ }}` that reads no signal
   |                    ^^^^^^^^^^^^^^ no `sig` or script's function is read here
   |
   = why: a `{{ }}` is worked out again when a signal it reads changes, and the build replaces it with a marker for the engine: one that reads no signal and no function of a signals script never changes, and braces meant for another program (a mail merge, a template shown as text) would be erased
-  = help: declare the signal (`sig name = ...;` in a `<script type="kissly">`). For braces a browser is to show as text, write `&#123;&#123;` and `&#125;&#125;`. Braces another program must find as they are (a mail's merge tag) cannot be written that way: keep them in a string of their own with no tag in it, which the build leaves as it is, and join it to the markup (`${merge}` where `const merge = "{{first_name}}"`)
+  = help: declare the signal in this file (`sig name = ...;` in a `<script type="kissly">`). A page that is not for a browser (a mail a worker sends) belongs in a file no render imports, which the build does not read as a page. For braces a browser is to show as text, write `&#123;&#123;` and `&#125;&#125;`. Braces another program must find as they are (a mail's merge tag) cannot be written that way: keep them in a string of their own with no tag in it, which the build leaves as it is, and join it to the markup (`${merge}` where `const merge = "{{first_name}}"`)
 ```
 
 ## `client_binding_text_moved`
@@ -3484,16 +3561,16 @@ the same text compiled two ways.
 
 ```
 error[client_same_text_two_ways]: the same text compiled two ways
- --> src/orders.ts:2:14
+ --> src/orders.ts:2:59
   |
 1 | export function render() {
-2 |   return `<p>{{label}}</p>`;
-  |              ^^^^^^^^^ `label` is another kind of name here
- --> src/notes.ts:2:65
+2 |   return `<script type="kissly">sig count = 0;</script><p>{{label + count}}</p>`;
+  |                                                           ^^^^^^^ `label` is another kind of name here
+ --> src/notes.ts:2:80
   |
 1 | export function render() {
-2 |   return `<script type="kissly">sig label = "Notes";</script><p>{{label}}</p>`;
-  |                                                                 ^^^^^^^^^ here it is another
+2 |   return `<script type="kissly">sig label = "Notes"; sig count = 0;</script><p>{{label + count}}</p>`;
+  |                                                                                ^^^^^^^ here it is another
   |
   = why: the engine finds a piece's function by its text: in one file this name is a signal or a script's function, in the other something else, so one text would need two functions
   = help: rename `label` in one of the two files, or make it the same kind of name in both

@@ -190,9 +190,23 @@ pub const Object = union(enum) {
 
 pub const Key = struct { name: []const u8, span: Span, bare: bool };
 
+/// An import the file names: the string of an `import`, an `export
+/// ... from`, an `import()` or a `require()`, never of an `import
+/// type`.
+pub const Import = struct {
+    /// The specifier, or the call's arguments when they are not one
+    /// plain string.
+    span: Span,
+    /// The specifier's text. Null: the file is given by something the
+    /// build cannot read (a name, a template with a hole, a sum).
+    text: ?[]const u8,
+};
+
 pub const Literals = struct {
     items: []const Literal,
     calls: []const Call,
+    /// In no order.
+    imports: []const Import = &.{},
     /// Why the file was not read, when it was not: `items` and `calls`
     /// are then empty.
     failure: ?Failure,
@@ -236,7 +250,20 @@ pub fn read(arena: std.mem.Allocator, content: []const u8, language: Language) !
         error.OutOfMemory => return error.OutOfMemory,
     };
     assert(reader.frames.items.len == 0);
-    return .{ .items = reader.literals.items, .calls = reader.calls.items, .failure = null };
+    for (reader.literals.items) |literal| {
+        if (!literal.specifier) continue;
+        const plain = literal.holes.len == 0 and literal.parent == null;
+        try reader.imports.append(arena, .{
+            .span = literal.span,
+            .text = if (plain) literal.text else null,
+        });
+    }
+    return .{
+        .items = reader.literals.items,
+        .calls = reader.calls.items,
+        .imports = reader.imports.items,
+        .failure = null,
+    };
 }
 
 /// Where the first error or missing node of the tree under `root`
@@ -291,6 +318,7 @@ const Reader = struct {
     /// ends.
     literals: std.ArrayListUnmanaged(Literal) = .{},
     calls: std.ArrayListUnmanaged(Call) = .{},
+    imports: std.ArrayListUnmanaged(Import) = .{},
     frames: std.ArrayListUnmanaged(Frame) = .{},
     failure: ?Failure = null,
     holes_named: u32 = 0,
@@ -568,6 +596,22 @@ const Reader = struct {
         if (!std.mem.eql(u8, arguments.kind(), "arguments")) return;
         if (sql_call(function, content)) {
             try reader.frames.append(reader.arena, .{ .depth = depth, .what = .sql });
+            return;
+        }
+        const importing = std.mem.eql(u8, function.kind(), "import") or
+            text_is(function, content, "identifier", "require");
+        if (importing) {
+            // One plain string, written as a string and nothing around
+            // it, is a literal with `specifier`, found as every literal
+            // is; anything else (a template, a sum, a name, a string in
+            // parentheses) is no file the build names.
+            const first = argument(arguments, 0);
+            if (first == null or !std.mem.eql(u8, first.?.kind(), "string")) {
+                try reader.imports.append(reader.arena, .{
+                    .span = .{ .start = arguments.start(), .end = arguments.end() },
+                    .text = null,
+                });
+            }
             return;
         }
         if (!std.mem.eql(u8, function.kind(), "identifier")) return;

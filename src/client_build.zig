@@ -19,13 +19,16 @@
 //! `client_markup.zig`, the rest here), with tree-sitter's tree for
 //! acorn's (`client_js.zig`).
 //!
-//! A project none of whose literals writes the client's syntax is built
-//! as it was before the client existed: nothing refused, nothing
-//! rewritten, no client file (`Output.active`), but for a file the
-//! build could not read (`client_literals.zig`: one whose syntax tree
-//! is not whole), which may hold anything. So a page of the
-//! Datastar path, with an inline `<script>` the policy would refuse, is
-//! left alone until its project writes a piece.
+//! Every project is built the same way. There is no judgement of
+//! whether a project "uses the client": the files a render reaches
+//! (`client_closure.zig`) are read as pages, every refusal is said,
+//! and a project that writes no piece has an empty table. The one
+//! thing that depends on the table is the engine's script element,
+//! written after `<head>` only in a project whose table holds a piece
+//! (`Project.pieces_any`): a fact the build has, not a guess from what
+//! a string looks like. So a project still on the Datastar path is
+//! held to the rules of place (where a server value may stand) and to
+//! the policy's (no inline `<script>`), and loads no engine.
 
 const std = @import("std");
 const stdx = @import("stdx");
@@ -35,6 +38,7 @@ const diagnostic = @import("build_diagnostic.zig");
 const html = @import("client_html.zig");
 const js = @import("client_js.zig");
 const literals_reader = @import("client_literals.zig");
+const closure_reader = @import("client_closure.zig");
 const markup = @import("client_markup.zig");
 
 const Span = diagnostic.Span;
@@ -68,20 +72,15 @@ pub const Input = struct {
     operations: []const Operation,
     renders: []const Render,
     development: bool,
-    /// The scanned directory as the files' paths begin with it, and as a
-    /// path from the project's directory, where the copy that runs is
-    /// laid out by (`annotation_client.zig`). Null: the files' paths are
-    /// from the project's directory already.
-    source_dir: ?SourceDir = null,
+    /// Each source's literals, when the closure read them already
+    /// (`client_closure.zig`: a file is read once), in `sources`'
+    /// order. Empty: read here.
+    reads: []const literals_reader.Literals = &.{},
 };
 
-pub const SourceDir = struct { given: []const u8, project: []const u8 };
-
 pub const Output = struct {
-    /// The project writes the client's syntax.
-    active: bool,
     /// The client file, `project.generated.js`: the table the engine is
-    /// joined with. Empty when not active.
+    /// joined with. Without a piece when the project writes none.
     table: []const u8,
     /// The engine's file, the bytes served at `/kissly-<digest>.js`:
     /// null until the engine is joined (`engine_file`).
@@ -138,10 +137,10 @@ const Errors = error{ Refused, OutOfMemory };
 pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Output {
     var project: Project = .{ .arena = arena, .list = list, .input = input };
     const files = try arena.alloc(FileBuild, input.sources.len);
-    var active = false;
-    for (input.sources, files) |file_index, *file| {
+    assert(input.reads.len == 0 or input.reads.len == input.sources.len);
+    for (input.sources, files, 0..) |file_index, *file, index| {
         const content = input.files[file_index].content;
-        const read = try literals_reader.read(
+        const read = if (input.reads.len > 0) input.reads[index] else try literals_reader.read(
             arena,
             content,
             literals_reader.Language.of_path(input.files[file_index].path),
@@ -155,45 +154,117 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
             .failure = read.failure,
             .pass = try markup.pass_run(arena, content, read.items),
         };
-        if (file.pass.pieces.syntax) active = true;
-        for (read.calls) |call| {
-            if (call.name == .js) active = true;
-        }
     }
-    // A file the build did not read may hold anything: refused whether
-    // or not the rest of the project writes the client.
+    // A file the build did not read may hold anything.
     for (files) |*file| file.failure_report();
     const copies = try arena.alloc([]const u8, files.len);
-    if (!active) {
-        for (files, copies) |*file, *copy| copy.* = file.content;
-        return .{
-            .active = false,
-            .table = "",
-            .engine = null,
-            .digest = @splat('0'),
-            .copies = copies,
-        };
-    }
     for (files) |*file| try file.pass_one_report();
-    for (files) |*file| try file.imports_check();
     for (files) |*file| try file.scripts_read();
     for (files) |*file| try file.compile();
     for (files) |*file| try file.codes_read();
     try project.renders_check(files);
+    // The one thing that depends on whether anything compiled: a page
+    // of a project with a piece loads the engine, under a policy that
+    // runs no inline script (`Pieces.inline_scripts`).
+    if (project.pieces_any()) {
+        for (files) |*file| {
+            for (file.pass.pieces.inline_scripts.items) |span| {
+                file.refuse(.client_inline_script, span, "") catch {};
+            }
+        }
+    }
 
     const table = try table_write_of(&project);
     const engine = try engine_file(arena, table);
     var digest: [32]u8 = undefined;
     digest_hex(engine orelse table, &digest);
     const tag = try engine_tag(arena, digest);
-    for (files, copies) |*file, *copy| copy.* = try file.rewrite(tag);
+    // The engine's script element, in a project that has something for
+    // the engine to do.
+    const head = if (project.pieces_any()) tag else "";
+    for (files, copies) |*file, *copy| copy.* = try file.rewrite(head);
     return .{
-        .active = true,
         .table = table,
         .engine = engine,
         .digest = digest,
         .copies = copies,
         .pieces = project.pieces.items,
+    };
+}
+
+/// What `build_closed` is given beside the files.
+pub const ClosedInput = struct {
+    operations: []const Operation,
+    renders: []const Render,
+    development: bool,
+    closure: closure_reader.Options = .{},
+};
+
+pub const Closed = struct {
+    output: Output,
+    /// Every file the handlers reach, in the closure's order: what the
+    /// copy that runs holds.
+    members: []const closure_reader.Member,
+    /// The members that are pages' files, by index into the files:
+    /// `output.copies` is in this order.
+    sources: []const u16,
+};
+
+/// The build of a project from its handler files: the closure of
+/// `roots` (`client_closure.zig`), each file read once, then `build` on
+/// the files a render reaches. A handler file no render reaches, and
+/// what only it imports, is read for its imports and never as a page.
+pub fn build_closed(
+    arena: std.mem.Allocator,
+    list: *diagnostic.List,
+    files: *std.ArrayList(File),
+    roots: []const closure_reader.Root,
+    tree: closure_reader.Tree,
+    input: ClosedInput,
+    stderr: anytype,
+) !Closed {
+    const closure = try closure_reader.close(
+        arena,
+        list,
+        files,
+        roots,
+        tree,
+        input.closure,
+        stderr,
+    );
+    var sources: std.ArrayListUnmanaged(u16) = .{};
+    var reads: std.ArrayListUnmanaged(literals_reader.Literals) = .{};
+    for (closure.members) |member| {
+        if (member.page) {
+            try sources.append(arena, member.file);
+            try reads.append(arena, member.read);
+            continue;
+        }
+        // Read for its imports alone, and it has to have been read.
+        const failure = member.read.failure orelse continue;
+        const content = files.items[member.file].content;
+        const end = @min(failure.offset + 1, @as(u32, @intCast(content.len)));
+        list.add(diagnostic.make(failure_kind(failure), member.file, .{
+            .start = @min(failure.offset, end),
+            .end = end,
+        }, .{ .annotation = null, .name = "" }));
+    }
+    const output = try build(arena, list, .{
+        .files = files.items,
+        .sources = sources.items,
+        .operations = input.operations,
+        .renders = input.renders,
+        .development = input.development,
+        .reads = reads.items,
+    });
+    return .{ .output = output, .members = closure.members, .sources = sources.items };
+}
+
+fn failure_kind(failure: literals_reader.Failure) Kind {
+    return switch (failure.reason) {
+        .nesting => .client_literals_too_deep,
+        .syntax => .client_file_not_parsed,
+        .unreadable => .client_literals_unreadable,
     };
 }
 
@@ -244,10 +315,6 @@ const Project = struct {
     attribute_next: u32 = 0,
     /// The signals the browser's code assigns, in any file.
     assigned: std.StringHashMapUnmanaged(void) = .{},
-    /// Every name a signals script of the project declares for the
-    /// page: its `sig`s and its functions. A `{{ }}` that reads none of
-    /// them reads no signal (`binding_compile`).
-    declared: std.StringHashMapUnmanaged(void) = .{},
     /// The compiled pieces as the table holds them (`table_write_of`).
     pieces: std.ArrayListUnmanaged(TablePiece) = .{},
 
@@ -261,6 +328,13 @@ const Project = struct {
             .related = options.related,
         }));
         return error.Refused;
+    }
+
+    /// Whether the table holds anything for the engine to do: a
+    /// handler, a `{{ }}`, a signals script or a piece of `js` code.
+    fn pieces_any(project: *const Project) bool {
+        return project.handlers.count() + project.texts.count() + project.scripts.count() +
+            project.attributes.count() + project.codes.count() > 0;
     }
 
     fn operation_known(project: *const Project, name: []const u8) bool {
@@ -417,11 +491,7 @@ const FileBuild = struct {
 
     fn failure_report(file: *FileBuild) void {
         const failure = file.failure orelse return;
-        const kind: Kind = switch (failure.reason) {
-            .nesting => .client_literals_too_deep,
-            .syntax => .client_file_not_parsed,
-            .unreadable => .client_literals_unreadable,
-        };
+        const kind = failure_kind(failure);
         const end = @min(failure.offset + 1, @as(u32, @intCast(file.content.len)));
         const start = @min(failure.offset, end);
         file.refuse(kind, .{ .start = start, .end = end }, "") catch {};
@@ -510,43 +580,6 @@ const FileBuild = struct {
         own: ?*const std.StringHashMapUnmanaged(void),
     ) FileResolver {
         return .{ .file = file, .own = own };
-    }
-
-    /// The file's path from the project's directory.
-    fn project_path(file: *const FileBuild) ![]const u8 {
-        const path = file.project.input.files[file.file].path;
-        const dir = file.project.input.source_dir orelse return path;
-        assert(std.mem.startsWith(u8, path, dir.given));
-        return std.mem.concat(file.project.arena, u8, &.{ dir.project, path[dir.given.len..] });
-    }
-
-    /// An import by a relative path that leaves the project's directory:
-    /// from the copy that runs (`tigerweb/run/`, laid out as the project
-    /// is) the same path leads somewhere else, and the server would not
-    /// start. Type-only imports are not in what runs.
-    fn imports_check(file: *FileBuild) !void {
-        const path = try file.project_path();
-        var depth_file: i32 = 0;
-        var parts = std.mem.tokenizeScalar(u8, path, '/');
-        while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, ".")) continue;
-            depth_file += 1;
-        }
-        // The file's own name is no directory.
-        depth_file -= 1;
-        for (file.literals) |*literal| {
-            if (literal.holes.len > 0 or literal.parent != null) continue;
-            if (!std.mem.startsWith(u8, literal.text, "../")) continue;
-            if (!literal.specifier) continue;
-            var depth = depth_file;
-            var segments = std.mem.splitScalar(u8, literal.text, '/');
-            const leaves = while (segments.next()) |segment| {
-                if (segment.len == 0 or std.mem.eql(u8, segment, ".")) continue;
-                depth += if (std.mem.eql(u8, segment, "..")) -1 else 1;
-                if (depth < 0) break true;
-            } else false;
-            if (leaves) file.refuse(.client_import_leaves_project, literal.span, "") catch {};
-        }
     }
 
     // -----------------------------------------------------------------
@@ -732,7 +765,6 @@ const FileBuild = struct {
             return file.refuse(.client_sig_without_value, name_span, name);
         const entry = try file.signals.getOrPut(file.project.arena, name);
         if (!entry.found_existing) entry.value_ptr.* = name_span.start;
-        try file.project.declared.put(file.project.arena, name, {});
         return .{ .name = name, .name_node = name_node.?, .value = value };
     }
 
@@ -861,7 +893,6 @@ const FileBuild = struct {
             } else false;
             if (function) {
                 try file.functions.put(arena, name.*, {});
-                try file.project.declared.put(arena, name.*, {});
             } else {
                 try file.others.put(arena, name.*, {});
             }
@@ -1334,14 +1365,18 @@ const FileBuild = struct {
         const resolve = file.resolver(null);
         const edits = try js.signal_edits(arena, &tree, tree.root, resolve);
         try file.checks(&tree, edits.references, position, .binding);
-        // A `{{ }}` that reads no signal and no function of a signals
-        // script of the project: it would never be worked out again,
-        // and it is more often braces meant for another program, which
-        // the marker would erase.
-        const reads = try js.signal_edits(arena, &tree, tree.root, ProjectResolver{
-            .project = file.project,
-        });
-        if (reads.references.len == 0) {
+        // A `{{ }}` reads a signal or a function that a signals script
+        // of its own file declares: the names it was compiled with,
+        // just above, and no other set. One that reads none would
+        // never be worked out again, and is more often braces meant
+        // for another program, which the marker would erase.
+        const reads = for (edits.references) |reference| {
+            switch (reference.resolution) {
+                .signal, .function => break true,
+                else => {},
+            }
+        } else false;
+        if (!reads) {
             return file.refuse(
                 .client_binding_reads_no_signal,
                 span_of(literal, binding.start, binding.end),
@@ -1726,15 +1761,6 @@ const FileResolver = struct {
         if (file.functions.contains(name)) return .function;
         if (file.others.contains(name)) return .script_other;
         return null;
-    }
-};
-
-/// A name some signals script of the project declares, in any file.
-const ProjectResolver = struct {
-    project: *const Project,
-
-    pub fn resolve(resolver: ProjectResolver, name: []const u8) ?Resolution {
-        return if (resolver.project.declared.contains(name)) .signal else null;
     }
 };
 
@@ -2159,7 +2185,6 @@ pub fn module_check(
     output: *const Output,
     stderr: anytype,
 ) !void {
-    assert(output.active);
     assert(output.table.len > 0);
     const said = node_check(arena, output.table) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2300,6 +2325,7 @@ const testing = std.testing;
 pub const TestBuild = struct {
     arena: std.heap.ArenaAllocator,
     list: diagnostic.List,
+    /// The files given and, after them, any the closure read.
     files: []const File,
     output: Output,
 
@@ -2308,8 +2334,37 @@ pub const TestBuild = struct {
     }
 };
 
-/// The build of `files` (all of them sources), with `operations` routed.
+/// The build of a project whose directory holds `files`, each of them
+/// a file with a render (TypeScript or JavaScript by its name; any
+/// other is in the directory and no root), with `operations` routed.
 pub fn test_build(files: []const File, operations: []const Operation) !*TestBuild {
+    return test_build_renders(files, operations, &.{});
+}
+
+pub fn test_build_renders(
+    files: []const File,
+    operations: []const Operation,
+    renders: []const Render,
+) !*TestBuild {
+    var roots_buffer: [16]closure_reader.Root = undefined;
+    var roots_count: usize = 0;
+    for (files, 0..) |file, index| {
+        if (closure_reader.grammar_of(file.path) == null) continue;
+        roots_buffer[roots_count] = .{ .file = @intCast(index), .page = true };
+        roots_count += 1;
+    }
+    return test_build_roots(files, roots_buffer[0..roots_count], operations, renders);
+}
+
+/// The same, with the handler files named: `page` is whether the file
+/// holds a render. A file of `files` that is no root is in the
+/// project's directory, and read when a root imports it.
+pub fn test_build_roots(
+    files: []const File,
+    roots: []const closure_reader.Root,
+    operations: []const Operation,
+    renders: []const Render,
+) !*TestBuild {
     const result = try testing.allocator.create(TestBuild);
     result.* = .{
         .arena = std.heap.ArenaAllocator.init(testing.allocator),
@@ -2318,20 +2373,21 @@ pub fn test_build(files: []const File, operations: []const Operation) !*TestBuil
         .output = undefined,
     };
     const arena = result.arena.allocator();
-    const sources = try arena.alloc(u16, files.len);
-    for (sources, 0..) |*source, index| source.* = @intCast(index);
-    result.output = try build(arena, &result.list, .{
-        .files = files,
-        .sources = sources,
+    var test_tree: closure_reader.TestTree = .{ .files = files };
+    var all = std.ArrayList(File).init(arena);
+    try all.appendSlice(files);
+    const stderr = std.io.getStdErr().writer();
+    const closed = try build_closed(arena, &result.list, &all, roots, test_tree.tree(), .{
         .operations = operations,
-        .renders = &.{},
+        .renders = renders,
         .development = true,
-    });
+    }, stderr);
+    assert(closed.sources.len <= closed.members.len);
+    result.files = all.items;
+    result.output = closed.output;
     // Every table a test builds is parsed as the build parses it,
     // whether or not the build refused some piece.
-    if (result.output.active) {
-        try module_check(arena, &result.list, &result.output, std.io.getStdErr().writer());
-    }
+    try module_check(arena, &result.list, &result.output, stderr);
     return result;
 }
 
@@ -2353,7 +2409,6 @@ test "client_build: a page's pieces compiled and its literal rewritten on its li
     }
 
     try testing.expectEqual(@as(u32, 0), result.list.errors_total);
-    try testing.expect(result.output.active);
     const copy = result.output.copies[0];
     try testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, copy, "\n"));
     try testing.expect(std.mem.indexOf(u8, copy, "data-k-h-click=\"0\"") != null);
@@ -2374,9 +2429,24 @@ test "client_build: a project without the client's syntax is left as it is" {
         testing.allocator.destroy(result);
     }
 
-    try testing.expect(!result.output.active);
     try testing.expectEqual(@as(u32, 0), result.list.errors_total);
     try testing.expectEqualStrings(source, result.output.copies[0]);
+    try testing.expectEqual(@as(usize, 0), result.output.pieces.len);
+
+    // Beside a page with a piece, the inline script is refused: the
+    // project's pages load the engine, whose policy runs none.
+    const client = "export const more = `<button onclick=\"go()\">x</button>`;";
+    const both = try test_build(&.{
+        .{ .path = "handlers/page.ts", .content = source },
+        .{ .path = "handlers/more.ts", .content = client },
+    }, &.{});
+    defer {
+        both.deinit();
+        testing.allocator.destroy(both);
+    }
+
+    try testing.expectEqual(@as(u32, 1), both.list.errors_total);
+    try testing.expectEqual(Kind.client_inline_script, both.list.errors_slice()[0].kind);
 }
 
 test "client_build: a handler awaits an operation; a signal in parentheses is written" {

@@ -300,8 +300,8 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
 
 /// Scan the handlers and write the project's generated files: the
 /// registry, the manifest, the Zig file the server is compiled with,
-/// the copy of the handlers that runs and the client file when the
-/// project writes the client's syntax (`src/annotation_client.zig`), and
+/// the copy of the handlers that runs and the client file
+/// (`src/annotation_client.zig`), and
 /// whatever the project's build hook makes of them.
 fn project_generate(
     gpa: std.mem.Allocator,

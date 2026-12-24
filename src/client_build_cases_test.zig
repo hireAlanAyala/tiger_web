@@ -85,12 +85,12 @@ const File = diagnostic.File;
 const TestBuild = client_build.TestBuild;
 
 /// The line rewrite.test.js prepends to every file.
-const head_rewrite = "import { esc, value, html, js, signals } from \"../sdk.ts\";\n";
+const head_rewrite = "import { esc, value, html, js, signals } from \"tigerweb-node\";\n";
 /// A signals script that declares `n`: what makes a project of one
 /// file the client's, where the file's own page only reads `n`.
 const signals_n = "export const signals = `<script type=\"kissly\">sig n = 0;</script>`;\n";
 /// The line build.test.js prepends to every file.
-const head_build = "import { esc, script } from \"../sdk.ts\";\n";
+const head_build = "import { esc, script } from \"tigerweb-node\";\n";
 
 /// build.test.js's operations (the experiment's `OPERATIONS`);
 /// rewrite.test.js's project routes none.
@@ -160,7 +160,6 @@ fn refused_check(
     const result = try client_build.test_build(files_beside[0 .. files.len + 1], operations);
     defer build_done(result);
 
-    try testing.expect(result.output.active);
     for (result.list.errors_slice()) |found| {
         if (found.kind != kind) continue;
         if (place) |at| {
@@ -906,14 +905,17 @@ test "client_build cases: an inline <script> (as in get_order.ts today)" {
 const note_message =
     head_build ++
     "export function render(ctx) {\n" ++
-    "  return `<div><script type=\"kissly\">sig message = " ++
-    "\"\";</script><p>{{message}}</p></div>`;\n" ++
+    "  return `<div><script type=\"kissly\">sig message = \"\"; sig shown = 1;" ++
+    "</script><p>{{shown && message}}</p></div>`;\n" ++
     "}";
 
+// `message` is no signal of this file: a name of the page's own
+// (`window.message`), read beside one that is.
 const flash_message =
     head_build ++
     "export function render(ctx) {\n" ++
-    "  return `<p>{{message}}</p>`;\n" ++
+    "  return `<script type=\"kissly\">sig shown = 1;</script>" ++
+    "<p>{{shown && message}}</p>`;\n" ++
     "}";
 
 test "client_build cases: the same text two ways" {
@@ -924,7 +926,7 @@ test "client_build cases: the same text two ways" {
         },
         &operations_build,
         .client_same_text_two_ways,
-        .{ .file = 1, .offset = offset_of(flash_message, "{{message}}", 1) },
+        .{ .file = 1, .offset = offset_of(flash_message, "{{shown && message}}", 1) },
     );
 }
 
@@ -1026,8 +1028,6 @@ test "client_build cases: in a single-quoted string the client code may hold bac
         "}";
     const result = try built(&.{.{ .path = "h/a.ts", .content = source }}, &operations_build);
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: single quotes inside a double-quoted attribute in a backtick string" {
@@ -1039,8 +1039,6 @@ test "client_build cases: single quotes inside a double-quoted attribute in a ba
         "}";
     const result = try built(&.{.{ .path = "h/a.ts", .content = source }}, &operations_build);
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: &amp;&amp; and && in a handler are one key" {
@@ -1106,8 +1104,7 @@ test "client_build cases: experiment 6: ... nothing compiled, nothing rewritten"
         const result = try built(&files, &operations_build);
         defer build_done(result);
 
-        try testing.expect(!result.output.active);
-        try testing.expectEqualStrings("", result.output.table);
+        try testing.expectEqual(@as(usize, 0), entries_count(result.output.table, "texts"));
         try testing.expectEqualStrings(source, result.output.copies[0]);
     }
     // Beside a page that writes the client: the page's one text is all
@@ -1119,7 +1116,6 @@ test "client_build cases: experiment 6: ... nothing compiled, nothing rewritten"
         }, &operations_build);
         defer build_done(result);
 
-        try testing.expect(result.output.active);
         try testing.expectEqual(@as(usize, 1), entries_count(result.output.table, "texts"));
         try testing.expectEqual(@as(usize, 0), entries_count(result.output.table, "handlers"));
         try testing.expectEqualStrings(source, result.output.copies[0]);
@@ -1168,35 +1164,33 @@ test "client_build cases: a signals script inside a .map callback is NOT refused
 // every literal ends where its reader can go on
 // =====================================================================
 
-/// `source` in a project of its own, which writes no client syntax:
-/// built as it was, nothing refused, and the build does not crash.
-fn untouched(source: []const u8) !void {
-    const files = [_]File{.{ .path = "handlers/x.ts", .content = source }};
-    const result = try client_build.test_build(&files, &.{});
-    defer build_done(result);
-
-    try testing.expect(!result.output.active);
-    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
-    try testing.expectEqualStrings(source, result.output.copies[0]);
-}
-
 test "client_build cases: [edge] a literal in a hole after `<` (a tag's name chosen)" {
     const source = "export const p = `<div><${big ? \"h1\" : \"h2\"}>Title</div>`;\n";
-    try untouched(source);
     try refused("handlers/x.ts", source, .client_hole_in_tag);
 }
 
 test "client_build cases: [edge] a literal in a hole in an attribute's name" {
     const source = "export const p = `<div data-${k ? \"a\" : \"b\"}=\"1\">x</div>`;\n";
-    try untouched(source);
     try refused("handlers/x.ts", source, .client_hole_in_tag);
 }
 
 test "client_build cases: [edge] literals in a comment, an unquoted value, after `</`" {
-    try untouched("export const p = `<!-- ${c ? `<b>` : `</i>`} -->`;\n");
-    try untouched("export const p = `<p title=${c ? `a` : `b`}>x</p>`;\n");
-    try untouched("export const p = `<b>x</${c ? `b` : `i`}>`;\n");
-    try untouched("export const p = `<p ${c ? `title` : `id`}=\"x\">x</p>`;\n");
+    // Each is refused in every project, one that writes none of the
+    // client's syntax too: the build does not judge that.
+    const sources = [_][]const u8{
+        "export const p = `<!-- ${c ? `<b>` : `</i>`} -->`;\n",
+        "export const p = `<p title=${c ? `a` : `b`}>x</p>`;\n",
+        "export const p = `<b>x</${c ? `b` : `i`}>`;\n",
+        "export const p = `<p ${c ? `title` : `id`}=\"x\">x</p>`;\n",
+    };
+    for (sources) |source| {
+        const files = [_]File{.{ .path = "handlers/x.ts", .content = source }};
+        const result = try client_build.test_build(&files, &.{});
+        defer build_done(result);
+
+        try testing.expect(result.list.errors_total > 0);
+        try testing.expectEqual(@as(usize, 0), result.output.pieces.len);
+    }
 }
 
 test "client_build cases: [edge] literals glued with + across a quoted value" {
@@ -1302,8 +1296,6 @@ test "client_build cases: [edge] SQL with `<` in a project that writes the clien
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: [edge] a `<` compared or searched: built" {
@@ -1316,8 +1308,6 @@ test "client_build cases: [edge] a `<` compared or searched: built" {
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 test "client_build cases: [edge] a `<` the build cannot tell is not part of a page" {
@@ -1358,8 +1348,6 @@ test "client_build cases: [edge] literals in holes that end where they began: bu
         "}";
     const result = try built(&.{.{ .path = "handlers/x.ts", .content = source }}, &.{});
     defer build_done(result);
-
-    try testing.expect(result.output.active);
 }
 
 // =====================================================================
@@ -1550,7 +1538,6 @@ test "client_build cases: the built cases build" {
     const result = try built_project();
     defer build_done(result);
 
-    try testing.expect(result.output.active);
     try testing.expectEqual(built_files.len, result.output.copies.len);
 }
 

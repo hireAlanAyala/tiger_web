@@ -55,7 +55,7 @@ fn example_check(kind: Kind) !void {
     const example = examples.example_of(kind);
     // A second place in a file of its own is where the text was first
     // written: that file is built before the example's.
-    var files_buffer: [3]File = undefined;
+    var files_buffer: [4]File = undefined;
     var files_count: u16 = 0;
     var related_file: u16 = 0;
     if (example.related) |place| {
@@ -72,34 +72,22 @@ fn example_check(kind: Kind) !void {
     files_count += 1;
     files_buffer[files_count] = examples_client.beside;
     files_count += 1;
+    files_buffer[files_count] = examples_client.chart;
+    files_count += 1;
     const files = files_buffer[0..files_count];
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-
-    const sources = try arena.allocator().alloc(u16, files.len);
-    for (sources, 0..) |*source, index| source.* = @intCast(index);
     var renders_buffer: [1]client_build.Render = undefined;
-    var list: diagnostic.List = .{};
-    const output = try client_build.build(arena.allocator(), &list, .{
-        .files = files,
-        .sources = sources,
-        .operations = &operations,
-        .renders = renders_of(example.source, example_file, &renders_buffer),
-        .development = true,
-    });
-    // The client file parsed as every build parses it: what the build
-    // compiled beside a refusal is still one module, and what node's
-    // parser refuses is a refusal of the build's.
-    if (output.active) {
-        try client_build.module_check(
-            arena.allocator(),
-            &list,
-            &output,
-            std.io.getStdErr().writer(),
-        );
+    const result = try client_build.test_build_renders(
+        files,
+        &operations,
+        renders_of(example.source, example_file, &renders_buffer),
+    );
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
     }
 
+    const list = &result.list;
     const span = examples.span_find(example.source, example.at, example.after);
     for (list.errors_slice()) |found| {
         if (found.kind != kind) continue;
@@ -147,24 +135,6 @@ test "client_build: every client kind's example is refused by the build as it sh
     }
     assert(checked > 0);
     try testing.expectEqual(@as(u32, 0), failed);
-}
-
-test "client_build: the file an example is built beside is refused nothing" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-
-    var list: diagnostic.List = .{};
-    const output = try client_build.build(arena.allocator(), &list, .{
-        .files = &.{examples_client.beside},
-        .sources = &.{0},
-        .operations = &operations,
-        .renders = &.{},
-        .development = true,
-    });
-    try testing.expect(output.active);
-    const stderr = std.io.getStdErr().writer();
-    try client_build.module_check(arena.allocator(), &list, &output, stderr);
-    try testing.expectEqual(@as(u32, 0), list.errors_total);
 }
 
 test "client_build: the engine's address is the digest of what it serves, in every page" {

@@ -17,7 +17,7 @@ const TestBuild = client_build.TestBuild;
 /// The audit's project: a signals script, a handler, and the input as
 /// one more line of the render.
 fn project(comptime line: []const u8) []const u8 {
-    return "import { esc } from \"../sdk.ts\";\n" ++
+    return "import { esc } from \"tigerweb-node\";\n" ++
         "export function render(v: string) {\n" ++
         "  " ++ line ++ "\n" ++
         "  const s = `<script type=\"kissly\">sig n = 0;</script>" ++
@@ -43,8 +43,8 @@ fn refused(source: []const u8, kind: Kind, at: []const u8) !void {
     for (result.list.errors_slice()) |found| {
         if (found.kind == kind and found.span.start == offset) return;
     }
-    std.debug.print("not refused as {s} at {d} (active: {}):\n{s}\nthe build said:\n", .{
-        @tagName(kind), offset, result.output.active, source,
+    std.debug.print("not refused as {s} at {d}:\n{s}\nthe build said:\n", .{
+        @tagName(kind), offset, source,
     });
     for (result.list.errors_slice()) |found| {
         std.debug.print("  {s} at {d} '{s}'\n", .{
@@ -107,7 +107,6 @@ test "a file that does not parse is refused, in a project that writes no client 
     const errors = result.list.errors_slice();
     try testing.expectEqual(@as(usize, 1), errors.len);
     try testing.expectEqual(Kind.client_file_not_parsed, errors[0].kind);
-    try testing.expect(!result.output.active);
 }
 
 test "a literal in a hole ends in the tag and the attribute it began in" {
@@ -181,4 +180,97 @@ test "review 2: `<!--` in a script that is not a signals script" {
         .client_script_comment_open,
         "<!--",
     );
+}
+
+test "review 1: a file a render's file imports is read, whatever its extension" {
+    // `more.mts` was copied beside the handlers and never read: a
+    // render that called `more(esc(v))` sent a tag whose attributes
+    // were the visitor's.
+    const page = "import { esc } from \"tigerweb-node\";\n" ++
+        "import { more } from \"./more.mjs\";\n" ++
+        "export function render(v: string) {\n" ++
+        "  return `<script type=\"kissly\">sig n = 0;</script>` + more(esc(v));\n}\n";
+    const more = "export const more = (name: string) =>\n" ++
+        "  `<p class=${name} onclick=\"n++\">{{n}}</p>`;\n";
+    const result = try client_build.test_build_roots(&.{
+        .{ .path = "handlers/page.ts", .content = page },
+        .{ .path = "handlers/more.mts", .content = more },
+    }, &.{.{ .file = 0, .page = true }}, &.{}, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 1), result.list.errors_total);
+    const found = result.list.errors_slice()[0];
+    try testing.expectEqual(Kind.client_hole_unquoted, found.kind);
+    try testing.expectEqualStrings("handlers/more.mts", result.files[found.file].path);
+}
+
+test "review 1: an import the build cannot follow to a file is refused at the specifier" {
+    const cases = [_]struct { []const u8, Kind }{
+        .{ "import { more } from \"#lib/more\";", .client_import_alias },
+        .{ "import { more } from \"./more.tsx\";", .client_import_no_grammar },
+        .{ "import data from \"./data.json\" with { type: \"json\" };", .client_import_no_grammar },
+        .{ "import { more } from \"./missing.js\";", .client_import_not_found },
+        .{ "const more = await import(\"./\" + name);", .client_import_not_literal },
+        .{ "const more = await import(`./${name}.ts`);", .client_import_not_literal },
+        .{ "const more = require(name);", .client_import_not_literal },
+        .{ "const more = require((\"./more.tsx\"));", .client_import_not_literal },
+        .{ "const more = await import(`./more.tsx`);", .client_import_not_literal },
+        .{ "export * from \"../../outside.ts\";", .client_import_leaves_project },
+        .{ "import more = require(\"../node_modules/x/more.js\");", .client_import_leaves_project },
+    };
+    for (cases) |case| {
+        const result = try client_build.test_build_roots(&.{
+            .{ .path = "handlers/page.ts", .content = case[0] },
+            .{ .path = "handlers/more.tsx", .content = "" },
+            .{ .path = "handlers/data.json", .content = "{}" },
+            .{ .path = "node_modules/x/more.js", .content = "" },
+        }, &.{.{ .file = 0, .page = true }}, &.{}, &.{});
+        defer build_done(result);
+
+        if (result.list.errors_total != 1 or result.list.errors_slice()[0].kind != case[1]) {
+            std.debug.print("{s}: expected {s}\n", .{ case[0], @tagName(case[1]) });
+            for (result.list.errors_slice()) |found| {
+                std.debug.print("  {s}\n", .{@tagName(found.kind)});
+            }
+            return error.TestNotRefused;
+        }
+    }
+    // A package, a type, and a file by each name the loader finds it
+    // under are not refused.
+    const fine = "import { esc } from \"tigerweb-node\";\nimport fs from \"node:fs\";\n" ++
+        "import type { More } from \"./nowhere.ts\";\nimport \"./more.js\";\n" ++
+        "import \"./more\";\nconst again = require(\"./more.ts\");\n" ++
+        "const later = await import(\"./dir\");\n";
+    const result = try client_build.test_build_roots(&.{
+        .{ .path = "handlers/page.ts", .content = fine },
+        .{ .path = "handlers/more.ts", .content = "" },
+        .{ .path = "handlers/dir/index.ts", .content = "" },
+    }, &.{.{ .file = 0, .page = true }}, &.{}, &.{});
+    defer build_done(result);
+
+    try testing.expectEqual(@as(u32, 0), result.list.errors_total);
+    try testing.expectEqual(@as(usize, 3), result.output.copies.len);
+}
+
+test "review 3: a handler the build does not compile is refused, in a project of one file" {
+    // Each was built in silence when nothing else in the project was
+    // the client's: the project was judged not to write the client,
+    // and the refusal dropped. No refusal depends on such a judgement.
+    const sources = [_][]const u8{
+        "export const b = \"<button \" + 'onclick=\"n++\"' + \">x</button>\";\n",
+        "export const s = `<script type=\"k&#105;ssly\">sig n = 1;</script>`;\n",
+        "export const b = `<button${c ? ` onclick=\"n++\"` : ``}>x</button>`;\n",
+    };
+    for (sources) |source| {
+        const result = try client_build.test_build(
+            &.{.{ .path = "handlers/page.ts", .content = source }},
+            &.{},
+        );
+        defer build_done(result);
+
+        if (result.list.errors_total == 0) {
+            std.debug.print("built in silence:\n{s}", .{source});
+            return error.TestNotRefused;
+        }
+    }
 }

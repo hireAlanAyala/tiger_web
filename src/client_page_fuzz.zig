@@ -253,10 +253,6 @@ fn event(arena: std.mem.Allocator, prng: *PRNG, stats: *Stats) !?Accepted {
             else => {},
         }
     }
-    if (!output.active) {
-        std.debug.print("{s}\n", .{file.content});
-        @panic("client_page fuzz: a file that writes the client, and the build found none of it");
-    }
     if (list.errors_total > 0) {
         stats.refused += 1;
         return null;
@@ -483,7 +479,7 @@ const Writer = struct {
 fn file_write(arena: std.mem.Allocator, prng: *PRNG, pieces: []const Piece) !File {
     var writer: Writer = .{ .arena = arena, .prng = prng };
     const out = &writer.out;
-    try out.appendSlice(arena, "import { esc } from \"../sdk.ts\";\n" ++
+    try out.appendSlice(arena, "import { esc } from \"tigerweb-node\";\n" ++
         "export function render(v, c) {\n  const s = " ++ client_literal ++ ";\n");
     var literals: u32 = 0;
     var index: usize = 0;

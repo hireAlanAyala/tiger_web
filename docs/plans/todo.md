@@ -622,15 +622,29 @@ design: `syntax-audit.md`, piece 3, "Workers and crons".
 
 Fixed in that round: `src/client_build_review_test.zig`. Left:
 
-- **Literals in helper files outside the handlers' directory are not
-  read.** A page's markup in `lib/layout.ts` is neither checked nor
-  rewritten: its handlers stay `on<event>` attributes, which the
-  policy refuses in the browser, and its server values are held to no
-  rule of place. A helper outside that imports a handler file back
-  gets the source, while the handlers get the copy. The build refuses
-  only an import that leaves the project's directory
-  (`client_import_leaves_project`). Wanted: the build reads every
-  file the handlers import, or refuses markup it finds it cannot read.
+- **What the import closure leaves** (`src/client_closure.zig`; the
+  build now reads every file the handlers import by a relative path,
+  in or out of the handlers' directory, and the copy that runs holds
+  those files and no other code):
+  - `tiger-web dev` watches the handlers' directory only: a change to
+    a helper outside it (`lib/layout.ts`) is built at the next change
+    inside it. Wanted: the watcher given the closure's directories.
+  - A file that is not code and is outside the handlers' directory is
+    not in the copy: a helper in `lib/` that reads `lib/mail.txt` by a
+    path relative to itself does not find it. Such a file belongs in
+    the handlers' directory, which is copied whole apart from code the
+    build did not read.
+  - A `tsconfig.json` that extends a package's (`@tsconfig/node22`) is
+    not followed into the package: its `paths` would name the
+    package's files. A link in the project that leads to code outside
+    it is followed as the file system follows it.
+  - `.tsx` and `.jsx` are refused by name (`client_import_no_grammar`):
+    the grammar exists and is not linked, and markup in JSX is not
+    what the build reads.
+- **The URL a hole writes is the developer's to check.** The guide for
+  the client (step 6) must say that a hole in `href`, `src` or `action`
+  takes any URL scheme through `esc`; whether `esc`'s URL places should
+  refuse a `javascript:` scheme is an open question for the owner.
 - **The pages test's parser is parse5, not a browser, and CFO does
   not run it.** `client_page_fuzz.zig` writes pages as bytes and
   `packages/client/test/pages_test.js` has parse5 read every page the
@@ -662,12 +676,6 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   other code. Said in `client-light-state.md`, "Left to the developer";
   the guide for the client must say it when it is written. Wanted, to
   be costed: a per-build or per-answer token in the markers.
-- **A `{{ }}` names a signal by the file it is in.** The rule that a
-  `{{ }}` reads a signal looks at every signals script of the
-  project, and the compile at the file's own: `{{shown}}` in a file
-  that does not declare `shown` passes the rule and reads a global.
-  Two files with the same text are refused
-  (`client_same_text_two_ways`); one file alone is not.
 - **The scanner still reads TypeScript by hand, in two places.** The
   client's build reads a handler file from tree-sitter's tree
   (`client_literals.zig`): what is a string, a template, a hole, a
@@ -701,9 +709,6 @@ Fixed in that round: `src/client_build_review_test.zig`. Left:
   a tag function given a type: such a template is read as an untagged
   one (checked as markup and rewritten, where a tagged one is left
   alone). No project file writes it today.
-- **A call of any function named `js(` makes a project the client's.**
-  Harmless where the SDK's `js` is meant; a project with its own
-  `js` helper and no client syntax gets the copy and the engine.
 
 ## Review of the month's decisions (2026-12-11)
 

@@ -211,8 +211,10 @@ pub const texts_place = .{
     .client_inline_script = error_text(
         "an inline <script> the page's policy refuses",
         "runs nowhere",
-        "every page with the client is sent with a strict content security policy (no " ++
-            "inline script): the browser will not run this and logs an error at every load",
+        "this project writes the client's syntax (a handler, a `{{ }}`, a signals " ++
+            "script or `js`), so its pages load the engine and are sent with a strict " ++
+            "content security policy (no inline script): the browser will not run this " ++
+            "and logs an error at every load",
         "move it to a file of `assets/` and load it with `<script src=\"/assets/...\">`, " ++
             "or write it as a signals script, `<script type=\"kissly\">`",
     ),
@@ -278,13 +280,59 @@ pub const texts_place = .{
             "in a comment; in a string or in JSON, write the `<` as `\\u003c`",
     ),
     .client_import_leaves_project = error_text(
-        "an import that leaves the project's directory",
-        "outside the project",
-        "the handlers that run are a copy under `tigerweb/run/`, where the project's " ++
-            "own files are found by the same relative path; a file outside the " ++
-            "project's directory is not, and the import would fail when the server starts",
+        "an import of a file that is not the project's own",
+        "{name}",
+        "the build reads every file the handlers import, and the handlers that run " ++
+            "are a copy under `tigerweb/run/` of exactly the files it read; a file " ++
+            "outside the project's directory, in `node_modules/` or in `tigerweb/` is " ++
+            "not one of them, and the import would fail when the server starts",
         "import it by a package's name (`node_modules` is found from the copy), or keep " ++
             "the file inside the project's directory",
+    ),
+    .client_import_alias = error_text(
+        "an import the build cannot follow",
+        "{name}",
+        "the build follows each import to the file and reads it, so that every page's " ++
+            "code is code it checked; this name is resolved from configuration (a " ++
+            "`package.json`'s `imports`, a URL, the file system's root), which the " ++
+            "build does not read",
+        "import the project's own file by its relative path (`./lib/layout.ts`), and " ++
+            "a package by its name",
+    ),
+    .client_import_not_found = error_text(
+        "an import of a file that is not there",
+        "no file for `{name}`",
+        "the build tried the names the loader tries (the path as written, `x.ts` for " ++
+            "`x.js`, `.ts` and `.js` added to a path without one, a directory's " ++
+            "`index`) and none is a file",
+        "check the path against the file's name; an import is relative to the file " ++
+            "it is written in",
+    ),
+    .client_import_no_grammar = error_text(
+        "an import of a file the build does not read",
+        "`{name}`",
+        "the build reads TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, " ++
+            "`.mjs`, `.cjs`) and copies what it read to where the handlers run; a " ++
+            "`.tsx`, a `.jsx`, a `.json` or any other file it does not read, and code " ++
+            "or text from it would reach a page unchecked",
+        "write the file as `.ts` (markup is written in template literals, not JSX); " ++
+            "data goes in a `.ts` file as `export const`, or is read from the database",
+    ),
+    .client_import_not_literal = error_text(
+        "an `import()` or `require()` of a path worked out when the code runs",
+        "not one plain string",
+        "the build follows each import to the file and reads it; a path made when the " ++
+            "code runs can name a file the build never read",
+        "write the path as one string (`await import(\"./report.ts\")`); to choose " ++
+            "between files, write one `import()` for each and choose between those",
+    ),
+    .client_tsconfig_paths = error_text(
+        "`paths` or `baseUrl` in a `tsconfig.json`",
+        "`{name}` gives imports other meanings",
+        "with it the loader finds a project file under a name that reads as a " ++
+            "package's (`@lib/layout`), and the build, which follows relative paths " ++
+            "only, would never read that file",
+        "delete `{name}` and import the project's files by their relative paths",
     ),
 };
 
@@ -437,7 +485,10 @@ pub const texts_pieces = .{
             "replaces it with a marker for the engine: one that reads no signal and no " ++
             "function of a signals script never changes, and braces meant for another " ++
             "program (a mail merge, a template shown as text) would be erased",
-        "declare the signal (`sig name = ...;` in a `<script type=\"kissly\">`). For " ++
+        "declare the signal in this file (`sig name = ...;` in a " ++
+            "`<script type=\"kissly\">`). A page that is not for a browser (a mail a " ++
+            "worker sends) belongs in a file no render imports, which the build does " ++
+            "not read as a page. For " ++
             "braces a browser is to show as text, write `&#123;&#123;` and " ++
             "`&#125;&#125;`. Braces another program must find as they are (a mail's " ++
             "merge tag) cannot be written that way: keep them in a string of their own " ++
