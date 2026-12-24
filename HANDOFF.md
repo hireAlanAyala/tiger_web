@@ -95,6 +95,25 @@ sections ("patch or primitive", "The advisers' seventh round") first.
   behind `server-review-fixes` and `demo-fixes` (worktree
   `/mnt/ssd/replaceable/tiger_web-audit-12`: the try-out's findings),
   which touch the same errors, engine and guide.
+- **Client state is the page's `sig` variables and nothing more**
+  (owner, 2026-12-24: "we don't need to manage the data store
+  primitives. We're just going to lean back on the fact that the little
+  variables that we have are going to be enough"). So markup the server
+  draws is the truth, and a value that must stay current is drawn, not
+  held in a signal.
+- **Live updates may be switched off** if the shop's move shows them
+  too implicit (owner, 2026-12-24: "In a pickle, we can disable the
+  live update feature until we figure it out. It might be too much
+  implicitness for our liking"). Move the live pages last and list
+  every implicit behaviour they show.
+- **Calls that cross are designed out, not ordered by the framework**
+  (owner, 2026-12-24: "it might actually just be an exposure of a bad
+  design where the developer needs to do a better design so that this
+  is impossible"): `docs/guide/where-a-rule-goes.md`, "Two calls from
+  one page that may cross". The older draft
+  `docs/plans/draft_per-client-ordered-execution.md` stays shelved.
+- `server-review-fixes` is merged (#58). Its review's reports are still
+  only in the session that ran them.
 - Step 5: move the example's live pages off Datastar. Step 6: delete
   Datastar, write the guides. Never edit `site/` for accuracy: it
   states the owner's target.
