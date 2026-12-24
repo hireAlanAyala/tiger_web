@@ -2413,6 +2413,8 @@ fn worker_ready_paired(
     const client = h.workers[index].client;
     for (0..TestHarness.max_wait_ticks) |_| {
         h.tick_server();
+        // Refused for good: the server stopped, and runs no more.
+        if (h.server.stop != null) return false;
         if (h.io.clients[client].server_closed) return false;
         const connections = &h.server.sidecar_bus.connections;
         for (&h.server.sidecar_channels, connections) |*channel, *connection| {
@@ -2472,10 +2474,15 @@ test "worker: a READY that names a process it is not is refused; the true one pa
     // None paired: no kill but the one at the first close.
     try std.testing.expectEqualSlices(u64, &.{own}, h.kills());
 
-    // From what it started, in its group: paired.
+    // From what it started, in its group, with its own id: not the
+    // process the server started (contract clause P9). Not a transient,
+    // and not a supervisor's restart: the server stops.
     h.worker_descendant_become(0);
-    try std.testing.expect(try worker_ready_paired(&h, 0, id, .worker));
-    try std.testing.expect(h.worker_channel_index(id) != null);
+    const not_child = marks.check("a process it started holds the connection");
+    try std.testing.expect(!try worker_ready_paired(&h, 0, id, .worker));
+    try not_child.expect_hit();
+    try std.testing.expectEqual(.sidecar_not_child, h.server.stop.?);
+    try std.testing.expect(h.worker_channel_index(id) == null);
     try std.testing.expect(h.worker_channel_index(other) != null);
 }
 

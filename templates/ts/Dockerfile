@@ -39,5 +39,6 @@ STOPSIGNAL SIGKILL
 # be applied again, as `tiger-web dev` does on every start), then
 # become the server. The server runs the command after `--` as its
 # sidecar, restarts it if it dies, and tells it where to attach
-# through SHM and SOCK.
-CMD ["sh", "-c", "./tigerweb/bin/tiger-web schema --db=/data/app.db apply schema.sql && exec ./tigerweb/bin/tiger-web start --port=3000 --db=/data/app.db -- sh -c 'exec npx tigerweb-sidecar \"$SHM\" \"$SOCK\"'"]
+# through SHM and SOCK. The command must become node itself (`exec`,
+# no npx): the server pairs only the process it started.
+CMD ["sh", "-c", "./tigerweb/bin/tiger-web schema --db=/data/app.db apply schema.sql && exec ./tigerweb/bin/tiger-web start --port=3000 --db=/data/app.db -- sh -c 'exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts \"$SHM\" \"$SOCK\"'"]

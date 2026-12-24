@@ -204,6 +204,12 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
         /// group of the process it says it is (a pid is never kept);
         /// cleared when the connection closes.
         peer_group: ?posix.pid_t = null,
+        /// The pid of the process on the other end, as the kernel
+        /// recorded it when that process connected (`IO.peer_pid`),
+        /// read at accept; null as `peer_group` is. The server pairs a
+        /// process it started only from that process itself (contract
+        /// clause P9). Cleared when the connection closes.
+        peer_pid: ?posix.pid_t = null,
 
         // =====================================================================
         // Public API
@@ -226,6 +232,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             // Pair: `terminate_close` clears it, so a group is never
             // carried over from the connection that held this slot.
             assert(self.peer_group == null);
+            assert(self.peer_pid == null);
             defer if (constants.verify) self.invariants();
 
             self.io = io;
@@ -626,6 +633,7 @@ pub fn ConnectionType(comptime IO: type, comptime options: Options) type {
             self.recv_suspended = false;
             self.send_pos = 0;
             self.peer_group = null;
+            self.peer_pid = null;
             self.state = .closed;
 
             // Notify consumer that the connection closed, with reason.
@@ -868,7 +876,13 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
                 // server has the connection; the server checks it at
                 // READY.
                 const peer_group = self.io.peer_group(accepted_fd);
-                log.info("accepted fd={d} slot={d} group={?d}", .{ accepted_fd, i, peer_group });
+                const peer_pid = self.io.peer_pid(accepted_fd);
+                log.info("accepted fd={d} slot={d} pid={?d} group={?d}", .{
+                    accepted_fd,
+                    i,
+                    peer_pid,
+                    peer_group,
+                });
                 if (peer_group == null) {
                     log.mark.warn("accepted fd={d} slot={d}: the kernel gives no process " ++
                         "group for its peer. A server that started its sidecars pairs no " ++
@@ -883,6 +897,7 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
                     self.on_close_fn,
                 );
                 conn.peer_group = peer_group;
+                conn.peer_pid = peer_pid;
             }
         }
 
@@ -1142,6 +1157,10 @@ const TestIO = struct {
         unreachable; // `try_accept` accepts nothing
     }
 
+    pub fn peer_pid(_: *TestIO, _: fd_t) ?posix.pid_t {
+        unreachable; // `try_accept` accepts nothing
+    }
+
     pub fn shutdown(_: *TestIO, fd: fd_t, how: posix.ShutdownHow) void {
         posix.shutdown(fd, how) catch {};
     }
@@ -1220,6 +1239,7 @@ fn test_init_conn(
     conn.state = .closed;
     conn.recv_message = null;
     conn.peer_group = null;
+    conn.peer_pid = null;
     conn.init(io, pool, fd, ctx, on_frame_fn, null);
 }
 
@@ -1372,6 +1392,7 @@ test "Connection: backpressure suspend and resume" {
     conn.state = .closed;
     conn.recv_message = null;
     conn.peer_group = null;
+    conn.peer_pid = null;
     var ctx = SuspendCtx{
         .frames = undefined,
         .frame_bufs = undefined,
@@ -1508,6 +1529,7 @@ test "Connection: re-entrancy — send_frame from on_frame" {
     conn.state = .closed;
     conn.recv_message = null;
     conn.peer_group = null;
+    conn.peer_pid = null;
     var ctx = ReentrantSendCtx{ .conn_ptr = &conn, .pool_ptr = &pool };
     conn.init(&io, &pool, pair[0], @ptrCast(&ctx), ReentrantSendCtx.on_frame, null);
 
@@ -1573,6 +1595,7 @@ test "Connection: re-entrancy — terminate from on_frame" {
     conn.state = .closed;
     conn.recv_message = null;
     conn.peer_group = null;
+    conn.peer_pid = null;
     var ctx = TerminateCtx{ .conn_ptr = &conn };
     conn.init(&io, &pool, pair[0], @ptrCast(&ctx), TerminateCtx.on_frame, null);
 
@@ -1627,6 +1650,7 @@ test "Connection: peer death delivers recv completion within 1 tick" {
     conn.state = .closed;
     conn.recv_message = null;
     conn.peer_group = null;
+    conn.peer_pid = null;
     conn.init(&io, &pool, pair[0], @ptrCast(&ctx), CloseCtx.on_frame, CloseCtx.on_close);
 
     // Connection has a pending recv. Kill the peer.

@@ -1,6 +1,6 @@
 # Tiger Web project hooks.
 build = npx tigerweb-codegen tigerweb/manifest.json tigerweb/handlers.generated.ts tigerweb/operations.json tigerweb/operations.ts
-start = npx tigerweb-sidecar $SHM $SOCK
+start = exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts $SHM $SOCK
 # A request's body, and a route's data, may be up to 8,192 bytes. (What
 # a worker's failure action is given needs no setting: the framework
 # makes room for it, docs/guide/workers.md.)

@@ -24,11 +24,14 @@
 //!
 //! - a request whose handle dispatches a worker; a run answered (named
 //!   none, threw), or a stopped run's process saying it is free;
-//! - a worker process connects, from the supervisor's child or from a
-//!   process that child started (`npx` starts `node`), with its READY;
+//! - a worker process connects, from the supervisor's child, with its
+//!   READY;
 //! - a worker process connects and lies in READY: another place's id,
 //!   an id reaped, one never given, the other role, or its own id from a
-//!   process that left its group before it connected; each refused;
+//!   process that left its group before it connected; each refused; or
+//!   its own id from a process that child started (`npx` starts `node`),
+//!   which is not the process the server started (contract clause P9):
+//!   the server stops, and is started again;
 //! - the process that connected exits (and, at once or not, a stranger
 //!   takes its pid); the supervisor's child exits while what it started
 //!   runs on; the socket is broken, the bus closes it, the process runs
@@ -50,9 +53,9 @@
 //!   process, while its process's connection was not ready (it closed,
 //!   or the server gave up on it), is freed only once no process of that
 //!   instance runs.
-//! - K4, after every tick: a process the server pairs runs in the group
-//!   of the instance its id names, so that the kill of that group
-//!   reaches it; a READY that lies is refused.
+//! - K4, after every tick: a process the server pairs is the child its
+//!   id names, so that the kill of its group reaches it and its reap
+//!   proves it gone; a READY that lies is refused.
 //! - K5, after every tick: no process of a sidecar instance runs past
 //!   its leader's reap (a member that outlived its leader was killed
 //!   with its group before the reap), but for a process that left its
@@ -91,7 +94,7 @@ const Action = enum {
     idle,
 };
 
-const Lie = enum { other_place, reaped, never_given, role, group_left };
+const Lie = enum { other_place, reaped, never_given, role, group_left, descendant };
 
 const Weights = struct {
     action: PRNG.EnumWeightsType(Action),
@@ -99,16 +102,12 @@ const Weights = struct {
     /// How often a stranger takes the pid of a process that just
     /// exited, before anything else runs.
     stranger_in_window: PRNG.Ratio,
-    /// How often a worker process connects from what its supervisor's
-    /// child started, not from the child itself.
-    descendant: PRNG.Ratio,
 
     fn init(prng: *PRNG) Weights {
         var weights: Weights = .{
             .action = fuzz.random_enum_weights(prng, Action),
             .lie = fuzz.random_enum_weights(prng, Lie),
             .stranger_in_window = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
-            .descendant = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
         };
         weights.action.request = @max(weights.action.request, 20);
         weights.action.worker_connect = @max(weights.action.worker_connect, 20);
@@ -423,10 +422,6 @@ fn worker_connected_pick(env: *Env) ?usize {
 fn worker_connect(env: *Env) void {
     const h = &env.h;
     const index = worker_idle_pick(env) orelse return;
-    if (env.prng.chance(env.weights.descendant) and descendant_room(env)) {
-        h.worker_descendant_become(index);
-        env.stats.connects_descendant += 1;
-    }
     h.worker_connect_ready_sent(index);
     env.stats.connects += 1;
 }
@@ -464,6 +459,11 @@ fn worker_lie(env: *Env) void {
             h.os.group_leave(h.worker_os_process(index).?.pid);
             break :id own;
         },
+        .descendant => id: {
+            h.worker_descendant_become(index);
+            env.stats.connects_descendant += 1;
+            break :id own;
+        },
     };
     if (id == 0 or (lie == .other_place and id == own)) return;
     env.stats.lies += 1;
@@ -473,14 +473,22 @@ fn worker_lie(env: *Env) void {
     h.worker_ready_inject(index, id, role);
     for (0..TestHarness.max_wait_ticks) |_| {
         if (h.io.clients[client].server_closed) break;
+        // Not the process the server started: refused, and it stops.
+        if (h.server.stop != null) break;
         h.tick_server();
     } else @panic("supervisor fuzz: a READY that lies was not refused");
     env.lie_fd = null;
     env.stats.lies_refused += 1;
+    // P9 alone stops the server; nothing else here does.
+    assert((h.server.stop != null) == (lie == .descendant));
     // A sidecar refused exits as its socket closes.
     h.worker_disconnect(index);
     if (h.worker_os_process(index)) |process| h.os.exit(process.pid);
     h.worker_leader_become(index);
+    if (h.server.stop) |reason| {
+        assert(reason == .sidecar_not_child);
+        server_restart(env);
+    }
 }
 
 fn worker_exit(env: *Env) void {

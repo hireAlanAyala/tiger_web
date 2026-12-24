@@ -61,9 +61,16 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   be one it gave, in the role it gave it with, and the kernel must put
   the process on the connection in that process's process group (it
   reads the peer's pid when the server accepts the connection, and that
-  pid's group). It kills a process it gives up on by this id, which is
-  its process group: a sidecar keeps every process it starts in its
-  group. A process that leaves its group (`setsid`, a start hook that
+  pid's group), and the process on the connection must be that process
+  itself, the one the server started: not one it started (an `sh -c`
+  that does not `exec`, `npx`). Such a READY stops the server, which
+  says to start the sidecar with `exec` and no wrapper: whatever maps
+  the shared memory has to be the process whose end the server sees
+  when it reaps it. A process that forks after it connected and leaves
+  its mapping to its child is not caught: an adapter must not do it.
+  It kills a process it gives up on by this id, which is its process
+  group: a sidecar keeps every process it starts in its group. A
+  process that leaves its group (`setsid`, a start hook that
   daemonizes) is not reached by that kill, and one that left before it
   connected, or that runs in another pid namespace (`docker run`), is
   refused. A worker process is started only so: without

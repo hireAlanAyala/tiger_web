@@ -3979,6 +3979,98 @@ test "scaffolded project: the built server kills a sidecar stuck in a handler an
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
 }
 
+test "scaffolded project: a start line with a process around the sidecar stops the server" {
+    // Contract clause P9: the server pairs only the process it started.
+    // The template's line (`exec node --import tsx ...`, which every
+    // other test here runs under `start` and `dev`) is that process. A
+    // line with npx in it, or a shell that forks for `node` (one with no
+    // exec: dash, Debian's and Ubuntu's sh, forks for a lone command,
+    // and every shell for one followed by another), starts the handlers
+    // in a process below it: the server stops at its READY, exits 1 and
+    // says what to write.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
+    }
+
+    const lines = [_][]const u8{
+        "exec npx tigerweb-sidecar \"$SHM\" \"$SOCK\"",
+        "node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts " ++
+            "\"$SHM\" \"$SOCK\"; exit $?",
+    };
+    const arena = shell.arena.allocator();
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_refused", ".sock");
+    defer std.fs.cwd().deleteFile(socket_path) catch {};
+
+    for (lines) |line| {
+        const log_path = try shell.fmt("{s}/refused.log", .{project});
+        std.fs.cwd().deleteFile(log_path) catch {};
+        var child = std.process.Child.init(&.{
+            "sh",
+            "-c",
+            "exec \"$0\" start --port=0 --db=built.db --sidecar=\"$2\" -- sh -c \"$1\" " ++
+                ">port.txt 2>refused.log",
+            cli_exe,
+            line,
+            socket_path,
+        }, arena);
+        child.cwd = project;
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Ignore;
+        try child.spawn();
+        const exit_code = for (0..ready_poll_count_max) |_| {
+            const result = std.posix.waitpid(child.id, std.c.W.NOHANG);
+            if (result.pid == child.id) {
+                try std.testing.expect(std.c.W.IFEXITED(result.status));
+                break std.c.W.EXITSTATUS(result.status);
+            }
+            std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+        } else {
+            std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+            _ = std.posix.waitpid(child.id, 0);
+            return error.ServerNeverStopped;
+        };
+        // What a server that exits leaves: its shared memory (and its
+        // socket, removed above).
+        // The port is the first line; what the processes it started
+        // wrote to stdout follows it.
+        const stdout_text = try std.fs.cwd().readFileAlloc(
+            arena,
+            try shell.fmt("{s}/port.txt", .{project}),
+            1 << 20,
+        );
+        const port_line = stdx.cut(stdout_text, "\n").?[0];
+        const port = try std.fmt.parseInt(u16, port_line, 10);
+        paths.shared_memory_remove(port);
+        std.fs.cwd().deleteFile(socket_path) catch {};
+
+        const log_text = try std.fs.cwd().readFileAlloc(arena, log_path, 1 << 20);
+        errdefer std.debug.print("{s}\n", .{log_text});
+        try std.testing.expectEqual(@as(u8, 1), exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "a process it started holds " ++
+            "the connection") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "exec node --import tsx " ++
+            "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts $SHM $SOCK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "the server stops") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+    }
+}
+
 test "scaffolded project: dev kills a sidecar stuck in a handler and starts another" {
     // As the built server does (above): `dev` runs the server with its
     // supervisor, which kills the sidecar's group and starts another.
@@ -4344,7 +4436,8 @@ pub const ProjectServer = struct {
             "sh",
             "-c",
             "exec \"$0\" start --port=\"$2\" --db=built.db --sidecar=\"$1\" -- " ++
-                "sh -c 'exec npx tigerweb-sidecar \"$SHM\" \"$SOCK\"' " ++
+                "sh -c 'exec node --import tsx " ++
+                "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts \"$SHM\" \"$SOCK\"' " ++
                 ">port.txt 2>>dev.log",
             cli_exe,
             socket_path,
@@ -4475,7 +4568,7 @@ pub const ProjectServer = struct {
 
     /// The processes of the sidecar that answers requests, now running:
     /// those whose command line names `tigerweb-sidecar`, that run in the
-    /// project's directory (the `sh` of the start hook, `npx`, `node`),
+    /// project's directory (`node`, which the start hook's `sh` became),
     /// and that the server started with `TIGERWEB_ROLE=requests` (not its
     /// worker processes, started the same way with `TIGERWEB_ROLE=worker`).
     fn sidecar_processes(dev: *const ProjectServer) ![]const std.posix.pid_t {

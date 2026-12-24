@@ -209,6 +209,66 @@ pub fn ServerProcessesType(comptime Server: type) type {
             return true;
         }
 
+        /// Contract clause P9: the READY on `connection_index`, which
+        /// `sidecar_ready_attested` let through, comes from the process
+        /// the supervisor started itself, and not from one that process
+        /// started. The peer's pid, as the kernel recorded it at the
+        /// connect (`IO.peer_pid`), must be the child's: `group`, the
+        /// pid `fork` returned, which no other process can have while
+        /// the child is not reaped, and the server forgets the child
+        /// before then (`supervised_reaped`). The reap is the server's
+        /// one proof that a process runs no more, and it proves the
+        /// death of the child alone: a wrapper's child (`sh -c` that
+        /// forks, `npx`) would map the region and still run when the
+        /// wrapper is reaped. A server that supervises nothing has no
+        /// child to compare with.
+        ///
+        /// Not caught: a process that forks after it connected, before
+        /// or after its READY, and leaves the mapping to its child.
+        /// Linux records the connecting process, macOS the last to use
+        /// the socket, so the two may answer differently for it; either
+        /// way it is a wrong adapter, which P9 forbids and nothing here
+        /// can see.
+        pub fn sidecar_ready_child(
+            server: *const Server,
+            connection_index: u8,
+            ready: protocol.ReadyPayload,
+        ) bool {
+            assert(connection_index < sidecar_connections_max);
+            if (!server.supervised.enabled) return true;
+            // Pair: `sidecar_ready_attested` found it, from its group.
+            const process = server.supervised.of_id(ready.process).?;
+            const connection = &server.sidecar_bus.connections[connection_index];
+            assert(connection.peer_group.? == process.group);
+            // A group is read from a pid: none without one.
+            const peer_pid = connection.peer_pid.?;
+            if (peer_pid == process.group) return true;
+            log.mark.err("sidecar: slot {d}: process 0x{x} connected as pid {d}, and the " ++
+                "process this server started with that id is pid {d}: a process it started " ++
+                "holds the connection. The handler process must be the process the server " ++
+                "starts, with nothing around it (an `sh -c` that does not exec, npx): " ++
+                "begin its start line with exec. For a TypeScript project: " ++
+                start_line_typescript ++ " (where sh is dash, as on Debian and Ubuntu, " ++
+                "`sh -c 'node ...'` forks, and where it is bash, as on macOS, it does not, so " ++
+                "a line without exec can work on one machine and not on another). The " ++
+                "server stops", .{ connection_index, ready.process, peer_pid, process.group });
+            return false;
+        }
+
+        /// What a TypeScript project's `.tigerweb` says to start its
+        /// processes with (`templates/ts/dot-tigerweb`): `node` itself,
+        /// with the TypeScript loader in it, and no process around it.
+        pub const start_line_typescript = "exec node --import tsx " ++
+            "node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts $SHM $SOCK";
+
+        /// The server cannot go on serving correctly, for `reason`, which
+        /// was said where it was found: it stops (`Server.stop`). The
+        /// first reason is kept.
+        pub fn stop_ask(server: *Server, reason: Server.Stop) void {
+            if (server.stop == null) server.stop = reason;
+            assert(server.stop != null);
+        }
+
         /// The connection of the worker process on `connection_index`
         /// has closed, and the close is about to free the entry of the
         /// run out to it (`Workers.workers_of_ended_process`). Freed is

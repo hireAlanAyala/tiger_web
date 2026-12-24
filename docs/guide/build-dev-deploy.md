@@ -105,7 +105,7 @@ In the project directory:
 
 ```
 tiger-web schema --db=app.db apply schema.sql
-tiger-web start --port=3000 --db=app.db -- sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'
+tiger-web start --port=3000 --db=app.db -- sh -c 'exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts "$SHM" "$SOCK"'
 ```
 
 `start`, `schema` and `trace` are commands of your project's server.
@@ -127,6 +127,16 @@ arguments.
   the server when it connects. The sidecar refuses to start without the
   role (a worker process without its id too), so a wrapper that clears
   the environment has to pass all four on.
+- The command must become the process that runs your handlers: the
+  server pairs only the process it started itself, so that when that
+  process ends it knows nothing of the handlers runs any more. Start
+  it with `exec`, and run `node` with no `npx` around it, as above. A
+  shell that runs `node` without `exec` forks where `sh` is dash
+  (Debian, Ubuntu, the template's Docker image) and not where it is
+  bash (macOS, Fedora), so such a line can work on one machine and not
+  on the server; `npx` always starts other processes. A sidecar
+  that is not the process the server started is refused, and the
+  server stops, saying the line to use.
 - Keep what the command starts in its process group: the server pairs
   only a sidecar that runs in the group of the process it started, so
   that when it stops one it stops everything that process started. A

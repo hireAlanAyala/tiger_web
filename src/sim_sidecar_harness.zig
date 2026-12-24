@@ -1895,7 +1895,11 @@ pub const TestHarness = struct {
         }
         // The kernel's answer for a connection's peer: the group, now,
         // of the pid that connected it.
-        h.io.peer_groups = .{ .context = h, .group_of_client = peer_group_of_client };
+        h.io.peer_groups = .{
+            .context = h,
+            .group_of_client = peer_group_of_client,
+            .pid_of_client = peer_pid_of_client,
+        };
         if (!h.supervised) {
             // Each sidecar a process of someone else's, with an id of its
             // own drawing.
@@ -1954,6 +1958,15 @@ pub const TestHarness = struct {
         }
         for (&h.workers) |*worker| {
             if (worker.connected()) worker.disconnect();
+        }
+        // A server that stopped itself is not ticked again (main.zig
+        // exits): only its IO runs, for the closes to be read.
+        if (h.server.stop != null) {
+            for (0..max_wait_ticks) |_| {
+                if (all_bus_connections_closed(h)) break;
+                h.io.run_for_ns(10 * std.time.ns_per_ms);
+                h.kills_take();
+            } else @panic("server_stop: a stopped server's connections did not close");
         }
         if (!all_bus_connections_closed(h)) {
             h.run_server_until(all_bus_connections_closed);
@@ -2494,6 +2507,9 @@ pub const TestHarness = struct {
 
     /// One tick of the server and its IO: the sidecars do nothing.
     pub fn tick_server(h: *TestHarness) void {
+        // Pair with main.zig's `server_stop_check`: a server that
+        // stopped is not run again.
+        assert(h.server.stop == null);
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
@@ -2510,6 +2526,7 @@ pub const TestHarness = struct {
 
     /// One tick of everything.
     pub fn tick_all(h: *TestHarness) void {
+        assert(h.server.stop == null);
         h.server.tick();
         h.worker_calls_take();
         h.kills_take();
@@ -2665,6 +2682,16 @@ pub const TestHarness = struct {
     /// that pid any more.
     fn peer_group_of_client(context: *anyopaque, client_index: usize) ?std.posix.pid_t {
         const h: *TestHarness = @ptrCast(@alignCast(context));
+        const pid = peer_pid_of_client(context, client_index) orelse return null;
+        return h.os.group_of(pid);
+    }
+
+    /// The pid that connected `client_index`'s socket, as the kernel
+    /// recorded it (`SimIO.peer_groups`): the supervisor's child, or
+    /// what it started (`actor_descendant`). Null for a client that is
+    /// none of the sidecars'.
+    fn peer_pid_of_client(context: *anyopaque, client_index: usize) ?std.posix.pid_t {
+        const h: *TestHarness = @ptrCast(@alignCast(context));
         const pid: std.posix.pid_t = pid: {
             if (client_index == h.sidecar.slot) break :pid h.sidecar.connected_pid;
             if (client_index == h.sidecar_b.slot) break :pid h.sidecar_b.connected_pid;
@@ -2674,7 +2701,7 @@ pub const TestHarness = struct {
             return null;
         };
         assert(pid > 0);
-        return h.os.group_of(pid);
+        return pid;
     }
 
     /// Wait, ticking the supervisor alone, until its `place` runs a

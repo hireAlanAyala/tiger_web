@@ -971,7 +971,7 @@ fn read_dot_tigerweb(allocator: std.mem.Allocator) ?DotTigerweb {
         stderr.print(
             "error: no .tigerweb file — run 'tiger-web new' or create one with:\n" ++
                 "  build = <your build command>\n" ++
-                "  start = <your sidecar command>\n",
+                "  start = exec <your sidecar command, the process itself: no npx>\n",
             .{},
         ) catch {};
         return null;

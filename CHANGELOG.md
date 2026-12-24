@@ -6,6 +6,35 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#69](https://github.com/hireAlanAyala/tiger_web/pull/69)
+
+  The server pairs only the process it started itself. Before, a READY from a process that
+  process started (the `node` an `npx` or an `sh` around it had started) was paired, and the
+  process the server reaps, the one whose end it can prove, was not the one that mapped the
+  shared memory and ran the handlers.
+
+  - Breaking, for every TypeScript project: the `.tigerweb` start line, and the Dockerfile's,
+    must become `node` itself. Change
+
+    ```
+    start = npx tigerweb-sidecar $SHM $SOCK
+    ```
+
+    to
+
+    ```
+    start = exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts $SHM $SOCK
+    ```
+
+    and, in the Dockerfile's `CMD`, `sh -c 'exec npx tigerweb-sidecar "$SHM" "$SOCK"'` to
+    `sh -c 'exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts
+    "$SHM" "$SOCK"'`. A server started with the old line stops at the first READY (exit 1) and
+    says the line to use. Keep `exec`: where `sh` is dash (Debian, Ubuntu, the template's
+    Docker image) `sh -c 'node ...'` forks, and where it is bash (macOS, Fedora) it does not,
+    so a line without it can work on one machine and stop the server on another.
+  - Not caught: a process that forks after it connected and leaves the shared memory to its
+    child. An adapter must not do it.
+
 - [#18](https://github.com/hireAlanAyala/tiger_web/pull/18)
 
   A server refuses a sidecar whose generated table is from another build. Before, a

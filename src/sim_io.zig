@@ -129,6 +129,8 @@ pub const SimIO = struct {
     pub const PeerGroups = struct {
         context: *anyopaque,
         group_of_client: *const fn (context: *anyopaque, client_index: usize) ?std.posix.pid_t,
+        /// The pid that connected the client, as the kernel recorded it.
+        pid_of_client: *const fn (context: *anyopaque, client_index: usize) ?std.posix.pid_t,
     };
 
     pub const SimClient = struct {
@@ -668,6 +670,26 @@ pub const SimIO = struct {
             assert(client.accepted);
             if (self.peer_groups) |groups| {
                 return groups.group_of_client(groups.context, index);
+            }
+            return self.client_peer_group(index);
+        }
+        unreachable; // Only an fd `try_accept` returned is asked about.
+    }
+
+    /// The pid of the process on the other end of an accepted client,
+    /// as the kernel recorded it when it connected (`IO.peer_pid`): read
+    /// from `peer_groups` when a test runs processes of its own;
+    /// otherwise the number of its group (`client_peer_group`), whose
+    /// leader it is, as the process a supervisor started is; null when
+    /// `peer_group_known` is false.
+    pub fn peer_pid(self: *SimIO, fd: fd_t) ?std.posix.pid_t {
+        assert(fd > 0);
+        if (!self.peer_group_known) return null;
+        for (&self.clients, 0..) |*client, index| {
+            if (client.fd != fd) continue;
+            assert(client.accepted);
+            if (self.peer_groups) |groups| {
+                return groups.pid_of_client(groups.context, index);
             }
             return self.client_peer_group(index);
         }
