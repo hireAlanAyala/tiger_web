@@ -1413,7 +1413,7 @@ fn call_next(env: *Env) ?Call {
     const region = env.server.shm_bus.region orelse return null;
     for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
         const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (server_seq <= seen.*) continue;
+        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
         seen.* = server_seq;
         if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
         // A CRC of zero: no CALL here, or one withdrawn.
@@ -1462,7 +1462,7 @@ fn result_publish(slot: anytype, response_len: u32) void {
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
     slot.header.slot_state = .result_written;
     const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, current +% 1, .release);
+    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
 }
 
 /// A frame the server reads and cannot use: it is not waited for again,

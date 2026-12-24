@@ -2195,7 +2195,7 @@ fn calls_take(env: *Env) void {
     const region = env.server.shm_bus.region orelse return;
     for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
         const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (server_seq <= seen.*) continue;
+        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
         seen.* = server_seq;
         if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
         if (slot.header.request_crc == 0) continue;
@@ -2536,5 +2536,5 @@ fn result_write(env: *Env, call: Call, flag: protocol.ResultFlag, data: []const 
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
     slot.header.slot_state = .result_written;
     const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, current +% 1, .release);
+    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
 }

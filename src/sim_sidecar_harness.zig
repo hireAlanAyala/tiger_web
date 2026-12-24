@@ -721,7 +721,7 @@ pub const SimSidecar = struct {
 
         for (&region.slots, &self.last_seen_server_seq, 0..) |*shm_slot, *last_seq, slot_idx| {
             const server_seq = @atomicLoad(u32, &shm_slot.header.server_seq, .acquire);
-            if (server_seq <= last_seq.*) continue;
+            if (!shm_layout.sequence_new(server_seq, last_seq.*)) continue;
             last_seq.* = server_seq;
 
             // A CALL is run by the process its slot names, as the
@@ -1020,7 +1020,12 @@ pub const SimSidecar = struct {
         // Bump sidecar_seq — release store so server's acquire load
         // sees all response writes.
         const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-        @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
+        @atomicStore(
+            u32,
+            &shm_slot.header.sidecar_seq,
+            shm_layout.sequence_next(current_seq),
+            .release,
+        );
 
         self.calls_processed += 1;
     }
@@ -1097,7 +1102,12 @@ pub const SimSidecar = struct {
         shm_slot.header.response_crc = crc.final();
         shm_slot.header.slot_state = .result_written;
         const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-        @atomicStore(u32, &shm_slot.header.sidecar_seq, current_seq + 1, .release);
+        @atomicStore(
+            u32,
+            &shm_slot.header.sidecar_seq,
+            shm_layout.sequence_next(current_seq),
+            .release,
+        );
     }
 
     /// The CALLs of an operation a worker's end submitted: its first

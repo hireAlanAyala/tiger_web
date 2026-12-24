@@ -107,6 +107,30 @@ pub inline fn crc_frame(len: u32, payload: []const u8) u32 {
     return crc.final();
 }
 
+/// The number a slot's sequence takes next: one more, wrapping, and 0
+/// skipped. 0 is the number of a slot that has never held a frame
+/// (the region is zeroed), so a reader that starts at 0 takes nothing
+/// from it. Every writer of `server_seq` and `sidecar_seq`, in every
+/// language, moves it this way (packages/vectors/shm_layout.json:
+/// sequence), and every reader asks only whether it is a number it has
+/// not taken (`sequence_new`), never whether it is greater: a slot
+/// sees 2^32 frames in about 50 days at 1,000 a second, and an order
+/// compare stops it there for good.
+pub fn sequence_next(sequence: u32) u32 {
+    const next = sequence +% 1;
+    const result = if (next == 0) 1 else next;
+    assert(result != 0);
+    assert(result != sequence);
+    return result;
+}
+
+/// Whether a reader that last took `seen` has a frame to look at:
+/// a number that is not 0 and not the one it took. Equality only
+/// (`sequence_next`).
+pub fn sequence_new(sequence: u32, seen: u32) bool {
+    return sequence != 0 and sequence != seen;
+}
+
 // =====================================================================
 // Tests
 // =====================================================================
@@ -167,4 +191,23 @@ test "assert_slot_header_layout accepts a SlotHeader with no state byte" {
         _pad: [24]u8,
     };
     comptime assert_slot_header_layout(PadOnly);
+}
+
+test "sequence_next wraps past the most and skips 0" {
+    try std.testing.expectEqual(@as(u32, 1), sequence_next(0));
+    try std.testing.expectEqual(@as(u32, 2), sequence_next(1));
+    const most = std.math.maxInt(u32);
+    try std.testing.expectEqual(most, sequence_next(most - 1));
+    try std.testing.expectEqual(@as(u32, 1), sequence_next(most));
+}
+
+test "sequence_new is equality, not order" {
+    // A slot never written: nothing to take.
+    try std.testing.expect(!sequence_new(0, 0));
+    // The number taken last: nothing new.
+    try std.testing.expect(!sequence_new(7, 7));
+    try std.testing.expect(sequence_new(8, 7));
+    // Across the wrap: smaller, and new.
+    const most = std.math.maxInt(u32);
+    try std.testing.expect(sequence_new(sequence_next(most), most));
 }

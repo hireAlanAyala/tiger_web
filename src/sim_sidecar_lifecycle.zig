@@ -15,6 +15,7 @@ const two_trips_path = sidecar_harness.two_trips_path;
 const registry_checksum_compiled = sidecar_harness.registry_checksum_compiled;
 const Server = sidecar_harness.Server;
 const constants = @import("framework/constants.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const worker_operation = sidecar_harness.worker_operation;
 const native_operation = sidecar_harness.native_operation;
 const TestHarness = sidecar_harness.TestHarness;
@@ -114,6 +115,43 @@ test "sidecar: basic request-response" {
     try resp.expect_ok();
     // A request answered is no failure.
     try expect_no_failures_counted(&h, failures_before);
+}
+
+test "sidecar: requests are answered across the sequence numbers' wrap" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    // Every slot has carried 2^32 - 2 CALLs and answered as many: the
+    // next CALL on a slot takes the most number, and the one after it
+    // wraps to 1, skipping 0; the answers' count wraps the same way.
+    const most = std.math.maxInt(u32);
+    const region = h.server.shm_bus.region.?;
+    for (&region.slots, 0..) |*slot, index| {
+        h.server.shm_bus.server_seqs[index] = most - 1;
+        @atomicStore(u32, &slot.header.server_seq, most - 1, .release);
+        @atomicStore(u32, &slot.header.sidecar_seq, most - 1, .release);
+        h.sidecar.last_seen_server_seq[index] = most - 1;
+    }
+
+    // Enough requests that a slot is used on both sides of the wrap.
+    for (0..4) |_| {
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp.expect_ok();
+        h.prepare_next_request();
+    }
+    var wrapped: u32 = 0;
+    for (&region.slots, 0..) |*slot, index| {
+        const seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
+        try std.testing.expectEqual(h.server.shm_bus.server_seqs[index], seq);
+        try std.testing.expect(seq != 0);
+        if (seq < most - 1) wrapped += 1;
+    }
+    try std.testing.expect(wrapped > 0);
 }
 
 test "sidecar: down at startup → nothing applied" {
@@ -756,7 +794,8 @@ test "sidecar: crash mid-RESULT — CRC mismatch yields nothing applied, no corr
     shm_slot.header.response_crc = 0xDEADBEEF; // intentionally wrong
 
     // Bump sidecar_seq — makes the server think a RESULT is ready.
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, shm_slot.header.sidecar_seq + 1, .release);
+    const answers = shm_slot.header.sidecar_seq;
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, shm_layout.sequence_next(answers), .release);
 
     // Now tick the server — it should detect CRC mismatch and NOT
     // deliver the corrupted frame. The slot remains pending.
@@ -1132,7 +1171,7 @@ test "sidecar: the response timeout kills the process that does not answer, not 
     try std.testing.expect(h.server.pipeline_slots[1].channel.? == &h.server.sidecar_channels[0]);
 
     // Connection 0's process answers the request it held back.
-    h.sidecar.last_seen_server_seq[1] = held_seq - 1;
+    h.sidecar.last_seen_server_seq[1] = held_seq -% 1;
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
     try resps.a.expect_failure(.nothing_applied);
     try resps.b.expect_ok();

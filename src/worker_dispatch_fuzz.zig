@@ -33,6 +33,7 @@ const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const protocol = @import("framework/protocol.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 const PRNG = @import("stdx").PRNG;
@@ -109,6 +110,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     var wd = WorkerDispatch.init_test();
     defer wd.deinit_test();
+    // Half the seeds start every slot a few frames short of the
+    // sequence number's wrap, so that the wrap and its skip of 0 are
+    // run through as often as a fresh slot (`shm_layout.sequence_next`).
+    if (prng.boolean()) {
+        for (&wd.server_seqs) |*sequence| {
+            sequence.* = std.math.maxInt(u32) - prng.range_inclusive(u32, 0, 8);
+        }
+    }
 
     var fuzz: Fuzz = .{ .wd = &wd, .prng = &prng };
 
@@ -561,7 +570,7 @@ fn refused_query(fuzz: *Fuzz, slot: u8) void {
     const server_seq = wd.server_seqs[slot];
     wd.poll_completions(&DummyStorage{}, fuzz.tick);
     // Answered either way: [tag][request_id][query_id], no row set.
-    assert(wd.server_seqs[slot] == server_seq +% 1);
+    assert(wd.server_seqs[slot] == shm_layout.sequence_next(server_seq));
     const answer = &wd.region.?.slots[slot];
     assert(answer.header.request_len == 1 + 8 + 2);
     assert(answer.request[0] == @intFromEnum(protocol.CallTag.query_result));

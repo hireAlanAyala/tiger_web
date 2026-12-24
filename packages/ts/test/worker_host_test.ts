@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
 import { operation } from "../src/operation.ts";
-import { crcFrame } from "../src/shm_layout.ts";
+import { crcFrame, sequenceNext } from "../src/shm_layout.ts";
 import {
   buildCallFrame, ResultFlag, SlotHeader, worker_queries_max, worker_result_max,
 } from "../src/protocol_generated.ts";
@@ -144,10 +144,11 @@ function regionWithHost(): { buf: Buffer; host: WorkerHost } {
 
 const headerOf = (slot: number) => regionHeader + slot * slotPair;
 
-/** The server raises server_seq last: the frame is whole before it. */
+/** The server moves server_seq to its next number last: the frame is
+ *  whole before it. The number wraps past 2^32 - 1 to 1. */
 function serverSeqRaise(buf: Buffer, slot: number): void {
   const at = headerOf(slot) + serverSeqAt;
-  buf.writeUInt32LE(buf.readUInt32LE(at) + 1, at);
+  buf.writeUInt32LE(sequenceNext(buf.readUInt32LE(at)), at);
 }
 
 /** The server's frame in a slot's request area: its length, its CRC. */
@@ -365,6 +366,22 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     JSON.stringify(seen.rows));
   check("a query the server could not run rejects", String(seen.refused).startsWith(
     "db.query failed (the server's log says why)"), String(seen.refused));
+}
+
+// --- A run's queries are answered across the sequence number's wrap:
+// the CALL takes 2^32 - 1, the first QUERY_RESULT 1, skipping 0.
+{
+  console.log("queries across the wrap:");
+  const { buf, host } = regionWithHost();
+  const queries: string[] = [];
+  buf.writeUInt32LE(0xffff_fffe, headerOf(1) + serverSeqAt);
+  dispatch(buf, 1, mine, 55n, "reads", "{}");
+  const ended = await pump(host, () => !host.running && resultOf(buf, 1, 55n) !== null,
+    { buf, slot: 1, queries });
+  check("the run ended, its three queries answered", ended && queries.length === 3,
+    queries.join("|"));
+  check("the slot's number wrapped", buf.readUInt32LE(headerOf(1) + serverSeqAt) === 3,
+    String(buf.readUInt32LE(headerOf(1) + serverSeqAt)));
 }
 
 // --- A run makes at most worker_queries_max queries; the next is
