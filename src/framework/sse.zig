@@ -11,9 +11,29 @@ pub const status_and_headers = "HTTP/1.1 200 OK\r\n" ++
     "Cache-Control: no-cache\r\n" ++
     "Connection: close\r\n";
 
+/// An SSE `retry` field of the most digits, as an event of its own: a
+/// whole line and a blank one. A reader of events sets its wait from it
+/// and dispatches nothing.
+pub const retry_event_max = "retry: ".len + 10 + "\n\n".len;
+
+/// Write the `retry` event of `retry_ms` into `buf`: the bytes written.
+pub fn retry_event(buf: *[retry_event_max]u8, retry_ms: u32) []const u8 {
+    assert(retry_ms > 0);
+    var digits_buf: [10]u8 = undefined;
+    const digits = stdx.format_u32(&digits_buf, retry_ms);
+    const parts = [_][]const u8{ "retry: ", digits, "\n\n" };
+    return buf[0..write_parts(buf, &parts)];
+}
+
 /// SSE response headers — Content-Type: text/event-stream, Connection: close.
-/// Optionally includes a Set-Cookie header.
-pub fn encode_headers(buf: []u8, set_cookie_header: ?[]const u8) usize {
+/// Optionally includes a Set-Cookie header. With `retry_ms`, the body
+/// begins with that `retry` event: the one answer of a request that
+/// asked for a stream and cannot be given one (`http.Request.polls`),
+/// so that its client asks again after that wait, a slow poll, and not
+/// at once. Every caller says which; the retry is within `headers_max`
+/// (the room for a cookie is wider than the longest cookie by more than
+/// it: asserted in `http_response.zig`), so no answer's budget knows it.
+pub fn encode_headers(buf: []u8, set_cookie_header: ?[]const u8, retry_ms: ?u32) usize {
     var pos: usize = 0;
 
     const status_line = status_and_headers;
@@ -30,6 +50,13 @@ pub fn encode_headers(buf: []u8, set_cookie_header: ?[]const u8) usize {
     stdx.copy_disjoint(.exact, u8, buf[pos..][0..crlf.len], crlf);
     pos += crlf.len;
 
+    if (retry_ms) |retry| {
+        var event_buf: [retry_event_max]u8 = undefined;
+        const event = retry_event(&event_buf, retry);
+        stdx.copy_disjoint(.exact, u8, buf[pos..][0..event.len], event);
+        pos += event.len;
+    }
+    assert(pos <= headers_max);
     return pos;
 }
 
@@ -138,14 +165,14 @@ fn event_size(
 /// is one empty line), and one more than its line breaks: a content
 /// that ends with a break ends with an empty line, which the browser
 /// joins back as that final LF.
-const Lines = struct {
+pub const Lines = struct {
     content: []const u8,
     position: usize = 0,
     done: bool = false,
     breaks: usize = 0,
     break_bytes: usize = 0,
 
-    fn next(lines: *Lines) ?[]const u8 {
+    pub fn next(lines: *Lines) ?[]const u8 {
         if (lines.done) return null;
         const start = lines.position;
         const end = std.mem.indexOfAnyPos(u8, lines.content, start, "\r\n") orelse {
@@ -313,9 +340,10 @@ pub const headers_max = (status_and_headers ++ "\r\n").len + 256; // room for Se
 // written into the connection's own send buffer while no other part of
 // it is being sent (`connection.zig`, `.streaming`).
 //
-// No part of a stream is ever the terminating chunk (`0\r\n\r\n`), and
-// nothing in the server writes one: a stream ends only by its
-// connection being closed, from either side, before it. Measured
+// No part of a Datastar stream is ever the terminating chunk
+// (`0\r\n\r\n`): such a stream ends only by its connection being closed,
+// from either side, before it. (An engine's stream the server ends is
+// ended with it: `stream_end_chunk`.) Measured
 // (Chromium 158, Datastar 1.0.0-RC.7): Datastar opens a stream again
 // only when it ends as an error, and a chunked response cut before its
 // terminating chunk is one; a stream that ends with it is finished,
@@ -371,7 +399,20 @@ pub fn encode_stream_open(
     set_cookie_header: ?[]const u8,
     page: []const u8,
 ) StreamBytes {
-    const event = encode_stream_event(buf, page);
+    const event_len = encode_patch_event(buf[stream_event_offset..], page);
+    return stream_open_frame(buf, set_cookie_header, event_len);
+}
+
+/// The answer that opens a stream around an event of `event_len` bytes
+/// already written at `stream_event_offset` in `buf` (a Datastar patch
+/// event, or the engine's `kissly` event, `kissly.zig`): the stream's
+/// headers and the chunk's size line before it, its CR LF after.
+pub fn stream_open_frame(
+    buf: []u8,
+    set_cookie_header: ?[]const u8,
+    event_len: usize,
+) StreamBytes {
+    const event = stream_event_frame(buf, event_len);
     const headers_len = stream_headers_len(set_cookie_header);
     assert(headers_len <= event.offset);
     const start = event.offset - headers_len;
@@ -383,6 +424,12 @@ pub fn encode_stream_open(
 /// `buf`, and fits (`http_response.stream_page_fits`).
 pub fn encode_stream_event(buf: []u8, page: []const u8) StreamBytes {
     const event_len = encode_patch_event(buf[stream_event_offset..], page);
+    return stream_event_frame(buf, event_len);
+}
+
+/// An event of `event_len` bytes already written at
+/// `stream_event_offset` in `buf`, as one chunk of a stream.
+pub fn stream_event_frame(buf: []u8, event_len: usize) StreamBytes {
     assert(event_len > 0);
     assert(event_len <= stream_chunk_size_max);
     const tail_start = stream_event_offset + event_len;
@@ -397,6 +444,13 @@ pub fn encode_stream_event(buf: []u8, page: []const u8) StreamBytes {
         .len = @intCast(head.len + event_len + stream_chunk_tail.len),
     };
 }
+
+/// The chunk that ends a chunked response. An engine's stream the server
+/// ends is ended with it (`docs/plans/client-travel.md`, section 3, "A
+/// live event"): the engine opens a stream again after a clean end too,
+/// and without it a browser logs an error at each end. A Datastar
+/// stream never is (above).
+pub const stream_end_chunk = "0\r\n\r\n";
 
 /// A stream's heartbeat: one chunk holding an SSE comment.
 pub fn encode_stream_heartbeat(buf: []u8) StreamBytes {
@@ -417,12 +471,8 @@ pub fn encode_stream_refusal(
     set_cookie_header: ?[]const u8,
     retry_ms: u32,
 ) StreamBytes {
-    assert(retry_ms > 0);
-    var digits_buf: [10]u8 = undefined;
-    const digits = stdx.format_u32(&digits_buf, retry_ms);
-    var event_buf: ["retry: ".len + 10 + "\n\n".len]u8 = undefined;
-    const event_parts = [_][]const u8{ "retry: ", digits, "\n\n" };
-    const event = event_buf[0..write_parts(&event_buf, &event_parts)];
+    var event_buf: [retry_event_max]u8 = undefined;
+    const event = retry_event(&event_buf, retry_ms);
 
     const headers_len = stream_headers_len(set_cookie_header);
     write_stream_headers(buf[0..headers_len], set_cookie_header);

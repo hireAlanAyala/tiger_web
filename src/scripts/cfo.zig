@@ -104,6 +104,7 @@ const Fuzzer = enum {
     call_text,
     json_validate,
     json_check,
+    prefetch_params,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -175,6 +176,10 @@ const Fuzzer = enum {
         // test of the boundary that keeps a failure operation's body
         // parseable.
         .json_check = 1,
+        // Any bytes of body, query and path through the readers a
+        // native prefetch runs before any handler: cheap per event,
+        // and the one test of them against what a client may send.
+        .prefetch_params = 2,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

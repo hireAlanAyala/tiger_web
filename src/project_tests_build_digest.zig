@@ -16,6 +16,7 @@
 //! is in its binary.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
@@ -87,14 +88,15 @@ test "scaffolded project: the server refuses a table of another build of the sam
     try dir.writeFile(.{ .sub_path = table_path, .data = table_old });
 
     // Short, and not in the project: a socket path has 107 bytes.
-    const socket_path = try shell.fmt("/tmp/tigerweb-build-{d}.sock", .{std.os.linux.getpid()});
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_build", ".sock");
     defer std.fs.cwd().deleteFile(socket_path) catch {};
 
     var server = try ProjectServer.start_built(shell, project, socket_path, 0);
     defer server.stop();
 
     const port = server.port;
-    defer project_tests.shared_memory_remove(shell, port);
+    defer paths.shared_memory_remove(port);
 
     // Refused, and refused again when the server starts another: never
     // paired, so a request is answered that nothing was applied.

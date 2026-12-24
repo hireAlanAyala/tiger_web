@@ -22,7 +22,7 @@ const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
 
-const Connection = ConnectionType(SimIO, App.request_body_max);
+const Connection = ConnectionType(SimIO, App.request_body_max, false);
 
 const client = 0;
 const listen_fd: SimIO.fd_t = 1;
@@ -93,6 +93,12 @@ const Harness = struct {
         h.sent += 1;
     }
 
+    /// A part sent within the call that started it: the caller is told
+    /// by the result, where a later end is told by `on_stream_sent`.
+    fn told(h: *Harness, sent: Connection.Sent) void {
+        if (sent == .sent) on_stream_sent(@ptrCast(h), &h.conn);
+    }
+
     fn tick(h: *Harness) void {
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.conn.invariants();
@@ -113,7 +119,8 @@ const Harness = struct {
             if (h.ready > ready_before) break;
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqual(.ready, h.conn.state);
-        h.conn.is_datastar_request = true;
+        // Which client it is the connection read from the request.
+        try std.testing.expect(h.conn.client() == .datastar);
         h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
     }
 
@@ -121,7 +128,7 @@ const Harness = struct {
         try h.request();
         h.sent = 0;
         h.closed = 0;
-        h.conn.stream_open(page, null);
+        h.told(h.conn.stream_open(page, null));
         try std.testing.expectEqual(.streaming, h.conn.state);
     }
 
@@ -221,7 +228,7 @@ test "stream: opened, then three events, each one chunk of one event, sent in or
     for (1..4) |event| {
         const page = page_lines(&page_buf[event], @intCast(event), @intCast(event * 5));
         const before = h.received().len;
-        h.conn.stream_event(page);
+        h.told(h.conn.stream_event(page));
         try h.tick_until_sent(@intCast(event + 1));
         try expect_event_chunk(h.received()[before..], page);
     }
@@ -229,7 +236,7 @@ test "stream: opened, then three events, each one chunk of one event, sent in or
     const request = h.conn.recv_buf[0..h.conn.recv_pos];
     try std.testing.expect(std.mem.startsWith(u8, request, "GET /live "));
     try std.testing.expectEqual(h.conn.request_consumed, h.conn.recv_pos);
-    try std.testing.expect(h.conn.is_datastar_request);
+    try std.testing.expect(h.conn.client() == .datastar);
     try std.testing.expect(h.conn.identity != null);
     try std.testing.expect(!h.io.clients[client].server_closed);
 
@@ -244,7 +251,7 @@ test "stream: the headers, with a cookie, and no length or close" {
 
     try h.request();
     const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/; HttpOnly\r\n";
-    h.conn.stream_open("<p>a</p>", cookie);
+    h.told(h.conn.stream_open("<p>a</p>", cookie));
     try h.tick_until_sent(1);
     const received = h.received();
     const header_end = std.mem.indexOf(u8, received, "\r\n\r\n").? + 4;
@@ -294,7 +301,7 @@ test "stream: a heartbeat is one chunk holding an SSE comment" {
     try h.open("<p>a</p>");
     try h.tick_until_sent(1);
     const before = h.received().len;
-    h.conn.stream_heartbeat();
+    h.told(h.conn.stream_heartbeat());
     try h.tick_until_sent(2);
     const heartbeat = h.received()[before..];
     try expect_one_chunk(heartbeat, ":\n\n");
@@ -325,7 +332,7 @@ test "stream: an event sent in many parts arrives whole, and is told sent once" 
     try h.tick_until_sent(1);
     for (0..3) |round| {
         const before = h.received().len;
-        h.conn.stream_event(page);
+        h.told(h.conn.stream_event(page));
         var ticks: u32 = 0;
         while (h.sent == round + 1) : (ticks += 1) {
             try std.testing.expect(h.conn.stream_sending());
@@ -364,7 +371,7 @@ test "stream: the client closes while a send and the receive are in flight" {
     try h.tick_until_sent(1);
     // The client stops reading: the next event waits in the kernel.
     h.io.stall_client(client, true);
-    h.conn.stream_event("<p>b</p>");
+    h.told(h.conn.stream_event("<p>b</p>"));
     for (0..5) |_| h.tick();
     try std.testing.expect(h.conn.stream_sending());
     try std.testing.expectEqual(@as(u32, 2), h.io.pending_on(h.fd));
@@ -384,7 +391,7 @@ test "stream: the server ends a stream while a send and the receive are in fligh
     try h.open("<p>a</p>");
     try h.tick_until_sent(1);
     h.io.stall_client(client, true);
-    h.conn.stream_event("<p>b</p>");
+    h.told(h.conn.stream_event("<p>b</p>"));
     h.tick();
     try std.testing.expect(h.conn.stream_sending());
 
@@ -414,7 +421,7 @@ test "stream: a byte from the client ends the stream" {
     try mark.expect_hit();
 }
 
-test "stream: bytes after the opening request end the stream before anything is sent" {
+test "stream: a request with bytes after it is closed unanswered, and the caller is not told" {
     const h = try Harness.create(seed_testing());
     defer h.destroy();
 
@@ -428,13 +435,13 @@ test "stream: bytes after the opening request end the stream before anything is 
     h.tick();
     try std.testing.expectEqual(.ready, h.conn.state);
     try std.testing.expect(h.conn.recv_pos > h.conn.request_consumed);
-    h.conn.is_datastar_request = true;
-    h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
+    h.closed = 0;
 
-    const mark = marks.check("stream: bytes after its request");
-    h.conn.stream_open("<p>a</p>", null);
-    try mark.expect_hit();
-    try h.expect_accounted();
+    // What the server does before a stream takes a place: no stream's
+    // answer is ever given a request with bytes behind it.
+    h.conn.close_unanswered();
+    try std.testing.expectEqual(.free, h.conn.state);
+    try std.testing.expectEqual(@as(u32, 0), h.closed);
     try std.testing.expectEqual(@as(u32, 0), h.sent);
     try std.testing.expectEqual(@as(usize, 0), h.received().len);
 }
@@ -445,7 +452,7 @@ fn refuse_sent(h: *Harness, retry_ms: u32, cookie: ?[]const u8) !void {
     try h.request();
     h.sent = 0;
     h.closed = 0;
-    h.conn.stream_refuse(retry_ms, cookie);
+    h.told(h.conn.stream_refuse(retry_ms, cookie));
     try std.testing.expectEqual(.refusing, h.conn.state);
     for (0..ticks_max) |_| {
         if (h.sent == 1) break;
@@ -497,38 +504,6 @@ test "stream: a refusal held is ended at once by a client that leaves or sends a
     }
 }
 
-test "stream: a refusal whose client sent bytes after its request ends before anything is sent" {
-    // Seeds in turn until one reads the request and the byte after it
-    // together: a ready connection reads nothing more.
-    var prng = PRNG.from_seed_testing();
-    for (0..100) |_| {
-        const h = try Harness.create(prng.int(u64));
-        defer h.destroy();
-
-        h.io.connect_client(client, listen_fd);
-        h.fd = h.io.try_accept(listen_fd).?;
-        h.conn.on_accept(h.fd);
-        h.io.inject_bytes(client, "GET /live HTTP/1.1\r\nDatastar-Request: true\r\n\r\nG");
-        for (0..ticks_max) |_| {
-            h.tick();
-            if (h.conn.state == .ready) break;
-        } else return error.TestUnexpectedResult;
-        if (h.conn.recv_pos == h.conn.request_consumed) continue;
-        h.conn.is_datastar_request = true;
-        h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
-        h.closed = 0;
-
-        const mark = marks.check("refusal: bytes after its request");
-        h.conn.stream_refuse(5_000, null);
-        try mark.expect_hit();
-        try h.tick_until_free();
-        try std.testing.expectEqual(@as(u32, 0), h.sent);
-        try std.testing.expectEqual(@as(usize, 0), h.received().len);
-        return;
-    }
-    return error.TestUnexpectedResult;
-}
-
 test "stream: a connection is used again after a stream, and no completion of it comes back" {
     var prng = PRNG.from_seed_testing();
     const h = try Harness.create(prng.int(u64));
@@ -559,7 +534,7 @@ test "stream: a connection is used again after a stream, and no completion of it
         h.tick();
         if (h.ready > ready_before) break;
     } else return error.TestUnexpectedResult;
-    try std.testing.expect(!h.conn.is_datastar_request);
+    try std.testing.expect(h.conn.client() == .navigation);
 }
 
 /// What a random stream does next.
@@ -604,10 +579,10 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
                 if (action == .event) {
                     page = page_lines(&page_buf, @intCast(step), prng.range_inclusive(u32, 1, 200));
                     expected_len = append_event(expected, expected_len, page);
-                    h.conn.stream_event(page);
+                    h.told(h.conn.stream_event(page));
                 } else {
                     expected_len = append_stream_bytes(expected, expected_len, "3\r\n:\n\n\r\n");
-                    h.conn.stream_heartbeat();
+                    h.told(h.conn.stream_heartbeat());
                 }
                 sends += 1;
             },

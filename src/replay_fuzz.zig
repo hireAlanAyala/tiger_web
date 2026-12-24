@@ -10,6 +10,7 @@
 //! Follows TigerBeetle's fuzz pattern: library called by fuzz_tests.zig.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const constants = @import("framework/constants.zig");
 const wal_mod = @import("framework/wal.zig");
@@ -182,17 +183,12 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var prng = PRNG.from_seed(seed);
 
     // PID + seed scoped — concurrent fuzz processes would otherwise
-    // race even at different seeds (one matrix runner reusing /tmp
+    // race even at different seeds (one matrix runner reusing its files
     // across re-runs, two same-seed manual replays). PID makes
     // process-collision impossible; seed makes intra-process
     // distinct-fuzzer paths distinct (replay vs codec).
-    const pid = std.os.linux.getpid();
-    var path_buf: [128]u8 = undefined;
-    const wal_path = try std.fmt.bufPrintZ(
-        &path_buf,
-        "/tmp/tiger_replay_fuzz.{d}.{x}.wal",
-        .{ pid, seed },
-    );
+    var path_buf: [paths.path_max]u8 = undefined;
+    const wal_path = paths.temporary_seeded(&path_buf, "replay_fuzz", seed, ".wal");
     wt.remove(wal_path);
     defer wt.remove(wal_path);
 
@@ -524,19 +520,10 @@ fn crash_restart_equivalence(
     entries_log: []const EntryRecord,
     seed: u64,
 ) !void {
-    const pid = std.os.linux.getpid();
-    var a_path_buf: [128]u8 = undefined;
-    var b_path_buf: [128]u8 = undefined;
-    const trunc_a_path = try std.fmt.bufPrintZ(
-        &a_path_buf,
-        "/tmp/tiger_replay_fuzz.{d}.{x}.crash_a.wal",
-        .{ pid, seed },
-    );
-    const trunc_b_path = try std.fmt.bufPrintZ(
-        &b_path_buf,
-        "/tmp/tiger_replay_fuzz.{d}.{x}.crash_b.wal",
-        .{ pid, seed },
-    );
+    var a_path_buf: [paths.path_max]u8 = undefined;
+    var b_path_buf: [paths.path_max]u8 = undefined;
+    const trunc_a_path = paths.temporary_seeded(&a_path_buf, "replay_fuzz", seed, ".crash_a.wal");
+    const trunc_b_path = paths.temporary_seeded(&b_path_buf, "replay_fuzz", seed, ".crash_b.wal");
     wt.remove(trunc_a_path);
     wt.remove(trunc_b_path);
     defer wt.remove(trunc_a_path);

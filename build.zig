@@ -1459,7 +1459,8 @@ fn build_adapter_tests(
     steps.test_adapter.dependOn(&limits.step);
 }
 
-/// The browser engine (packages/client/): its arrival rules against a
+/// The browser engine (packages/client/): the server's answers against
+/// its reader and the stand-in, by the vectors the server writes; its arrival rules against a
 /// model, from a random seed the test prints (`node
 /// packages/client/test/model_test.js <seed>` runs it again), then the
 /// engine in a real headless Chromium against the stand-in server, then
@@ -1471,6 +1472,13 @@ fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Ste
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
+    // The server's answers, by the vectors it writes
+    // (packages/vectors/answer_vectors.json): the engine reads them, and
+    // the stand-in writes the same bytes.
+    const vectors = b.addSystemCommand(&.{ "node", "packages/client/test/vectors_test.js" });
+    vectors.setName("client answer vectors");
+    vectors.has_side_effects = true;
+    model.step.dependOn(&vectors.step);
     const chromium = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
     chromium.setName("client browser: chromium");
     chromium.has_side_effects = true;

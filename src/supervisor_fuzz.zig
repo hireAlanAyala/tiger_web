@@ -61,6 +61,7 @@
 //! At the end the processes connect and answer, and everything settles.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const PRNG = stdx.PRNG;
@@ -185,7 +186,7 @@ const Env = struct {
     /// A lie is out on a worker's socket: the connection with this fd
     /// must not pair.
     lie_fd: ?harness.SimIO.fd_t,
-    dir_buf: [128]u8,
+    dir_buf: [paths.path_max]u8,
     dir_len: usize,
     wal_path_buf: [160]u8,
 
@@ -242,10 +243,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.request_ticks = null;
     env.posts = 0;
 
-    const dir = try std.fmt.bufPrint(&env.dir_buf, "/tmp/tiger_supervisor_fuzz.{d}.{x}", .{
-        std.os.linux.getpid(),
-        seed,
-    });
+    const dir = paths.temporary_seeded(&env.dir_buf, "supervisor_fuzz", seed, "");
     env.dir_len = dir.len;
     std.fs.cwd().deleteTree(dir) catch {};
     try std.fs.cwd().makePath(dir);

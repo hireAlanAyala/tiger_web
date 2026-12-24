@@ -4,10 +4,11 @@
 //! (protocol 16: what the run names, or nothing) → tick takes the end → WAL
 //! entry that resolves it → pending index resolved.
 //!
-//! Uses anonymous mmap (no /dev/shm) for the worker SHM and a temp WAL file.
+//! Uses anonymous mmap (no shared memory file) for the worker SHM and a temp WAL file.
 //! No sidecar, no SimIO — tests the worker infrastructure in isolation.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const testing = std.testing;
 const assert = std.debug.assert;
@@ -53,7 +54,12 @@ const PendingIndex = Wal.PendingIndex;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 
 fn test_wal_path() [:0]const u8 {
-    return "/tmp/tiger_worker_integration_test.wal";
+    // The process's id in the name: two test binaries, or the gates of
+    // two checkouts on one machine, run at once without sharing a log.
+    const static = struct {
+        var buf: [paths.path_max]u8 = undefined;
+    };
+    return paths.temporary(&static.buf, "worker_integration_test", ".wal");
 }
 
 /// The marker a database would hold for the log under test.

@@ -24,6 +24,7 @@
 //! is over a size (`toolchain_cache_size_max`).
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
@@ -525,7 +526,7 @@ const stamp_late_refused_source = stamp_late_refused: {
 /// A handler that writes and then renders a page of the size it is
 /// asked for. Of 100 KB, over a connection's own send buffer (64 KiB),
 /// the page is sent from a large one the server lends; of 300 KB, over
-/// what any response carries (130,688), the sidecar refuses the page
+/// what any response carries (130,320), the sidecar refuses the page
 /// instead of cutting it: the request fails, and its write is not
 /// applied.
 const big_page_source =
@@ -975,7 +976,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     // the same way.
     try big.expect_failure(.failed);
     try dev.wait_until_log_count(
-        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130688",
+        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130320",
         1,
     );
     const list_after_big = try dev.request(.GET, "/", null);
@@ -3701,7 +3702,8 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     }
 
     // Short, and not in the project: a socket path has 107 bytes.
-    const socket_path = try shell.fmt("/tmp/tigerweb-test-{d}.sock", .{std.os.linux.getpid()});
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_test", ".sock");
     defer std.fs.cwd().deleteFile(socket_path) catch {};
 
     var server = try ProjectServer.start_built(shell, project, socket_path, 0);
@@ -3710,7 +3712,7 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     // regions of shared memory. The next server on the port replaces
     // them (below); the last one's are removed here.
     const port = server.port;
-    defer shared_memory_remove(shell, port);
+    defer paths.shared_memory_remove(port);
 
     try server.wait_until_body(.GET, "/", "No items yet");
 
@@ -3755,8 +3757,8 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     );
 
     // The server dies. Its sidecar and its worker processes notice and
-    // exit: nothing is left running.
-    server.stop();
+    // exit: nothing is left running. Only the server is killed here.
+    server.kill_server();
     const sidecars = [_]std.posix.pid_t{sidecar_second};
     for ([_][]const std.posix.pid_t{ &sidecars, workers_second }) |pids| {
         for (pids) |pid| {
@@ -3773,7 +3775,7 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     // A second server on the same port takes over the first one's
     // shared memory instead of adding its own to it, and serves the
     // database the first one left: the item, stamped.
-    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
+    try std.testing.expectEqual(@as(u32, 2), try paths.shared_memory_count(port));
     server = try ProjectServer.start_built(shell, project, socket_path, port);
     try server.wait_until_body(
         .GET,
@@ -3781,11 +3783,29 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
         "done:{&quot;name&quot;:&quot;" ++ item_name ++ "-stamped&quot;}",
     );
     // Its own port's pair only: another checkout's tests on this
-    // machine have servers of their own in /dev/shm.
-    try std.testing.expectEqual(@as(u32, 2), try shared_memory_count(shell, port));
+    // machine have servers of their own (`paths.shared_memory`).
+    try std.testing.expectEqual(@as(u32, 2), try paths.shared_memory_count(port));
 
     const log_text = try server.log_read();
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
+
+    // The second server dies as the first did, and what it started
+    // goes with it too: this test once ended with them running.
+    const sidecar_last = (try server.sidecar_pid()).?;
+    const workers_last = try worker_pids_wait(&server, null);
+    server.kill_server();
+    const sidecars_last = [_]std.posix.pid_t{sidecar_last};
+    for ([_][]const std.posix.pid_t{ &sidecars_last, workers_last }) |pids| {
+        for (pids) |pid| {
+            for (0..ready_poll_count_max) |_| {
+                std.posix.kill(pid, 0) catch |err| switch (err) {
+                    error.ProcessNotFound => break,
+                    else => return err,
+                };
+                std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+            } else return error.SidecarOutlivedServer;
+        }
+    }
 }
 
 test "scaffolded project: the built server kills a sidecar stuck in a handler and starts another" {
@@ -3811,14 +3831,15 @@ test "scaffolded project: the built server kills a sidecar stuck in a handler an
         try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
 
-    const socket_path = try shell.fmt("/tmp/tigerweb-hang-{d}.sock", .{std.os.linux.getpid()});
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_hang", ".sock");
     defer std.fs.cwd().deleteFile(socket_path) catch {};
 
     var server = try ProjectServer.start_built(shell, project, socket_path, 0);
     defer server.stop();
 
     const port = server.port;
-    defer shared_memory_remove(shell, port);
+    defer paths.shared_memory_remove(port);
 
     try server.wait_until_body(.GET, "/", "No items yet");
     const sidecar_first = (try server.sidecar_pid()).?;
@@ -3928,29 +3949,6 @@ fn process_role_is(shell: *Shell, pid: std.posix.pid_t, role: []const u8) !bool 
         if (std.mem.eql(u8, variable, wanted)) return true;
     }
     return false;
-}
-
-/// The regions of shared memory of the server on `port`: one for
-/// requests, one for workers.
-fn shared_memory_count(shell: *Shell, port: u16) !u32 {
-    var count: u32 = 0;
-    for ([_][]const u8{ "", "-workers" }) |suffix| {
-        const path = try shell.fmt("/dev/shm/tiger-{d}{s}", .{ port, suffix });
-        if (std.fs.cwd().access(path, .{})) |_| {
-            count += 1;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-    }
-    return count;
-}
-
-pub fn shared_memory_remove(shell: *Shell, port: u16) void {
-    for ([_][]const u8{ "", "-workers" }) |suffix| {
-        const path = shell.fmt("/dev/shm/tiger-{d}{s}", .{ port, suffix }) catch return;
-        std.fs.cwd().deleteFile(path) catch {};
-    }
 }
 
 /// Scaffold a project in a fresh directory and install its
@@ -4341,14 +4339,61 @@ pub const ProjectServer = struct {
         return pids.items;
     }
 
-    /// Idempotent: the test stops the server before reading the WAL and
-    /// the `defer` stops it again.
+    /// The server is stopped, and everything it started with it: each
+    /// process it started leads a group of its own (the sidecar's `sh`,
+    /// `npx`, `node`; each worker's), and every group is killed and
+    /// waited for, so that no test leaves a process behind whatever the
+    /// server's own processes would have done. Idempotent: the test
+    /// stops the server before reading the WAL and the `defer` stops it
+    /// again.
     pub fn stop(dev: *ProjectServer) void {
+        const child = dev.child orelse return;
+        var groups_buf: [64]std.posix.pid_t = undefined;
+        const groups = started_read(child.id, &groups_buf);
+        dev.kill_server();
+        for (groups) |group| std.posix.kill(-group, std.posix.SIG.KILL) catch {};
+        for (groups) |group| {
+            for (0..ready_poll_count_max) |_| {
+                std.posix.kill(-group, 0) catch break;
+                std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+            } else std.debug.print(
+                "project tests: process group {d} outlived its kill\n",
+                .{group},
+            );
+        }
+    }
+
+    /// The server alone is killed and waited for, as a server that dies
+    /// is: what it started is left to notice. For a test of that; any
+    /// other stops with `stop`.
+    pub fn kill_server(dev: *ProjectServer) void {
         if (dev.child) |*child| {
             std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
             _ = child.wait() catch {};
             dev.child = null;
         }
+    }
+
+    /// The processes the server started, each the leader of its group:
+    /// its children, from the kernel. None when it cannot be read (the
+    /// server is gone already).
+    fn started_read(
+        pid: std.posix.pid_t,
+        groups: []std.posix.pid_t,
+    ) []const std.posix.pid_t {
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch
+            unreachable;
+        var text_buf: [1024]u8 = undefined;
+        const text = std.fs.cwd().readFile(path, &text_buf) catch return groups[0..0];
+        var count: usize = 0;
+        var pids = std.mem.tokenizeAny(u8, text, " \n");
+        while (pids.next()) |pid_text| {
+            if (count == groups.len) break;
+            groups[count] = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch continue;
+            count += 1;
+        }
+        return groups[0..count];
     }
 
     pub fn log_read(dev: *const ProjectServer) ![]const u8 {

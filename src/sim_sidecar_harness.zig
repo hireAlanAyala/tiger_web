@@ -3,6 +3,7 @@
 //! tests of more than one subject use.
 
 const std = @import("std");
+const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
@@ -60,6 +61,13 @@ comptime {
 pub const registry_checksum_compiled = protocol.registry_checksum(App.Operation);
 /// The build the server under test is of: what READY must state.
 pub const build_digest_compiled: u128 = App.build_digest;
+
+/// The engine's build of the server under test (`App.engine_build`), as
+/// a call states it: the header line every engine's request here sends.
+pub const engine_build_header = std.fmt.comptimePrint(
+    "Kissly-Build: {x:0>32}\r\n",
+    .{App.engine_build},
+);
 
 /// What a simulated sidecar's READY says, where a test makes it say
 /// otherwise than the server under test expects.
@@ -483,6 +491,10 @@ pub const SimSidecar = struct {
     /// The page a request's handle answer carries (`build_handle_result`):
     /// a stream's test changes it to see a re-render sent.
     page: []const u8,
+    /// A request's render's whole list, encoded (`[count]` then per item
+    /// `[kind][len: u32 BE][bytes]`), in place of `page`: the engine's
+    /// tests answer js and signals items, and markup in several.
+    items: ?[]const u8 = null,
     /// The page a submitted operation's answer and a scripted cron's
     /// carry: none, as a correct sidecar sends. A test sets one to see
     /// it refused.
@@ -914,8 +926,14 @@ pub const SimSidecar = struct {
                     if (writes) self.write_sql else null,
                     if (writes) self.write_sql_second else null,
                 );
-                // A request's render ran: its page is one html item.
-                data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
+                // A request's render ran: its page is one html item, or
+                // the list a test gave.
+                if (self.items) |list| {
+                    stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..list.len], list);
+                    data_pos += list.len;
+                } else {
+                    data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
+                }
                 if (self.handle_result_cut_short) data_pos = 1;
             }
         } else {
@@ -1722,7 +1740,14 @@ pub const TestHarness = struct {
         dispatch: pd.DispatchId,
     };
 
-    const wal_path_test: [:0]const u8 = "/tmp/tiger_sim_sidecar_worker_test.wal";
+    fn wal_path_test() [:0]const u8 {
+        // The process's id in the name: two test binaries, or the gates of
+        // two checkouts on one machine, run at once without sharing a log.
+        const static = struct {
+            var buf: [paths.path_max]u8 = undefined;
+        };
+        return paths.temporary(&static.buf, "sim_sidecar_worker_test", ".wal");
+    }
     pub const http_listen_fd: SimIO.fd_t = 1;
     const sidecar_listen_fd: SimIO.fd_t = 2;
     const sidecar_slot: usize = 0;
@@ -1747,7 +1772,7 @@ pub const TestHarness = struct {
     ) !void {
         try h.init_with(std.testing.allocator, .{
             .wal = options.wal,
-            .wal_path = wal_path_test,
+            .wal_path = wal_path_test(),
             .seed = std.testing.random_seed,
             .supervised = options.supervised,
         });

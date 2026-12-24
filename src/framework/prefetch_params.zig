@@ -234,7 +234,7 @@ fn build_json_array_param(
 
     while (scan < body.len and body[scan] != ']') {
         const sf_pos = std.mem.indexOfPos(u8, body, scan, sf_needle) orelse break;
-        const val = extract_json_string_value(body, sf_pos + sf_needle.len) orelse {
+        const val = json_string_read(body, sf_pos + sf_needle.len) orelse {
             scan = sf_pos + sf_needle.len + 1;
             continue;
         };
@@ -257,9 +257,14 @@ fn build_json_array_param(
     return out_buf[0 .. pos + 1];
 }
 
-/// Extract a quoted string value starting at a position in JSON.
-/// Skips whitespace, expects opening ", returns content up to closing ".
-fn extract_json_string_value(body: []const u8, start: usize) ?[]const u8 {
+/// The one reader of a JSON string in a request's body, for a field's
+/// value and for each value of an array's: from `start`, spaces, an
+/// opening quote, then the bytes up to the closing quote, a backslash
+/// taking the byte after it with it. The bytes between the quotes, as
+/// written (escapes not decoded); null when there is no string there or
+/// it does not end within the body. Any bytes may be given: every
+/// index is checked against the body's length before it is read.
+fn json_string_read(body: []const u8, start: usize) ?[]const u8 {
     assert(start <= body.len);
     var vpos = start;
     while (vpos < body.len and body[vpos] == ' ') vpos += 1;
@@ -275,11 +280,14 @@ fn extract_json_string_value(body: []const u8, start: usize) ?[]const u8 {
         vpos += 1;
     }
     if (vpos >= body.len) return null; // Unterminated string.
+    assert(body[vpos] == '"');
+    assert(val_start <= vpos);
     return body[val_start..vpos];
 }
 
 /// Minimal JSON string field extractor. Finds "field":"value" in body.
-/// No full parser — bounded scan, no allocations.
+/// No full parser — bounded scan, no allocations. The value is read by
+/// `json_string_read`: a string cut short is no value.
 fn json_extract_string(body: []const u8, field: []const u8) ?[]const u8 {
     assert(field.len > 0);
     // Search for "field":" pattern.
@@ -294,16 +302,28 @@ fn json_extract_string(body: []const u8, field: []const u8) ?[]const u8 {
             var vpos = pos + 1 + field.len + 1; // after closing "
             // Skip : and whitespace.
             while (vpos < body.len and (body[vpos] == ':' or body[vpos] == ' ')) vpos += 1;
-            if (vpos >= body.len or body[vpos] != '"') return null;
-            vpos += 1; // skip opening "
-            const val_start = vpos;
-            while (vpos < body.len and body[vpos] != '"') : (vpos += 1) {
-                if (body[vpos] == '\\') vpos += 1;
-            }
-            return body[val_start..vpos];
+            return json_string_read(body, vpos);
         }
     }
     return null;
+}
+
+test "json_extract_string: any body, a string cut short too, is read within its bytes" {
+    const none: ?[]const u8 = null;
+    // A body that ends in a backslash inside the string stepped the
+    // reader one past its end: `POST /products` with these 8 bytes
+    // stopped a server whose prefetch reads the field.
+    try std.testing.expectEqual(none, json_extract_string("{\"id\":\"\\", "id"));
+    try std.testing.expectEqual(none, json_extract_string("{\"id\":\"ab\\", "id"));
+    // A string with no closing quote is no value, where its rest was
+    // once taken as one.
+    try std.testing.expectEqual(none, json_extract_string("{\"id\":\"abc", "id"));
+    try std.testing.expectEqual(none, json_extract_string("{\"id\":\"a\\\"", "id"));
+    const whole = json_extract_string("{\"id\":\"abc\"}", "id").?;
+    try std.testing.expectEqualSlices(u8, "abc", whole);
+    const escaped = json_extract_string("{\"id\": \"a\\\"b\"}", "id").?;
+    try std.testing.expectEqualSlices(u8, "a\\\"b", escaped);
+    try std.testing.expectEqualSlices(u8, "", json_extract_string("{\"id\":\"\"}", "id").?);
 }
 
 test "assemble_query_params: ctx.now is the operation's time, an integer as the SDK writes it" {
