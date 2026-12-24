@@ -363,6 +363,17 @@ export function standIn(engineFile) {
   const cookies = (req) => Object.fromEntries((req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).filter((c) => c.length === 2))
 
   const server = http.createServer(async (req, res) => {
+    // A request on a connection whose stream the server ended: the browser
+    // read the terminating chunk and sent its next request there before
+    // the close arrived. node holds that response behind the stream's,
+    // which is never finished (a stream is written on the socket), so it
+    // has no socket. The server reads nothing more on a stream's
+    // connection after its end (`Connection.stream_finish`): close it,
+    // and the browser sends the request again on another.
+    if (res.socket === null) {
+      ctl.log.push({ kind: 'after-stream-end', url: req.url })
+      return req.socket.destroy()
+    }
     const url = new URL(req.url, 'http://stand-in')
     const pathname = url.pathname
     if (pathname.startsWith('/kissly-') && pathname.endsWith('.js')) {

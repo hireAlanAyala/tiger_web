@@ -744,7 +744,10 @@ async function sectionR() {
   control.reset()
   await open('/events')
   const seen = async () => (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
-  await until(`document.getElementById('seen').textContent.includes('load:')`, 'the window\'s load')
+  // The window's load is not a sign that both images' handlers ran: a
+  // browser may dispatch an image's own load after the window's (Firefox
+  // did once, under a loaded machine). Wait for the three facts checked.
+  await until(`['img-load:', 'img-error:', 'load:'].every((x) => document.getElementById('seen').textContent.includes(x))`, 'the images\' and the window\'s load')
   check('an image\'s load and another\'s error from before the first fill ran their handlers after it, and <body>\'s load ran for the window\'s, `this` the window',
     await seen(), ['img-error:bad', 'img-load:ok', 'load:true'])
   await js(`window.dispatchEvent(new Event('resize'))`)
