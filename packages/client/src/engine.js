@@ -798,7 +798,7 @@ function receive(answer, via, call, stream) {
   try { return received(answer, via, call, stream) } catch (error) {
     failed('an answer could not be applied', error)
     return { apply: false, reason: 'could not be applied', steps: [], resolve: true,
-      stopStreams: false }
+      stopStreams: false, report: false }
   }
 }
 
@@ -812,7 +812,10 @@ function received(answer, via, call, stream) {
   // and the page and what it knows of its streams stay as they were.
   const refusal = decision.apply ? declarationsRefusal(parsed, decision.steps) : null
   if (refusal === null) state = result.state
-  else decision = { ...decision, apply: false, reason: `refused whole: ${refusal}`, steps: [] }
+  else {
+    decision = { ...decision, apply: false, reason: `refused whole: ${refusal}`, steps: [],
+      report: true }
+  }
   remember(record.decisions, {
     via, op: call === null ? null : call.op, order: call === null ? null : call.order,
     key: stream === null ? null : stream.key, sum: answer.sum, apply: decision.apply,
@@ -824,7 +827,13 @@ function received(answer, via, call, stream) {
     streamsStop(); report('an answer of another build: streams closed and not opened again',
       answer.build)
   }
-  if (!decision.apply) { report('answer ignored', decision.reason); return decision }
+  // An ignored answer is said only when the rules do not expect it
+  // (arrival.js, `report`): a live page's first event repeating the
+  // document is the engine's ordinary course, not a fault.
+  if (!decision.apply) {
+    if (decision.report) report('answer ignored', decision.reason)
+    return decision
+  }
   if (development) {
     const applied = new Set(
       decision.steps.filter((step) => step.action === 'apply').map((step) => step.item))

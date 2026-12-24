@@ -553,6 +553,13 @@ async function sectionG() {
   check('every first event after a reopening was skipped by its sum', await js(`${record}.decisions.map((d) => d.reason)`), Array(11).fill('the same sum as the last event of this stream'))
   await harvest(current)
   check('a stream the server ends with the terminating chunk logs no error in the browser', consoleErrors.slice(errors0).map((e) => e.line), [])
+  check('development says nothing of the first events skipped by their sum: the design\'s course, not a fault', (await reports()).filter((r) => r.startsWith('answer ignored')), [])
+  const later = 'the same sum as the previous event of this stream instance (a server sends no unchanged re-render)'
+  const repeated = await decisions()
+  control.repeat((stream) => stream.route.op === 'get_board')
+  await until(`${record}.decisions.length > ${repeated}`, 'the repeated event')
+  check('an event the server sends twice in one stream is skipped, and development says so', [await js(`${record}.decisions.slice(${repeated}).map((d) => d.reason)`), (await reports()).filter((r) => r.startsWith('answer ignored'))],
+    [[later], [`answer ignored: ${later}`]])
   control.commit(['board'], (db) => { db.board.version++ })
   await until(`window.__liveRuns.length === 2`, 'the new answer\'s js')
   for (let k = 0; k < 3; k++) { const opened = streamOpens(); control.kill(); await untilServer(() => streamOpens() > opened, 'a reopening'); await sleep(100) }

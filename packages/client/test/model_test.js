@@ -255,6 +255,7 @@ function runOne(run) {
     if (older) {
       counts.ignoredRule3++
       if (decision.apply) fail(step, `rule 3: ${op}#${o} applied after #${newestRead[op]}`)
+      if (decision.report) fail(step, `report: rule 3's ordinary ignore of ${op}#${o} said as unexpected`)
       return
     }
     if (!decision.apply) { fail(step, `rule 4: ${op}#${o} not applied (${decision.reason})`); return }
@@ -292,8 +293,13 @@ function runOne(run) {
       counts.ignoredRule1++
       if (decision.apply) fail(step, 'rule 1: an event of a replaced or closed instance applied')
       if (decision.resolve) fail(step, 'rule 1: an event of a replaced or closed instance resolved a call')
+      if (decision.report) fail(step, 'report: rule 1\'s ordinary ignore said as unexpected')
       return
     }
+    // The model's server sends no event equal to the one before it in an
+    // instance, so every repeat it delivers is an instance's first event:
+    // the design's skip, never reported.
+    const firstOfInstance = connection.lastSeq === 0
     if (event.seq <= connection.lastSeq) fail(step, 'rule 1: an event out of order')
     connection.lastSeq = event.seq
     if (event.call !== null && newestRead[liveKey] !== undefined && newestRead[liveKey] > event.call.order) {
@@ -306,6 +312,8 @@ function runOne(run) {
     if (event.sum === lastSumShown) {
       counts.sumSkips++
       if (decision.apply) fail(step, 'sum: an event repeating the last applied ran again')
+      if (!firstOfInstance) fail(step, 'sum: a repeat within an instance the model\'s server never sends')
+      if (decision.report) fail(step, 'report: an instance\'s first event repeating the last said as unexpected')
     } else {
       if (!decision.apply) fail(step, `rule 4: the current stream's event not applied (${decision.reason})`)
       stepsCheck(step, items, decision, true, `event #${event.seq}`)
@@ -379,6 +387,21 @@ function runOne(run) {
 }
 
 for (let run = 0; run < runs; run++) runOne(run)
+
+// What the random runs never make: a server that sends one instance the
+// same event twice. The first event repeating the document is skipped
+// unreported; the instance's second, equal to it, is skipped and reported.
+{
+  const items = [{ kind: 'js' }]
+  const event = { build, sum: hash('repeat'), call: null, stream: { key: 'get_board', instance: 1 }, items }
+  let state = arrival.opened(arrival.initial(build), 'get_board', { sum: event.sum, ownsDocument: true }).state
+  const first = arrival.arrive(state, event)
+  state = first.state
+  const second = arrival.arrive(state, event).decision
+  const pass = !first.decision.apply && first.decision.reason === arrival.sameSumFirst && !first.decision.report &&
+    !second.apply && second.reason === arrival.sameSumLater && second.report
+  if (!pass) { failures++; console.log(`FAIL a repeat within an instance: ${JSON.stringify([first.decision, second])}`) }
+}
 console.log(`counts over ${runs} runs: ${JSON.stringify(counts)}`)
 console.log(failures === 0 ? `passed: ${runs} runs, every check` : `FAILED: ${failures} checks (seed ${seed})`)
 process.exit(failures === 0 ? 0 : 1)
