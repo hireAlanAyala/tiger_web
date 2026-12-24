@@ -104,7 +104,14 @@ the commit. Commit, tell the client, then read.
 The database assigns nothing a page needs. A value the person will be
 shown is made by the handler, so `render` has it without reading.
 
-An id:
+An id, made by the page when it calls the operation, with `genId()`:
+
+```html
+<script type="kissly">sig note = "";
+async function order() {
+  await operation.create_order(genId(), { note });
+}</script>
+```
 
 ```ts
 // [handle] .create_order
@@ -114,6 +121,11 @@ export function handle(ctx, db) {
 }
 // render: ctx.id is the order's id
 ```
+
+`genId()` gives a new id in the shape a route takes one (32 lowercase
+hexadecimal digits). Use it rather than `crypto.randomUUID()`, which a
+browser gives only to a secure origin: a page opened by the machine's
+IP address over plain http would break.
 
 A running order number, from a counter row the operation reads and
 writes itself:
@@ -194,11 +206,16 @@ A list holds at most 16 items. A whole document (markup beginning with
 nest at most 16 deep. Each item is checked where you make it, and a
 mistake fails the request in your render's name with nothing applied.
 
-**Not yet delivered.** Until the framework's own browser engine lands,
-the server delivers `html` items only. A request whose render returns a
-`js` or `signals` item fails, nothing of it applied, with the cause
-`items_undeliverable` in its failure record. Return strings or `html`
-items for now.
+**Only the page's script delivers them.** A `js` or `signals` item
+reaches the browser only when the page's script (the engine) sent the
+request: a call of `operation.<name>(...)`. A request that came without
+it (a form or a link while the page's script is off, another program
+such as curl, a Datastar request) cannot carry one, so a render that
+returns one for it fails before the commit: nothing is saved, the page
+says it needs its script, and the failure record names the cause
+`items_undeliverable`. If an operation should also work without the
+page's script, return its markup alone when `ctx.dispatch` is null,
+which it is for every request no call of the page's script made.
 
 ## In short
 

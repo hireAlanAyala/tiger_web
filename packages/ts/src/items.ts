@@ -21,9 +21,9 @@
 // counted, and holds no lone surrogate: `JSON.stringify` writes one as
 // an escape, which the server refuses as no JSON a browser reads alike.
 //
-// Until the engine lands (docs/plans/client-travel.md, step 4) the
-// server delivers html items alone: an answer with a js or signals item
-// fails, nothing of it applied (`items_undeliverable`).
+// Only the engine's answers carry a js or signals item: to a request
+// the page's script did not send (a navigation, a Datastar request) an
+// answer with one fails, nothing of it applied (`items_undeliverable`).
 
 import { ItemKind, items_max, json_depth_max } from "./protocol_generated.ts";
 

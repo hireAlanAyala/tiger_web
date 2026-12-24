@@ -104,9 +104,15 @@ pub const IO = struct {
     /// their VSR cluster is TCP-only; our sidecar uses a unix socket
     /// (`framework/message_bus.zig`) so this verb exists here to
     /// keep the server-setup shape symmetric with `open_listener`.
-    pub fn open_unix_listener(_: *IO, path: []const u8) !fd_t {
+    ///
+    /// `backlog`: how many connections the kernel holds for it until
+    /// they are accepted (it holds one more than asked). One past them,
+    /// a client's non-blocking connect fails at once (EAGAIN), so the
+    /// caller asks for as many as may connect before it next accepts.
+    pub fn open_unix_listener(_: *IO, path: []const u8, backlog: u31) !fd_t {
         assert(path.len > 0);
         assert(path.len < 108);
+        assert(backlog > 0);
 
         var unlink_path: [108]u8 = undefined;
         stdx.copy_disjoint(.exact, u8, unlink_path[0..path.len], path);
@@ -125,9 +131,9 @@ pub const IO = struct {
         addr.path[path.len] = 0;
 
         try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
-        try posix.listen(fd, 1);
+        try posix.listen(fd, backlog);
 
-        log.info("unix listener bound on {s} fd={d}", .{ path, fd });
+        log.info("unix listener bound on {s} fd={d} backlog={d}", .{ path, fd, backlog });
         return fd;
     }
 

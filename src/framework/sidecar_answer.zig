@@ -509,18 +509,26 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// (`items_kept`): a Datastar request's, and a document of a page
         /// that does not use the engine, carry one page. An answer to one
         /// of them whose list holds a js or signals item fails, nothing
-        /// of it applied, its cause `items_undeliverable`. It ends with
-        /// Datastar's path (`docs/plans/client-travel.md`, "What changes
-        /// in the code", step 6). Not a violation: the SDK encodes what
-        /// the render returned, not knowing which a request is.
+        /// of it applied, its cause `items_undeliverable`: refused before
+        /// the commit, because a write must not commit when its answer
+        /// cannot be delivered. A Datastar request's ends with Datastar's
+        /// path (`docs/plans/client-travel.md`, "What changes in the
+        /// code", step 6); a navigation's stays: a form or a link with no
+        /// script, or another program, to a write, whose page is no
+        /// engine's (its page says it needs its script,
+        /// `failure_page.Words.needs_script`). Not a violation: the SDK
+        /// encodes what the render returned, not knowing which a request
+        /// is.
         fn items_undeliverable(slot: *Slot, reference: u128) ?Refusal {
             assert(!slot.items_kept);
             assert(!slot.handle_items_undeliverable);
             assert(!slot.handle_refused_unkept);
             assert(slot.handle_item_scripts <= slot.handle_item_count);
             if (slot.handle_item_scripts == 0) return null;
-            log.mark.warn("ref={x:0>32}: sidecar: .{s} answered {d} js or signals items; " ++
-                "the server cannot deliver js or signals items yet. Failed, nothing applied.", .{
+            log.mark.warn("ref={x:0>32}: sidecar: .{s} answered {d} js or signals items to a " ++
+                "request the page's script (the engine) did not send: only its call can carry " ++
+                "them. Failed, nothing applied. To serve such a request, return markup alone " ++
+                "when ctx.dispatch is null.", .{
                 reference,
                 @tagName(slot.operation),
                 slot.handle_item_scripts,

@@ -512,8 +512,9 @@ What the server sends depends on who asked
   the list's sum is the last one's.
 - **Datastar, or a page that does not use the engine**: the html items
   joined in order, held to `page_max`. Neither can deliver a js or
-  signals item: an answer with one fails, nothing applied (the failure
-  page, "nothing was changed", cause `items_undeliverable`), and the
+  signals item: an answer with one fails before the commit, nothing
+  applied (the failure page, "nothing was changed"; to a navigation,
+  that the page needs its script; cause `items_undeliverable`), and the
   sidecar is kept.
 
 The engine's answer is measured on the items before any write is

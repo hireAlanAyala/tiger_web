@@ -3300,9 +3300,12 @@ test "scaffolded project: dev reloads an edited handler and rebuilds for a new o
     try dev.wait_until_body(.GET, "/", "Nothing here yet");
 
     // The server that is running is the rebuilt one, and nothing in
-    // the log says a server died on the way.
+    // the log says a server died on the way. `dev` says it rebuilt once
+    // the new server is ready, which is before its sidecar has paired
+    // and served the page above, but a `dev` held up by a loaded machine
+    // may say it after: waited for, not read once.
+    try dev.wait_until_log_count("server rebuilt", 1);
     const log_text = try dev.log_read();
-    try std.testing.expect(std.mem.indexOf(u8, log_text, "server rebuilt") != null);
     try std.testing.expect(std.mem.indexOf(u8, log_text, "panic") == null);
     try std.testing.expect(std.mem.indexOf(u8, log_text, "[server]  exited") == null);
 }
@@ -3811,6 +3814,69 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
     }
 }
 
+test "scaffolded project: a server held up pairs every process that connected meanwhile" {
+    // The server accepts its sidecar processes' connections once a tick.
+    // One held up (a loaded machine) while its processes start finds
+    // them all queued at its socket, and a process whose connect finds
+    // no room there fails at once (EAGAIN) and exits before it pairs:
+    // started again under another pid, its first start lost. Here the
+    // server is stopped while all five start, and resumed once each has
+    // connected or failed to: every one of them pairs.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.env.put("TIGERWEB_ZIG", zig_exe);
+    try shell.env.put("TIGERWEB_CACHE", try toolchain_cache(shell));
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try shell.exec("{cli} build src/", .{ .cli = cli_exe });
+        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
+    }
+
+    var socket_path_buf: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&socket_path_buf, "web_held", ".sock");
+    defer std.fs.cwd().deleteFile(socket_path) catch {};
+
+    var server = try ProjectServer.start_built(shell, project, socket_path, 0);
+    defer server.stop();
+    defer paths.shared_memory_remove(server.port);
+
+    // Stopped as soon as it is ready: its processes are starting.
+    const server_pid = server.child.?.id;
+    try std.posix.kill(server_pid, std.posix.SIG.STOP);
+    var stopped = true;
+    defer if (stopped) std.posix.kill(server_pid, std.posix.SIG.CONT) catch {};
+
+    // Each says it connected (stdout, the file the port went to) or that
+    // it could not (stderr, the log).
+    const processes = 1 + built_worker_processes;
+    const output_path = try shell.fmt("{s}/port.txt", .{project});
+    for (0..ready_poll_count_max) |_| {
+        const arena = shell.arena.allocator();
+        const output = std.fs.cwd().readFileAlloc(arena, output_path, 1 << 20) catch "";
+        const log_text = try server.log_read();
+        const connected = std.mem.count(u8, output, "[shm] READY sent");
+        const refused = std.mem.count(u8, log_text, "[shm] control socket error");
+        if (connected + refused >= processes) break;
+        std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
+    } else return error.ProcessesNeverConnected;
+    try std.posix.kill(server_pid, std.posix.SIG.CONT);
+    stopped = false;
+
+    try server.wait_until_body(.GET, "/", "No items yet");
+    _ = try worker_pids_wait(&server, null);
+    const log_text = try server.log_read();
+    try std.testing.expectEqual(0, std.mem.count(u8, log_text, "[shm] control socket error"));
+    try std.testing.expectEqual(0, std.mem.count(u8, log_text, "exited before it paired"));
+}
+
 test "scaffolded project: the built server kills a sidecar stuck in a handler and starts another" {
     // A handler in a synchronous loop: its sidecar never returns to its
     // event loop, so it never sees its connection close. The server
@@ -3920,8 +3986,13 @@ test "scaffolded project: dev kills a sidecar stuck in a handler and starts anot
 /// given no `--workers` (`constants.worker_processes_default`).
 const built_worker_processes = 4;
 
-/// Until the built server runs all its worker processes, none of them
-/// `gone` (one killed, whose place another takes). Returns their pids.
+/// Until the built server runs all its worker processes, each paired
+/// with it, none of them `gone` (one killed, whose place another takes).
+/// Returns their pids. Paired, not only started: a process that exits
+/// before it pairs (a connect the socket's queue had no room for, a
+/// start that failed) is started again by the supervisor under another
+/// pid, so the pids of processes not yet paired are not yet the ones
+/// that stay.
 fn worker_pids_wait(
     server: *const ProjectServer,
     gone: ?std.posix.pid_t,
@@ -3932,11 +4003,31 @@ fn worker_pids_wait(
             std.mem.indexOfScalar(std.posix.pid_t, pids, pid) == null
         else
             true;
-        if (pids.len == built_worker_processes and replaced) return pids;
+        if (pids.len == built_worker_processes and replaced) {
+            if (try server.processes_paired(pids)) return pids;
+        }
         std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
     }
     server.log_print();
     return error.WorkerProcessesNeverRan;
+}
+
+/// The id process `pid` was started with (`TIGERWEB_PROCESS`, which it
+/// says in READY). Null for one that ended (or ends while it is read).
+fn process_id_read(shell: *Shell, pid: std.posix.pid_t) !?u64 {
+    const path = try shell.fmt("/proc/{d}/environ", .{pid});
+    const environ = std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, 1 << 20) catch
+        return null;
+    const prefix = "TIGERWEB_PROCESS=";
+    var variables = std.mem.splitScalar(u8, environ, 0);
+    while (variables.next()) |variable| {
+        if (!std.mem.startsWith(u8, variable, prefix)) continue;
+        const id = try std.fmt.parseInt(u64, variable[prefix.len..], 10);
+        assert(id != 0);
+        return id;
+    }
+    // The server starts every process of its own with its id.
+    return error.ProcessIdMissing;
 }
 
 /// Whether process `pid` was started with `TIGERWEB_ROLE=<role>` in its
@@ -4256,6 +4347,31 @@ pub const ProjectServer = struct {
         if (pids.len == 0) return null;
         assert(pids.len == 1);
         return pids[0];
+    }
+
+    /// Whether every process of `pids` (each named by its guard,
+    /// `processes_of_role`) has paired with the server: its READY taken,
+    /// which the server logs with the process's id
+    /// (`sidecar_on_ready_frame`: "process=0x<id>, build=", on that line
+    /// only). The id is the command's, the guard's child: the guard is a
+    /// fork of the server and holds the server's environment. False when
+    /// one has ended, or its command has not started yet.
+    fn processes_paired(
+        server: *const ProjectServer,
+        pids: []const std.posix.pid_t,
+    ) !bool {
+        assert(pids.len > 0);
+        const log_text = try server.log_read();
+        for (pids) |guard| {
+            const commands = try children_read(server.shell, guard);
+            if (commands.len == 0) return false;
+            // A guard runs one command (`supervisor.zig`, `OS.spawn`).
+            assert(commands.len == 1);
+            const id = try process_id_read(server.shell, commands[0]) orelse return false;
+            const ready = try server.shell.fmt("process=0x{x}, build=", .{id});
+            if (std.mem.indexOf(u8, log_text, ready) == null) return false;
+        }
+        return true;
     }
 
     /// The groups of the server's commands started with

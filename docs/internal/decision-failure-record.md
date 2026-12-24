@@ -200,7 +200,7 @@ gives up names a cause; `kind_of` maps each to its kind.
 | `worker_result_too_large` | limit | a worker's result over `worker_result_max` |
 | `worker_queries_too_many` | limit | a worker asked more than `worker_queries_max` queries |
 | `worker_deadline` | limit | a worker's run passed its own timeout |
-| `items_undeliverable` | limit | a render's list held a js or signals item, which the server cannot deliver until the engine lands (`docs/plans/client-travel.md`, step 4); nothing applied (added 2026-12-23) |
+| `items_undeliverable` | limit | a render's list held a js or signals item, to a request that came without the page's script (a Datastar request, or a navigation of a page that is not the engine's: a form or a link with no script, another program), which cannot carry one; refused before the commit, nothing applied; a navigation's page says it needs its script (added 2026-12-23) |
 | `answer_violation` | protocol | an answer that breaks the protocol |
 | `commit_failed` | infrastructure | a revocation or the log's marker not written |
 | `no_room` | infrastructure | no room now (pending index, large response buffers) |

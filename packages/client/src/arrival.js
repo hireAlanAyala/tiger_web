@@ -24,14 +24,19 @@
 // nothing (section 5). A sum is remembered only for what the page shows:
 // an event any of whose markup was not applied leaves no sum, so the same
 // render sent again (the stream's next opening) is applied again, not
-// taken for shown.
+// taken for shown. That skip is the design's for an instance's first event
+// (the document's own sum after a navigation, the last shown after a
+// reopening or a live call); a later event of one instance repeating the
+// last is one a server does not send (it sends no unchanged re-render), so
+// it is the one skip development reports.
 //
 // The state:
 //   build         the build of the document the engine loaded with
 //   outOfDate     an answer of another build arrived: no stream opens again
-//   streams       key -> { instance, lastSum, open }. lastSum: the sum of
-//                 the key's last event if all its markup was applied, else
-//                 null. A key is a live
+//   streams       key -> { instance, lastSum, open, heard }. lastSum: the
+//                 sum of the key's last event if all its markup was applied,
+//                 else null. heard: an event of this instance has arrived
+//                 while it was current. A key is a live
 //                 operation's name: the server keys a stream by (visitor,
 //                 page, operation), and a document has one visitor and page.
 //   owner         element id -> the key of the stream that drew it. Ids, not
@@ -71,6 +76,11 @@
 //                finished with, an ignored one too, but an event of a
 //                replaced stream (its call was resolved when it was replaced)
 //   stopStreams  close every stream and open none again
+//   report       an ignored answer development says: one the rules do not
+//                expect. Rules 1 and 3 and an instance's first event that
+//                repeats the last are the design's ordinary course (races
+//                of arrival, a navigation, a reopening) and are not said;
+//                the record keeps every decision with its reason.
 
 export const failureId = 'kissly-failure'
 
@@ -90,7 +100,7 @@ export function opened(state, key, { sum = null, ownsDocument = false } = {}) {
   const previous = next.streams[key]
   const instance = previous ? previous.instance + 1 : 1
   const lastSum = sum !== null ? sum : previous ? previous.lastSum : null
-  next.streams[key] = { instance, lastSum, open: true }
+  next.streams[key] = { instance, lastSum, open: true, heard: false }
   if (ownsDocument) next.documentOwner = key
   return { state: next, instance }
 }
@@ -174,6 +184,10 @@ export function arrive(state, facts) {
     if (!current) return decided(next, false, 'rule 1: an event of a replaced or closed stream',
       [], false, false)
   }
+  // Whether this event is its instance's first: what it repeats is then
+  // the page as it was loaded, reopened or called for (section 5).
+  const first = key !== null && !next.streams[key].heard
+  if (key !== null) next.streams[key].heard = true
 
   if (facts.call !== null && facts.call.read) {
     const applied = next.readApplied[facts.call.op]
@@ -188,7 +202,8 @@ export function arrive(state, facts) {
   if (facts.call !== null && facts.call.read) next.readApplied[facts.call.op] = facts.call.order
 
   if (key !== null && next.streams[key].lastSum === facts.sum) {
-    return decided(next, false, 'the same sum as the last event of this stream', [], true, false)
+    if (first) return decided(next, false, sameSumFirst, [], true, false)
+    return decided(next, false, sameSumLater, [], true, false, true)
   }
   if (key !== null)
     next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
@@ -233,9 +248,16 @@ function claim(state, facts, steps, key) {
   }
 }
 
-function decided(state, apply, reason, steps, resolve, stopStreams) {
+// The two skips by sum, by whether the event is its instance's first.
+export const sameSumFirst = 'the same sum as the last event of this stream'
+export const sameSumLater =
+  'the same sum as the previous event of this stream instance (a server sends no unchanged ' +
+  're-render)'
+
+function decided(state, apply, reason, steps, resolve, stopStreams, report = false) {
   if (!apply) assert(steps.length === 0)
-  return { state, decision: { apply, reason, steps, resolve, stopStreams } }
+  if (apply) assert(!report)
+  return { state, decision: { apply, reason, steps, resolve, stopStreams, report } }
 }
 
 function copy(state) {

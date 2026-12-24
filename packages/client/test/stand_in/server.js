@@ -266,6 +266,7 @@ export function standIn(engineFile) {
   }
   function enqueue(stream, kind, event, extra = {}) {
     stream.lastSum = event.sum
+    stream.lastEvent = event
     const info = { kind, op: stream.route.op, key: stream.key, sum: event.sum, ...extra }
     const entry = { id: gate.nextId++, kind: 'event', stream, text: event.text, info, held: false }
     entry.held = ruleFor(info) !== null
@@ -461,6 +462,9 @@ export function standIn(engineFile) {
     streams: () => [...streams.values()].map((stream) => ({ key: stream.key, url: stream.url, op: stream.route.op, queue: stream.queue.length })),
     // Bytes written to a stream as they are, outside its events.
     raw(predicate, text) { for (const stream of [...streams.values()]) if (predicate(stream)) { const head = stream.headSent ? '' : streamHead; stream.headSent = true; stream.out.write(head + chunkOf(text)) } },
+    // A server at fault: each stream's last event sent again on it, which
+    // the server never does (it sends no unchanged re-render).
+    repeat(predicate) { for (const stream of [...streams.values()]) if (predicate(stream) && !stream.closed) enqueue(stream, 'event', stream.lastEvent) },
     kill(predicate = () => true) { for (const stream of [...streams.values()]) if (predicate(stream)) streamClose(stream, 'killed') },
   }
   return { server, control }
