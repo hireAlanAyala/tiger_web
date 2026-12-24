@@ -35,9 +35,45 @@ import { development, routes, handlers, texts, attrs, scripts, codes } from './p
 // response that began is waited for, since rejecting a slow answer invites
 // a second press of a write that was applied.
 const replyBeginMs = 30000
-// A stream that ends is opened again after the wait the server gave in
-// `retry:`, or this (section 5).
-const streamRetryMs = 1000
+// A stream's waits (section 5). The server's numbers are constants.zig's
+// `live_*`.
+//
+// Silence: the server writes to every open stream at least once a
+// heartbeat (live_heartbeat_ms, 30 s: an event, or an empty comment). A
+// stream that gave no byte for two heartbeats and 10 s more (one heartbeat
+// may be late behind a send of up to live_send_max_ms; 10 s for the network)
+// is not one the server is writing to that reaches this page: something
+// between holds it, or the connection died without a word. The engine
+// closes it and opens it again as it does one that ended. The timer is set
+// again at every chunk, so a browser that runs timers late (a tab in the
+// background) only finds a silent stream later, never a live one silent.
+const streamSilenceMs = 2 * 30000 + 10000
+// The wait before a stream is opened again: what the server said in
+// `retry:`, held to this range. The least is the least the server says
+// (live_session_retry_ms, 1 s), and what the engine waits when the server
+// said nothing: `retry: 0` or a server that ends every stream at once is
+// one request a second from a page, not a loop. The most is above the most
+// the server says (live_retry_max_ms, 60 s, spread up by 20 %: 72 s): a
+// larger number is not the server's, and a page told to wait a day would
+// be dead.
+const streamRetryMinMs = 1000
+const streamRetryMaxMs = 120000
+// A stream that fails again and again (an opening that ends without an
+// event: refused for room, cut, an error page; one that cannot be read; a
+// silent one) is opened more slowly each time: the least wait doubled per
+// failure in a row, up to this, and never less than the server said. 60 s
+// is the server's own longest wait for room (live_retry_max_ms): a page
+// left open asks a server that cannot serve it once a minute. Spread by
+// live_spread_percent either way, as the server spreads its own, so the
+// pages a restart cut do not come back in step.
+const streamBackoffMaxMs = 60000
+const streamSpreadPercent = 20
+// After this many failures in a row of one stream the page says so. Two: one
+// failure is an ordinary cut or a deploy, met by the next opening; a second
+// in a row is a page that is not being updated, for at least a few seconds
+// and by silence for over two minutes.
+const streamFailuresNotice = 2
+const liveNoticeText = 'This page is not receiving live updates.'
 // The order of dispatch is a u32 in the CALL; 0 is no page. A page that has
 // made this many calls makes no more.
 const orderMax = 2 ** 32 - 1
@@ -70,7 +106,8 @@ const second = globalThis[mark] === true
 
 // --- development: reports and the record -----------------------------------
 
-const record = { decisions: [], reports: [], effects: [], errors: [], applyMs: [], answers: [] }
+const record = { decisions: [], reports: [], effects: [], errors: [], applyMs: [], answers: [],
+  waits: [] }
 let reportsHeld = []
 let answerScriptDone = false
 
@@ -565,6 +602,9 @@ function received(answer, via, call, stream) {
       answer.build)
   }
   if (!decision.apply) { report('answer ignored', decision.reason); return decision }
+  // The engine's own line in the failure notice's element is not markup an
+  // answer may morph: taken out, and put back after (liveNotice).
+  if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
   inStep = true
   try {
     // The markup first, then the page read again from what it put in
@@ -578,6 +618,7 @@ function received(answer, via, call, stream) {
     inStep = false
   }
   redraw()
+  liveNotice()
   remember(record.applyMs, performance.now() - started)
   if (development) unmarkedBraces(dom.body(document))
   return decision
@@ -794,6 +835,11 @@ async function plainAnswer(entry, request, controller, began) {
 //                  happens on it
 //   riding         the call it answers with its first event, or null
 //   told           the wait the server gave in `retry:`, or null
+//   silence        the timer of the request under way: no byte for
+//                  streamSilenceMs closes it
+//   delivered      that request has given a whole event
+//   failures       how many of its requests in a row failed (streamRetry)
+//   silentBefore   the last of them by silence
 // A stream that is not stopped has a request under way, a wait, or is
 // paused: there is always something that will act on it, and so on the
 // call riding on it (callsCheck).
@@ -816,6 +862,8 @@ function riding(stream) {
 function streamQuiet(stream) {
   clearTimeout(stream.timer)
   stream.timer = null
+  clearTimeout(stream.silence)
+  stream.silence = null
   if (stream.controller !== null) stream.controller.abort()
   stream.controller = null
   stream.begun = false
@@ -840,6 +888,11 @@ function streamOpen(key, request, { sum = null, ownsDocument = false, entry = nu
   const stream = {
     key, request, instance: streamOpened(key, { sum, ownsDocument }), controller: null,
     begun: false, timer: null, paused: false, stopped: false, riding: entry, told: null,
+    silence: null, delivered: false,
+    // A stream that replaces a failing one is the same page's part, still
+    // not updated: it has to deliver to be taken for working.
+    failures: previous === undefined ? 0 : previous.failures,
+    silentBefore: previous === undefined ? false : previous.silentBefore,
   }
   streams[key] = stream
   if (entry !== null) {
@@ -861,7 +914,7 @@ function callExpire(entry, stream) {
     `operation.${entry.call.op}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
   if (!connecting) return
   streamQuiet(stream)
-  streamRetry(stream)
+  streamRetry(stream, 'ended')
 }
 
 // Another build's answer arrived: every stream is closed and none opens
@@ -874,7 +927,54 @@ function streamsStop() {
     if (entry !== null) settle(entry)
     if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
   }
+  liveNotice()
   callsCheck()
+}
+
+// The request under way is closed if it gives no byte for the silence's
+// time, and its stream opened again.
+function silenceArm(stream, controller) {
+  clearTimeout(stream.silence)
+  stream.silence = setTimeout(() => {
+    stream.silence = null
+    if (stream.controller !== controller) return
+    report('a stream that gave nothing, not a heartbeat (closed, to be opened again)',
+      { operation: stream.key, ms: options.silenceMs })
+    streamQuiet(stream)
+    streamRetry(stream, 'silent')
+  }, options.silenceMs)
+}
+
+// The stream works: its failures are behind it.
+function streamHeard(stream) {
+  stream.silentBefore = false
+  if (stream.failures === 0) return
+  stream.failures = 0
+  liveNotice()
+}
+
+// The page says that a part of it is not being updated, in the failure
+// notice's element, while any of its streams has failed twice in a row;
+// the line goes when that stream delivers again. A page of another build
+// has its own notice.
+let liveNoticeElement = null
+function liveNotice() {
+  const failing = !state.outOfDate && Object.values(streams).some((stream) =>
+    !stream.stopped && stream.failures >= streamFailuresNotice)
+  const box = dom.getElementById(document, failureId)
+  if (!failing || box === null) {
+    if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
+    liveNoticeElement = null
+    return
+  }
+  if (liveNoticeElement === null) {
+    liveNoticeElement = dom.createElement(document, 'p')
+    dom.setAttribute(liveNoticeElement, 'data-kissly-notice', 'live')
+    dom.textContentSet(liveNoticeElement, liveNoticeText)
+    report('a stream failed twice in a row: the page says it is not receiving live updates',
+      Object.values(streams).filter((s) => !s.stopped && s.failures > 0).map((s) => s.key))
+  }
+  if (dom.parentNode(liveNoticeElement) !== box) dom.append(box, liveNoticeElement)
 }
 
 async function streamConnect(stream) {
@@ -890,6 +990,9 @@ async function streamConnect(stream) {
   // send 0: they are not calls.
   const entry = riding(stream)
   const callOrder = entry === null ? 0 : entry.call.order
+  let ended = 'ended'
+  stream.delivered = false
+  silenceArm(stream, controller)
   try {
     const response = await fetch(stream.request.url, { ...stream.request.init,
       headers: headersOf(stream.request, callOrder, { 'Kissly-Stream': '1' }),
@@ -901,17 +1004,31 @@ async function streamConnect(stream) {
       // whoever ended it says what happens next.
       if (stream.controller !== controller) return
       if (done) break
+      silenceArm(stream, controller)
       stream.begun = true
+      // Heard from again after an event: no stream that lets one event
+      // through and then holds the rest.
+      if (stream.delivered) streamHeard(stream)
       for (const event of events.feed(value)) streamEvent(stream, instance, event)
       if (events.retry !== null) stream.told = events.retry
     }
-  } catch {
+  } catch (error) {
     if (stream.controller !== controller) return
+    // An event over the size the engine reads (wire.js): the response is
+    // read no further, and the next opening would bring the same.
+    if (error instanceof WireError) {
+      ended = 'unreadable'
+      report('a stream that cannot be read (closed, to be opened again)',
+        { operation: stream.key, why: error.message })
+    }
+    controller.abort()
   }
   if (events.retry !== null) stream.told = events.retry
+  clearTimeout(stream.silence)
+  stream.silence = null
   stream.controller = null
   stream.begun = false
-  streamRetry(stream)
+  streamRetry(stream, ended)
 }
 
 function streamEvent(stream, instance, event) {
@@ -920,6 +1037,8 @@ function streamEvent(stream, instance, event) {
   try { answer = answerRead(event.data) } catch (error) {
     report('an event that does not parse', String(error)); return
   }
+  stream.delivered = true
+  if (!stream.silentBefore) streamHeard(stream)
   // The call riding on the stream is taken off it while its answer is
   // applied: the answer's own js may replace the stream, and the call is
   // this answer's, not one replaced before its answer.
@@ -934,23 +1053,42 @@ function streamEvent(stream, instance, event) {
   callsCheck()
 }
 
-// Ended (its lifetime, the server, a cut, a refusal for room): opened again
-// with the same request after the server's wait or a second, as a new
-// instance. A call riding on it waits through the retries until its time.
-function streamRetry(stream) {
+// How long before the stream is opened again (the numbers' reasons are
+// beside them, at the top).
+function streamWait(stream) {
+  const told = stream.told === null ? options.retryMinMs :
+    Math.min(Math.max(stream.told, options.retryMinMs), options.retryMaxMs)
+  if (stream.failures === 0) return told
+  const doubled = Math.min(options.backoffMaxMs,
+    options.retryMinMs * 2 ** Math.min(stream.failures - 1, 30))
+  const spread = 1 + (Math.random() * 2 - 1) * streamSpreadPercent / 100
+  return Math.max(told, options.retryMinMs, doubled * spread)
+}
+
+// Ended (its lifetime, the server, a cut, a refusal for room, silence, an
+// event that cannot be read): opened again with the same request, as a new
+// instance, after streamWait. A request that ended as the server ends one,
+// having given an event, worked; any other failed. A call riding on it
+// waits through the retries until its time.
+function streamRetry(stream, ended) {
   if (stream.stopped) return
+  if (ended !== 'ended' || !stream.delivered) stream.failures++
+  stream.silentBefore = ended === 'silent'
+  liveNotice()
   if (arrival.isOpen(state, stream.key)) state = arrival.closed(state, stream.key)
   const entry = riding(stream)
   if (entry !== null && entry.expired) {
     settle(entry, new NoReply(
       `operation.${entry.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
   }
+  const wait = streamWait(stream)
+  remember(record.waits, { key: stream.key, ended, failures: stream.failures, wait })
   stream.timer = setTimeout(() => {
     stream.timer = null
     stream.instance = streamOpened(stream.key, {})
     streamConnect(stream)
     callsCheck()
-  }, stream.told ?? streamRetryMs)
+  }, wait)
   callsCheck()
 }
 
@@ -1082,7 +1220,8 @@ function policyViolation(event) {
 }
 
 // Tests shorten the waiting policy, in development only.
-const options = { replyBeginMs }
+const options = { replyBeginMs, silenceMs: streamSilenceMs, retryMinMs: streamRetryMinMs,
+  retryMaxMs: streamRetryMaxMs, backoffMaxMs: streamBackoffMaxMs }
 
 if (!second) {
   // Hidden until the first fill (client-light-state.md, "The first load").

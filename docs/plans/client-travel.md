@@ -294,7 +294,22 @@ a browser fetch, and a build that passes it is refused by name.
 - The document's own stream and every reopening send order 0 in
   `Kissly-Request`: they are not calls.
 - A stream that ends is opened again with the same request, after the
-  wait the server gave or a second. The engine skips an event whose
+  wait the server gave, held to between 1 and 120 seconds (1 second
+  when it gave none).
+- A stream that gives no byte for 70 seconds is closed by the engine
+  and opened again: the server writes to every stream each 30 seconds
+  at least, a heartbeat when it has no event.
+- An opening that fails (it ends without an event: refused for room,
+  cut, an error; or an event is over the size the engine reads; or it
+  was silent) is followed more slowly each time in a row: a second,
+  doubled per failure up to 60 seconds, spread by a fifth either way,
+  and never less than the server said. After two in a row the page
+  says "This page is not receiving live updates." in the failure
+  notice's element, and development says which stream. The line goes
+  when the stream gives an event; after a silent opening, when it is
+  heard from again after that event, since something that lets the
+  first event through and holds the rest is silent every time.
+- The engine skips an event whose
   `sum` is the last it applied from that stream's key, so a `js` item
   does not run again at each reconnect and the first event after a
   navigation repeats nothing. The skip is exact because only the
@@ -556,6 +571,25 @@ step 6 removes it.
   one thing rule 2 forbids), or the inner always wins (the outer's
   render could never be shown whole). A page should not nest them;
   whether the build should refuse it is the owner's.
+- **A stream's waits** (section 5; each number's reasoning is beside
+  it in `packages/client/src/engine.js`, from the server's `live_*`
+  constants):
+  - Silence, 70 s: two heartbeats of 30 s and 10 s for a late one and
+    the network. Its cost: a stream through something that holds
+    bytes for longer is opened again every 70 s, each time a render
+    for the server.
+  - The server's `retry:` held to 1 s at least (the least the server
+    says; `retry: 0` is not a loop) and 120 s at most (above the 72 s
+    that is the most the server says; a larger number is not its).
+  - After a failed opening: 1 s doubled per failure in a row, to 60 s
+    (the server's own longest wait for room), spread by 20 % as the
+    server spreads. Its cost: a page whose server was down for a
+    minute may show the old state for up to 72 s after it is back.
+  - The page says it after two failures in a row, in the failure
+    notice's element, in words the developer cannot change yet. Two,
+    because one is an ordinary cut or a deploy. Its cost: a visitor's
+    fifth tab says so after about ten seconds, and a short outage of
+    the network shows the line until the stream is back.
 - The developer writes no script element for the engine; the build
   adds it.
 - A request a browser sends twice is not remembered by the framework.
@@ -605,8 +639,13 @@ step 6 removes it.
      that. The rule must stay under six over HTTP/1.1: at six a
      visitor's every request to the origin waits, navigations too
      (the reasoning beside `live_streams_per_visitor_max`, measured).
-   - Open, the owner's: the fifth tab is not told. And a tab nobody
-     looks at holds one of the four places for as long as it is open.
+   - The fifth tab is told (2026-12-23): after its second refusal
+     it says "This page is not receiving live updates." and asks
+     again more slowly, once a minute at most (section 5; in the
+     stand-in, `browser_test.js` section P). Not measured again with
+     `deployment_measure.js`.
+   - Open, the owner's: a tab nobody looks at holds one of the four
+     places for as long as it is open.
 6. Firefox and WebKit; the stream through a real proxy. Run
    2026-12-23. The 89 browser checks pass in Chromium 159, Firefox
    162 (`zig build test-client` runs both) and WebKitGTK 2.54 (by
@@ -655,7 +694,11 @@ step 6 removes it.
      the 30 seconds, having run on the server; the engine asks once
      more and waits. A document's own stream has no call and no
      clock: the page is only stale. Calls that are not live are
-     answered as ever (4 to 6 ms). Open: whether a stream with no
-     byte for two heartbeats should be said to the developer.
+     answered as ever (4 to 6 ms). Since 2026-12-23 a stream with
+     no byte for 70 s is closed and opened again, and after two such
+     the page says it is not receiving live updates (section 5), so
+     behind such a proxy the page says so after about two and a half
+     minutes. Tested against the stand-in with the heartbeats
+     stopped; not run again through caddy.
    - Not run: nginx with the engine (it was measured with Datastar's
      stream, `decision-live-updates.md`), Safari, a phone's browser.

@@ -22,6 +22,8 @@
 //   M  a call's promise always settles
 //   N  an id is one path segment; a query value arrives as it was given
 //   O  two live operations, one drawing inside the other's element
+//   P  a stream that is silent, refused again and again, told a wait out
+//      of range, or unreadable: closed, opened again more slowly, and said
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -108,6 +110,9 @@ async function open(url) {
   await js('window.__old = true').catch(() => {})
   await navigate(base + url)
   await until('!window.__old && document.readyState !== "loading" && (!document.querySelector("script[src^=\'/kissly-\']") || (window.kissly && kissly.ready))', `page ${url}`)
+  // The engine holds the server's `retry:` to a second at least; the
+  // stand-in's waits are shorter, so the checks are (section P checks the range).
+  await js('if (window.kissly && kissly.debug) kissly.debug.options.retryMinMs = 20')
 }
 let promises = 0
 async function start(expression) {
@@ -170,6 +175,7 @@ try {
   if (runs('M')) await sectionM()
   if (runs('N')) await sectionN()
   if (runs('O')) await sectionO()
+  if (runs('P')) await sectionP()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -845,6 +851,100 @@ async function sectionO() {
   await js(`kissly.operation.buy('${ID(1)}', {})`)
   await until(`document.getElementById('inventory').dataset.version === '2' && ${record}.decisions.length >= ${b0 + 3}`, 'the commit\'s events and answer')
   check('a commit: the outer stream draws the inventory with the rest of its element', (await page()).inventory, 'shop-live')
+}
+
+async function sectionP() {
+  section = 'P'
+  const notice = () => js(`[...document.querySelectorAll('#kissly-failure [data-kissly-notice]')].map((e) => e.textContent)`)
+  const said = ['This page is not receiving live updates.']
+  const waits = (from) => js(`${record}.waits.slice(${from})`)
+  const waitCount = () => js(`${record}.waits.length`)
+  const logged = (from, kind, why) => ctl.log.slice(from).filter((l) => l.kind === kind && (why === undefined || l.why === why)).length
+  const within = (value, least, most) => value >= least && value <= most
+
+  // Silence.
+  control.reset(); ctl.retryMs = 50; ctl.heartbeatMs = 100
+  await open('/shop')
+  await js('kissly.debug.options.silenceMs = 600')
+  let n = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  await settle(n)
+  let l0 = ctl.log.length
+  await sleep(1800)
+  check('a stream the server writes heartbeats to is not silent: left open, nothing said', [logged(l0, 'stream-open'), logged(l0, 'stream-close'), await notice()], [0, 0, []])
+  ctl.heartbeatMs = 100000
+  l0 = ctl.log.length
+  let w0 = await waitCount()
+  control.kill()
+  await untilServer(() => logged(l0, 'stream-close', 'client') >= 2, 'two silent streams closed by the engine', 15000)
+  await until(`document.querySelector('#kissly-failure [data-kissly-notice]') !== null`, 'the notice')
+  let w = await waits(w0)
+  check('a stream that gives no byte for the silence\'s time is closed by the engine and opened again, though each opening brought its first event',
+    [w.slice(0, 3).map((x) => [x.ended, x.failures]), (await reports()).some((r) => r.startsWith('a stream that gave nothing, not a heartbeat'))], [[['ended', 0], ['silent', 1], ['silent', 2]], true])
+  check('... and after two silent in a row the page says it is not receiving live updates, in the failure notice\'s element', await notice(), said)
+  ctl.heartbeatMs = 100
+  await until(`document.querySelector('#kissly-failure [data-kissly-notice]') === null`, 'the notice gone', 15000)
+  l0 = ctl.log.length
+  await sleep(1800)
+  check('... until a stream is heard from again after its event (a heartbeat): the line goes and the stream is kept', [await notice(), logged(l0, 'stream-open')], [[], 0])
+
+  // Refused again and again, each refusal saying `retry: 0`.
+  control.reset(); ctl.retryMs = 50
+  await open('/shop')
+  await js('Object.assign(kissly.debug.options, { retryMinMs: 200, backoffMaxMs: 500 })')
+  ctl.streamsPerVisitor = 0; ctl.refuseRetryMs = 0
+  l0 = ctl.log.length
+  w0 = await waitCount()
+  n = await start(`kissly.operation.get_inventory(null, { filter: 'ban' })`)
+  await sleep(3000)
+  w = await waits(w0)
+  check('a stream refused with `retry: 0` is not asked for in a loop: the least wait, then doubled each time up to the cap, spread by a fifth',
+    [within(logged(l0, 'stream-refused'), 3, 9), within(w[0].wait, 200, 240), within(w[1].wait, 320, 480), w.slice(2).every((x) => within(x.wait, 400, 600)), w.map((x) => x.failures).slice(0, 3)],
+    [true, true, true, true, [1, 2, 3]])
+  check('... after the second refusal the page says so, and the call still waits', [await notice(), await promise(n)], [said, 'pending'])
+  const failing = await start(`kissly.operation.fail(null, {})`)
+  await settle(failing)
+  check('... a failure\'s notice, swapped into the same element, leaves the line: both are shown',
+    [await notice(), await js(`document.getElementById('kissly-failure').textContent.length > ${said[0].length}`)], [said, true])
+  ctl.streamsPerVisitor = 4
+  check('... given room, the stream opens, the call resolves and the line goes', [await settle(n), await notice(), await js(`document.getElementById('inventory').dataset.filter`)], ['resolved', [], 'ban'])
+
+  // A wait the server would never say.
+  await js('Object.assign(kissly.debug.options, { retryMinMs: 20, retryMaxMs: 300 })')
+  ctl.retryMs = 999999999
+  l0 = ctl.log.length
+  control.kill()
+  await untilServer(() => logged(l0, 'stream-open') === 1, 'a stream told the wait', 5000)
+  await until(`document.getElementById('inventory').dataset.filter === 'ban' && kissly.debug.state().streams.get_inventory.open`, 'that stream read')
+  await sleep(100)
+  w0 = await waitCount()
+  control.kill()
+  await untilServer(() => logged(l0, 'stream-open') === 2, 'the stream opened again', 5000)
+  check('a `retry:` of eleven days is held to the most the engine waits', (await waits(w0)).map((x) => x.wait), [300])
+
+  // An event over the size the engine reads, before any other.
+  control.reset(); ctl.retryMs = 50
+  await open('/shop')
+  await settle(await start(`kissly.operation.get_inventory(null, { filter: '' })`))
+  await js('kissly.debug.options.retryMinMs = 100')
+  const rule = control.hold((i) => i.kind === 'first' && i.op === 'get_inventory')
+  w0 = await waitCount()
+  l0 = ctl.log.length
+  control.kill()
+  for (let k = 1; k <= 2; k++) {
+    await untilServer(() => logged(l0, 'stream-open') === k, `opening ${k}`, 5000)
+    control.raw((s) => s.route.op === 'get_inventory', 'event: kissly\ndata: ' + 'x'.repeat(140000))
+    await untilServer(() => logged(l0, 'stream-close', 'client') === k, `the engine closing opening ${k}`, 5000)
+  }
+  await until(`${record}.waits.length >= ${w0 + 3}`, 'the waits')
+  w = await waits(w0)
+  check('a stream whose event is over the size the engine reads is closed by the engine and opened again more slowly, as one that fails',
+    [w.slice(1, 3).map((x) => [x.ended, x.failures]), within(w[1].wait, 100, 120), within(w[2].wait, 160, 240), (await reports()).some((r) => r.startsWith('a stream that cannot be read'))],
+    [[['unreadable', 1], ['unreadable', 2]], true, true, true])
+  check('... and after two the page says so', await notice(), said)
+  control.unhold(rule)
+  for (const entry of control.held((i) => i.kind === 'first')) control.release(entry)
+  await until(`document.querySelector('#kissly-failure [data-kissly-notice]') === null`, 'the notice gone', 5000)
+  check('... until an opening brings an event', await notice(), [])
 }
 
 async function sectionI() {

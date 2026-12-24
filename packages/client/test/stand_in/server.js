@@ -60,7 +60,7 @@ export function standIn(engineFile) {
   const engineBuild = digest(engineBytes)
   engineElementSet(engineBuild)
   const ctl = {
-    build: engineBuild, engineBuild, heartbeatMs: 15000, lifetimeMs: 600000, retryMs: 1000, refuseRetryMs: 500,
+    build: engineBuild, engineBuild, heartbeatMs: 30000, lifetimeMs: 600000, retryMs: 1000, refuseRetryMs: 500,
     streamsPerVisitor: 4, keepReplacedUntilReleased: false, log: [], db: database(), references: 0,
   }
   const db = () => ctl.db
@@ -357,6 +357,8 @@ export function standIn(engineFile) {
     },
     commit(tables, mutate) { mutate(ctl.db); rerender(tables) },
     streams: () => [...streams.values()].map((stream) => ({ key: stream.key, url: stream.url, op: stream.route.op, queue: stream.queue.length })),
+    // Bytes written to a stream as they are, outside its events.
+    raw(predicate, text) { for (const stream of [...streams.values()]) if (predicate(stream)) stream.res.write(text) },
     kill(predicate = () => true) { for (const stream of [...streams.values()]) if (predicate(stream)) streamClose(stream, 'killed') },
   }
   return { server, control }
