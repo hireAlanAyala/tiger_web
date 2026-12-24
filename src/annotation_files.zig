@@ -100,33 +100,65 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
     };
     defer dir.close();
 
-    var walker = try dir.walk(arena);
-    defer walker.deinit();
-
     var directory: ?Directory = null;
+    // The directories still to be listed, by their path under
+    // `assets/`: the empty path is `assets/` itself. Not the standard
+    // library's walker: its walk is left at the first directory that
+    // cannot be listed in whatever order the system lists them, so
+    // what it had read depended on the filesystem (ext4 lists by a
+    // hash seeded per filesystem), and it takes the system's word for
+    // what an entry is, which some filesystems do not give.
+    var pending = std.ArrayList([]const u8).init(arena);
+    try pending.append("");
     // One past the most the table holds: the build says there are too
     // many, and reads no further.
     while (read.items.len < files.assets_max + 1) {
-        const entry = walker.next() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                // A directory under `assets/` that cannot be listed.
-                directory = .{ .kind = .asset_unreadable, .name = @errorName(err) };
-                break;
-            },
-        } orelse break;
-        if (entry.kind == .directory) continue;
-        const name = try arena.dupe(u8, entry.path);
-        std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
-        if (client_assets.hidden(name)) continue;
-        if (entry.kind != .file) {
-            try read.append(.{ .name = name, .bytes = "", .size = 0, .other = true });
+        const prefix = pending.pop() orelse break;
+        var listed = if (prefix.len == 0) dir else dir.openDir(prefix, .{
+            .iterate = true,
+            .no_follow = true,
+        }) catch |err| {
+            // A directory under `assets/` that cannot be listed: said,
+            // and the rest is read all the same.
+            directory_refuse(&directory, err);
             continue;
+        };
+        defer if (prefix.len != 0) listed.close();
+
+        var entries = listed.iterate();
+        while (read.items.len < files.assets_max + 1) {
+            const entry = entries.next() catch |err| {
+                directory_refuse(&directory, err);
+                break;
+            } orelse break;
+            const name = if (prefix.len == 0)
+                try arena.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, entry.name });
+            const kind = entry_kind(listed, entry.name, entry.kind) catch |err| {
+                if (client_assets.hidden(name)) continue;
+                try read.append(.{
+                    .name = name,
+                    .bytes = "",
+                    .size = 0,
+                    .unreadable = @errorName(err),
+                });
+                continue;
+            };
+            if (kind == .directory) {
+                try pending.append(name);
+                continue;
+            }
+            if (client_assets.hidden(name)) continue;
+            if (kind != .file) {
+                try read.append(.{ .name = name, .bytes = "", .size = 0, .other = true });
+                continue;
+            }
+            try read.append(file_read(arena, dir, name, name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => .{ .name = name, .bytes = "", .size = 0, .unreadable = @errorName(err) },
+            });
         }
-        try read.append(file_read(arena, dir, entry.path, name) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => .{ .name = name, .bytes = "", .size = 0, .unreadable = @errorName(err) },
-        });
     }
     std.mem.sort(client_assets.Asset, read.items, {}, client_assets.name_before);
     var refusals = std.ArrayList(client_assets.Refusal).init(arena);
@@ -137,6 +169,38 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
         .refusals = refusals.items,
         .read = read.items,
         .directory = directory,
+    };
+}
+
+/// The one refusal of a directory the build says: of several, the one
+/// whose name sorts first, so that it is the same in whatever order
+/// the system listed them.
+fn directory_refuse(directory: *?Directory, err: anyerror) void {
+    const name = @errorName(err);
+    if (directory.*) |held| {
+        if (!std.mem.lessThan(u8, name, held.name)) return;
+    }
+    directory.* = .{ .kind = .asset_unreadable, .name = name };
+}
+
+/// What an entry of a directory is. The system says with the entry on
+/// most filesystems; where it does not (`unknown`: `d_type` is
+/// optional, and some network and older filesystems leave it out) the
+/// entry itself is asked, never what a link names. Without this a
+/// file there would be refused as no file, and a directory not read.
+fn entry_kind(
+    dir: std.fs.Dir,
+    name: []const u8,
+    listed: std.fs.Dir.Entry.Kind,
+) !std.fs.Dir.Entry.Kind {
+    if (listed != .unknown) return listed;
+    const stat = try std.posix.fstatat(dir.fd, name, std.posix.AT.SYMLINK_NOFOLLOW);
+    const format = stat.mode & std.posix.S.IFMT;
+    return switch (format) {
+        std.posix.S.IFREG => .file,
+        std.posix.S.IFDIR => .directory,
+        std.posix.S.IFLNK => .sym_link,
+        else => .unknown,
     };
 }
 
@@ -481,6 +545,48 @@ test "annotation_files: a project with no engine and no file adds nothing" {
     try testing.expectEqualStrings("", try project_text(arena, &.{}, &registry, result));
 }
 
+test "annotation_files: an entry the system does not say the kind of is asked itself" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("directory");
+    try tmp.dir.writeFile(.{ .sub_path = "file", .data = "a\n" });
+    try tmp.dir.symLink("file", "link", .{});
+    try tmp.dir.symLink("directory", "link_directory", .{ .is_directory = true });
+    try tmp.dir.symLink("nothing", "link_nowhere", .{});
+
+    const Kind = std.fs.Dir.Entry.Kind;
+    try std.testing.expectEqual(Kind.file, try entry_kind(tmp.dir, "file", .unknown));
+    try std.testing.expectEqual(Kind.directory, try entry_kind(tmp.dir, "directory", .unknown));
+    // A link is a link, whatever it names: it is not followed.
+    try std.testing.expectEqual(Kind.sym_link, try entry_kind(tmp.dir, "link", .unknown));
+    try std.testing.expectEqual(
+        Kind.sym_link,
+        try entry_kind(tmp.dir, "link_directory", .unknown),
+    );
+    try std.testing.expectEqual(Kind.sym_link, try entry_kind(tmp.dir, "link_nowhere", .unknown));
+    // What the system said is taken: the entry is not asked again.
+    try std.testing.expectEqual(Kind.sym_link, try entry_kind(tmp.dir, "file", .sym_link));
+    try std.testing.expectError(error.FileNotFound, entry_kind(tmp.dir, "gone", .unknown));
+}
+
+/// The refusal of the file `name`, or the test fails saying which
+/// refusals there were.
+fn expect_refused(
+    kinds: std.StringHashMap(diagnostic.Kind),
+    name: []const u8,
+    expected: diagnostic.Kind,
+) !void {
+    if (kinds.get(name)) |kind| return std.testing.expectEqual(expected, kind);
+    std.debug.print("no refusal of {s} (expected {s}); refused:", .{ name, @tagName(expected) });
+    var names = kinds.iterator();
+    while (names.next()) |entry| {
+        std.debug.print(" {s} ({s})", .{ entry.key_ptr.*, @tagName(entry.value_ptr.*) });
+    }
+    std.debug.print("\n", .{});
+    return error.TestExpectedEqual;
+}
+
 test "annotation_files: what the system refuses of assets/ is the build's refusal" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -518,11 +624,31 @@ test "annotation_files: what the system refuses of assets/ is the build's refusa
     try project.writeFile(.{ .sub_path = "assets/secret.css", .data = "a { color: red }\n" });
     try project.writeFile(.{ .sub_path = "assets/locked/in.css", .data = "a { color: red }\n" });
     try project.symLink("../elsewhere/app.css", "assets/linked.css", .{});
+    // Several of each: a system lists a directory in an order of its
+    // own, and what is refused does not depend on which it lists first.
+    const several = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    for (several) |letter| {
+        const locked = try std.fmt.allocPrint(arena, "assets/locked_{s}", .{letter});
+        const linked = try std.fmt.allocPrint(arena, "assets/linked_{s}.css", .{letter});
+        try project.makePath(locked);
+        try project.symLink("../elsewhere/app.css", linked, .{});
+    }
     // The owner's permissions do not bind root.
     if (@import("builtin").os.tag != .linux or std.os.linux.getuid() == 0) return;
     try std.posix.fchmodat(project.fd, "assets/secret.css", 0, 0);
     try std.posix.fchmodat(project.fd, "assets/locked", 0, 0);
     defer std.posix.fchmodat(project.fd, "assets/locked", 0o755, 0) catch {};
+
+    for (several) |letter| {
+        const locked = try std.fmt.allocPrint(arena, "assets/locked_{s}", .{letter});
+        try std.posix.fchmodat(project.fd, locked, 0, 0);
+    }
+    defer for (several) |letter| {
+        var locked_buffer: [32]u8 = undefined;
+        const locked = std.fmt.bufPrint(&locked_buffer, "assets/locked_{s}", .{letter}) catch
+            unreachable;
+        std.posix.fchmodat(project.fd, locked, 0o755, 0) catch {};
+    };
 
     const read = try assets_read_in(arena, project);
     try std.testing.expectEqual(diagnostic.Kind.asset_unreadable, read.directory.?.kind);
@@ -534,15 +660,22 @@ test "annotation_files: what the system refuses of assets/ is the build's refusa
             try std.testing.expectEqualStrings("AccessDenied", refusal.name);
         }
     }
-    try std.testing.expectEqual(diagnostic.Kind.asset_not_file, kinds.get("linked.css").?);
-    try std.testing.expectEqual(diagnostic.Kind.asset_unreadable, kinds.get("secret.css").?);
+    try expect_refused(kinds, "linked.css", .asset_not_file);
+    for (several) |letter| {
+        const linked = try std.fmt.allocPrint(arena, "linked_{s}.css", .{letter});
+        try expect_refused(kinds, linked, .asset_not_file);
+    }
+    try expect_refused(kinds, "secret.css", .asset_unreadable);
     try std.testing.expect(kinds.get("css/app.css") == null);
+    // Every file that can be listed was: the nine links, the file
+    // that cannot be read, and the one that can.
+    try std.testing.expectEqual(@as(usize, several.len + 3), read.read.len);
 
     // Said by the build, each against its place: no error of the
     // program's.
     var list: diagnostic.List = .{};
     var scan_files = std.ArrayList(diagnostic.File).init(arena);
     try assets_report(arena, &list, &scan_files, read);
-    try std.testing.expectEqual(@as(u32, 3), list.errors_total);
+    try std.testing.expectEqual(@as(u32, several.len + 3), list.errors_total);
     try std.testing.expectEqualStrings("assets", scan_files.items[0].path);
 }
