@@ -1,5 +1,10 @@
 # Live pages: a page that updates itself
 
+This page describes live pages over Datastar, which the example still
+uses until it moves to the framework's own browser client; with that
+client, `// live` under the route's `// match GET` is all a live page
+needs, and the page opens its stream by itself.
+
 A live page is sent again, without a reload, when the data it shows
 changes. You write one line in its route, and the page asks for itself
 with Datastar. The server keeps that request open and sends the page

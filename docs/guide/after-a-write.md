@@ -104,7 +104,14 @@ the commit. Commit, tell the client, then read.
 The database assigns nothing a page needs. A value the person will be
 shown is made by the handler, so `render` has it without reading.
 
-An id:
+An id, made by the page when it calls the operation, with `genId()`:
+
+```html
+<script type="kissly">sig note = "";
+async function order() {
+  await operation.create_order(genId(), { note });
+}</script>
+```
 
 ```ts
 // [handle] .create_order
@@ -114,6 +121,11 @@ export function handle(ctx, db) {
 }
 // render: ctx.id is the order's id
 ```
+
+`genId()` gives a new id in the shape a route takes one (32 lowercase
+hexadecimal digits). Use it rather than `crypto.randomUUID()`, which a
+browser gives only to a secure origin: a page opened by the machine's
+IP address over plain http would break.
 
 A running order number, from a counter row the operation reads and
 writes itself:
