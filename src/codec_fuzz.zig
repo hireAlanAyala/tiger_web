@@ -61,8 +61,59 @@ const paths = [_][]const u8{
     "/products/01HQ7K8MZG3R9TYFA0XV5JN2P4/inventory",
     "/orders",
     "/login/code",
+    "/login/verify",
     "/logout",
 };
+
+/// The fields the shop's routes read from a JSON body.
+const json_fields = [_][]const u8{
+    "email", "code", "id", "name", "description", "price_cents", "product_id", "items",
+};
+
+/// A JSON object of the shop's fields, each a string of a length drawn
+/// round the sizes its types hold (an email's 128, a length byte's 255)
+/// and past them: what a route must refuse before it copies. Random
+/// bytes of body never spell a field, so without this no route was
+/// given a value at all.
+fn json_body_write(prng: *PRNG, out: []u8) usize {
+    var pos: usize = 0;
+    pos += writeAll(out[pos..], "{");
+    const count = prng.range_inclusive(usize, 1, 4);
+    for (0..count) |index| {
+        if (index > 0) pos += writeAll(out[pos..], ",");
+        pos += writeAll(out[pos..], "\"");
+        // The login routes' two fields first, often: a route that
+        // reads both is reached only with both well formed.
+        const field = if (index < 2 and prng.boolean())
+            json_fields[index]
+        else
+            json_fields[prng.index(&json_fields)];
+        const code = std.mem.eql(u8, field, "code") and prng.boolean();
+        pos += writeAll(out[pos..], field);
+        pos += writeAll(out[pos..], "\":\"");
+        const len: usize = if (code) 6 else switch (prng.int_inclusive(u8, 7)) {
+            0 => 0,
+            1, 2 => prng.range_inclusive(usize, 1, 40),
+            3 => prng.range_inclusive(usize, 126, 131),
+            4 => prng.range_inclusive(usize, 254, 258),
+            5 => prng.range_inclusive(usize, 1, 700),
+            6 => 6,
+            7 => 32,
+            else => unreachable,
+        };
+        const digits = code or (!std.mem.eql(u8, field, "email") and prng.boolean());
+        for (0..len) |at| {
+            if (pos >= out.len) break;
+            out[pos] = if (digits)
+                prng.range_inclusive(u8, '0', '9')
+            else if (at == len / 2) '@' else prng.range_inclusive(u8, 'a', 'f');
+            pos += 1;
+        }
+        pos += writeAll(out[pos..], "\"");
+    }
+    pos += writeAll(out[pos..], "}");
+    return pos;
+}
 
 /// Cookie headers, and the identity cookie each must be read as: the
 /// name compared whole, our name twice none, the name before the rename
@@ -280,7 +331,9 @@ fn generate(
             // Build a well-formed request, then flip a byte at random.
             const method = methods[prng.range_inclusive(usize, 0, methods.len - 1)];
             const path = paths[prng.range_inclusive(usize, 0, paths.len - 1)];
-            const body_len = prng.range_inclusive(usize, 0, 64);
+            var json_buf: [4096]u8 = undefined;
+            const json_len = if (prng.boolean()) json_body_write(prng, &json_buf) else 0;
+            const body_len = if (json_len > 0) json_len else prng.range_inclusive(usize, 0, 64);
             var pos: usize = 0;
             pos += writeAll(out[pos..], method);
             pos += writeAll(out[pos..], " ");
@@ -300,10 +353,14 @@ fn generate(
                 pos += writeAll(out[pos..], lenstr);
             }
             pos += writeAll(out[pos..], "\r\n");
-            for (0..body_len) |_| {
-                if (pos >= out.len) break;
-                out[pos] = prng.int(u8);
-                pos += 1;
+            if (json_len > 0) {
+                pos += writeAll(out[pos..], json_buf[0..json_len]);
+            } else {
+                for (0..body_len) |_| {
+                    if (pos >= out.len) break;
+                    out[pos] = prng.int(u8);
+                    pos += 1;
+                }
             }
             // Apply one mutation 70% of the time — pure-valid is also useful
             // (asserts the happy path doesn't somehow regress).
