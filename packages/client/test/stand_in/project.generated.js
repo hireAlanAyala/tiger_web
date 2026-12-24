@@ -11,6 +11,7 @@ export const routes = {
   fail: {"method":"POST","path":"/fail","params":[],"live":false,"read":false},
   get_shop: {"method":"GET","path":"/shop","params":[],"live":false,"read":true},
   get_inventory: {"method":"GET","path":"/inventory","params":["filter"],"live":true,"read":true},
+  get_shop_live: {"method":"GET","path":"/shop/live","params":[],"live":true,"read":true},
   buy: {"method":"POST","path":"/buy/:id","params":[],"live":false,"read":false},
   restock: {"method":"POST","path":"/restock","params":[],"live":false,"read":false},
   restyle_shop: {"method":"POST","path":"/shop/restyle","params":[],"live":false,"read":false},

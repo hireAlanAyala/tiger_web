@@ -401,6 +401,7 @@ function routesOf(db) {
     route('get_inventory', 'GET', '/inventory', {
       live: true, reads: ['inventory'], prefetch: ({ query }) => ({ inventory: db().inventory, filter: query.get('filter') ?? '' }), render: shop.renderInventory,
     }),
+    route('get_shop_live', 'GET', '/shop/live', { live: true, reads: ['inventory'], prefetch: () => ({ inventory: db().inventory }), render: shop.renderShopLive }),
     route('buy', 'POST', '/buy/:id', { writes: ['inventory'], handle: buy, render: shop.renderBuy }),
     route('restock', 'POST', '/restock', { writes: ['inventory'], handle: restock, render: shop.renderRestock }),
     route('restyle_shop', 'POST', '/shop/restyle', { handle: ({ body }) => ({ keep: Boolean(body.keep) }), render: shop.renderRestyle }),

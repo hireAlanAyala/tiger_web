@@ -1460,7 +1460,8 @@ fn build_adapter_tests(
 
 /// The browser engine (packages/client/): its arrival rules against a
 /// model, from a random seed the test prints (`node
-/// packages/client/test/model_test.js <seed>` runs it again), then the
+/// packages/client/test/model_test.js <seed>` runs it again), the same
+/// rules searched exhaustively under small bounds, then the
 /// engine in a real headless Chromium against the stand-in server, then
 /// the same checks in a headless Firefox. One after the other: two
 /// browsers at once are slower than a check's wait. A browser that is
@@ -1470,10 +1471,16 @@ fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Ste
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
+    // Every order of arrival of a small world, searched (bounds at the
+    // file's end; about five seconds).
+    const explore = b.addSystemCommand(&.{ "node", "packages/client/test/explore_test.js" });
+    explore.setName("client explore");
+    explore.has_side_effects = true;
+    explore.step.dependOn(&model.step);
     const chromium = b.addSystemCommand(&.{ "node", "packages/client/test/browser_test.js" });
     chromium.setName("client browser: chromium");
     chromium.has_side_effects = true;
-    chromium.step.dependOn(&model.step);
+    chromium.step.dependOn(&explore.step);
     const firefox = b.addSystemCommand(&.{
         "node", "packages/client/test/browser_test.js", "--browser=firefox",
     });

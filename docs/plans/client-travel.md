@@ -298,7 +298,13 @@ a browser fetch, and a build that passes it is refused by name.
   `sum` is the last it applied from that stream's key, so a `js` item
   does not run again at each reconnect and the first event after a
   navigation repeats nothing. The skip is exact because only the
-  stream draws what the stream drew (section 7).
+  stream draws what the stream drew (section 7), and because a sum is
+  remembered only when all of the event's markup was applied: an
+  event whose element was not on the page, or was another stream's,
+  leaves no sum, and is applied when it is sent again. (A write once
+  removed a live part before its stream's first event; a read then
+  brought an old copy of it, and the page kept the old copy, taking
+  the stream's render for shown.)
 - A refusal for room carries `retry:` and no answer. The call's
   promise waits through the retries and rejects with `NoReply` when
   its time is up.
@@ -394,7 +400,10 @@ What goes stale in a browser is a picture arriving after a newer one.
 Four rules keep that from happening where the framework can know, with
 no commit number in the browser. They are one pure function in the
 engine, tested against a model (the fifth experiment: 5,000 random
-runs, seven planted faults all caught).
+runs, seven planted faults all caught), and searched through every
+order of arrival of a small world with two streams, one drawing inside
+the other (`packages/client/test/explore_test.js`, from the tenth
+review's explorer; its bounds are at its end).
 
 1. **A stream's events are applied in the order they arrive.** They
    come over one connection, so that is the order the server made
@@ -409,6 +418,7 @@ runs, seven planted faults all caught).
    and the live update shows the new state: the two cannot cross,
    whichever arrives first. A live page that is a whole document has
    nothing beside it: there a write answers with `signals` and `js`.
+   The rule holds between two streams too (Chosen here).
 3. **Of two calls of one read operation, an answer to the earlier is
    ignored whole once a later one's has been applied**: its markup,
    its signals and its script. (A filter typed quickly; one item
@@ -533,6 +543,19 @@ step 6 removes it.
   2). It is what lets the browser hold no commit number. Its cost: on
   a live page a write's render cannot send markup into the live part,
   nor for an element around it.
+- **Two live operations, one drawing inside the other's element: the
+  first to draw keeps it** (rule 2 as it stands, between streams).
+  The other's markup is not applied, at any of its events, and
+  development says which (`skip-nested`); its `signals` and `js`
+  still run, and its call's promise resolves. Its cost: which of the
+  two draws depends on whose event arrives first, so one page can
+  show either; and the one refused never has its sum remembered, so
+  its `js` runs again at each event and each opening. The other
+  rules looked at were new ones: the outer always wins (an inner
+  stream that drew first would have its element taken from it, the
+  one thing rule 2 forbids), or the inner always wins (the outer's
+  render could never be shown whole). A page should not nest them;
+  whether the build should refuse it is the owner's.
 - The developer writes no script element for the engine; the build
   adds it.
 - A request a browser sends twice is not remembered by the framework.

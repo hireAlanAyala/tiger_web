@@ -21,6 +21,7 @@
 //   L  names in markup that shadow a form's and a document's own properties
 //   M  a call's promise always settles
 //   N  an id is one path segment; a query value arrives as it was given
+//   O  two live operations, one drawing inside the other's element
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -168,6 +169,7 @@ try {
   if (runs('L')) await sectionL()
   if (runs('M')) await sectionM()
   if (runs('N')) await sectionN()
+  if (runs('O')) await sectionO()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -807,6 +809,42 @@ async function sectionN() {
   check('a query value arrives at the server as it was given: &, =, #, ?, /, %, +, a space, a line separator', [await settle(n), await js(`kissly.debug.value('resultsFor')`)], ['resolved', tricky])
   n = await start(`kissly.operation.search(null, { q: 'a\\ud800' })`)
   check('a query value that is not well-formed text (a lone surrogate, which a URL cannot carry) throws before anything is sent', (await settle(n)).slice(0, 15), 'threw:TypeError')
+}
+
+async function sectionO() {
+  section = 'O'
+  const nested = 'markup not applied (skip-nested: another live operation drew there first and keeps it; this one draws nothing)'
+  const page = () => js(`({ main: document.getElementById('shop-main').dataset.drawnBy ?? null, inventory: document.getElementById('inventory').dataset.drawnBy ?? null,
+    version: document.getElementById('inventory').dataset.version, owner: kissly.debug.state().owner, sums: Object.fromEntries(Object.entries(kissly.debug.state().streams).map(([k, s]) => [k, s.lastSum !== null])) })`)
+  // The inner one first.
+  control.reset()
+  await open('/shop')
+  let inner = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  await settle(inner)
+  let outer = await start(`kissly.operation.get_shop_live(null, {})`)
+  check('the inner live operation drew first: the outer one\'s call still resolves, its stream stays open', [await settle(outer), streamOpens('get_shop_live')], ['resolved', 1])
+  check('... its markup is not applied, the element stays the inner one\'s, and its sum is not remembered',
+    await page(), { main: null, inventory: null, version: '1', owner: { inventory: 'get_inventory' }, sums: { get_inventory: true, get_shop_live: false } })
+  check('... and development says why', (await reports()).filter((r) => r.startsWith('markup not applied')), [nested + ': shop-main'])
+  let b0 = await decisions()
+  await js(`kissly.operation.buy('${ID(1)}', {})`)
+  await until(`document.getElementById('inventory').dataset.version === '2' && ${record}.decisions.length >= ${b0 + 3}`, 'the commit\'s events and answer')
+  check('a commit: the inner stream draws its part again, the outer is refused again',
+    [await page(), (await reports()).filter((r) => r.startsWith('markup not applied (skip-nested')).length],
+    [{ main: null, inventory: null, version: '2', owner: { inventory: 'get_inventory' }, sums: { get_inventory: true, get_shop_live: false } }, 2])
+  // The outer one first.
+  control.reset()
+  await open('/shop')
+  outer = await start(`kissly.operation.get_shop_live(null, {})`)
+  await settle(outer)
+  inner = await start(`kissly.operation.get_inventory(null, { filter: '' })`)
+  check('the outer live operation drew first: it keeps its element and the inventory inside it; the inner one\'s call resolves and its markup is not applied',
+    [await settle(inner), await page(), (await reports()).filter((r) => r.startsWith('markup not applied'))],
+    ['resolved', { main: 'shop-live', inventory: 'shop-live', version: '1', owner: { 'shop-main': 'get_shop_live' }, sums: { get_shop_live: true, get_inventory: false } }, [nested + ': inventory']])
+  b0 = await decisions()
+  await js(`kissly.operation.buy('${ID(1)}', {})`)
+  await until(`document.getElementById('inventory').dataset.version === '2' && ${record}.decisions.length >= ${b0 + 3}`, 'the commit\'s events and answer')
+  check('a commit: the outer stream draws the inventory with the rest of its element', (await page()).inventory, 'shop-live')
 }
 
 async function sectionI() {

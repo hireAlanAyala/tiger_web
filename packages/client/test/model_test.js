@@ -97,7 +97,7 @@ function runOne(run) {
   // The model's own account, kept apart from the function's state.
   const drawn = new Set() // ids the stream drew
   let documentDrawn = false
-  let lastSumShown = null // the sum the stream last applied or skipped
+  let lastSumShown = null // the sum of the stream's last event, if all its markup was applied
   const newestRead = {} // read op -> the highest order the model applied
   let liveRemoved = false // a call removed the live element before the stream drew it
 
@@ -309,8 +309,10 @@ function runOne(run) {
     } else {
       if (!decision.apply) fail(step, `rule 4: the current stream's event not applied (${decision.reason})`)
       stepsCheck(step, items, decision, true, `event #${event.seq}`)
+      // Remembered as shown only when all of its markup was put in place.
+      const whole = items.every((item) => item.kind !== 'html' || item.targets.every((target) => expectedAction(target, true) === 'apply'))
       pageApply(step, items, decision, event.sum, true)
-      lastSumShown = event.sum
+      lastSumShown = whole ? event.sum : null
     }
     if (event.call !== null) {
       const call = calls.find((c) => c.order === event.call.order)

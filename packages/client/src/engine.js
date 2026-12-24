@@ -491,7 +491,9 @@ function markupApply(parsed, step) {
   const markup = parsed[step.item]
   const top = markup.tops[step.target]
   if (step.action !== 'apply') {
-    report(`markup not applied (${step.action})`,
+    const why = step.action !== 'skip-nested' ? '' :
+      ': another live operation drew there first and keeps it; this one draws nothing'
+    report(`markup not applied (${step.action}${why})`,
       dom.getAttribute(top, 'id') ?? dom.nodeName(top).toLowerCase()); return
   }
   if (markup.document !== null) { documentApply(markup.document); return }

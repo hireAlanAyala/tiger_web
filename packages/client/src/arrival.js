@@ -11,7 +11,9 @@
 //      a stream instance that was replaced or closed is ignored.
 //   2. What a stream draws, nothing else touches: markup for an element a
 //      stream drew, for one inside it, or for one that holds it, is not
-//      applied unless it comes from that stream.
+//      applied unless it comes from that stream. Another stream's markup
+//      too: of two live operations, one drawing inside the other's
+//      element, the first to draw keeps it and the other draws nothing.
 //   3. Of two calls of one read operation, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
@@ -19,12 +21,17 @@
 // by its own check; then its signals and js in the list's order. Before
 // all of it, an answer of another build applies its notice alone, and a
 // stream's event whose sum is the last that stream's key applied repeats
-// nothing (section 5).
+// nothing (section 5). A sum is remembered only for what the page shows:
+// an event any of whose markup was not applied leaves no sum, so the same
+// render sent again (the stream's next opening) is applied again, not
+// taken for shown.
 //
 // The state:
 //   build         the build of the document the engine loaded with
 //   outOfDate     an answer of another build arrived: no stream opens again
-//   streams       key -> { instance, lastSum, open }. A key is a live
+//   streams       key -> { instance, lastSum, open }. lastSum: the sum of
+//                 the key's last event if all its markup was applied, else
+//                 null. A key is a live
 //                 operation's name: the server keys a stream by (visitor,
 //                 page, operation), and a document has one visitor and page.
 //   owner         element id -> the key of the stream that drew it. Ids, not
@@ -57,7 +64,8 @@
 //   reason       why, in words (development reports it; tests read it)
 //   steps        what to do, in order: { item, target, action } for each
 //                target of each html item ('apply', 'skip-no-id',
-//                'skip-missing', 'skip-drawn', 'skip-out-of-date'), then
+//                'skip-missing', 'skip-drawn', 'skip-nested' (a stream's
+//                markup where another stream drew), 'skip-out-of-date'), then
 //                { item, action: 'run' } for each js and signals item
 //   resolve      the call's promise resolves: every answer the engine
 //                finished with, an ignored one too, but an event of a
@@ -182,7 +190,8 @@ export function arrive(state, facts) {
   if (key !== null && next.streams[key].lastSum === facts.sum) {
     return decided(next, false, 'the same sum as the last event of this stream', [], true, false)
   }
-  if (key !== null) next.streams[key].lastSum = facts.sum
+  if (key !== null)
+    next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
   facts.items.forEach((item, index) => {
     if (item.kind !== 'html') steps.push({ item: index, action: 'run' })
   })
@@ -198,8 +207,8 @@ function targetAction(state, target, key) {
   // stream's drawing (section 3).
   if (target.kind === 'element' && target.id === failureId) return 'apply'
   const owner = target.kind === 'document' ? state.documentOwner : target.owner
-  if (drawnByOther(owner)) return 'skip-drawn'
-  if (target.holds.some(drawnByOther)) return 'skip-drawn'
+  if (drawnByOther(owner) || target.holds.some(drawnByOther))
+    return key === null ? 'skip-drawn' : 'skip-nested'
   return 'apply'
 }
 
