@@ -683,6 +683,24 @@ let build = ''
 // (`/a/../b` is `/b`: another operation).
 const idText = /^-*(?:[0-9a-f]-*){32}$/
 
+// A new id, for a record the page is about to create: 32 lowercase
+// hexadecimal digits, the shape `idText` takes and the server reads, and
+// never all zero, which the server reads as no id (parse.zig,
+// route_params_id). 128 bits from crypto.getRandomValues, taken when the
+// engine loads: it is there on a page served over plain http, where
+// crypto.randomUUID is not.
+const randomValues = crypto.getRandomValues.bind(crypto)
+const hexDigits = '0123456789abcdef'
+function genId() {
+  const bytes = new Uint8Array(16)
+  for (;;) {
+    randomValues(bytes)
+    let text = ''
+    for (const byte of bytes) text += hexDigits[byte >> 4] + hexDigits[byte & 15]
+    if (text !== '0'.repeat(32)) return text
+  }
+}
+
 // The route's path with the id in its place: each segment is the route's
 // own text or the id, never text of the caller's that could hold a slash.
 function pathOf(name, id) {
@@ -1259,8 +1277,13 @@ if (!second) {
     dom.addEventListener(document, 'DOMContentLoaded', init)
   else init()
   globalThis[mark] = true
+  // A name of the page's, as `kissly` is: a handler, a signals script's
+  // function and an answer's js all read it bare, and a page's own
+  // `genId`, declared in any of them, is the one its code then means.
+  globalThis.genId = genId
   globalThis.kissly = {
     operation,
+    genId,
     get ready() { return ready },
     debug: !development ? null : {
       record, options, pageId,

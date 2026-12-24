@@ -26,6 +26,7 @@ export const routes = {
   get_note: {"method":"GET","path":"/note","params":[],"live":false,"read":true},
   save_note: {"method":"POST","path":"/note/save","params":[],"live":false,"read":false},
   get_trusted: {"method":"GET","path":"/trusted","params":[],"live":false,"read":true},
+  create_thing: {"method":"POST","path":"/thing/create/:id","params":[],"live":false,"read":false},
   get_edge: {"method":"GET","path":"/edge","params":["assign"],"live":false,"read":true},
   edge_answer: {"method":"GET","path":"/edge/answer","params":["which"],"live":false,"read":false},
   get_clobber: {"method":"GET","path":"/clobber","params":["shape","root"],"live":false,"read":true},
@@ -50,6 +51,9 @@ window.__invRuns = (window.__invRuns || []).concat([tag])
   "window.__searchJs = (window.__searchJs || []).concat([q])": function (values) { const { q } = values;
 window.__searchJs = (window.__searchJs || []).concat([q])
 },
+  "window.__jsIds = (window.__jsIds || []).concat([genId()])": function (values) { const {  } = values;
+window.__jsIds = (window.__jsIds || []).concat([genId()])
+},
   "document.getElementById(id).click()": function (values) { const { id } = values;
 document.getElementById(id).click()
 },
@@ -72,6 +76,9 @@ $ks.body = this.value
 },
   20: function ($ks, $kf, operation, event) {
 $ks.q = 'submitted'
+},
+  21: function ($ks, $kf, operation, event) {
+window.__made = genId(); operation.create_thing(window.__made, {})
 },
 }
 export const texts = {

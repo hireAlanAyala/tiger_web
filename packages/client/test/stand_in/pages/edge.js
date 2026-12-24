@@ -56,6 +56,7 @@ ${script}
 <div id="box"><script type="kissly">sig extra = "e";</script><p id="extra-text"><!--k:31--><!--/k--></p></div>
 <form id="ef" action="/edge-submitted" data-k-h-submit="20"><button id="ef-go">go</button></form>
 <button id="eb" data-k-h-click="20">b</button>
+<button id="make" data-k-h-click="21">make</button>
 <p id="e-message"><!--k:3--><!--/k--></p>
 <p id="e-q"><!--k:4--><!--/k--></p>
 ${ctx.prefetched.assign ? '<p id="assign"><!--k:30--><!--/k--></p>' : ''}
@@ -68,11 +69,13 @@ const edgeAnswers = {
   'plain-form': () => [html('<form id="ef" action="/edge-submitted"><button id="ef-go">go</button></form>')],
   'js-null': () => [raw('js', 'null'), raw('signals', 'null'), raw('signals', '[1]'), raw('js', '{"values":{}}'), signals({ message: 'after them' })],
   'bad-signal': () => [raw('signals', '{"message":{"a":1},"q":"good"}')],
+  'gen-id': () => [js('window.__jsIds = (window.__jsIds || []).concat([genId()])', {})],
   'click-in-step': () => [js('document.getElementById(id).click()', { id: 'eb' }), signals({ message: 'clicked' })],
   'drop-script': () => [html('<div id="box"><p id="extra-text">no script</p></div>')],
   'remove-then-target': () => [html('<div id="parent"></div>'), html('<p id="child">new</p>')],
   'bring-then-target': () => [html('<div id="parent"><p id="child">old</p><p id="brought">first</p></div>'), html('<p id="brought">second</p>')],
 }
+export const renderMade = (ctx) => [signals({ message: 'made ' + ctx.prefetched.made })]
 export const renderEdgeAnswer = (ctx) => edgeAnswers[ctx.prefetched.which]()
 
 export const renderClobber = (ctx) => clobberDocument(ctx, 'old', 'Clobber')

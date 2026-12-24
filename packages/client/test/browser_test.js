@@ -990,6 +990,21 @@ async function sectionQ() {
     ['resolved', null, ['markup not applied (skip-missing: an earlier item of the answer removed it): child']])
   check('an item for an element an earlier item of the same answer brought: applied',
     [await answer('bring-then-target'), await text('#brought'), await text('#child')], ['resolved', 'second', 'old'])
+  // A new id.
+  const made = await js(`[genId(), genId(), kissly.genId()]`)
+  check('genId() gives an id as the server reads one, 32 lowercase hexadecimal digits, another each time; it is the engine\'s kissly.genId',
+    [made.map((id) => /^[0-9a-f]{32}$/.test(id) && !/^0+$/.test(id)), new Set(made).size, await js(`genId === kissly.genId`)], [[true, true, true], 3, true])
+  const l0 = ctl.log.length
+  await js(`document.getElementById('make').click()`)
+  await until(`kissly.debug.value('message').startsWith('made ')`, 'the create\'s answer')
+  const handlerId = await js('window.__made')
+  check('a handler calls a create operation with genId(): the request\'s path holds that id and the server reads the same',
+    [/^[0-9a-f]{32}$/.test(handlerId), ctl.log.slice(l0).filter((l) => l.kind === 'call').map((l) => l.url), ctl.db.things, await value('message')],
+    [true, ['/thing/create/' + handlerId], [handlerId.replace(/^0+(?=.)/, '')], 'made ' + handlerId.replace(/^0+(?=.)/, '')])
+  await answer('gen-id')
+  check('an answer\'s js reads it too, and it needs no crypto.randomUUID (a page on plain http has none)',
+    [(await js('window.__jsIds')).map((id) => /^[0-9a-f]{32}$/.test(id)), await js(`(() => { const keep = crypto.randomUUID; try { Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }); return /^[0-9a-f]{32}$/.test(genId()) } finally { Object.defineProperty(crypto, 'randomUUID', { value: keep, configurable: true }) } })()`)],
+    [[true], true])
   // A binding that assigns.
   await open('/edge?assign=1')
   check('a {{ }} that assigns a signal: the signal is not set, and development says so',

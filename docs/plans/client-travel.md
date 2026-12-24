@@ -618,6 +618,23 @@ step 6 removes it.
   (`client-light-state-history.md`, the sixth round); the owner:
   "Use your own judgment".
 
+## The owner's choices
+
+- **`genId()`**, the one function page code is given beside
+  `operation`: a new id in the shape the server reads (32 lowercase
+  hexadecimal digits, never all zero), from `crypto.getRandomValues`,
+  which a page on plain http has where `crypto.randomUUID` is missing.
+  The name is the owner's: "I think I like genId better" (over
+  `newId`; `id()` is shadowed by a local `const id` into a
+  temporal-dead-zone error, and `operation.id()` collides with an
+  operation named `id`). How it is given was chosen in building it: a
+  name of the page's (a global, as `kissly` is, and `kissly.genId`),
+  so a handler, a signals script's function and an answer's `js` all
+  read it bare, with no word of the build's; a project's own `genId`
+  (a `sig`, a function, a local) shadows it by the language's own
+  scoping, as its own `operation` would. Making it a parameter beside
+  `operation` is the build's to do if a global is not wanted.
+
 ## Open
 
 1. (Chosen: a project's own files, above.)

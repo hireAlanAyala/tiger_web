@@ -134,6 +134,8 @@ export function render(ctx: RenderContext) {
   framework's failure page is an answer. It rejects only when no
   answer came; nothing is sent again. There is no status in the
   browser to branch on.
+- **`genId()`**: a new id for a record the page is about to create, in
+  the shape a route takes one (`operation.add_item(genId(), { name })`).
 - **What follows from an outcome is the render's to send.** After
   `await` goes only what is true of any answer, such as a button
   enabled again.
