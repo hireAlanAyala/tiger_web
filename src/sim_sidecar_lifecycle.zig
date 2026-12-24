@@ -196,6 +196,7 @@ test "sidecar: disconnect mid-request → nothing applied" {
     h.connect_sidecar();
     h.connect_http();
     const failures_before = failures_counted(&h);
+    const process = h.sidecar.process;
     h.inject_post();
 
     // Let the server start processing (CALL sent to sidecar).
@@ -209,8 +210,10 @@ test "sidecar: disconnect mid-request → nothing applied" {
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_failure(.nothing_applied);
     try expect_failures_counted(&h, failures_before, .requests, .nothing_applied, 1);
-    // A sidecar that went away is not killed: it is gone.
-    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+    // A sidecar whose connection went is killed, once, by its id: its
+    // close proves nothing of a process that stays, and it holds its
+    // slot until its reap.
+    try std.testing.expectEqualSlices(u64, &.{process}, h.kills());
 }
 
 test "sidecar: reconnect after disconnect → 200" {
@@ -1251,10 +1254,136 @@ test "request: its slot names its process until the server is done with the CALL
     }
     try std.testing.expectEqual(@as(u32, 1), named);
 
-    // Its process ends: the request is given up, and so is the CALL.
+    // Its connection ends, and its process runs on: the request is
+    // given up, the process's kill is asked (its close proves nothing
+    // of a process that stays) and taken, and the slot is held, as the
+    // server left it, until the process is reaped. The kill is a signal
+    // queued, not a death: until it lands the process runs, and nothing
+    // it writes in the slot is read.
+    const process = h.sidecar.process;
+    h.os.kills_held = true;
+    const killed = marks.check("closed with no word of the server's: it is killed");
     h.sidecar.disconnect();
     h.run_server_until(TestHarness.sidecar_disconnected);
+    try killed.expect_hit();
+    try std.testing.expectEqualSlices(u64, &.{process}, h.kills());
+    try std.testing.expect(h.os.running(h.sidecar.os_serial) != null);
+    const failed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try failed.expect_failure(.nothing_applied);
+    const index = held_slot(&h, process).?;
+    const slot = &h.server.shm_bus.region.?.slots[index];
+    slot.header.response_len = 9;
+    slot.header.response_crc = 1;
+    slot.header.slot_state = .result_written;
+    @atomicStore(u32, &slot.header.sidecar_seq, slot.header.sidecar_seq +% 1, .release);
+    // Another request, from another process: it takes the other slot,
+    // never the held one, which is idle in the pipeline.
+    h.connect_standby();
+    h.prepare_next_request();
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expect(h.server.pipeline_slots[index].stage == .idle);
+    try std.testing.expectEqual(@as(?u8, index), held_slot(&h, process));
+    try std.testing.expectEqual(process, slot.header.owner);
+
+    try std.testing.expect(h.os.running(h.sidecar.os_serial) != null);
+
+    // Its kill lands, and its supervisor reaps it: the slot is free.
+    h.os.kills_deliver();
+    h.tick_server();
+    try std.testing.expect(held_slot(&h, process) == null);
+    try std.testing.expect(h.server.shm_bus.slot_available(index));
     try std.testing.expect(h.request_slots_unowned());
+}
+
+/// The index of the request slot held for `process` (`ShmBus.slot_held`):
+/// its process gone, not reaped, and its owner word in shared memory as
+/// the server left it.
+fn held_slot(h: *TestHarness, process: u64) ?u8 {
+    for (h.server.shm_bus.owners, 0..) |owner, index| {
+        if (owner != process) continue;
+        if (!h.server.shm_bus.slot_held(@intCast(index))) continue;
+        assert(h.server.shm_bus.region.?.slots[index].header.owner == process);
+        return @intCast(index);
+    }
+    return null;
+}
+
+test "request: a process reaped before its close is read holds no slot" {
+    // The reverse order: the process exits while its CALL is out, and
+    // its supervisor reaps it before the server reads the close (the
+    // supervisor's tick runs between the server's). The reap is the
+    // proof: the slot is free once the server stops waiting for it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+    const process = h.sidecar.process;
+    const index = for (h.server.shm_bus.owners, 0..) |owner, index| {
+        if (owner == process) break index;
+    } else unreachable;
+    h.os.exit(h.os.running(h.sidecar.os_serial).?.pid);
+    h.supervision_tick();
+    try std.testing.expect(h.server.shm_bus.call_outstanding[index]);
+    try std.testing.expectEqual(.reaped, h.server.shm_bus.owner_states[index]);
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure(.nothing_applied);
+    try std.testing.expect(held_slot(&h, process) == null);
+    try std.testing.expect(h.server.shm_bus.slot_available(@intCast(index)));
+    try std.testing.expect(h.request_slots_unowned());
+}
+
+test "request: a server that started no sidecar quarantines a slot whose process ended" {
+    // `--sidecar` without `--`: no reap is ever seen, so a slot whose
+    // process ended with its CALL out is never given out again, and
+    // said. With no slot left, the server stops: it would serve nothing.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = false, .supervised = false });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.enabled = false;
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+    const first = h.sidecar.process;
+    const quarantined = marks.check("is quarantined");
+    h.sidecar.disconnect();
+    h.run_server_until(TestHarness.sidecar_disconnected);
+    try quarantined.expect_hit();
+    const failed = h.wait_response() orelse return error.TestUnexpectedResult;
+    try failed.expect_failure(.nothing_applied);
+    const index = held_slot(&h, first).?;
+    // Its process exits: no one tells this server, and the slot stays.
+    h.sidecar_restart_as_new_process(&h.sidecar);
+    for (0..50) |_| h.tick_server();
+    try std.testing.expectEqual(@as(?u8, index), held_slot(&h, first));
+    try std.testing.expect(h.server.stop == null);
+
+    // Another process takes the other slot; it goes too, with its CALL
+    // out: every slot is quarantined.
+    h.connect_sidecar_unsettled();
+    h.sidecar.enabled = false;
+    h.prepare_next_request();
+    h.inject_post();
+    h.run_server_until(TestHarness.handler_pending);
+    try std.testing.expect(held_slot(&h, h.sidecar.process) == null);
+    const stops = marks.check("every request slot is quarantined");
+    h.sidecar.disconnect();
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.server.stop != null) break;
+        h.tick_server();
+    } else return error.TestUnexpectedResult;
+    try stops.expect_hit();
+    try std.testing.expectEqual(.slots_quarantined, h.server.stop.?);
+    try std.testing.expect(held_slot(&h, first) != null);
 }
 
 test "worker: request processes that come and go do not touch a run in a worker process" {
@@ -1376,6 +1505,51 @@ test "sidecar: a violation fails its request, ends the others, the next process 
     h.inject_post();
     const next = h.wait_response() orelse return error.TestUnexpectedResult;
     try next.expect_ok();
+}
+
+test "sidecar: the slot of a RESULT that broke the protocol is held until its process is reaped" {
+    // The read takes a slot's answer, and gives the slot back, before
+    // the server judges it. The process that wrote an answer it should
+    // not have is the one the server gives up on, and it may write the
+    // slot again: the slot is held for it, as one whose CALL was out to
+    // it at its kill, until the kill lands and it is reaped.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const killed_id = h.sidecar.process;
+    h.os.kills_held = true;
+    h.io.inject_get(TestHarness.http_slot, "/collections");
+    h.run_server_until(one_read_pending);
+    h.sidecar.handle_result_cut_short = true;
+    h.sidecar.tick();
+    h.sidecar.enabled = false;
+    h.sidecar.handle_result_cut_short = false;
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_failure(.failed);
+    try std.testing.expectEqualSlices(u64, &.{killed_id}, h.kills());
+    try std.testing.expect(h.os.running(h.sidecar.os_serial) != null);
+
+    const bus = &h.server.shm_bus;
+    const index: u8 = for (bus.owners, 0..) |owner, index| {
+        if (owner == killed_id) break @intCast(index);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(bus.slot_held(index));
+    try std.testing.expect(!bus.slot_available(index));
+    for (0..10) |_| h.tick_server();
+    try std.testing.expect(bus.slot_held(index));
+
+    // The kill lands, and the supervisor reaps it: the slot is free.
+    h.os.kills_deliver();
+    h.tick_server();
+    try std.testing.expect(bus.slot_available(index));
+    try std.testing.expect(h.request_slots_unowned());
+}
+
+fn one_read_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .handle_pending) == 1;
 }
 
 // =====================================================================

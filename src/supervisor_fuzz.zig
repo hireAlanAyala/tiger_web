@@ -149,7 +149,9 @@ const Stats = struct {
     kills_asked: u64 = 0,
     kills_signalled: u64 = 0,
     kills_reaped: u64 = 0,
-    slots_freed_closed: u64 = 0,
+    /// Worker slots freed once their process's connection was not
+    /// ready: at its reap, or at a close read after it.
+    slots_freed_gone: u64 = 0,
     pairs: u64 = 0,
 };
 
@@ -705,7 +707,7 @@ fn slots_check(env: *Env) void {
             std.debug.panic("supervisor fuzz: K3: a worker slot of process 0x{x} was freed " ++
                 "while a process of it runs", .{seen.*});
         }
-        env.stats.slots_freed_closed += 1;
+        env.stats.slots_freed_gone += 1;
     }
 }
 
@@ -757,7 +759,7 @@ fn stats_print(env: *const Env) void {
         "connects={d} connects_descendant={d} lies={d} lies_refused={d} worker_exits={d} " ++
         "leader_exits={d} strangers={d} strangers_in_window={d} socket_breaks={d} " ++
         "request_process_deaths={d} restarts_all={d} spawns_failed={d} server_restarts={d} " ++
-        "kills_asked={d} kills_signalled={d} kills_reaped={d} slots_freed_closed={d} " ++
+        "kills_asked={d} kills_signalled={d} kills_reaped={d} slots_freed_gone={d} " ++
         "pairs={d} signals={d} reaps={d}", .{
         stats.steps,
         stats.requests,
@@ -779,7 +781,7 @@ fn stats_print(env: *const Env) void {
         stats.kills_asked,
         stats.kills_signalled,
         stats.kills_reaped,
-        stats.slots_freed_closed,
+        stats.slots_freed_gone,
         stats.pairs,
         env.h.os.signals,
         env.h.os.reaps,

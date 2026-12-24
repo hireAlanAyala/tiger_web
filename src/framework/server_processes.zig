@@ -10,7 +10,7 @@
 //! process that did not stop its run within the grace
 //! (`sidecar_kill_ask`), one whose run did not end cleanly
 //! (`worker_process_replace`) and one whose connection closed with no
-//! word of the server's (`sidecar_worker_closed`) have their kill
+//! word of the server's (`sidecar_process_closed`) have their kill
 //! recorded, by the process's id, once a connection
 //! (`sidecar_kill_record`); so has every one at a restart of them all
 //! (`sidecars_restart`). The server makes no syscall to kill, and names
@@ -121,11 +121,48 @@ pub fn ServerProcessesType(comptime Server: type) type {
         /// channel paired with it stays until its close is read: the
         /// kill the server asks for it then signals nothing
         /// (`Supervisor.kill_process`), as its group was killed already.
+        ///
+        /// The reap proves the process ran nothing more (it is the one
+        /// that maps the regions: P9, `sidecar_ready_child`), so what it
+        /// held in shared memory, a request slot or a worker's run, is
+        /// given back now, or as soon as the server stops waiting on it
+        /// (`ShmBus.process_reaped`, `WorkerDispatch.process_reaped`).
+        ///
+        /// A channel paired with it stays ready until its close is read,
+        /// so a CALL may still go to it (a request routed to it, a
+        /// worker's run, the second round trip of a request whose first
+        /// it answered): it is marked (`SidecarChannel.reaped`), and
+        /// what was given it after the reap is given back at the close
+        /// (`sidecar_reaped_closed`).
         pub fn supervised_reaped(server: *Server, index: u8) void {
             assert(server.supervised.enabled);
             assert(index < sidecar_connections_max);
-            assert(server.supervised.places[index] != null);
+            const process = server.supervised.places[index].?;
             server.supervised.places[index] = null;
+            server.shm_bus.process_reaped(process.id);
+            server.worker_dispatch.process_reaped(process.id);
+            var channels: u8 = 0;
+            for (&server.sidecar_channels) |*channel| {
+                if (channel.process != process.id) continue;
+                assert(!channel.reaped);
+                channel.reaped = true;
+                channels += 1;
+            }
+            // Pair: a process pairs on one connection (`sidecar_ready_attested`).
+            assert(channels <= 1);
+        }
+
+        /// The connection of `process`, reaped before its close was read
+        /// (`supervised_reaped`), has closed: what was given it since its
+        /// reap, a request's CALL or a worker's run, ended with the close
+        /// and held for it (`sidecar_process_gone`, `WorkerDispatch.end_lost`),
+        /// is given back now. The reap proved it gone, and no other is
+        /// to come.
+        pub fn sidecar_reaped_closed(server: *Server, process: u64) void {
+            assert(server.supervised.enabled);
+            assert(process != 0);
+            server.shm_bus.process_reaped(process);
+            server.worker_dispatch.process_reaped(process);
         }
 
         /// Whether the READY on `connection_index` may pair, having said
@@ -269,49 +306,119 @@ pub fn ServerProcessesType(comptime Server: type) type {
             assert(server.stop != null);
         }
 
-        /// The connection of the worker process on `connection_index`
-        /// has closed, and the close is about to free the entry of the
-        /// run out to it (`Workers.workers_of_ended_process`). Freed is
-        /// right only for a process that is gone: one whose function
-        /// still runs would read and write the slot the entry gives to
-        /// another run (I7, I8). The server asked its kill if it ended
-        /// the connection itself (`terminate_sidecar_connection`). Any
-        /// other close asks it here: one the bus made on its own (a
-        /// frame it could not read: `crc_error`, `oversized`,
-        /// `buffer_full`), a socket error, or the end of the socket,
-        /// which the SDK closes only as it exits, but which proves
-        /// nothing of a process that stays (another process holding
-        /// its socket, a function that closed it). The kill is taken
-        /// before the server runs again (main.zig), and no run is sent
-        /// until it is (`Workers.dispatch_pending_workers`).
-        pub fn sidecar_worker_closed(server: *Server, connection_index: u8) void {
+        /// The connection of the process on `connection_index`, paired,
+        /// has closed, and the close is about to end what was out to it:
+        /// a worker's run (`Workers.workers_of_ended_process`), a
+        /// request's CALL (the cancels in `sidecar_on_close`). Its slots
+        /// of shared memory are given to no one else until its reap
+        /// (`sidecar_process_gone`, `WorkerDispatch.end_lost`): a process
+        /// whose function still runs would read and write them. And a
+        /// process that is not reaped holds them for as long as it runs,
+        /// so its kill is asked here, which bounds that by a SIGKILL and
+        /// a reap, if the server did not ask it as it ended the
+        /// connection itself (`terminate_sidecar_connection`). Any other
+        /// close is: one the bus made on its own (a frame it could not
+        /// read: `crc_error`, `oversized`, `buffer_full`), a socket
+        /// error, or the end of the socket, which the SDK closes only as
+        /// it exits, but which proves nothing of a process that stays
+        /// (another process holding its socket, a function that closed
+        /// it). The kill is taken before the server runs again
+        /// (main.zig), and no worker's run is sent until it is
+        /// (`Workers.dispatch_pending_workers`). A server that
+        /// supervises nothing kills nothing: a request process's slots
+        /// are quarantined then.
+        pub fn sidecar_process_closed(server: *Server, connection_index: u8) void {
             assert(server.sidecar_bus.connections[connection_index].state == .closed);
             const channel = &server.sidecar_channels[connection_index];
-            assert(channel.role == .worker);
             assert(channel.process != 0);
-            // Pair: a worker process is paired only by a server that
-            // supervises it (`sidecar_ready_attested`).
-            assert(server.supervised.enabled);
+            if (!server.supervised.enabled) {
+                // Pair: a worker process is paired only by a server that
+                // supervises it (`sidecar_ready_attested`).
+                assert(channel.role == .requests);
+                assert(!channel.kill_asked);
+                return sidecar_process_gone(server, channel.process);
+            }
             if (channel.kill_asked) {
                 // Pair: the server gave up on it, and it is not ready.
                 assert(!channel.ready);
                 return;
             }
-            log.mark.info("sidecar: worker process 0x{x} on slot {d}: its connection " ++
-                "closed with no word of the server's: it is killed, so that nothing of " ++
-                "its run runs on", .{ channel.process, connection_index });
+            log.mark.info("sidecar: {s} process 0x{x} on slot {d}: its connection closed " ++
+                "with no word of the server's: it is killed, so that nothing of its work " ++
+                "runs on", .{ @tagName(channel.role), channel.process, connection_index });
             sidecar_kill_record(server, connection_index);
+        }
+
+        /// The request process `process` is gone: its connection ended,
+        /// or its kill was asked. Each request slot whose CALL is out to
+        /// it is held until it is reaped (`ShmBus.process_gone`). A
+        /// server that supervises nothing sees no reap: such a slot is
+        /// quarantined, never given out again while it runs
+        /// (`slots_quarantined`).
+        pub fn sidecar_process_gone(server: *Server, process: u64) void {
+            assert(process != 0);
+            slots_quarantined(server, process, server.shm_bus.process_gone(process));
+        }
+
+        /// The RESULT just read from request slot `slot_index` broke the
+        /// protocol: the server gives up on `process`, which wrote it
+        /// (`terminate_sidecar_connection`). The slot, which the read
+        /// gave back (`ShmBus.check_response` frees it before the
+        /// server judges the answer), is held for it again until its
+        /// reap (`ShmBus.answer_hold`): a process that wrote one answer
+        /// it should not have may write the slot again, and a CALL given
+        /// it would be read by it. Before any waiting request is given
+        /// the slot.
+        pub fn sidecar_answer_violated(server: *Server, slot_index: u8, process: u64) void {
+            assert(process != 0);
+            server.shm_bus.answer_hold(slot_index, process);
+            var held = ShmSlots.initEmpty();
+            held.set(slot_index);
+            slots_quarantined(server, process, held);
+        }
+
+        /// A set of request slots of shared memory.
+        const ShmSlots = @FieldType(Server, "shm_bus").Slots;
+
+        /// The slots `held` were held just now for `process`. A server
+        /// that supervises nothing sees no reap: each is quarantined,
+        /// never given out again while it runs, and said once. When no
+        /// slot is left, the server stops: one with no slot serves
+        /// nothing, and stopping is the bounded and visible form of that.
+        fn slots_quarantined(server: *Server, process: u64, held: ShmSlots) void {
+            if (server.supervised.enabled or held.count() == 0) return;
+            const bus = &server.shm_bus;
+            const slots_count = @FieldType(Server, "shm_bus").slot_count;
+            const quarantined = bus.slots_gone_count();
+            assert(quarantined >= held.count());
+            var slots = held.iterator(.{});
+            while (slots.next()) |index| {
+                assert(bus.owners[index] == process);
+                assert(bus.owner_states[index] == .gone);
+                log.mark.warn("sidecar: request slot {d} is quarantined: its CALL was out " ++
+                    "to process 0x{x}, which is gone, and this server did not start it " ++
+                    "(--sidecar without --), so it cannot see it end. The slot is not " ++
+                    "used again while this server runs ({d} of {d} quarantined). Start " ++
+                    "the server with its sidecar's command after -- to have slots back " ++
+                    "when a process ends", .{ index, process, quarantined, slots_count });
+            }
+            if (quarantined < slots_count) return;
+            log.mark.err("sidecar: every request slot is quarantined ({d}): the server " ++
+                "has none to serve with. The server stops", .{slots_count});
+            stop_ask(server, .slots_quarantined);
         }
 
         /// Record the kill of the process on `connection_index`, by the
         /// id it paired with, for whoever runs the server to take
         /// (`sidecar_kill_take`). Once per connection (`kill_asked`).
+        /// A request process's slots are held from now until its reap.
         fn sidecar_kill_record(server: *Server, connection_index: u8) void {
             assert(connection_index < sidecar_connections_max);
             assert(server.supervised.enabled);
             const channel = &server.sidecar_channels[connection_index];
             assert(!channel.kill_asked);
             assert(channel.process != 0);
+            if (channel.role == .requests) sidecar_process_gone(server, channel.process);
             // Pair with `tick`: a kill of the connection that held this
             // index before was taken before the index was accepted again.
             assert(server.sidecar_kills[connection_index] == null);

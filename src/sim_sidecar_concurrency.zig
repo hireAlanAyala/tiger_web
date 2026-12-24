@@ -276,12 +276,19 @@ test "concurrent: the sidecar closing also answers a request queued behind it" {
     h.io.inject_get(http_slot_c, "/products/ccddeeff33445566ccddeeff33445566");
     h.run_server_until(one_connection_suspended);
 
+    // Its socket closes: its process's kill is asked, and the two slots
+    // it held are given back at its reap, not at the close. The request
+    // queued behind them takes one then, and, no sidecar being ready,
+    // is answered too.
     h.sidecar.disconnect();
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
     try resps.a.expect_failure(.nothing_applied);
     try resps.b.expect_failure(.nothing_applied);
-    const resp_c = h.io.read_response(http_slot_c) orelse
-        h.io.read_close_response(http_slot_c) orelse return error.TestUnexpectedResult;
+    const resp_c = for (0..TestHarness.max_wait_ticks) |_| {
+        if (h.io.read_response(http_slot_c)) |resp| break resp;
+        if (h.io.read_close_response(http_slot_c)) |resp| break resp;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
     try resp_c.expect_failure(.nothing_applied);
     try std.testing.expect(h.server.suspended_head == null);
     for (h.server.pipeline_slots) |*slot| {

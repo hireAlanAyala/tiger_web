@@ -86,6 +86,12 @@ pub const SidecarChannel = struct {
     /// gives up on it (`terminate_sidecar_connection`), or the bus on its
     /// own (`sidecar_on_close`). Never while ready.
     kill_asked: bool = false,
+    /// This connection's process was reaped before its close was read
+    /// (`Processes.supervised_reaped`). The channel stays as it was until
+    /// the close, so a CALL may still go to it, and no reap of it is to
+    /// come: what it holds then is given back at the close
+    /// (`Processes.sidecar_reaped_closed`).
+    reaped: bool = false,
 };
 
 /// The server orchestrator, parameterized on the App, IO, and Storage types.
@@ -294,6 +300,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// not start itself: one its child started (contract clause
             /// P9, `Processes.sidecar_ready_child`).
             sidecar_not_child,
+            /// A server that started no sidecar process has every
+            /// request slot quarantined (`Processes.sidecar_process_gone`).
+            slots_quarantined,
         };
 
         comptime {
@@ -2482,10 +2491,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `iops.zig`'s `acquire`). Returns null when every slot is
         /// non-idle. Caller transitions the slot out of `.idle` by
         /// setting `slot.stage` before releasing the dispatch lock.
+        ///
+        /// A slot is passed over while its shared-memory slot is held
+        /// for a process that is gone and not reaped (`ShmBus.release`):
+        /// the two are one index, and that process may still read and
+        /// write it.
         pub fn acquire_idle_slot(server: *Server) ?*PipelineSlot {
             comptime assert(pipeline_slots_max > 0);
-            for (server.pipeline_slots) |*slot| {
-                if (slot.stage == .idle) return slot;
+            for (server.pipeline_slots, 0..) |*slot, index| {
+                if (slot.stage != .idle) continue;
+                if (!server.shm_bus.slot_available(@intCast(index))) continue;
+                return slot;
             }
             return null;
         }
@@ -4005,13 +4021,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // of a dispatch, is a violation.
             const violated: ?u8 =
                 if (outcome == .violation) server.channel_index(slot.channel.?) else null;
-            if (violated != null) {
+            if (violated) |index| {
                 assert(ctx == .out_of_dispatch);
                 log.mark.warn("ref={x:0>32}: sidecar: protocol violation by .{s}: closing the " ++
                     "connection of its process", .{
                     slot.reference,
                     @tagName(slot.sidecar.operation),
                 });
+                // The slot the RESULT came on is held for its process,
+                // before anything here could give it to another.
+                const process = server.sidecar_channels[index].process;
+                Processes.sidecar_answer_violated(server, server.slot_index(slot), process);
             }
             // The line and the record, while the slot and its frames are
             // as the failure left them.
@@ -4531,11 +4551,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const process_ended = server.sidecar_channels[connection_index].process;
             const role_ended = server.sidecar_channels[connection_index].role;
-            // A worker process's kill is asked before the reset below
-            // forgets its pid, and before its run's entry is freed.
-            if (process_ended != 0 and role_ended == .worker) {
-                Processes.sidecar_worker_closed(server, connection_index);
-            }
+            const reaped_ended = server.sidecar_channels[connection_index].reaped;
+            if (reaped_ended) assert(process_ended != 0);
+            // Its kill is asked, and a request process's slots held until
+            // its reap, before the reset below forgets its id, and before
+            // the cancels and its run's end below would give its slots
+            // back.
+            if (process_ended != 0) Processes.sidecar_process_closed(server, connection_index);
             // Not ready, no process; its fingerprint kept until the
             // slots below are recorded, as answered by that code.
             const handlers_fingerprint = server.sidecar_channels[connection_index]
@@ -4587,6 +4609,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             // A worker process holds no pipeline slot (`ready_channel`).
             if (role_ended == .worker) assert(cancelled == 0);
+            // Before the drains, so that what it gives back is there for
+            // them.
+            if (reaped_ended) Processes.sidecar_reaped_closed(server, process_ended);
             // As many drains as slots freed, as when each cancel
             // drained for itself.
             for (0..cancelled) |_| server.drain_after_dispatch();

@@ -1527,6 +1527,7 @@ fn server_stop_check(state: *RunState) void {
     log.err("the server stops: {s}", .{switch (reason) {
         .sidecar_not_child => "a sidecar process is not the process the server started " ++
             "(its start line, above)",
+        .slots_quarantined => "every request slot is quarantined (above)",
     }});
     if (state.supervision) |*supervision| supervision.supervisor.shutdown();
     std.process.exit(1);

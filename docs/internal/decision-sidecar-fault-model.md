@@ -392,6 +392,20 @@ guard's reap said nothing of the command.
   forks after it connected and leaves the mapping to its child (a wrong
   adapter; Linux reports the connector, macOS the last user of the
   socket).
+- **Shared memory is given back at the reap.** A request slot whose
+  CALL was out to a process that closed, or whose kill was asked, and a
+  worker's entry whose run ended with its process, is held until the
+  supervisor reaps that process (`ShmBus.process_gone`,
+  `WorkerDispatch.end_lost`, `supervised_reaped`); closed and reaped
+  come in either order, and nothing a gone process writes is read. Every
+  close asks the process's kill: a process that closed its socket and
+  runs on would hold its slots with no bound, and the kill bounds that by
+  a SIGKILL and the reap. The slot of a RESULT that broke the protocol is
+  held so too: the read gave it back before the answer was judged, and
+  the process that wrote it may write it again.
+- **A server that supervises nothing sees no reap.** A request slot
+  whose process ended with its CALL out is quarantined for the
+  server's life, logged once; when every slot is, the server stops.
 - **The kill reaches the command by its pid too.** A group's leader may
   move itself to another group of its session (`setpgid`; only `setsid`
   is refused it), and the kill of its old group would miss it, and

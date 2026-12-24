@@ -6,6 +6,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#70](https://github.com/hireAlanAyala/tiger_web/pull/70)
+
+  The shared memory a process held is given back only when that process is reaped. Before, a
+  request slot whose process's socket closed, or whose kill was asked, was given to the next
+  CALL at once, and a worker's run was freed at its process's close: a kill is a signal queued,
+  not a death, and the old process could still read the new CALL and write the answer area.
+
+  - A request slot or a worker's run whose process closed, or whose kill was asked, is held
+    until the supervisor reaps that process. Every close asks the process's kill, so a process
+    that closed its socket and runs on holds its slots no longer than its SIGKILL takes.
+  - A server started with `--sidecar` and no `--` sees no reap: such a slot is quarantined,
+    said once, and when every slot is, the server stops (exit 1).
+
 - [#69](https://github.com/hireAlanAyala/tiger_web/pull/69)
 
   The server pairs only the process it started itself. Before, a READY from a process that
