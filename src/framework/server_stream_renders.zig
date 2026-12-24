@@ -411,6 +411,11 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 server.state_machine.secret_key,
             );
             const event_len = if (ended == .send) stream_event_write(slot, conn) else 0;
+            // Kept before the slot is let go: the request held a slot and
+            // made its CALLs under it, and the notice of an engine's call
+            // names it, as any call's does.
+            const reference = slot.reference;
+            assert(reference != 0);
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
@@ -428,7 +433,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                         .{ .requests_by_failure = .{ .outcome = .nothing_applied } },
                         1,
                     );
-                    stream_first_render_failed(server, conn, .nothing_applied, null);
+                    stream_first_render_failed(server, conn, .nothing_applied, reference);
                 },
                 .unchanged, .failed, .ended => unreachable,
             }
