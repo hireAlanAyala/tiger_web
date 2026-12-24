@@ -532,6 +532,8 @@ The shop (`examples/ecommerce-zig/`) is the **native Zig reference implementatio
 
 The two shops are not kept in sync (owner, 2026-12-10). Each owns its schema, handlers, routes and HTML; the Zig shop holds only what its tests and benchmarks use, so a feature added to the example is not written again in Zig. What must be the same between native and sidecar is the framework's behaviour, and framework tests prove it. See `docs/internal/decision-two-shops.md`.
 
+A user of the framework sees "action" (`action.<name>(id, data)`, `ctx.action`, build errors, the guide); the source, the wire, the log, the manifest and the failure record say "operation", the same thing: `docs/internal/decision-action-at-the-edge.md`.
+
 An application's own business rules go in its schema (CHECK, UNIQUE: a write that breaks one rolls its operation back, recorded with the constraint's name) and in `assert`s in its handlers; commit-time invariants, triggers and the rest were explored and not built. See `docs/internal/decision-application-rules.md`; for users, `docs/guide/where-a-rule-goes.md`.
 
 **Entry & module roots**
