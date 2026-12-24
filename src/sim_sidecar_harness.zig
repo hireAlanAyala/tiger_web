@@ -2341,6 +2341,7 @@ pub const TestHarness = struct {
     /// Connect primary sidecar and complete READY handshake: the crons
     /// that are due have not run yet.
     pub fn connect_sidecar_unsettled(h: *TestHarness) void {
+        h.sidecar_process_follow(&h.sidecar);
         h.sidecar.connect();
         h.run_until(sidecar_accepted);
         h.sidecar.inject_ready();
@@ -2359,6 +2360,7 @@ pub const TestHarness = struct {
 
     /// Connect standby sidecar and complete READY handshake.
     pub fn connect_standby(h: *TestHarness) void {
+        h.sidecar_process_follow(&h.sidecar_b);
         h.sidecar_b.connect();
         h.run_until(standby_accepted);
         h.sidecar_b.inject_ready();
@@ -2561,7 +2563,7 @@ pub const TestHarness = struct {
     /// one is sent only in a tick (`dispatch_pending_workers`), and its
     /// entry stays until the test answers it or the server ends it, so
     /// a look after each tick sees every one.
-    fn worker_calls_take(h: *TestHarness) void {
+    pub fn worker_calls_take(h: *TestHarness) void {
         for (&h.server.worker_dispatch.entries) |*entry| {
             if (entry.state == .free) continue;
             const seen = for (h.worker_calls[0..h.worker_calls_count]) |*call| {
@@ -2707,6 +2709,19 @@ pub const TestHarness = struct {
     /// Wait, ticking the supervisor alone, until its `place` runs a
     /// process other than `id_before`: it was reaped, and started again
     /// after its backoff, which is at most `max_backoff_ticks`.
+    /// A sidecar whose process ended connects as the process its place
+    /// is started as next: the server asks the kill of every process
+    /// whose connection closed (`Processes.sidecar_process_closed`), so
+    /// one that closed its socket, and would have come back on another,
+    /// is killed, and its supervisor starts another.
+    fn sidecar_process_follow(h: *TestHarness, sidecar: *SimSidecar) void {
+        assert(!h.io.clients[sidecar.slot].connected);
+        if (!h.supervised or sidecar.os_serial == 0) return;
+        if (h.os.running(sidecar.os_serial) != null) return;
+        h.place_restarted_wait(sidecar.place, sidecar.process);
+        assert(h.os.running(sidecar.os_serial) != null);
+    }
+
     fn place_restarted_wait(h: *TestHarness, place: u8, id_before: u64) void {
         const process = &h.supervision.supervisor.processes[place];
         for (0..Supervisor.Process.max_backoff_ticks + 2) |_| {

@@ -410,7 +410,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// The worker process `process` is gone: its connection closed,
         /// and its kill was asked, by the server as it ended the
         /// connection (`terminate_sidecar_connection`) or at the close,
-        /// whoever made it (`sidecar_worker_closed`: a worker process is
+        /// whoever made it (`sidecar_process_closed`: a worker process is
         /// paired only with a pid to kill, `sidecar_ready_refused`). So
         /// no function of its runs on once the kill is taken, which is
         /// before the slot is given to another run
@@ -443,7 +443,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                         server.tick_count -% entry.dispatched_tick,
                     ),
                     .stopping => {},
-                    .free, .completed => unreachable,
+                    .free, .completed, .gone => unreachable,
                 }
                 server.worker_dispatch.end_lost(entry);
             }

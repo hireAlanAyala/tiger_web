@@ -621,10 +621,12 @@ test "streams: a first render that fails is told to ask again, and frees the pla
         ) != null);
         try std.testing.expectEqual(@as(u32, 0), streams_open(&h));
         // A session change from a live operation breaks the protocol;
-        // a sidecar past its time is given up on.
+        // a sidecar past its time is given up on; one whose connection
+        // closed, before the request or under it, is killed, its close
+        // proving nothing of a process that stays.
         const killed: usize = switch (failure) {
-            .session, .time_limit => 1,
-            .handler_threw, .page_too_long, .sidecar_killed, .sidecar_down => 0,
+            .session, .time_limit, .sidecar_killed, .sidecar_down => 1,
+            .handler_threw, .page_too_long => 0,
         };
         try std.testing.expectEqual(killed, h.kills().len);
 
@@ -1081,8 +1083,8 @@ fn rerender_fault(fault: RerenderFault) !void {
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
     try std.testing.expect(stream_settled(&h, client_first));
     const killed: usize = switch (fault) {
-        .sidecar_killed, .page_too_long => 0,
-        .time_limit, .session => 1,
+        .page_too_long => 0,
+        .sidecar_killed, .time_limit, .session => 1,
     };
     try std.testing.expectEqual(killed, h.kills().len);
 }

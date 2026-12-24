@@ -489,7 +489,9 @@ test "cron: a run whose sidecar's connection closes backs off, and a success res
     defer h.deinit();
 
     try backoff_check(&h, .closed);
-    try std.testing.expect(h.kills().len == 0);
+    // Each time, the process whose connection closed was killed: its
+    // close proves nothing of a process that stays.
+    try std.testing.expect(h.kills().len == 2);
 }
 
 test "cron: a run whose write fails backs off, and a success resets it" {

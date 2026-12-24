@@ -1162,6 +1162,10 @@ const Stats = struct {
     timeouts: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
+    /// A request process gone, not reaped, wrote a RESULT into a slot
+    /// held for it; and one was reaped before the server read its close.
+    gone_writes: u64 = 0,
+    reaped_first: u64 = 0,
     /// Responses whose cookie signs in or out, and those whose cookie
     /// is a new visitor's.
     sessions: u64 = 0,
@@ -1439,7 +1443,8 @@ fn stats_log(env: *const Env, ticks_requests: u32) void {
         "failed={d} unmapped={d} either_accepted={d} routes_accepted={d} " ++
         "submitted={d} submitted_accepted={d} crons={d} crons_accepted={d} " ++
         "pages_large={d} engine_events={d} engine_documents={d} out_of_date={d} " ++
-        "timeouts={d} violations={d} kills={d} sessions={d} " ++
+        "timeouts={d} violations={d} kills={d} gone_writes={d} reaped_first={d} " ++
+        "sessions={d} " ++
         "new_visitors={d} revokes={d} sessions_ended={d} runs_none={d} runs_named={d} " ++
         "runs_threw={d} runs_stopped={d} worker_kills={d} held={d} deploys={d}", .{
         env.stats.requests,
@@ -1461,6 +1466,8 @@ fn stats_log(env: *const Env, ticks_requests: u32) void {
         env.stats.timeouts,
         env.stats.violations,
         env.stats.kills,
+        env.stats.gone_writes,
+        env.stats.reaped_first,
         env.stats.sessions,
         env.stats.new_visitors,
         env.stats.revokes,
@@ -1851,7 +1858,7 @@ pub fn tick(env: *Env) void {
 /// threw, or was stopped), which replaces it (`worker_ensure` starts
 /// another); or of a worker process whose connection closed with no
 /// word of the server's, which the fuzzer closed itself, at its end:
-/// gone already (`Server.Processes.sidecar_worker_closed`).
+/// gone already (`Server.Processes.sidecar_process_closed`).
 /// True when the request process's was one.
 pub fn kills_take(env: *Env) bool {
     var killed = false;
@@ -1950,15 +1957,62 @@ fn sidecar_connect(env: *Env) void {
 
 /// The server closed the sidecar's connection (it waited out a RESULT
 /// it could not read, or one broke the protocol): the process is gone,
-/// and another starts.
+/// and another starts. Gone is not dead: before it ends it may write
+/// into the slots held for it, and nothing of that is read; and its
+/// supervisor may reap it before the server reads its close, or after
+/// (at the next start, `supervised_tell`). Either way a slot held for it
+/// is free from its reap on.
 pub fn sidecar_ensure(env: *Env) void {
     if (env.server.sidecar_any_ready()) return;
+    if (env.prng.boolean()) gone_writes(env);
+    const reaped_first = env.prng.boolean() and
+        env.server.supervised.places[place_requests] != null;
+    if (reaped_first) {
+        Server.Processes.supervised_reaped(&env.server, place_requests);
+        env.stats.reaped_first += 1;
+        // The reap is the proof: nothing is held for it, and what it
+        // still has out is free at its release.
+        for (env.server.shm_bus.owners, 0..) |owner, index| {
+            if (owner != env.process) continue;
+            assert(env.server.shm_bus.call_outstanding[index]);
+            assert(env.server.shm_bus.owner_states[index] == .reaped);
+        }
+    }
     if (env.io.clients[sidecar_client].connected) env.io.disconnect_client(sidecar_client);
     for (0..request_ticks_max) |_| {
         if (connection_closed(env, sidecar_client)) break;
         tick(env);
     } else @panic("sidecar answer fuzz: the sidecar's connection did not close");
+    if (reaped_first) {
+        for (env.server.shm_bus.owners) |owner| assert(owner != env.process);
+    }
     sidecar_connect(env);
+}
+
+/// The request process that is gone, and not reaped, writes a RESULT
+/// into each slot held for it (or whose CALL is out to it still), as a
+/// process that runs on would: whole, its checksum right, so that only
+/// the server's word that the process is gone keeps it from being read.
+/// It is not read: the slot stays as it was, its answer not looked at.
+fn gone_writes(env: *Env) void {
+    const bus = &env.server.shm_bus;
+    const region = bus.region.?;
+    for (bus.owners, bus.owner_states, 0..) |owner, state, index| {
+        if (owner != env.process or state != .gone) continue;
+        const slot = &region.slots[index];
+        const answer = "\x01gone-process";
+        stdx.copy_disjoint(.exact, u8, slot.response[0..answer.len], answer);
+        slot.header.response_len = answer.len;
+        slot.header.response_crc = shm_layout.crc_frame(answer.len, slot.response[0..answer.len]);
+        slot.header.slot_state = .result_written;
+        @atomicStore(u32, &slot.header.sidecar_seq, slot.header.sidecar_seq +% 1, .release);
+        const seen = bus.sidecar_seqs_seen[index];
+        tick(env);
+        assert(bus.owners[index] == env.process);
+        assert(bus.owner_states[index] == .gone);
+        assert(bus.sidecar_seqs_seen[index] == seen);
+        env.stats.gone_writes += 1;
+    }
 }
 
 /// The worker process connects and says READY, as a worker: the server
@@ -3135,7 +3189,7 @@ pub fn worker_answer_maybe(env: *Env) void {
                 entry_released(entry, stopped);
                 env.stats.runs_stopped += 1;
             },
-            .free, .completed => unreachable,
+            .free, .completed, .gone => unreachable,
         }
         return;
     }
@@ -3215,7 +3269,7 @@ fn entry_released(
     switch (entry.state) {
         .free => {},
         .in_flight => assert(!entry.dispatch_id().eql(answered)),
-        .stopping, .completed => unreachable,
+        .stopping, .completed, .gone => unreachable,
     }
 }
 

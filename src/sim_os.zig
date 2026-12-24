@@ -44,6 +44,11 @@ pub const SimOS = struct {
     signals: u64,
     /// Every child of the supervisor reaped.
     reaps: u64,
+    /// A kill sent is held, not delivered: each process it reached runs
+    /// on, as one does between the kill() that queued its SIGKILL and
+    /// its death (a thread on another processor, a process in an
+    /// uninterruptible wait), until `kills_deliver`. A test sets it.
+    kills_held: bool,
     /// Told of each signal the supervisor sends: the group and the
     /// instance its leader was started as (its id). A fuzzer checks it
     /// against the kill it asked for.
@@ -69,6 +74,8 @@ pub const SimOS = struct {
         /// The id (`TIGERWEB_PROCESS`) of the supervisor's child it is,
         /// or that it descends from; 0 for a process of someone else's.
         instance: u64,
+        /// A SIGKILL reached it and is not delivered yet (`kills_held`).
+        kill_pending: bool,
 
         pub const State = enum { free, running, zombie };
 
@@ -79,6 +86,7 @@ pub const SimOS = struct {
             .group = 0,
             .supervised = false,
             .instance = 0,
+            .kill_pending = false,
         };
     };
 
@@ -91,6 +99,7 @@ pub const SimOS = struct {
             .spawn_fails = false,
             .signals = 0,
             .reaps = 0,
+            .kills_held = false,
             .signal_observer = null,
         };
     }
@@ -179,8 +188,12 @@ pub const SimOS = struct {
                 std.debug.panic("sim_os: the kill of group {d} (instance 0x{x}) reached pid " ++
                     "{d} of instance 0x{x}", .{ group, instance, process.pid, process.instance });
             }
-            os.exit_process(process);
             reached += 1;
+            if (os.kills_held) {
+                process.kill_pending = true;
+            } else {
+                os.exit_process(process);
+            }
         }
         if (reached == 0) return error.ProcessNotFound;
     }
@@ -218,6 +231,17 @@ pub const SimOS = struct {
         const process = os.process_of_pid(pid).?;
         assert(process.state == .running);
         os.exit_process(process);
+    }
+
+    /// The kills held (`kills_held`) land: each process one reached
+    /// exits, and kills are delivered as they are sent from here on.
+    pub fn kills_deliver(os: *SimOS) void {
+        assert(os.kills_held);
+        os.kills_held = false;
+        for (&os.processes) |*process| {
+            if (process.state != .running or !process.kill_pending) continue;
+            os.exit_process(process);
+        }
     }
 
     /// The process `pid` leaves its group for one of its own
@@ -313,6 +337,7 @@ pub const SimOS = struct {
             .group = group orelse pid,
             .supervised = false,
             .instance = 0,
+            .kill_pending = false,
         };
         os.serial_next += 1;
         return process;
@@ -321,6 +346,7 @@ pub const SimOS = struct {
     fn exit_process(os: *SimOS, process: *Process) void {
         _ = os;
         assert(process.state == .running);
+        process.kill_pending = false;
         if (process.supervised) {
             process.state = .zombie;
         } else {

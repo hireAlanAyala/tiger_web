@@ -135,6 +135,27 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             pub const CloseReason = enum { eof, recv_error, shutdown };
         };
 
+        /// The process a slot's CALL was given to, as the server knows
+        /// it. A process whose connection ended, or whose kill the
+        /// server asked, before its answer was taken may still run, and
+        /// read and write the slot: its slot is held until the process
+        /// is reaped, and only then free (`process_gone`,
+        /// `process_reaped`). The reaped process is the one that maps
+        /// the region (contract clause P9). Closed and reaped come in
+        /// either order: a process that exits is reaped by its
+        /// supervisor's tick, which may come before the server reads
+        /// its socket's close.
+        pub const OwnerState = enum(u8) {
+            /// As far as the server knows, it runs and is connected.
+            live,
+            /// Gone, not reaped: the slot is held. For a server that
+            /// supervises nothing, for good (quarantined).
+            gone,
+            /// Reaped: the slot is free as soon as the server stops
+            /// waiting for its answer (`release`).
+            reaped,
+        };
+
         /// A slot's answer header, as it was loaded: what a refused
         /// answer is remembered by.
         const Refused = struct {
@@ -157,6 +178,15 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// taken, nor the CALL withdrawn. The server's own record of
         /// which slots are in use, kept out of shared memory.
         call_outstanding: [slot_count]bool = [_]bool{false} ** slot_count,
+        /// The process each slot's last CALL was given to (`owner`), in
+        /// the server's memory: set with the CALL, 0 once the slot is
+        /// free again. A slot is free for a new CALL only then
+        /// (`slot_available`), which is not when the server stops
+        /// waiting for its answer (`call_outstanding`) if that process
+        /// is gone (`owner_states`).
+        owners: [slot_count]u64 = [_]u64{0} ** slot_count,
+        /// What the server knows of the process in `owners`.
+        owner_states: [slot_count]OwnerState = [_]OwnerState{.live} ** slot_count,
         /// The slot's `sidecar_seq` as last looked at: when the CALL was
         /// sent, or at a RESULT that was examined and skipped. A RESULT
         /// is new when the counter has moved from this. Not compared
@@ -400,8 +430,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(slot_index < slot_count);
             const region = self.region orelse return null;
             // The slot must be free — dispatching a CALL to a slot that
-            // already carries one would overwrite the pending request.
-            assert(!self.call_outstanding[slot_index]);
+            // already carries one would overwrite the pending request,
+            // and one held for a process that is gone may be read by it.
+            assert(self.slot_available(slot_index));
             return &region.slots[slot_index].request;
         }
 
@@ -422,8 +453,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Precondition: slot must be free. If this fires, the server
             // dispatched two CALLs to the same slot — a logic bug that would
             // silently overwrite the first request.
-            assert(!self.call_outstanding[slot_index]);
+            assert(self.slot_available(slot_index));
             self.call_outstanding[slot_index] = true;
+            self.owners[slot_index] = owner;
             self.sidecar_seqs_seen[slot_index] =
                 @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
             self.refused[slot_index] = .{};
@@ -462,8 +494,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             var slot = &region.slots[slot_index];
 
             // Precondition: slot must be free before writing a new CALL.
-            assert(!self.call_outstanding[slot_index]);
+            assert(self.slot_available(slot_index));
             self.call_outstanding[slot_index] = true;
+            self.owners[slot_index] = message.owner;
             self.sidecar_seqs_seen[slot_index] =
                 @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
             self.refused[slot_index] = .{};
@@ -557,6 +590,14 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Nothing was asked on this slot: whatever is in it is a
             // RESULT that came late or was never asked for.
             if (!self.call_outstanding[slot_index]) return null;
+            // The server gave up on the process (its connection ended,
+            // or its kill was asked): nothing it writes is read. Nor once
+            // it is reaped, a RESULT it wrote before it died included:
+            // the request has ended with its process, or does at its
+            // close, and an answer not taken then is not taken at all
+            // (the safe side: nothing is applied that the server did not
+            // see while the process was live).
+            if (self.owner_states[slot_index] != .live) return null;
             const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
             if (sidecar_seq == self.sidecar_seqs_seen[slot_index]) return null;
 
@@ -649,8 +690,13 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// long ago.
         fn slot_free(self: *SharedMemoryBus, slot: *SlotPair, slot_index: u8) void {
             assert(slot_index < slot_count);
-            assert(self.call_outstanding[slot_index]);
+            assert(self.owners[slot_index] != 0);
+            // Pair: a slot whose process is gone is given back at its
+            // reap, and at no other time.
+            assert(self.owner_states[slot_index] != .gone);
             self.call_outstanding[slot_index] = false;
+            self.owners[slot_index] = 0;
+            self.owner_states[slot_index] = .live;
             @atomicStore(u64, &slot.header.owner, 0, .release);
             slot.header.request_crc = 0;
             slot.header.slot_state = .free;
@@ -660,12 +706,111 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// has given up on the request (its sidecar closed or timed
         /// out). A RESULT that still arrives for it is ignored. A slot
         /// with nothing outstanding is left alone, so this can be
-        /// called for every request that ends.
+        /// called for every request that ends. A slot whose process is
+        /// gone is not written and not free: it is held until the
+        /// process is reaped (`process_reaped`), since until then that
+        /// process may still read the CALL and write the answer area,
+        /// and a CALL published there for another would be read by it.
         pub fn release(self: *SharedMemoryBus, slot_index: u8) void {
             assert(slot_index < slot_count);
             const region = self.region orelse return;
             if (!self.call_outstanding[slot_index]) return;
+            if (self.owner_states[slot_index] == .gone) {
+                self.call_outstanding[slot_index] = false;
+                assert(self.slot_held(slot_index));
+                return;
+            }
             self.slot_free(&region.slots[slot_index], slot_index);
+        }
+
+        /// A set of slots.
+        pub const Slots = std.bit_set.IntegerBitSet(slot_count);
+
+        /// The process `owner` is gone: its connection ended, or the
+        /// server asked its kill. Each slot whose CALL is out to it is
+        /// held from now on, until its reap. Which, of those not held
+        /// already.
+        pub fn process_gone(self: *SharedMemoryBus, owner: u64) Slots {
+            assert(owner != 0);
+            var gone = Slots.initEmpty();
+            for (self.owners, &self.owner_states, self.call_outstanding, 0..) |o, *state, out, i| {
+                if (o != owner or state.* != .live) continue;
+                // Pair: a slot names a process from its CALL to its free.
+                assert(out);
+                state.* = .gone;
+                gone.set(i);
+            }
+            return gone;
+        }
+
+        /// The answer just taken from `slot_index` (`check_response`,
+        /// which freed the slot) broke the protocol, and the server gives
+        /// up on `owner`, which wrote it: the slot is held for it again,
+        /// as one whose CALL was out to it when it went (`process_gone`),
+        /// until its reap. Nothing is written to shared memory: the slot
+        /// is free there, and it is given no CALL while held
+        /// (`slot_available`).
+        pub fn answer_hold(self: *SharedMemoryBus, slot_index: u8, owner: u64) void {
+            assert(slot_index < slot_count);
+            assert(owner != 0);
+            assert(self.slot_available(slot_index));
+            self.owners[slot_index] = owner;
+            self.owner_states[slot_index] = .gone;
+            assert(self.slot_held(slot_index));
+        }
+
+        /// The process `owner` was reaped by its supervisor: it reads
+        /// and writes nothing any more. Each slot held for it is free
+        /// now, and one whose answer the server still waits for is free
+        /// as soon as it stops waiting (`release`).
+        pub fn process_reaped(self: *SharedMemoryBus, owner: u64) void {
+            assert(owner != 0);
+            for (self.owners, 0..) |o, index| {
+                if (o != owner) continue;
+                const slot_index: u8 = @intCast(index);
+                if (self.call_outstanding[slot_index]) {
+                    self.owner_states[slot_index] = .reaped;
+                } else {
+                    assert(self.slot_held(slot_index));
+                    self.owner_states[slot_index] = .reaped;
+                    self.slot_free(&self.region.?.slots[slot_index], slot_index);
+                }
+            }
+            // What still names it is waited for, and free at its release.
+            for (self.owners, self.owner_states, self.call_outstanding) |o, state, out| {
+                if (o == owner) assert(out and state == .reaped);
+            }
+        }
+
+        /// Whether the slot may be given a new CALL: none out, and none
+        /// held for a process that is gone.
+        pub fn slot_available(self: *const SharedMemoryBus, slot_index: u8) bool {
+            assert(slot_index < slot_count);
+            if (self.owners[slot_index] == 0) {
+                assert(!self.call_outstanding[slot_index]);
+                assert(self.owner_states[slot_index] == .live);
+                return true;
+            }
+            return false;
+        }
+
+        /// Whether the slot is held: the server no longer waits for its
+        /// answer, and the process it went to is gone and not reaped.
+        pub fn slot_held(self: *const SharedMemoryBus, slot_index: u8) bool {
+            assert(slot_index < slot_count);
+            const held = !self.call_outstanding[slot_index] and self.owners[slot_index] != 0;
+            if (held) assert(self.owner_states[slot_index] == .gone);
+            return held;
+        }
+
+        /// How many slots name a process that is gone and not reaped:
+        /// held, or about to be once the server stops waiting.
+        pub fn slots_gone_count(self: *const SharedMemoryBus) u8 {
+            var count: u8 = 0;
+            for (self.owner_states) |state| {
+                if (state == .gone) count += 1;
+            }
+            return count;
         }
 
         /// A request's CALL and the RESULT delivered for it, where they

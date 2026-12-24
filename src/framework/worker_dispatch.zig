@@ -195,6 +195,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// server to free it and to replace the process
             /// (`take_settled`), in the poll that saw it.
             settled: bool = false,
+            /// Its process was reaped by its supervisor before the server
+            /// ended the run (`process_reaped`): it reads and writes
+            /// nothing any more, so `end_lost` frees the entry at once.
+            owner_reaped: bool = false,
 
             pub const ResultKind = enum(u8) { none, named, threw };
 
@@ -243,6 +247,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 /// close, or its kill. Never given to another dispatch
                 /// until then.
                 stopping = 3,
+                /// The run ended because its process is gone (its
+                /// connection closed, after its kill was asked or not:
+                /// `end_lost`), and that process is not yet reaped: it
+                /// may still run, and read and write the slot. Nothing in
+                /// the slot is read, and the slot is not given to another
+                /// run, until its reap (`process_reaped`).
+                gone = 4,
             };
         };
 
@@ -474,7 +485,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
             for (&self.entries, 0..) |*entry, i| {
                 switch (entry.state) {
-                    .free, .completed => continue,
+                    .free, .completed, .gone => continue,
                     .in_flight => if (entry.run_failure != .none) continue,
                     .stopping => if (entry.settled or entry.kill_asked) continue,
                 }
@@ -641,11 +652,35 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// The process of an `in_flight` or `stopping` entry is gone:
         /// no answer will come, and nothing is left to stop. The slot
-        /// is given back.
+        /// is given back when that process is reaped: now, if it was
+        /// already (`owner_reaped`), or at its reap (`gone`,
+        /// `process_reaped`). Until then it may still run and touch the
+        /// slot, and a run given the slot would be read by it.
         pub fn end_lost(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state == .in_flight or entry.state == .stopping);
             withdraw(&self.region.?.slots[self.entry_index(entry)]);
-            self.free(entry);
+            if (entry.owner_reaped) return self.free(entry);
+            entry.state = .gone;
+            entry.stop_grace_ticks = 0;
+            entry.kill_asked = false;
+            entry.run_failure = .none;
+        }
+
+        /// The process `owner` was reaped by its supervisor: it reads
+        /// and writes nothing any more. Its entry held after its run
+        /// ended (`gone`) is freed; one whose run the server has not
+        /// ended yet (its close not read) is freed when it is
+        /// (`end_lost`).
+        pub fn process_reaped(self: *WorkerDispatch, owner: u64) void {
+            assert(owner != 0);
+            for (&self.entries) |*entry| {
+                if (entry.state == .free or entry.owner != owner) continue;
+                switch (entry.state) {
+                    .gone => self.free(entry),
+                    .in_flight, .stopping, .completed => entry.owner_reaped = true,
+                    .free => unreachable,
+                }
+            }
         }
 
         /// Validate CRC and bounds on the response area. Returns the frame
@@ -966,6 +1001,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     assert(entry.stop_grace_ticks == 0);
                     assert(!entry.kill_asked);
                     assert(!entry.settled);
+                    assert(!entry.owner_reaped);
                     continue;
                 }
                 assert(entry.request_id > 0);
@@ -991,6 +1027,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                         assert(entry.result_kind == .none);
                         assert(entry.run_failure == .none or
                             entry.run_failure == .queries_too_many);
+                    },
+                    // Held for a process that is gone: freed at its reap.
+                    .gone => {
+                        assert(entry.result_len == 0);
+                        assert(entry.result_kind == .none);
+                        assert(entry.run_failure == .none);
+                        assert(!entry.owner_reaped);
                     },
                     .completed => {
                         assert(entry.run_failure != .queries_too_many);
@@ -1251,7 +1294,7 @@ test "WorkerDispatch: a stopped run's RESULT says its process settled; nothing o
     try testing.expect(wd.idle(test_owner));
 
     // Once its kill is asked, nothing it writes is looked at: its
-    // close frees the entry.
+    // close ends the run, and its reap frees the entry.
     wd.dispatch(0, "stuck", "", .{ .op = 24, .index = 0 }, test_owner, 0, test_timeout_ticks);
     wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
     try testing.expect(wd.stop_overdue(stop_tick + test_grace_ticks) != null);
@@ -1259,6 +1302,8 @@ test "WorkerDispatch: a stopped run's RESULT says its process settled; nothing o
     wd.poll_completions(&DummyStorage{}, stop_tick + test_grace_ticks + 1);
     try testing.expect(wd.take_settled() == null);
     wd.end_lost(wd.entry_of(test_owner).?);
+    try testing.expect(!wd.idle(test_owner));
+    wd.process_reaped(test_owner);
     try testing.expect(wd.idle(test_owner));
     wd.invariants();
 }
@@ -1279,12 +1324,22 @@ test "WorkerDispatch: a stopped run's process that does not answer is killed onc
     try testing.expect(wd.stop_overdue(stop_tick + 2 * test_grace_ticks) == null);
     wd.invariants();
 
-    // Its connection closes: the entry is freed.
+    // Its connection closes: the run is over, and the entry is held,
+    // its slot given to no run, until the process is reaped. A kill is
+    // a signal sent, not a death.
     const lost = wd.entry_of(test_owner).?;
     try testing.expect(lost == overdue);
     wd.end_lost(lost);
     try testing.expect(wd.entry_of(test_owner) == null);
+    try testing.expectEqual(EntryState.gone, lost.state);
+    try testing.expect(!wd.idle(test_owner));
+    try testing.expect(wd.acquire_slot().? != 0);
+    wd.poll_completions(&DummyStorage{}, stop_tick + 3 * test_grace_ticks);
+    wd.invariants();
+    wd.process_reaped(test_owner);
+    try testing.expectEqual(EntryState.free, lost.state);
     try testing.expect(wd.idle(test_owner));
+    try testing.expectEqual(@as(?u8, 0), wd.acquire_slot());
     wd.invariants();
 }
 
@@ -1582,12 +1637,24 @@ test "WorkerDispatch: a process that ended loses its run" {
     wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner_other, 20, test_timeout_ticks);
     wd.invariants();
 
+    // Closed, then reaped: held between the two.
     const lost = wd.entry_of(test_owner).?;
     try testing.expectEqual(@as(u64, 1), lost.dispatch_op);
     wd.end_lost(lost);
     try testing.expect(wd.entry_of(test_owner) == null);
+    try testing.expectEqual(EntryState.gone, wd.entries[0].state);
+    wd.process_reaped(test_owner);
     try testing.expectEqual(EntryState.free, wd.entries[0].state);
     try testing.expectEqual(EntryState.in_flight, wd.entries[1].state);
+
+    // Reaped, then closed: free at the close.
+    wd.dispatch(0, "c", "", .{ .op = 3, .index = 0 }, test_owner, 25, test_timeout_ticks);
+    wd.process_reaped(test_owner);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+    try testing.expect(wd.entries[0].owner_reaped);
+    wd.end_lost(wd.entry_of(test_owner).?);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
+    wd.invariants();
 
     // An answered run is not lost with its process: its answer is
     // taken as any other.

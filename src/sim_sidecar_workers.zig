@@ -2200,24 +2200,31 @@ fn worker_socket_broken(how: TestHarness.SocketBreak) !void {
     const asked = marks.check("closed with no word of the server's: it is killed");
     h.worker_socket_break(process, how);
     // The server and its IO alone, the kills left where the server puts
-    // them: no kill until the close, and the close that frees the entry
-    // has asked it.
+    // them: no kill until the close, and the close that ends the run
+    // has asked it. The entry is held, its slot given to no other run,
+    // until the process is reaped: killed is not dead.
     for (0..TestHarness.max_wait_ticks) |_| {
         h.server.tick();
         try std.testing.expect(!h.server.sidecar_kill_waits());
         try std.testing.expect(entry.state == .in_flight);
         h.io.run_for_ns(10 * std.time.ns_per_ms);
-        if (entry.state == .free) break;
+        if (entry.state == .gone) break;
         try std.testing.expect(!h.server.sidecar_kill_waits());
     } else return error.TestUnexpectedResult;
     try asked.expect_hit();
     try std.testing.expectEqual(@as(?u64, killed_id), h.server.sidecar_kills[channel]);
     try std.testing.expect(h.worker_channel_index(process) == null);
+    try std.testing.expectEqual(process, entry.owner);
+    if (h.server.worker_dispatch.acquire_slot()) |free| try std.testing.expect(free != index);
 
     // Taken, as main.zig takes it: the process ends, and another starts.
+    // Its supervisor reaps it: then the entry is free.
     h.kills_take();
     try std.testing.expectEqualSlices(u64, &.{killed_id}, h.kills());
     try std.testing.expect(h.process_gone(process));
+    try std.testing.expect(entry.state == .gone);
+    h.supervision_tick();
+    try std.testing.expect(entry.state == .free);
     h.run_until(submitted_settled);
     try expect_failure_operation_committed(&h, worker_operation, .no_answer, op_dispatched);
     const cause = @intFromEnum(failure_record.Cause.worker_process_ended);
@@ -2512,4 +2519,65 @@ test "worker: a server that started no sidecar process pairs no worker process, 
     try closed.expect_hit();
     try std.testing.expectEqual(@as(usize, 0), h.kills().len);
     try std.testing.expect(h.os.running(h.sidecar.os_serial) != null);
+}
+
+test "worker: a run sent to a process reaped before its close was read is freed at the close" {
+    // The supervisor reaps a worker process before the server reads its
+    // socket's close: its channel is still ready, so the server may give
+    // it a run in between. That run ends with the close and is held for
+    // the process (a close is not a death), and no reap of it is to come:
+    // the reap that came first is the proof, and the close frees it.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.dispatch_worker_name = worker_name;
+    h.sidecar.dispatch_worker_name_second = worker_name;
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    h.sidecar.dispatch_worker_name_second = null;
+    h.prepare_next_request();
+    h.inject_post();
+    const resp_third = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_third.expect_ok();
+    h.sidecar.dispatch_worker_name = null;
+    h.run_until(TestHarness.two_workers_in_flight);
+    const waiting = for (h.server.pending_index.entries[0..3]) |*dispatch| {
+        if (dispatch.state == .pending) break dispatch.id;
+    } else return error.TestUnexpectedResult;
+
+    // One process answers its run, and exits; its supervisor reaps it
+    // before the server runs again.
+    const answered = h.worker_unanswered_index().?;
+    const process = h.server.worker_dispatch.entries[answered].owner;
+    h.worker_answer(.none);
+    const worker = for (&h.workers, 0..) |*worker, index| {
+        if (worker.process == process) break index;
+    } else unreachable;
+    h.os.exit(h.worker_os_process(worker).?.pid);
+    h.supervision_tick();
+    const channel = h.worker_channel_index(process).?;
+    try std.testing.expect(h.server.sidecar_channels[channel].reaped);
+
+    // The server alone, its IO not run: the answer is taken, the process
+    // is idle, and the waiting run is sent to it.
+    h.server.tick();
+    h.worker_calls_take();
+    const sent = for (&h.server.worker_dispatch.entries) |*entry| {
+        if (entry.state == .in_flight and entry.dispatch_id().eql(waiting)) break entry;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(process, sent.owner);
+    try std.testing.expect(!sent.owner_reaped);
+
+    // Its close is read: the run ends, and its entry is free.
+    for (0..TestHarness.max_wait_ticks) |_| {
+        h.io.run_for_ns(10 * std.time.ns_per_ms);
+        h.kills_take();
+        if (h.worker_channel_index(process) == null) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(sent.state == .free);
+    try std.testing.expect(h.server.worker_dispatch.idle(process));
 }

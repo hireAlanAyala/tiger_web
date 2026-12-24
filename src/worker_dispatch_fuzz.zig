@@ -9,8 +9,11 @@
 //! the limit, are stopped; a stopped run's process writes a QUERY or a
 //! frame of another run (it is waited on still), or its RESULT or the
 //! empty answer (it has settled, and the slot is freed); one past its
-//! grace is to be killed, and nothing it writes after is looked at; and
-//! processes close.
+//! grace is to be killed, and nothing it writes after is looked at;
+//! processes close, and are reaped by their supervisor, the reap before
+//! the close or after it, with any of the rest between the two (a
+//! process reaped and not yet closed writes nothing, and is still sent
+//! runs: its channel is ready until its close is read).
 //!
 //! Verifies, after every event, that the slots are what the model says,
 //! and:
@@ -21,8 +24,11 @@
 //!   none (I7): a run the server ended keeps its process until the
 //!   process settles, closes, or is killed;
 //! - a stopped run's slot names no process, nothing its process writes
-//!   after the stop is read as the run's, and only its settling, its
-//!   close or its kill frees it (I8);
+//!   after the stop is read as the run's, and only its settling or its
+//!   process's reap frees it (I8);
+//! - a run whose process closed is held, its slot given to no other run
+//!   and nothing in it read, until that process is reaped: a close, or
+//!   a kill asked, is not a death;
 //! - the kill of a stopped run's process is asked for once (I9).
 //!
 //! Follows TigerBeetle's fuzz pattern: library called by fuzz_tests.zig.
@@ -65,11 +71,15 @@ const Run = struct {
     timeout_ticks: u32 = 0,
     stop_tick: u32 = 0,
     kill_asked: bool = false,
+    /// Its process was reaped while the run was out (the entry's
+    /// `owner_reaped`): its close, read later, frees the entry.
+    reaped: bool = false,
     /// The run has come to its end: never twice (I3).
     ended: bool = false,
     queries: u8 = 0,
 
-    const State = enum { free, in_flight, stopping };
+    /// `gone`: its process closed, not reaped: the entry is held.
+    const State = enum { free, in_flight, stopping, gone };
 };
 
 const Counters = struct {
@@ -82,6 +92,9 @@ const Counters = struct {
     ends_queries: u64 = 0,
     ends_deadline: u64 = 0,
     ends_process: u64 = 0,
+    held_reaped: u64 = 0,
+    reaped_first: u64 = 0,
+    sent_after_reap: u64 = 0,
     rejected: u64 = 0,
     refused_queries: u64 = 0,
     late_answers: u64 = 0,
@@ -92,9 +105,20 @@ const Counters = struct {
     kills: u64 = 0,
 };
 
+/// Where an owner's process is, as its supervisor and the server see it:
+/// `live` (it runs, and its connection is up), `closed` (its connection
+/// closed, and it is not reaped: it may still run, and write into the
+/// slot held for it), `reaped` (its supervisor reaped it, and the server
+/// has not read its close: it writes nothing, and its channel is still
+/// ready, so a run may still be sent to it). A close and a reap both
+/// seen, in either order, make it `live` again: the id stands for a new
+/// process from then on.
+const Phase = enum { live, closed, reaped };
+
 const Fuzz = struct {
     wd: *WorkerDispatch,
     models: [slot_count]Run = [_]Run{.{}} ** slot_count,
+    phases: [owners.len]Phase = [_]Phase{.live} ** owners.len,
     counters: Counters = .{},
     prng: *PRNG,
     tick: u32 = 1,
@@ -142,10 +166,14 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
             fuzz_stopped_answer(&fuzz);
         } else if (action < 84) {
             fuzz_stops_overdue(&fuzz);
-        } else if (action < 90) {
+        } else if (action < 88) {
             fuzz_process_closes(&fuzz);
+        } else if (action < 92) {
+            fuzz_process_reaped(&fuzz);
         } else {
-            // Nothing written since: nothing changes.
+            // Nothing written since, or only by a process that is gone:
+            // nothing changes.
+            fuzz_gone_writes(&fuzz);
             wd.poll_completions(&DummyStorage{}, fuzz.tick);
             assert(wd.take_completed() == null);
             assert(wd.take_cut_short() == null);
@@ -160,19 +188,24 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info("Worker dispatch fuzz: dispatches={d} (no process {d}) " ++
         "ends none={d} named={d} threw={d} malformed={d} queries={d} " ++
         "deadline={d} process={d} rejected={d} refused_queries={d} " ++
-        "late={d} settled empty={d} result={d} ignored={d} closed={d} kills={d}", .{
+        "late={d} settled empty={d} result={d} ignored={d} closed={d} kills={d} " ++
+        "held then reaped={d} reaped first={d} sent after the reap={d}", .{
         c.dispatches,          c.dispatches_no_process, c.ends_none,
         c.ends_named,          c.ends_threw,            c.ends_malformed,
         c.ends_queries,        c.ends_deadline,         c.ends_process,
         c.rejected,            c.refused_queries,       c.late_answers,
         c.stops_settled_empty, c.stops_settled_result,  c.stops_ignored,
-        c.stops_closed,        c.kills,
+        c.stops_closed,        c.kills,                 c.held_reaped,
+        c.reaped_first,        c.sent_after_reap,
     });
     assert(c.dispatches > 0);
     assert(c.ends_none + c.ends_named + c.ends_threw > 0);
     assert(c.ends_malformed > 0);
     assert(c.ends_deadline > 0);
     assert(c.rejected > 0);
+    assert(c.held_reaped > 0);
+    assert(c.reaped_first > 0);
+    assert(c.sent_after_reap > 0);
 }
 
 // =========================================================================
@@ -213,16 +246,34 @@ fn model_check(fuzz: *const Fuzz) void {
                 // One that settled is released in the poll that saw it.
                 assert(!entry.settled);
             },
+            .gone => {
+                assert(entry.state == .gone);
+                assert(run.ended);
+                assert(header.owner == 0);
+                assert(!entry.owner_reaped);
+            },
+        }
+        if (run.state == .in_flight or run.state == .stopping) {
+            assert(entry.owner_reaped == run.reaped);
         }
         assert(entry.owner == run.owner);
         assert(entry.request_id == run.request_id);
         assert(entry.dispatched_tick == run.dispatched_tick);
         assert(entry.timeout_ticks == run.timeout_ticks);
     }
-    for (owners) |owner| {
+    for (owners, fuzz.phases) |owner, phase| {
         var held: u8 = 0;
         for (&fuzz.models) |*run| {
-            if (run.state != .free and run.owner == owner) held += 1;
+            if (run.state == .free or run.owner != owner) continue;
+            held += 1;
+            switch (phase) {
+                // Closed: its run ended, and is held; reaped: nothing of
+                // it is held yet (the close frees it), and what is out
+                // was out at the reap or sent since.
+                .closed => assert(run.state == .gone),
+                .reaped => assert(run.state != .gone),
+                .live => if (run.reaped) unreachable,
+            }
         }
         assert(held <= 1);
         assert(wd.idle(owner) == (held == 0));
@@ -239,10 +290,24 @@ fn run_end(fuzz: *Fuzz, slot: u8) void {
 
 /// A slot the model holds in `state`, picked at random, or null.
 fn pick(fuzz: *Fuzz, state: Run.State) ?u8 {
+    return pick_of(fuzz, state, null);
+}
+
+/// A slot the model holds in `state` whose process may write into it
+/// now (`phase`: a process that is reaped writes nothing), picked at
+/// random, or null.
+fn pick_writer(fuzz: *Fuzz, state: Run.State, phase: Phase) ?u8 {
+    return pick_of(fuzz, state, phase);
+}
+
+fn pick_of(fuzz: *Fuzz, state: Run.State, phase: ?Phase) ?u8 {
     var indices: [slot_count]u8 = undefined;
     var count: u8 = 0;
     for (&fuzz.models, 0..) |*run, index| {
         if (run.state != state) continue;
+        if (phase) |wanted| {
+            if (fuzz.phases[owner_index(run.owner)] != wanted) continue;
+        }
         indices[count] = @intCast(index);
         count += 1;
     }
@@ -281,8 +346,11 @@ fn fuzz_dispatch(fuzz: *Fuzz) void {
     const wd = fuzz.wd;
     var idle: [owners.len]u64 = undefined;
     var idle_count: u8 = 0;
-    for (owners) |owner| {
+    for (owners, fuzz.phases) |owner, phase| {
         if (!wd.idle(owner)) continue;
+        // Its connection closed: not ready, given nothing. One reaped
+        // and not yet closed is still ready.
+        if (phase == .closed) continue;
         idle[idle_count] = owner;
         idle_count += 1;
     }
@@ -309,6 +377,7 @@ fn fuzz_dispatch(fuzz: *Fuzz) void {
         fuzz.tick,
         timeout_ticks,
     );
+    if (fuzz.phases[owner_index(owner)] == .reaped) fuzz.counters.sent_after_reap += 1;
     fuzz.models[slot] = .{
         .state = .in_flight,
         .owner = owner,
@@ -350,7 +419,7 @@ fn named_random(fuzz: *Fuzz) protocol.WorkerResult {
 /// A run's process answers with a RESULT that is a worker's: it named
 /// nothing, it named one operation, or it threw.
 fn fuzz_answer(fuzz: *Fuzz) void {
-    const slot = pick(fuzz, .in_flight) orelse return;
+    const slot = pick_writer(fuzz, .in_flight, .live) orelse return;
     var payload: [protocol.worker_result_payload_max]u8 = undefined;
     const Kind = enum { none, named, threw };
     const result: protocol.WorkerResult = switch (fuzz.prng.enum_uniform(Kind)) {
@@ -394,7 +463,7 @@ fn fuzz_answer(fuzz: *Fuzz) void {
 /// (`protocol.parse_worker_result` refuses it): an answer came, and
 /// the run has failed.
 fn fuzz_answer_malformed(fuzz: *Fuzz) void {
-    const slot = pick(fuzz, .in_flight) orelse return;
+    const slot = pick_writer(fuzz, .in_flight, .live) orelse return;
     const Buffer = struct {
         var bytes: [constants.frame_max - 9]u8 = undefined;
     };
@@ -472,7 +541,7 @@ fn fuzz_answer_malformed(fuzz: *Fuzz) void {
 /// A run's process writes something that is not an answer to its CALL:
 /// not read as one, not answered, and the run is still out.
 fn fuzz_not_an_answer(fuzz: *Fuzz) void {
-    const slot = pick(fuzz, .in_flight) orelse return;
+    const slot = pick_writer(fuzz, .in_flight, .live) orelse return;
     const wd = fuzz.wd;
     const request_id = fuzz.models[slot].request_id;
     var none: [3]u8 = undefined;
@@ -530,7 +599,7 @@ fn fuzz_not_an_answer(fuzz: *Fuzz) void {
 /// QUERYs that parse, whose SQL is empty or longer than
 /// `protocol.sql_max`: one, or a run of them past the query limit.
 fn fuzz_refused_queries(fuzz: *Fuzz) void {
-    const slot = pick(fuzz, .in_flight) orelse return;
+    const slot = pick_writer(fuzz, .in_flight, .live) orelse return;
     const count: u32 = if (fuzz.prng.range_inclusive(u8, 0, 7) == 0)
         constants.worker_queries_max + 1
     else
@@ -653,7 +722,7 @@ fn fuzz_deadlines(fuzz: *Fuzz) void {
 /// process may still be in the run's function. After its kill is asked
 /// nothing it writes is looked at: its close frees the slot.
 fn fuzz_stopped_answer(fuzz: *Fuzz) void {
-    const slot = pick(fuzz, .stopping) orelse return;
+    const slot = pick_writer(fuzz, .stopping, .live) orelse return;
     const wd = fuzz.wd;
     const request_id = fuzz.models[slot].request_id;
     const Write = enum { empty, result, result_other, query };
@@ -746,34 +815,120 @@ fn fuzz_stops_overdue(fuzz: *Fuzz) void {
 
 /// A worker process's connection closes (it ended, or was killed): the
 /// run out to it ends now, unanswered; a run of its being stopped had
-/// ended already. Either way its slot is given back.
+/// ended already. Its entry is held until the process is reaped: freed
+/// now if it was reaped while the run was out (`owner_reaped`), and
+/// otherwise at the reap. A process reaped before its close was read
+/// may have been sent a run since: the server frees that at the close
+/// (`Processes.sidecar_reaped_closed`, `process_reaped` again).
 fn fuzz_process_closes(fuzz: *Fuzz) void {
     const wd = fuzz.wd;
     const owner = owners[fuzz.prng.index(&owners)];
+    const phase = &fuzz.phases[owner_index(owner)];
+    if (phase.* == .closed) return; // Closed once.
     var expected: ?u8 = null;
     for (&fuzz.models, 0..) |*run, index| {
-        if (run.state == .free or run.owner != owner) continue;
+        if (run.owner != owner) continue;
+        if (run.state != .in_flight and run.state != .stopping) continue;
         assert(expected == null); // I7.
         expected = @intCast(index);
     }
-    const entry = wd.entry_of(owner) orelse {
+    if (wd.entry_of(owner)) |entry| {
+        const slot = wd.entry_index(entry);
+        assert(slot == expected.?);
+        switch (fuzz.models[slot].state) {
+            .free, .gone => unreachable,
+            .in_flight => {
+                run_end(fuzz, slot);
+                fuzz.counters.ends_process += 1;
+            },
+            .stopping => fuzz.counters.stops_closed += 1,
+        }
+        wd.end_lost(entry);
+        if (fuzz.models[slot].reaped) {
+            assert(wd.entries[slot].state == .free);
+            fuzz.models[slot] = .{};
+            assert(phase.* == .reaped);
+        } else {
+            // Held: the process may still run.
+            assert(wd.entries[slot].state == .gone);
+            fuzz.models[slot].state = .gone;
+            fuzz.models[slot].kill_asked = false;
+            assert(!wd.idle(owner));
+            assert(wd.acquire_slot() != slot);
+        }
+    } else {
         assert(expected == null);
-        assert(wd.idle(owner));
-        return;
-    };
-    const slot = wd.entry_index(entry);
-    assert(slot == expected.?);
-    switch (fuzz.models[slot].state) {
-        .free => unreachable,
-        .in_flight => {
-            run_end(fuzz, slot);
-            fuzz.counters.ends_process += 1;
-        },
-        .stopping => fuzz.counters.stops_closed += 1,
     }
-    wd.end_lost(entry);
-    fuzz.models[slot] = .{};
-    assert(wd.idle(owner));
+    switch (phase.*) {
+        .live => phase.* = .closed,
+        .reaped => {
+            // Reaped first: what it was given since is freed now.
+            const held = for (&fuzz.models, 0..) |*run, index| {
+                if (run.state == .gone and run.owner == owner) break @as(?u8, @intCast(index));
+            } else null;
+            wd.process_reaped(owner);
+            if (held) |index| {
+                assert(wd.entries[index].state == .free);
+                fuzz.models[index] = .{};
+            }
+            assert(wd.idle(owner));
+            phase.* = .live;
+        },
+        .closed => unreachable,
+    }
+}
+
+/// A process that closed and is not reaped still runs, and writes its
+/// run's RESULT into the slot held for it: nothing of it is read.
+fn fuzz_gone_writes(fuzz: *Fuzz) void {
+    const slot = pick_writer(fuzz, .gone, .closed) orelse return;
+    var payload: [protocol.worker_result_payload_max]u8 = undefined;
+    const payload_len = protocol.build_worker_result(&payload, named_random(fuzz));
+    write_result(fuzz.wd, slot, fuzz.models[slot].request_id, payload[0..payload_len]);
+}
+
+/// A worker process is reaped by its supervisor: its run's entry held
+/// since its close is freed; one whose run the server has not ended yet
+/// (its close not read) is marked, and stays so across whatever comes
+/// next (polls, its deadline, its stop, its kill asked) until the close
+/// frees it.
+fn fuzz_process_reaped(fuzz: *Fuzz) void {
+    const wd = fuzz.wd;
+    const owner = owners[fuzz.prng.index(&owners)];
+    const phase = &fuzz.phases[owner_index(owner)];
+    if (phase.* == .reaped) return; // Reaped once.
+    const slot: ?u8 = for (&fuzz.models, 0..) |*run, index| {
+        if (run.state != .free and run.owner == owner) break @intCast(index);
+    } else null;
+    wd.process_reaped(owner);
+    if (slot) |index| switch (fuzz.models[index].state) {
+        .free => unreachable,
+        .gone => {
+            assert(phase.* == .closed);
+            assert(wd.entries[index].state == .free);
+            fuzz.models[index] = .{};
+            fuzz.counters.held_reaped += 1;
+        },
+        .in_flight, .stopping => {
+            assert(phase.* == .live);
+            fuzz.models[index].reaped = true;
+            assert(wd.entries[index].owner_reaped);
+            fuzz.counters.reaped_first += 1;
+        },
+    };
+    phase.* = switch (phase.*) {
+        .live => .reaped,
+        .closed => .live,
+        .reaped => unreachable,
+    };
+    if (phase.* == .live) assert(wd.idle(owner));
+}
+
+fn owner_index(owner: u64) usize {
+    for (owners, 0..) |each, index| {
+        if (each == owner) return index;
+    }
+    unreachable;
 }
 
 // =========================================================================
