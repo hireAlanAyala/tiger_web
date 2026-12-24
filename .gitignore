@@ -16,6 +16,10 @@ zig/
 # freshness in CI.
 examples/*/tigerweb/bin/
 examples/*/tigerweb/dev/
+# The copy of a project's handlers and of what they import, with its
+# pages rewritten: what runs (src/annotation_client.zig).
+examples/*/tigerweb/run/
+examples/*/tigerweb/project.generated.js
 # generated/ is committed — scanner outputs are checked for freshness in CI.
 # TB pattern: generate, commit, CI verifies `git diff --exit-code`.
 # kissly.dev as built by `python3 site/build.py`; site.yml builds and

@@ -126,10 +126,11 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 # test — prove the code is correct
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
-./zig/zig build test-client  # the browser engine: its arrival model, then headless Chromium, then headless Firefox
+./zig/zig build test-client  # the browser engine: its arrival model, then headless Chromium, then headless Firefox, then built pages in parse5
 node packages/client/test/browser_test.js --browser=webkit  # the same checks in WebKitGTK (MiniBrowser under a headless sway; not a gate)
 node packages/client/test/deployment_measure.js  # a live page through caddy, and seven tabs: measured, not a gate
 node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
+node packages/client/test/pages_test.js zig-out/bin/tiger-fuzz 12345  # the pages test from a seed (after zig build)
 ./zig/zig build check -Dproject=examples/ecommerce-ts/tigerweb/project.generated.zig  # the server for another project
 ./zig/zig build test         # simulation tests (27 full-stack scenarios + PRNG fuzz, seeded)
 ./zig/zig build fuzz -- state_machine              # random seed
@@ -446,13 +447,13 @@ the stand-in's.
 | `packages/client/src/engine.js` | The engine: signals and `{{ }}` from the build's markers and compiled functions (the table's shape at its top), handlers, `operation.<name>(id, data)` with `Kissly-Request` and `Kissly-Build`, NoReply, live streams (instances, reopening, the back/forward cache), the failure notice's place, and each answer applied in one step as `arrival.js` decides |
 | `packages/client/src/arrival.js` | The arrival rules as one pure function (`arrive`, with `opened` and `closed`): rule 1 (a replaced or closed instance's events ignored), rule 2 (what a stream drew, nothing else touches), rule 3 (an older read's answer ignored, by operation), rule 4, the order within an answer, the check of each top-level element, the sum-skip, another build |
 | `packages/client/src/wire.js` | Server-sent events (bounded by `eventSizeMax`), the `kissly` event's lines, the document's answer script |
-| `packages/client/src/signals_script.js` | Reads a signals script's `sig`s; `scriptKey`, shared with the build |
 | `packages/client/src/vendor/morph.js` | Datastar 1.0.5's morph, copied (licence: `LICENSE.txt` beside it) |
 | `packages/client/bundle.js` | The engine and a project's table as one classic script, deterministic; prints its size raw and gzipped |
 | `packages/client/test/model_test.js` | `arrive` against a model with random interleavings from a seed (`[seed] [runs]`) |
 | `packages/client/test/browser_test.js` | The engine in a headless browser (`--browser=chromium`, the default, `firefox` or `webkit`; no npm), against `test/stand_in/` (the server's answers of sections 3, 5 and 6 in node, its pages and table); fails where the browser asked for is not found. Where the browsers differ in what the design names (`differs`: resends of a request with no reply, the back/forward cache with a stream open), each one's behaviour is checked |
 | `packages/client/test/chromium.js`, `firefox.js`, `webkit.js` | The launchers, one small interface (`js`, `navigate`, `back`, `type`, `preload`, `logs`, `newPage`, `close`): Chromium over the DevTools protocol, Firefox over WebDriver BiDi, WebKitGTK's MiniBrowser over its inspector's socket under a headless sway of its own. Each in a new profile, stopped and removed at `close`. A browser that does not say where it listens within 60 s (`KISSLY_BROWSER_START_MS`) is stopped and started again, 3 times in all; the failure names the binary and gives each attempt's stderr. Chrome is looked for before Chromium |
 | `packages/client/test/deployment_measure.js` | A person's measurement, not a gate: a live page through caddy (defaults, `flush_interval`, `encode gzip`, `response_buffers`, HTTP/2 with its own certificate), the time from the server's write to the engine's apply; seven tabs of one profile on one live page. Findings: `docs/plans/client-travel.md`, "Open" 5 and 6 |
+| `packages/client/test/pages_test.js` | The pages the client's build accepts, read by parse5 (a pinned devDependency, this test's alone): `src/client_page_fuzz.zig` (fuzzer `client_page`) writes pages as bytes, cut into literals among regular expressions, and writes out each the build accepted; the test fills every server value with one that would be an attribute in a tag and fails when an element carries it, when it is a script's text, when the tree holds a marker the build did not write, or when a marker the build wrote is text (`<tiger-fuzz> [seed]`) |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 

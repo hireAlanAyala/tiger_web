@@ -202,8 +202,36 @@ function jsonLine(what: string, value: object): string {
       depth -= 1;
     }
   }
-  return text.replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028")
+  return scriptSafe(text);
+}
+
+/// JSON text as it may stand inside a script element: every `<` as
+/// `\u003c` (so no `</script` ends the element and no `<!--` changes how
+/// the browser reads the rest of it), U+2028 and U+2029 escaped (line
+/// terminators to an older JavaScript), and DEL (no control byte reaches
+/// the server). Each is in a string, the one place JSON holds them, and
+/// the escape reads back as the character. The one escaping of the
+/// SDK's JSON for a page: `value` and the items' JSON.
+function scriptSafe(json: string): string {
+  return json.replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029").replace(/\x7f/g, "\\u007f");
+}
+
+/// The encoder for a script: a server value as the first value of a
+/// signal, `sig body = ${value(note.body)};` (client-light-state.md).
+/// A signal is a boolean, a finite number or a string; its first value is
+/// written as JSON on one line, safe inside the signals script, as the
+/// engine reads it (`JSON.parse`). Anything else throws: `null`, an
+/// object or an array is no signal's value.
+export function value(given: boolean | number | string): string {
+  const valid = typeof given === "boolean" || typeof given === "string" ||
+    (typeof given === "number" && Number.isFinite(given));
+  if (!valid) {
+    throw new Error(
+      `value(${describe(given)}): a signal's first value is a boolean, a finite number or a ` +
+      `string`);
+  }
+  return scriptSafe(JSON.stringify(given));
 }
 
 function describe(value: unknown): string {

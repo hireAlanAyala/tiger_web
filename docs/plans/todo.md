@@ -635,6 +635,118 @@ signals it").
 
 ---
 
+## The client's build: found by its second review (2026-12-23)
+
+Fixed in that round: `src/client_build_review_test.zig`. Left:
+
+- **What the import closure leaves** (`src/client_closure.zig`; the
+  build now reads every file the handlers import by a relative path,
+  in or out of the handlers' directory, and the copy that runs holds
+  those files and no other code):
+  - `tiger-web dev` watches the handlers' directory only: a change to
+    a helper outside it (`lib/layout.ts`) is built at the next change
+    inside it. Wanted: the watcher given the closure's directories.
+  - A file that is not code and is outside the handlers' directory is
+    not in the copy: a helper in `lib/` that reads `lib/mail.txt` by a
+    path relative to itself does not find it. Such a file belongs in
+    the handlers' directory, which is copied whole apart from code the
+    build did not read.
+  - A `tsconfig.json` that extends a package's (`@tsconfig/node22`) is
+    not followed into the package: its `paths` would name the
+    package's files. A link in the project that leads to code outside
+    it is followed as the file system follows it.
+  - `.tsx` and `.jsx` are refused by name (`client_import_no_grammar`):
+    the grammar exists and is not linked, and markup in JSX is not
+    what the build reads.
+- **The URL a hole writes is the developer's to check.** The guide for
+  the client (step 6) must say that a hole in `href`, `src` or `action`
+  takes any URL scheme through `esc`; whether `esc`'s URL places should
+  refuse a `javascript:` scheme is an open question for the owner.
+- **The pages test's parser is parse5, not a browser, and CFO does
+  not run it.** `client_page_fuzz.zig` writes pages as bytes and
+  `packages/client/test/pages_test.js` has parse5 read every page the
+  build accepted (`zig build test-client`, one random seed a run: no
+  visitor's attribute on an element, no marker the build did not
+  write, none it wrote read as text). parse5 implements the standard's
+  tree builder; a browser that differs from the standard is not seen.
+  CFO runs the fuzzer without the test (it has no node), so only the
+  gates' and CI's seeds are read by parse5. Wanted: the test in CFO's
+  loop, and a slower run in Chromium.
+- **A tag the browser drops takes its handler or binding with it,
+  silently.** A start tag the tree builder ignores where it stands (a
+  `<caption>`, `<tr>` or `<td>` outside a table, a `<head>`, `<body>`
+  or `<frameset>` in the body) is not in the page, and neither is the
+  `on<event>` or bound attribute written on it: nothing runs and
+  nothing is reported. The pages test counts
+  these (about one accepted page in a hundred of its pages) and does
+  not fail on them: nothing of a visitor's takes the marker's place.
+  The build cannot know: it reads one literal, and whether a `<tr>` is
+  in a table is said by another. Wanted, to be decided: in development
+  the engine told how many markers the page was sent with (a count the
+  render would have to carry), or the build refusing a handler on a
+  table part whose table is not in the same literal (which refuses rows
+  written in a function of their own, the common way to write them).
+- **The markers are not authenticated.** Markup that reaches a page
+  with `data-k-` attributes or `<!--k:N-->` comments kept (a
+  sanitiser that keeps `data-` attributes, text written without the
+  encoder) fires the page's own compiled handlers and texts, never
+  other code. Said in `client-light-state.md`, "Left to the developer";
+  the guide for the client must say it when it is written. Wanted, to
+  be costed: a per-build or per-answer token in the markers.
+- **The scanner still reads TypeScript by hand, in two places.** The
+  client's build reads a handler file from tree-sitter's tree
+  (`client_literals.zig`): what is a string, a template, a hole, a
+  regular expression or a comment is the grammar's word. The scanner's
+  checks of a handler's body do not. `annotation_body_checks.zig`
+  (`CodeTokenIterator`, `skip_string_literal`, `function_body`) and,
+  over it, `annotation_sql.zig` (`CallIterator`, `call_open`,
+  `argument_read`, `literal_read`, `space_skip`) walk the bytes of a
+  body, for Zig and TypeScript alike, telling code from strings and
+  comments themselves (`annotation_handle_checks.zig` has a third such
+  reader, with its own guess at where a regular expression begins).
+  The first two know no regular expression: one that holds
+  a quote, a backtick or `//` (`/"/.test(v)`) is read as the start of
+  a string or a comment, and the code after it on that line, or to the
+  next such character, is not seen. Their headers say so and say each
+  check errs towards refusing; that is argued per check, not built in.
+  What they decide: which calls run SQL and with what literal
+  (`calls_check`, the read and write sets), a worker's outcomes and
+  uses, `async`, the nondeterminism globals, what a sidecar's
+  `prefetch` declares. The two readers agree on a literal's value
+  (both decode with `part_decode`) and can disagree on where one is:
+  `client_literals.zig` marks a literal as SQL (`Literal.sql`) from the
+  tree's `db.query(...)` call, the scanner checks the SQL it found by
+  bytes. Wanted: for a sidecar file the scanner takes the function
+  bodies, the calls and their argument literals from the same tree
+  (the tree is already parsed once a build, per file), and the byte
+  reader stays for Zig handlers only, where `std.zig.Ast` is the
+  primitive. Not small: every body check and its tests name byte
+  offsets of tokens.
+- **tree-sitter-typescript reads `f<T>`x`` as two comparisons**, not as
+  a tag function given a type: such a template is read as an untagged
+  one (checked as markup and rewritten, where a tagged one is left
+  alone). No project file writes it today.
+
+- **Markers, left by the third round** (2026-12-23):
+  - A handler in a `<template>`'s content is not refused by the build
+    (a `{{ }}` there is): the engine listens to nothing in a template,
+    and development reports the marker as missing when the template
+    arrives in an answer.
+  - An attribute written plainly in one hole of a tag and bound in
+    another (`<p ${a ? ` title="x"` : ``} ${b ? ` title="{{n}}"` :
+    ``}>`) is not seen as twice: the browser keeps the plain one and
+    the engine then writes the bound value over it.
+  - The page a navigation loads is not counted for missing markers
+    (the engine has its tree, never its text); answers are.
+  - A signal's literal first value is still JSON only
+    (`client_sig_not_json`). The engine no longer reads it (the build
+    copies it into the table), so `'x'`, `.5` or `0x10` could be let
+    through as JavaScript; left as it was because the same value in a
+    template literal has a second layer of escapes the build would
+    have to decode exactly.
+  - A `sig` after the script's code is still refused
+    (`client_sig_not_first`), though no reader needs the order now.
+
 ## Review of the month's decisions (2026-12-11)
 
 Two reviews of everything decided from 2026-12-04 to 2026-12-10: the

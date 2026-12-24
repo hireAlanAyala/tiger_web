@@ -24,7 +24,7 @@ function grid(n) {
 
 export function renderBig() {
   return `<!DOCTYPE html><html><head>${engineElement}<meta charset="utf-8"><title>Big</title></head><body>
-<script type="kissly">sig tick = 0;</script>
+<script type=application/json data-k-s=2>[]</script>
 ${grid(0)}
 </body></html>`
 }
@@ -35,7 +35,7 @@ export function renderGrid(ctx) {
 
 export function renderLiveBig(ctx) {
   return [html(`<!DOCTYPE html><html><head>${engineElement}<meta charset="utf-8"><title>Live big</title></head><body>
-<script type="kissly">sig tick = 0;</script>
+<script type=application/json data-k-s=2>[]</script>
 <input id="typed" value="">
 ${grid(ctx.prefetched.big.version)}
 </body></html>`)]

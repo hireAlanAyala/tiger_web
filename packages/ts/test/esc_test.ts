@@ -1,7 +1,9 @@
-// `esc`, the SDK's HTML escape: the same five characters as the
+// `esc`, the SDK's encoder for markup: the five characters of the
 // framework's `html.escaped` (src/framework/html.zig), so a value is
 // safe in an element's text and in an attribute's value in either
-// quote.
+// quote, and `{` and `}`, so a visitor's `{{x}}` is their text with the
+// engine and without it (client-light-state.md, "Each language's SDK
+// gives two encoders").
 //
 // Run: npx tsx packages/ts/test/esc_test.ts
 
@@ -29,6 +31,10 @@ assertEq(esc(">"), "&gt;", ">");
 assertEq(esc("\""), "&quot;", "\"");
 assertEq(esc("'"), "&#39;", "'");
 assertEq(esc("`=/é"), "`=/é", "other characters are kept");
+assertEq(esc("{"), "&#123;", "{");
+assertEq(esc("}"), "&#125;", "}");
+assertEq(esc("{{x}}"), "&#123;&#123;x&#125;&#125;", "a visitor's {{ }} is text");
+assertEq(esc("{&}"), "&#123;&amp;&#125;", "the brace's entity is not escaped again");
 // Escaped once: an entity in the text is text.
 assertEq(esc("&amp;"), "&amp;amp;", "not escaped twice, not unescaped");
 

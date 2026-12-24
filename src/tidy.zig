@@ -2062,9 +2062,14 @@ fn check_ts_imports(file: SourceFile, errors: *Errors) !void {
         // Skip native-addon and asset imports — these are build outputs,
         // not tracked source. Source-import discipline lives in a
         // different layer.
+        // So is the copy of a project's handlers that runs
+        // (`tigerweb/run/`, `annotation_client.zig`): every build
+        // writes it, a project's generated module imports its handlers
+        // from it, and it is not committed.
         if (std.mem.endsWith(u8, resolved, ".node") or
             std.mem.endsWith(u8, resolved, ".json") or
-            std.mem.endsWith(u8, resolved, ".wasm"))
+            std.mem.endsWith(u8, resolved, ".wasm") or
+            std.mem.indexOf(u8, resolved, "/tigerweb/run/") != null)
         {
             rest = after_quote[close + 1 ..];
             continue;

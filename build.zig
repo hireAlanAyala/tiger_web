@@ -500,7 +500,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = steps.test_adapter,
         .native_addon = native_addon_step,
     });
-    build_client_tests(b, .{ .test_client = steps.test_client });
+    build_client_tests(b, .{ .install = steps.install, .test_client = steps.test_client });
 
     // --- CI orchestration (must run after scripts_exe is built) ---
     build_ci(b, .{ .ci = steps.ci }, .{
@@ -788,6 +788,9 @@ fn build_fuzz(
     fuzz_exe.root_module.addOptions("build_options", options.build_options);
     fuzz_exe.root_module.addOptions("fuzz_options", fuzz_options_for(b, false));
     link_sqlite(fuzz_exe);
+    // The client's build (`client_markup` fuzzer) reads JavaScript with
+    // tree-sitter.
+    tree_sitter_link(b, fuzz_exe);
     steps.install.dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
 
     const fuzz_sidecar_exe = b.addExecutable(.{
@@ -954,6 +957,8 @@ fn build_cli(
     // For shm_unlink: the CLI removes the shared memory of a server
     // it stopped.
     cli_exe.linkLibC();
+    // `tiger-web build` reads the page's JavaScript (`client_js.zig`).
+    tree_sitter_link(b, cli_exe);
 
     cli_exe.step.dependOn(options.native_addon_step);
     steps.install.dependOn(&b.addInstallArtifact(cli_exe, .{
@@ -1041,6 +1046,7 @@ fn build_scanner(
         .optimize = options.optimize,
     });
     exe.root_module.addImport("stdx", options.stdx_module);
+    tree_sitter_link(b, exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const cmd = b.addRunArtifact(exe);
@@ -1075,6 +1081,58 @@ fn build_build_errors(
     cmd.setCwd(b.path("."));
     cmd.has_side_effects = true;
     steps.build_errors.dependOn(&cmd.step);
+}
+
+/// tree-sitter's runtime and its JavaScript and TypeScript grammars,
+/// compiled into `compile` from the packages `build.zig.zon` pins by
+/// hash: the build reads the page's JavaScript with the first
+/// (`src/tree_sitter.zig`, `src/client_js.zig`) and a handler file's
+/// literals with the second (`src/client_literals.zig`). Zig's
+/// package manager fetches each once into its global cache and checks
+/// it against the hash; a build with
+/// neither the packages in the cache nor a network stops there, naming
+/// the URL. Only the CLI and the scan tool (and their tests) link it: a
+/// project's server, built on a user's machine from the archive the CLI
+/// carries, has no use for it and never fetches it.
+///
+/// The runtime is the C library as the tree-sitter project publishes it
+/// for Rust (crates.io's `tree-sitter`, the same `lib/` as its
+/// repository): its repository's archive carries a `build.zig` that Zig
+/// 0.14.1 does not compile, and a package's `build.zig` is compiled
+/// when it is used; the crate has none. Its one amalgamated file
+/// (`src/lib.c`) is compiled with the macros the project's own build
+/// gives it. The JavaScript grammar is its release archive: the
+/// generated parser and the hand-written scanner. The TypeScript
+/// grammar is its crate (its release archive is one Zig 0.14.1 does not
+/// unpack): of its two parsers the one for `.ts` files is compiled,
+/// since no `.tsx` file is a handler file. Wasm support stays off.
+fn tree_sitter_link(b: *std.Build, compile: *std.Build.Step.Compile) void {
+    const runtime = b.dependency("tree_sitter", .{});
+    const javascript = b.dependency("tree_sitter_javascript", .{});
+    compile.addCSourceFile(.{
+        .file = runtime.path("src/lib.c"),
+        .flags = &.{
+            "-std=c11",
+            "-D_POSIX_C_SOURCE=200112L",
+            "-D_DEFAULT_SOURCE",
+            "-D_DARWIN_C_SOURCE",
+        },
+    });
+    compile.addIncludePath(runtime.path("include"));
+    compile.addIncludePath(runtime.path("src"));
+    compile.addCSourceFiles(.{
+        .root = javascript.path("src"),
+        .files = &.{ "parser.c", "scanner.c" },
+        .flags = &.{"-std=c11"},
+    });
+    compile.addIncludePath(javascript.path("src"));
+    const typescript = b.dependency("tree_sitter_typescript", .{});
+    compile.addCSourceFiles(.{
+        .root = typescript.path("typescript/src"),
+        .files = &.{ "parser.c", "scanner.c" },
+        .flags = &.{"-std=c11"},
+    });
+    compile.linkLibC();
 }
 
 /// The guide's reference pages, written from the code (`main` of
@@ -1144,6 +1202,19 @@ fn build_unit_tests(
     add_module_tests(b, steps.unit_test, options, .pure, &.{
         "src/framework/message_pool.zig",
         "src/framework/multiversion.zig",
+        "src/build_diagnostic.zig",
+        "src/build_diagnostic_examples.zig",
+        "src/client_html.zig",
+        "src/reference.zig",
+        "src/docs_check.zig",
+        "src/framework/limits.zig",
+    });
+
+    // The build's reading of the page's JavaScript and of a handler
+    // file's literals: tree-sitter, in C.
+    // The scan runs the client's checks (`annotation_client.zig`), so
+    // every file that reaches the scanner links it.
+    add_module_tests(b, steps.unit_test, options, .tree_sitter, &.{
         "src/annotation_scanner.zig",
         "src/annotation_scanner_test.zig",
         "src/annotation_scanner_worker_test.zig",
@@ -1153,11 +1224,17 @@ fn build_unit_tests(
         "src/annotation_sql.zig",
         "src/annotation_binding.zig",
         "src/annotation_binding_test.zig",
-        "src/build_diagnostic.zig",
-        "src/build_diagnostic_examples.zig",
-        "src/reference.zig",
-        "src/docs_check.zig",
-        "src/framework/limits.zig",
+        "src/annotation_client.zig",
+        "src/tree_sitter.zig",
+        "src/client_literals.zig",
+        "src/client_closure.zig",
+        "src/client_markup.zig",
+        "src/client_js.zig",
+        "src/client_build.zig",
+        "src/client_build_test.zig",
+        "src/client_build_audit_test.zig",
+        "src/client_build_cases_test.zig",
+        "src/client_build_review_test.zig",
     });
 
     // Framework modules — no sqlite, no libc.
@@ -1210,7 +1287,7 @@ fn add_module_tests(
     b: *std.Build,
     unit_test_step: *std.Build.Step,
     options: anytype,
-    linkage: enum { pure, libc, sqlite },
+    linkage: enum { pure, libc, sqlite, tree_sitter },
     modules: []const []const u8,
 ) void {
     for (modules) |mod| {
@@ -1225,6 +1302,7 @@ fn add_module_tests(
             .pure => {},
             .libc => t.linkLibC(),
             .sqlite => link_sqlite(t),
+            .tree_sitter => tree_sitter_link(b, t),
         }
         const run = b.addRunArtifact(t);
         run.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
@@ -1319,6 +1397,7 @@ fn build_unit_test_binary(
     unit_test_binary.root_module.addOptions("test_options", test_options);
     link_sqlite(unit_test_binary);
     unit_test_binary.linkLibC();
+    tree_sitter_link(b, unit_test_binary);
     steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
 
     const run_unit_test_binary = b.addRunArtifact(unit_test_binary);
@@ -1436,6 +1515,7 @@ fn build_adapter_tests(
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",
         "packages/ts/test/fingerprint_test.ts",
+        "packages/ts/test/import_resolution_test.ts",
         "packages/ts/test/binding_test.ts",
     }) |test_file| {
         const cmd = b.addSystemCommand(&.{ "npx", "--no", "--", "tsx", test_file });
@@ -1468,8 +1548,16 @@ fn build_adapter_tests(
 /// the same checks in a headless Firefox. One after the other: two
 /// browsers at once are slower than a check's wait. A browser that is
 /// not found is a failure, never a skip (docs/plans/client-travel.md,
-/// step 3). Plain node: no test imports a package.
-fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Step }) void {
+/// step 3). Plain node: the model and the browser tests import no package.
+///
+/// Then the pages the client's build accepts, read by parse5
+/// (packages/client/test/pages_test.js): the `client_page` fuzzer of
+/// the installed `tiger-fuzz` writes them, from a seed the test prints.
+/// parse5 is that test's alone, from the root's node_modules (`npm ci`).
+fn build_client_tests(
+    b: *std.Build,
+    steps: struct { install: *std.Build.Step, test_client: *std.Build.Step },
+) void {
     const model = b.addSystemCommand(&.{ "node", "packages/client/test/model_test.js" });
     model.setName("client model");
     model.has_side_effects = true;
@@ -1502,6 +1590,19 @@ fn build_client_tests(b: *std.Build, steps: struct { test_client: *std.Build.Ste
     firefox.has_side_effects = true;
     firefox.step.dependOn(&chromium.step);
     steps.test_client.dependOn(&firefox.step);
+    // The fuzz binaries are the reference project's (`build_fuzz`).
+    if (!project_is_reference(b)) return;
+
+    const pages = b.addSystemCommand(&.{
+        "node",
+        "packages/client/test/pages_test.js",
+        b.getInstallPath(.bin, "tiger-fuzz"),
+    });
+    pages.setName("client pages");
+    pages.has_side_effects = true;
+    pages.step.dependOn(steps.install);
+    pages.step.dependOn(&firefox.step);
+    steps.test_client.dependOn(&pages.step);
 }
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
@@ -1697,7 +1798,8 @@ fn build_ci(
         // own server, run it with the real sidecar.
         build_ci_step(b, step_ci, &.{"test-project"});
         // The browser engine, in the Chrome and the Firefox GitHub's
-        // Ubuntu runner has.
+        // Ubuntu runner has, and the pages the client's build accepts,
+        // read by parse5.
         build_ci_step(b, step_ci, &.{"test-client"});
     }
 }

@@ -78,6 +78,8 @@ const Fuzzers = if (sidecar) .{
     .failure_record = @import("failure_record_fuzz.zig"),
     .call_text = @import("call_text_fuzz.zig"),
     .json_validate = @import("json_validate_fuzz.zig"),
+    .client_markup = @import("client_markup_fuzz.zig"),
+    .client_page = @import("client_page_fuzz.zig"),
     .json_check = @import("json_check_fuzz.zig"),
     .prefetch_params = @import("prefetch_params_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself
@@ -101,6 +103,8 @@ const smoke_events_max = .{
     .failure_record = 200, // 1.4 s: each run writes, damages and reads a file.
     .call_text = 2_000,
     .json_validate = 10_000,
+    .client_markup = 500,
+    .client_page = 1_000, // The least at which its coverage asserts hold.
     .json_check = 10_000,
     .prefetch_params = 10_000,
     .sidecar_answer = 5_000,

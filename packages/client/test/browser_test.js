@@ -7,7 +7,7 @@
 //
 //   node packages/client/test/browser_test.js [--browser=chromium|firefox|webkit] [sections]
 //
-// sections: a comma-separated subset of A to K; all when none is given.
+// sections: a comma-separated subset of A to L; all when none is given.
 //   A  a live operation whose render is a whole document
 //   B  rule 2: what a stream draws, nothing else touches
 //   C  rule 3: calls of one read operation answered out of order
@@ -27,6 +27,10 @@
 //   Q  small things: a form whose handler an answer took away, a binding
 //      that assigns, items no SDK writes, a script an answer removes, an
 //      answer whose items meet
+//   R  handlers: plain and awaiting, the window's events on <body>, an
+//      image's load and error before the first fill
+//   S  a `{{ }}` where a browser keeps no text
+//   T  a marker is the build's only where the build wrote it
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -185,6 +189,9 @@ try {
   if (runs('O')) await sectionO()
   if (runs('P')) await sectionP()
   if (runs('Q')) await sectionQ()
+  if (runs('R')) await sectionR()
+  if (runs('S')) await sectionS()
+  if (runs('T')) await sectionT()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -374,6 +381,25 @@ async function sectionD() {
   check('the event applied: adjacent items each replaced their element; the textarea follows the copied swap', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-2', x2: '2-2', x3: 't2', x4: 'a2\nb\nc' })
   check('the event\'s js values arrive exact', await js(`[window.__edge[2] === ${JSON.stringify(hostile)}, window.__edge[3] === 'raw\\u2028and\\u2029']`), [true, true])
   check('the empty item has no element and is not reported', (await reports()).filter((r) => r.includes('skip')).length, 0)
+  // An answer is applied whole or not at all: its signals scripts are
+  // checked against the page's before any of its markup is in place.
+  await open('/items?shape=fragments&n=1')
+  const whole = async (shape) => {
+    const before = await decisions()
+    const m = await start(`kissly.operation.get_items(null, { shape: '${shape}', n: '7' })`)
+    const settled = await settle(m)
+    const decision = await nextDecision(before)
+    return [settled, decision.apply, decision.reason, await text('#a span'), await text('#c'), await js(`kissly.debug.value('d')`), await js(`document.querySelectorAll('script[data-k-s]').length`)]
+  }
+  const stays = (reason) => ['resolved', false, 'refused whole: ' + reason, 'A1', 'C1', 'after1', 1]
+  check('an answer that brings a signals script the page has: refused whole, nothing of it applied', await whole('script-twice'), stays('the signals script 1 is on this page twice'))
+  check('... a second declaration of a live signal\'s name', await whole('name-twice'), stays('the signal "d" is declared twice on this page'))
+  check('... a signals script the build never wrote', await whole('unknown'), stays('a signals script the build never wrote: data-k-s="99"'))
+  check('... a list of first values that is not as long as the table says', await whole('count'), stays('the signals script 5 takes 2 first values from the server'))
+  check('... a list that is not JSON (nothing but JSON.parse reads it)', await whole('not-json'), stays('the first values of the signals script 5 are not JSON'))
+  check('... a first value that is not a boolean, a number or a string', await whole('not-a-value'), stays('the first value of "body" is not a boolean, a finite number or a string'))
+  check('an answer whose later item replaces what its earlier item brought has the script once: applied', (await whole('replaced-in-answer')).slice(1), [true, 'applied', 'A1', '["n2","y"]inner7', 'replaced7', 2])
+  check('... and its signals have the values of the item that stayed', await js(`[kissly.debug.value('noteId'), kissly.debug.value('body')]`), ['n2', 'y'])
 }
 
 async function sectionE() {
@@ -706,6 +732,76 @@ async function sectionK() {
   check('the server received the body the signal held', ctl.db.notes, ['first draft'])
 }
 
+async function sectionR() {
+  section = 'R'
+  control.reset()
+  await open('/events')
+  const seen = async () => (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
+  await until(`document.getElementById('seen').textContent.includes('load:')`, 'the window\'s load')
+  check('an image\'s load and another\'s error from before the first fill ran their handlers after it, and <body>\'s load ran for the window\'s, `this` the window',
+    await seen(), ['img-error:bad', 'img-load:ok', 'load:true'])
+  await js(`window.dispatchEvent(new Event('resize'))`)
+  await js(`location.hash = 'here'`)
+  await until(`document.getElementById('seen').textContent.includes('hashchange:')`, 'the hash change')
+  check('<body>\'s resize and hashchange are the window\'s', (await seen()).filter((x) => /^(resize|hashchange)/.test(x)), ['hashchange:true', 'resize:true'])
+  const windows = await js('kissly.debug.windowEvents()')
+  const named = ['afterprint', 'beforeprint', 'beforeunload', 'blur', 'error', 'focus', 'hashchange', 'languagechange', 'load', 'message', 'offline', 'online', 'pagehide', 'pageshow', 'popstate', 'resize', 'scroll', 'storage', 'unhandledrejection', 'unload']
+  check('which events of <body> are the window\'s is asked of the browser: every one HTML names that this browser has, and no event of an element', [named.filter((x) => !windows.includes(x)), ['click', 'input', 'keydown', 'submit', 'change'].filter((x) => windows.includes(x))], [[], []])
+  check('asking left no handler on the window', await js(`(() => { const set = []; for (const name in window) if (name.startsWith('on') && window[name] !== null) set.push(name); return set })()`), [])
+  check('the body element itself listens for none of them', await js(`(() => { const before = document.getElementById('seen').textContent; document.body.dispatchEvent(new Event('resize')); return document.getElementById('seen').textContent === before })()`), true)
+  const errors0 = await js(`${record}.errors.length`)
+  await js(`document.getElementById('plain').click()`)
+  check('a plain handler that throws is reported once, what it did before stays', [await js(`${record}.errors.slice(${errors0})`), (await seen()).includes('plain')], [['plain threw'], true])
+  await js(`document.getElementById('later').click()`)
+  await until(`${record}.errors.length > ${errors0 + 1}`, 'the awaiting handler\'s failure')
+  check('a handler that awaits and then throws is reported the same way', [await js(`${record}.errors.slice(${errors0 + 1})`), (await seen()).includes('later')], [['later threw'], true])
+  const location0 = await js('location.href')
+  await js(`document.getElementById('stay').click()`)
+  await sleep(100)
+  check('a plain handler\'s `return false` stops the link', [await js('location.href'), (await seen()).includes('stay')], [location0, true])
+  // The two failures above are the test's own.
+  for (let i = logs.length - 1; i >= 0; i--) if (/a handler threw/.test(logs[i])) logs.splice(i, 1)
+}
+
+async function sectionS() {
+  section = 'S'
+  control.reset()
+  await open('/table')
+  const kept = await js(`({ tbody: document.querySelector('#rows tbody').firstChild.nodeType, before: document.getElementById('rows').previousSibling.data.trim() })`)
+  check('the parser moved the text of a {{ }} written straight in a table\'s body out of the table, and left its markers', kept, { tbody: 8, before: 'first' })
+  const told = (await reports()).filter((r) => r.startsWith('a {{ }} where a browser keeps no text'))
+  check('in development the engine says so, naming the {{ }} and the element, for the table\'s body and the select; not for a cell, an option or a paragraph',
+    told.map((r) => r.slice(r.lastIndexOf(': ') + 2)).sort(), ['{{ }} 20 in <select>', '{{ }} 20 in <tbody>'])
+}
+
+async function sectionT() {
+  section = 'T'
+  control.reset()
+  await open('/markers')
+  await until(`document.getElementById('seen').textContent.includes('img-error:own')`, 'the image\'s own handler')
+  await sleep(200)
+  await js(`document.getElementById('other-element').click()`)
+  const seen = (await text('#seen')).trim().split(' ').filter((x) => x !== '').sort()
+  check('a handler runs for a marker on the element and event the build wrote it for, and for no other: not another handler\'s marker on an image that fails, not the image\'s handler for another event, not a link\'s handler on a button',
+    seen, ['img-error:own'])
+  check('a bound attribute\'s marker on another element binds nothing; a text marker naming an attribute\'s part is left as written; two markers for one attribute bind neither',
+    await js(`({ own: document.getElementById('own-attribute').title, other: document.getElementById('other-attribute').title, text: document.getElementById('part-as-text').textContent, href: document.getElementById('twice-two').getAttribute('href') })`),
+    { own: 'seen: img-error:own ', other: 'as written', text: 'as written', href: '/as-written' })
+  const told = (await reports()).map((r) => r.slice(0, r.indexOf(': ')))
+  check('in development each is said',
+    ['a handler\'s marker on another element or event than the build wrote it for (nothing runs)', 'a bound attribute\'s marker on another element than the build wrote it for (nothing bound)', 'a {{ }}\'s marker where the build did not write it (left as the server wrote it)', 'two markers bind one attribute of an element (neither bound)'].filter((kind) => !told.includes(kind)), [])
+  const before = (await reports()).length
+  const n = await start(`kissly.operation.get_markers(null, { part: '1' })`)
+  await settle(n)
+  const missing = (await reports()).slice(before).filter((r) => r.startsWith('a marker the server sent is not in the page'))
+  check('in development a marker the server sent and the browser dropped (a <caption> outside a table, the content of a <template>) is reported, naming its piece; one that arrived is not',
+    missing.map((r) => r.slice(r.lastIndexOf(': ') + 2)).sort(),
+    ['the bound attribute 11', 'the handler onclick 25 (pages/form.js:50:20)', 'the {{ }} 20 (pages/form.js:53:14)'])
+  await js(`document.getElementById('part-ok').click()`)
+  check('the marker that arrived runs its handler', (await text('#seen')).includes('plain'), true)
+  for (let i = logs.length - 1; i >= 0; i--) if (/a handler threw/.test(logs[i])) logs.splice(i, 1)
+}
+
 async function openPast(url) {
   if (current !== null) await harvest(current)
   current = section + ' ' + url
@@ -772,7 +868,7 @@ async function sectionL() {
   check('the engine\'s sources read no property a form or a document has, but through src/dom.js or from an object of the engine\'s own (shadow_lint.js)', found, [])
   const others = fs.readdirSync(source).filter((file) => file.endsWith('.js') && !['engine.js', 'dom.js'].includes(file))
   check('... and its other modules name no part of the DOM at all', others.map((file) => [file, pure(fs.readFileSync(path.join(source, file), 'utf8'))]),
-    [['arrival.js', null], ['signals_script.js', null], ['wire.js', null]])
+    [['arrival.js', null], ['wire.js', null]])
   check('... and the lint finds one that is planted', shadowed('const a = 1 // x.id\nif (form.id === `${top.name}`) e.parentElement?.closest("x.id")\n', names.form).map((f) => `${f.line} ${f.receiver}.${f.property}`),
     ['2 form.id', '2 top.name', '2 e.parentElement', '2 parentElement.closest'])
 }

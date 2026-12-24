@@ -518,6 +518,9 @@ function routesOf(db) {
     route('get_live_big', 'GET', '/live-big', { live: true, reads: ['big'], prefetch: () => ({ big: db().big }), render: misc.renderLiveBig }),
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
+    route('get_events', 'GET', '/events', { prefetch: () => ({}), render: form.renderEvents }),
+    route('get_table', 'GET', '/table', { prefetch: () => ({}), render: form.renderTable }),
+    route('get_markers', 'GET', '/markers', { prefetch: ({ query }) => ({ part: query.get('part') }), render: form.renderMarkers }),
     // The shop under a policy that lets no string become markup.
     route('get_trusted', 'GET', '/trusted', { prefetch: () => ({ inventory: db().inventory }), render: shop.render, policy: policy + "; require-trusted-types-for 'script'" }),
     route('create_thing', 'POST', '/thing/create/:id', { handle: ({ id }) => { db().things.push(id); return { made: id } }, render: edge.renderMade }),

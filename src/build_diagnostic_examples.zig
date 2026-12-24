@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const diagnostic = @import("build_diagnostic.zig");
 const Kind = diagnostic.Kind;
 const Span = diagnostic.Span;
+const client = @import("build_diagnostic_examples_client.zig");
 
 /// A file the example is in. Each place is named by its text: the first
 /// time `at` appears, after the first `after` when one is given.
@@ -79,6 +80,10 @@ const example_groups = .{
     example_sdk_b,
     example_code_a,
     example_code_b,
+    client.example_place,
+    client.example_piece,
+    client.example_script,
+    client.example_code,
 };
 
 fn example_annotation_a(kind: Kind) ?Example {
@@ -968,7 +973,7 @@ fn example_code_b(kind: Kind) ?Example {
 // Rendering
 // =====================================================================
 
-fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
+pub fn span_find(source: []const u8, at: []const u8, after: []const u8) Span {
     assert(at.len > 0);
     const from = if (after.len == 0)
         0
@@ -1059,6 +1064,27 @@ const guide_head =
     \\The last line says how many errors there are, in how many files. The
     \\build shows the first 64 and counts the rest. Every kind is an error:
     \\the build has no warnings.
+    \\
+    \\## The browser's JavaScript: what the build catches and what it does not
+    \\
+    \\All of a project's client code (signals scripts, handlers, `{{ }}` and
+    \\the code of `js`) is compiled into one JavaScript module. A browser
+    \\refuses a module with an error of syntax in it as a whole: then no code
+    \\of any page runs. So every build gives the whole module to node's
+    \\parser, which is a browser's, and what it refuses is a build error at
+    \\the handler, the `{{ }}`, the signals script or the `js` it is in, in
+    \\the parser's own words (`client_code_refused_by_browser`): a name
+    \\declared twice in one scope, `await` outside an async function, `yield`
+    \\outside a generator, a regular expression that does not compile, what
+    \\strict mode refuses (`delete` of a bare name, an octal literal, a
+    \\reserved name as a variable).
+    \\
+    \\The build does not catch what fails while the code runs: a name that
+    \\is not defined, a call of what is not a function, a property of `null`
+    \\or `undefined`, an error thrown, a loop that does not end. Those fail
+    \\in the browser one handler or `{{ }}` at a time, and the console shows
+    \\them; a handler is an async function, so its error is an unhandled
+    \\rejection.
     \\
     \\Each section below is one kind, with an example as the build prints it.
     \\

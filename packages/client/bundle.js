@@ -22,7 +22,6 @@ const source = path.join(import.meta.dirname, 'src')
 const modules = [
   { name: './dom.js', file: path.join(source, 'dom.js') },
   { name: './vendor/morph.js', file: path.join(source, 'vendor', 'morph.js') },
-  { name: './signals_script.js', file: path.join(source, 'signals_script.js') },
   { name: './wire.js', file: path.join(source, 'wire.js') },
   { name: './arrival.js', file: path.join(source, 'arrival.js') },
   { name: './project.generated.js', file: null },

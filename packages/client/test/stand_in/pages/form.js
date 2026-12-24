@@ -3,7 +3,7 @@
 // textarea that mirrors a signal, a true-or-false attribute and an
 // attribute of text and an expression; the write's render answers with
 // signals alone.
-import { signals } from '../../../../ts/src/items.ts'
+import { html, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
 export function render() {
@@ -12,23 +12,12 @@ export function render() {
 <head>${engineElement}<meta charset="utf-8"><title>Note</title></head>
 <body>
 <div id="note">
-  <script type="kissly">
-    sig noteId = "n1";
-    sig body = "first";
-    sig message = "";
-    sig sending = false;
-    function left() { return 20 - body.length; }
-    async function save() {
-      sending = true;
-      try { await operation.save_note(null, { body }); }
-      finally { sending = false; }
-    }
-  </script>
+  <script type=application/json data-k-s=5>["n1","first"]</script>
   <form id="note-form" data-k-h-submit="10">
-    <textarea id="body" data-k-h-input="11" data-k-a-10>first</textarea>
+    <textarea id="body" data-k-h-input="11" data-k-a-10=1 >first</textarea>
     <span id="left"><!--k:10-->15<!--/k--></span>
-    <button id="save" data-k-a-11>Save</button>
-    <a id="view" data-k-a-12 href="/n/n1/view">View</a>
+    <button id="save" data-k-a-11=1 >Save</button>
+    <a id="view" data-k-a-12=1 href="/n/n1/view">View</a>
   </form>
   <p id="note-message" role="status"><!--k:11--><!--/k--></p>
 </div>
@@ -38,4 +27,73 @@ export function render() {
 
 export function renderSave(ctx) {
   return [signals({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })]
+}
+
+// Handlers as the build compiles them: plain ones and one that awaits,
+// the window's events named on <body>, and an image that loads and one
+// that fails before the first fill.
+export function renderEvents() {
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Events</title></head>
+<body data-k-h-load="21" data-k-h-resize="20" data-k-h-hashchange="22">
+<script type=application/json data-k-s=4>[]</script>
+<img id="ok" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" data-k-h-load="23">
+<img id="bad" alt="" src="data:image/gif;base64,AAAA" data-k-h-error="24">
+<button id="plain" data-k-h-click="25">Plain</button>
+<button id="later" data-k-h-click="26">Later</button>
+<a id="stay" href="/board" data-k-h-click="27">Stay</a>
+<p id="seen"><!--k:20--><!--/k--></p>
+</body>
+</html>`
+}
+
+// Markers where the build did not write them, as markup that is not the
+// build's would carry them (a server value sent unencoded, a page of
+// another program): a handler's on another element or for another event
+// than its entry's, a bound attribute's on another element, a text's
+// marker of an attribute's part, two markers for one attribute. And the
+// build's own, which run: the image's handler 24 is `error` on an <img>.
+// The part (`?part=1`) is an answer whose markers the browser drops.
+export function renderMarkers(ctx) {
+  const bad = 'data:image/gif;base64,AAAA'
+  const ok = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
+  if (ctx.prefetched.part === '1') {
+    return [html(`<div id="part"><caption data-k-h-click="25">dropped</caption>` +
+      `<template><p><!--k:20--><!--/k--></p><b data-k-a-11=1 >x</b></template>` +
+      `<button id="part-ok" data-k-h-click="25">kept</button></div>`)]
+  }
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Markers</title></head>
+<body>
+<script type=application/json data-k-s=4>[]</script>
+<img id="own" alt="" src="${bad}" data-k-h-error="24">
+<img id="other-handler" alt="" src="${bad}" data-k-h-error="25" data-id="victim-42">
+<img id="other-event" alt="" src="${ok}" data-k-h-load="24">
+<button id="other-element" data-k-h-click="27">27 is an a's</button>
+<input id="other-attribute" title="as written" data-k-a-16=1 >
+<p id="own-attribute" title="as written" data-k-a-16=1 >bound</p>
+<p id="part-as-text"><!--k:21-->as written<!--/k--></p>
+<a id="twice-two" href="/as-written" data-k-a-12=1 data-k-a-15=1 >two markers</a>
+<p id="seen"><!--k:20--><!--/k--></p>
+<div id="part"></div>
+</body>
+</html>`
+}
+
+// A `{{ }}` straight in a table's body and in a select, as a page has them
+// when the element opens in one literal and the `{{ }}` is in another: the
+// build marks them, and the parser moves the table's text out.
+export function renderTable() {
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Table</title></head>
+<body>
+<script type=application/json data-k-s=4>[]</script>
+<table id="rows"><tbody><!--k:20-->first<!--/k--><tr><td>cell <!--k:20--><!--/k--></td></tr></tbody></table>
+<select id="pick"><!--k:20-->second<!--/k--><option>one <!--k:20--><!--/k--></option></select>
+<p id="fine"><!--k:20--><!--/k--></p>
+</body>
+</html>`
 }

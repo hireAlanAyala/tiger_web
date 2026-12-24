@@ -358,12 +358,17 @@ export function assert(condition: unknown, msg: string): asserts condition {
   if (!condition) throw new Error("assertion failed: " + msg);
 }
 
-/** HTML-escape a string, for text and for an attribute's value in
- *  either quote. Use in render() for user-provided text. The same five
- *  characters as the framework's `html.escaped` (src/framework/html.zig). */
+/** The encoder for markup: a string HTML-escaped, for text and for an
+ *  attribute's value in either quote. Use in render() for user-provided
+ *  text. The five characters of the framework's `html.escaped`
+ *  (src/framework/html.zig), and `{` and `}`
+ *  (client-light-state.md, "Each language's SDK gives two encoders"): a
+ *  visitor's `{{x}}` reads as their text with the engine and without it.
+ *  A signal's first value takes the encoder for a script, `value`. */
 export function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;")
+    .replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
 }
 
 /** Exhaustiveness check — call in switch default to get a compile error if a case is missing. */

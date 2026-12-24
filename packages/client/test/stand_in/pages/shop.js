@@ -18,18 +18,14 @@ export function render(ctx) {
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Shop</title></head>
 <body>
-<script type="kissly">
-  sig message = "";
-  sig resultsFor = "";
-  sig q = "";
-</script>
+<script type=application/json data-k-s=3>[]</script>
 <section id="shop-main" class="v1">
   <h2 id="shop-h">Shop</h2>
   ${inventoryMarkup(ctx.prefetched.inventory, '', 'page')}
   <p id="shop-message"><!--k:3--><!--/k--></p>
 </section>
 <p id="buy-note">none</p>
-<input id="q" data-k-h-input="1" value="" data-k-a-1>
+<input id="q" data-k-h-input="1" value="" data-k-a-1=1 >
 <p id="results-for"><!--k:5--><!--/k--></p>
 <ul id="results"></ul>
 <div id="detail">none</div>

@@ -9,22 +9,37 @@
 // nothing else. The markers, each naming a compiled function by its id:
 //   data-k-h-<event>="<id>"          a handler (`on<event>`)
 //   <!--k:<id>-->text<!--/k-->       a `{{ }}` in text
-//   data-k-a-<id>                    an attribute with `{{ }}` in its value
-//   <script type="kissly">           a signals script, its `sig`s first
+//   data-k-a-<id>=1                  an attribute with `{{ }}` in its value
+//                                    (the 1 is not read: it ends the name)
+//   <script type=application/json data-k-s=<id>>[...]</script>
+//                                    where a signals script was written:
+//                                    the first values the server sends,
+//                                    in the names' order, as a JSON list
 // The build's table (`project.generated.js`, made in the single file
 // beside this one by bundle.js) gives:
 //   development  true in development: reports, and the record tests read
 //   routes       operation -> { method, path, params, live, read }
-//   handlers     id -> function ($ks, $kf, operation, event), `this` the element
-//   texts        id -> function ($ks, $kf), `this` the element
+//   handlers     id -> { e: the event, t: the element's tag,
+//                f: function ($ks, $kf, operation, event), `this` the element }
+//   texts        id -> { k: 't' in text (a comment marker) or 'a' in an
+//                attribute's value, f: function ($ks, $kf), `this` the element }
 //   attrs        id -> { n: the attribute's name (`_content`: the
-//                element's text), p: its parts, text and the ids of texts }
-//   scripts      scriptKey -> function ($ks, $kf, operation) -> its functions
+//                element's text), t: the element's tag, b: true-or-false,
+//                p: its parts, text and the ids of texts }
+//   In development every entry also says where its piece is written
+//   (`w`: file:line:column).
+// A marker is the build's only where the build wrote it: a handler's on
+// the element and for the event of its entry, an attribute's on the
+// element of its entry, a text's as the kind of its entry. Anywhere else
+// it runs and binds nothing, in every mode (`placeOf`).
+//   scripts      id -> { names: the script's signals, first: each one's
+//                first value (null: the page's list brings it),
+//                functions: its functions' names, make:
+//                function ($ks, $kf, operation) -> its functions }
 //   codes        a js item's code -> function (values)
 // $ks is the page's signals by name, $kf the signals scripts' functions.
 import * as dom from './dom.js'
 import { morph } from './vendor/morph.js'
-import { readSignals, scriptKey } from './signals_script.js'
 import { EventReader, WireError, answerRead, answerScriptRead } from './wire.js'
 import * as arrival from './arrival.js'
 import { development, routes, handlers, texts, attrs, scripts, codes } from './project.generated.js'
@@ -87,14 +102,22 @@ const failureId = arrival.failureId
 const handlerPrefix = 'data-k-h-'
 const attributePrefix = 'data-k-a-'
 const markerId = /^\s*(\d{1,9})\s*$/
+// The element a marker is on, as the table names it: its tag in lower
+// case, an svg `<image>` as `img` (HTML's parser makes an `<image>` an
+// `<img>` outside svg; the build writes `img` for both).
+function placeOf(element) {
+  const name = dom.localName(element).toLowerCase()
+  return name === 'image' ? 'img' : name
+}
+const whereOf = (entry) => (typeof entry.w === 'string' ? ` (${entry.w})` : '')
 const attributeMarker = /^data-k-a-(\d{1,9})$/
+const scriptAttribute = 'data-k-s'
+// The list of first values one signals script's element holds, in UTF-16
+// units. An answer is at most the server's large response (128 KiB), so a
+// longer list is not the build's page: refused before it is parsed.
+const scriptValuesMax = 256 * 1024
 // A whole document, as the SDK says (packages/ts/src/items.ts).
 const documentStart = /^\s*<(?:!doctype|html)/i
-// HTML's true-or-false attributes: present or absent.
-const booleanAttributes = new Set(['hidden', 'disabled', 'checked', 'selected', 'readonly',
-  'required', 'multiple', 'open', 'inert', 'autofocus', 'novalidate', 'formnovalidate',
-  'allowfullscreen', 'async', 'defer', 'nomodule', 'reversed', 'ismap', 'loop', 'muted',
-  'controls', 'autoplay', 'playsinline', 'default', 'itemscope'])
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 
 // A second copy of the engine on one page (a second head glued into a page)
@@ -155,7 +178,7 @@ function failed(what, error) {
 
 const store = new Map() // name -> { value }
 let functions = Object.create(null)
-let instances = new Map() // scriptKey -> { functions }
+let instances = new Map() // a script's id -> { functions }
 let ready = false
 let inStep = false
 let redrawing = false
@@ -195,66 +218,180 @@ const signalsByName = new Proxy(Object.create(null), {
 })
 const functionsByName = new Proxy(Object.create(null), { get: (_, name) => functions[name] })
 
-// Every signals script on the page, read: its first values and its key.
-// A script the build never compiled declares nothing.
-function declarations() {
+// The signals scripts' elements under `root` (a document or an element),
+// `root` itself included.
+function scriptElements(root) {
+  const selector = `script[${scriptAttribute}]`
+  const found = [...dom.querySelectorAllIn(root, selector)]
+  if (dom.nodeType(root) === Node.ELEMENT_NODE && dom.matches(root, selector)) found.unshift(root)
+  return found.filter((script) => dom.namespaceURI(script) === htmlNamespace)
+}
+
+// What the signals scripts' elements declare: each signal's first value,
+// and the scripts' ids. The engine parses JSON and nothing else: the names
+// and the code are the table's. Refused whole (a PageError) when an element
+// names no script of the table, a script is there twice, its list is not
+// the list the table says (a JSON list of as many values as the script has
+// from the server, each a boolean, a finite number or a string), or two
+// scripts declare one signal or one function.
+function declarations(elements) {
   const values = new Map()
-  const keys = []
-  for (const script of dom.querySelectorAllOf(document, 'script[type="kissly" i]')) {
-    if (dom.namespaceURI(script) !== htmlNamespace) continue
-    const { sigs, code } = readSignals(dom.textContent(script))
-    const key = scriptKey(sigs.map(([name]) => name), code)
-    if (!has(scripts, key)) {
-      report('a signals script the build never saw (nothing runs)',
-        dom.textContent(script).slice(0, 80)); continue
+  const ids = []
+  const functionsSeen = new Set()
+  for (const script of elements) {
+    const id = markerId.exec(dom.getAttribute(script, scriptAttribute))
+    if (id === null || !has(scripts, id[1])) throw new PageError(
+      `a signals script the build never wrote: ${scriptAttribute}="${dom.getAttribute(script, scriptAttribute)}"`)
+    if (ids.includes(id[1])) throw new PageError(
+      `the signals script ${id[1]} is on this page twice`)
+    const { names, first, functions: declared } = scripts[id[1]]
+    const text = dom.textContent(script)
+    if (text.length > scriptValuesMax) throw new PageError(
+      `the first values of the signals script ${id[1]} are longer than ${scriptValuesMax}`)
+    let sent
+    try { sent = JSON.parse(text) } catch {
+      throw new PageError(`the first values of the signals script ${id[1]} are not JSON`)
     }
-    for (const [name, text] of sigs) {
+    let expected = 0
+    for (const value of first) if (value === null) expected++
+    if (!Array.isArray(sent) || sent.length !== expected) throw new PageError(
+      `the signals script ${id[1]} takes ${expected} first values from the server`)
+    let next = 0
+    names.forEach((name, index) => {
       if (values.has(name))
         throw new PageError(`the signal "${name}" is declared twice on this page`)
-      let value
-      try { value = JSON.parse(text) } catch {
-        throw new PageError(`the first value of "${name}" is not JSON: ${text}`)
-      }
+      const value = first[index] === null ? sent[next++] : first[index]
       if (!primitive(value)) throw new PageError(
         `the first value of "${name}" is not a boolean, a finite number or a string`)
       values.set(name, value)
+    })
+    for (const name of declared) {
+      if (functionsSeen.has(name)) throw new PageError(
+        `the function "${name}" is declared by two signals scripts on this page`)
+      functionsSeen.add(name)
     }
-    keys.push(key)
+    ids.push(id[1])
   }
-  return { values, keys }
+  return { values, ids }
 }
 
-// A signal not yet live is made with its `sig` value; a live one keeps its
+// A signal not yet live is made with its first value; a live one keeps its
 // value; one no script declares any more ends (client-light-state.md,
 // "When an answer arrives", 7). A script's functions are made once while it
 // is on the page.
 function declarationsApply() {
-  const { values, keys } = declarations()
+  const { values, ids } = declarations(scriptElements(document))
   for (const [name, value] of values) if (!store.has(name)) store.set(name, { value })
   for (const name of [...store.keys()]) if (!values.has(name)) store.delete(name)
   const next = new Map()
   const nextFunctions = Object.create(null)
-  for (const key of keys) {
-    const instance = instances.get(key) ??
-      { functions: scripts[key](signalsByName, functionsByName, operation) }
-    next.set(key, instance)
-    for (const [name, fn] of Object.entries(instance.functions)) {
-      if (name in nextFunctions) throw new PageError(
-        `the function "${name}" is declared by two signals scripts on this page`)
-      nextFunctions[name] = fn
-    }
+  for (const id of ids) {
+    const instance = instances.get(id) ??
+      { functions: scripts[id].make(signalsByName, functionsByName, operation) }
+    next.set(id, instance)
+    Object.assign(nextFunctions, instance.functions)
   }
   instances = next
   functions = nextFunctions
 }
 
+// What the page's signals scripts will be once an answer's markup is in
+// place, checked before any of it is: the elements the page keeps (those
+// outside what the answer replaces) and the ones the answer brings. An
+// answer whose scripts cannot stand together (a script twice, a signal or
+// a function declared twice, a list that is not the table's) is refused
+// whole, and the page stays as it was. Returns why, or null.
+function declarationsRefusal(parsed, steps) {
+  const replaced = []
+  const brought = []
+  for (const step of steps) {
+    if (step.action !== 'apply') continue
+    const markup = parsed[step.item]
+    if (markup.document !== null) {
+      replaced.push(dom.body(document)); brought.push(dom.body(markup.document)); continue
+    }
+    const top = markup.tops[step.target]
+    // The element it replaces: the page's, or one an earlier item of this
+    // answer brings.
+    const id = dom.id(top)
+    let old = dom.getElementById(document, id)
+    for (const root of brought) {
+      if (old !== null) break
+      old = dom.id(root) === id ? root :
+        [...dom.querySelectorAll(root, '[id]')].find((element) => dom.id(element) === id) ?? null
+    }
+    if (old !== null) replaced.push(old)
+    brought.push(top)
+  }
+  const stay = [...scriptElements(document), ...brought.flatMap((root) => scriptElements(root))]
+    .filter((script) => !replaced.some((element) => dom.contains(element, script)))
+  try {
+    declarations(stay)
+  } catch (error) {
+    if (error instanceof PageError) return error.message
+    throw error
+  }
+  return null
+}
+
 // --- handlers --------------------------------------------------------------
 
 const wired = new WeakMap() // element -> the event types listened to
+// On <body> some events are the window's (HTML, "window-reflecting body
+// element event handler set" and the window's own handlers): the browser's
+// own `<body onload>` is `window.onload`. The engine listens on the window
+// for the ones the body names; the handler's `this` is the window.
+//
+// Which events they are is the browser's to say, not a list kept here. An
+// `on<event>` property that the body element's own interface declares and
+// the window has too is one (HTML gives the body the window's handlers by
+// that interface; Chromium and WebKit declare the reflecting ones there as
+// well). For the rest the browser is asked: a handler set on a body
+// element through a reflecting property is the window's afterwards. Asked
+// once, of a body element that is in no document; the window's own handler
+// is put back at once.
+function windowEventsFind() {
+  const found = new Set()
+  const probe = dom.createElement(document, 'body')
+  const mark = () => {}
+  for (const name in window) {
+    if (!name.startsWith('on') || !(name in probe)) continue
+    if (Object.hasOwn(HTMLBodyElement.prototype, name)) { found.add(name.slice(2)); continue }
+    const before = window[name]
+    probe[name] = mark
+    if (window[name] !== mark) continue
+    window[name] = before
+    found.add(name.slice(2))
+  }
+  return found
+}
+const windowEvents = windowEventsFind()
+const windowWired = new Set()
+// An image or a frame may load, or fail to, before the first fill, when no
+// handler can run yet (the signals are not read). Its `load` or `error` is
+// kept and its handler run right after the first fill, the event by then
+// past its dispatch (no `currentTarget`). Other events before the first
+// fill run nothing, as before: the page is hidden until then. Bounded: a
+// page with more such events than this before its first fill loses the rest.
+const earlyTypes = new Set(['load', 'error'])
+const earlyMax = 256
+const early = [] // { holder, self, event }
 
 function listener(event) {
   const element = event.currentTarget
-  const text = dom.getAttribute(element, handlerPrefix + event.type)
+  if (element === dom.body(document) && windowEvents.has(event.type)) return
+  handlerRun(element, element, event)
+}
+
+function windowListener(event) {
+  if (dom.body(document) !== null) handlerRun(dom.body(document), window, event)
+}
+
+// The handler `holder` names for the event, run with `self` as its `this`.
+// A handler that awaits is an async function: what it throws arrives as a
+// rejected promise, and is reported as a plain handler's throw is.
+function handlerRun(holder, self, event) {
+  const text = dom.getAttribute(holder, handlerPrefix + event.type)
   // The element has no handler of this type now (an answer's markup took
   // it away; the listener stays): the event is the browser's, a form's own
   // submit too.
@@ -262,16 +399,34 @@ function listener(event) {
   // A native form is kept for Enter, autofill and validation; the browser's
   // own submit is not.
   if (event.type === 'submit') event.preventDefault()
-  if (!ready || inStep) return
+  if (!ready) {
+    if (earlyTypes.has(event.type) && early.length < earlyMax) early.push({ holder, self, event })
+    return
+  }
+  if (inStep) return
   const id = markerId.exec(text)
   if (id === null || !has(handlers, id[1])) {
     report('a handler the build never marked (nothing runs)', text); return
   }
+  const entry = handlers[id[1]]
+  if (entry.e !== event.type || entry.t !== placeOf(holder)) {
+    report('a handler\'s marker on another element or event than the build wrote it for ' +
+      '(nothing runs)', `${handlerPrefix}${event.type}="${id[1]}" on <${placeOf(holder)}>: ` +
+      `the handler is on${entry.e} of <${entry.t}>${whereOf(entry)}`)
+    return
+  }
   let result
   try {
-    result = handlers[id[1]].call(element, signalsByName, functionsByName, operation, event)
+    result = entry.f.call(self, signalsByName, functionsByName, operation, event)
   } catch (error) { failed('a handler threw', error); return }
   if (result === false) event.preventDefault()
+  else if (result instanceof Promise) result.catch((error) => failed('a handler threw', error))
+}
+
+function earlyRun() {
+  for (const { holder, self, event } of early.splice(0)) {
+    if (dom.isConnected(holder)) handlerRun(holder, self, event)
+  }
 }
 
 function wire(element) {
@@ -279,6 +434,12 @@ function wire(element) {
   for (const attribute of dom.attributes(element)) {
     if (!attribute.name.startsWith(handlerPrefix)) continue
     const type = attribute.name.slice(handlerPrefix.length)
+    // Only for the events the body names: a listener for `unload` or
+    // `beforeunload` costs a page its place in the back/forward cache.
+    if (element === dom.body(document) && windowEvents.has(type)) {
+      if (!windowWired.has(type)) { windowWired.add(type); addEventListener(type, windowListener) }
+      continue
+    }
     let types = wired.get(element)
     if (types === undefined) wired.set(element, (types = new Set()))
     if (types.has(type)) continue
@@ -298,22 +459,30 @@ function wireTree(node) {
 let textBindings = [] // { node, element, part }
 let attributeBindings = [] // { element, name, kind, parts }
 
-function textPart(id) {
-  if (has(texts, id)) return { id, fn: texts[id] }
-  report('a {{ }} the build never marked (left as the server wrote it)', id)
-  return null
+// `kind`: 't' for a comment marker, 'a' for a part of a bound attribute.
+function textPart(id, kind) {
+  if (!has(texts, id)) {
+    report('a {{ }} the build never marked (left as the server wrote it)', id); return null
+  }
+  if (texts[id].k !== kind) {
+    report('a {{ }}\'s marker where the build did not write it (left as the server wrote it)',
+      `${id}${whereOf(texts[id])}`); return null
+  }
+  return { id, fn: texts[id].f }
 }
 
 // `_content` is the build's name for a textarea's text, which is its value,
 // and for the text of another element whose text holds no markers (a
 // raw-text element such as <title>).
-function kindOf(element, name) {
+// Whether an attribute is one of HTML's true-or-false ones (present or
+// absent) is the build's word, in the table's entry (`b`).
+function kindOf(element, name, boolean) {
   if (name === '_content') return element instanceof HTMLTextAreaElement ? 'value' : 'text'
   if (name === 'value' && (element instanceof HTMLInputElement ||
     element instanceof HTMLSelectElement ||
     element instanceof HTMLTextAreaElement)) return 'value'
   if (name === 'checked' && element instanceof HTMLInputElement) return 'checked'
-  return booleanAttributes.has(name) ? 'boolean' : 'attribute'
+  return boolean ? 'boolean' : 'attribute'
 }
 
 function attributeParts(element) {
@@ -326,11 +495,27 @@ function attributeParts(element) {
         attribute.name); continue
     }
     const entry = attrs[id[1]]
-    const parts = entry.p.map((part) => (typeof part === 'number' ? textPart(String(part)) : part))
+    if (entry.t !== placeOf(element)) {
+      report('a bound attribute\'s marker on another element than the build wrote it for ' +
+        '(nothing bound)', `${attribute.name} on <${placeOf(element)}>: the attribute is ` +
+        `${entry.n} of <${entry.t}>${whereOf(entry)}`)
+      continue
+    }
+    const parts = entry.p.map((part) =>
+      (typeof part === 'number' ? textPart(String(part), 'a') : part))
     if (parts.includes(null)) continue
     byName ??= new Map()
-    byName.set(entry.n, parts)
+    // One attribute of an element is bound by one marker: a second is
+    // not the build's (it refuses the attribute twice on a tag), and
+    // neither binds.
+    if (byName.has(entry.n)) {
+      report('two markers bind one attribute of an element (neither bound)',
+        `${entry.n} of <${placeOf(element)}>${whereOf(entry)}`)
+      byName.set(entry.n, null); continue
+    }
+    byName.set(entry.n, { parts, boolean: entry.b === true })
   }
+  if (byName !== null) for (const [name, bound] of byName) if (bound === null) byName.delete(name)
   return byName
 }
 
@@ -344,9 +529,9 @@ function scan(top) {
     else if (dom.hasAttributes(node)) {
       const byName = attributeParts(node)
       if (byName === null) continue
-      for (const [name, parts] of byName) {
+      for (const [name, { parts, boolean }] of byName) {
         attributeBindings.push(
-          { element: node, name, kind: kindOf(node, name.toLowerCase()), parts })
+          { element: node, name, kind: kindOf(node, name.toLowerCase(), boolean), parts })
       }
     }
   }
@@ -367,9 +552,21 @@ function textBindingFind(comment) {
   if (fill === null || dom.nodeType(fill) !== Node.TEXT_NODE) return
   const end = dom.nextSibling(fill)
   if (end === null || dom.nodeType(end) !== Node.COMMENT_NODE || end.data !== '/k') return
-  const part = textPart(id[1])
-  if (part !== null) textBindings.push({ node: fill, element: dom.parentElement(comment), part })
+  const part = textPart(id[1], 't')
+  if (part === null) return
+  const parent = dom.parentElement(comment)
+  if (development && parent !== null && textless.has(dom.localName(parent))) {
+    report('a {{ }} where a browser keeps no text (its first value was moved out of ' +
+      'the element, or is never shown): write it inside a cell, an option or the body',
+    `{{ }} ${part.id} in <${dom.localName(parent)}>`)
+  }
+  textBindings.push({ node: fill, element: parent, part })
 }
+// The elements whose text HTML's parser moves elsewhere (a table and its
+// parts, the head) or a browser never shows (a select). The build refuses
+// a `{{ }}` it sees written straight in one; when the element opens in
+// another literal only the document knows where the `{{ }}` stands.
+const textless = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr', 'colgroup', 'select', 'head'])
 
 function shown(value) {
   return value === null || value === undefined ? '' : String(value)
@@ -609,8 +806,13 @@ function received(answer, via, call, stream) {
   const started = performance.now()
   const { parsed, facts } = factsOf(answer, call, stream)
   const result = arrival.arrive(state, facts)
-  state = result.state
-  const decision = result.decision
+  let decision = result.decision
+  // An answer is applied whole or not at all: one whose signals scripts
+  // cannot stand with the page's is refused before any of it is in place,
+  // and the page and what it knows of its streams stay as they were.
+  const refusal = decision.apply ? declarationsRefusal(parsed, decision.steps) : null
+  if (refusal === null) state = result.state
+  else decision = { ...decision, apply: false, reason: `refused whole: ${refusal}`, steps: [] }
   remember(record.decisions, {
     via, op: call === null ? null : call.op, order: call === null ? null : call.order,
     key: stream === null ? null : stream.key, sum: answer.sum, apply: decision.apply,
@@ -623,6 +825,15 @@ function received(answer, via, call, stream) {
       answer.build)
   }
   if (!decision.apply) { report('answer ignored', decision.reason); return decision }
+  if (development) {
+    const applied = new Set(
+      decision.steps.filter((step) => step.action === 'apply').map((step) => step.item))
+    for (const item of applied) {
+      const markup = parsed[item]
+      markersMissing(answer.items[item].text,
+        markup.document !== null ? [dom.documentElement(markup.document)] : markup.tops)
+    }
+  }
   // The engine's own line in the failure notice's element is not markup an
   // answer may morph: taken out, and put back after (liveNotice).
   if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
@@ -1244,6 +1455,7 @@ function init() {
     // The document's js and signals items, once the page is filled.
     if (answer !== null) for (const item of answer.items) effectRun(item)
     redraw()
+    earlyRun()
     remember(record.applyMs, performance.now() - started)
     dom.style(dom.documentElement(document)).visibility = ''
     if (development) unmarkedBraces(dom.body(document))
@@ -1257,6 +1469,55 @@ function init() {
   } catch (error) {
     fatal(error)
     dom.style(dom.documentElement(document)).visibility = ''
+  }
+}
+
+// Development: the markers of one html item as the server sent it, against
+// the ones in the tree the browser made of it. One that is in the text and
+// not in the tree is where a browser keeps no element or reads no markup
+// (a tag the parser drops, such as a <caption> outside a table; the content
+// of a <template>, which is no part of the page): its piece does nothing,
+// and the page says which. Counted in the text by the forms the build
+// writes; a visitor's text that spells an attribute's marker
+// (`data-k-a-3=1`) is counted too, and reported as missing.
+const markersWritten =
+  /data-k-h-([a-z]+)="(\d{1,9})"|data-k-a-(\d{1,9})=1(?=[ >])|<!--k:(\d{1,9})-->/g
+function markersMissing(text, tops) {
+  const counts = new Map() // 'h:<event>:<id>' | 'a:<id>' | 't:<id>' -> how many
+  const add = (key, by) => counts.set(key, (counts.get(key) ?? 0) + by)
+  for (const match of text.matchAll(markersWritten)) {
+    if (match[1] !== undefined) add(`h:${match[1]}:${match[2]}`, 1)
+    else if (match[3] !== undefined) add(`a:${match[3]}`, 1)
+    else add(`t:${match[4]}`, 1)
+  }
+  if (counts.size === 0) return
+  for (const top of tops) {
+    const walker = dom.createTreeWalker(
+      document, top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)
+    for (let node = walker.currentNode; node !== null; node = walker.nextNode()) {
+      if (dom.nodeType(node) === Node.COMMENT_NODE) {
+        const id = node.data.startsWith('k:') ? markerId.exec(node.data.slice(2)) : null
+        if (id !== null) add(`t:${id[1]}`, -1)
+        continue
+      }
+      for (const attribute of dom.attributes(node)) {
+        if (attribute.name.startsWith(handlerPrefix))
+          add(`h:${attribute.name.slice(handlerPrefix.length)}:${attribute.value}`, -1)
+        else if (attributeMarker.test(attribute.name))
+          add(`a:${attributeMarker.exec(attribute.name)[1]}`, -1)
+      }
+    }
+  }
+  for (const [key, count] of counts) {
+    if (count <= 0) continue
+    const [kind, ...rest] = key.split(':')
+    const id = rest.at(-1)
+    const table = kind === 'h' ? handlers : kind === 'a' ? attrs : texts
+    const what = kind === 'h' ? `the handler on${rest[0]}` :
+      kind === 'a' ? 'the bound attribute' : 'the {{ }}'
+    report('a marker the server sent is not in the page as the browser read it (its tag ' +
+      'was dropped, or it is inside a <template>): its piece does nothing',
+    `${what} ${id}${has(table, id) ? whereOf(table[id]) : ''}`)
   }
 }
 
@@ -1314,6 +1575,7 @@ if (!second) {
       value: (name) => store.get(name)?.value,
       state: () => structuredClone(state),
       build: () => build,
+      windowEvents: () => [...windowEvents].sort(),
     },
   }
 }

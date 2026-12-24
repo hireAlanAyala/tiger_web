@@ -103,6 +103,8 @@ const Fuzzer = enum {
     failure_record,
     call_text,
     json_validate,
+    client_markup,
+    client_page,
     json_check,
     prefetch_params,
     sidecar_answer,
@@ -171,6 +173,16 @@ const Fuzzer = enum {
         // A render's js and signals items' JSON against `std.json`: cheap
         // per event, and the one test of the check against any bytes.
         .json_validate = 1,
+        // A page cut into literals, glued and nested, through the
+        // client's build: a millisecond or two per event, and the one
+        // test of where the build reads a server value against where
+        // the browser does.
+        .client_markup = 2,
+        // Pages as bytes through the client's build. Here it checks
+        // only that the build returns and reads every file; what a
+        // browser makes of the pages is `zig build test-client`'s
+        // (parse5), a seed a run.
+        .client_page = 1,
         // A worker's data and a dispatched body checked as JSON against
         // the standard library's parser: cheap per event, and the one
         // test of the boundary that keeps a failure operation's body

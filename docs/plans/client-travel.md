@@ -106,11 +106,59 @@ handlers that run are the rewritten copy:
 
 - A literal is markup when it holds a tag, a comment or a doctype,
   or sits in a hole of one that does, and is not one the build
-  already knows as SQL. An e-mail's text with a `{{` is left alone.
+  already knows as SQL. Every page is read the same way: there is no
+  kind of project that "uses the client". The pages are the files a
+  render reaches by its imports (`src/client_closure.zig`); in one, a
+  `{{ }}` that reads no signal or function of its own file is refused
+  (a mail's merge tag in a page is written `&#123;&#123;`; a mail
+  template no render imports is not a page). The engine's tag is
+  written, and an inline script refused, when the table holds a
+  piece.
+- The copy is written from the bytes the build read, beside the one
+  that runs, and changes places with it only after the project's
+  codegen succeeded: a build that stops leaves the copy and the
+  client file that ran, which agree.
+- A signals script becomes `<script type=application/json
+  data-k-s=N>[...]</script>`: the first values the server sends, as a
+  JSON list; its names, literal first values and code are the table's
+  (client-light-state.md, "The signals script does not reach the
+  browser").
 - The markers: `{{x}}` in text becomes `<!--k:N-->first value<!--/k-->`,
-  on an attribute `data-k-a-N`, a handler `data-k-h-<event>="N"`. A
+  on an attribute `data-k-a-N=1` (the value is read by nobody: it ends
+  the name, so that nothing after it in the tag is taken for its
+  value), a handler `data-k-h-<event>="N"`. A
   visitor's text through `esc` can write neither a comment nor an
   attribute.
+- A marker is the build's only where the build wrote it. The table
+  says, for each handler, its event and its element's tag (`e`, `t`);
+  for each bound attribute, its name and its element's tag (`n`, `t`);
+  for each `{{ }}`, whether it is text or a part of an attribute's
+  value (`k`). One handler text on two tags, or for two events, is two
+  entries. In every mode the engine runs a handler only for a marker on
+  an element of that tag for that event, binds an attribute only on an
+  element of that tag, fills a comment marker only with a text entry,
+  and binds nothing when two markers name one attribute of an element.
+  So markup that is not the build's (a value sent without the encoder,
+  a page of another program) cannot point a marker at a handler written
+  for something else. What it can still do is repeat a marker where the
+  build wrote one like it: an element of the same tag carrying the same
+  handler's marker for the same event runs that handler, with `this`
+  the foreign element. For most events that takes the visitor's own
+  click or key. For the events a browser fires by itself (`error` and
+  `load` of an image, a frame or media, `toggle`, the `animation*` and
+  `transition*` events, `focus` with `autofocus`), it takes no gesture:
+  a page whose own markup has `<img onerror="...">` and which sends
+  markup it did not encode lets that markup run that handler at will.
+  The same holds for a text's comment marker, which shows that
+  `{{ }}`'s value wherever it is repeated. The engine builds no inert
+  container for such markup; the encoder is what keeps it out.
+- In development every entry says where its piece is written (`w`),
+  and the engine counts the markers of each html item of an answer as
+  the server sent it against the ones in the tree the browser made: one
+  that went missing (its tag was dropped, as a `<caption>` outside a
+  table; it is in a `<template>`) is reported with its piece. Not
+  counted: the page a navigation loads, of which the engine has the
+  tree and never the text.
 
 The server holds no tokenizer and does not read markup. The sixth
 experiment (2026-12-23) ran this: every check of the fifth still

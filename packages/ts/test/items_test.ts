@@ -7,7 +7,7 @@
 //
 // Run: npx tsx packages/ts/test/items_test.ts
 
-import { html, js, signals, renderItems, type RenderItem } from "../src/items.ts";
+import { html, js, signals, value, renderItems, type RenderItem } from "../src/items.ts";
 import { handleAnswerEncode } from "../src/answer.ts";
 import { ItemKind, items_max, json_depth_max, page_max } from "../src/protocol_generated.ts";
 
@@ -72,6 +72,30 @@ throws(() => signals({ n: Infinity }), "Infinity", "signals: Infinity");
 throws(() => signals({ n: null } as any), '"n" is null', "signals: null");
 throws(() => signals({ n: {} } as any), '"n" is an object', "signals: an object");
 throws(() => signals([] as any), "values is an array", "signals: an array");
+
+// --- value: the encoder for a script, a signal's first value as JSON
+check(value("a") === '"a"', "value: a string is a JSON string");
+check(value(12.5) === "12.5", "value: a number");
+check(value(-0) === "0", "value: minus zero is 0, as JSON writes it");
+check(value(true) === "true" && value(false) === "false", "value: a boolean");
+check(value("</script><!--x") === '"\\u003c/script>\\u003c!--x"',
+  "value: no </script ends the script and no <!-- begins a comment", value("</script><!--x"));
+check(value("a\u2028b\u2029c\x7f") === '"a\\u2028b\\u2029c\\u007f"',
+  "value: U+2028, U+2029 and DEL escaped", value("a\u2028b\u2029c\x7f"));
+check(value('q"\\\n') === '"q\\"\\\\\\n"', "value: JSON's own escapes, one line");
+check(!value("a\nb").includes("\n"), "value: one line");
+for (const given of ["</script>", "<!--", "\u2028", "x\u2029y", "{}", "a\x7f", "é😀"]) {
+  check(JSON.parse(value(given)) === given, "value: reads back as given", given);
+}
+throws(() => value(null as any), "value(null)", "value: null is no signal's value");
+throws(() => value({} as any), "value(an object)", "value: an object is no signal's value");
+throws(() => value([] as any), "value(an array)", "value: an array is no signal's value");
+throws(() => value(NaN), "value(NaN)", "value: NaN is no JSON number");
+throws(() => value(Infinity), "value(Infinity)", "value: Infinity is no JSON number");
+throws(() => value(undefined as any), "value(undefined)", "value: undefined");
+// The same escaping as the items' JSON: one implementation.
+check(signals({ s: "</script>\u2028" }).text === '{"s":' + value("</script>\u2028") + "}",
+  "value: escapes as the items' JSON does");
 
 // --- renderItems
 const page = renderItems("<p>x</p>");

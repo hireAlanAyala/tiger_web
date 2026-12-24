@@ -5,18 +5,13 @@ import { esc } from '../../../../ts/src/types.ts'
 import { html, js, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
-// The shop's signals script, to the character: the build keys a script's
-// compiled code by its text.
-const script = `<script type="kissly">
-  sig message = "";
-  sig resultsFor = "";
-  sig q = "";
-</script>`
+// The shop's signals script, as the build leaves it in a page.
+const script = `<script type=application/json data-k-s=3>[]</script>`
 
 // A form with a control named for each of `names`: every one of them
 // shadows the form's own property of that name.
 function clobberForm(names, value) {
-  return `<form id="cf" action="/clobber-submitted" data-k-h-submit="20" data-k-a-20 class="">` +
+  return `<form id="cf" action="/clobber-submitted" data-k-h-submit="30" data-k-a-20=1 class="">` +
     names.map((name) => `<input type="hidden" name="${esc(name)}" value="x">`).join('') +
     `<span id="cf-v">${value}</span><button id="cf-go">go</button></form>`
 }
@@ -53,12 +48,12 @@ export function renderEdge(ctx) {
 <head>${engineElement}<meta charset="utf-8"><title>Edge</title></head>
 <body>
 ${script}
-<div id="box"><script type="kissly">sig extra = "e";</script><p id="extra-text"><!--k:31--><!--/k--></p></div>
-<form id="ef" action="/edge-submitted" data-k-h-submit="20"><button id="ef-go">go</button></form>
-<button id="eb" data-k-h-click="20">b</button>
-<button id="make" data-k-h-click="21">make</button>
+<div id="box"><script type=application/json data-k-s=7>[]</script><p id="extra-text"><!--k:31--><!--/k--></p></div>
+<form id="ef" action="/edge-submitted" data-k-h-submit="30"><button id="ef-go">go</button></form>
+<button id="eb" data-k-h-click="31">b</button>
+<button id="make" data-k-h-click="32">make</button>
 <p id="e-message"><!--k:3--><!--/k--></p>
-<p id="e-q"><!--k:4--><!--/k--></p>
+<p id="e-q"><!--k:33--><!--/k--></p>
 ${ctx.prefetched.assign ? '<p id="assign"><!--k:30--><!--/k--></p>' : ''}
 <div id="parent"><p id="child">old</p></div>
 </body>

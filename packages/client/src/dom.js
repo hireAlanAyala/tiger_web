@@ -25,6 +25,7 @@ const ofDocument = Document.prototype
 // A node.
 export const nodeType = getter(ofNode, 'nodeType')
 export const nodeName = getter(ofNode, 'nodeName')
+export const isConnected = getter(ofNode, 'isConnected')
 export const parentNode = getter(ofNode, 'parentNode')
 export const parentElement = getter(ofNode, 'parentElement')
 export const firstChild = getter(ofNode, 'firstChild')
@@ -44,6 +45,7 @@ export const dispatchEvent = method(EventTarget.prototype, 'dispatchEvent')
 
 // An element.
 export const tagName = getter(ofElement, 'tagName')
+export const localName = getter(ofElement, 'localName')
 export const namespaceURI = getter(ofElement, 'namespaceURI')
 export const attributes = getter(ofElement, 'attributes')
 export const firstElementChild = getter(ofElement, 'firstElementChild')
@@ -59,6 +61,7 @@ export const toggleAttribute = method(ofElement, 'toggleAttribute')
 export const querySelector = method(ofElement, 'querySelector')
 export const querySelectorAll = method(ofElement, 'querySelectorAll')
 export const closest = method(ofElement, 'closest')
+export const matches = method(ofElement, 'matches')
 export const append = method(ofElement, 'append')
 export const prepend = method(ofElement, 'prepend')
 export const remove = method(ofElement, 'remove')
@@ -85,3 +88,8 @@ export const createDocumentFragment = method(ofDocument, 'createDocumentFragment
 export const createTreeWalker = method(ofDocument, 'createTreeWalker')
 export const importNode = method(ofDocument, 'importNode')
 export const querySelectorAllOf = method(ofDocument, 'querySelectorAll')
+// Under a document or an element.
+export function querySelectorAllIn(root, selector) {
+  return nodeType(root) === Node.DOCUMENT_NODE ?
+    querySelectorAllOf(root, selector) : querySelectorAll(root, selector)
+}

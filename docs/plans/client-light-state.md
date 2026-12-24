@@ -123,6 +123,29 @@ export function render(ctx: RenderContext) {
   is a literal or the server's value through the encoder for a script.
 - **Read and assigned by its name**, in the script and in native
   `on<event>` handlers.
+- **A handler is the function the browser would have made of it.** It
+  is an async function only when its own code uses `await` (not a
+  function written inside it). A plain handler's `return false` stops
+  the event's default, as it does natively; in a handler that awaits
+  it would return a promise and stop nothing, so the build refuses it
+  and says to call `event.preventDefault()` before the first `await`.
+  What a handler throws, at once or after an `await`, is reported the
+  same way.
+- **On `<body>`, the window's events are the window's**, as natively:
+  `onload`, `onresize`, `onhashchange`, `onpopstate` and the rest of
+  HTML's set for the body element are listened for on the window, and
+  `this` in them is the window. Which events those are is asked of
+  the browser when the engine loads (the body element's `on<event>`
+  properties that set the window's handler), not kept as a list. The
+  handler is given the event
+  (`window.onerror`'s five arguments are not), and `beforeunload`
+  asks to stay by `event.preventDefault()`.
+- **An image's or a frame's `onload` and `onerror` always run.** One
+  that fires before the page's first fill, when no handler can run
+  yet, is kept and run right after it (at most 256 are kept); the
+  event is by then past its dispatch, so `event.currentTarget` is
+  null and `this` is the element. Every other event before the first
+  fill runs nothing: the page is hidden until then.
 - **`{{expr}}`** in text and in an attribute's value, worked out again
   whenever a signal it reads changes. `this` in it is the element the
   expression is on (for text, the element that holds it), as in a
@@ -258,7 +281,14 @@ from its `sig`.
   page until the first fill, and shows an error if that fails.
 - The browser fills every `{{ }}`; the server never runs the page's
   JavaScript.
-- A true-or-false attribute is present or absent, by HTML's own list.
+- A true-or-false attribute is present or absent, by HTML's own list,
+  which the build holds: it says so in the attribute's entry of the
+  table (`b`), and the engine keeps no list.
+- A `{{ }}` in text where a browser keeps no text (straight in a
+  table, a table's body or row, a select, the head) is refused by the
+  build when the element and the `{{ }}` are in one literal. When the
+  element opens in another literal only the document knows, and in
+  development the engine reports the `{{ }}` and the element.
 - For `value="{{s}}"`, `checked="{{s}}"` and a textarea, the page
   carries the signal's server value in the control, and the engine
   writes the property, never the attribute.
@@ -387,23 +417,44 @@ rewrite of source was thought ruled out by "every language"; it is
 not built. Markup that is in no literal of the project is shown and
 runs nothing.
 
-**The engine ties text to code in the browser.** At load, and in the
-one step when an answer arrives, it reads each signals script for its
-first values, listens on each `data-` handler with the compiled
-function of its text, and fills each marker with the compiled function
-of its text. A text the build never saw has no function: it does
-nothing, and in development the page says so. Only code the build read
-ever runs.
+**The engine ties markers to code in the browser.** At load, and in
+the one step when an answer arrives, it reads each signals script's
+element for the first values the server sent, listens on each `data-`
+handler with its compiled function, and fills each marker with its
+compiled function. A marker the build never wrote has no function: it
+does nothing, and in development the page says so. Only code the build
+read ever runs.
 
 **The policy.** The framework sends a strict content security policy
 on every page: no inline script, no code made at run time. Before the
 engine binds a handler, the browser itself refuses to run it.
 
-**The signals script is inert in the browser**, by a type the browser
-does not run (`<script type="kissly">`). Its `sig` declarations come
-first, each `sig name = <literal or the encoder's hole>;`, so the
-engine reads the first values with a few lines and no parser;
-functions follow, compiled by the build.
+**The signals script does not reach the browser.** The developer
+writes `<script type="kissly">`; its `sig` declarations come first,
+each `sig name = <literal or the encoder's hole>;`, and functions
+follow. The build takes all of it out of the page: the names, the
+literal first values and the compiled code go in the table under the
+script's number N, and the page keeps one inert element in its place,
+`<script type=application/json data-k-s=N>[...]</script>`, whose text
+is the JSON list of the first values the server sends, in the names'
+order (`[]` when every first value is a literal). The engine reads
+that list with `JSON.parse` and reads nothing else of a script: it has
+no reader of `sig`s, and the build has no copy of one. `value` writes
+each value with every `<` escaped, so no data ends the element or
+changes how a browser reads it (checked by another parser,
+`packages/client/test/pages_test.js`).
+
+The engine refuses a page, and refuses an answer whole before any of
+its markup is in place, when an element names no script of the table,
+a script is there twice, its list is not JSON, is longer than 256 KiB,
+has not as many values as the table says the server sends or holds
+anything but a boolean, a finite number or a string, or two scripts
+declare one signal or one function. An answer is applied whole or not
+at all. The build's side: each N is given once (`Project.put`,
+asserted when the table is written), the number of values a list
+holds is the table's (the count of `null`s in `first`), and the text
+the build writes between the server's values is `[`, `,` and `]`
+only.
 
 **What it asks of the developer's markup:** data through the encoder,
 in quoted attribute values; handlers quoted; a signals script before
@@ -447,8 +498,83 @@ In the build's format (`build_diagnostic.zig`).
 11. **In client code**: `document.write`, `document.currentScript`,
     `with`.
 
-Refused at load, in development: a name declared as a signal twice on
-one page. Not checked: a bare name that nothing declares (it needs the
+12. **A `{{ }}` that reads no signal and no function of any signals
+    script in the project.** It would show nothing, and it is most
+    often braces meant for another program (a mail's merge tag, a
+    template shown as an example). Help: declare the signal; for braces
+    a browser shows as text, write `&#123;&#123;` and `&#125;&#125;`;
+    for braces another program must find as they are (a mail's merge
+    tag, where a character reference would break the tag), keep them
+    in a string of their own with no tag in it, which the build leaves
+    as it is, and join it to the markup. A `{{ }}` alone does not make a project the client's:
+    only a signals script or a handler attribute in markup does, and a
+    string with no tag in it (SQL, a command) is never either.
+13. **A tagged template that holds a piece.** Its tag function may do
+    anything with its parts, so the build compiles nothing in it; its
+    server values are still held to every rule of place.
+    `String.raw` is read as the template it is.
+14. **What a browser's tree builder reads two ways** (2026-12-23). The
+    standard lets the tree builder change the tokenizer in two ways: an
+    element's content is raw text or it is markup (`<style>`,
+    `<script>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`,
+    `<noembed>`, `<noframes>`, `<noscript>`: text in most places,
+    markup inside svg and math, in a select, where no script runs), and
+    `<![CDATA[` opens a section or a comment. The build models no tree
+    to guess which: the content of every such element must be safe
+    read both ways, wherever it stands (no handler, script or marker
+    in it; every tag, comment and quote closed in it; a server value
+    in its text or a quoted value), and `<![CDATA[`, every other
+    `<!...>` or `<?...>` that is neither a comment nor the doctype, and
+    `<plaintext>` are refused outright. An svg is otherwise markup
+    like any other, and may be glued from pieces.
+15. **`value(...)` outside a `sig`**, and **anything in `srcdoc`** (a
+    server value or a `{{ }}`: its value is a document of its own).
+16. **A text `{{ }}` directly inside `table`, `tbody`, `thead`,
+    `tfoot`, `tr`, `colgroup`, `select` or `head`**: a browser moves
+    text out of them, and the marker with it. Help: put it in a cell.
+17. **In a signals script**: a `sig` whose number is not finite
+    (`1e999`), a `return` outside a function, a type that is not
+    exactly `kissly`. Its code is never in the page, so `a<b`, a `<`
+    in a string and `<!--` are written as in any JavaScript; the
+    script ends at its first `</script>`.
+18. **`return false` in a handler that awaits** (above).
+19. **An import the build cannot follow to a file it reads.** The
+    build reads the handler files and every file they import by a
+    relative path, and the copy that runs holds those files and no
+    other code. Refused at the specifier: a path outside the project,
+    into `node_modules/` or `tigerweb/`; one that finds no file; a file
+    that is not TypeScript or JavaScript (`.tsx`, `.jsx`, `.json`); an
+    alias (`#name`, an absolute path, a URL); an `import()` or
+    `require()` of anything but one plain string; and `paths` or
+    `baseUrl` in `tsconfig.json`. A package's name is the one import
+    not followed. A handler file no render imports (a worker's, and
+    the mail template it imports) is read for its imports and never as
+    a page.
+20. **Code a browser refuses.** The client file is parsed by node as
+    a module on every build, and a refusal is reported at its piece in
+    the parser's words. A build that cannot run node stops and says
+    so.
+
+21. **A `{{ }}` in a `<template>`'s content**, where the literals show
+    it: nothing there is part of the page.
+22. **An attribute the build marks, twice on one tag** (a handler, a
+    bound attribute): in one literal, and where a tag goes on in the
+    literals of its holes (`<p onclick="a" ${c ? ` onclick="b"` :
+    ``}>`). Two literals in one hole are alternatives and are not
+    refused.
+
+23. **A server value in the text of a script that is not a signals
+    script**: a plain script's text is code and a data script's is
+    parsed by its reader, and the markup encoder writes neither. Found
+    by the pages in parse5 once they held scripts with content.
+
+Refused by the engine in every mode: a marker that is not where the
+build wrote it (client-travel.md, "A marker is the build's only where
+the build wrote it"), and a page or an answer whose signals scripts
+cannot stand together (above).
+
+A name declared as a signal twice on one page is refused in every
+mode, at load and before an answer is put in place. Not checked: a bare name that nothing declares (it needs the
 scopes tree-sitter does not give).
 
 ## Large data
@@ -524,6 +650,12 @@ of its own, after the engine.
   `reset()`).
 - The server works out again anything it commits; a value the browser
   worked out is never trusted.
+- The markers are not secrets. Markup that reaches a page with its
+  `data-` attributes or comments kept (a sanitiser that lets them
+  through, a visitor's text written without the encoder) can name one
+  of the page's own compiled handlers or texts, never code of its
+  own. A sanitiser for visitors' markup drops `data-k-` attributes
+  and comments.
 - Everything a handler does beyond signals and `operation`.
 
 ## Measured

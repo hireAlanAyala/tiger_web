@@ -290,15 +290,24 @@ const server_dev_path = "tigerweb/dev/bin/tiger-web";
 
 fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     const stdout = std.io.getStdOut().writer();
-    try project_generate(gpa, args.path, args.check);
+    try project_generate(gpa, args.path, .{
+        .registry_check = args.check,
+        .development = false,
+    });
     try server_compile(gpa, .ReleaseSafe, args.cpu);
     try stdout.print("Build complete: {s}\n", .{server_release_path});
 }
 
 /// Scan the handlers and write the project's generated files: the
 /// registry, the manifest, the Zig file the server is compiled with,
-/// and whatever the project's build hook makes of them.
-fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bool) !void {
+/// the copy of the handlers that runs and the client file
+/// (`src/annotation_client.zig`), and
+/// whatever the project's build hook makes of them.
+fn project_generate(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    options: struct { registry_check: bool, development: bool },
+) !void {
     // Ensure the tigerweb-node package is extracted to node_modules/tigerweb-node/.
     // The binary bundles the package — no npm install needed.
     ensure_package();
@@ -328,13 +337,18 @@ fn project_generate(gpa: std.mem.Allocator, path: []const u8, registry_check: bo
         .scan_dir = path,
         .manifest_path = manifest_path,
         .registry_path = "tigerweb/operations.json",
-        .registry_check = registry_check,
+        .registry_check = options.registry_check,
         .project_zig_path = project_file_path,
         .body_max = body_max.value,
+        .client = .{ .development = options.development },
     });
 
     // Step 2: Run the user's build hook (from .tigerweb file).
     try run_cmd(allocator, &.{ "sh", "-c", build_hook });
+
+    // Step 3: the copy of the handlers the scan made, put in place of
+    // the one that ran, now that the module importing it is written.
+    try scanner.client_swap(allocator, .{ .development = options.development });
 }
 
 /// Compile the project's server from the generated project file. The
@@ -397,7 +411,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     const hooks = try read_dev_hooks(gpa);
     defer gpa.free(hooks.dot_tigerweb.content);
 
-    try project_generate(gpa, path, false);
+    try project_generate(gpa, path, .{ .registry_check = false, .development = true });
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
     try server_compile(gpa, .Debug, .baseline);
 
@@ -885,7 +899,10 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
     const before = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
     defer gpa.free(before);
 
-    project_generate(gpa, path, false) catch return error.ScanFailed;
+    project_generate(gpa, path, .{
+        .registry_check = false,
+        .development = true,
+    }) catch return error.ScanFailed;
     // Read now, taken when the processes are restarted: a compile that
     // fails leaves the processes, and what they were started for, as
     // they are.
