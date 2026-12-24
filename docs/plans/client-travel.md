@@ -799,6 +799,13 @@ step 6 removes it.
    first thing that runs. Then the rest of the example and the
    template, run through a proxy that buffers, a restart and a deploy
    with old pages open.
+   Built (2026-12-24): the example's order page (`get_order`, live)
+   and the retry it calls (`retry_payment`), the only Datastar the
+   example had; `test-project` opens its stream as the engine does.
+   Clicked through in headless Chromium against `dev`, and the server
+   killed under an open page (the notice after about 2 s). Not run: a
+   proxy that buffers, a restart the page lives through, a deploy with
+   old pages open, the template.
 6. Datastar's path, its events and `Datastar-Request` deleted; the
    guides.
 
