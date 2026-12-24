@@ -333,7 +333,7 @@ test "sidecar: a RESULT written into a free slot does not stop the slot being us
     for (&region.slots) |*shm_slot| {
         shm_slot.header.slot_state = .result_written;
         const seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-        @atomicStore(u32, &shm_slot.header.sidecar_seq, seq + 1, .release);
+        @atomicStore(u32, &shm_slot.header.sidecar_seq, shm_layout.sequence_next(seq), .release);
     }
     for (0..10) |_| h.tick_all();
 
@@ -380,7 +380,7 @@ test "sidecar: a RESULT for another request is ignored and the right one still s
     shm_slot.header.response_crc = crc.final();
     shm_slot.header.slot_state = .result_written;
     const seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, seq + 1, .release);
+    @atomicStore(u32, &shm_slot.header.sidecar_seq, shm_layout.sequence_next(seq), .release);
 
     const mark = marks.check("shm: request_id mismatch");
     for (0..10) |_| h.tick_all();
