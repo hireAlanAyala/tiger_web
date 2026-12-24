@@ -215,7 +215,8 @@ const tally_source =
     \\// [render] .show_tally
     \\export function render(ctx: RenderContext): string {
     \\  const total = Number(ctx.prefetched.tally.total);
-    \\  return `<!DOCTYPE html><html><head><title>Tally</title></head><body>
+    \\  return `<!DOCTYPE html><html><head><title>Tally</title>
+    \\<link rel="stylesheet" href="/assets/site.css"></head><body>
     \\<script type="kissly">sig total = ${value(total)};
     \\sig state = "idle";
     \\async function add(name) {
@@ -227,6 +228,7 @@ const tally_source =
     \\<button id="add" onclick="add('pear')">Add ({{total}} so far, {{state}})</button>
     \\<button id="quiet" onclick="/*
     \\export const evil = 1 */ void 0">Quiet</button>
+    \\<img id="mark" src="/assets/mark.svg" alt="">
     \\</body></html>`;
     \\}
     \\
@@ -323,6 +325,46 @@ fn expect_holds(text: []const u8, part: []const u8) !void {
     return error.TestExpectedEqual;
 }
 
+/// The page's own files: a stylesheet that names a font, and an image
+/// that holds a script, which runs nowhere (in an `<img>` none does;
+/// opened as a document, the file's own policy stops it).
+const tally_stylesheet =
+    \\@font-face { font-family: "Mark"; src: url(mark.ttf); }
+    \\#last { font-family: "Mark", sans-serif; color: rgb(1, 2, 3); }
+    \\
+;
+const tally_image =
+    \\<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+    \\<rect width="16" height="16" fill="green"/>
+    \\<script>document.documentElement.setAttribute("data-ran", "1");</script>
+    \\</svg>
+    \\
+;
+
+/// A font of this machine, for the browser to load through the
+/// stylesheet: any TrueType file a page may serve. A machine with a
+/// browser has one; without one the test fails, saying where it looked.
+fn font_find(arena: std.mem.Allocator) ![]const u8 {
+    const fonts = "/usr/share/fonts";
+    var dir = std.fs.openDirAbsolute(fonts, .{ .iterate = true }) catch |err| {
+        std.debug.print("no font: {s} cannot be opened ({s})\n", .{ fonts, @errorName(err) });
+        return error.TestExpectedEqual;
+    };
+    defer dir.close();
+
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".ttf")) continue;
+        const stat = entry.dir.statFile(entry.basename) catch continue;
+        if (stat.size > 1024 * 1024) continue;
+        return entry.dir.readFileAlloc(arena, entry.basename, 1024 * 1024);
+    }
+    std.debug.print("no font: no .ttf file of at most 1 MiB under {s}\n", .{fonts});
+    return error.TestExpectedEqual;
+}
+
 test "scaffolded project: one page of the client's end to end, by HTTP and in a browser" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
@@ -336,6 +378,13 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
     defer dir.close();
 
     try dir.writeFile(.{ .sub_path = "src/tally.ts", .data = tally_source });
+    try dir.makePath("assets");
+    try dir.writeFile(.{ .sub_path = "assets/site.css", .data = tally_stylesheet });
+    try dir.writeFile(.{ .sub_path = "assets/mark.svg", .data = tally_image });
+    try dir.writeFile(.{
+        .sub_path = "assets/mark.ttf",
+        .data = try font_find(shell.arena.allocator()),
+    });
 
     try shell.env.put("TIGERWEB_ZIG", zig_exe);
     try shell.env.put("TIGERWEB_CACHE", try project_tests.toolchain_cache(shell));

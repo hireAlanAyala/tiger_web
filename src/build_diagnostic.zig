@@ -575,6 +575,7 @@ pub const Kind = enum(u8) {
     match_repeated,
     route_pattern_trailing_slash,
     route_pattern_empty_segment,
+    route_pattern_reserved,
     route_parameter_name_empty,
     route_parameter_name_invalid,
     route_shared,
@@ -775,6 +776,10 @@ pub const Kind = enum(u8) {
     asset_not_found,
     asset_path_query,
     asset_url_outside,
+    asset_path_escaped,
+    asset_path_built,
+    asset_path_in_code,
+    asset_path_left,
     asset_cycle,
     asset_extension_unknown,
     asset_too_large,
@@ -783,6 +788,8 @@ pub const Kind = enum(u8) {
     asset_name_refused,
     asset_name_too_long,
     asset_not_file,
+    asset_unreadable,
+    assets_not_directory,
     // The engine's file, as joined (`client_engine_check.zig`).
     engine_file_refused,
 };
@@ -1048,6 +1055,14 @@ const texts_route = .{
         "a path is matched segment by segment, and an empty one matches only a request " ++
             "whose path has `//`, which links and forms do not make",
         "write one `/` between segments: `// match GET /orders/:id`",
+    ),
+    .route_pattern_reserved = error_text(
+        "a route's path is one of the server's own files'",
+        "under `/assets/`, or beginning `/kissly-`",
+        "the server answers every request under `/assets/` and every path that begins " ++
+            "`/kissly-` from the files compiled into it, before it matches any route: " ++
+            "this route would never be reached",
+        "give the route another path: `// match GET /files/:name`",
     ),
     .route_parameter_name_empty = error_text(
         "a route's path has a `:` with no name after it",

@@ -406,8 +406,8 @@ const FileBuild = struct {
         }
     }
 
-    /// The plain paths of the file's markup that name the project's
-    /// files (`client_assets.zig`): each is an edit, or a refusal.
+    /// The paths of the file's literals that name the project's files
+    /// (`client_assets.zig`): each is an edit, or a refusal.
     /// Whether any is an edit.
     fn assets_read(file: *FileBuild) !bool {
         const table = file.project.input.assets orelse return false;
@@ -415,29 +415,44 @@ const FileBuild = struct {
         var rewrites: std.ArrayListUnmanaged(client_assets.Rewrite) = .{};
         var refusals: std.ArrayListUnmanaged(client_assets.MarkupRefusal) = .{};
         var edited = false;
-        for (file.literals, file.pass.pieces.tokens) |*literal, *found| {
-            const tokens = if (found.*) |*tokens| tokens else continue;
+        for (file.literals, file.pass.pieces.tokens, 0..) |*literal, *found, index| {
+            // SQL and the values bound to it reach a database, not a
+            // browser.
+            if (file.sql_literal(@intCast(index))) continue;
             rewrites.clearRetainingCapacity();
             refusals.clearRetainingCapacity();
-            try client_assets.literal_read(
-                arena,
-                table,
-                literal.text,
-                tokens,
-                literal.holes,
-                &rewrites,
-                &refusals,
-            );
+            try client_assets.literal_read(arena, table, .{
+                .text = literal.text,
+                .holes = literal.holes,
+                .tokens = if (found.*) |*tokens| tokens else null,
+                .js_code = literal.js_code,
+            }, &rewrites, &refusals);
             for (rewrites.items) |found_path| {
                 try file.replace(literal, found_path.start, found_path.end, found_path.address);
                 edited = true;
             }
             for (refusals.items) |refusal| {
-                const span = span_of(literal, refusal.start, refusal.end);
-                file.refuse(refusal.kind, span, refusal.name) catch {};
+                // Said as it is written: a hole as its `${...}`.
+                var span = span_of(literal, refusal.start, refusal.end);
+                for (literal.holes) |hole| {
+                    // A hole that ends it, to its `}`.
+                    if (hole.end == refusal.end) span.end = hole.expression.end + 1;
+                }
+                file.refuse(refusal.kind, span, file.content[span.start..span.end]) catch {};
             }
         }
         return edited;
+    }
+
+    /// Whether literal `index` is SQL's: in the arguments of a query,
+    /// or in a hole of a literal that is.
+    fn sql_literal(file: *const FileBuild, index: u32) bool {
+        var at = index;
+        for (0..literals_reader.nesting_max + 1) |_| {
+            if (file.literals[at].sql) return true;
+            at = (file.literals[at].parent orelse return false).literal;
+        }
+        unreachable;
     }
 
     fn replace(

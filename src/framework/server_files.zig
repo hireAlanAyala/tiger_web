@@ -15,11 +15,13 @@
 //! A HEAD is answered here whatever its path: a file's headers, or the
 //! unmapped answer's headers. No route answers one.
 //!
-//! A plain `/assets/...` path is never served: markup names a file by
-//! its plain path and the build rewrites the literal to the address
-//! with the digest, so a plain path that reaches the server was put
-//! together at run time. It gets the unmapped answer, and in
-//! development (`Server.failure_development`) the log says what to do.
+//! A plain `/assets/...` path is never served: a page or a stylesheet
+//! names a file by its plain path and the build rewrites it to the
+//! address with the digest, or refuses the build where it cannot
+//! (`client_assets.zig`). So a plain path that reaches the server was
+//! put together from parts none of which names `/assets/` whole, or by
+//! code in the browser. It gets the unmapped answer, and in development
+//! (`Server.failure_development`) the log says what to do.
 //!
 //! Its own file because `server.zig` is near the blob limit. Functions
 //! that take the server (`Server.Files`), as `server_answers.zig`'s do.
@@ -85,9 +87,13 @@ pub fn ServerFilesType(comptime App: type, comptime Server: type) type {
         fn plain_path_report(server: *const Server, path: []const u8) void {
             if (server.failure_development == null) return;
             log.mark.warn("{s} is not served: a project's file is served only at the " ++
-                "address the build gives it. Write the path whole in a markup literal " ++
-                "(src=\"/assets/app.css\"), which the build rewrites; a path put " ++
-                "together at run time is not rewritten", .{path});
+                "address the build gives it, and the build rewrites a path where it is " ++
+                "written whole (src=\"/assets/app.css\", url(\"/assets/a.png\") in a " ++
+                "stylesheet, a <style> or a style attribute, or a string that is the " ++
+                "path and nothing else). This path was put together when the page was " ++
+                "made or in the browser, from parts the build could not read as one, " ++
+                "or it is the address of an earlier build: write each file's path " ++
+                "whole, and choose among the whole paths", .{path});
         }
     };
 }

@@ -125,3 +125,79 @@ test "scaffolded project: a build refused during dev leaves the server running, 
     } else try processes_in(shell, project_real);
     try std.testing.expectEqual(@as(u32, 0), left);
 }
+
+const sheet_page_source =
+    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\
+    \\// [route] .show_sheet
+    \\// match GET /sheet
+    \\export function route(_req: RouteRequest): RouteResult | null {
+    \\  return { id: "0".repeat(32), data: {} };
+    \\}
+    \\
+    \\// [prefetch] .show_sheet
+    \\export function prefetch() { return {}; }
+    \\
+    \\// [handle] .show_sheet
+    \\export function handle(): string {
+    \\  return "ok";
+    \\}
+    \\
+    \\// [render] .show_sheet
+    \\export function render(_ctx: RenderContext): string {
+    \\  return `<html><head><link rel="stylesheet" href="/assets/site.css"></head>
+    \\<body><p>Sheet.</p></body></html>`;
+    \\}
+    \\
+;
+
+/// The address the build gives `assets/site.css` of these bytes.
+fn sheet_address(shell: *Shell, bytes: []const u8) ![]const u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+    const digest = std.fmt.bytesToHex(hash[0..16].*, .lower);
+    return shell.fmt("href=\"/assets/site.{s}.css\"", .{&digest});
+}
+
+test "scaffolded project: dev builds for a file renamed into assets/, made after it started" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_tests.project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    var dev = try ProjectServer.start(shell, project);
+    defer dev.stop();
+
+    try dev.wait_until_serving();
+    try dev.wait_until_body(.GET, "/", "No items yet");
+
+    // `assets` is made after `dev` started, and its file arrives by a
+    // rename, as an editor's save and `mv` do: nothing is written in
+    // the directory, a name appears in it.
+    const first = "body { margin: 0 }\n";
+    const second = "body { margin: 1px }\n";
+    try dir.makeDir("assets");
+    try dir.writeFile(.{ .sub_path = "site.next", .data = first });
+    try dir.rename("site.next", "assets/site.css");
+    try dir.writeFile(.{ .sub_path = "src/sheet.ts", .data = sheet_page_source });
+    try dev.wait_until_body(.GET, "/sheet", try sheet_address(shell, first));
+
+    // Another renamed over it: the one event is the rename.
+    try dir.writeFile(.{ .sub_path = "site.next", .data = second });
+    try dir.rename("site.next", "assets/site.css");
+    try dev.wait_until_body(.GET, "/sheet", try sheet_address(shell, second));
+
+    // Renamed away: the page names a file that is not there, the build
+    // says so, and the server of the build before goes on.
+    try dir.rename("assets/site.css", "site.gone");
+    try dev.wait_until_log_count("build failed — still running the previous build", 1);
+    const log_text = try dev.log_read();
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "error[asset_not_found]") != null);
+    try dev.wait_until_body(.GET, "/sheet", try sheet_address(shell, second));
+}

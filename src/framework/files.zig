@@ -68,6 +68,12 @@ pub const files_size_max = 16 * 1024 * 1024;
 /// excess: the build refuses (`assets_too_many`); `check` again.
 pub const files_max = 1024;
 
+/// The most files of a project's `assets/`: the table less the one
+/// place kept for the engine's file, whether or not the project has
+/// client syntax, so that adding a first handler attribute to a page
+/// never takes a file's place.
+pub const assets_max = files_max - 1;
+
 /// The longest address. What it bounds: the response's `Content-Type`
 /// and the address fit the header reserve and a request line fits the
 /// parser's header limit with room for its other headers. Why 256: a
@@ -281,14 +287,43 @@ pub fn find(files: []const File, path: []const u8) ?*const File {
 pub const header_size_max = status_line.len +
     "Content-Type: ".len + content_type_size_max + "\r\n".len +
     "Content-Length: ".len + 7 + "\r\n".len +
-    cache_line.len + nosniff_line.len + close_line.len + "\r\n".len;
+    cache_line.len + nosniff_line.len + sandbox_line.len + close_line.len + "\r\n".len;
 
+// The headers of a file's answer, every one, and why each is there:
+//
+// | Header                            | Why                                   |
+// |-----------------------------------|---------------------------------------|
+// | `Content-Type`                    | From the extension, by the fixed      |
+// |                                   | table: what a browser does with the   |
+// |                                   | file, never guessed.                  |
+// | `Content-Length`                  | The body's exact size: the connection |
+// |                                   | is kept, and the next answer follows. |
+// | `Cache-Control: ... immutable`    | The address holds the digest of the   |
+// |                                   | bytes, so the bytes at it never       |
+// |                                   | change: kept a year, never asked for  |
+// |                                   | again.                                |
+// | `X-Content-Type-Options: nosniff` | A file is what its type says and      |
+// |                                   | nothing a browser guesses: a script   |
+// |                                   | only when it is sent as one.          |
+// | `Content-Security-Policy: sandbox`| A file opened as a document of its    |
+// |                                   | own (an SVG's address in the address  |
+// |                                   | bar, a link to it) runs no script and |
+// |                                   | has an origin of its own: it cannot   |
+// |                                   | act as the site on its visitor. It    |
+// |                                   | changes nothing for a file a page     |
+// |                                   | loads: the policy of a stylesheet, an |
+// |                                   | image, a font or a script is its      |
+// |                                   | page's, not its own answer's.         |
+// | `Connection: close`               | Only when the request asked for it.   |
+//
+// No cookie and no `Vary`: a file is nobody's, the same for every
+// visitor. No `ETag` or `Last-Modified`: an address is never asked for
+// again, so nothing is revalidated.
 const content_type_size_max = 64;
 const status_line = "HTTP/1.1 200 OK\r\n";
 const cache_line = "Cache-Control: " ++ cache_control ++ "\r\n";
-/// A file is what its type says and nothing a browser guesses: a
-/// script only when it is sent as one.
 const nosniff_line = "X-Content-Type-Options: nosniff\r\n";
+const sandbox_line = "Content-Security-Policy: sandbox\r\n";
 const close_line = "Connection: close\r\n";
 
 comptime {
@@ -303,8 +338,8 @@ comptime {
 }
 
 /// The response's status line and headers for `file`, into `buffer`:
-/// its type, its exact length, the cache header, and `Connection:
-/// close` when the connection is not kept. No cookie: a file is
+/// the headers of the table above, and `Connection: close` when the
+/// connection is not kept. No cookie: a file is
 /// nobody's. Returns the bytes written.
 pub fn header_write(buffer: []u8, file: *const File, keep_alive: bool) u32 {
     assert(buffer.len >= header_size_max);
@@ -319,7 +354,7 @@ pub fn header_write(buffer: []u8, file: *const File, keep_alive: bool) u32 {
     writer.writeAll("\r\nContent-Length: ") catch unreachable;
     var digits: [10]u8 = undefined;
     writer.writeAll(stdx.format_u32(&digits, @intCast(file.bytes.len))) catch unreachable;
-    writer.writeAll("\r\n" ++ cache_line ++ nosniff_line) catch unreachable;
+    writer.writeAll("\r\n" ++ cache_line ++ nosniff_line ++ sandbox_line) catch unreachable;
     if (!keep_alive) writer.writeAll(close_line) catch unreachable;
     writer.writeAll("\r\n") catch unreachable;
     assert(stream.pos > 0);
@@ -423,11 +458,12 @@ test "files: the headers of a response" {
             "Content-Length: 10\r\n" ++
             "Cache-Control: public, max-age=31536000, immutable\r\n" ++
             "X-Content-Type-Options: nosniff\r\n" ++
+            "Content-Security-Policy: sandbox\r\n" ++
             "\r\n",
         buffer[0..header_write(&buffer, &file, true)],
     );
     const closed = buffer[0..header_write(&buffer, &file, false)];
-    try testing.expect(std.mem.endsWith(u8, closed, "nosniff\r\nConnection: close\r\n\r\n"));
+    try testing.expect(std.mem.endsWith(u8, closed, "sandbox\r\nConnection: close\r\n\r\n"));
     try testing.expect(std.mem.indexOf(u8, closed, "Set-Cookie") == null);
 }
 

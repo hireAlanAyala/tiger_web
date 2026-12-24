@@ -78,6 +78,33 @@ pub fn example(kind: Kind) ?Example {
             .at = "../../fonts/inter.woff2",
             .name = "../../fonts/inter.woff2",
         },
+        .asset_path_escaped => .{
+            .path = "assets/css/site.css",
+            .source = ".hero {\n  background: url(\\2e\\2e/logo.png);\n}\n",
+            .at = "url(\\2e\\2e/logo.png)",
+            .name = "../logo.png",
+        },
+        .asset_path_built => .{
+            .path = page,
+            .source = "export function render(ctx) {\n" ++
+                "  return `<img src=\"/assets/${ctx.theme}.png\" alt=\"\">`;\n}\n",
+            .at = "/assets/${ctx.theme}.png",
+            .name = "/assets/${ctx.theme}.png",
+        },
+        .asset_path_in_code => .{
+            .path = page,
+            .source = render("<img id=\"logo\" alt=\"\" " ++
+                "onclick=\"logo.src = '/assets/logo.png'\">"),
+            .at = "/assets/logo.png",
+            .after = "logo.src = '",
+            .name = "/assets/logo.png",
+        },
+        .asset_path_left => .{
+            .path = "assets/css/site.css",
+            .source = ".hero::after {\n  content: \"/assets/logo.png\";\n}\n",
+            .at = "\"/assets/logo.png\"",
+            .name = "\"/assets/logo.png\"",
+        },
         .asset_cycle => .{
             .path = "assets/theme.css",
             .source = "@import \"base.css\";\n",
@@ -120,6 +147,17 @@ pub fn example(kind: Kind) ?Example {
         },
         .asset_not_file => .{
             .path = "assets/shared.css",
+            .source = "",
+            .at = "",
+        },
+        .asset_unreadable => .{
+            .path = "assets/private.css",
+            .source = "",
+            .at = "",
+            .name = "AccessDenied",
+        },
+        .assets_not_directory => .{
+            .path = "assets",
             .source = "",
             .at = "",
         },

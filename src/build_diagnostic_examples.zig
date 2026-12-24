@@ -268,6 +268,12 @@ fn example_route_a(kind: Kind) ?Example {
             .at = "/orders//items",
             .in = "[route] .get_order",
         },
+        .route_pattern_reserved => .{
+            .path = ts,
+            .source = route ++ "// match GET /assets/:name\n",
+            .at = "/assets/:name",
+            .in = "[route] .get_order",
+        },
         .route_parameter_name_empty => .{
             .path = ts,
             .source = route ++ "// match GET /orders/:\n",

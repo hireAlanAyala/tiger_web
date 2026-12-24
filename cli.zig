@@ -1482,36 +1482,75 @@ fn signal_handler(_: c_int) callconv(.C) void {
 // File watcher — inotify (Linux) or stat polling (macOS)
 // =============================================================
 
+/// What the watcher asks the kernel to tell it of a directory: every
+/// way a file in it comes, goes or changes. A file written in place
+/// (`MODIFY`), made or removed (`CREATE`, `DELETE`), and renamed into
+/// or out of it (`MOVED_TO`, `MOVED_FROM`): an editor that saves by
+/// writing a temporary file and renaming it over the old one, `mv`, and
+/// `git checkout` make only the last two.
+const watch_mask: u32 = if (builtin.os.tag == .linux)
+    std.os.linux.IN.MODIFY | std.os.linux.IN.CREATE | std.os.linux.IN.DELETE |
+        std.os.linux.IN.MOVED_TO | std.os.linux.IN.MOVED_FROM
+else
+    0;
+
+/// The project's own files (`src/annotation_files.zig`): the build
+/// compiles them in, so a change to one is a change.
+const watch_assets = "assets";
+
 const FileWatcher = struct {
     inotify_fd: if (builtin.os.tag == .linux) i32 else void,
+    /// The project's directory itself: watched for `assets` being made,
+    /// renamed or removed, and for nothing else (the server writes its
+    /// database and its logs there).
+    project_watch: i32,
+    gpa: std.mem.Allocator,
     path: []const u8,
     last_mtime: i128,
 
     fn init(gpa: std.mem.Allocator, path: []const u8) !FileWatcher {
         if (builtin.os.tag == .linux) {
             const fd = try std.posix.inotify_init1(0); // blocking
-
-            // Watch the directory and all subdirectories recursively.
-            const real_path = std.fs.cwd().realpathAlloc(gpa, path) catch null;
-            defer if (real_path) |rp| gpa.free(rp);
-
-            const watch_root = real_path orelse path;
-
-            try add_watches_recursive(fd, gpa, watch_root);
-            // The project's own files (`src/annotation_files.zig`): the
-            // build compiles them in, so a change to one is a change. A
-            // directory made after `dev` started is seen at its next
-            // start.
-            add_watches_recursive(fd, gpa, "assets") catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
+            const project_watch = try std.posix.inotify_add_watch(
+                fd,
+                ".",
+                std.os.linux.IN.CREATE | std.os.linux.IN.DELETE |
+                    std.os.linux.IN.MOVED_TO | std.os.linux.IN.MOVED_FROM,
+            );
+            var watcher: FileWatcher = .{
+                .inotify_fd = fd,
+                .project_watch = project_watch,
+                .gpa = gpa,
+                .path = path,
+                .last_mtime = 0,
             };
-
-            return .{ .inotify_fd = fd, .path = path, .last_mtime = 0 };
+            try watcher.watch_trees(true);
+            return watcher;
         } else {
             // macOS: no inotify. Use stat polling (walks subdirs naturally).
-            return .{ .inotify_fd = {}, .path = path, .last_mtime = get_dir_mtime(path) catch 0 };
+            return .{
+                .inotify_fd = {},
+                .project_watch = 0,
+                .gpa = gpa,
+                .path = path,
+                .last_mtime = get_dir_mtime(path) catch 0,
+            };
         }
+    }
+
+    /// Watch every directory of the source tree and of `assets/` as
+    /// they are now. Asked again whenever a directory comes or goes: a
+    /// watch of a directory already watched is the same watch.
+    fn watch_trees(self: *FileWatcher, first: bool) !void {
+        if (builtin.os.tag != .linux) return;
+        add_watches_recursive(self.inotify_fd, self.gpa, self.path) catch |err| {
+            // The source directory is there when `dev` starts.
+            if (first) return err;
+        };
+        add_watches_recursive(self.inotify_fd, self.gpa, watch_assets) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => if (first) return err,
+        };
     }
 
     /// Wait for a file change. Returns true if a change was detected,
@@ -1526,14 +1565,15 @@ const FileWatcher = struct {
             }};
             const n = std.posix.poll(&fds, timeout_ms) catch return false;
             if (n == 0) return false; // timeout
-            // Drain the inotify event buffer and check for new directories.
-            self.drain_and_update_watches();
+            var changed = self.drain_and_update_watches();
             // Brief pause to coalesce rapid saves (editor write + rename),
             // then drain what arrived during it: one save is one change,
             // not two rebuilds.
             std.time.sleep(200 * std.time.ns_per_ms);
-            if (std.posix.poll(&fds, 0) catch 0 > 0) self.drain_and_update_watches();
-            return true;
+            if (std.posix.poll(&fds, 0) catch 0 > 0) {
+                if (self.drain_and_update_watches()) changed = true;
+            }
+            return changed;
         } else {
             // macOS: poll every second, up to timeout.
             const iterations: u32 = if (timeout_ms < 0) std.math.maxInt(u32) else blk: {
@@ -1552,41 +1592,32 @@ const FileWatcher = struct {
         }
     }
 
-    /// Drain inotify events. If any IN_CREATE events for directories appear,
-    /// add new watches (handles mkdir src/subdir/ during dev).
-    fn drain_and_update_watches(self: *FileWatcher) void {
-        if (builtin.os.tag != .linux) return;
+    /// Drain inotify events: whether any is a change to what is
+    /// watched. An event of a directory (made, removed, renamed, in
+    /// either tree or `assets` itself) has the trees watched again.
+    fn drain_and_update_watches(self: *FileWatcher) bool {
+        if (builtin.os.tag != .linux) return false;
+        var changed = false;
+        var directories = false;
         var buf: [4096]u8 align(@alignOf(std.os.linux.inotify_event)) = undefined;
         while (true) {
             const len = std.posix.read(self.inotify_fd, &buf) catch break;
             if (len == 0) break;
 
-            // Parse events to detect IN_CREATE|IN_ISDIR.
             var offset: usize = 0;
             while (offset < len) {
                 const event: *const std.os.linux.inotify_event = @alignCast(@ptrCast(&buf[offset]));
-                const is_create = event.mask & std.os.linux.IN.CREATE != 0;
-                const is_dir = event.mask & std.os.linux.IN.ISDIR != 0;
-                if (is_create and is_dir) {
-                    // New directory created — add a watch.
-                    if (event.getName()) |name| {
-                        var path_buf: [512]u8 = undefined;
-                        const sub_opt = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{
-                            self.path,
-                            name,
-                        });
-                        if (sub_opt) |sub_path| {
-                            _ = std.posix.inotify_add_watch(
-                                self.inotify_fd,
-                                sub_path,
-                                std.os.linux.IN.MODIFY |
-                                    std.os.linux.IN.CREATE |
-                                    std.os.linux.IN.DELETE,
-                            ) catch {};
-                        } else |_| {}
-                    }
-                }
                 offset += @sizeOf(std.os.linux.inotify_event) + event.len;
+                if (event.wd == self.project_watch) {
+                    // Of the project's directory, only `assets`.
+                    const name = event.getName() orelse continue;
+                    if (!std.mem.eql(u8, name, watch_assets)) continue;
+                    directories = true;
+                    changed = true;
+                    continue;
+                }
+                changed = true;
+                if (event.mask & std.os.linux.IN.ISDIR != 0) directories = true;
             }
 
             // Non-blocking: check if more events available.
@@ -1598,6 +1629,8 @@ const FileWatcher = struct {
             const ready = std.posix.poll(&poll_fds, 0) catch break;
             if (ready == 0) break;
         }
+        if (directories) self.watch_trees(false) catch {};
+        return changed;
     }
 };
 
@@ -1607,11 +1640,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
     const root_z = try gpa.dupeZ(u8, root);
     defer gpa.free(root_z);
 
-    _ = try std.posix.inotify_add_watch(
-        fd,
-        root_z,
-        std.os.linux.IN.MODIFY | std.os.linux.IN.CREATE | std.os.linux.IN.DELETE,
-    );
+    _ = try std.posix.inotify_add_watch(fd, root_z, watch_mask);
 
     // Walk subdirectories.
     var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch return;
@@ -1625,11 +1654,7 @@ fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !voi
         const sub_path = std.fmt.allocPrintZ(gpa, "{s}/{s}", .{ root, entry.path }) catch continue;
         defer gpa.free(sub_path);
 
-        _ = std.posix.inotify_add_watch(
-            fd,
-            sub_path,
-            std.os.linux.IN.MODIFY | std.os.linux.IN.CREATE | std.os.linux.IN.DELETE,
-        ) catch continue;
+        _ = std.posix.inotify_add_watch(fd, sub_path, watch_mask) catch continue;
     }
 }
 

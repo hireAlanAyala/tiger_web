@@ -337,6 +337,12 @@ fn tidy_control_characters(file: SourceFile, errors: *Errors) void {
         if (file.has_extension(extension)) return;
     }
 
+    // Tiger-web addition: a fixture of another project, fetched whole
+    // and held to the digest of the file as fetched
+    // (`css_tokenizer.zig`'s test): its tabs are its authors', and a
+    // byte changed here would be a fixture nobody published.
+    if (std.mem.endsWith(u8, file.path, "testdata/css_component_value_list.json")) return;
+
     const allowed = .{
         .@"\r" = file.has_extension(".bat"),
 

@@ -9,8 +9,10 @@
 //
 // Run by `zig build test-project` (src/project_tests_client.zig), which
 // builds the project, starts its server and gives its address. The page
-// is that test's `/tally`: a signals script, a handler, two `{{ }}`, and
-// a call of a write operation whose render sends markup and a signal.
+// is that test's `/tally`: a signals script, a handler, two `{{ }}`, a
+// call of a write operation whose render sends markup and a signal, and
+// three files of the project's `assets/` (a stylesheet, its font, an
+// image).
 // No browser: the run fails, naming where it looked.
 import { launch } from './chromium.js'
 
@@ -51,6 +53,15 @@ try {
   const src = await js(`document.querySelector('script[src^="/kissly-"]').getAttribute('src')`)
   check('the page names the engine\'s file by its digest', /^\/kissly-[0-9a-f]{32}\.js$/.test(src), true)
   check('the document carries its answer in one inert script', await js(`document.querySelectorAll('script[type="kissly-answer"]').length`), 1)
+  // The project's own files, each answered with `Content-Security-Policy:
+  // sandbox`: the policy of a file a page loads is the page's, not the
+  // file's own, so a stylesheet, its font, an image and the engine's
+  // script load as before.
+  check('the stylesheet of assets/ is applied', await js(`getComputedStyle(document.getElementById('last')).color`), 'rgb(1, 2, 3)')
+  check('the font the stylesheet names is fetched and loaded', await js(`document.fonts.load('16px Mark').then((faces) => faces.length === 1 && faces[0].status === 'loaded')`), true)
+  check('the image of assets/ is shown', await js(`document.getElementById('mark').naturalWidth`), 16)
+  const mark = await js(`document.getElementById('mark').getAttribute('src')`)
+  check('the image is named by its digest', /^\/assets\/mark\.[0-9a-f]{32}\.svg$/.test(mark), true)
   const before = await button()
   const shown = /^Add \((\d+) so far, idle\)$/.exec(before)
   check('the bindings show the signals\' first values: the server\'s through `value`, and a literal', shown !== null, true)
@@ -72,6 +83,12 @@ try {
 
   check('no policy violation: the page, the engine\'s file, the handler, the call and its answer', await js('window.__violations'), [])
   check('nothing in the console', logs.filter((line) => /error|EXCEPTION|violat/i.test(line)), [])
+
+  // The same image opened as a document of its own: its script does not
+  // run. (Checked last: the browser says so in its console.)
+  await cdp('Page.navigate', { url: base + mark })
+  await until(`document.readyState === 'complete' && document.documentElement.localName === 'svg'`, 'the image as a document')
+  check('a file opened as a document runs no script', await js(`document.documentElement.getAttribute('data-ran')`), null)
 } catch (error) {
   results.push({ name: 'the run', pass: false })
   console.log(`FAIL  the run stopped: ${error.stack ?? error}`)

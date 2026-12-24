@@ -60,7 +60,7 @@ pub const SimIO = struct {
     const client_buf_size = (request_size_max + http.send_buf_max) * 2;
     /// What a client holds of the server's responses: a response from a
     /// large buffer (`http.response_large_max`) and what follows it.
-    const client_recv_size = (request_size_max + http.response_large_max) * 2;
+    pub const client_recv_size = (request_size_max + http.response_large_max) * 2;
 
     /// Pending completion queue.
     pending: [max_pending]PendingOp,

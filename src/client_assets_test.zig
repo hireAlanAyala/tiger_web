@@ -7,6 +7,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
+const stdx = @import("stdx");
 
 const client_assets = @import("client_assets.zig");
 const client_build = @import("client_build.zig");
@@ -126,7 +127,14 @@ test "client_assets: a stylesheet's url() and @import are rewritten, the rest le
         \\.c { background: url(//cdn.example/logo.png), url(/static/logo.png); }
         \\.d { background: url(data:image/png;base64,AAAA); filter: url(#blur); }
         \\.e { content: "url(missing.png)"; background: url(); }
-        \\.f { background: url(lo\67o.png); my-url(missing.png): 0 }
+        \\.f { my-url(missing.png): 0; content: "https://cdn.example/assets/x.png" }
+        \\@import"base.css";
+        \\.g { background: image-set("../img/logo.png" 1x, url(../img/logo.png) 2x,
+        \\  "../img/logo.png" type("image/png") 3x); }
+        \\.h { background: -webkit-image-set('/assets/img/logo.png' 1x) }
+        \\@font-face { src: src("../fonts/inter.woff2"), Url(../fonts/inter.woff2) }
+        \\.i { mask: url(../img/logo.png#a?b); } /* /assets/img/gone.png */
+        \\@namespace svg url(http://www.w3.org/2000/svg);
         \\
     ;
     const project = try project_build(arena, &.{
@@ -151,7 +159,14 @@ test "client_assets: a stylesheet's url() and @import are rewritten, the rest le
         \\.c {{ background: url(//cdn.example/logo.png), url(/static/logo.png); }}
         \\.d {{ background: url(data:image/png;base64,AAAA); filter: url(#blur); }}
         \\.e {{ content: "url(missing.png)"; background: url(); }}
-        \\.f {{ background: url(lo\67o.png); my-url(missing.png): 0 }}
+        \\.f {{ my-url(missing.png): 0; content: "https://cdn.example/assets/x.png" }}
+        \\@import"{[base]s}";
+        \\.g {{ background: image-set("{[logo]s}" 1x, url({[logo]s}) 2x,
+        \\  "{[logo]s}" type("image/png") 3x); }}
+        \\.h {{ background: -webkit-image-set('{[logo]s}' 1x) }}
+        \\@font-face {{ src: src("{[font]s}"), Url({[font]s}) }}
+        \\.i {{ mask: url({[logo]s}#a?b); }} /* /assets/img/gone.png */
+        \\@namespace svg url(http://www.w3.org/2000/svg);
         \\
     , .{ .base = base, .font = font, .logo = logo });
     const site = project.find("css/site.css");
@@ -202,23 +217,64 @@ test "client_assets: a stylesheet's refusals, each at the URL" {
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
-    const sheet = ".a { background: url(img/gone.png), url(/assets/logo.png?v=2), " ++
-        "url(../logo.png), url(/assets/Logo.png#x), url(logo.png) }\n";
+    const sheet =
+        \\.a { background: url(img/gone.png), url(/assets/logo.png?v=2),
+        \\  url(../logo.png), url(/assets/Logo.png#x), url(logo.png) }
+        \\.b { background: url(\2e\2e/logo.png), url("\2f assets/logo.png") }
+        \\.c { background: url(/ASSETS/logo.png), url("/x/../assets/logo.png") }
+        \\.d { background: url(http:/assets/logo.png), url(" logo.png") }
+        \\.e { background: url(%2e%2e/logo.png), url(/assets/lo go.png) }
+        \\.f { content: "/assets/logo.png"; --image: /assets/logo.png; }
+        \\.g { content: 'see /Assets/logo.png'; background: url(/assets\/logo.png) }
+        \\.h { background: image-set("gone.png" 1x) } @import"gone.css";
+        \\
+    ;
     const project = try project_build(arena, &.{
         asset("css/site.css", sheet),
         asset("css/logo.png", png),
         asset("logo.png", png),
     });
-    const expected = [_]struct { kind: Kind, at: []const u8 }{
+    const Want = struct { kind: Kind, at: []const u8, name: ?[]const u8 = null };
+    const expected = [_]Want{
         .{ .kind = .asset_not_found, .at = "img/gone.png" },
         .{ .kind = .asset_path_query, .at = "/assets/logo.png?v=2" },
         .{ .kind = .asset_not_found, .at = "/assets/Logo.png#x" },
+        // Written with an escape: read as CSS reads it, and refused.
+        .{ .kind = .asset_path_escaped, .at = "url(\\2e\\2e/logo.png)", .name = "../logo.png" },
+        .{
+            .kind = .asset_path_escaped,
+            .at = "\"\\2f assets/logo.png\"",
+            .name = "/assets/logo.png",
+        },
+        // In another case; through a `..`; as `http:/`; with a space.
+        .{ .kind = .asset_not_found, .at = "/ASSETS/logo.png" },
+        .{ .kind = .asset_path_escaped, .at = "/x/../assets/logo.png" },
+        .{ .kind = .asset_path_escaped, .at = "http:/assets/logo.png" },
+        .{ .kind = .asset_path_escaped, .at = " logo.png" },
+        .{ .kind = .asset_path_escaped, .at = "%2e%2e/logo.png" },
+        // No URL to CSS, and no reference: left, and said.
+        .{ .kind = .asset_path_left, .at = "url(/assets/lo go.png)" },
+        .{ .kind = .asset_path_left, .at = "\"/assets/logo.png\"" },
+        .{ .kind = .asset_path_left, .at = "/assets/" },
+        .{ .kind = .asset_path_left, .at = "'see /Assets/logo.png'" },
+        .{
+            .kind = .asset_path_escaped,
+            .at = "url(/assets\\/logo.png)",
+            .name = "/assets/logo.png",
+        },
+        .{ .kind = .asset_not_found, .at = "gone.png" },
+        .{ .kind = .asset_not_found, .at = "gone.css" },
     };
+    for (project.refusals) |refusal| {
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(refusal.kind), refusal.name });
+        try testing.expect(refusal.end > refusal.start);
+    }
     try testing.expectEqual(expected.len, project.refusals.len);
     for (expected, project.refusals) |want, refusal| {
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(want.kind), want.at });
         try testing.expectEqual(want.kind, refusal.kind);
         try testing.expectEqualStrings(want.at, sheet[refusal.start..refusal.end]);
-        try testing.expectEqualStrings(want.at, refusal.name);
+        try testing.expectEqualStrings(want.name orelse want.at, refusal.name);
         try testing.expectEqualStrings(
             "css/site.css",
             project.table.built[refusal.asset].name,
@@ -238,6 +294,62 @@ test "client_assets: a stylesheet's refusals, each at the URL" {
     try testing.expectEqual(@as(usize, 1), outside.refusals.len);
     try testing.expectEqual(Kind.asset_url_outside, outside.refusals[0].kind);
     try testing.expectEqualStrings("../../../logo.png", outside.refusals[0].name);
+}
+
+test "client_assets: the files' size together is of the bytes served" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    // A stylesheet's addresses are longer than the paths it wrote: the
+    // files as read are the most the server takes, to the byte, and
+    // the files as served are past it.
+    const rule = "a{b:url(p.png)}";
+    const rules = 60_000;
+    const sheet = try arena.alloc(u8, rule.len * rules);
+    for (0..rules) |index| {
+        stdx.copy_disjoint(.exact, u8, sheet[index * rule.len ..][0..rule.len], rule);
+    }
+    const blob = try arena.alloc(u8, files.file_size_max);
+    @memset(blob, 0xFF);
+    const rest = files.files_size_max - 3 * blob.len - sheet.len - png.len;
+    const assets = [_]Asset{
+        asset("1.jpg", blob),
+        asset("2.jpg", blob),
+        asset("3.jpg", blob),
+        asset("4.jpg", blob[0..rest]),
+        asset("p.png", png),
+        asset("site.css", sheet),
+    };
+    var read: usize = 0;
+    for (assets) |file| read += file.bytes.len;
+    try testing.expectEqual(@as(usize, files.files_size_max), read);
+
+    const project = try project_build(arena, &assets);
+    try testing.expectEqual(@as(usize, 1), project.refusals.len);
+    const refusal = project.refusals[0];
+    try testing.expectEqual(Kind.assets_too_large, refusal.kind);
+    try testing.expectEqualStrings("site.css", project.table.built[refusal.asset].name);
+    var served: usize = 0;
+    for (project.table.built) |file| served += file.bytes.len;
+    try testing.expect(served > files.files_size_max);
+    try testing.expect(project.find("site.css").bytes.len <= files.file_size_max);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{served}), refusal.name);
+
+    // One rule fewer in all, and one byte fewer: built.
+    const fits = [_]Asset{
+        asset("1.jpg", blob),
+        asset("2.jpg", blob),
+        asset("3.jpg", blob[0 .. blob.len - (served - files.files_size_max)]),
+        asset("4.jpg", blob[0..rest]),
+        asset("p.png", png),
+        asset("site.css", sheet),
+    };
+    const built = try project_build(arena, &fits);
+    try testing.expectEqual(@as(usize, 0), built.refusals.len);
+    var total: usize = 0;
+    for (built.table.built) |file| total += file.bytes.len;
+    try testing.expectEqual(@as(usize, files.files_size_max), total);
 }
 
 test "client_assets: a circle of stylesheets is refused once, and a file that imports itself" {
@@ -288,23 +400,31 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
     const source =
         \\export function render(ctx) {
         \\  const base = "https://cdn.example";
+        \\  const sheet = ctx.dark ? "/assets/app.css" : `/assets/app.css`;
+        \\  const raw = String.raw`/assets/img/logo.png#top`;
         \\  return `<html><head><link rel="stylesheet" href="/assets/app.css">
-        \\<link rel=icon href=/assets/img/logo.png></head><body>
-        \\<img src='/assets/img/logo.png#top' alt="/assets/img/logo.png is the logo">
+        \\<link rel=icon href=/assets/img/logo.png><link rel="stylesheet" href="${sheet}">
+        \\<style>@import"/assets/app.css"; .a { background: image-set("/assets/img/logo.png" 1x) }
+        \\/* /assets/gone.css */</style></head><body>
+        \\<img src='/assets/img/logo.png#top?x' alt="/assets/img/logo.png is the logo">
         \\<img srcset="/assets/img/logo.png 1x,/assets/img/logo.png 2x,
-        \\  /assets/img/logo.png 3x">
-        \\<p>The stylesheet is /assets/app.css.</p>
+        \\  /assets/img/logo.png 3x" src=" /assets/img/logo.png">
+        \\<p>The stylesheet is /assets/app.css.</p><!-- /assets/gone.css -->
+        \\<textarea>/assets/gone.css</textarea>
         \\<a href="https://cdn.example/assets/app.css">elsewhere</a>
-        \\<a href="${base}/assets/app.css">glued</a>
-        \\<img src="/assets/img/${ctx.name}.png"><img src="/assets/img/logo.png${ctx.cut}">
+        \\<a href="${base}${ctx.path}" class="${ctx.dark ? "dark" : "light"}">joined</a>
         \\<a href="/static/assets/app.css" data-next="x:/assets/app.css">other</a>
-        \\<div style="background: url(/assets/img/logo.png)"></div>
+        \\<div style="color: ${ctx.color}; background: url(/assets/img/logo.png)"></div>
+        \\<div style="background: url(&quot;/assets/img/logo.png&quot;) no-repeat"></div>
         \\</body></html>`;
         \\}
-        \\const note = "see /assets/app.css";
+        \\const rows = db.query("select * from files where path = '/assets/gone.css'");
         \\
     ;
     const page = try page_build(arena, &project.table, source);
+    for (page.list.errors_slice()) |found| {
+        std.debug.print("{s}: {s}\n", .{ @tagName(found.kind), found.name.slice() });
+    }
     try testing.expectEqual(@as(u32, 0), page.list.errors_total);
     // No client syntax: no engine, and still a copy.
     try testing.expect(!page.output.active);
@@ -313,20 +433,25 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
     const expected = try std.fmt.allocPrint(arena,
         \\export function render(ctx) {{
         \\  const base = "https://cdn.example";
+        \\  const sheet = ctx.dark ? "{[css]s}" : `{[css]s}`;
+        \\  const raw = String.raw`{[logo]s}#top`;
         \\  return `<html><head><link rel="stylesheet" href="{[css]s}">
-        \\<link rel=icon href={[logo]s}></head><body>
-        \\<img src='{[logo]s}#top' alt="{[logo]s} is the logo">
+        \\<link rel=icon href={[logo]s}><link rel="stylesheet" href="${{sheet}}">
+        \\<style>@import"{[css]s}"; .a {{ background: image-set("{[logo]s}" 1x) }}
+        \\/* /assets/gone.css */</style></head><body>
+        \\<img src='{[logo]s}#top?x' alt="{[logo]s} is the logo">
         \\<img srcset="{[logo]s} 1x,{[logo]s} 2x,
-        \\  {[logo]s} 3x">
-        \\<p>The stylesheet is /assets/app.css.</p>
+        \\  {[logo]s} 3x" src=" {[logo]s}">
+        \\<p>The stylesheet is /assets/app.css.</p><!-- /assets/gone.css -->
+        \\<textarea>/assets/gone.css</textarea>
         \\<a href="https://cdn.example/assets/app.css">elsewhere</a>
-        \\<a href="${{base}}/assets/app.css">glued</a>
-        \\<img src="/assets/img/${{ctx.name}}.png"><img src="/assets/img/logo.png${{ctx.cut}}">
+        \\<a href="${{base}}${{ctx.path}}" class="${{ctx.dark ? "dark" : "light"}}">joined</a>
         \\<a href="/static/assets/app.css" data-next="x:/assets/app.css">other</a>
-        \\<div style="background: url(/assets/img/logo.png)"></div>
+        \\<div style="color: ${{ctx.color}}; background: url({[logo]s})"></div>
+        \\<div style="background: url(&quot;{[logo]s}&quot;) no-repeat"></div>
         \\</body></html>`;
         \\}}
-        \\const note = "see /assets/app.css";
+        \\const rows = db.query("select * from files where path = '/assets/gone.css'");
         \\
     , .{ .css = css, .logo = logo });
     try testing.expectEqualStrings(expected, page.output.copies[0]);
@@ -340,8 +465,8 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
     // Beside the client's syntax: both are rewritten, and an attribute
     // the client's build rewrites whole is the client's.
     const client = "export const page = `<html><head><link href=\"/assets/app.css\"></head>" ++
-        "<img src=\"/assets/img/logo.png\" title=\"/assets/app.css {{1}}\" " ++
-        "onclick=\"go( /assets/ )\"><p>{{2}}</p></html>`;\n";
+        "<img src=\"/assets/img/logo.png\" title=\"{{1}}\" " ++
+        "onclick=\"go( 1 / assets / 2 )\"><p>{{2}}</p></html>`;\n";
     const both = try page_build(arena, &project.table, client);
     try testing.expectEqual(@as(u32, 0), both.list.errors_total);
     try testing.expect(both.output.active);
@@ -353,35 +478,198 @@ test "client_assets: markup's plain paths are rewritten in attributes' values, a
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, copy, css));
 }
 
-test "client_assets: markup's refusals, each at the path" {
+test "client_assets: a literal's refusals, each at the path: none is left" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
     const project = try project_build(arena, &.{asset("img/logo.png", png)});
-    const source = "export const page = `<img src=\"/assets/img/logo.png?v=1#x\">" ++
-        "<img srcset=\"/assets/img/logo.png 1x, /assets/img/logo2.png#frag 2x\">" ++
-        "<link href=\"/assets/\">`;\n";
-    const page = try page_build(arena, &project.table, source);
-    const expected = [_]struct { kind: Kind, at: []const u8, name: []const u8 }{
+    const Case = struct { kind: Kind, source: []const u8, at: []const u8 };
+    const cases = [_]Case{
         .{
             .kind = .asset_path_query,
+            .source = "`<img src=\"/assets/img/logo.png?v=1#x\">`",
             .at = "/assets/img/logo.png?v=1#x",
-            .name = "/assets/img/logo.png?v=1#x",
         },
         .{
             .kind = .asset_not_found,
+            .source = "`<img srcset=\"/assets/img/logo.png 1x, /assets/img/logo2.png#f 2x\">`",
             .at = "/assets/img/logo2.png",
-            .name = "/assets/img/logo2.png",
         },
-        .{ .kind = .asset_not_found, .at = "/assets/", .name = "/assets/" },
+        .{ .kind = .asset_not_found, .source = "`<link href=\"/assets/\">`", .at = "/assets/" },
+        // A path's end is the value's, white space, or a `srcset`'s
+        // comma: what adjoins it is the path's, and no such file is.
+        .{
+            .kind = .asset_not_found,
+            .source = "`<a href=\"/assets/img/logo.png,x\">`",
+            .at = "/assets/img/logo.png,x",
+        },
+        .{
+            .kind = .asset_not_found,
+            .source = "`<img srcset=\"/assets/img/logo.png,/assets/img/logo.png 2x\">`",
+            .at = "/assets/img/logo.png,/assets/img/logo.png",
+        },
+        // In another case.
+        .{
+            .kind = .asset_not_found,
+            .source = "`<img src=\"/ASSETS/img/logo.png\">`",
+            .at = "/ASSETS/img/logo.png",
+        },
+        // A hole in the path, after it, before it.
+        .{
+            .kind = .asset_path_built,
+            .source = "`<img src=\"/assets/img/${ctx.name}.png\">`",
+            .at = "/assets/img/${ctx.name}.png",
+        },
+        .{
+            .kind = .asset_path_built,
+            .source = "`<img src=\"/assets/img/logo.png${ctx.cut}\">`",
+            .at = "/assets/img/logo.png${ctx.cut}",
+        },
+        .{
+            .kind = .asset_path_built,
+            .source = "`<a href=\"/assets/img/logo.png,${\"x\"}\">`",
+            .at = "/assets/img/logo.png,${\"x\"}",
+        },
+        .{
+            .kind = .asset_path_built,
+            .source = "`<a href=\"${base}/assets/img/logo.png\">`",
+            .at = "${base}/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_built,
+            .source = "`<div style=\"background: url(/assets/img/${ctx.name}.png)\">`",
+            .at = "/assets/img/${ctx.name}.png",
+        },
+        // A string that is a part of a path.
+        .{ .kind = .asset_path_built, .source = "\"/assets/\" + name", .at = "/assets/" },
+        .{ .kind = .asset_path_built, .source = "'/assets/img/' + name", .at = "/assets/img/" },
+        .{
+            .kind = .asset_path_built,
+            .source = "`/assets/img/${name}.png`",
+            .at = "/assets/img/${name}.png",
+        },
+        // Read by the browser as a path of `assets/`, and not written
+        // as one: a character reference, a `..`, a `\`, a line's end.
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<img src=\"&#47;assets/img/logo.png\">`",
+            .at = "&#47;assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<img src=\"/assets&sol;img/logo.png\">`",
+            .at = "/assets&sol;img/logo.png",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<img src=\"/x/../assets/img/logo.png\">`",
+            .at = "/x/../assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<img src=\"\\\\assets/img/logo.png\">`",
+            .at = "\\\\assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<img src=\"/ass\nets/img/logo.png\">`",
+            .at = "/ass\nets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<style>a { background: url(\\\\2f assets/img/logo.png) }</style>`",
+            .at = "url(\\\\2f assets/img/logo.png)",
+        },
+        .{
+            .kind = .asset_path_escaped,
+            .source = "`<p style=\"background: url(/assets/img&#47;logo.png)\">`",
+            .at = "/assets/img&#47;logo.png",
+        },
+        // Where the build rewrites none.
+        .{
+            .kind = .asset_path_left,
+            .source = "`<meta http-equiv=\"refresh\" content=\"0; url=/assets/img/logo.png\">`",
+            .at = "/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_left,
+            .source = "`<p style=\"content: '/assets/img/logo.png'\">`",
+            .at = "'/assets/img/logo.png'",
+        },
+        .{
+            .kind = .asset_path_left,
+            .source = "`<style>a { --image: /assets/img/logo.png }</style>`",
+            .at = "/assets/",
+        },
+        .{
+            .kind = .asset_path_left,
+            .source = "\"see /assets/img/logo.png\"",
+            .at = "/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_left,
+            .source = "css`a { background: url(/assets/img/logo.png) }`",
+            .at = "/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_left,
+            .source = "\"background: url('/assets/img/logo.png')\"",
+            .at = "/assets/img/logo.png",
+        },
+        // Code.
+        .{
+            .kind = .asset_path_in_code,
+            .source = "`<img onclick=\"this.src = '/assets/img/logo.png'\">`",
+            .at = "/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_in_code,
+            .source = "`<img onclick=\"this.src = '&#47;assets/img/logo.png'\">`",
+            .at = "&#47;assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_in_code,
+            .source = "`<p title=\"{{ '/assets/img/logo.png' }}\"></p>`",
+            .at = "/assets/img/logo.png",
+        },
+        .{
+            .kind = .asset_path_in_code,
+            .source = "`<script>fetch(\"/assets/img/logo.png\")</script>`",
+            .at = "/assets/img/logo.png",
+        },
     };
-    try testing.expectEqual(@as(u32, expected.len), page.list.errors_total);
-    for (expected, page.list.errors_slice()) |want, found| {
-        try testing.expectEqual(want.kind, found.kind);
-        try testing.expectEqualStrings(want.at, source[found.span.start..found.span.end]);
-        try testing.expectEqualStrings(want.name, found.name.slice());
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.source});
+        const source = try std.fmt.allocPrint(
+            arena,
+            "export const page = (ctx, base, name, css) => {s};\n",
+            .{case.source},
+        );
+        const page = try page_build(arena, &project.table, source);
+        var count: u32 = 0;
+        for (page.list.errors_slice()) |found| {
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(found.kind), found.name.slice() });
+            if (!std.mem.startsWith(u8, @tagName(found.kind), "asset_")) continue;
+            count += 1;
+            try testing.expectEqual(case.kind, found.kind);
+            try testing.expectEqualStrings(case.at, source[found.span.start..found.span.end]);
+            try testing.expectEqualStrings(case.at, found.name.slice());
+        }
+        try testing.expectEqual(@as(u32, 1), count);
+        // Refused, and so not served: no copy holds the plain path as
+        // an address a browser would ask for.
+        try testing.expect(page.list.errors_total >= 1);
     }
+
+    // The code of `js()`.
+    const code = "export const page = () => `<p>${js(\"x.src = '/assets/img/logo.png'\")}</p>`;\n";
+    const scripted = try page_build(arena, &project.table, code);
+    var in_code: u32 = 0;
+    for (scripted.list.errors_slice()) |found| {
+        if (found.kind == .asset_path_in_code) in_code += 1;
+    }
+    try testing.expectEqual(@as(u32, 1), in_code);
 }
 
 /// The files an example of `kind` is built with: those every example's
@@ -393,8 +681,15 @@ fn example_assets(arena: std.mem.Allocator, kind: Kind) ![]const Asset {
     const own = std.mem.startsWith(u8, example.path, "assets/");
     const name = if (own) example.path["assets/".len..] else "";
     switch (kind) {
-        .asset_not_found, .asset_path_query => assert(!own),
-        .asset_url_outside => try assets.append(asset(name, example.source)),
+        .asset_not_found,
+        .asset_path_query,
+        .asset_path_built,
+        .asset_path_in_code,
+        => assert(!own),
+        .asset_url_outside,
+        .asset_path_escaped,
+        .asset_path_left,
+        => try assets.append(asset(name, example.source)),
         .asset_cycle => {
             const base = examples_assets.cycle_base;
             try assets.append(asset(base.name, base.bytes));
@@ -421,6 +716,12 @@ fn example_assets(arena: std.mem.Allocator, kind: Kind) ![]const Asset {
                 try assets.append(asset(tile, png));
             }
         },
+        .asset_unreadable => try assets.append(.{
+            .name = name,
+            .bytes = "",
+            .size = 0,
+            .unreadable = example.name,
+        }),
         .asset_not_file => try assets.append(.{
             .name = name,
             .bytes = "",
@@ -451,6 +752,9 @@ test "client_assets: every example is refused by the build, with its kind at its
             try testing.expectEqualStrings(example.name, checked.refused.message);
             continue;
         }
+        // Of the directory itself: the build's reading of a real one
+        // says it (`annotation_files.zig`'s test).
+        if (kind == .assets_not_directory) continue;
         count += 1;
         const project = try project_build(arena, try example_assets(arena, kind));
         errdefer std.debug.print("example: {s}\n", .{@tagName(kind)});
@@ -485,5 +789,5 @@ test "client_assets: every example is refused by the build, with its kind at its
         }
     }
     // Every kind of a project's files has an example.
-    try testing.expectEqual(@as(u32, 11), count);
+    try testing.expectEqual(@as(u32, 16), count);
 }

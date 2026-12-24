@@ -9,7 +9,9 @@
 //! bytes served at it, and the plain path is no address. A byte of the
 //! font changed and the project built again: the font, the stylesheet
 //! and the page all name new addresses, and the old ones are gone. A
-//! file the server has no content type for stops the build, by name.
+//! server whose bytes of a file changed after the build does not start.
+//! `assets` that is a link, a file the build may not read, and a file
+//! the server has no content type for each stop the build, by name.
 //!
 //! The project writes none of the client's syntax: it has no engine and
 //! its pages are answered as before, but for the rewritten paths.
@@ -105,6 +107,9 @@ fn served_check(shell: *Shell, port: u16, font_bytes: []const u8) !Served {
         sheet.header("Cache-Control").?,
     );
     try std.testing.expect(sheet.header("Set-Cookie") == null);
+    // What a file is, and that it is never a document of the site's.
+    try std.testing.expectEqualStrings("nosniff", sheet.header("X-Content-Type-Options").?);
+    try std.testing.expectEqualStrings("sandbox", sheet.header("Content-Security-Policy").?);
     try std.testing.expectEqualStrings(
         try shell.fmt("/assets/css/site.{s}.css", .{&digest_hex(sheet.body)}),
         sheet_path,
@@ -218,6 +223,70 @@ test "scaffolded project: its assets/ files are served at the addresses of their
         for ([_][]const u8{ first.font, first.stylesheet }) |old| {
             const gone = try get(shell, server.port, old);
             try std.testing.expectEqualStrings("text/plain", gone.header("Content-Type").?);
+        }
+    }
+
+    // The server's own bytes changed after the build (a disk's fault, a
+    // binary patched): the file is no longer the one its address was
+    // made from, and the server does not start.
+    {
+        const arena = shell.arena.allocator();
+        const binary = try dir.readFileAlloc(arena, "tigerweb/bin/tiger-web", 1 << 30);
+        const marker = "body { font-family: \"Page\", sans-serif; }";
+        const at = std.mem.indexOf(u8, binary, marker) orelse return error.TestExpectedEqual;
+        binary[at + "body { font-family: \"".len] = 'Q';
+        try dir.writeFile(.{ .sub_path = "tampered", .data = binary, .flags = .{ .mode = 0o755 } });
+
+        try shell.pushd(project);
+        defer shell.popd();
+
+        // A server that started would run until the time is up (124).
+        const start = try shell.exec_raw("timeout 20 ./tampered start --port=0 --db=built.db", .{});
+        try std.testing.expect(start.term == .Exited);
+        try std.testing.expect(start.term.Exited != 0);
+        try std.testing.expect(start.term.Exited != 124);
+        for ([_][]const u8{
+            "/assets/css/site.",
+            "the file compiled into this server is not the one the build made that address from",
+        }) |text| {
+            if (std.mem.indexOf(u8, start.stderr, text) != null) continue;
+            std.debug.print("not found: {s}\nin: {s}\n", .{ text, start.stderr });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // `assets` that is a link is not followed, and a file the build may
+    // not read is not left out: each is a refusal the build says, with
+    // no trace of the program's own.
+    {
+        try shell.pushd(project);
+        defer shell.popd();
+
+        try dir.rename("assets", "kept");
+        try dir.symLink("kept", "assets", .{ .is_directory = true });
+        const linked = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try dir.deleteFile("assets");
+        try dir.rename("kept", "assets");
+        try std.posix.fchmodat(dir.fd, "assets/css/site.css", 0, 0);
+        const locked = try shell.exec_raw("{cli} build src/", .{ .cli = cli_exe });
+        try std.posix.fchmodat(dir.fd, "assets/css/site.css", 0o644, 0);
+        const Want = struct { build: std.process.Child.RunResult, texts: []const []const u8 };
+        for ([_]Want{
+            .{ .build = linked, .texts = &.{ "error[assets_not_directory]", "--> assets:1:1" } },
+            .{ .build = locked, .texts = &.{
+                "error[asset_unreadable]",
+                "--> assets/css/site.css:1:1",
+                "AccessDenied",
+            } },
+        }) |want| {
+            try std.testing.expect(want.build.term == .Exited);
+            try std.testing.expectEqual(@as(u8, 1), want.build.term.Exited);
+            try std.testing.expect(std.mem.indexOf(u8, want.build.stderr, ".zig:") == null);
+            for (want.texts) |text| {
+                if (std.mem.indexOf(u8, want.build.stderr, text) != null) continue;
+                std.debug.print("not found: {s}\nin: {s}\n", .{ text, want.build.stderr });
+                return error.TestExpectedEqual;
+            }
         }
     }
 

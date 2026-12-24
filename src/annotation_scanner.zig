@@ -56,6 +56,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
+const served_files = @import("framework/files.zig");
 
 // The checks that read a handler's body as code, and the token reader
 // they share, are in a file of their own (`annotation_body_checks.zig`
@@ -471,6 +472,7 @@ pub fn parse_query_directive(line: []const u8, prefix: []const u8) ?[]const u8 {
 ///   - Segments between / must be non-empty (no //)
 ///   - Param names after : must be non-empty identifiers
 ///   - No trailing slash (except root /)
+///   - Not under `/assets/` and not beginning `/kissly-`
 pub fn validate_route_pattern(pattern: []const u8) ?Kind {
     assert(pattern.len > 0);
     assert(pattern[0] == '/');
@@ -478,6 +480,14 @@ pub fn validate_route_pattern(pattern: []const u8) ?Kind {
 
     // No trailing slash.
     if (pattern[pattern.len - 1] == '/') return .route_pattern_trailing_slash;
+
+    // The server's own files (`framework/files.zig`, `prefixed`): a
+    // request under either prefix is answered from them before any
+    // route is matched.
+    comptime assert(std.mem.eql(u8, served_files.assets_prefix, "/assets/"));
+    comptime assert(std.mem.eql(u8, served_files.engine_prefix, "/kissly-"));
+    if (std.mem.startsWith(u8, pattern, served_files.assets_prefix)) return .route_pattern_reserved;
+    if (std.mem.startsWith(u8, pattern, served_files.engine_prefix)) return .route_pattern_reserved;
 
     // Walk segments.
     var pos: usize = 1; // skip leading /

@@ -48,7 +48,8 @@ pub const texts = .{
         address_why ++ "; a file that is not there has no address, and the server serves " ++
             "nothing at the plain path",
         "put the file in the project's `assets/` directory under this path, or correct " ++
-            "the path: it is taken as written, capitals included",
+            "the path: it is taken as written, capitals included (`/Assets/` names " ++
+            "nothing)",
     ),
     .asset_path_query = error_text(
         "a query on a path under /assets/",
@@ -65,6 +66,48 @@ pub const texts = .{
             "out of the directory",
         "move the file under `assets/` and name it from there, by a relative path or by " ++
             "`/assets/...`",
+    ),
+    .asset_path_escaped = error_text(
+        "a path under /assets/ that is not written as it is read",
+        "a browser reads `{name}` as a path of `assets/`",
+        address_why ++ ", replacing the path's bytes where they are written; so it " ++
+            "takes a path written as a browser asks for it, with no escape or character " ++
+            "reference, no `\\`, no `.` or `..` part past the first of a relative path, " ++
+            "and no white space in or round it",
+        "write the path plainly, from `/assets/` to the file's extension (in a " ++
+            "stylesheet a relative path does too), in quotes where CSS would want an " ++
+            "escape",
+    ),
+    .asset_path_built = error_text(
+        "a path under /assets/ put together when the page is made",
+        "`{name}` is a path only once its parts are joined",
+        address_why ++ "; a path with a `${}` in it or beside it, or a string that is " ++
+            "a part of one, names no file the build can find, and the server serves " ++
+            "nothing at the plain path it becomes",
+        "write each file's path whole, as a string of its own, and choose among the " ++
+            "strings: `${dark ? \"/assets/dark.css\" : \"/assets/light.css\"}`; a string " ++
+            "that is a whole path is rewritten wherever it is used",
+    ),
+    .asset_path_in_code = error_text(
+        "a path under /assets/ in code",
+        "`{name}` is in code, where the build rewrites no path",
+        address_why ++ "; the code of a handler attribute, a `{{ }}`, a `<script>` or " ++
+            "`js()` reaches the browser as it is written, and the server serves nothing " ++
+            "at the plain path",
+        "name the file in the markup, in an attribute the code reads " ++
+            "(`data-src=\"/assets/...\"` is rewritten), or give the code the path as a " ++
+            "value: a string that is the whole path and nothing else is rewritten",
+    ),
+    .asset_path_left = error_text(
+        "a path under /assets/ where the build rewrites none",
+        "`{name}` is not rewritten here",
+        address_why ++ ", where the path stands whole and a browser takes a URL; here " ++
+            "it is a part of something else (a string of other text, a CSS value outside " ++
+            "`url()`, a word after a `=` or a `(`), and would reach the browser as written",
+        "write the path where it is read as one: alone in an attribute's value or as " ++
+            "one of a `srcset`'s; in CSS in `url(\"...\")`, `@import \"...\"` or " ++
+            "`image-set(\"...\")`; or as a string that holds the path and nothing else. " ++
+            "Text a visitor reads, between tags, may name any path",
     ),
     .asset_cycle = error_text(
         "stylesheets that name each other in a circle",
@@ -111,7 +154,7 @@ pub const texts = .{
         "too many files in assets/",
         std.fmt.comptimePrint(
             "the project has more than {d} files",
-            .{files.files_max - 1},
+            .{files.assets_max},
         ),
         "the server finds a file by its address in a table compiled into it; a project " ++
             "with more files than this is serving a tree, which a server made for files " ++
@@ -142,5 +185,21 @@ pub const texts = .{
         "the build compiles the bytes of each file of `assets/` into the server; it " ++
             "follows no link, which may lead outside the project or back into it",
         "put the file itself in `assets/`",
+    ),
+    .asset_unreadable = error_text(
+        "a file of assets/ the build cannot read",
+        "the system refused: {name}",
+        "the build compiles the bytes of every file of `assets/` into the server, so " ++
+            "it reads each; a file it left out would be missing from the server with " ++
+            "no word",
+        "let the build read the file and the directories above it (their permissions), " ++
+            "or take it out of `assets/`",
+    ),
+    .assets_not_directory = error_text(
+        "`assets` is not a directory",
+        "a file or a link, where the project's directory of files goes",
+        "the build compiles the files of the project's `assets/` directory into the " ++
+            "server; it follows no link, which may lead outside the project",
+        "make `assets` a directory of the project and put the files in it, or remove it",
     ),
 };

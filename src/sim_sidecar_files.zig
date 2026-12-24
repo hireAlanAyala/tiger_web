@@ -1,8 +1,8 @@
 //! Sidecar sim tests: the files the server serves from its own binary
 //! (`framework/files.zig`, `framework/server_files.zig`,
 //! `framework/connection_files.zig`; `docs/plans/client-travel.md`,
-//! section 4). The project of the simulation declares five
-//! (`sim_sidecar_project.zig`): the engine's, and four of a project's
+//! section 4). The project of the simulation declares eight
+//! (`sim_sidecar_project.zig`): the engine's, and seven of a project's
 //! own, from no bytes to the most a file may be.
 //!
 //! - A file is answered whole, byte for byte, with its type, its exact
@@ -38,7 +38,7 @@ const unmapped_body = "invalid request\n";
 
 comptime {
     // The cases the sizes are for.
-    assert(App.files.len == 5);
+    assert(App.files.len == 8);
     assert(project.file_engine_size > http.send_buf_max);
     assert(project.file_engine_size < http.response_large_max);
     assert(project.file_large_size > http.response_large_max);
@@ -46,6 +46,7 @@ comptime {
 }
 
 fn file_of(comptime name: []const u8) *const files.File {
+    @setEvalBranchQuota(100_000);
     for (App.files) |*file| {
         if (std.mem.indexOf(u8, file.path, name) != null) return file;
     }
@@ -163,6 +164,7 @@ test "files: every file is answered whole, with its headers and no cookie, no si
             "Content-Length: 19\r\n" ++
             "Cache-Control: public, max-age=31536000, immutable\r\n" ++
             "X-Content-Type-Options: nosniff\r\n" ++
+            "Content-Security-Policy: sandbox\r\n" ++
             "\r\n",
     ));
 }
@@ -223,6 +225,46 @@ test "files: a client that reads slowly is sent the file as it reads" {
     try read_until(&h, &read, want.len);
     try expect_same(want, read.items);
 }
+
+test "files: a turn of the loop sends a file's pieces, never the file" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_http();
+    const allocator = std.testing.allocator;
+    const buffer = try allocator.alloc(u8, files.header_size_max + file_huge.bytes.len);
+    defer allocator.free(buffer);
+
+    var read = std.ArrayList(u8).init(allocator);
+    defer read.deinit();
+
+    // The client takes everything it is sent at once and has room for
+    // more than a turn may send: nothing but the server's own bound
+    // (`connection_files.piece_max`) stops a turn.
+    const want = expected(buffer, file_huge, true);
+    const piece_max = @import("framework/connection_files.zig").piece_max;
+    const sim_client = &h.io.clients[client];
+    comptime assert(pieces_a_turn_max * piece_max < SimIO.client_recv_size);
+    h.io.inject_get(client, file_huge.path);
+    var turns: u32 = 0;
+    var turn_most: usize = 0;
+    while (read.items.len < want.len) : (turns += 1) {
+        try std.testing.expect(turns < 4096);
+        try std.testing.expectEqual(@as(u32, 0), sim_client.recv_len);
+        h.tick_all();
+        turn_most = @max(turn_most, sim_client.recv_len);
+        try drain(&h, &read);
+    }
+    try expect_same(want, read.items);
+    try std.testing.expect(turn_most <= pieces_a_turn_max * piece_max);
+    try std.testing.expect(turns >= want.len / (pieces_a_turn_max * piece_max));
+}
+
+/// The most pieces of a file one turn of the simulation's loop sends a
+/// client that takes all it is sent: what is sent at once when the
+/// request is answered, and what the kernel takes after it.
+const pieces_a_turn_max = 2;
 
 test "files: a client that goes away in the middle frees its connection" {
     var h: TestHarness = undefined;

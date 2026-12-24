@@ -58,28 +58,63 @@ pub const Assets = struct {
     /// The files as read, in the table's order: what a refusal's span
     /// is in.
     read: []const client_assets.Asset,
+    /// What is refused of the directory itself.
+    directory: ?Directory = null,
 };
+
+pub const Directory = struct { kind: diagnostic.Kind, name: []const u8 };
 
 /// A project with no file of its own.
 pub const assets_none: Assets = .{ .table = client_assets.empty, .refusals = &.{}, .read = &.{} };
 
 /// Reads the files of `assets/` in the working directory, the
-/// project's, and makes their table. No directory: no file.
+/// project's, and makes their table. No directory: no file. What the
+/// system refuses is a refusal of the build's, never an error of this
+/// program's: `assets` that is not a directory (a file, or a link,
+/// which is not followed), a directory under it that cannot be listed,
+/// a file that cannot be read.
 pub fn assets_read(arena: std.mem.Allocator) !Assets {
+    return assets_read_in(arena, std.fs.cwd());
+}
+
+pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
     var read = std.ArrayList(client_assets.Asset).init(arena);
-    var dir = std.fs.cwd().openDir(assets_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return assets_none,
-        else => return err,
+    var dir = project.openDir(assets_dir, .{ .iterate = true, .no_follow = true }) catch |err| {
+        switch (err) {
+            error.FileNotFound => return assets_none,
+            // A link is refused by the system as one or the other.
+            error.NotDir, error.SymLinkLoop => {},
+            else => return .{
+                .table = client_assets.empty,
+                .refusals = &.{},
+                .read = &.{},
+                .directory = .{ .kind = .asset_unreadable, .name = @errorName(err) },
+            },
+        }
+        return .{
+            .table = client_assets.empty,
+            .refusals = &.{},
+            .read = &.{},
+            .directory = .{ .kind = .assets_not_directory, .name = "" },
+        };
     };
     defer dir.close();
 
     var walker = try dir.walk(arena);
     defer walker.deinit();
 
+    var directory: ?Directory = null;
     // One past the most the table holds: the build says there are too
     // many, and reads no further.
-    while (read.items.len < files.files_max) {
-        const entry = try walker.next() orelse break;
+    while (read.items.len < files.assets_max + 1) {
+        const entry = walker.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                // A directory under `assets/` that cannot be listed.
+                directory = .{ .kind = .asset_unreadable, .name = @errorName(err) };
+                break;
+            },
+        } orelse break;
         if (entry.kind == .directory) continue;
         const name = try arena.dupe(u8, entry.path);
         std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
@@ -88,18 +123,35 @@ pub fn assets_read(arena: std.mem.Allocator) !Assets {
             try read.append(.{ .name = name, .bytes = "", .size = 0, .other = true });
             continue;
         }
-        const stat = try dir.statFile(entry.path);
-        const bytes = if (stat.size > files.file_size_max)
-            ""
-        else
-            try dir.readFileAlloc(arena, entry.path, files.file_size_max);
-        try read.append(.{ .name = name, .bytes = bytes, .size = @max(stat.size, bytes.len) });
+        try read.append(file_read(arena, dir, entry.path, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{ .name = name, .bytes = "", .size = 0, .unreadable = @errorName(err) },
+        });
     }
     std.mem.sort(client_assets.Asset, read.items, {}, client_assets.name_before);
     var refusals = std.ArrayList(client_assets.Refusal).init(arena);
     const table = try client_assets.build(arena, read.items, &refusals);
     assert(table.built.len == read.items.len);
-    return .{ .table = table, .refusals = refusals.items, .read = read.items };
+    return .{
+        .table = table,
+        .refusals = refusals.items,
+        .read = read.items,
+        .directory = directory,
+    };
+}
+
+fn file_read(
+    arena: std.mem.Allocator,
+    dir: std.fs.Dir,
+    path: []const u8,
+    name: []const u8,
+) !client_assets.Asset {
+    const stat = try dir.statFile(path);
+    const bytes = if (stat.size > files.file_size_max)
+        ""
+    else
+        try dir.readFileAlloc(arena, path, files.file_size_max);
+    return .{ .name = name, .bytes = bytes, .size = @max(stat.size, bytes.len) };
 }
 
 /// Says what was refused of the project's files: each against its file
@@ -112,6 +164,15 @@ pub fn assets_report(
     scan_files: *std.ArrayList(diagnostic.File),
     assets: Assets,
 ) !void {
+    if (assets.directory) |directory| {
+        try scan_files.append(.{ .path = assets_dir, .content = "" });
+        diagnostics.add(diagnostic.make(
+            directory.kind,
+            @intCast(scan_files.items.len - 1),
+            .{ .start = 0, .end = 0 },
+            .{ .annotation = null, .name = directory.name },
+        ));
+    }
     const indexes = try arena.alloc(?u16, assets.read.len);
     @memset(indexes, null);
     for (assets.refusals) |refusal| {
@@ -450,4 +511,70 @@ test "annotation_files: a project with no engine and no file adds nothing" {
     try testing.expectEqual(@as(u128, 0), result.engine_build);
     const registry = [_]OperationEntry{.{ .name = "show_page", .value = 1 }};
     try testing.expectEqualStrings("", try project_text(arena, &.{}, &registry, result));
+}
+
+test "annotation_files: what the system refuses of assets/ is the build's refusal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project = tmp.dir;
+    // No directory: no file, nothing refused.
+    const none = try assets_read_in(arena, project);
+    try std.testing.expect(none.directory == null);
+    try std.testing.expectEqual(@as(usize, 0), none.read.len);
+
+    // A file where the directory goes, then a link to a directory:
+    // neither is read, and no link is followed.
+    try project.writeFile(.{ .sub_path = "assets", .data = "not a directory\n" });
+    const file = try assets_read_in(arena, project);
+    try std.testing.expectEqual(diagnostic.Kind.assets_not_directory, file.directory.?.kind);
+    try project.deleteFile("assets");
+
+    try project.makePath("elsewhere");
+    try project.writeFile(.{ .sub_path = "elsewhere/app.css", .data = "body { margin: 0 }\n" });
+    try project.symLink("elsewhere", "assets", .{ .is_directory = true });
+    const link = try assets_read_in(arena, project);
+    try std.testing.expectEqual(diagnostic.Kind.assets_not_directory, link.directory.?.kind);
+    try std.testing.expectEqual(@as(usize, 0), link.read.len);
+    try project.deleteFile("assets");
+
+    // A directory: its files, a link in it refused as no file, and a
+    // file and a directory the system will not open refused by name.
+    try project.makePath("assets/css");
+    try project.makePath("assets/locked");
+    try project.writeFile(.{ .sub_path = "assets/css/app.css", .data = "body { margin: 0 }\n" });
+    try project.writeFile(.{ .sub_path = "assets/secret.css", .data = "a { color: red }\n" });
+    try project.writeFile(.{ .sub_path = "assets/locked/in.css", .data = "a { color: red }\n" });
+    try project.symLink("../elsewhere/app.css", "assets/linked.css", .{});
+    // The owner's permissions do not bind root.
+    if (@import("builtin").os.tag != .linux or std.os.linux.getuid() == 0) return;
+    try std.posix.fchmodat(project.fd, "assets/secret.css", 0, 0);
+    try std.posix.fchmodat(project.fd, "assets/locked", 0, 0);
+    defer std.posix.fchmodat(project.fd, "assets/locked", 0o755, 0) catch {};
+
+    const read = try assets_read_in(arena, project);
+    try std.testing.expectEqual(diagnostic.Kind.asset_unreadable, read.directory.?.kind);
+    try std.testing.expectEqualStrings("AccessDenied", read.directory.?.name);
+    var kinds = std.StringHashMap(diagnostic.Kind).init(arena);
+    for (read.refusals) |refusal| {
+        try kinds.put(read.table.built[refusal.asset].name, refusal.kind);
+        if (refusal.kind == .asset_unreadable) {
+            try std.testing.expectEqualStrings("AccessDenied", refusal.name);
+        }
+    }
+    try std.testing.expectEqual(diagnostic.Kind.asset_not_file, kinds.get("linked.css").?);
+    try std.testing.expectEqual(diagnostic.Kind.asset_unreadable, kinds.get("secret.css").?);
+    try std.testing.expect(kinds.get("css/app.css") == null);
+
+    // Said by the build, each against its place: no error of the
+    // program's.
+    var list: diagnostic.List = .{};
+    var scan_files = std.ArrayList(diagnostic.File).init(arena);
+    try assets_report(arena, &list, &scan_files, read);
+    try std.testing.expectEqual(@as(u32, 3), list.errors_total);
+    try std.testing.expectEqualStrings("assets", scan_files.items[0].path);
 }

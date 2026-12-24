@@ -267,8 +267,13 @@ request. A project's files are those of its `assets/` directory, and
 markup names one by its plain path, `/assets/app.css`: the build
 rewrites the path, in a literal and in a stylesheet's `url()`, to the
 address with the digest, and refuses a path whose file is not there,
-where it is named. A path put together at run time is not rewritten;
-it is found in development, not by the build. A file is at most
+where it is named. A path under `/assets/` that the build can see and
+cannot rewrite (one with a `${}` in or beside it, a string that is a
+part of one, one in code, in CSS outside a URL, or written with an
+escape) is refused by the build too, so none is left to reach a
+browser as written. Only a path the build cannot see is found in
+development instead: one joined from strings none of which holds
+`/assets/` whole, or made in the browser. A file is at most
 4 MiB and a project's files 16 MiB in all: they are sent from memory
 the binary already holds, so the bound is on what a page should make
 a browser fetch, and a build that passes it is refused by name.
@@ -465,9 +470,10 @@ step 6 removes it.
    - The file is parsed by node (`node --check`), whole, as it is
      served, in every build that makes one; a file node refuses stops
      the build (`engine_file_refused`, `src/client_engine_check.zig`).
-   - A page's script calls `operation.<name>(...)` inside a template
-     literal: the build's rule against `operation` in a template now
-     holds in a `[worker]`'s body only.
+   - A page's script and handler attributes call
+     `operation.<name>(...)` in a template literal's text: the build's
+     rule against `operation` in a template is of the code of a `${}`,
+     in every function, and of the text too in a `[worker]`'s body.
 
    A project's own files, built: `src/client_assets.zig` (the rules,
    pure) and `src/annotation_files.zig` (the files read, the copies
@@ -479,24 +485,51 @@ step 6 removes it.
      both sides, from one fixed table (`files.content_types`). A file
      of another extension stops the build. No HTML and no web
      manifest (it names its icons inside JSON, which is not rewritten).
-   - In markup a path is read in an attribute's value only, where it
-     begins the value or follows white space or a comma, up to white
-     space, a comma, a `#` or the end; a `#fragment` is kept and a `?`
-     is refused. A path a `${}` hole is part of, and any path of an
-     attribute that holds a `{{ }}` or is a handler, is left alone. A
-     `style` attribute's `url()` and a `<style>` element's text are
-     not rewritten: a stylesheet in `assets/` is where files are named.
-   - In a stylesheet, `url()` and `@import` that name a file of
-     `assets/` by `/assets/...` or by a relative path are rewritten; a
-     relative path that leaves `assets/` is refused. Digests are made
-     leaves first, so a stylesheet's address follows what it names; a
-     circle of imports is refused.
+   - Every literal of a handler file is read, but SQL's. In markup, an
+     attribute's value is a URL or, for `srcset`, a set of them; a
+     `style` attribute and a `<style>` element are CSS; a handler
+     attribute, a `{{ }}` and a `<script>` are code. A literal that is
+     not markup is rewritten when it is a whole path and nothing else,
+     which is how a page chooses among files when it is made. A
+     `#fragment` is kept and a `?` before it is refused.
+   - CSS is read by a tokenizer of CSS Syntax Level 3
+     (`src/css_tokenizer.zig`, held to the css-parsing-tests fixture,
+     `src/testdata/css_component_value_list.json`), and a reference is
+     every `<url>` and the string of `@import`, `image-set()` and
+     `src()` (`src/client_assets_css.zig`). In a stylesheet a relative
+     path is resolved from the stylesheet's place and may not leave
+     `assets/`; in a page's CSS only `/assets/...` is the project's.
+     Digests are made leaves first, so a stylesheet's address follows
+     what it names; a circle of imports is refused.
+   - Nothing that names `/assets/` at the root of a path, in any case,
+     is left: where the build cannot replace the bytes as written it
+     refuses, with a kind for the place (`asset_path_built`: a hole in
+     or beside the path, a string that is a part; `asset_path_in_code`;
+     `asset_path_left`: among other text, in CSS outside a URL;
+     `asset_path_escaped`: read by the browser as a path of `assets/`
+     and not written as one). Exempt: comments and an element's text,
+     which nothing fetches. Not seen, and said by `dev`'s log when
+     asked for: strings none of which holds `/assets/` whole, paths
+     made in the browser, a page's relative paths, and what a file of
+     `assets/` other than a stylesheet names.
+   - The 16 MiB in all is of the bytes served (a stylesheet grows by
+     its addresses), the same bytes the server's compile-time check
+     counts, so that check is never the one that speaks.
+   - Every file answer carries `X-Content-Type-Options: nosniff` and
+     `Content-Security-Policy: sandbox` (the table and its reasons:
+     `framework/files.zig`). A route under `/assets/` or beginning
+     `/kissly-` is refused by the build (`route_pattern_reserved`).
+   - `assets` that is a link or a file, and a file or directory the
+     system will not open, are refusals of the build's
+     (`assets_not_directory`, `asset_unreadable`); no link is followed.
    - A name holds letters, digits, `.`, `_`, `-`; a name a part of
      which begins with a dot is passed over; a link is refused.
    - A project that names a file gets the rewritten copy to run even
      when it writes none of the client's syntax; it has no engine.
    - A Zig handler's markup is not rewritten.
-   - `dev` watches `assets/` on Linux when it is there at its start.
+   - `dev` watches `assets/` on Linux: files written, made, removed
+     and renamed, directories as they come and go, and `assets` itself
+     when it is made after `dev` started.
 3. **The engine**, the arrival rules as one pure function with its
    model and fuzzer, and tests in a real browser. The gate fails
    where no browser is found; it does not skip. Built:

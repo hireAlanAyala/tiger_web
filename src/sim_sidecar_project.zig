@@ -123,7 +123,7 @@ pub const engine_pages = pages: {
 /// The files the server of the simulation serves
 /// (`framework/files.zig`; `sim_sidecar_files.zig` asks for them), as a
 /// build writes them into a project file: the engine's file, at the
-/// address of `engine_build`, and four of a project's own. Their sizes
+/// address of `engine_build`, and seven of a project's own. Their sizes
 /// are the cases: nothing, a few bytes, more than a connection's send
 /// buffer (64 KiB), more than a borrowed one (128 KiB), and the most a
 /// file may be (4 MiB). Their digests are not their bytes': a server
@@ -133,6 +133,10 @@ pub const file_engine_size = 81_337;
 pub const file_large_size = 200_003;
 pub const file_huge_size = 4 * 1024 * 1024;
 pub const file_small_bytes = "body { margin: 0 }\n";
+/// The most of a file one send takes (`connection_files.piece_max`,
+/// asserted equal where the files are asked for): three files are of
+/// that size, one byte less and one more.
+pub const file_piece_size = 64 * 1024;
 pub fn files(comptime File: type) []const File {
     return comptime &[_]File{
         .{
@@ -152,6 +156,24 @@ pub fn files(comptime File: type) []const File {
             .content_type = "image/png",
             .digest = 0xf2,
             .bytes = file_pattern(file_large_size, 2),
+        },
+        .{
+            .path = "/assets/piece/exact.000000000000000000000000000000a1.txt",
+            .content_type = "text/plain; charset=utf-8",
+            .digest = 0xa1,
+            .bytes = file_pattern(file_piece_size, 5),
+        },
+        .{
+            .path = "/assets/piece/less.000000000000000000000000000000a0.txt",
+            .content_type = "text/plain; charset=utf-8",
+            .digest = 0xa0,
+            .bytes = file_pattern(file_piece_size - 1, 4),
+        },
+        .{
+            .path = "/assets/piece/more.000000000000000000000000000000a2.txt",
+            .content_type = "text/plain; charset=utf-8",
+            .digest = 0xa2,
+            .bytes = file_pattern(file_piece_size + 1, 6),
         },
         .{
             .path = "/assets/small.000000000000000000000000000000f1.css",

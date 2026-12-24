@@ -66,7 +66,9 @@ comptime {
     _ = @import("annotation_files.zig");
     _ = @import("client_engine.zig");
     _ = @import("client_engine_check.zig");
+    _ = @import("client_assets_css.zig");
     _ = @import("client_assets_test.zig");
+    _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("framework/supervisor.zig");

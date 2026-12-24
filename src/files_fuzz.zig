@@ -1,18 +1,27 @@
 //! Files fuzzer: the files a server serves from its own binary
 //! (`framework/files.zig`, `server_files.zig`, `connection_files.zig`),
 //! asked for among other requests through the whole server, in
-//! `tiger-fuzz-sidecar` (the sidecar simulation's project declares five
-//! files, from no bytes to 4 MiB: `sim_sidecar_project.zig`).
+//! `tiger-fuzz-sidecar` (the sidecar simulation's project declares eight
+//! files, from no bytes to 4 MiB, three of them one send's size and a
+//! byte to either side: `sim_sidecar_project.zig`).
 //!
-//! A few clients each send requests on a connection they keep, several
-//! at once (pipelined) or one by one: a file, a HEAD of one, an address
-//! of the files' shape that names none, a page a handler renders (through
-//! the simulated sidecar), a request that asks for the connection to be
-//! closed. Around them the socket takes what it is sent at once or in
-//! parts of any size, clients stop reading and read again, go away in
-//! the middle, and sends fail.
+//! A few clients each send requests on a connection they keep, several at
+//! once (pipelined) or one by one: a file, a HEAD of one, a file with a body
+//! of no bytes, an address of the files' shape that names none (another
+//! digest, a query after a file's address, the plain path), a GET with a body
+//! (no request: the connection is closed with no answer), a page a handler
+//! renders (through the simulated sidecar), a request that asks for the
+//! connection to be closed. Around them the socket takes what it is sent at
+//! once or in parts of any size, clients stop reading and read again, go away
+//! in the middle, and sends fail.
 //!
-//! The oracle is what each client reads. Every byte it is sent is, in
+//! Before them, the table's lookup alone (`files.find`) against a
+//! search of every entry, on tables of no file, one, and a few.
+//!
+//! The oracle is what each client reads. A file's headers are written
+//! here, from the words of the header table of `files.zig` and a table
+//! of content types of this file's own: not by the function under test.
+//! Every byte it is sent is, in
 //! order, the next byte of the answers to its requests: a file's
 //! headers and bytes exactly, a HEAD's headers and nothing after, the
 //! unmapped answer, or a handler's page (a whole response of the length
@@ -57,9 +66,37 @@ comptime {
     assert(App.files.len > 0);
 }
 
+/// A file's headers as this fuzzer expects them: every header of the
+/// table in `files.zig`, in its order, written here.
+fn header_expected(buffer: []u8, file: *const files.File, keep_alive: bool) []const u8 {
+    const types = [_]struct { extension: []const u8, content_type: []const u8 }{
+        .{ .extension = ".css", .content_type = "text/css; charset=utf-8" },
+        .{ .extension = ".js", .content_type = "text/javascript; charset=utf-8" },
+        .{ .extension = ".png", .content_type = "image/png" },
+        .{ .extension = ".txt", .content_type = "text/plain; charset=utf-8" },
+        .{ .extension = ".woff2", .content_type = "font/woff2" },
+    };
+    const content_type = for (types) |entry| {
+        if (std.mem.endsWith(u8, file.path, entry.extension)) break entry.content_type;
+    } else unreachable;
+    return std.fmt.bufPrint(buffer, "HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: {s}\r\n" ++
+        "Content-Length: {d}\r\n" ++
+        "Cache-Control: public, max-age=31536000, immutable\r\n" ++
+        "X-Content-Type-Options: nosniff\r\n" ++
+        "Content-Security-Policy: sandbox\r\n" ++
+        "{s}\r\n", .{
+        content_type,
+        file.bytes.len,
+        if (keep_alive) "" else "Connection: close\r\n",
+    }) catch unreachable;
+}
+
 const Expected = union(enum) {
     /// A file's response: its headers, then its bytes unless a HEAD.
     file: struct { file: *const files.File, head: bool, keep_alive: bool },
+    /// Nothing: the request was no request, and the server closes.
+    cut,
     /// These bytes, after which the server closes.
     closing: []const u8,
     /// A handler's page: a whole response of the length it states.
@@ -99,6 +136,10 @@ const Stats = struct {
     leaves: u64 = 0,
     leaves_mid_file: u64 = 0,
     stalls: u64 = 0,
+    queries: u64 = 0,
+    bodies_empty: u64 = 0,
+    bodies_refused: u64 = 0,
+    piece_edges: u64 = 0,
 };
 
 const Env = struct {
@@ -123,6 +164,7 @@ pub fn main(allocator: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     try env.h.init_with(allocator, .{ .wal = false, .wal_path = "", .seed = args.seed });
     defer env.h.deinit();
 
+    tables_check(&env.prng);
     env.h.connect_sidecar();
     for (0..events_max) |_| step(env);
     finish(env);
@@ -130,11 +172,13 @@ pub fn main(allocator: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     const stats = &env.stats;
     log.info("files fuzz: requests={d} files_whole={d} huge_whole={d} heads={d} pages={d} " ++
         "unmapped={d} pipelined={d} behind_file={d} behind_page={d} closes={d} cuts={d} " ++
-        "leaves={d} leaves_mid_file={d} stalls={d}", .{
+        "leaves={d} leaves_mid_file={d} stalls={d} queries={d} bodies_empty={d} " ++
+        "bodies_refused={d} piece_edges={d}", .{
         stats.requests,        stats.files_whole, stats.huge_whole, stats.heads,
         stats.pages,           stats.unmapped,    stats.pipelined,  stats.behind_file,
         stats.behind_page,     stats.closes,      stats.cuts,       stats.leaves,
-        stats.leaves_mid_file, stats.stalls,
+        stats.leaves_mid_file, stats.stalls,      stats.queries,    stats.bodies_empty,
+        stats.bodies_refused,  stats.piece_edges,
     });
     // Each path the fuzzer is for was taken, once a run is long enough.
     if (events_max < 20_000) return;
@@ -149,6 +193,72 @@ pub fn main(allocator: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     assert(stats.cuts > 0);
     assert(stats.leaves_mid_file > 0);
     assert(stats.stalls > 0);
+    assert(stats.queries > 0);
+    assert(stats.bodies_empty > 0);
+    assert(stats.bodies_refused > 0);
+    assert(stats.piece_edges > 0);
+}
+
+/// `files.find` on small tables, the empty one and the one of a single
+/// file first: the file whose address is the path, whole, and no other.
+fn tables_check(prng: *PRNG) void {
+    const names = [_][]const u8{
+        "/assets/a.00000000000000000000000000000001.css",
+        "/assets/a.00000000000000000000000000000002.css",
+        "/assets/b/c.00000000000000000000000000000003.png",
+        "/assets/b/d.00000000000000000000000000000004.png",
+        "/kissly-00000000000000000000000000000005.js",
+    };
+    var table: [names.len]files.File = undefined;
+    var path: [files.path_size_max + 2]u8 = undefined;
+    for (0..2048) |round| {
+        // Sizes 0 and 1 as often as all the others.
+        const size: usize = if (round % 2 == 0)
+            round / 2 % 2
+        else
+            prng.int_inclusive(usize, names.len);
+        // A sorted choice of `size` names.
+        var count: usize = 0;
+        for (names, 0..) |name, index| {
+            const left = names.len - index;
+            if (count == size) break;
+            if (left > size - count and !prng.chance(PRNG.ratio(size - count, left))) continue;
+            table[count] = .{ .path = name, .content_type = "x", .digest = index, .bytes = "" };
+            count += 1;
+        }
+        assert(count == size);
+        const tab = table[0..size];
+        const base = names[prng.index(&names)];
+        const asked: []const u8 = switch (prng.enum_uniform(enum {
+            exact,
+            shorter,
+            query,
+            longer,
+            changed,
+            other,
+            empty,
+        })) {
+            .exact => base,
+            .shorter => base[0..prng.int_inclusive(usize, base.len - 1)],
+            .query => std.fmt.bufPrint(&path, "{s}?", .{base}) catch unreachable,
+            .longer => std.fmt.bufPrint(&path, "{s}/", .{base}) catch unreachable,
+            .changed => changed: {
+                const copy = std.fmt.bufPrint(&path, "{s}", .{base}) catch unreachable;
+                copy[prng.index(copy)] ^= 0x01;
+                break :changed copy;
+            },
+            .other => "/login",
+            .empty => "",
+        };
+        var want: ?*const files.File = null;
+        for (tab) |*file| {
+            if (std.mem.eql(u8, file.path, asked)) want = file;
+        }
+        const found = files.find(tab, asked);
+        if (found != want) std.debug.panic("find({s}) in a table of {d}: {?*} not {?*}", .{
+            asked, size, found, want,
+        });
+    }
 }
 
 const Action = enum { tick, request, leave, stall, socket, faults };
@@ -230,7 +340,17 @@ fn request(env: *Env) void {
     }
 }
 
-const Kind = enum { file, head, head_unmapped, other_digest, plain, page };
+const Kind = enum {
+    file,
+    head,
+    head_unmapped,
+    other_digest,
+    plain,
+    page,
+    query,
+    body_empty,
+    body,
+};
 
 fn request_one(env: *Env, client: *Client, io_index: usize) void {
     const io = &env.h.io;
@@ -241,19 +361,26 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
         .other_digest = 1,
         .plain = 1,
         .page = 4,
+        .query = 1,
+        .body_empty = 1,
+        .body = 1,
     });
     // The largest file seldom: it is most of a run's bytes.
     var file = &App.files[env.prng.index(App.files)];
     if (file.bytes.len == files.file_size_max and !env.prng.chance(PRNG.ratio(1, 8))) {
         file = &App.files[0];
     }
+    const piece_max = @import("framework/connection_files.zig").piece_max;
+    comptime assert(@import("project").file_piece_size == piece_max);
+    const edge = file.bytes.len + 1 >= piece_max and file.bytes.len <= piece_max + 1;
+    env.stats.piece_edges += @intFromBool(edge and kind == .file);
     const version = env.prng.enum_weighted(enum { keep, close, http_1_0 }, .{
         .keep = 12,
         .close = 1,
         .http_1_0 = 1,
     });
     const keep_alive = version == .keep;
-    const line_end: []const u8 = switch (version) {
+    var line_end: []const u8 = switch (version) {
         .keep => " HTTP/1.1\r\n\r\n",
         .close => " HTTP/1.1\r\nConnection: close\r\n\r\n",
         .http_1_0 => " HTTP/1.0\r\n\r\n",
@@ -286,6 +413,35 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
             io.inject_bytes(io_index, "GET " ++ page_path);
             answer = .page;
         },
+        // A query is part of the path asked for: no file's address.
+        .query => {
+            io.inject_bytes(io_index, "GET ");
+            io.inject_bytes(io_index, file.path);
+            io.inject_bytes(io_index, if (env.prng.boolean()) "?v=2" else "?");
+            answer = .{ .closing = unmapped_response };
+            env.stats.queries += 1;
+        },
+        // A body of no bytes is no body: the file.
+        .body_empty => {
+            io.inject_bytes(io_index, "GET ");
+            io.inject_bytes(io_index, file.path);
+            line_end = switch (version) {
+                .keep => " HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                .close => " HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                .http_1_0 => " HTTP/1.0\r\nContent-Length: 0\r\n\r\n",
+            };
+            answer = .{ .file = .{ .file = file, .head = false, .keep_alive = keep_alive } };
+            env.stats.bodies_empty += 1;
+        },
+        // A GET with a body is no request (`http.parse_request`): the
+        // connection is closed, and no file is sent for it.
+        .body => {
+            io.inject_bytes(io_index, "GET ");
+            io.inject_bytes(io_index, file.path);
+            line_end = " HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+            answer = .cut;
+            env.stats.bodies_refused += 1;
+        },
     }
     io.inject_bytes(io_index, line_end);
     client.expected[client.expected_count] = answer;
@@ -293,7 +449,7 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
     // After an answer that closes, the server reads nothing more.
     const closes = switch (answer) {
         .file => !keep_alive,
-        .closing => true,
+        .closing, .cut => true,
         // A handler's page says itself whether the connection is kept
         // (`take_page` reads it): the server keeps it whatever the
         // request asked.
@@ -335,7 +491,8 @@ fn read(env: *Env, client: *Client, io_index: usize) void {
 
     // The server closed it: after an answer that says so, whole, or
     // because a send failed.
-    if (client.expected_count == 0 and client.closing_sent) {
+    const cut = client.expected_count > 0 and client.expected[0] == .cut;
+    if ((client.expected_count == 0 or cut) and client.closing_sent) {
         env.stats.closes += 1;
     } else {
         assert(client.may_be_cut);
@@ -352,8 +509,9 @@ fn take(env: *Env, client: *Client, bytes: []const u8) usize {
     assert(client.expected_count > 0);
     switch (client.expected[0]) {
         .file => |owed| {
-            var header: [files.header_size_max]u8 = undefined;
-            const header_len = files.header_write(&header, owed.file, owed.keep_alive);
+            var header_buffer: [files.header_size_max]u8 = undefined;
+            const header = header_expected(&header_buffer, owed.file, owed.keep_alive);
+            const header_len = header.len;
             const body: []const u8 = if (owed.head) &.{} else owed.file.bytes;
             const size = header_len + body.len;
             const taken = @min(bytes.len, size - client.expected_pos);
@@ -372,6 +530,7 @@ fn take(env: *Env, client: *Client, bytes: []const u8) usize {
             }
             return taken;
         },
+        .cut => @panic("bytes after a request that is none"),
         .closing => |want| {
             const taken = @min(bytes.len, want.len - client.expected_pos);
             assert(std.mem.eql(u8, bytes[0..taken], want[client.expected_pos..][0..taken]));
