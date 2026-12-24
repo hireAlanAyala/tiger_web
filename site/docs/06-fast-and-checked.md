@@ -4,7 +4,7 @@ Kissly is fast, and it keeps checking its own work.
 
 ## Fast
 
-A Kissly server answers up to 113,000 requests a second on a two-core machine.
+A Kissly server answered up to 113,000 requests a second on a two-core machine.
 
 <div class="compare">
 <table id="cmp-table">
@@ -17,27 +17,22 @@ A Kissly server answers up to 113,000 requests a second on a two-core machine.
 <tr><td>A typical mix</td><td>57,000</td><td>38,000</td></tr>
 </tbody>
 </table>
-<p>Requests a second on the same two-core machine, 64 connections.</p>
+<p>Requests a second for the example shop with TypeScript handlers, on the same two-core machine, 64 connections.</p>
 </div>
 
-Each process runs on one core and owns its own database, so adding cores adds speed.
+A server runs on one core, with its handlers on another. To use more cores, you run more servers, each with its own database, and split your data between them.
 
-Kissly's runtime uses fixed memory. It sets aside all the memory it needs when it starts, and never asks for more while it runs. That makes it one of the fastest and safest server runtimes: no pauses to manage memory, and no running out of memory under heavy traffic.
-
-Measure your own app with:
-
-```sh
-kissly benchmark
-```
+Kissly's server sets aside all the memory it needs when it starts, and never asks for more while it runs. So it has no pauses to manage memory, and doesn't run out of memory under heavy traffic.
 
 ## Checked
 
-The CFO, Kissly's continuous fuzzing orchestrator, never stops testing.
+Kissly's own server is tested the way TigerBeetle tests itself.
 
-- **Years of traffic in a day:** an agent can put about 57 years of simulated traffic through an app in one day.
-- **Billions of checks:** more than 149 billion simulated operations have been checked against the app's rules and an independent answer key.
-- **Bad data never saves:** when anything is off, the app stops instead of saving it.
-- **One number to replay:** every failure comes back as a single number that plays it back exactly.
+- **Simulation:** the whole server runs against simulated connections, disks and handlers, with dropped connections, storage errors and crashes injected on purpose.
+- **Fuzzing:** each boundary, like the HTTP parser, the log and the failure record, is fed random and damaged input.
+- **One number to replay:** every run comes from one seed, so a failure it finds plays back exactly from that number.
+- **Around the clock:** the CFO, a continuous fuzzing orchestrator, keeps running the fuzzers on new seeds and reports the seeds that fail.
+- **Bad state never saves:** the server is full of assertions, and when one fails, it stops instead of carrying on in a wrong state.
 
 !!! note "Notes"
-    The numbers on this page were measured on one machine. Your own numbers depend on your hardware and your app.
+    The numbers on this page were measured once, on one machine. Your own numbers depend on your hardware and your app.
