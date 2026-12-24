@@ -643,6 +643,11 @@ alpha?" So the alpha ships with `esc(x)` written by hand, as today,
 and the rule "what a render interpolates is escaped unless marked
 trusted" stays unenforced until this is built.
 
+The goal, in the owner's words (2026-12-24): "I don't want the esc I
+want it to feel like the ideal world" out of sight, out of mind, "But
+deferred". So the end state has no `esc` in a developer's source at
+all; `esc` by hand is the alpha's stopgap, not the design.
+
 The shape to build then (proposed, not ruled; the owner's "I want
 niceties like this" was said of it):
 
