@@ -110,7 +110,9 @@ pub const EventTiming = @import("trace_event.zig").EventTiming;
 pub const EventTimingAggregate = @import("trace_event.zig").EventTimingAggregate;
 pub const EventMetricAggregate = @import("trace_event.zig").EventMetricAggregate;
 
-const trace_span_size_max = 1 * KiB;
+// Ours: pub, so that `main.zig` holds a trace file's bound to at least
+// one event of the largest size (`trace_size_min`).
+pub const trace_span_size_max = 1 * KiB;
 
 pub const Tracer = @This();
 
