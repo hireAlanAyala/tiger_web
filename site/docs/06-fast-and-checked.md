@@ -8,7 +8,7 @@ A Kissly server answers up to 113,000 requests a second on a two-core machine.
 
 <div class="compare">
 <table id="cmp-table">
-<thead><tr><th>Operation</th><th>Kissly</th><th>Fastify</th></tr></thead>
+<thead><tr><th>Action</th><th>Kissly</th><th>Fastify</th></tr></thead>
 <tbody>
 <tr><td>Get an order</td><td>113,000</td><td>97,000</td></tr>
 <tr><td>Get a product</td><td>98,000</td><td>78,000</td></tr>
@@ -35,7 +35,7 @@ kissly benchmark
 The CFO, Kissly's continuous fuzzing orchestrator, never stops testing.
 
 - **Years of traffic in a day:** an agent can put about 57 years of simulated traffic through an app in one day.
-- **Billions of checks:** more than 149 billion simulated operations have been checked against the app's rules and an independent answer key.
+- **Billions of checks:** more than 149 billion simulated actions have been checked against the app's rules and an independent answer key.
 - **Bad data never saves:** when anything is off, the app stops instead of saving it.
 - **One number to replay:** every failure comes back as a single number that plays it back exactly.
 

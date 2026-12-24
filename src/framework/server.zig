@@ -583,6 +583,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// drain starts never nest a drain of their own.
         draining: bool = false,
         drain_again: bool = false,
+        /// Passes of the drain running now, one inside another. One at
+        /// most: a pass begun inside a pass is the nesting the loop is
+        /// there to prevent, and it is asserted, not only avoided.
+        drain_pass_depth: u8 = 0,
 
         // --- Sidecar dispatch state (substep 2.3b migration) ---
         // Server-owned identifiers + the mutation turn for
@@ -930,6 +934,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             len: u32,
             after: http_response.After,
         ) void {
+            // Its slot was let go before its answer, at every site: a
+            // send that ends at once (the connection closed, or its next
+            // request found) finds no slot that names the connection.
+            if (constants.verify) assert(!server.connection_dispatched(conn));
             server.responded(conn, conn.set_response(offset, len, after));
         }
 
@@ -2700,6 +2708,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// waits for a slot.
         fn drain_pass(server: *Server) void {
             assert(!server.commit_dispatch_entered);
+            assert(server.draining);
+            assert(server.drain_pass_depth == 0);
+            server.drain_pass_depth += 1;
+            defer server.drain_pass_depth -= 1;
+
             // The dispatch that just ended may have given the mutation
             // turn back.
             server.resume_mutation_waiter();
@@ -4164,6 +4177,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
+            if (constants.verify) assert(!server.connection_dispatched(conn));
             if (buffer) |large| {
                 server.responded(conn, conn.set_response_large(
                     large,

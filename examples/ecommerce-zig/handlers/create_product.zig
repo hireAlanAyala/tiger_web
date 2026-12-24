@@ -107,17 +107,19 @@ pub fn render(ctx: Context) []const u8 {
 pub fn parse_product_json(body: []const u8) ?t.Product {
     var p = std.mem.zeroes(t.Product);
 
-    const id_str = t.parse.json_string_field(body, "id") orelse return null;
+    var id_buffer: [t.id_text_length]u8 = undefined;
+    const id_str = t.parse.json_string_field(body, "id", &id_buffer) orelse return null;
     p.id = t.stdx.parse_uuid(id_str) orelse return null;
 
-    const name = t.parse.json_string_field(body, "name") orelse return null;
-    if (name.len == 0 or name.len > t.product_name_max) return null;
-    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
+    // Decoded into the product: a name longer than it holds is none.
+    const name = t.parse.json_string_field(body, "name", &p.name) orelse return null;
+    if (name.len == 0) return null;
     p.name_len = @intCast(name.len);
 
-    if (t.parse.json_string_field(body, "description")) |desc| {
-        if (desc.len > t.product_description_max) return null;
-        stdx.copy_disjoint(.exact, u8, p.description[0..desc.len], desc);
+    // Present but not a string that fits: no product, as a long one was.
+    if (t.parse.json_value_find(body, "description") != null) {
+        const desc = t.parse.json_string_field(body, "description", &p.description) orelse
+            return null;
         p.description_len = @intCast(desc.len);
     }
 
@@ -126,4 +128,19 @@ pub fn parse_product_json(body: []const u8) ?t.Product {
     p.flags = .{ .active = t.parse.json_bool_field(body, "active") orelse true };
 
     return p;
+}
+
+test "parse_product_json: a name with an escaped quote is the name the client wrote" {
+    // Its reader ended the name at the escaped quote and stored `Bob\`.
+    const product = parse_product_json(
+        \\{"id":"0000000000000000000000000000000a","name":"Bob\"s shop","description":"a\\b"}
+    ).?;
+    try std.testing.expectEqualStrings("Bob\"s shop", product.name[0..product.name_len]);
+    try std.testing.expectEqualStrings("a\\b", product.description[0..product.description_len]);
+    try std.testing.expectEqual(@as(u128, 0xa), product.id);
+    // A description that is no string the product holds: no product.
+    try std.testing.expectEqual(@as(?t.Product, null), parse_product_json(
+        "{\"id\":\"0000000000000000000000000000000a\",\"name\":\"x\",\"description\":" ++
+            "\"" ++ "d" ** (t.product_description_max + 1) ++ "\"}",
+    ));
 }

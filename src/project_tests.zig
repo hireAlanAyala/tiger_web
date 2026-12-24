@@ -4349,28 +4349,34 @@ pub const ProjectServer = struct {
         return pids[0];
     }
 
-    /// Whether every process of `pids` has paired with the server: its
-    /// READY taken, which the server logs with the process's id
+    /// Whether every process of `pids` (each named by its guard,
+    /// `processes_of_role`) has paired with the server: its READY taken,
+    /// which the server logs with the process's id
     /// (`sidecar_on_ready_frame`: "process=0x<id>, build=", on that line
-    /// only). False when one has ended.
+    /// only). The id is the command's, the guard's child: the guard is a
+    /// fork of the server and holds the server's environment. False when
+    /// one has ended, or its command has not started yet.
     fn processes_paired(
         server: *const ProjectServer,
         pids: []const std.posix.pid_t,
     ) !bool {
         assert(pids.len > 0);
         const log_text = try server.log_read();
-        for (pids) |pid| {
-            const id = try process_id_read(server.shell, pid) orelse return false;
+        for (pids) |guard| {
+            const commands = try children_read(server.shell, guard);
+            if (commands.len == 0) return false;
+            // A guard runs one command (`supervisor.zig`, `OS.spawn`).
+            assert(commands.len == 1);
+            const id = try process_id_read(server.shell, commands[0]) orelse return false;
             const ready = try server.shell.fmt("process=0x{x}, build=", .{id});
             if (std.mem.indexOf(u8, log_text, ready) == null) return false;
         }
         return true;
     }
 
-    /// The server's children started with `TIGERWEB_ROLE=<role>`: its sidecar
-    /// (`requests`) or its worker processes (`worker`). A child forked
-    /// and not yet started, or one that ends while it is read, is not
-    /// among them.
+    /// The groups of the server's commands started with
+    /// `TIGERWEB_ROLE=<role>`: its sidecar (`requests`) or its worker
+    /// processes (`worker`), each named by its guard (`processes_of_role`).
     fn children_of_role(
         server: *const ProjectServer,
         role: []const u8,
@@ -4398,15 +4404,34 @@ pub const ProjectServer = struct {
         return null;
     }
 
-    /// The children of `parent` started with `TIGERWEB_ROLE=<role>`.
+    /// The processes `parent` started with `TIGERWEB_ROLE=<role>`, each
+    /// named by its group: the server's child is the guard of each
+    /// command (`supervisor.zig`, `OS.spawn`), the leader of its group,
+    /// and the command started with the role is the guard's child. A
+    /// guard whose command has not started yet, or one that ends while
+    /// it is read, is not among them.
     fn processes_of_role(
         shell: *Shell,
         parent: std.posix.pid_t,
         role: []const u8,
     ) ![]const std.posix.pid_t {
         const arena = shell.arena.allocator();
+        var groups = std.ArrayList(std.posix.pid_t).init(arena);
+        for (try children_read(shell, parent)) |guard| {
+            for (try children_read(shell, guard)) |command| {
+                if (!try process_role_is(shell, command, role)) continue;
+                try groups.append(guard);
+                break;
+            }
+        }
+        return groups.items;
+    }
+
+    /// The children of `parent`: none when it has ended (processes may
+    /// end while they are read).
+    fn children_read(shell: *Shell, parent: std.posix.pid_t) ![]const std.posix.pid_t {
+        const arena = shell.arena.allocator();
         const path = try shell.fmt("/proc/{d}/task/{d}/children", .{ parent, parent });
-        // The server's children may end while it is read.
         const text = std.fs.cwd().readFileAlloc(arena, path, 4096) catch |err| switch (err) {
             error.FileNotFound => return &.{},
             else => return err,
@@ -4414,8 +4439,7 @@ pub const ProjectServer = struct {
         var children = std.ArrayList(std.posix.pid_t).init(arena);
         var pids = std.mem.tokenizeScalar(u8, text, ' ');
         while (pids.next()) |child_text| {
-            const child = try std.fmt.parseInt(std.posix.pid_t, child_text, 10);
-            if (try process_role_is(shell, child, role)) try children.append(child);
+            try children.append(try std.fmt.parseInt(std.posix.pid_t, child_text, 10));
         }
         return children.items;
     }

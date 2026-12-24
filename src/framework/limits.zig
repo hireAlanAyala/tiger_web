@@ -173,6 +173,18 @@ pub const met = [_]Limit{
         .why = "A path under `assets/` of 200 bytes is deeper than any tree of a page's files; " ++
             "the build refuses a longer name.",
     }),
+    of(.files, files, "assets_directories_max", .count, .{
+        .what = "The directories under a project's `assets/`",
+        .why = "Room for every file in a directory of its own; the build stops listing past " ++
+            "it and names the directory it was listing.",
+    }),
+    of(.files, files, "assets_entries_max", .count, .{
+        .what = "Entries under a project's `assets/`: files, directories, links and hidden " ++
+            "files",
+        .why = "Room for every file and directory and two hidden files beside each " ++
+            "directory; the build stops listing past it and names the directory it was " ++
+            "listing.",
+    }),
 
     // Database.
     of(.database, protocol, "queries_max", .count, .{

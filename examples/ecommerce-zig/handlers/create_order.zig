@@ -156,7 +156,8 @@ pub fn render(ctx: Context) []const u8 {
 fn parse_order_json(body: []const u8) ?t.OrderRequest {
     var order = std.mem.zeroes(t.OrderRequest);
 
-    const id_str = t.parse.json_string_field(body, "id") orelse return null;
+    var id_buffer: [t.id_text_length]u8 = undefined;
+    const id_str = t.parse.json_string_field(body, "id", &id_buffer) orelse return null;
     order.id = t.stdx.parse_uuid(id_str) orelse return null;
     if (order.id == 0) return null;
 
@@ -173,7 +174,8 @@ fn parse_order_json(body: []const u8) ?t.OrderRequest {
 
         if (order.items_len >= t.order_items_max) return null;
 
-        const pid_str = t.parse.json_string_field(obj, "product_id") orelse return null;
+        const pid_str = t.parse.json_string_field(obj, "product_id", &id_buffer) orelse
+            return null;
         const pid = t.stdx.parse_uuid(pid_str) orelse return null;
         if (pid == 0) return null;
         const qty = t.parse.json_u32_field(obj, "quantity") orelse return null;

@@ -31,7 +31,7 @@ Some limits are yours to choose, right where the code is.
 - **Saves per handle:** 21.
 - **One SQL statement:** 4,096 bytes, with up to 255 values.
 - **Columns per row:** 32, each name up to 128 characters.
-- **All the data for one operation:** 256 KB, including the rows prefetch read.
+- **All the data for one action:** 256 KB, including the rows prefetch read.
 
 ### Time
 

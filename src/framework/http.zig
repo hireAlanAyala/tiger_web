@@ -346,24 +346,64 @@ fn target_bytes_valid(target: []const u8) bool {
     return true;
 }
 
-/// A header line (without its CR LF) is a name, a colon and a value:
-/// the name not empty and without a space, a tab or a control, and no
-/// lone CR, LF or NUL in the line.
+/// A header line (without its CR LF) is a name, a colon and a value
+/// (RFC 9110, 5.1 and 5.5): the name a token, not empty; the value no
+/// control byte but a tab (no lone CR, LF or NUL among them), and any
+/// byte of 0x80 or over (obs-text, opaque to every reader).
 fn header_line_valid(line: []const u8) bool {
     assert(line.len > 0);
     const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
     if (colon == 0) return false;
     for (line[0..colon]) |byte| {
-        if (byte <= ' ') return false;
-        if (byte == 0x7f) return false;
+        if (!token_bytes[byte]) return false;
     }
     for (line[colon + 1 ..]) |byte| {
-        if (byte == '\r') return false;
-        if (byte == '\n') return false;
-        if (byte == 0) return false;
+        if (byte == 0x7f) return false;
+        if (byte < 0x20 and byte != '\t') return false;
     }
     return true;
 }
+
+/// The bytes of a token, a header's name (RFC 9110, 5.6.2): `tchar`,
+/// made here from the RFC's list, not typed as a table.
+const token_bytes: [256]bool = table: {
+    var table = [_]bool{false} ** 256;
+    for ("!#$%&'*+-.^_`|~") |byte| table[byte] = true;
+    for ('0'..'9' + 1) |byte| table[byte] = true;
+    for ('a'..'z' + 1) |byte| table[byte] = true;
+    for ('A'..'Z' + 1) |byte| table[byte] = true;
+    break :table table;
+};
+
+comptime {
+    var count: u32 = 0;
+    for (token_bytes) |token| count += @intFromBool(token);
+    // 15 symbols, 10 digits, 26 letters of each case.
+    assert(count == 15 + 10 + 26 + 26);
+    for (" \t:\"(),/;<=>?@[\\]{}\x7f\x80\xff") |byte| assert(!token_bytes[byte]);
+}
+
+/// What the `Connection` lines of a request say of its connection: each
+/// line a list of tokens, a comma between two, whitespace around each,
+/// empty ones allowed (RFC 9110, 7.6.1 and 5.6.1); case does not count,
+/// and every line is read. `close` anywhere closes it, whatever else is
+/// said; a whole value compared once kept `close ` (a space after it),
+/// `TE, close` and a second line's `keep-alive` alive.
+const ConnectionOptions = struct {
+    close: bool,
+    keep_alive: bool,
+
+    /// One line's value. Bounded by its bytes: one token per comma.
+    fn add(options: *ConnectionOptions, value: []const u8) void {
+        assert(value.len < max_header_size);
+        var tokens = std.mem.splitScalar(u8, value, ',');
+        while (tokens.next()) |token_untrimmed| {
+            const token = std.mem.trim(u8, token_untrimmed, " \t");
+            if (ascii_eql_ignore_case(token, "close")) options.close = true;
+            if (ascii_eql_ignore_case(token, "keep-alive")) options.keep_alive = true;
+        }
+    }
+};
 
 /// A `Content-Length` value: one to ten decimal digits that are a u32.
 /// Null for anything else.
@@ -469,7 +509,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     // ~17% specifically to find_header_value. Walk once, dispatch per
     // line by length-then-name, capture all four interesting values
     // in the same pass.
-    var conn_value: ?[]const u8 = null;
+    var connection: ConnectionOptions = .{ .close = false, .keep_alive = false };
     var content_length_value: ?[]const u8 = null;
     var identity_cookie_found: HeaderValue = .absent;
     var datastar_value: ?[]const u8 = null;
@@ -490,13 +530,14 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
             const line = rest[0..line_end];
             pos += line_end + 2;
 
-            // A header line is `name: value`, on one line: a name with
-            // no whitespace in it or after it, then the colon. A line
-            // with no colon, a name followed by a space (`Content-Length
-            // : 5`), a folded line and a lone CR, LF or NUL anywhere in
-            // it are refused (RFC 9112, 5.1 and 2.2): each is a line
-            // another reader of the same bytes may take another way,
-            // and a body's length must not be one of those.
+            // A header line is `name: value`, on one line: a token for a
+            // name, then the colon. A line with no colon, a name that is
+            // not a token (a space in or after it, `Content-Length : 5`,
+            // a folded line), and a control byte but a tab in its value
+            // (a lone CR, LF or NUL) are refused (RFC 9112, 5.1 and 2.2;
+            // RFC 9110, 5.5): each is a line another reader of the same
+            // bytes may take another way, and a body's length must not
+            // be one of those.
             if (!header_line_valid(line)) return .invalid;
             const colon = std.mem.indexOfScalar(u8, line, ':').?;
             const hdr_name = line[0..colon];
@@ -514,7 +555,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                     }
                 },
                 10 => {
-                    if (ascii_eql_ignore_case(hdr_name, "Connection")) conn_value = val;
+                    if (ascii_eql_ignore_case(hdr_name, "Connection")) connection.add(val);
                 },
                 6 => {
                     // Every Cookie line is read: our name in two of
@@ -593,10 +634,8 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
 
     // Determine keep_alive based on HTTP version and Connection header.
     const keep_alive = blk: {
-        if (conn_value) |val| {
-            if (ascii_eql_ignore_case(val, "close")) break :blk false;
-            if (ascii_eql_ignore_case(val, "keep-alive")) break :blk true;
-        }
+        if (connection.close) break :blk false;
+        if (connection.keep_alive) break :blk true;
         // Default: HTTP/1.1 keeps alive, HTTP/1.0 does not.
         break :blk !is_http10;
     };
@@ -978,6 +1017,85 @@ test "HTTP/1.1 defaults to keep-alive" {
     try std.testing.expect(result == .complete);
     try std.testing.expect(result.complete.keep_alive == true);
     try std.testing.expect(!result.complete.http_1_0);
+}
+
+test "Connection: a list of tokens on every line, and close anywhere wins" {
+    const cases = [_]struct { headers: []const u8, version: []const u8, keep_alive: bool }{
+        .{ .headers = "Connection: close\r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{ .headers = "Connection: close \r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{ .headers = "Connection:close\t\r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{ .headers = "Connection: close, te\r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{ .headers = "Connection: TE, Close\r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{ .headers = "Connection: ,,close,\r\n", .version = "HTTP/1.1", .keep_alive = false },
+        .{
+            .headers = "Connection: close\r\nConnection: keep-alive\r\n",
+            .version = "HTTP/1.1",
+            .keep_alive = false,
+        },
+        .{
+            .headers = "Connection: keep-alive\r\nConnection: te, close\r\n",
+            .version = "HTTP/1.0",
+            .keep_alive = false,
+        },
+        .{
+            .headers = "Connection: keep-alive, close\r\n",
+            .version = "HTTP/1.0",
+            .keep_alive = false,
+        },
+        .{
+            .headers = "Connection: te, Keep-Alive \r\n",
+            .version = "HTTP/1.0",
+            .keep_alive = true,
+        },
+        .{ .headers = "Connection: te\r\n", .version = "HTTP/1.0", .keep_alive = false },
+        .{ .headers = "Connection: te\r\n", .version = "HTTP/1.1", .keep_alive = true },
+        // Not the token: a part of a longer one.
+        .{ .headers = "Connection: closed\r\n", .version = "HTTP/1.1", .keep_alive = true },
+        .{ .headers = "Connection: close-ish\r\n", .version = "HTTP/1.1", .keep_alive = true },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const request = std.fmt.bufPrint(&buffer, "GET / {s}\r\n{s}\r\n", .{
+            case.version,
+            case.headers,
+        }) catch unreachable;
+        const result = parse_request(request, body_max_floor);
+        try std.testing.expectEqual(case.keep_alive, result.complete.keep_alive);
+    }
+}
+
+test "header names are tokens, and values hold no control byte but a tab" {
+    const refused = [_][]const u8{
+        "Hos\x84: x\r\n",
+        "X(a): x\r\n",
+        "X/a: x\r\n",
+        "X\"a: x\r\n",
+        "X@a: x\r\n",
+        "X{a}: x\r\n",
+        "X-A: a\x01b\r\n",
+        "X-A: a\x1fb\r\n",
+        "X-A: a\x7fb\r\n",
+        "X-A: a\x00b\r\n",
+        "X-A: a\x0bb\r\n",
+    };
+    for (refused) |header| {
+        var buffer: [256]u8 = undefined;
+        const request = std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\n{s}\r\n", .{header}) catch
+            unreachable;
+        try std.testing.expect(parse_request(request, body_max_floor) == .invalid);
+    }
+    const accepted = [_][]const u8{
+        "X-A!#$%&'*+-.^_`|~09az: x\r\n",
+        "X-A: a\tb\r\n",
+        "X-A: caf\xc3\xa9 \x80\xff\r\n",
+        "X-A:\r\n",
+    };
+    for (accepted) |header| {
+        var buffer: [256]u8 = undefined;
+        const request = std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\n{s}\r\n", .{header}) catch
+            unreachable;
+        try std.testing.expect(parse_request(request, body_max_floor) == .complete);
+    }
 }
 
 test "HTTP/1.0 defaults to close" {

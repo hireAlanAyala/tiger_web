@@ -247,21 +247,61 @@ test "requests together: two and three in one write, each answered in order" {
 
     io.connect_client(0, server.listen_fd);
     run_ticks(&server, &io, 10);
-    const request = "GET /products HTTP/1.1\r\n\r\n";
-    for ([_]u32{ 2, 3 }) |count| {
+    // Three products, each its own page: the answers tell the requests
+    // apart, so one out of order, sent twice or lost is seen.
+    const ids = [_][]const u8{
+        "aabbccdd11223344aabbccdd11220001",
+        "aabbccdd11223344aabbccdd11220002",
+        "aabbccdd11223344aabbccdd11220003",
+    };
+    const names = [_][]const u8{ "OrderFirst", "OrderSecond", "OrderThird" };
+    for (ids, names) |id, name| {
+        var body_buf: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &body_buf,
+            "{{\"id\":\"{s}\",\"name\":\"{s}\",\"price_cents\":100}}",
+            .{ id, name },
+        );
+        io.inject_post(0, "/products", body);
+        const created = run_until_response(&server, &io, 0, 500) orelse
+            return error.TestUnexpectedResult;
+        try created.expect_ok();
+        clear_and_reconnect(&io, &server, 0);
+    }
+    const orders = [_][]const u8{ &.{ 1, 0 }, &.{ 2, 0, 1 } };
+    for (orders) |order| {
         io.clients[0].recv_len = 0;
-        for (0..count) |_| io.inject_bytes(0, request);
+        for (order) |index| {
+            var request_buf: [128]u8 = undefined;
+            io.inject_bytes(0, try std.fmt.bufPrint(
+                &request_buf,
+                "GET /products/{s} HTTP/1.1\r\n\r\n",
+                .{ids[index]},
+            ));
+        }
         var answered: u32 = 0;
         for (0..500) |_| {
             run_ticks(&server, &io, 1);
             const bytes = io.clients[0].recv_buf[0..io.clients[0].recv_len];
             answered = @intCast(std.mem.count(u8, bytes, "HTTP/1.1 200 OK\r\n"));
-            if (answered == count and server.suspended_head == null) break;
+            if (answered == order.len and server.suspended_head == null) break;
         }
         run_ticks(&server, &io, 10);
-        try std.testing.expectEqual(count, answered);
+        try std.testing.expectEqual(order.len, answered);
         try std.testing.expect(server.suspended_head == null);
         try std.testing.expect(!io.clients[0].server_closed);
+        // The i-th answer is the i-th request's product, and no other.
+        const bytes = io.clients[0].recv_buf[0..io.clients[0].recv_len];
+        var answers = std.mem.splitSequence(u8, bytes, "HTTP/1.1 200 OK\r\n");
+        try std.testing.expectEqual(@as(usize, 0), answers.first().len);
+        for (order) |index| {
+            const answer = answers.next() orelse return error.TestUnexpectedResult;
+            for (names, 0..) |name, other| {
+                const count: usize = if (other == index) 1 else 0;
+                try std.testing.expectEqual(count, std.mem.count(u8, answer, name));
+            }
+        }
+        try std.testing.expect(answers.next() == null);
     }
 }
 

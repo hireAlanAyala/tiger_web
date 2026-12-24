@@ -495,6 +495,10 @@ pub const SimSidecar = struct {
     /// `[kind][len: u32 BE][bytes]`), in place of `page`: the engine's
     /// tests answer js and signals items, and markup in several.
     items: ?[]const u8 = null,
+    /// Each answer's page numbered by the CALLs answered before it,
+    /// `<div>sim N</div>`, in place of `page`: a test of order tells
+    /// one answer from another.
+    page_numbered: bool = false,
     /// The page a submitted operation's answer and a scripted cron's
     /// carry: none, as a correct sidecar sends. A test sets one to see
     /// it refused.
@@ -931,6 +935,12 @@ pub const SimSidecar = struct {
                 if (self.items) |list| {
                     stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..list.len], list);
                     data_pos += list.len;
+                } else if (self.page_numbered) {
+                    var page_buf: [32]u8 = undefined;
+                    const page = std.fmt.bufPrint(&page_buf, "<div>sim {d}</div>", .{
+                        self.calls_processed,
+                    }) catch unreachable;
+                    data_pos += protocol.items_write_page(data_buf[data_pos..], page);
                 } else {
                     data_pos += protocol.items_write_page(data_buf[data_pos..], self.page);
                 }

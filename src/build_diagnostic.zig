@@ -806,6 +806,9 @@ pub const Kind = enum(u8) {
     asset_not_file,
     asset_unreadable,
     assets_not_directory,
+    asset_directory_too_deep,
+    assets_too_many_directories,
+    assets_too_many_entries,
     // The engine's file, as joined (`client_engine_check.zig`).
     engine_file_refused,
 };

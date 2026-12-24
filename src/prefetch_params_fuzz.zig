@@ -14,10 +14,10 @@
 //!   - a result is within the parameter buffer, its count the specs'
 //!     that are not `.none`, and its bytes one well-formed parameter
 //!     after another (a tag; text and its length within the buffer);
-//!   - a text read from the body is a slice of the body, between two
-//!     quotes of it;
-//!   - a body that is one string field, written here, is read back
-//!     exactly.
+//!   - a body whose field is written here, its value any text JSON
+//!     escapes, is read back exactly, decoded: after other fields whose
+//!     names begin with the field's name or are its beginning, and a
+//!     value equal to the name (`{"idx":"x","id":"y"}` is `y` for `id`).
 //!
 //! It needs no project: the specs are its own.
 
@@ -39,7 +39,11 @@ const Message = struct {
     id: u128,
 };
 
-const fields = [_][]const u8{ "id", "name", "email", "items", "product_id", "q" };
+/// Names, some the beginning of others: a reader that matches a name
+/// without its closing quote reads the wrong field.
+const fields = [_][]const u8{
+    "id", "idx", "name", "names", "email", "items", "product", "product_id", "q",
+};
 
 /// The most bytes of body an event writes: past the parameter buffer,
 /// so that a value that does not fit is refused, not written.
@@ -52,6 +56,8 @@ const Stats = struct {
     texts: u64 = 0,
     nulls: u64 = 0,
     exact: u64 = 0,
+    exact_escaped: u64 = 0,
+    exact_after_prefixed: u64 = 0,
     cut_in_escape: u64 = 0,
 };
 
@@ -68,9 +74,10 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         }
     }
     log.info("prefetch params fuzz: events={d} assembled={d} refused={d} texts={d} " ++
-        "nulls={d} exact={d} cut_in_escape={d}", .{
-        stats.events, stats.assembled, stats.refused,       stats.texts,
-        stats.nulls,  stats.exact,     stats.cut_in_escape,
+        "nulls={d} exact={d} exact_escaped={d} exact_after_prefixed={d} cut_in_escape={d}", .{
+        stats.events,        stats.assembled,            stats.refused,
+        stats.texts,         stats.nulls,                stats.exact,
+        stats.exact_escaped, stats.exact_after_prefixed, stats.cut_in_escape,
     });
     if (events_max >= 10_000) {
         assert(stats.assembled > 0);
@@ -78,6 +85,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(stats.texts > 0);
         assert(stats.nulls > 0);
         assert(stats.exact > 0);
+        assert(stats.exact_escaped > 0);
+        assert(stats.exact_after_prefixed > 0);
         assert(stats.cut_in_escape > 0);
     }
 }
@@ -242,28 +251,44 @@ fn params_walk(bytes: []const u8, count: u8, stats: *Stats) void {
     assert(pos == bytes.len);
 }
 
-/// A body that is one string field, its value of bytes that need no
-/// escape: read back exactly, wherever the field stands.
+/// A body with the field, its value any text, written as JSON escapes
+/// it (the standard library's encoder): read back exactly, decoded,
+/// wherever the field stands. Before it, maybe, decoys a reader that
+/// is not exact takes for it: a field whose name begins with the
+/// field's name, or is its beginning, a value equal to its name, and
+/// the name followed by a colon inside one string.
 fn event_exact(prng: *PRNG, stats: *Stats) void {
     const field = fields[prng.index(&fields)];
     var value_buf: [200]u8 = undefined;
-    const value = value_buf[0..prng.range_inclusive(usize, 0, value_buf.len)];
-    for (value) |*byte| {
-        byte.* = switch (prng.int_inclusive(u8, 3)) {
-            0 => ' ',
-            1 => prng.range_inclusive(u8, 'a', 'z'),
-            2 => prng.range_inclusive(u8, '0', '9'),
-            3 => "{}[]:,@.-_"[prng.int_inclusive(usize, 9)],
-            else => unreachable,
-        };
+    const value = text_make(prng, &value_buf);
+    const escaped = for (value) |byte| {
+        if (byte == '"' or byte == '\\' or byte < 0x20) break true;
+    } else false;
+
+    var body_buf: [2048]u8 = undefined;
+    var body_stream = std.io.fixedBufferStream(&body_buf);
+    const writer = body_stream.writer();
+    writer.writeByte('{') catch unreachable;
+    const prefixed = prng.boolean();
+    if (prefixed) {
+        // A longer name, the field's its beginning; a shorter, its
+        // beginning; each with a value the field must not be read as.
+        writer.print("\"{s}x\":\"decoy\",", .{field}) catch unreachable;
+        if (field.len > 1) {
+            writer.print("\"{s}\":\"decoy\",", .{field[0 .. field.len - 1]}) catch unreachable;
+        }
+        writer.print("\"other\":\"{s}\",", .{field}) catch unreachable;
+        // The name, then a colon within the same string: only the
+        // closing quote after the name tells these from the key (a
+        // reader that skips it reads the second as the value `:`).
+        writer.print("\"other\":\"{s}:\",", .{field}) catch unreachable;
+        writer.print("\"{s} :\":\"decoy\",", .{field}) catch unreachable;
     }
-    var body_buf: [400]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{{s}\"{s}\":{s}\"{s}\"}}", .{
-        if (prng.boolean()) "\"other\":\"x\"," else "",
-        field,
-        if (prng.boolean()) " " else "",
-        value,
-    }) catch unreachable;
+    writer.print("\"{s}\":{s}", .{ field, if (prng.boolean()) " " else "" }) catch unreachable;
+    std.json.encodeJsonString(value, .{}, writer) catch unreachable;
+    writer.writeByte('}') catch unreachable;
+    const body = body_stream.getWritten();
+
     const specs = [_]project.ParamSpec{.{ .source = .body_field, .field = field, .int_val = 0 }};
     const msg: Message = .{ .operation = .list, .id = 1 };
     const context = context_make(prng);
@@ -284,4 +309,32 @@ fn event_exact(prng: *PRNG, stats: *Stats) void {
     assert(std.mem.readInt(u16, param_buf[1..3], .big) == value.len);
     assert(std.mem.eql(u8, param_buf[3..result.len], value));
     stats.exact += 1;
+    if (escaped) stats.exact_escaped += 1;
+    if (prefixed) stats.exact_after_prefixed += 1;
+}
+
+/// Text of whole UTF-8 characters, some of which JSON escapes: quotes,
+/// backslashes, control bytes, beside letters and the bytes of JSON's
+/// structure. At most `out.len` bytes.
+fn text_make(prng: *PRNG, out: []u8) []u8 {
+    const len_max = prng.range_inclusive(usize, 0, out.len);
+    var len: usize = 0;
+    while (true) {
+        const piece: []const u8 = switch (prng.int_inclusive(u8, 7)) {
+            0 => &[_]u8{prng.range_inclusive(u8, 'a', 'z')},
+            1 => &[_]u8{"{}[]:,@.-_ "[prng.int_inclusive(usize, 10)]},
+            2 => "\"",
+            3 => "\\",
+            4 => &[_]u8{prng.range_inclusive(u8, 0x00, 0x1f)},
+            5 => "\u{e9}",
+            6 => "\u{1f600}",
+            7 => "/",
+            else => unreachable,
+        };
+        if (len + piece.len > len_max) break;
+        stdx.copy_disjoint(.exact, u8, out[len..][0..piece.len], piece);
+        len += piece.len;
+    }
+    assert(std.unicode.utf8ValidateSlice(out[0..len]));
+    return out[0..len];
 }

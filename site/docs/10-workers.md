@@ -15,7 +15,7 @@ pub fn handle(ctx: &HandleCtx, db: &mut WriteDb) -> Status {
 }
 ```
 
-The worker does the outside work, then hands its result to an ordinary operation:
+The worker does the outside work, then hands its result to an ordinary action:
 
 ```rust
 // [worker] .send_share_email
@@ -23,14 +23,14 @@ The worker does the outside work, then hands its result to an ordinary operation
 // failed .share_failed
 pub async fn send_share_email(ctx: WorkerCtx<ShareEmail>) -> Result<()> {
     let receipt = email::send(&ctx.data.to).await?;
-    operation::share_sent(ctx.id, Sent { receipt: receipt.id })
+    action::share_sent(ctx.id, Sent { receipt: receipt.id })
 }
 ```
 
-That operation, `.share_sent`, saves the result with its own prefetch and handle. So the outcome of the outside work is saved, recorded and played back like everything else.
+That action, `.share_sent`, saves the result with its own prefetch and handle. So the outcome of the outside work is saved, recorded and played back like everything else.
 
 - **Every worker has a time limit.** `// timeout` is required. A worker that runs past it is stopped.
 - **Every worker names what runs when it fails.** `// failed .share_failed` runs if the worker throws or runs out of time, and it's told which worker failed and how.
 - **One outcome per run.** A worker hands off one result, or it fails. Never both.
 - **No automatic retries.** Running an email or a charge again on its own can send it twice. Trying again is your app's choice, as a new request.
-- **Workers run in their own processes**, so one that hangs can't slow your operations.
+- **Workers run in their own processes**, so one that hangs can't slow your actions.

@@ -77,11 +77,12 @@ pub fn render(ctx: Context) []const u8 {
 
 pub fn parse_collection_json(body: []const u8) ?t.ProductCollection {
     var col = std.mem.zeroes(t.ProductCollection);
-    const id_str = t.parse.json_string_field(body, "id") orelse return null;
+    var id_buffer: [t.id_text_length]u8 = undefined;
+    const id_str = t.parse.json_string_field(body, "id", &id_buffer) orelse return null;
     col.id = t.stdx.parse_uuid(id_str) orelse return null;
-    const name = t.parse.json_string_field(body, "name") orelse return null;
-    if (name.len == 0 or name.len > t.collection_name_max) return null;
-    stdx.copy_disjoint(.exact, u8, col.name[0..name.len], name);
+    // Decoded into the collection: a name longer than it holds is none.
+    const name = t.parse.json_string_field(body, "name", &col.name) orelse return null;
+    if (name.len == 0) return null;
     col.name_len = @intCast(name.len);
     return col;
 }

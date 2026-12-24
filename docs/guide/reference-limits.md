@@ -72,6 +72,13 @@ whole reasoning is written beside it.
 - **A file's address: `/assets/`, its path, the digest and its extension:**
   256 bytes. A path under `assets/` of 200 bytes is deeper than any tree of a
   page's files; the build refuses a longer name. `path_size_max`
+- **The directories under a project's `assets/`:** 4,096. Room for every file
+  in a directory of its own; the build stops listing past it and names the
+  directory it was listing. `assets_directories_max`
+- **Entries under a project's `assets/`: files, directories, links and hidden
+  files:** 16,384. Room for every file and directory and two hidden files
+  beside each directory; the build stops listing past it and names the
+  directory it was listing. `assets_entries_max`
 
 ## Database
 

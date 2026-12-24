@@ -101,12 +101,16 @@ pub const SimOS = struct {
         os.children_wait_ensured = true;
     }
 
+    /// Nothing to learn an exit by: the simulation reads none.
+    pub const Link = void;
+    pub const link_none: Link = {};
+
     pub fn spawn(
         os: *SimOS,
         argv: []const []const u8,
         env: *const std.process.EnvMap,
         allocator: std.mem.Allocator,
-    ) !posix.pid_t {
+    ) !supervisor.StartedType(Link) {
         assert(argv.len > 0);
         assert(os.children_wait_ensured);
         _ = allocator;
@@ -120,20 +124,22 @@ pub const SimOS = struct {
         const process = os.start(null);
         process.supervised = true;
         process.instance = id;
-        return process.pid;
+        return .{ .pid = process.pid, .link = {} };
     }
 
     pub fn exit_peek(os: *SimOS, pid: posix.pid_t) bool {
         return os.child(pid).state == .zombie;
     }
 
-    pub fn reap(os: *SimOS, pid: posix.pid_t) void {
+    pub fn reap(os: *SimOS, pid: posix.pid_t, link: Link) supervisor.Exit {
+        _ = link;
         const process = os.child(pid);
         // Reaped after its exit was seen, or after its group was
         // killed (`shutdown`): a zombie either way.
         assert(process.state == .zombie);
         process.* = Process.free;
         os.reaps += 1;
+        return .unreported;
     }
 
     /// The checks of every kill: the group's leader is a child of the
@@ -336,7 +342,7 @@ test "pids are taken again at once, and never while a zombie or a group holds on
     defer env.deinit();
 
     try supervisor.env_process_put(&env, 7);
-    const leader = try os.spawn(&.{"sidecar"}, &env, std.testing.allocator);
+    const leader = (try os.spawn(&.{"sidecar"}, &env, std.testing.allocator)).pid;
     try std.testing.expectEqual(SimOS.pid_first, leader);
     const node = os.descendant_start(leader);
     try std.testing.expectEqual(leader + 1, node);
@@ -357,6 +363,6 @@ test "pids are taken again at once, and never while a zombie or a group holds on
     try std.testing.expect(os.running(member_serial) != null);
     try os.signal_group(leader, posix.SIG.KILL);
     try std.testing.expectEqual(@as(?*const SimOS.Process, null), os.running(member_serial));
-    os.reap(leader);
+    try std.testing.expectEqual(supervisor.Exit.unreported, os.reap(leader, {}));
     try std.testing.expectEqual(leader, os.stranger_start());
 }

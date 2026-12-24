@@ -316,12 +316,9 @@ test "path_format: the port's socket, within the kernel's limit" {
 test "Socket: two clients at once, each answered; a request is answered" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     // A path of the test's own: a port's could be a running server's.
-    var path_buffer: PathBuffer = undefined;
-    const socket_path = try std.fmt.bufPrintZ(
-        &path_buffer,
-        "/tmp/tiger_web_admin_test_{d}.sock",
-        .{std.os.linux.getpid()},
-    );
+    const paths = @import("testing/paths.zig");
+    var path_buffer: [paths.path_max]u8 = undefined;
+    const socket_path = paths.temporary(&path_buffer, "admin_test", ".sock");
     var socket = Socket.init_path(socket_path);
     defer socket.deinit();
 

@@ -82,6 +82,19 @@ sections ("patch or primitive", "The advisers' seventh round") first.
   worker processes" (the test notes worker pids before they have
   paired) and "`dev` rebuilding after an edit". If either fails again,
   trace it; do not rerun.
+- **Rename at the edge: "operation" becomes "action"** (owner,
+  2026-12-24: "I like action"; "Lets do edge and itll keep use flexible
+  to see if this name sticks"). Only what a user of the framework sees:
+  the client's global (`operation.add_note` to `action.add_note`), build
+  errors and CLI output, the guide, the scaffold template, the
+  TypeScript SDK's exported names, the example's handlers. The Zig
+  source, the manifest, the vectors, the log and the failure record keep
+  "operation" (TigerBeetle's word); the mapping gets one line in
+  `docs/internal/`. `SessionAction` is renamed in the same change so
+  "action" means one thing. `site/` is the owner's to change. Queued
+  behind `server-review-fixes` and `demo-fixes` (worktree
+  `/mnt/ssd/replaceable/tiger_web-audit-12`: the try-out's findings),
+  which touch the same errors, engine and guide.
 - Step 5: move the example's live pages off Datastar. Step 6: delete
   Datastar, write the guides. Never edit `site/` for accuracy: it
   states the owner's target.

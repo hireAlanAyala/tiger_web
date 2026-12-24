@@ -189,6 +189,12 @@ there are at most 1,023 of them. A larger file wants ranges and downloads that
 resume: serve it from a store made for files and name it by its whole
 URL.
 
+The build lists at most 4,096 directories under `assets/`, and is given
+at most 16,384 entries of them, hidden ones counted; past either it
+stops and names the directory it was listing. A hidden directory is
+never listed, nor is one whose path is so long that no file in it could
+have an address of 256 bytes.
+
 A file that no page names is compiled in and served at its address all
 the same.
 
@@ -213,3 +219,5 @@ Each is said where the file is named, or against the file itself
 | `asset_not_file` | a link, or anything else that is not a file |
 | `asset_unreadable` | a file or a directory the build is not allowed to read |
 | `assets_not_directory` | `assets` is a file or a link: no link is followed |
+| `asset_directory_too_deep` | a directory too deep for any file in it to have an address |
+| `assets_too_many_directories`, `assets_too_many_entries` | more directories or entries than the build lists |
