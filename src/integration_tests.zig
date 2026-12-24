@@ -368,6 +368,18 @@ fn process_gone_wait(pid: std.posix.pid_t) !bool {
     return false;
 }
 
+/// The process group of `pid`, from `/proc/<pid>/stat` (`pid (comm)
+/// state ppid pgrp ...`): this test binary links no libc for getpgid.
+fn group_read(arena: std.mem.Allocator, pid: std.posix.pid_t) !std.posix.pid_t {
+    const path = try std.fmt.allocPrint(arena, "/proc/{d}/stat", .{pid});
+    const stat = try std.fs.cwd().readFileAlloc(arena, path, 4096);
+    const fields_at = std.mem.lastIndexOfScalar(u8, stat, ')').? + 2;
+    var fields = std.mem.tokenizeScalar(u8, stat[fields_at..], ' ');
+    _ = fields.next().?; // state
+    _ = fields.next().?; // ppid
+    return std.fmt.parseInt(std.posix.pid_t, fields.next().?, 10);
+}
+
 /// The children of `parent` (its own threads' children: it has one
 /// thread), and how many of them are zombies.
 fn children_count(arena: std.mem.Allocator, parent: std.posix.pid_t) !struct {
@@ -396,10 +408,11 @@ test "start: what a started process starts dies with the server, however the ser
     defer shell.destroy();
 
     // The command leaves a process in its group and stays. The server is
-    // killed with SIGKILL, so nothing of it runs: the guard it started
-    // the command under sees its end of their link close, and kills the
-    // group. A death signal set in the server's child reached that
-    // child only: the process left in the background lived on.
+    // killed with SIGKILL, so nothing of it runs: the watcher it forked
+    // beside the command, into the command's group, sees its end of
+    // their link close, and kills the group. A death signal set in the
+    // server's child reached that child only: the process left in the
+    // background lived on.
     var base_buffer: [paths.path_max]u8 = undefined;
     const base = paths.temporary(&base_buffer, "int_guard_death", "");
     defer server_commanded_files_remove(shell, base);
@@ -449,8 +462,8 @@ test "start: a command that exits is reaped and started again, with no zombie, a
     defer server.kill();
 
     // The command is killed, alone: it did not pair, and no one asked.
-    // Its guard says how it ended and kills what it left; the server
-    // reaps the guard, says the command, and starts it again.
+    // Its watcher kills what it left; the server reaps the command, the
+    // child it started, says how it ended, and starts it again.
     const first = (try script_pids(shell, base, 1))[0];
     try std.posix.kill(first[0], std.posix.SIG.KILL);
     const second = (try script_pids(shell, base, 2))[1];
@@ -462,11 +475,33 @@ test "start: a command that exits is reaped and started again, with no zombie, a
         .{command},
     ));
 
-    // The server's one child is the new guard, and no zombie of the
-    // old is left.
+    // The server's children are the new command itself (the pid the
+    // script wrote as its own) and its watcher, the server's fork in
+    // the command's group, and no zombie of the old is left: the
+    // server reaped both the command and the watcher it forked for it.
     const children = try children_count(arena, server.child.id);
-    try std.testing.expectEqual(@as(u32, 1), children.running);
+    try std.testing.expectEqual(@as(u32, 2), children.running);
     try std.testing.expectEqual(@as(u32, 0), children.zombies);
+    const children_path = try shell.fmt("/proc/{d}/task/{d}/children", .{
+        server.child.id,
+        server.child.id,
+    });
+    const children_text = try std.fs.cwd().readFileAlloc(arena, children_path, 4096);
+    var children_pids = std.mem.tokenizeScalar(u8, children_text, ' ');
+    var command_seen = false;
+    var watcher_seen = false;
+    while (children_pids.next()) |text| {
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, "\n"), 10);
+        if (pid == second[0]) {
+            command_seen = true;
+            continue;
+        }
+        // The other is the watcher: in the command's group.
+        try std.testing.expectEqual(second[0], try group_read(arena, pid));
+        watcher_seen = true;
+    }
+    try std.testing.expect(command_seen);
+    try std.testing.expect(watcher_seen);
     try std.posix.kill(second[0], 0);
     try std.posix.kill(second[1], 0);
 }

@@ -131,6 +131,14 @@ pub const SimOS = struct {
         return os.child(pid).state == .zombie;
     }
 
+    /// The simulation has no watcher (`supervisor.OS.spawn`): a
+    /// supervised process's death at the server's is `supervised_orphan`.
+    pub fn watcher_exit_peek(os: *SimOS, pid: posix.pid_t, link: Link) bool {
+        _ = link;
+        assert(os.child(pid).state == .running);
+        return false;
+    }
+
     pub fn reap(os: *SimOS, pid: posix.pid_t, link: Link) supervisor.Exit {
         _ = link;
         const process = os.child(pid);

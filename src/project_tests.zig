@@ -4386,25 +4386,19 @@ pub const ProjectServer = struct {
         return pids[0];
     }
 
-    /// Whether every process of `pids` (each named by its guard,
-    /// `processes_of_role`) has paired with the server: its READY taken,
-    /// which the server logs with the process's id
-    /// (`sidecar_on_ready_frame`: "process=0x<id>, build=", on that line
-    /// only). The id is the command's, the guard's child: the guard is a
-    /// fork of the server and holds the server's environment. False when
-    /// one has ended, or its command has not started yet.
+    /// Whether every process of `pids` (`processes_of_role`) has paired
+    /// with the server: its READY taken, which the server logs with the
+    /// process's id (`sidecar_on_ready_frame`: "process=0x<id>, build=",
+    /// on that line only). Each is the server's child, the command
+    /// itself (`supervisor.zig`, `OS.spawn`). False when one has ended.
     fn processes_paired(
         server: *const ProjectServer,
         pids: []const std.posix.pid_t,
     ) !bool {
         assert(pids.len > 0);
         const log_text = try server.log_read();
-        for (pids) |guard| {
-            const commands = try children_read(server.shell, guard);
-            if (commands.len == 0) return false;
-            // A guard runs one command (`supervisor.zig`, `OS.spawn`).
-            assert(commands.len == 1);
-            const id = try process_id_read(server.shell, commands[0]) orelse return false;
+        for (pids) |pid| {
+            const id = try process_id_read(server.shell, pid) orelse return false;
             const ready = try server.shell.fmt("process=0x{x}, build=", .{id});
             if (std.mem.indexOf(u8, log_text, ready) == null) return false;
         }
@@ -4413,7 +4407,7 @@ pub const ProjectServer = struct {
 
     /// The groups of the server's commands started with
     /// `TIGERWEB_ROLE=<role>`: its sidecar (`requests`) or its worker
-    /// processes (`worker`), each named by its guard (`processes_of_role`).
+    /// processes (`worker`), each the leader of its group (`processes_of_role`).
     fn children_of_role(
         server: *const ProjectServer,
         role: []const u8,
@@ -4441,11 +4435,12 @@ pub const ProjectServer = struct {
         return null;
     }
 
-    /// The processes `parent` started with `TIGERWEB_ROLE=<role>`, each
-    /// named by its group: the server's child is the guard of each
-    /// command (`supervisor.zig`, `OS.spawn`), the leader of its group,
-    /// and the command started with the role is the guard's child. A
-    /// guard whose command has not started yet, or one that ends while
+    /// The processes `parent` started with `TIGERWEB_ROLE=<role>`: the
+    /// server's children that are its commands, each the leader of its
+    /// group (`supervisor.zig`, `OS.spawn`). Its other children, each
+    /// command's watcher, are forks of the server with the server's
+    /// environment, and have no role. A command that has not executed
+    /// yet (its environment is still the server's), or that ends while
     /// it is read, is not among them.
     fn processes_of_role(
         shell: *Shell,
@@ -4454,12 +4449,9 @@ pub const ProjectServer = struct {
     ) ![]const std.posix.pid_t {
         const arena = shell.arena.allocator();
         var groups = std.ArrayList(std.posix.pid_t).init(arena);
-        for (try children_read(shell, parent)) |guard| {
-            for (try children_read(shell, guard)) |command| {
-                if (!try process_role_is(shell, command, role)) continue;
-                try groups.append(guard);
-                break;
-            }
+        for (try children_read(shell, parent)) |command| {
+            if (!try process_role_is(shell, command, role)) continue;
+            try groups.append(command);
         }
         return groups.items;
     }
