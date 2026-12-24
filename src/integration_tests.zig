@@ -492,8 +492,8 @@ test "start: two servers given a command and no socket each listen on their own"
 
     const shell = try Shell.create(std.testing.allocator);
     defer shell.destroy();
-    const arena = shell.arena.allocator();
 
+    const arena = shell.arena.allocator();
     // The default was one name for every server: the second took the
     // socket over, and the first's sidecars, started again, connected
     // to the second, which refused them. It is named by the port now.

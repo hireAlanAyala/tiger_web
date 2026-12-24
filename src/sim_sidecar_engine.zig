@@ -265,13 +265,16 @@ test "engine: an answer of its large buffer's size exactly is sent; one byte mor
         http_response.engine_event_size(&.{html("x")});
     const lines = (http.response_large_max - http_response.engine_event_size(&.{html("x")})) /
         line_size;
-    for (0..lines) |line| @memcpy(markup[line * 2 ..][0..2], "x\n");
+    for (0..lines) |line| stdx.copy_disjoint(.exact, u8, markup[line * 2 ..][0..2], "x\n");
     const last = 1 + http.response_large_max -
         http_response.engine_event_size(&.{html("x")}) - lines * line_size;
     @memset(markup[lines * 2 ..][0 .. last + 1], 'x');
     const at_limit = [_]kissly.Item{html(markup[0 .. lines * 2 + last])};
     const over = [_]kissly.Item{html(markup[0 .. lines * 2 + last + 1])};
-    try std.testing.expectEqual(http.response_large_max, http_response.engine_event_size(&at_limit));
+    try std.testing.expectEqual(
+        http.response_large_max,
+        http_response.engine_event_size(&at_limit),
+    );
     try std.testing.expectEqual(
         http.response_large_max + 1,
         http_response.engine_event_size(&over),
