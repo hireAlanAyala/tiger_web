@@ -203,4 +203,42 @@ pub const texts = .{
             "server; it follows no link, which may lead outside the project",
         "make `assets` a directory of the project and put the files in it, or remove it",
     ),
+    .asset_directory_too_deep = error_text(
+        "a directory of assets/ too deep for a file in it to be served",
+        std.fmt.comptimePrint(
+            "its path is longer than {d} bytes, so no file in it can have an address of " ++
+                "{d} bytes or fewer",
+            .{ files.directory_size_max, files.path_size_max },
+        ),
+        "a file's address is `/assets/`, its path, the digest and its extension; the build " ++
+            "lists no directory that could hold no file it would serve, so a tree nested " ++
+            "without end cannot hold it up",
+        "move the files it holds nearer `assets/`, or take the directory out of `assets/`",
+    ),
+    .assets_too_many_directories = error_text(
+        "too many directories in assets/",
+        std.fmt.comptimePrint(
+            "listing this directory, the build found more than {d} directories under " ++
+                "`assets/`",
+            .{files.assets_directories_max},
+        ),
+        "the build lists every directory of `assets/` to find the files it compiles into " ++
+            "the server, and stops at a bound so that a tree no page loads cannot hold it " ++
+            "up; a page's files sit in a few directories",
+        "keep in `assets/` what the project's pages load; a tree of anything else (a " ++
+            "build's output, a package's files) goes beside it, not in it",
+    ),
+    .assets_too_many_entries = error_text(
+        "too many entries in assets/",
+        std.fmt.comptimePrint(
+            "listing this directory, the build was given more than {d} entries of " ++
+                "`assets/`: files, directories, links and hidden files alike",
+            .{files.assets_entries_max},
+        ),
+        "the build is given every entry of each directory it lists, hidden ones too, " ++
+            "which it skips; it stops at a bound so that a directory of things no page " ++
+            "loads cannot hold it up",
+        "take out of `assets/` what no page loads: a hidden directory is never listed, " ++
+            "but each hidden file is an entry",
+    ),
 };

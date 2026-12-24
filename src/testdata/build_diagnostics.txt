@@ -2455,6 +2455,33 @@ error[assets_not_directory]: `assets` is not a directory
   = why: the build compiles the files of the project's `assets/` directory into the server; it follows no link, which may lead outside the project
   = help: make `assets` a directory of the project and put the files in it, or remove it
 
+error[asset_directory_too_deep]: a directory of assets/ too deep for a file in it to be served
+ --> assets/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/b:1:1
+  |
+1 |
+  | ^ its path is longer than 210 bytes, so no file in it can have an address of 256 bytes or fewer
+  |
+  = why: a file's address is `/assets/`, its path, the digest and its extension; the build lists no directory that could hold no file it would serve, so a tree nested without end cannot hold it up
+  = help: move the files it holds nearer `assets/`, or take the directory out of `assets/`
+
+error[assets_too_many_directories]: too many directories in assets/
+ --> assets/node_modules/lodash:1:1
+  |
+1 |
+  | ^ listing this directory, the build found more than 4096 directories under `assets/`
+  |
+  = why: the build lists every directory of `assets/` to find the files it compiles into the server, and stops at a bound so that a tree no page loads cannot hold it up; a page's files sit in a few directories
+  = help: keep in `assets/` what the project's pages load; a tree of anything else (a build's output, a package's files) goes beside it, not in it
+
+error[assets_too_many_entries]: too many entries in assets/
+ --> assets/cache:1:1
+  |
+1 |
+  | ^ listing this directory, the build was given more than 16384 entries of `assets/`: files, directories, links and hidden files alike
+  |
+  = why: the build is given every entry of each directory it lists, hidden ones too, which it skips; it stops at a bound so that a directory of things no page loads cannot hold it up
+  = help: take out of `assets/` what no page loads: a hidden directory is never listed, but each hidden file is an entry
+
 error[engine_file_refused]: the browser's file does not parse
  --> tigerweb/kissly.generated.js:3:25
   |

@@ -81,6 +81,38 @@ pub const assets_max = files_max - 1;
 /// page's files, and the digest and the prefix add 42.
 pub const path_size_max = 256;
 
+/// The most directories under a project's `assets/` the build lists,
+/// `assets/` itself not counted. What it bounds: the build's walk of
+/// `assets/` (`annotation_files.zig`), its list of directories still to
+/// be listed and the system calls that list them, which the count of
+/// files alone does not: empty directories hold no file. Why 4,096:
+/// four for each file the table holds, so that every file can be in a
+/// directory of its own with room for the directories above them; a
+/// page's files sit in a few directories (`css/`, `fonts/`, `images/`).
+/// An excess: the build stops listing and refuses
+/// (`assets_too_many_directories`), naming the directory it was
+/// listing. Only the build checks it: the server never sees a
+/// directory.
+pub const assets_directories_max = 4 * files_max;
+
+/// The most entries of `assets/` and the directories under it that the
+/// build is given while listing them: files, directories, links and
+/// hidden files alike. What it bounds: the rest of the walk's work, the
+/// entries it is given and skips (hidden ones, which are never served)
+/// as well as those it reads. Why 16,384: the files of the table
+/// (1,023) and the most directories (4,096), each also an entry of the
+/// directory above it, leave room for two hidden files (a `.gitkeep`, a
+/// `.DS_Store`) beside every one of those directories; each entry is a
+/// part of a directory read and at most one `stat`, milliseconds in
+/// all. An excess: the build stops listing and refuses
+/// (`assets_too_many_entries`), naming the directory it was listing.
+/// Only the build checks it.
+pub const assets_entries_max = 4 * assets_directories_max;
+
+comptime {
+    assert(assets_entries_max >= assets_max + assets_directories_max * 3);
+}
+
 pub const engine_prefix = "/kissly-";
 pub const engine_suffix = ".js";
 pub const assets_prefix = "/assets/";
@@ -173,6 +205,31 @@ pub fn asset_path(buffer: *[path_size_max]u8, relative: []const u8, digest: u128
 
 pub fn asset_path_size(relative: []const u8) usize {
     return assets_prefix.len + relative.len + 1 + digest_hex_size;
+}
+
+/// The shortest name a served file can have: one character, a dot and
+/// the shortest extension of `content_types`.
+pub const file_name_size_min = file_name_size_min: {
+    var extension_size_min: usize = std.math.maxInt(usize);
+    for (content_types) |entry| {
+        extension_size_min = @min(extension_size_min, entry.extension.len);
+    }
+    break :file_name_size_min 1 + ".".len + extension_size_min;
+};
+
+/// The longest path under `assets/` of a directory that can hold a file
+/// the build serves: a longer one gives even the shortest name in it an
+/// address over `path_size_max`. Not a limit of its own but
+/// `path_size_max` read for a directory: the build lists no directory
+/// past it (`asset_directory_too_deep`), which bounds how deep it walks.
+pub const directory_size_max = path_size_max - asset_path_size("") - "/".len - file_name_size_min;
+
+comptime {
+    // The deepest file a directory of the longest path can hold has an
+    // address of exactly the longest; one byte more and it has none.
+    const deepest = "d" ** directory_size_max ++ "/f.js";
+    assert(file_name_size_min == "f.js".len);
+    assert(asset_path_size(deepest) == path_size_max);
 }
 
 /// A byte an address may hold: what a request line carries as written

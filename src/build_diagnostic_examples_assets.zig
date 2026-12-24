@@ -39,8 +39,12 @@ pub const photos_total = photos_count * photo_size + beside[0].bytes.len + besid
 /// A path whose address is one byte past the longest.
 pub const name_too_long = "icons/" ++ "a" ** (files.path_size_max - 50) ++ ".svg";
 
+/// A directory one byte past the longest a served file can be in.
+pub const directory_too_deep = "a/" ** (files.directory_size_max / 2) ++ "b";
+
 comptime {
     assert(files.asset_path_size(name_too_long) == files.path_size_max + 1);
+    assert(directory_too_deep.len == files.directory_size_max + 1);
 }
 
 fn render(comptime markup: []const u8) []const u8 {
@@ -158,6 +162,21 @@ pub fn example(kind: Kind) ?Example {
         },
         .assets_not_directory => .{
             .path = "assets",
+            .source = "",
+            .at = "",
+        },
+        .asset_directory_too_deep => .{
+            .path = "assets/" ++ directory_too_deep,
+            .source = "",
+            .at = "",
+        },
+        .assets_too_many_directories => .{
+            .path = "assets/node_modules/lodash",
+            .source = "",
+            .at = "",
+        },
+        .assets_too_many_entries => .{
+            .path = "assets/cache",
             .source = "",
             .at = "",
         },
