@@ -1,35 +1,32 @@
 # Testing
 
-Every phase is a pure function, so testing an operation is just calling it. No database to set up, no server to start, no mocks.
+Every phase is a plain function, so testing an operation is just calling it. No database to set up, no server to start.
 
-```rust
-#[kissly::test]
-fn not_enough_mugs() {
-    let ctx = HandleCtx::new()
-        .prefetched(Prefetched { mugs: Mug { stock: 2 } })
-        .data(Order { quantity: 3 });
+```ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { handle } from "../src/order_mugs.ts";
 
-    assert_eq!(order_mugs::handle(&ctx, &mut WriteDb::test()), Status::NotEnough);
-}
+test("three mugs wanted, two left", () => {
+  const writes: unknown[][] = [];
+  const db = { execute: (...args: unknown[]) => { writes.push(args); return { expectRows() {} }; } };
+  const ctx = { id: "a".repeat(32), data: { quantity: 3 }, prefetched: { mug: { stock: 2 } } };
+
+  assert.equal(handle(ctx as any, db), "not_enough");
+  assert.equal(writes.length, 0);
+});
 ```
 
-Give the handle the rows it would have read, and check the status it returns and what it saved. It answers the same way every time.
+Give the handle the rows it would have read and a stand-in for `db`, then check the status it returns and what it saved. It answers the same way every time. This one runs with Node's own test runner, with `tsx` loaded so that Node reads TypeScript.
 
-## Recordings become tests
+## Recorded requests
 
-Every failure Kissly records can be kept as a test. `kissly replay tests/` plays them all back after every change, so a bug you fixed stays fixed.
+`tiger-web dev` keeps every request your handlers were given and what they answered. A server started with `--failures-calls` does the same, so after a test run against it you can check that your handlers answer every request the same way when it's played back:
 
-## Tests you don't write
+```sh
+tiger-web replay --all test.db
+```
 
-Kissly can also test your app on its own:
+It plays each request back in a fresh process and names any whose answer changed. A handler that depends on something it wasn't given, like state kept at the top of a module, shows up here. It exits with 0 when every answer is the same, so a test script can rely on it.
 
-- **Fuzzing:** random but valid inputs for every operation, to find the cases you didn't think of.
-- **Simulation:** days of traffic run in minutes, with crashes, slow disks and dropped connections mixed in on purpose.
-- **Workloads:** you describe how your users behave, like signing up and adding todos, and simulation plays it out at scale.
-- **Seeds:** every simulated run comes from one number, so anything it finds plays back exactly.
-
-Your assertions are what these tools check against. Each `assert!` you write is a rule that every simulated user, every random input and every crash has to keep.
-
-## Around the clock
-
-The CFO, Kissly's continuous fuzzing orchestrator, runs fuzzing and simulation without stopping, and saves every failure it finds for you to replay. Start it with `kissly cfo`.
+A single failure can be kept as a file with `tiger-web failures --export=bug.failures` and played back with `tiger-web replay bug.failures`. Replay compares the answer with the one recorded, so after a fix it says the answer is different and shows both.
