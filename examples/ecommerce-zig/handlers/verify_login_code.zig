@@ -1,5 +1,4 @@
 const std = @import("std");
-const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const message = t.message;
 const PRNG = @import("stdx").PRNG;
@@ -40,20 +39,17 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = params;
     if (body.len == 0) return null;
 
-    const email = t.parse.json_string_field(body, "email") orelse return null;
-    const code = t.parse.json_string_field(body, "code") orelse return null;
+    // Decoded into the message, which holds `email_max` bytes of email
+    // and `code_length` of code: a longer one is no request.
+    var req = std.mem.zeroes(t.LoginVerification);
+    const email = t.parse.json_string_field(body, "email", &req.email) orelse return null;
+    const code = t.parse.json_string_field(body, "code", &req.code) orelse return null;
     if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
-    // The message holds `email_max` bytes: a longer one is no request.
-    if (email.len > message.email_max) return null;
     if (code.len != message.code_length) return null;
     for (code) |c| {
         if (c < '0' or c > '9') return null;
     }
-
-    var req = std.mem.zeroes(t.LoginVerification);
-    stdx.copy_disjoint(.exact, u8, req.email[0..email.len], email);
     req.email_len = @intCast(email.len);
-    stdx.copy_disjoint(.exact, u8, req.code[0..code.len], code);
     return t.Message.init(.verify_login_code, 0, req);
 }
 

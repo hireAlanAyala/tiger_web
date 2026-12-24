@@ -1,94 +1,145 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const stdx = @import("stdx");
 
 // =====================================================================
-// JSON field extractors — find known fields in a JSON object.
-// Hand-rolled, no allocations, no std.json.
+// JSON field readers: find a known field in a request's JSON body.
+// Hand-rolled key search, no allocation. The one reader of a JSON
+// string is `json_string_bounds`: every reader of a body's string (a
+// field's value here, an array's values in `prefetch_params.zig`) ends
+// a string where it ends.
 // =====================================================================
 
-/// Find a string field: "field_name":"value"
-/// Returns the unescaped value or null if not found.
-/// Does NOT handle escaped quotes inside values.
-pub fn json_string_field(json: []const u8, field: []const u8) ?[]const u8 {
+/// Where the value of the key `field` begins in `body`: after `"field"`,
+/// whitespace, one colon, whitespace. A `"field"` not followed by a colon
+/// (a string value equal to the name, a longer name of which `field` is
+/// the start being no match at all) is passed over, and the search goes
+/// on. Not a parser: a key nested in another object, or repeated, is
+/// found where it is first written; a key written with an escape is not
+/// found. Any bytes may be given.
+pub fn json_value_find(body: []const u8, field: []const u8) ?usize {
+    assert(field.len > 0);
     var pos: usize = 0;
-    while (pos < json.len) {
-        const q = std.mem.indexOf(u8, json[pos..], "\"") orelse return null;
-        const abs_q = pos + q;
-
-        if (abs_q + 1 + field.len + 3 > json.len) {
-            pos = abs_q + 1;
-            continue;
-        }
-
-        if (std.mem.eql(u8, json[abs_q + 1 ..][0..field.len], field)) {
-            const after_field = abs_q + 1 + field.len;
-            const has_colon_quote = after_field + 3 <= json.len and
-                std.mem.eql(u8, json[after_field..][0..3], "\":\"");
-            if (has_colon_quote) {
-                const val_start = after_field + 3;
-                const val_end = std.mem.indexOf(u8, json[val_start..], "\"") orelse return null;
-                return json[val_start..][0..val_end];
-            }
-        }
-        pos = abs_q + 1;
+    while (std.mem.indexOfScalarPos(u8, body, pos, '"')) |quote| {
+        pos = quote + 1;
+        const name_end = pos + field.len;
+        // The name, then its closing quote: `"idx"` is not `"id"`.
+        if (name_end >= body.len) return null;
+        if (!std.mem.eql(u8, body[pos..name_end], field)) continue;
+        if (body[name_end] != '"') continue;
+        var value = json_whitespace_skip(body, name_end + 1);
+        if (value >= body.len or body[value] != ':') continue;
+        value = json_whitespace_skip(body, value + 1);
+        assert(value <= body.len);
+        return value;
     }
     return null;
+}
+
+fn json_whitespace_skip(body: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos < body.len) : (pos += 1) {
+        switch (body[pos]) {
+            ' ', '\t', '\n', '\r' => {},
+            else => break,
+        }
+    }
+    return pos;
+}
+
+/// The string at `start` in `body`, after whitespace: the index of its
+/// first byte and of its closing quote, so that `body[first..end]` is
+/// its bytes as written (escapes not decoded) and `body[first - 1 ..
+/// end + 1]` the string with its quotes. A backslash takes the byte
+/// after it with it, so an escaped quote does not end it. Null when no
+/// string begins there or it does not end within the body. Any bytes may
+/// be given: every index is checked against the body's length before it
+/// is read.
+pub fn json_string_bounds(body: []const u8, start: usize) ?struct { first: usize, end: usize } {
+    assert(start <= body.len);
+    var pos = json_whitespace_skip(body, start);
+    if (pos >= body.len or body[pos] != '"') return null;
+    pos += 1;
+    const first = pos;
+    while (pos < body.len) : (pos += 1) {
+        if (body[pos] == '"') break;
+        // The escaped byte, whatever it is; the loop's step passes it.
+        if (body[pos] == '\\') pos += 1;
+    } else return null;
+    // An escape at the very end steps past it: no closing quote.
+    if (pos >= body.len) return null;
+    assert(body[pos] == '"');
+    assert(first <= pos);
+    return .{ .first = first, .end = pos };
+}
+
+/// The bytes of the string at `start`, as written: `json_string_bounds`.
+pub fn json_string_read(body: []const u8, start: usize) ?[]const u8 {
+    const bounds = json_string_bounds(body, start) orelse return null;
+    return body[bounds.first..bounds.end];
+}
+
+/// The value of the string field `field`, decoded into `out` (escapes
+/// resolved, as `JSON.parse` resolves them, by the standard library's
+/// scanner). Null when the field is absent, its value is not a string
+/// or is cut short, is not valid JSON (an unknown escape, a control
+/// byte, bytes that are not UTF-8), or does not fit in `out`.
+pub fn json_string_field(body: []const u8, field: []const u8, out: []u8) ?[]const u8 {
+    const start = json_value_find(body, field) orelse return null;
+    const bounds = json_string_bounds(body, start) orelse return null;
+    return json_string_decode(body[bounds.first - 1 .. bounds.end + 1], out);
+}
+
+/// A string with its quotes, as `json_string_bounds` found it, decoded.
+fn json_string_decode(quoted: []const u8, out: []u8) ?[]const u8 {
+    assert(quoted.len >= 2);
+    assert(quoted[0] == '"');
+    assert(quoted[quoted.len - 1] == '"');
+    // The scanner allocates only for nesting, and a string has none.
+    var memory_none: [0]u8 = .{};
+    var allocator_none = std.heap.FixedBufferAllocator.init(&memory_none);
+    var scanner = std.json.Scanner.initCompleteInput(allocator_none.allocator(), quoted);
+    defer scanner.deinit();
+
+    var size: usize = 0;
+    // A string comes in pieces, each a run of bytes or one escape's,
+    // then its end: at most one piece for each byte of it.
+    for (0..quoted.len + 1) |_| {
+        const token = scanner.next() catch return null;
+        const piece: []const u8, const last = switch (token) {
+            .partial_string => |bytes| .{ bytes, false },
+            .partial_string_escaped_1 => |*bytes| .{ bytes, false },
+            .partial_string_escaped_2 => |*bytes| .{ bytes, false },
+            .partial_string_escaped_3 => |*bytes| .{ bytes, false },
+            .partial_string_escaped_4 => |*bytes| .{ bytes, false },
+            .string => |bytes| .{ bytes, true },
+            // `quoted` is one string, which comes first.
+            else => unreachable,
+        };
+        if (size + piece.len > out.len) return null;
+        stdx.copy_disjoint(.exact, u8, out[size..][0..piece.len], piece);
+        size += piece.len;
+        if (last) break;
+    } else unreachable;
+    assert(scanner.next() catch unreachable == .end_of_document);
+    return out[0..size];
 }
 
 /// Find a numeric field: "field_name":12345
 pub fn json_u32_field(json: []const u8, field: []const u8) ?u32 {
-    var pos: usize = 0;
-    while (pos < json.len) {
-        const q = std.mem.indexOf(u8, json[pos..], "\"") orelse return null;
-        const abs_q = pos + q;
-
-        if (abs_q + 1 + field.len + 2 > json.len) {
-            pos = abs_q + 1;
-            continue;
-        }
-
-        if (std.mem.eql(u8, json[abs_q + 1 ..][0..field.len], field)) {
-            const after_field = abs_q + 1 + field.len;
-            if (after_field + 2 <= json.len and std.mem.eql(u8, json[after_field..][0..2], "\":")) {
-                const val_start = after_field + 2;
-                var end = val_start;
-                while (end < json.len and json[end] >= '0' and json[end] <= '9') {
-                    end += 1;
-                }
-                if (end == val_start) return null;
-                return std.fmt.parseInt(u32, json[val_start..end], 10) catch return null;
-            }
-        }
-        pos = abs_q + 1;
-    }
-    return null;
+    const start = json_value_find(json, field) orelse return null;
+    var end = start;
+    while (end < json.len and json[end] >= '0' and json[end] <= '9') end += 1;
+    if (end == start) return null;
+    return std.fmt.parseInt(u32, json[start..end], 10) catch return null;
 }
 
 /// Find a boolean field: "field_name":true or "field_name":false
 pub fn json_bool_field(json: []const u8, field: []const u8) ?bool {
-    var pos: usize = 0;
-    while (pos < json.len) {
-        const q = std.mem.indexOf(u8, json[pos..], "\"") orelse return null;
-        const abs_q = pos + q;
-
-        if (abs_q + 1 + field.len + 2 > json.len) {
-            pos = abs_q + 1;
-            continue;
-        }
-
-        if (std.mem.eql(u8, json[abs_q + 1 ..][0..field.len], field)) {
-            const after_field = abs_q + 1 + field.len;
-            if (after_field + 2 <= json.len and std.mem.eql(u8, json[after_field..][0..2], "\":")) {
-                const val_start = after_field + 2;
-                if (val_start + 4 <= json.len and
-                    std.mem.eql(u8, json[val_start..][0..4], "true")) return true;
-                if (val_start + 5 <= json.len and
-                    std.mem.eql(u8, json[val_start..][0..5], "false")) return false;
-                return null;
-            }
-        }
-        pos = abs_q + 1;
-    }
+    const start = json_value_find(json, field) orelse return null;
+    const value = json[start..];
+    if (std.mem.startsWith(u8, value, "true")) return true;
+    if (std.mem.startsWith(u8, value, "false")) return false;
     return null;
 }
 
@@ -287,10 +338,58 @@ test "json_string_field extracts value" {
     const json =
         \\{"name":"hello","other":"world"}
     ;
-    const val = json_string_field(json, "name").?;
-    try std.testing.expectEqualSlices(u8, val, "hello");
-    const other = json_string_field(json, "other").?;
-    try std.testing.expectEqualSlices(u8, other, "world");
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, "hello", json_string_field(json, "name", &out).?);
+    try std.testing.expectEqualSlices(u8, "world", json_string_field(json, "other", &out).?);
+}
+
+test "json_string_field: an escaped quote does not end a value, and escapes are decoded" {
+    var out: [32]u8 = undefined;
+    // The shop stored `Bob\` for this name: its reader ended the value
+    // at the escaped quote.
+    try std.testing.expectEqualStrings("Bob\"s shop", json_string_field(
+        \\{"name":"Bob\"s shop","price_cents":1}
+    , "name", &out).?);
+    try std.testing.expectEqualStrings("a\\b\nc\u{e9}\u{1f600}", json_string_field(
+        \\{"name":"a\\b\nc\u00e9\ud83d\ude00"}
+    , "name", &out).?);
+    try std.testing.expectEqual(@as(?u32, 1), json_u32_field(
+        \\{"name":"Bob\"s shop","price_cents":1}
+    , "price_cents"));
+    // Cut short, an unknown escape, a raw control byte, too long for
+    // `out`: no value. A body that ended in a backslash inside the
+    // string once stepped the reader one past its end.
+    const none: ?[]const u8 = null;
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"\\", "name", &out));
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"a\\\"", "name", &out));
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"abc", "name", &out));
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"ab\\", "name", &out));
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"ab\\q\"}", "name", &out));
+    try std.testing.expectEqual(none, json_string_field("{\"name\":\"a\x01\"}", "name", &out));
+    try std.testing.expectEqual(none, json_string_field(
+        "{\"name\":\"" ++ "a" ** 33 ++ "\"}",
+        "name",
+        &out,
+    ));
+    try std.testing.expectEqualStrings("a" ** 32, json_string_field(
+        "{\"name\":\"" ++ "a" ** 32 ++ "\"}",
+        "name",
+        &out,
+    ).?);
+}
+
+test "json_value_find: a longer name, and a value equal to the name, are not the key" {
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("y", json_string_field(
+        \\{"idx":"x","id":"y"}
+    , "id", &out).?);
+    try std.testing.expectEqualStrings("y", json_string_field(
+        \\{"other":"id","id":"y"}
+    , "id", &out).?);
+    try std.testing.expectEqualStrings("y", json_string_field("{\"id\" :\t\n\"y\"}", "id", &out).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), json_string_field(
+        \\{"id"}
+    , "id", &out));
 }
 
 test "json_u32_field extracts number" {

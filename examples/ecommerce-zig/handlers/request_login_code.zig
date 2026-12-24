@@ -1,5 +1,4 @@
 const std = @import("std");
-const stdx = @import("stdx");
 const t = @import("../prelude.zig");
 const PRNG = @import("stdx").PRNG;
 
@@ -36,13 +35,11 @@ pub fn input_valid(msg: t.Message) bool {
 pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     _ = params;
     if (body.len == 0) return null;
-    const email = t.parse.json_string_field(body, "email") orelse return null;
-    if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
-    // The message holds `email_max` bytes: a longer one is no request.
-    if (email.len > t.message.email_max) return null;
-
+    // Decoded into the message, which holds `email_max` bytes: a longer
+    // one is no request.
     var req = std.mem.zeroes(t.LoginCodeRequest);
-    stdx.copy_disjoint(.exact, u8, req.email[0..email.len], email);
+    const email = t.parse.json_string_field(body, "email", &req.email) orelse return null;
+    if (email.len == 0 or std.mem.indexOf(u8, email, "@") == null) return null;
     req.email_len = @intCast(email.len);
     return t.Message.init(.request_login_code, 0, req);
 }

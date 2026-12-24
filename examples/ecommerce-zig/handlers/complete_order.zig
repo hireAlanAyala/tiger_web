@@ -154,7 +154,10 @@ pub fn render(ctx: Context, db: anytype) []const u8 {
 }
 
 fn parse_completion_json(body: []const u8) ?t.OrderCompletion {
-    const result_str = t.parse.json_string_field(body, "result") orelse return null;
+    // Longer than "confirmed": neither of the two.
+    var result_buffer: ["confirmed".len]u8 = undefined;
+    const result_str = t.parse.json_string_field(body, "result", &result_buffer) orelse
+        return null;
     const result: t.OrderCompletion.OrderCompletionResult =
         if (std.mem.eql(u8, result_str, "confirmed"))
             .confirmed
@@ -166,11 +169,12 @@ fn parse_completion_json(body: []const u8) ?t.OrderCompletion {
     var completion = std.mem.zeroes(t.OrderCompletion);
     completion.result = result;
 
-    if (t.parse.json_string_field(body, "payment_ref")) |ref| {
-        if (ref.len > 0 and ref.len <= message.payment_ref_max) {
-            stdx.copy_disjoint(.exact, u8, completion.payment_ref[0..ref.len], ref);
-            completion.payment_ref_len = @intCast(ref.len);
-        }
+    // One longer than the completion holds is left out, as it was: decoded
+    // apart, so that none of its bytes is left in the message.
+    var ref_buffer: [message.payment_ref_max]u8 = undefined;
+    if (t.parse.json_string_field(body, "payment_ref", &ref_buffer)) |ref| {
+        stdx.copy_disjoint(.exact, u8, completion.payment_ref[0..ref.len], ref);
+        completion.payment_ref_len = @intCast(ref.len);
     }
 
     return completion;

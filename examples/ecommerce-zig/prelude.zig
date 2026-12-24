@@ -39,6 +39,10 @@ pub const LoginVerification = message.LoginVerification;
 pub const Membership = message.Membership;
 
 // --- Constants ---
+/// An id as a body writes it: 32 lowercase hex digits (`stdx.parse_uuid`).
+/// A body's id is decoded into a buffer of this size: a longer string
+/// does not fit, and is no id, as `parse_uuid` would refuse it.
+pub const id_text_length = 32;
 pub const product_name_max = message.product_name_max;
 pub const product_description_max = message.product_description_max;
 pub const collection_name_max = message.collection_name_max;
