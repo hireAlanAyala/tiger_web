@@ -534,6 +534,8 @@ function routesOf(db) {
     route('get_note', 'GET', '/note', { prefetch: () => ({ notes: db().notes }), render: form.render }),
     route('save_note', 'POST', '/note/save', { handle: noteSave, render: form.renderSave }),
     route('get_events', 'GET', '/events', { prefetch: () => ({}), render: form.renderEvents }),
+    route('get_arrivals', 'GET', '/arrivals', { prefetch: () => ({}), render: form.renderArrivals }),
+    route('arrivals_bring', 'GET', '/arrivals/bring', { prefetch: () => ({}), render: form.renderArrivalsBring }),
     route('get_table', 'GET', '/table', { prefetch: () => ({}), render: form.renderTable }),
     route('get_markers', 'GET', '/markers', { prefetch: ({ query }) => ({ part: query.get('part') }), render: form.renderMarkers }),
     // The shop under a policy that lets no string become markup.

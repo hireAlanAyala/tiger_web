@@ -48,6 +48,34 @@ export function renderEvents() {
 </html>`
 }
 
+// Events that reach an element before the engine has seen it: a frame
+// fires its load as it is inserted, in the same task, whoever inserts it
+// (the parser, a handler's own code, an answer's swap), and a control
+// focused at once fires its focus there too. A handler copies the frame
+// and the field into the page and focuses the copy; an answer brings
+// another frame and an image. Each handler says its event and element.
+export function renderArrivals() {
+  return `<!DOCTYPE html>
+<html>
+<head>${engineElement}<meta charset="utf-8"><title>Arrivals</title></head>
+<body>
+<script type=application/json data-k-s=4>[]</script>
+<iframe id="frame" title="frame" data-k-h-load="40"></iframe>
+<input id="field" data-k-h-focus="41">
+<button id="copy" data-k-h-click="42">Copy</button>
+<button id="bring" data-k-h-click="43">Bring</button>
+<div id="place"></div>
+<p id="seen"><!--k:20--><!--/k--></p>
+</body>
+</html>`
+}
+
+export function renderArrivalsBring() {
+  const ok = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
+  return [html(`<div id="place"><iframe id="frame-brought" title="brought" data-k-h-load="40"></iframe>` +
+    `<img id="image-brought" alt="" src="${ok}" data-k-h-load="44"></div>`)]
+}
+
 // Markers where the build did not write them, as markup that is not the
 // build's would carry them (a server value sent unencoded, a page of
 // another program): a handler's on another element or for another event

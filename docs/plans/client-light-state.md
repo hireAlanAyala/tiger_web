@@ -142,10 +142,20 @@ export function render(ctx: RenderContext) {
   asks to stay by `event.preventDefault()`.
 - **An image's or a frame's `onload` and `onerror` always run.** One
   that fires before the page's first fill, when no handler can run
-  yet, is kept and run right after it (at most 256 are kept); the
-  event is by then past its dispatch, so `event.currentTarget` is
-  null and `this` is the element. Every other event before the first
-  fill runs nothing: the page is hidden until then.
+  yet, or inside an answer's step (a frame fires its load as the swap
+  inserts it), is kept and run right after the fill or the step (at
+  most 256 are kept); the event is by then past its dispatch, so
+  `event.currentTarget` is null and `this` is the element. Every
+  other event before the first fill runs nothing: the page is hidden
+  until then.
+- **No event reaches an element before its handler is wired.** An
+  element is wired when the engine sees it, which can be after its
+  first event: a frame fires its load inside its own insertion, a
+  control focused at once fires its focus in the same task. So the
+  engine also listens on the document in the capture phase, from
+  before the page has a body, for every event a handler of the build
+  names, and wires an element on the event's way that is not yet
+  wired; its listener then runs where the browser's would.
 - **`{{expr}}`** in text and in an attribute's value, worked out again
   whenever a signal it reads changes. `this` in it is the element the
   expression is on (for text, the element that holds it), as in a
@@ -333,8 +343,9 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
    the page declares any more ends.
 8. **One uninterrupted step.** Reading the answer, the swap, the
    signals, filling the new markup's `{{ }}` and the redraw are one
-   step. Compiled handlers raised inside it are dropped, not queued; a
-   listener the developer added with `addEventListener` is not
+   step. Compiled handlers raised inside it are dropped, not queued,
+   but for an image's or a frame's `load` and `error`, run after the
+   step; a listener the developer added with `addEventListener` is not
    covered.
 
 What this leaves, for the guide: on a page with no stream, a read
