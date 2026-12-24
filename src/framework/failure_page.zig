@@ -818,7 +818,7 @@ fn section_write(
         return;
     };
     out.raw(pre_open);
-    out.raw("operation  .");
+    out.raw("action     .");
     out.escaped(shown.operation);
     out.raw("&#10;stage      ");
     out.escaped(shown.stage);
@@ -887,10 +887,10 @@ fn section_write(
 /// section's bound (`section_words_max`) holds it.
 const items_undeliverable_help = "<p>Its render returned a <code>js</code> or " ++
     "<code>signals</code> item. Only the page&#39;s script, the engine, applies one, " ++
-    "when its call (<code>operation.&lt;name&gt;(...)</code>) sent the request; this " ++
+    "when its call (<code>action.&lt;name&gt;(...)</code>) sent the request; this " ++
     "request did not come from it: a form or a link with no script, another program " ++
     "such as curl, or a Datastar request. The answer was checked before the commit, " ++
-    "so nothing was saved, and the reader was told so. If the operation is only ever " ++
+    "so nothing was saved, and the reader was told so. If the action is only ever " ++
     "called by the page&#39;s script, nothing needs to change. If it should work " ++
     "without it too, return its markup alone (strings or <code>html</code> items) " ++
     "when <code>ctx.dispatch</code> is null: it is for every request no call of the " ++
@@ -1470,7 +1470,7 @@ test "failure page: in development, both forms show the record and the commands"
     const shown = test_shown("[handle] .create_order: boom");
     development.shown_set(shown);
     const parts = [_][]const u8{
-        "operation  .create_order&#10;stage      handle_pending&#10;" ++
+        "action     .create_order&#10;stage      handle_pending&#10;" ++
             "cause      sidecar_failed (application)&#10;applied    nothing&#10;" ++
             "call took  about 30 ms (3 ticks)&#10;error      [handle] .create_order: boom</pre>",
         "tiger-web failures tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
@@ -1886,7 +1886,7 @@ test "failure page: the engine's notice in development holds its record, on one 
             if (reference) |value| {
                 try testing.expectEqual(@as(?u128, value), reference_of(body));
                 const parts = [_][]const u8{
-                    "operation  .create_order&#10;stage      handle_pending&#10;",
+                    "action     .create_order&#10;stage      handle_pending&#10;",
                     "tiger-web failures tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
                     "tiger-web replay tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13</pre>",
                     "&lt;/pre&gt;&lt;/section&gt;&lt;/div&gt;&lt;script&gt;alert(&#39;x&#39;)" ++

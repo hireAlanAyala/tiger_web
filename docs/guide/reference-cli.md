@@ -142,7 +142,7 @@ Runtime commands:
     --port=<n>           The port of the server to load (3000)
     --connections=<n>    Connections held open (128)
     --requests=<n>       Requests sent in all (100000)
-    --ops=<mix>          The operations and their weights
+    --ops=<mix>          The actions and their weights
                          (create_product:80,list_products:20)
 
 Development commands (via zig build):

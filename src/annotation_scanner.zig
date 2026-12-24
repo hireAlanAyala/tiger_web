@@ -255,7 +255,7 @@ pub fn worker_timeout_ms(ann: Annotation) u32 {
 }
 
 /// An operation a worker names, and how: `failure` for its `// failed`
-/// directive, else an `operation.<name>(` of its body
+/// directive, else an `action.<name>(` of its body
 /// (`worker_targets`). The framework submits it for a run of the worker
 /// (`worker_targets_check` says what it may be).
 pub const WorkerTarget = struct {
@@ -1098,7 +1098,7 @@ pub const LanguageAdapter = struct {
     /// keyword (Zig's `error{`, `struct {`).
     type_braces: enum { after_type_punctuation, after_type_keyword },
     /// The module a handler imports the SDK from, `worker` and
-    /// `operation` among it (`sdk_imports_check`): the package's own
+    /// `action` among it (`sdk_imports_check`): the package's own
     /// name. Empty: the language's handlers are native and take the
     /// project's `worker` by its name (`const worker = t.worker;`).
     sdk_specifier: []const u8,
@@ -1805,7 +1805,7 @@ pub fn operations_check(
                     .native => "Zig",
                     .sidecar => "TypeScript",
                 };
-                const kind: Kind = .operation_in_two_languages;
+                const kind: Kind = .action_in_two_languages;
                 diagnostics.add(diagnostic.make(kind, b.file_index, b.span, .{
                     .annotation = b.span,
                     .name = language,
@@ -1839,7 +1839,7 @@ pub fn operations_check(
     }
 
     // What the workers name: each one's `// failed`, and each
-    // `operation.<name>(` of its body. An operation a worker names that
+    // `action.<name>(` of its body. An operation a worker names that
     // has no route is submitted, which is a kind of its own.
     const targets = try worker_targets(allocator, annotations, files);
 
@@ -2643,9 +2643,9 @@ pub fn two_trips_report(
     }.less;
     std.mem.sort(Annotation, two.items, {}, by_name);
 
-    try writer.print("One round trip: {d} operation(s).\n", .{one_count});
+    try writer.print("One round trip: {d} action(s).\n", .{one_count});
     if (two.items.len == 0) return;
-    try writer.print("Two round trips: {d} operation(s), whose queries the server " ++
+    try writer.print("Two round trips: {d} action(s), whose queries the server " ++
         "cannot run ahead of the sidecar:\n", .{two.items.len});
     for (two.items) |ann| {
         assert(ann.operation.len <= name_width);
@@ -3974,7 +3974,7 @@ pub fn registry_parse(
     while (entries.next()) |entry| {
         const name = entry.key_ptr.*;
         if (!operation_name_valid(name)) {
-            try stderr.print("error: {s}: '{s}' is not an operation name\n", .{ path, name });
+            try stderr.print("error: {s}: '{s}' is not an action name\n", .{ path, name });
             return error.RegistryInvalid;
         }
         const value: OperationValue = switch (entry.value_ptr.*) {
@@ -3999,7 +3999,7 @@ pub fn registry_parse(
     // The writer below always writes root, so a registry without it was
     // not written by the scanner.
     const name_root = names_by_value[registry_value_root] orelse {
-        try stderr.print("error: {s}: no '{s}' operation with value {d}\n", .{
+        try stderr.print("error: {s}: no '{s}' action with value {d}\n", .{
             path, registry_name_root, registry_value_root,
         });
         return error.RegistryInvalid;
@@ -4048,12 +4048,12 @@ const operation_name_reserved = "__proto__";
 pub fn operation_name_kind(name: []const u8) ?Kind {
     assert(name.len > 0);
     for (name) |char| assert(std.ascii.isAlphanumeric(char) or char == '_');
-    if (name.len > diagnostic.operation_name_size_max) return .operation_name_too_long;
-    if (std.ascii.isDigit(name[0])) return .operation_name_starts_with_digit;
+    if (name.len > diagnostic.operation_name_size_max) return .action_name_too_long;
+    if (std.ascii.isDigit(name[0])) return .action_name_starts_with_digit;
     for (name) |char| {
-        if (std.ascii.isUpper(char)) return .operation_name_uppercase;
+        if (std.ascii.isUpper(char)) return .action_name_uppercase;
     }
-    if (std.mem.eql(u8, name, operation_name_reserved)) return .operation_name_reserved;
+    if (std.mem.eql(u8, name, operation_name_reserved)) return .action_name_reserved;
     assert(operation_name_valid(name));
     return null;
 }
@@ -4124,7 +4124,7 @@ pub fn registry_assign(
         }
         value_last += 1;
         try registry.append(.{ .name = try allocator.dupe(u8, name), .value = value_last });
-        try stdout.print("note: new operation '.{s}' assigned value {d}\n", .{ name, value_last });
+        try stdout.print("note: new action '.{s}' assigned value {d}\n", .{ name, value_last });
         added += 1;
     }
     return added;
@@ -5287,7 +5287,7 @@ pub fn emit_worker_failures_section(
     try w.writeAll("};\n");
 }
 
-/// The operations each worker's body names (`operation.<name>(`), in
+/// The operations each worker's body names (`action.<name>(`), in
 /// operation value order: the ones a run of it may submit. One entry
 /// per operation value, as the worker failures; empty for an operation
 /// that is not a worker, a worker that names none, or a value no
@@ -5301,7 +5301,7 @@ pub fn emit_worker_operations_section(
     const value_count: usize = @as(usize, registry[registry.len - 1].value) + 1;
 
     try w.writeAll(
-        \\/// The operations each worker's body names, `operation.<name>(`, in
+        \\/// The operations each worker's body names, `action.<name>(`, in
         \\/// operation value order: the ones a run of it may submit. Indexed
         \\/// by operation value. Empty: not a worker, or one that names none.
         \\
@@ -5352,7 +5352,7 @@ fn worker_operations_count(worker: []const u8, targets: []const WorkerTarget) u3
     return count;
 }
 
-/// Whether `worker`'s body names `operation` (`operation.<name>(`).
+/// Whether `worker`'s body names `action` (`action.<name>(`).
 fn worker_names_operation(
     worker: []const u8,
     operation: []const u8,

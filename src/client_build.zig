@@ -126,7 +126,7 @@ pub fn engine_tag(arena: std.mem.Allocator, digest: [32]u8) ![]const u8 {
 /// async only when its own code awaits (`handler_compile`): a plain
 /// handler stays a plain function, whose `return false` the engine
 /// takes as an inline handler's and whose throw it catches.
-const handler_prefix = "(async function ($ks, $kf, operation, event) {\n";
+const handler_prefix = "(async function ($ks, $kf, action, event) {\n";
 const handler_suffix = "\n})";
 
 const Errors = error{ Refused, OutOfMemory };
@@ -1070,7 +1070,7 @@ const FileBuild = struct {
         }
         const make = try std.fmt.allocPrint(
             arena,
-            "function ($ks, $kf, operation) {{{s}\nreturn {{ {s} }}\n}}",
+            "function ($ks, $kf, action) {{{s}\nreturn {{ {s} }}\n}}",
             .{ compiled, returned.items },
         );
         try file.function_check(literal, base, make, .client_script_syntax, "");
@@ -1208,7 +1208,7 @@ const FileBuild = struct {
         const body = applied[handler_prefix.len .. applied.len - handler_suffix.len];
         const compiled = try std.fmt.allocPrint(
             arena,
-            "{s}function ($ks, $kf, operation, event) {{\n{s}\n}}",
+            "{s}function ($ks, $kf, action, event) {{\n{s}\n}}",
             .{ if (awaits) "async " else "", body },
         );
         try file.function_check(
@@ -1409,9 +1409,9 @@ const FileBuild = struct {
                     position.span_of(node.start, node.start + 4),
                     "",
                 ),
-                .subscript_expression => if (object_named(tree, at, "operation")) {
+                .subscript_expression => if (object_named(tree, at, "action")) {
                     return file.refuse(
-                        .client_operation_computed,
+                        .client_action_computed,
                         position.span_of(node.start, node.end),
                         "",
                     );
@@ -1422,10 +1422,10 @@ const FileBuild = struct {
                     if (tree.node(function).kind == .member_expression and object_named(
                         tree,
                         function,
-                        "operation",
+                        "action",
                     )) {
                         return file.refuse(
-                            .client_operation_in_binding,
+                            .client_action_in_binding,
                             position.span_of(node.start, node.end),
                             "",
                         );
@@ -1445,15 +1445,28 @@ const FileBuild = struct {
         const property = tree.field_child(at, .property) orelse return;
         const name = tree.text(property);
         const node = tree.node(at);
-        if (object_named(tree, at, "operation")) {
+        if (object_named(tree, at, "action")) {
             if (!file.project.operation_known(name)) {
                 const p = tree.node(property);
                 return file.refuse(
-                    .client_operation_unknown,
+                    .client_action_unknown,
                     position.span_of(p.start, p.end),
                     name,
                 );
             }
+        }
+        // The global's name before the owner's rename at the edge
+        // (docs/internal/decision-action-at-the-edge.md): a page written
+        // against it is told the new name, not left to a ReferenceError
+        // in the browser. Only a call of an action this project routes:
+        // the name `operation` is otherwise a page's own.
+        if (object_named(tree, at, "operation") and file.project.operation_known(name)) {
+            const object = tree.node(tree.field_child(at, .object).?);
+            return file.refuse(
+                .client_operation_renamed,
+                position.span_of(object.start, object.end),
+                name,
+            );
         }
         if (object_named(tree, at, "document")) {
             if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "writeln")) {
@@ -2497,7 +2510,7 @@ test "client_build: a signals script is taken out; its server values stay as a J
     const table = result.output.table;
     try testing.expect(std.mem.indexOf(u8, table, "names: [\"a\", \"b\", \"c\"], " ++
         "first: [null, \"x<y\", null], functions: [\"both\"], " ++
-        "make: function ($ks, $kf, operation) {") != null);
+        "make: function ($ks, $kf, action) {") != null);
     try testing.expect(std.mem.indexOf(u8, table, "return $ks.a < $ks.c;") != null);
 }
 
@@ -2559,13 +2572,13 @@ test "client_build: a project without the client's syntax is left as it is" {
     try testing.expectEqual(Kind.client_inline_script, both.list.errors_slice()[0].kind);
 }
 
-test "client_build: a handler awaits an operation; a signal in parentheses is written" {
+test "client_build: a handler awaits an action; a signal in parentheses is written" {
     const source =
         \\export function render() {
         \\  return `<html><head></head><body>
         \\<script type="kissly">sig n = 1;
-        \\async function save() { await operation.save_note(null, {}); }</script>
-        \\<button onclick="await operation.save_note(null, {}); (n)++; (n) = 2; (n) += 1">x</button>
+        \\async function save() { await action.save_note(null, {}); }</script>
+        \\<button onclick="await action.save_note(null, {}); (n)++; (n) = 2; (n) += 1">x</button>
         \\<p>{{n}}</p>
         \\</body></html>`;
         \\}
@@ -2589,8 +2602,8 @@ test "client_build: a handler awaits an operation; a signal in parentheses is wr
 
     try testing.expectEqual(@as(u32, 0), result.list.errors_total);
     const table = result.output.table;
-    const handler = "async function ($ks, $kf, operation, event) {\n" ++
-        "await operation.save_note(null, {}); ($ks.n)++; ($ks.n) = 2; ($ks.n) += 1\n}";
+    const handler = "async function ($ks, $kf, action, event) {\n" ++
+        "await action.save_note(null, {}); ($ks.n)++; ($ks.n) = 2; ($ks.n) += 1\n}";
     try testing.expect(std.mem.indexOf(u8, table, handler) != null);
     try testing.expect(std.mem.indexOf(u8, table, "async function save()") != null);
 }
@@ -2642,7 +2655,7 @@ test "client_build: what a module refuses before it runs is refused at its piece
         "for (let i = 0; ;) { var i; }",
         "for (const [k, k] of xs) {}",
         "switch (x) { case 1: let a; break; case 2: let a; }",
-        "let operation = 1;",
+        "let action = 1;",
         "xs.forEach(function (x) { await go(x); })",
         "(async function () { [1].map((x) => await x); })",
         "(function () { for await (const x of xs) {} })",

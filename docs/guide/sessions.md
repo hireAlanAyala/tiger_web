@@ -35,7 +35,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 }
 ```
 
-The operation a worker names, its failure operation and a cron's run
+The action a worker names, its failure action and a cron's run
 are not asked for by a browser: their `ctx.visitor` and `ctx.user` are
 `null`. A worker's own function is given neither.
 
@@ -67,7 +67,7 @@ export function handle(_ctx: HandleContext) {
 - The sign-in or sign-out takes effect only if the handle's writes are
   saved. If a write fails, or the request fails for any other reason,
   nobody is signed in or out.
-- An operation a worker submits and a cron cannot sign in or out:
+- An action a worker submits and a cron cannot sign in or out:
   there is no browser to tell. The SDK refuses it.
 - Signing in or out ends the browser's open [live pages'](live-partial-updates.md)
   streams. Datastar opens them again, and the pages come back rendered
@@ -101,7 +101,7 @@ The example's `handlers/logout_everywhere.ts` does the second.
   revoke, so it stays signed in.
 - A revoke takes effect only if the handle's writes are saved, as a
   sign-in does.
-- An operation a worker submits and a cron may revoke (`{ revoke: userId }`),
+- An action a worker submits and a cron may revoke (`{ revoke: userId }`),
   for an account closed by a job. They cannot sign a browser in.
 - A handle that revokes is a write, even with no `db` call: rebuild the
   project after adding one.

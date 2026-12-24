@@ -250,7 +250,7 @@ fn submitted_expect(shell: *Shell, dir: std.fs.Dir, reference: u128) !void {
     try dir.writeFile(.{ .sub_path = "stamped_visitor.json", .data = edited });
     const refused = try shell.exec_raw("{cli} replay stamped_visitor.json", .{ .cli = cli_exe });
     try replay_expect(refused, 2, &.{
-        "context.visitor: a submitted_prefetch is of an operation the server submits",
+        "context.visitor: a submitted_prefetch is of an action the server submits",
     }, &.{"--- the handlers' output ---"});
 }
 
@@ -280,7 +280,7 @@ fn refusals_expect(
         .{
             "\"operation\": \"grade_item\"",
             "\"operation\": \"grade_items\"",
-            "operation: \"grade_items\": no operation of this build has that name",
+            "operation: \"grade_items\": no action of this build has that name",
         },
         .{
             "\"operation\": \"grade_item\"",
@@ -290,7 +290,7 @@ fn refusals_expect(
         .{
             visitor_field,
             "\"visitor\": null",
-            "context.visitor: .grade_item is a request's operation, and a request has a visitor",
+            "context.visitor: .grade_item is a request's action, and a request has a visitor",
         },
         .{ "\"kind\": \"handle_render\"", "\"kind\": \"handle\"", "kind: \"handle\": one of" },
         .{ "\"request_id\"", "\"extra\": 1, \"request_id\"", "extra: not a field of this CALL" },

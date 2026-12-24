@@ -117,7 +117,7 @@ comptime {
 }
 
 pub const Message = fw_message.MessageType(Operation, body_max, project.handlers);
-pub const SessionAction = fw_message.SessionAction;
+pub const SessionChange = fw_message.SessionChange;
 pub const Identity = fw_message.Identity;
 pub const PipelineResponse = fw_message.PipelineResponseType(Status);
 
@@ -230,8 +230,8 @@ comptime {
     for (worker_operations) |named| {
         for (named) |target| {
             if (failure_operations[@intFromEnum(target)]) {
-                @compileError("operation " ++ @tagName(target) ++ " is named by a worker " ++
-                    "and is a worker's failure operation: to fail, a worker throws");
+                @compileError("action " ++ @tagName(target) ++ " is named by a worker " ++
+                    "and is a worker's failure action: to fail, a worker throws");
             }
         }
     }
@@ -408,8 +408,8 @@ comptime {
         if (!page) continue;
         const operation: Operation = @enumFromInt(value);
         if (!handler_dispatch.is_sidecar_operation(operation)) {
-            @compileError("operation " ++ @tagName(operation) ++ " is a page of the engine " ++
-                "and has a Zig handler: only a sidecar's operation renders a list");
+            @compileError("action " ++ @tagName(operation) ++ " is a page of the engine " ++
+                "and has a Zig handler: only a sidecar's action renders a list");
         }
     }
 }
@@ -442,8 +442,8 @@ comptime {
         if (!live) continue;
         const operation: Operation = @enumFromInt(value);
         if (!handler_dispatch.is_sidecar_operation(operation)) {
-            @compileError("operation " ++ @tagName(operation) ++ " is live and has a Zig " ++
-                "handler: only a sidecar's operation can be live");
+            @compileError("action " ++ @tagName(operation) ++ " is live and has a Zig " ++
+                "handler: only a sidecar's action can be live");
         }
     }
 }
@@ -822,7 +822,7 @@ pub fn encode_response(
     send_buf: []u8,
     is_datastar_request: bool,
     identity: *const Identity,
-    session: SessionAction,
+    session: SessionChange,
     secret_key: *const [auth.key_length]u8,
 ) CommitResult {
     const cookie_hdr = http_response.format_cookie_header(identity, session, secret_key);

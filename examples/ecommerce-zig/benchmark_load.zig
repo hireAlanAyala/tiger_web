@@ -333,12 +333,12 @@ fn parse_op_mix(spec: []const u8) !OpMixArray {
         const name = entry[0..colon];
         const weight_str = entry[colon + 1 ..];
         if (name.len == 0) {
-            log.err("--ops: empty operation name in '{s}'", .{entry});
+            log.err("--ops: empty action name in '{s}'", .{entry});
             return error.BadOpsSpec;
         }
         const op = resolve_op(name) orelse {
             log.err(
-                "--ops: unsupported operation '{s}' — supported: {s}",
+                "--ops: unsupported action '{s}' — supported: {s}",
                 .{ name, supported_names_str },
             );
             return error.UnsupportedOp;

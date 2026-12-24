@@ -16,7 +16,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 
 // [handle] .request_login_code
 export function handle(ctx: HandleContext, db: WriteDb): string {
-  // Six digits from the operation's randomness, kept as text: a code
+  // Six digits from the action's randomness, kept as text: a code
   // may begin with 0, and `verify_login_code` compares the strings.
   const code = String(ctx.random.int("login_code", 1000000)).padStart(6, "0");
   // Milliseconds since the epoch, as `ctx.now` is.

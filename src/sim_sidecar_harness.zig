@@ -484,9 +484,9 @@ pub const SimSidecar = struct {
     /// The session change a request's handle answer carries
     /// (`build_handle_result`); a submitted operation's and a cron's
     /// carry their own, which no correct sidecar sends.
-    session: App.SessionAction,
-    submitted_session: App.SessionAction,
-    cron_session: App.SessionAction,
+    session: App.SessionChange,
+    submitted_session: App.SessionChange,
+    cron_session: App.SessionChange,
 
     /// The page a request's handle answer carries (`build_handle_result`):
     /// a stream's test changes it to see a re-render sent.
@@ -1477,7 +1477,7 @@ pub const SimSidecar = struct {
     /// A session change in a RESULT's bytes, as a sidecar writes it
     /// (`protocol.SessionByte`): the byte, then the user when the byte
     /// names one. Returns the bytes written.
-    pub fn session_write(buf: []u8, session: App.SessionAction) usize {
+    pub fn session_write(buf: []u8, session: App.SessionChange) usize {
         const byte: protocol.SessionByte = switch (session) {
             .none => .none,
             .sign_in => .sign_in,
@@ -1531,7 +1531,7 @@ pub const SimSidecar = struct {
 
     fn build_handle_result(
         buf: []u8,
-        session: App.SessionAction,
+        session: App.SessionChange,
         dispatch_names: [2]?[]const u8,
         dispatch_args: [2][]const u8,
         write_sql: ?[]const u8,

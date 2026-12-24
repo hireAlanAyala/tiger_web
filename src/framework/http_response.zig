@@ -7,7 +7,7 @@ const sse = @import("sse.zig");
 const message = @import("message.zig");
 const kissly = @import("kissly.zig");
 const Identity = message.Identity;
-const SessionAction = message.SessionAction;
+const SessionChange = message.SessionChange;
 
 /// HTTP response location in the send buffer.
 pub const Response = struct {
@@ -482,7 +482,7 @@ pub const CookieHeader = struct {
 /// shown). A page for a request that failed passes `.none`.
 pub fn format_cookie_header(
     identity: *const Identity,
-    session: SessionAction,
+    session: SessionChange,
     secret_key: *const [auth.key_length]u8,
 ) CookieHeader {
     assert(identity.visitor != 0);

@@ -472,7 +472,7 @@ test "walk: the function under the annotation, past its directives and blank lin
     });
 }
 
-test "walk: two operations in one TypeScript file, each phase its own function" {
+test "walk: two actions in one TypeScript file, each phase its own function" {
     var result = try test_walk(
         \\// [route] .pair_first
         \\// match POST /pair/first
@@ -852,7 +852,7 @@ test "walk: an annotation inside a bound function is refused" {
 
 // --- The phases an operation needs ---
 
-test "phase_need: what each phase of each kind of operation must be" {
+test "phase_need: what each phase of each kind of action must be" {
     comptime {
         // Only a request's [handle] may be skipped.
         var skippable: u32 = 0;
@@ -1115,7 +1115,7 @@ test "phases_check: a worker is its [worker], and has no other phase" {
     });
 }
 
-test "phases_check: an operation a worker submits has a prefetch and a handle" {
+test "phases_check: an action a worker submits has a prefetch and a handle" {
     const files = [_]File{.{
         .path = "src/sent.ts",
         .content =

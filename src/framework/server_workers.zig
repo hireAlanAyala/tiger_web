@@ -329,7 +329,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         pub fn held_report(server: *const Server) void {
             const held = server.pending_index.held_count();
             if (held == 0) return;
-            log.mark.warn("{d} worker dispatches held (their failure operations were " ++
+            log.mark.warn("{d} worker dispatches held (their failure actions were " ++
                 "refused: deploy a fix, or restart the server, and they are sent again)", .{
                 held,
             });
@@ -397,7 +397,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 }, .worker_server_restarted, "");
                 log.mark.warn("ref={x:0>32}: worker .{s} (dispatch op={d} index={d}): " ++
                     "unfinished in the log at start. Whether it ran is not known, so it " ++
-                    "is not run: its failure operation .{s} is submitted", .{
+                    "is not run: its failure action .{s} is submitted", .{
                     dispatch.reference,
                     @tagName(worker),
                     dispatch.id.op,
@@ -654,7 +654,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             }
         }
 
-        const named_unknown_format = "worker .{s} named operation {d} (.{s}), which its " ++
+        const named_unknown_format = "worker .{s} named action {d} (.{s}), which its " ++
             "source does not name";
         const named_not_json_format = "worker .{s} named .{s} with data that is not JSON";
 
@@ -675,7 +675,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// data is JSON (`json_check.zig`), else the run failed
         /// (`answer_violation`): a value that is no operation, one this
         /// worker does not name, or data that is not JSON is one the
-        /// SDK should have refused (`operation.ts` writes the data with
+        /// SDK should have refused (`action.ts` writes the data with
         /// `JSON.stringify`). Data that is not JSON would fail the named
         /// operation and then its failure operation, which is given it
         /// as `named`, every time it was sent: a dispatch held for good.
@@ -774,7 +774,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(worker.is_worker());
             switch (end) {
                 .none => log.debug("ref={x:0>32}: worker .{s} (dispatch op={d} index={d}): " ++
-                    "ended, naming no operation", .{
+                    "ended, naming no action", .{
                     dispatch.reference,
                     @tagName(worker),
                     id.op,
@@ -798,7 +798,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                         .call_ticks = call_ticks,
                     }, cause.?, text);
                     log.mark.warn("ref={x:0>32}: worker failed: .{s} (dispatch op={d} " ++
-                        "index={d}): {s}{s}{s}. Its failure operation .{s} is submitted", .{
+                        "index={d}): {s}{s}{s}. Its failure action .{s} is submitted", .{
                         dispatch.reference,
                         @tagName(worker),
                         id.op,
@@ -938,7 +938,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             // finds none.
             for (0..server.pending_index.entries.len + 1) |_| {
                 const dispatch = submitted_next(server, .none) orelse break;
-                log.debug("worker op={d} index={d}: named no operation: resolved", .{
+                log.debug("worker op={d} index={d}: named no action: resolved", .{
                     dispatch.id.op,
                     dispatch.id.index,
                 });
@@ -1287,7 +1287,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     dispatch.end_fail_named();
                     run_ended_append(server, dispatch);
                     log.mark.warn("ref={x:0>32}: .{s}, named by worker .{s} (dispatch op={d} " ++
-                        "index={d}), did not commit: its failure operation .{s} is submitted " ++
+                        "index={d}), did not commit: its failure action .{s} is submitted " ++
                         "in its place, given what was named", .{
                         slot.reference,
                         @tagName(slot.sidecar.operation),
@@ -1307,7 +1307,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     // this happen expects it by its mark (`marks.zig`);
                     // the slot's failure record says why it was refused.
                     log.mark.err("ref={x:0>32}: dispatch held: worker .{s} (dispatch op={d} " ++
-                        "index={d}) ended {s}, and its failure operation .{s} did not " ++
+                        "index={d}) ended {s}, and its failure action .{s} did not " ++
                         "commit. It is sent again when request processes with other code " ++
                         "pair (handlers={x:0>32} refused it), or the server restarts", .{
                         slot.reference,
@@ -1334,7 +1334,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 if (dispatch.held_fingerprint == fingerprint) continue;
                 log.mark.info("ref={x:0>32}: dispatch released: worker .{s} (dispatch op={d} " ++
                     "index={d}): a request process with other code paired " ++
-                    "(handlers={x:0>32}): its failure operation is sent again", .{
+                    "(handlers={x:0>32}): its failure action is sent again", .{
                     dispatch.reference,
                     @tagName(@as(App.Operation, @enumFromInt(dispatch.operation))),
                     dispatch.id.op,

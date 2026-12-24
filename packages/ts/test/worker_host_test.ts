@@ -16,7 +16,7 @@ import { AsyncResource } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
-import { operation } from "../src/operation.ts";
+import { action } from "../src/action.ts";
 import { crcFrame, sequenceNext } from "../src/shm_layout.ts";
 import {
   buildCallFrame, ResultFlag, SlotHeader, worker_queries_max, worker_result_max,
@@ -62,7 +62,7 @@ let release: () => void = () => {};
 const held = () => new Promise<void>((resolve) => { release = resolve; });
 
 /** A library's queue, set up before any run: what it runs has lost the
- *  run's scope (operation.ts). */
+ *  run's scope (action.ts). */
 const pool = new AsyncResource("pool");
 
 const workerFunctions: Record<string, any> = Object.assign(Object.create(null), {
@@ -70,7 +70,7 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
     fn: async (ctx: any) => {
       seen.ctx = { id: ctx.id, data: ctx.data, aborted: ctx.signal.aborted };
       await Promise.resolve();
-      operation.note_sent(ctx.id, { at: ctx.data.at });
+      action.note_sent(ctx.id, { at: ctx.data.at });
     },
     timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
   },
@@ -79,7 +79,7 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
     fn: async (ctx: any) => {
       await Promise.resolve();
       pool.runInAsyncScope(() => {
-        try { operation.note_sent(ctx.id, {}); } catch { /* the callback swallows it */ }
+        try { action.note_sent(ctx.id, {}); } catch { /* the callback swallows it */ }
       });
     },
     timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
@@ -291,7 +291,7 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     ["data that is not an object: a failure", 45n, "quiet", "[1]",
       (text) => text === "the CALL of .quiet has data that is not an object"],
     ["a call that lost the run's scope, swallowed: a failure, not none", 48n, "lost", "{}",
-      (text) => text.startsWith("operation.note_sent: the worker .lost is running, but this " +
+      (text) => text.startsWith("action.note_sent: the worker .lost is running, but this " +
         "call lost its run")],
   ];
   for (const [what, requestId, name, data, textOk] of failures) {

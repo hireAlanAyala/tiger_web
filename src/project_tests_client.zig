@@ -225,7 +225,7 @@ const tally_source =
     \\sig state = "idle";
     \\async function add(name) {
     \\  state = "sending";
-    \\  await operation.add_tally(null, { id: crypto.randomUUID().replaceAll("-", ""), name });
+    \\  await action.add_tally(null, { id: crypto.randomUUID().replaceAll("-", ""), name });
     \\  state = "answered";
     \\}</script>
     \\<p id="last">Nothing added yet.</p>

@@ -192,7 +192,7 @@ fn example_annotation_b(kind: Kind) ?Example {
             .name = "handle",
             .related = .{ .at = "[handle] .place_order" },
         },
-        .operation_in_two_languages => .{
+        .action_in_two_languages => .{
             .path = zig,
             .source = "// [render] .get_order\npub fn render(ctx: Context) []const u8 {\n",
             .at = "[render] .get_order",
@@ -204,28 +204,28 @@ fn example_annotation_b(kind: Kind) ?Example {
                 .at = "[route] .get_order",
             },
         },
-        .operation_name_uppercase => .{
+        .action_name_uppercase => .{
             .path = ts,
             .source = "// [route] .PlaceOrder\n// match POST /orders\n",
             .at = "[route] .PlaceOrder",
             .in = "[route] .PlaceOrder",
             .name = "PlaceOrder",
         },
-        .operation_name_starts_with_digit => .{
+        .action_name_starts_with_digit => .{
             .path = ts,
             .source = "// [route] .1st_order\n// match POST /orders\n",
             .at = "[route] .1st_order",
             .in = "[route] .1st_order",
             .name = "1st_order",
         },
-        .operation_name_too_long => .{
+        .action_name_too_long => .{
             .path = ts,
             .source = "// [route] ." ++ name_too_long ++ "\n// match POST /orders\n",
             .at = "[route] ." ++ name_too_long,
             .in = "[route] ." ++ name_too_long,
             .name = name_too_long,
         },
-        .operation_name_reserved => .{
+        .action_name_reserved => .{
             .path = ts,
             .source = "// [route] .__proto__\n// match POST /orders\n",
             .at = "[route] .__proto__",
@@ -572,7 +572,7 @@ fn example_cron(kind: Kind) ?Example {
 }
 
 fn example_names_a(kind: Kind) ?Example {
-    const call = "export async function charge(ctx, db) {\n  operation.";
+    const call = "export async function charge(ctx, db) {\n  action.";
     return switch (kind) {
         .render_status_missing => .{
             .path = ts,
@@ -647,7 +647,7 @@ fn example_names_a(kind: Kind) ?Example {
             .in = "[handle] .place_order",
             .name = "charge_payment",
         },
-        .worker_names_missing_operation => .{
+        .worker_names_missing_action => .{
             .path = ts,
             .source = "// [worker] .charge_payment\n" ++ call ++ "payment_done(ctx.id, {});\n",
             .at = "payment_done",
@@ -667,7 +667,7 @@ fn example_names_a(kind: Kind) ?Example {
 
 fn example_names_b(kind: Kind) ?Example {
     const charge = "// [worker] .charge_payment\n// timeout 30s\n// failed ";
-    const call = "export async function charge(ctx, db) {\n  operation.";
+    const call = "export async function charge(ctx, db) {\n  action.";
     return switch (kind) {
         .worker_names_cron => .{
             .path = ts,
@@ -690,18 +690,18 @@ fn example_names_b(kind: Kind) ?Example {
             .in = "[worker] .charge_payment",
             .name = "list_orders",
         },
-        .worker_names_zig_operation => .{
+        .worker_names_zig_action => .{
             .path = ts,
             .source = charge ++ ".payment_failed\n",
             .at = ".payment_failed",
             .in = "[worker] .charge_payment",
             .name = "payment_failed",
         },
-        .worker_calls_failure_operation => .{
+        .worker_calls_failure_action => .{
             .path = ts,
             .source = charge ++ ".charge_failed\n" ++ call ++ "refund_failed(ctx.id, {});\n",
             .at = "refund_failed",
-            .after = "operation.",
+            .after = "action.",
             .in = "[worker] .charge_payment",
             .name = "refund_failed",
             .related = .{
@@ -752,16 +752,16 @@ fn example_sdk_a(kind: Kind) ?Example {
             .at = "`${worker.charge_payment(ctx.id, {})}`",
             .in = "[handle] .place_order",
         },
-        .operation_used_outside_worker => .{
+        .action_used_outside_worker => .{
             .path = ts,
-            .source = "function done(id: string) {\n  operation.payment_done(id, {});\n",
-            .at = "operation",
+            .source = "function done(id: string) {\n  action.payment_done(id, {});\n",
+            .at = "action",
         },
-        .operation_not_called => .{
+        .action_not_called => .{
             .path = ts,
             .source = worker ++ "export async function charge(ctx, db) {\n" ++
-                "  const record = operation;\n",
-            .at = "operation",
+                "  const record = action;\n",
+            .at = "action",
             .in = "[worker] .charge_payment",
         },
         else => null,
@@ -771,19 +771,24 @@ fn example_sdk_a(kind: Kind) ?Example {
 fn example_sdk_b(kind: Kind) ?Example {
     const worker = "// [worker] .charge_payment\n";
     return switch (kind) {
-        .operation_indexed => .{
+        .action_indexed => .{
             .path = ts,
             .source = worker ++ "export async function charge(ctx, db) {\n" ++
-                "  operation[ctx.data.next](ctx.id, {});\n",
-            .at = "operation",
+                "  action[ctx.data.next](ctx.id, {});\n",
+            .at = "action",
             .in = "[worker] .charge_payment",
         },
-        .operation_call_in_template => .{
+        .action_call_in_template => .{
             .path = ts,
             .source = worker ++ "export async function charge(ctx, db) {\n" ++
-                "  log(`${operation.payment_done(ctx.id, {})}`);\n",
-            .at = "`${operation.payment_done(ctx.id, {})}`",
+                "  log(`${action.payment_done(ctx.id, {})}`);\n",
+            .at = "`${action.payment_done(ctx.id, {})}`",
             .in = "[worker] .charge_payment",
+        },
+        .operation_renamed => .{
+            .path = ts,
+            .source = "import { operation } from \"tigerweb-node\";\n",
+            .at = "operation",
         },
         .worker_db_not_named => .{
             .path = ts,

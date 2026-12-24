@@ -4,8 +4,8 @@ A request passes through four functions you write, in this order:
 
 | | |
 |---|---|
-| `route` | Says which operation the request is, and its id and data |
-| `prefetch` | Says what the operation needs from the database |
+| `route` | Says which action the request is, and its id and data |
+| `prefetch` | Says what the action needs from the database |
 | `handle` | Decides, from those rows: writes, asks for workers, returns a status |
 | `render` | Makes the response |
 
@@ -22,14 +22,14 @@ the request was answered, its writes lost. So the build refuses an
 promise anyway fails its request. Work that waits, such as a call to
 another service, belongs in a [worker](workers.md).
 
-They are deterministic too: run again on the same operation (a live
+They are deterministic too: run again on the same action (a live
 page rendered again, a test), each gives the same answer. So the build
 refuses, in their bodies, what reads or waits on the world outside what
 they were given, and says what to use instead:
 
 | Refused | Use instead |
 |---|---|
-| `Date.now()`, `new Date()` (no argument), `Date()`, `performance.now()` | `ctx.now`, the operation's time (`req.now` in route); `new Date(ctx.now)` is allowed |
+| `Date.now()`, `new Date()` (no argument), `Date()`, `performance.now()` | `ctx.now`, the action's time (`req.now` in route); `new Date(ctx.now)` is allowed |
 | `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues()` | `ctx.random` (`req.random` in route) |
 | `fetch(...)` | a [worker](workers.md) |
 | `await`, `.then(...)`, `new Promise`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask` | a [worker](workers.md) |
@@ -43,8 +43,8 @@ error[clock_read]: a handler reads the machine's clock
    |                   ^^^^^^^^^^ `Date.now()` reads the clock
    |
    = in: [render] .get_order
-   = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-   = help: use the operation's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
+   = why: a handler run again on the same action (a live page, a replay, a test) must give the same answer
+   = help: use the action's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
 ```
 
 Every error the build can give, with an example, is in
@@ -64,7 +64,7 @@ that line, and the request fails as if your function had thrown:
 
 ```
 [handle] .create_order: uses `Date.now()`, which reads the machine's
-clock: use `ctx.now`, the operation's time (at stampedAt (src/util.ts:4:10))
+clock: use `ctx.now`, the action's time (at stampedAt (src/util.ts:4:10))
 ```
 
 `node:crypto`'s `randomBytes`, `randomInt`, `randomUUID`,
@@ -171,7 +171,7 @@ fails, and the reason is in the server's log. The client gets the
 framework's failure page, which says only that nothing was changed and
 that trying again will not help: the same request fails the same way.
 The log line:
-`sidecar failed: .<operation> (...): [prefetch] .<operation>: ...`.
+`sidecar failed: .<action> (...): [prefetch] .<action>: ...`.
 
 ## One round trip or two
 
@@ -188,12 +188,12 @@ cannot (a parameter built in the function), your `prefetch` is run to
 learn them: two exchanges. The build reads the SQL in any quotes, as
 JavaScript reads it: double or single quotes, or a template over
 several lines, its escapes decoded; the server runs the text your code
-would have sent. The build counts the operations of one trip and lists
+would have sent. The build counts the actions of one trip and lists
 each of two, with why:
 
 ```
-One round trip: 12 operation(s).
-Two round trips: 1 operation(s), whose queries the server cannot run ahead of the sidecar:
+One round trip: 12 action(s).
+Two round trips: 1 action(s), whose queries the server cannot run ahead of the sidecar:
   .find_item  a parameter that is not ctx.id, ctx.data.<field>, ctx.now, ctx.visitor, ctx.user or a number, as it is (src/find_item.ts:14)
 ```
 
@@ -202,13 +202,13 @@ queries; a parameter that is not `ctx.id`, `ctx.data.<field>`,
 `ctx.now`, `ctx.visitor`, `ctx.user` or a number, as it is; a returned
 object the build cannot read; a parameter `route` makes in a way the
 build does not follow. Comments are not read: a comment anywhere in a
-`prefetch` does not change how its operation runs.
+`prefetch` does not change how its action runs.
 
 Both give the same rows under the same names. One trip is faster, so
 prefer a parameter that is `ctx.id` or `ctx.data.<field>` as it stands,
 and let `route` put the finished value in the data.
 
-`route` keeps the operation to one trip when each value of the data a
+`route` keeps the action to one trip when each value of the data a
 query reads is one the build follows: a path parameter
 (`req.params.id`), a field of the JSON body, or a `// query` parameter
 passed on as it is (`req.params.q`), or with a string for when it is
@@ -235,13 +235,13 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 
 ## The time: `now`
 
-Each of the four functions is given the time of the operation: `req.now`
+Each of the four functions is given the time of the action: `req.now`
 in `route`, `ctx.now` in `prefetch`, `handle` and `render`. It is a number of milliseconds since 1970 (Unix time), what
 `Date.now()` returns, so `new Date(ctx.now)` works.
 
-The server takes it once, when the operation starts, and gives the same
-value to every function of that operation, over one round trip or two,
-however long the operation waits for another to finish. The operation's
+The server takes it once, when the action starts, and gives the same
+value to every function of that action, over one round trip or two,
+however long the action waits for another to finish. The action's
 log entry is stamped with it. So an expiry that `handle` checks and the
 page `render` shows agree:
 
@@ -258,8 +258,8 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 Use it instead of `Date.now()`. A handler that reads the system clock
 gets a different time in each function, and a test cannot set it.
 
-It is the clock as it is, not an ordering: two operations can have the
-same `now`, and when the machine's clock is set back a later operation
+It is the clock as it is, not an ordering: two actions can have the
+same `now`, and when the machine's clock is set back a later action
 can have an earlier one. Do not use it as a unique key or to order
 writes.
 
@@ -271,14 +271,14 @@ return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", ctx.no
 ```
 
 Arithmetic on it (`ctx.now - 86_400_000`) gives the right value too,
-but the build does not read it, so the operation takes two round trips.
-The operation a worker names, and its failure operation, are given
+but the build does not read it, so the action takes two round trips.
+The action a worker names, and its failure action, are given
 their own `ctx.now`, the time they run; the worker function itself is
 not given one ([workers](workers.md)).
 
 ## Randomness: `random`
 
-Beside `now`, each of the four functions is given the operation's
+Beside `now`, each of the four functions is given the action's
 randomness: `req.random` in `route`, `ctx.random` in `prefetch`,
 `handle` and `render`, and in the `handle` of a worker's
 completion and of a cron. Every value is drawn by a name you choose:
@@ -294,13 +294,13 @@ ctx.random.bytes("token", 32)           // 32 bytes, a Uint8Array
 const code = String(ctx.random.int("login_code", 1000000)).padStart(6, "0");
 ```
 
-The same call gives the same value in every function of one operation:
+The same call gives the same value in every function of one action:
 `render` can show the id `handle` wrote by drawing it again. Another
-name gives another value, and so does every other operation. Nothing is
+name gives another value, and so does every other action. Nothing is
 kept between calls, so adding a call changes no other call's value.
 
 Use it instead of `Math.random()` or `crypto`. The framework can then
-run a recorded operation again and get the same writes and the same
+run a recorded action again and get the same writes and the same
 page. A name is 1 to 64 characters' worth of UTF-8 bytes; `int` takes
 an `n` from 1 to 2^32, `bytes` from 1 to 256. Anything else throws, and
 the request fails with the reason.
@@ -308,9 +308,9 @@ the request fails with the reason.
 Two things it is not. With the development key (`SECRET_KEY` unset) the
 values can be worked out from what a failure page shows, as cookies can
 be forged. And a kept input (`--failures-inputs`) holds the seed, so it
-reproduces every value the operation drew: a code drawn this way is as
+reproduces every value the action drew: a code drawn this way is as
 secret as those files. A value passed to a prefetch query makes the
-operation take two round trips. A `[worker]` function is not given
+action take two round trips. A `[worker]` function is not given
 `random`, and may use the platform's.
 
 ## Rules of your own

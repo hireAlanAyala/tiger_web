@@ -4,8 +4,8 @@
 //   - a navigation (no Kissly-Request): the render's document, with its
 //     answer script appended, under the policy;
 //   - a call: one `kissly` event on a response that ends;
-//   - a live operation asked for with Kissly-Stream: 1: a stream keyed by
-//     (visitor, page, operation), which a request of the same key replaces,
+//   - a live action asked for with Kissly-Stream: 1: a stream keyed by
+//     (visitor, page, action), which a request of the same key replaces,
 //     with heartbeats, a lifetime, the refusal for room with `retry:`, and
 //     an end with the terminating chunk; no `retry:` at its opening;
 //     over HTTP/1.0, which has no chunked response, one answer as a call's
@@ -363,6 +363,17 @@ export function standIn(engineFile) {
   const cookies = (req) => Object.fromEntries((req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).filter((c) => c.length === 2))
 
   const server = http.createServer(async (req, res) => {
+    // A request on a connection whose stream the server ended: the browser
+    // read the terminating chunk and sent its next request there before
+    // the close arrived. node holds that response behind the stream's,
+    // which is never finished (a stream is written on the socket), so it
+    // has no socket. The server reads nothing more on a stream's
+    // connection after its end (`Connection.stream_finish`): close it,
+    // and the browser sends the request again on another.
+    if (res.socket === null) {
+      ctl.log.push({ kind: 'after-stream-end', url: req.url })
+      return req.socket.destroy()
+    }
     const url = new URL(req.url, 'http://stand-in')
     const pathname = url.pathname
     if (pathname.startsWith('/kissly-') && pathname.endsWith('.js')) {
@@ -470,7 +481,7 @@ export function standIn(engineFile) {
   return { server, control }
 }
 
-// The server's operations: one less than the engine's table (`gone`).
+// The server's actions: one less than the engine's table (`gone`).
 function routesOf(db) {
   const route = (op, method, path, options) => ({ op, method, path, live: false, reads: [], writes: [], ...options })
   const buy = ({ id }) => {

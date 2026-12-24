@@ -566,11 +566,11 @@ pub const Kind = enum(u8) {
     arrow_returns_function,
     return_type_in_braces,
     phase_repeated,
-    operation_in_two_languages,
-    operation_name_uppercase,
-    operation_name_starts_with_digit,
-    operation_name_too_long,
-    operation_name_reserved,
+    action_in_two_languages,
+    action_name_uppercase,
+    action_name_starts_with_digit,
+    action_name_too_long,
+    action_name_reserved,
     // A route's directives.
     match_without_route,
     match_malformed,
@@ -637,13 +637,13 @@ pub const Kind = enum(u8) {
     statuses_too_many,
     // Dispatching a worker, and what a worker names.
     worker_not_declared,
-    worker_names_missing_operation,
+    worker_names_missing_action,
     worker_names_worker,
     worker_names_cron,
     worker_names_live_route,
     worker_names_handle_without_function,
-    worker_names_zig_operation,
-    worker_calls_failure_operation,
+    worker_names_zig_action,
+    worker_calls_failure_action,
     // The SDK's names.
     sdk_imported_as_namespace,
     sdk_imported_by_default,
@@ -656,10 +656,11 @@ pub const Kind = enum(u8) {
     worker_used_outside_handle,
     worker_not_called,
     worker_call_in_template,
-    operation_used_outside_worker,
-    operation_not_called,
-    operation_indexed,
-    operation_call_in_template,
+    action_used_outside_worker,
+    action_not_called,
+    action_indexed,
+    action_call_in_template,
+    operation_renamed,
     // What a worker reads.
     worker_db_not_named,
     worker_db_not_called,
@@ -775,9 +776,10 @@ pub const Kind = enum(u8) {
     client_file_not_parsed,
     client_literals_unreadable,
     // What client code calls and names; `js(code, values)`.
-    client_operation_computed,
-    client_operation_unknown,
-    client_operation_in_binding,
+    client_action_computed,
+    client_action_unknown,
+    client_action_in_binding,
+    client_operation_renamed,
     client_document_write,
     client_document_current_script,
     client_with,
@@ -991,52 +993,52 @@ const texts_annotation = .{
             "`const Result = error{Bad};` then `pub fn {name}(...) Result!void {`",
     ),
     .phase_repeated = related_text(
-        "a phase of an operation is written twice",
+        "a phase of an action is written twice",
         "a second [{name}]",
         "first written here",
-        "each phase of an operation runs one function, and of two the build could not " ++
+        "each phase of an action runs one function, and of two the build could not " ++
             "say which runs",
-        "remove one of the two, or give one of them the name of another operation",
+        "remove one of the two, or give one of them the name of another action",
     ),
-    .operation_in_two_languages = related_text(
-        "an operation's phases are written in two languages",
+    .action_in_two_languages = related_text(
+        "an action's phases are written in two languages",
         "written in {name}",
         "another phase is written here, in the other language",
-        "an operation runs in one place, the server for Zig or the sidecar for " ++
+        "an action runs in one place, the server for Zig or the sidecar for " ++
             "TypeScript, from its route to its render",
-        "write every phase of the operation in one language",
+        "write every phase of the action in one language",
     ),
-    .operation_name_uppercase = error_text(
-        "an operation's name has an uppercase letter",
+    .action_name_uppercase = error_text(
+        "an action's name has an uppercase letter",
         "`{name}` has an uppercase letter",
-        "an operation's name is the same in every language and file the build writes, " ++
+        "an action's name is the same in every language and file the build writes, " ++
             "which take lowercase letters, digits and `_`",
-        "rename the operation in every annotation that names it, in snake_case: " ++
+        "rename the action in every annotation that names it, in snake_case: " ++
             "`.place_order`",
     ),
-    .operation_name_starts_with_digit = error_text(
-        "an operation's name begins with a digit",
+    .action_name_starts_with_digit = error_text(
+        "an action's name begins with a digit",
         "`{name}` begins with a digit",
-        "an operation's name is an identifier in every language the build writes, and " ++
+        "an action's name is an identifier in every language the build writes, and " ++
             "an identifier does not begin with a digit",
-        "rename the operation in every annotation that names it, beginning with a " ++
+        "rename the action in every annotation that names it, beginning with a " ++
             "letter: `.first_order`",
     ),
-    .operation_name_too_long = error_text(
-        "an operation's name is longer than " ++ operation_name_size_text ++ " characters",
+    .action_name_too_long = error_text(
+        "an action's name is longer than " ++ operation_name_size_text ++ " characters",
         "`{name}` is longer than " ++ operation_name_size_text ++ " characters",
-        "a server checks that its sidecar was built with the same operations by a " ++
+        "a server checks that its sidecar was built with the same actions by a " ++
             "checksum of their names, which holds each name's length in one byte",
-        "give the operation a shorter name, in every annotation that names it",
+        "give the action a shorter name, in every annotation that names it",
     ),
-    .operation_name_reserved = error_text(
-        "an operation is named `__proto__`",
+    .action_name_reserved = error_text(
+        "an action is named `__proto__`",
         "`{name}` is JavaScript's name for an object's prototype",
-        "a TypeScript project keeps its operations in objects by name, and in an object " ++
-            "`__proto__` is no name but the object's prototype; an operation's name is " ++
+        "a TypeScript project keeps its actions in objects by name, and in an object " ++
+            "`__proto__` is no name but the object's prototype; an action's name is " ++
             "kept for good in `operations.json`, so a project in Zig, which may take " ++
             "TypeScript handlers later, is held to it too",
-        "give the operation another name in every annotation that names it",
+        "give the action another name in every annotation that names it",
     ),
 };
 
@@ -1058,8 +1060,8 @@ const texts_route = .{
         "a [route] has a second `// match`",
         "a second match",
         "a route has one method and one path; two routes that share a path are two " ++
-            "operations",
-        "keep one `// match`, and write the other as a route of its own operation",
+            "actions",
+        "keep one `// match`, and write the other as a route of its own action",
     ),
     .route_pattern_trailing_slash = error_text(
         "a route's path ends with `/`",
@@ -1096,12 +1098,12 @@ const texts_route = .{
         "use letters, digits and `_`: `// match GET /orders/:order_id`",
     ),
     .route_shared = related_text(
-        "two operations match the same method and path",
+        "two actions match the same method and path",
         "matched by `.{name}` too",
         "the other route",
-        "a method and a path are one operation: which of two a request is for " ++
+        "a method and a path are one action: which of two a request is for " ++
             "would be decided by the order their routes are tried in",
-        "make them one operation whose [route] reads the difference (a query " ++
+        "make them one action whose [route] reads the difference (a query " ++
             "parameter or the body), or give one of them another path",
     ),
     .query_before_match = error_text(
@@ -1137,7 +1139,7 @@ const texts_route = .{
 /// (`protocol.zig`, "Operation registry checksum"), the check that a
 /// server and its sidecar were built with the same operations. Longer is
 /// refused when the operation is first numbered
-/// (`operation_name_too_long`).
+/// (`action_name_too_long`).
 pub const operation_name_size_max = std.math.maxInt(u8);
 const operation_name_size_text = std.fmt.comptimePrint("{d}", .{operation_name_size_max});
 
@@ -1191,17 +1193,17 @@ const texts_live = .{
             "of its own",
     ),
     .live_route_without_render = error_text(
-        "a live [route]'s operation has no [render]",
+        "a live [route]'s action has no [render]",
         "nothing to send again",
         "what is sent again when a table changes is the page the [render] returns",
-        "write the operation's `// [render]`",
+        "write the action's `// [render]`",
     ),
     .live_route_writes = error_text(
-        "a live [route]'s operation writes",
+        "a live [route]'s action writes",
         "its [handle] writes or dispatches",
         "a live page is rendered again on every change, and each time its [handle] runs " ++
             "again, so it may only read",
-        "move the write to an operation of its own, and keep the live page a read",
+        "move the write to an action of its own, and keep the live page a read",
     ),
 };
 
@@ -1211,7 +1213,7 @@ const texts_phases = .{
         "this request has no [{name}]",
         "a request is routed, read, written and rendered: it has a [route], a " ++
             "[prefetch], a [handle] and a [render]",
-        "write the operation's `// [{name}]` above an exported function that does it",
+        "write the action's `// [{name}]` above an exported function that does it",
     ),
     .worker_in_zig = error_text(
         "a [worker] is written in Zig",
@@ -1223,10 +1225,10 @@ const texts_phases = .{
     .worker_has_phase = error_text(
         "a worker has a phase a worker cannot have",
         "a worker has no [{name}]",
-        "a worker is one function, run for a dispatch: the operation it names has the " ++
+        "a worker is one function, run for a dispatch: the action it names has the " ++
             "[prefetch] and [handle] that record its run",
-        "remove the [{name}], or give it to an operation of its own that the worker " ++
-            "names with `operation.<name>(id, data)`",
+        "remove the [{name}], or give it to an action of its own that the worker " ++
+            "names with `action.<name>(id, data)`",
     ),
     .cron_in_zig = error_text(
         "a [cron] is written in Zig",
@@ -1274,25 +1276,25 @@ const texts_phases = .{
         "a cron's [prefetch] reads something only a request has",
         "the server cannot run this with no request",
         "the server runs a cron's prefetch with no request, so each query's parameters " ++
-            "are the operation's time or a number",
+            "are the action's time or a number",
         "pass `ctx.now` or a number, and do any arithmetic in SQL: " ++
             "`WHERE created_at < ?1 - 86400000`, given `ctx.now`",
     ),
     .submitted_has_render = error_text(
-        "an operation a worker submits has a [render]",
+        "an action a worker submits has a [render]",
         "nothing renders it",
-        "an operation a worker submits has no address and no request, so it has no page",
+        "an action a worker submits has no address and no request, so it has no page",
         "remove the [render]: it has a [prefetch] and a [handle]",
     ),
     .submitted_phase_missing = error_text(
-        "an operation a worker submits is missing a phase",
+        "an action a worker submits is missing a phase",
         "no [{name}], and a worker submits it",
-        "the framework records a worker's run by running the operation it names, which " ++
+        "the framework records a worker's run by running the action it names, which " ++
             "reads in its [prefetch] and writes in its [handle]",
-        "write the operation's `// [{name}]` above an exported function that does it",
+        "write the action's `// [{name}]` above an exported function that does it",
     ),
     .submitted_handle_without_function = error_text(
-        "the [handle] of an operation a worker submits has no function under it",
+        "the [handle] of an action a worker submits has no function under it",
         "no function under it",
         "the framework records a worker's run with what that [handle] writes",
         declare_function,
@@ -1342,32 +1344,32 @@ const texts_worker = .{
             "for workers while it runs, and while every place is held no other worker runs", .{
             protocol.in_flight_workers_max,
         }),
-        "split the job into workers that each name an operation that dispatches the " ++
+        "split the job into workers that each name an action that dispatches the " ++
             "next, each " ++ timeout_range,
     ),
     .worker_failed_missing = error_text(
         "a [worker] does not say what runs when it fails",
         "no `// failed`",
-        "a run that throws or passes its timeout is recorded by an operation, and the " ++
+        "a run that throws or passes its timeout is recorded by an action, and the " ++
             "worker names which, with no default",
-        "name the operation that records a failed run: `// failed .payment_failed`",
+        "name the action that records a failed run: `// failed .payment_failed`",
     ),
     .worker_failed_repeated = error_text(
         "a [worker] has a second `// failed`",
         "a second `// failed`",
-        "a worker has one operation that runs when it fails",
-        "keep one `// failed .operation`",
+        "a worker has one action that runs when it fails",
+        "keep one `// failed .action`",
     ),
     .worker_failed_names_nothing = error_text(
-        "a worker's `// failed` names no operation",
-        "no operation named",
-        "the framework submits the named operation when a run of the worker fails",
-        "write the operation's name with its dot: `// failed .payment_failed`",
+        "a worker's `// failed` names no action",
+        "no action named",
+        "the framework submits the named action when a run of the worker fails",
+        "write the action's name with its dot: `// failed .payment_failed`",
     ),
     .worker_failed_not_one_name = error_text(
-        "a worker's `// failed` is not one operation's name",
+        "a worker's `// failed` is not one action's name",
         "not one name",
-        "a worker has one operation that runs when it fails",
+        "a worker has one action that runs when it fails",
         "write one name with its dot and nothing after it: `// failed .payment_failed`",
     ),
 };
@@ -1428,7 +1430,7 @@ const texts_status = .{
     .status_not_literal = error_text(
         "a [handle] returns a status the build cannot read",
         "not a status written out",
-        "an operation's statuses are collected from its handle's own returns, and its " ++
+        "an action's statuses are collected from its handle's own returns, and its " ++
             "render is checked against each, so every return writes its status out",
         "return the status itself: `return \"sold_out\";`, " ++
             "`return full ? \"sold_out\" : \"ok\";` or " ++
@@ -1463,7 +1465,7 @@ const texts_status = .{
         "only an INSERT of one row with no conflict clause makes exactly one row or " ++
             "fails; any other write can change no row, or more than one; the server " ++
             "compares the rows the write says with the rows SQLite changed (not those " ++
-            "a trigger or a foreign key's action changed), and fails the operation, " ++
+            "a trigger or a foreign key's action changed), and fails the action, " ++
             "nothing saved, when they differ; the count is a whole number written out, " ++
             "or \"any\"",
         "{name} says its rows after the call: `db.execute(\"UPDATE orders SET paid = 1 " ++
@@ -1481,9 +1483,9 @@ const texts_status = .{
     .statuses_too_many = error_text(
         "a project's handlers return more statuses than a project may have",
         "`{name}` is one past the limit",
-        "the server holds an operation's status in one byte, and keeps two of its " ++
+        "the server holds an action's status in one byte, and keeps two of its " ++
             "values for the framework's own statuses",
-        "let operations share statuses (`not_found`, `invalid`) rather than each its own",
+        "let actions share statuses (`not_found`, `invalid`) rather than each its own",
     ),
 };
 
@@ -1496,61 +1498,61 @@ const texts_names = .{
         "declare the worker: `// [worker] .{name}` above its function, with its " ++
             "`// timeout` and `// failed`",
     ),
-    .worker_names_missing_operation = error_text(
-        "a worker names an operation that does not exist",
-        "no operation `.{name}`",
-        "the framework records a worker's run by submitting the operation it names",
-        "write the operation `.{name}` with a `// [prefetch]` and a `// [handle]`, or " ++
+    .worker_names_missing_action = error_text(
+        "a worker names an action that does not exist",
+        "no action `.{name}`",
+        "the framework records a worker's run by submitting the action it names",
+        "write the action `.{name}` with a `// [prefetch]` and a `// [handle]`, or " ++
             "fix the name",
     ),
     .worker_names_worker = error_text(
-        "a worker names another worker as the operation that records its run",
+        "a worker names another worker as the action that records its run",
         "`.{name}` is a worker",
-        "the operation that records a run has a [prefetch] and a [handle], and a worker " ++
+        "the action that records a run has a [prefetch] and a [handle], and a worker " ++
             "has neither",
-        "name an operation with a [prefetch] and a [handle]; to start `.{name}`, " ++
+        "name an action with a [prefetch] and a [handle]; to start `.{name}`, " ++
             "dispatch it from a [handle] with `worker.{name}(id, data)`",
     ),
     .worker_names_cron = error_text(
-        "a worker names a cron as the operation that records its run",
+        "a worker names a cron as the action that records its run",
         "`.{name}` is a cron",
         "a cron runs on its own schedule, and is not submitted for a run",
-        "name an operation of its own, with a [prefetch] and a [handle]",
+        "name an action of its own, with a [prefetch] and a [handle]",
     ),
     .worker_names_live_route = error_text(
-        "a worker names a live page's operation",
+        "a worker names a live page's action",
         "`.{name}` is live",
-        "an operation a worker names writes, and a live page is a read that is rendered " ++
+        "an action a worker names writes, and a live page is a read that is rendered " ++
             "again on every change",
-        "name an operation of its own that writes, and keep `.{name}` a read",
+        "name an action of its own that writes, and keep `.{name}` a read",
     ),
     .worker_names_handle_without_function = error_text(
-        "a worker names an operation whose [handle] has no function",
+        "a worker names an action whose [handle] has no function",
         "`.{name}` has no [handle] function",
-        "the framework records a worker's run with what the operation's [handle] writes",
+        "the framework records a worker's run with what the action's [handle] writes",
         "write the [handle] of `.{name}` as a function",
     ),
-    .worker_names_zig_operation = error_text(
-        "a worker names an operation written in Zig",
+    .worker_names_zig_action = error_text(
+        "a worker names an action written in Zig",
         "`.{name}` is written in Zig",
-        "a worker's operations run in the TypeScript sidecar, as workers do; Zig ones " ++
+        "a worker's actions run in the TypeScript sidecar, as workers do; Zig ones " ++
             "are not built yet",
         "write `.{name}` in a `.ts` file",
     ),
-    .worker_calls_failure_operation = related_text(
-        "a worker calls an operation that runs when a worker fails",
+    .worker_calls_failure_action = related_text(
+        "a worker calls an action that runs when a worker fails",
         "`.{name}` runs when a worker fails",
         "named here, by a worker's `// failed`",
-        "the framework submits a worker's failure operation itself, when a run of that " ++
+        "the framework submits a worker's failure action itself, when a run of that " ++
             "worker fails",
-        "to fail, throw: the framework then submits the operation this worker's " ++
+        "to fail, throw: the framework then submits the action this worker's " ++
             "`// failed` names",
     ),
 };
 
 const sdk_help = "import the SDK by name, in one statement: " ++
     "`import { worker } from \"tigerweb-node\";`";
-const sdk_why = "the build reads every use of `worker` and `operation` only when the SDK " ++
+const sdk_why = "the build reads every use of `worker` and `action` only when the SDK " ++
     "is imported by name";
 
 const texts_sdk = .{
@@ -1592,10 +1594,10 @@ const texts_sdk = .{
         sdk_help,
     ),
     .name_imported_from_other_module = error_text(
-        "`worker` or `operation` is imported from a module that is not the SDK",
+        "`worker` or `action` is imported from a module that is not the SDK",
         "`{name}` from another module",
-        "in handler files `worker` and `operation` are the SDK's names, so the build can " ++
-            "read every dispatch and every operation a worker names",
+        "in handler files `worker` and `action` are the SDK's names, so the build can " ++
+            "read every dispatch and every action a worker names",
         "import it from the SDK, or give the other module's export another name: " ++
             "`import { jobs } from \"./jobs\";`",
     ),
@@ -1619,30 +1621,38 @@ const texts_sdk = .{
         "the build does not read calls inside a template literal",
         "make the call a statement of its own: `worker.charge_payment(ctx.id, data);`",
     ),
-    .operation_used_outside_worker = error_text(
-        "`operation` is used outside the body of a [worker]",
+    .action_used_outside_worker = error_text(
+        "`action` is used outside the body of a [worker]",
         "outside a [worker]",
-        "only a worker names the operation that records its run, and it does so itself",
-        "name it in the [worker]'s own body: `operation.payment_done(ctx.id, data);`",
+        "only a worker names the action that records its run, and it does so itself",
+        "name it in the [worker]'s own body: `action.payment_done(ctx.id, data);`",
     ),
-    .operation_not_called = error_text(
-        "`operation` is used other than as a call",
+    .action_not_called = error_text(
+        "`action` is used other than as a call",
         "not a call",
-        "the build reads every operation a worker names as `operation.<name>(...)`",
-        "call it: `operation.payment_done(ctx.id, data);`; it cannot be renamed, passed " ++
+        "the build reads every action a worker names as `action.<name>(...)`",
+        "call it: `action.payment_done(ctx.id, data);`; it cannot be renamed, passed " ++
             "on or stored",
     ),
-    .operation_indexed = error_text(
-        "`operation` is indexed rather than called by name",
+    .action_indexed = error_text(
+        "`action` is indexed rather than called by name",
         "a computed name",
-        "the build reads every operation a worker names, so each is written out",
-        "write the name out: `operation.payment_done(ctx.id, data);`",
+        "the build reads every action a worker names, so each is written out",
+        "write the name out: `action.payment_done(ctx.id, data);`",
     ),
-    .operation_call_in_template = error_text(
-        "`operation` is called inside a template literal",
+    .action_call_in_template = error_text(
+        "`action` is called inside a template literal",
         "inside a template",
         "the build does not read calls inside a template literal",
-        "make the call a statement of its own: `operation.payment_done(ctx.id, data);`",
+        "make the call a statement of its own: `action.payment_done(ctx.id, data);`",
+    ),
+    .operation_renamed = error_text(
+        "`operation` is now called `action`",
+        "the old name of `action`",
+        "the SDK exports `action`, the name a worker names what records its run with; " ++
+            "`operation` was its name before, and the SDK has no export of that name now",
+        "import `action` instead, and write `action.payment_done(ctx.id, data);` " ++
+            "where the worker wrote `operation.payment_done(ctx.id, data);`",
     ),
 };
 
@@ -1671,8 +1681,8 @@ const texts_worker_reads = .{
     .worker_sql_not_select = error_text(
         "a worker's SQL is not a SELECT",
         "not a SELECT",
-        "a worker reads, and what it does is recorded by the operation it names",
-        "read with SELECT, and write in the [handle] of the operation the worker names",
+        "a worker reads, and what it does is recorded by the action it names",
+        "read with SELECT, and write in the [handle] of the action the worker names",
     ),
 };
 
@@ -1720,21 +1730,21 @@ const texts_phase_code = .{
     .clock_read = error_text(
         "a handler reads the machine's clock",
         "{name} reads the clock",
-        "a handler run again on the same operation (a live page, a replay, a test) must " ++
+        "a handler run again on the same action (a live page, a replay, a test) must " ++
             "give the same answer",
-        "use the operation's time: " ++ forms_note,
+        "use the action's time: " ++ forms_note,
     ),
     .randomness_unseeded = error_text(
-        "a handler draws randomness that is not the operation's",
-        "{name} is not the operation's randomness",
-        "a handler run again on the same operation (a live page, a replay, a test) must " ++
+        "a handler draws randomness that is not the action's",
+        "{name} is not the action's randomness",
+        "a handler run again on the same action (a live page, a replay, a test) must " ++
             "give the same answer",
-        "use the operation's randomness: " ++ random_note,
+        "use the action's randomness: " ++ random_note,
     ),
     .outside_reached = error_text(
         "a handler reaches outside the server",
         "{name} reaches outside",
-        "a handler run again on the same operation must give the same answer, and the " ++
+        "a handler run again on the same action must give the same answer, and the " ++
             "outside may answer differently",
         "do it in a [worker], dispatched from the [handle] with `worker.<name>(id, data)`",
     ),
@@ -2107,7 +2117,7 @@ test "write: a related place is a second block with its own label" {
         .name = "handle",
         .related = .{ .file = 0, .span = .{ .start = 3, .end = 17 } },
     }),
-        \\error[phase_repeated]: a phase of an operation is written twice
+        \\error[phase_repeated]: a phase of an action is written twice
         \\  --> src/b.ts:10:4
         \\   |
         \\ 9 |
@@ -2121,7 +2131,7 @@ test "write: a related place is a second block with its own label" {
         \\   = in: [handle] .save
         \\
     ++ "   = why: " ++ (comptime text_of(.phase_repeated).why) ++ "\n" ++
-        \\   = help: remove one of the two, or give one of them the name of another operation
+        \\   = help: remove one of the two, or give one of them the name of another action
         \\
     );
 }

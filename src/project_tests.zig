@@ -370,7 +370,7 @@ const stamp_item_source =
     \\import type {
     \\  HandleContext, WriteDb, WorkerContext, ReadDb, WorkerFailure,
     \\} from "tigerweb-node";
-    \\import { operation } from "tigerweb-node";
+    \\import { action } from "tigerweb-node";
     \\import { appendFileSync } from "node:fs";
     \\
     \\// [worker] .stamp_item
@@ -395,13 +395,13 @@ const stamp_item_source =
     \\    } catch {
     \\      last = "limit";
     \\    }
-    \\    operation.item_stamped(ctx.id, { name: `${threw}:${row.flag}:${row.ratio}:${last}`,
+    \\    action.item_stamped(ctx.id, { name: `${threw}:${row.flag}:${row.ratio}:${last}`,
     \\      types: true });
     \\    return;
     \\  }
     \\  const item = await db.query("SELECT name FROM items WHERE id = ?1", ctx.id);
     \\  if (ctx.data.mode === "slow") await new Promise((resolve) => setTimeout(resolve, 10000));
-    \\  operation.item_stamped(ctx.id, { name: item.name + ctx.data.suffix });
+    \\  action.item_stamped(ctx.id, { name: item.name + ctx.data.suffix });
     \\}
     \\
     \\// [prefetch] .item_stamped
@@ -479,7 +479,7 @@ const late_request_source =
 /// is killed when the grace after its timeout is up, and started again.
 const stamp_late_source =
     \\import type { HandleContext, WriteDb, WorkerContext, WorkerFailure } from "tigerweb-node";
-    \\import { operation } from "tigerweb-node";
+    \\import { action } from "tigerweb-node";
     \\
     \\// [worker] .stamp_late
     \\// timeout 2s
@@ -492,7 +492,7 @@ const stamp_late_source =
     \\      reject(ctx.signal.reason);
     \\    });
     \\  });
-    \\  operation.item_stamped(ctx.id, { name: "in-time" });
+    \\  action.item_stamped(ctx.id, { name: "in-time" });
     \\}
     \\
     \\// [worker] .stamp_stuck
@@ -886,7 +886,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     try refused.expect_ok();
     try dev.wait_until_body(.GET, "/", "failed:threw:fail");
     try dev.wait_until_log_count("worker failed: .stamp_item (dispatch op=", 1);
-    try dev.wait_until_log_count("it threw: stamp refused. Its failure operation " ++
+    try dev.wait_until_log_count("it threw: stamp refused. Its failure action " ++
         ".stamp_failed is submitted", 1);
 
     // A worker past its own timeout (2 s; its function takes 6): its
@@ -907,12 +907,12 @@ test "scaffolded project: its own operations are executed and recorded" {
     try dev.wait_until_body(.GET, "/", "late:no_answer");
     const late_ms = std.time.milliTimestamp() - late_start_ms;
     if (late_ms < 2_000 or late_ms > 5_000) {
-        std.debug.print("the late worker's failure operation ran after {d} ms\n", .{late_ms});
+        std.debug.print("the late worker's failure action ran after {d} ms\n", .{late_ms});
         return error.TestUnexpectedResult;
     }
     try dev.wait_until_log_count("worker failed: .stamp_late (dispatch op=", 1);
     try dev.wait_until_log_count("it ran past its timeout, and is stopped. Its failure " ++
-        "operation .late_failed is submitted", 1);
+        "action .late_failed is submitted", 1);
 
     // A handle that throws after it dispatched: the request fails and
     // its dispatch is discarded. The worker is not run (the log, read
@@ -948,7 +948,7 @@ test "scaffolded project: its own operations are executed and recorded" {
     try dev.wait_until_log_count(try shell.fmt(
         "ref={x:0>32}: sidecar failed: .request_stamp (handle_pending): " ++
             "[handle] .request_stamp: uses `Date.now()`, which reads the machine's clock: " ++
-            "use `ctx.now`, the operation's time",
+            "use `ctx.now`, the action's time",
         .{clocked_reference},
     ), 1);
 
@@ -1326,7 +1326,7 @@ test "scaffolded project: a recorded call is replayed, compared, and applies not
         });
         try replay_expect(replay, 0, &.{
             try shell.fmt("replay {s} CALL 1\n", .{hex}),
-            "operation         .create_item(",
+            "action            .create_item(",
             "call function     handle_render",
             "same: the answer is the recorded one, byte for byte (",
         }, &.{});
@@ -1460,7 +1460,7 @@ test "scaffolded project: a recorded call is replayed, compared, and applies not
             .cli = cli_exe,
             .reference = try shell.fmt("{x:0>32}", .{create_reference}),
         });
-        try replay_expect(replay, 2, &.{"recorded with another registry of operations"}, &.{});
+        try replay_expect(replay, 2, &.{"recorded with another registry of actions"}, &.{});
     }
 }
 
@@ -2706,7 +2706,7 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
         .reference = try shell.fmt("{x:0>32}", .{code_reference}),
     });
     try replay_expect(replay, 0, &.{
-        "operation         .request_login_code(",
+        "action            .request_login_code(",
         "same: the answer is the recorded one, byte for byte (",
     }, &.{});
 }
@@ -3396,7 +3396,7 @@ test "scaffolded project: a sidecar restart fails a running worker and reruns no
     // The log says why, once. (Were the server restarted too, it would
     // find the run unfinished in its log at start, and say that.)
     const log_text = try dev.log_read();
-    const process_ended = "its process ended while it ran. Its failure operation " ++
+    const process_ended = "its process ended while it ran. Its failure action " ++
         ".stamp_failed is submitted";
     const ended = std.mem.count(u8, log_text, process_ended);
     const unfinished = std.mem.count(u8, log_text, "unfinished in the log at start");

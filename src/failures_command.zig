@@ -344,7 +344,7 @@ pub fn show(
     try out.print("\nslot kind         {s}\n", .{
         enum_name(failure_record.SlotKind, header.slot_kind),
     });
-    try out.writeAll("operation         ");
+    try out.writeAll("action            ");
     try operation_write(out, names, header);
     try out.print("\nstage             {s}\n", .{stage_name(header.stage)});
     try out.print("call number       {d}\n", .{header.call_number});
@@ -855,7 +855,7 @@ const Reader = struct {
 
 fn operation_value_write(out: anytype, reader: *Reader, names: Names, registry: u32) !void {
     const operation = try reader.int(protocol.OperationValue, .big);
-    try out.print("call operation    {d}", .{operation});
+    try out.print("call action       {d}", .{operation});
     if (registry == names.registry_checksum) {
         if (names.name_of(operation)) |name| try out.print(" .{s}", .{name});
     }
@@ -1101,7 +1101,7 @@ test "failures command: a reference is found by its prefix, and only when it nam
 
     try show(testing.allocator, output.writer(), &header, test_names, null);
     try expect_has(output.items, "cause             sidecar_failed");
-    try expect_has(output.items, "operation         .create_thing(7)");
+    try expect_has(output.items, "action            .create_thing(7)");
     try expect_has(output.items, "[handle] .create_thing: boom");
     try expect_has(output.items, "frames            not kept");
 }
@@ -1130,7 +1130,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
 
     try call_write(output.writer(), frame[0..len], test_names, test_registry);
     try expect_has(output.items, "call function     handle_render");
-    try expect_has(output.items, "call operation    7 .create_thing");
+    try expect_has(output.items, "call action       7 .create_thing");
     try expect_has(output.items, "call dispatch     page " ++ "0" ** 29 ++ "d15 order 3\n");
     try expect_has(output.items, "call body         " ++ body);
     try expect_has(output.items, "call row sets     0");

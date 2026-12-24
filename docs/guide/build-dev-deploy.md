@@ -6,7 +6,7 @@ subcommand of it.
 Every project has its own server. `tiger-web` does not contain a
 server: it compiles one for your project, from your handlers. That is
 why a mistake in a handler (a status no `render` covers, a route that
-names no operation, a write in a read) is a build error and not
+names no action, a write in a read) is a build error and not
 something a request finds later.
 
 ## Start a project
@@ -22,7 +22,7 @@ tiger-web dev src/
 
 | File | What it is |
 |---|---|
-| `src/*.ts` | Your handlers: `route`, `prefetch`, `handle`, `render` per operation |
+| `src/*.ts` | Your handlers: `route`, `prefetch`, `handle`, `render` per action |
 | `schema.sql` | Your tables. Written so that it can be applied again (`CREATE TABLE IF NOT EXISTS`) |
 | `.tigerweb` | Four settings: the `build` hook, the `start` hook that launches the sidecar, `db` (the database file, `tiger_web.db` if absent), and `body_max`: the most bytes of a request's body, and of the data a `route` returns, from 1,024 to 65,535 (4,096 if absent). A longer request body closes the connection unanswered; a longer route's data fails the request at the `route` that returned it. Each byte more costs memory per connection and per request in flight; it takes effect when the server is next built (`build`, or `dev` started again). A value that is not a number in the range stops the build. So does any other key, a key given twice, or a line that is neither `key = value`, blank, nor a `#` comment, with the line it is on |
 | `Dockerfile`, `.dockerignore` | A container image for the built project (see Deploy) |
@@ -44,8 +44,8 @@ file causes depends on what changed:
 
 | You changed | What happens | How long |
 |---|---|---|
-| The body of a handler | The server replaces the sidecar and the worker processes: it kills each, and starts it again at once with the new code. The server keeps running. A request waiting on the sidecar at that moment gets the failure page (nothing was changed); a worker that was running ends `"no_answer"` and its failure operation runs ([workers](workers.md)); nothing is run again | about a second |
-| An operation, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
+| The body of a handler | The server replaces the sidecar and the worker processes: it kills each, and starts it again at once with the new code. The server keeps running. A request waiting on the sidecar at that moment gets the failure page (nothing was changed); a worker that was running ends `"no_answer"` and its failure action runs ([workers](workers.md)); nothing is run again | about a second |
+| An action, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
 | Something that does not scan or compile | The error is printed. What was running keeps running | |
 | A handler file that does not load (a syntax error the scan does not see) | The sidecar prints the error and exits. The server starts it again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
 | `schema.sql` | A message asks you to restart `dev` | |
@@ -78,7 +78,7 @@ In `tigerweb/`:
 
 | File | Commit it? |
 |---|---|
-| `operations.json` | **Yes.** It gives each operation the number that is stored in the write-ahead log. It only grows; a number is never reused, and a renamed operation is a new one |
+| `operations.json` | **Yes.** It gives each action the number that is stored in the write-ahead log. It only grows; a number is never reused, and a renamed action is a new one |
 | Everything else | No. It is generated again by every build |
 
 `tiger-web build --check src/` fails if the build would add to
@@ -187,8 +187,8 @@ one stuck in a handler that never returns.
   give a file back to the original. Start it without the log file: it
   begins a log of its own, and does nothing for the workers the
   original had not finished. With the log it would end each of them
-  `"no_answer"` and run its failure operation, in the copy's database,
-  and whatever that operation dispatches.
+  `"no_answer"` and run its failure action, in the copy's database,
+  and whatever that action dispatches.
 
 **When it refuses to start.** The server starts only on a database and
 a log it can show to belong together. It refuses, and changes nothing,
@@ -209,7 +209,7 @@ The message names which. The way out is the same each time: put back
 the file that belongs, or move the log away. Without a log the server
 begins a new one, and says what the database had saved for workers
 that is no longer recorded. Those workers do not run again, and no
-failure operation runs for them.
+failure action runs for them.
 
 It does start, and says so in its log output, when the log is only
 short: missing its end after a machine failure, or missing what it

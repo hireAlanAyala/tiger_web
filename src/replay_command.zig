@@ -761,11 +761,11 @@ pub const Unreplayable = enum {
     pub fn reason(unreplayable: Unreplayable) []const u8 {
         return switch (unreplayable) {
             .worker_run => "a worker's run is never replayed: it reaches outside the server. " ++
-                "Its record says how it ended; the operation submitted for it replays",
+                "Its record says how it ended; the action submitted for it replays",
             .protocol_other => "recorded in another protocol version: replay it with a " ++
                 "server of the version that recorded it",
-            .registry_other => "recorded with another registry of operations: its operation " ++
-                "numbers name other operations in this build",
+            .registry_other => "recorded with another registry of actions: its action " ++
+                "numbers name other actions in this build",
             .native => "its handler is native Zig: the server calls it with no CALL, so " ++
                 "there is nothing to replay",
             .no_call => "no CALL was sent for it: nothing to replay",
@@ -784,7 +784,7 @@ pub const Unreplayable = enum {
         return switch (unreplayable) {
             .worker_run => "a worker's run (never replayed)",
             .protocol_other => "of another protocol version",
-            .registry_other => "of another registry of operations (the project gained " ++
+            .registry_other => "of another registry of actions (the project gained " ++
                 "or lost one since)",
             .native => "of a native Zig handler (no CALL)",
             .no_call => "no CALL sent",
@@ -1198,7 +1198,7 @@ fn record_describe(
             try out.print("failure text      {s}\n", .{header.text()});
         }
     }
-    try out.writeAll("operation         ");
+    try out.writeAll("action            ");
     try command.operation_write(out, names, header);
     try out.writeAll("\nhandlers          ");
     try command.fingerprint_write(out, header.handlers_fingerprint);

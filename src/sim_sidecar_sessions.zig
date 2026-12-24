@@ -696,7 +696,7 @@ test "sessions: a revoke from a read operation is refused with the page" {
     h.connect_http();
     assert(!App.Operation.list_products.is_mutation());
     h.sidecar.session = .{ .revoke = default_identity.user };
-    const mark = marks.check("sidecar: read operation");
+    const mark = marks.check("sidecar: read action");
     h.io.inject_get(TestHarness.http_slot, "/products");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();

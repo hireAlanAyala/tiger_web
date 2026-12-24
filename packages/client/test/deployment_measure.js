@@ -178,11 +178,11 @@ async function proxyMeasure() {
       }
       // What the proxy sent the browser for the stream, read by a fetch of the page's own.
       line.streamHeaders = await within(browser.js(`(async () => { const c = new AbortController(); const r = await fetch('/board', { headers: { 'Kissly-Request': '${'9'.repeat(32)} 0', 'Kissly-Build': kissly.debug.build(), 'Kissly-Stream': '1' }, signal: c.signal }); const h = {}; for (const n of ['content-type', 'content-encoding', 'x-accel-buffering']) h[n] = r.headers.get(n); c.abort(); return h })()`).catch((e) => String(e.message).split('\n').at(-1)), 4000, 'no headers within 4 s')
-      line.call = await settled(browser, `kissly.operation.board_add(null, { text: 'called' })`, 5000)
+      line.call = await settled(browser, `kissly.action.board_add(null, { text: 'called' })`, 5000)
       console.log(JSON.stringify(line))
       if (!target.holds) continue
       // A stream held back: the document's own stream has no call to
-      // reject; a call of a live operation waits on its first event.
+      // reject; a call of a live action waits on its first event.
       const held = { to: target.name }
       // The server ends the stream (as at its lifetime, ten minutes): what
       // the proxy held is let go.
@@ -196,7 +196,7 @@ async function proxyMeasure() {
       }
       held.atTheStreamsEnd ??= 'nothing shown within 3 s'
       await load(browser, target.base + '/shop')
-      held.liveCall = await settled(browser, `kissly.operation.get_inventory(null, { filter: '' })`, 40000)
+      held.liveCall = await settled(browser, `kissly.action.get_inventory(null, { filter: '' })`, 40000)
       held.requestsOfThatCall = ctl.log.filter((l) => l.kind === 'stream-request' && l.op === 'get_inventory').length
       held.inventoryDrawnBy = await browser.js(`document.getElementById('inventory').dataset.drawnBy ?? 'the stream'`)
       console.log(JSON.stringify(held))
@@ -247,7 +247,7 @@ async function tabsMeasure(label, base, streamsPerVisitor, options) {
     for (const [k, tab] of tabs.entries()) {
       if (!loaded[k]) line.notLoadedShows.push([k + 1, await within(tab.js(`location.href + ' ' + document.readyState + ' ' + document.body.textContent.length + ' characters'`).catch(() => 'no answer from the tab'), 2000, 'no answer from the tab')])
     }
-    line.callFromTab1 = await settled(browser, `kissly.operation.board_add(null, { text: 'from tab 1' })`, 40000)
+    line.callFromTab1 = await settled(browser, `kissly.action.board_add(null, { text: 'from tab 1' })`, 40000)
     // One tab closed: does a tab that waited get its turn?
     if (loaded.includes(false)) {
       await tabs[1].closePage().catch(() => {})

@@ -3,7 +3,7 @@
 // worker.process_image(product_id, { url }).
 
 import type { WorkerContext, ReadDb } from "tigerweb-node";
-import { operation } from "tigerweb-node";
+import { action } from "tigerweb-node";
 
 // Stands in for the image service. It stops when the signal is aborted,
 // as a client given the signal does.
@@ -22,5 +22,5 @@ export async function process_image(ctx: WorkerContext<{ url: string }>, db: Rea
   const product = await db.query("SELECT id FROM products WHERE id = ?1", ctx.id);
   if (!product) throw new Error(`product ${ctx.id} does not exist`);
   const thumbnail_url = await images.thumbnail(ctx.id, ctx.data.url, { signal: ctx.signal });
-  operation.image_processed(ctx.id, { thumbnail_url, full_url: ctx.data.url });
+  action.image_processed(ctx.id, { thumbnail_url, full_url: ctx.data.url });
 }

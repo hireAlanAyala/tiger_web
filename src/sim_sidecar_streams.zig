@@ -273,7 +273,7 @@ test "streams: a live route rerouted to an operation not live is answered once" 
     // a place; the sidecar's route answers list_products, not live.
     h.sidecar.route_decline = .reroute;
     try client_connect(&h, client_first);
-    const mark = marks.check("stream: routed to an operation not live");
+    const mark = marks.check("stream: routed to an action not live");
     h.io.inject_get_datastar(client_first, order_path);
     try wait_closed(&h, client_first, true);
     try mark.expect_hit();
@@ -1362,7 +1362,7 @@ test "streams: a render past the time limit pauses its operation, doubling; a pa
     const refused = client_first + 2;
     h.io.cookie = cookie_of(0xc);
     try client_connect(&h, refused);
-    const mark_refused = marks.check("stream: refused, its operation is paused");
+    const mark_refused = marks.check("stream: refused, its action is paused");
     h.io.inject_get_datastar(refused, order_path);
     try wait_closed(&h, refused, true);
     try mark_refused.expect_hit();

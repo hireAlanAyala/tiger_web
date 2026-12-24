@@ -1,7 +1,7 @@
 // The engine: the browser's side of a page (docs/plans/client-light-state.md
 // and client-travel.md). It reads the markers the build wrote into the
 // project's markup, ties each to the function the build compiled for it,
-// holds the page's signals, sends `operation.<name>(id, data)` as an
+// holds the page's signals, sends `action.<name>(id, data)` as an
 // ordinary request, keeps a live page's stream, and puts every answer in
 // place by the arrival rules (arrival.js), in one uninterrupted step.
 //
@@ -18,9 +18,9 @@
 // The build's table (`project.generated.js`, made in the single file
 // beside this one by bundle.js) gives:
 //   development  true in development: reports, and the record tests read
-//   routes       operation -> { method, path, params, live, read }
+//   routes       action -> { method, path, params, live, read }
 //   handlers     id -> { e: the event, t: the element's tag,
-//                f: function ($ks, $kf, operation, event), `this` the element }
+//                f: function ($ks, $kf, action, event), `this` the element }
 //   texts        id -> { k: 't' in text (a comment marker) or 'a' in an
 //                attribute's value, f: function ($ks, $kf), `this` the element }
 //   attrs        id -> { n: the attribute's name (`_content`: the
@@ -35,7 +35,7 @@
 //   scripts      id -> { names: the script's signals, first: each one's
 //                first value (null: the page's list brings it),
 //                functions: its functions' names, make:
-//                function ($ks, $kf, operation) -> its functions }
+//                function ($ks, $kf, action) -> its functions }
 //   codes        a js item's code -> function (values)
 // $ks is the page's signals by name, $kf the signals scripts' functions.
 import * as dom from './dom.js'
@@ -287,7 +287,7 @@ function declarationsApply() {
   const nextFunctions = Object.create(null)
   for (const id of ids) {
     const instance = instances.get(id) ??
-      { functions: scripts[id].make(signalsByName, functionsByName, operation) }
+      { functions: scripts[id].make(signalsByName, functionsByName, action) }
     next.set(id, instance)
     Object.assign(nextFunctions, instance.functions)
   }
@@ -417,7 +417,7 @@ function handlerRun(holder, self, event) {
   }
   let result
   try {
-    result = entry.f.call(self, signalsByName, functionsByName, operation, event)
+    result = entry.f.call(self, signalsByName, functionsByName, action, event)
   } catch (error) { failed('a handler threw', error); return }
   if (result === false) event.preventDefault()
   else if (result instanceof Promise) result.catch((error) => failed('a handler threw', error))
@@ -734,7 +734,7 @@ function markupApply(parsed, step) {
   const top = markup.tops[step.target]
   if (step.action !== 'apply') {
     const why = step.action !== 'skip-nested' ? '' :
-      ': another live operation drew there first and keeps it; this one draws nothing'
+      ': another live action drew there first and keeps it; this one draws nothing'
     report(`markup not applied (${step.action}${why})`,
       dom.getAttribute(top, 'id') ?? dom.nodeName(top).toLowerCase()); return
   }
@@ -900,7 +900,7 @@ let build = ''
 // else, so nothing else is sent. Its alphabet has no dot, slash, percent or
 // question mark: an id is always exactly the one segment it was written
 // into, in any encoding, and never `.` or `..`, which a URL resolves away
-// (`/a/../b` is `/b`: another operation).
+// (`/a/../b` is `/b`: another action).
 const idText = /^-*(?:[0-9a-f]-*){32}$/
 
 // A new id, for a record the page is about to create: 32 lowercase
@@ -927,18 +927,18 @@ function pathOf(name, id) {
   const segments = routes[name].path.split('/')
   const takes = segments.includes(':id')
   if (!takes && id !== null && id !== undefined)
-    throw new TypeError(`operation.${name}: this operation takes no id; call it with null`)
+    throw new TypeError(`action.${name}: this action takes no id; call it with null`)
   if (takes && (id === null || id === undefined))
-    throw new TypeError(`operation.${name}: this operation takes an id`)
+    throw new TypeError(`action.${name}: this action takes an id`)
   if (takes && (typeof id !== 'string' || !idText.test(id))) {
-    throw new TypeError(`operation.${name}: ${JSON.stringify(id)}: an id is 32 lowercase ` +
+    throw new TypeError(`action.${name}: ${JSON.stringify(id)}: an id is 32 lowercase ` +
       'hexadecimal digits, with or without dashes')
   }
   return segments.map((segment) => {
     if (segment === ':id') return id
     // A second parameter of a path (`:sub_id`) has no place in a call yet.
     if (segment.startsWith(':')) throw new TypeError(
-      `operation.${name}: its route's path has "${segment}", which a call cannot give`)
+      `action.${name}: its route's path has "${segment}", which a call cannot give`)
     return segment
   }).join('/')
 }
@@ -961,12 +961,12 @@ function requestOf(name, id, data) {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(data ?? {})) {
     if (!route.params.includes(key))
-      throw new TypeError(`operation.${name}: the route does not declare "${key}"`)
+      throw new TypeError(`action.${name}: the route does not declare "${key}"`)
     if (!primitive(value))
-      throw new TypeError(`operation.${name}: "${key}" is not a string, a number or a boolean`)
+      throw new TypeError(`action.${name}: "${key}" is not a string, a number or a boolean`)
     // URLSearchParams writes a lone surrogate as U+FFFD: another value.
     if (typeof value === 'string' && !value.isWellFormed())
-      throw new TypeError(`operation.${name}: "${key}" is not well-formed text`)
+      throw new TypeError(`action.${name}: "${key}" is not well-formed text`)
     query.set(key, typeof value === 'string' ? value : JSON.stringify(value))
   }
   const search = query.toString()
@@ -1021,11 +1021,11 @@ function callsCheck() {
     if (streams[stream.key] === stream && !stream.stopped && stream.riding === entry &&
       (stream.controller !== null || stream.timer !== null || stream.paused)) continue
     report('engine: a call was left with nothing to settle it', entry.call)
-    settle(entry, new NoReply(`operation.${entry.call.op}: left unanswered by the engine`, 'engine'))
+    settle(entry, new NoReply(`action.${entry.call.op}: left unanswered by the engine`, 'engine'))
   }
 }
 
-// A call of an operation that is not live: one event on a response that
+// A call of an action that is not live: one event on a response that
 // ends. Applied at the event's blank line, not at the response's end.
 // Every way out of it returns what settles the call: nothing (the engine
 // finished with its answer) or the NoReply.
@@ -1038,7 +1038,7 @@ async function callPlain(entry, request) {
     if (begun) return
     controller.abort()
     settle(entry, new NoReply(
-      `operation.${name}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+      `action.${name}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
   }
   settle(entry, await plainAnswer(entry, request, controller, () => { begun = true }))
 }
@@ -1050,7 +1050,7 @@ async function plainAnswer(entry, request, controller, began) {
     response = await fetch(request.url, { ...request.init,
       headers: headersOf(request, entry.call.order, {}), signal: controller.signal })
   } catch {
-    return new NoReply(`operation.${name}: the connection failed`, 'connection')
+    return new NoReply(`action.${name}: the connection failed`, 'connection')
   }
   const events = new EventReader()
   let how = 'ended'
@@ -1070,21 +1070,21 @@ async function plainAnswer(entry, request, controller, began) {
         reader.cancel().catch(() => {})
         const decision = receive(answer, 'call', entry.call, null)
         return decision.resolve ? undefined : new NoReply(
-          `operation.${name}: its answer was not one the engine finishes with (${decision.reason})`,
+          `action.${name}: its answer was not one the engine finishes with (${decision.reason})`,
           'unresolved')
       }
     }
   } catch (error) {
     how = error instanceof WireError ? 'unreadable: ' + error.message : 'cut'
   }
-  return new NoReply(`operation.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
+  return new NoReply(`action.${name}: the response ${how === 'ended' ? 'ended' : how === 'cut' ? 'was cut' : 'was ' + how} before its answer was whole`,
     how + (events.partial ? ', with part of an event' : ', with no part of an event'))
 }
 
 // --- live streams (section 5) ----------------------------------------------
 
 // key -> its stream:
-//   key, request   the operation and the request that opens it
+//   key, request   the action and the request that opens it
 //   instance       the number of its opening, in the arrival rules' state
 //   controller     the request under way, or null
 //   begun          that request's response has given a byte of its body
@@ -1170,7 +1170,7 @@ function callExpire(entry, stream) {
   if (stream.begun) { entry.expired = true; return }
   const connecting = stream.controller !== null
   settle(entry, new NoReply(
-    `operation.${entry.call.op}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
+    `action.${entry.call.op}: no response began within ${options.replyBeginMs} ms`, 'timeout'))
   if (!connecting) return
   streamQuiet(stream)
   streamRetry(stream, 'ended')
@@ -1198,7 +1198,7 @@ function silenceArm(stream, controller) {
     stream.silence = null
     if (stream.controller !== controller) return
     report('a stream that gave nothing, not a heartbeat (closed, to be opened again)',
-      { operation: stream.key, ms: options.silenceMs })
+      { action: stream.key, ms: options.silenceMs })
     streamQuiet(stream)
     streamRetry(stream, 'silent')
   }, options.silenceMs)
@@ -1278,7 +1278,7 @@ async function streamConnect(stream) {
     if (error instanceof WireError) {
       ended = 'unreadable'
       report('a stream that cannot be read (closed, to be opened again)',
-        { operation: stream.key, why: error.message })
+        { action: stream.key, why: error.message })
     }
     controller.abort()
   }
@@ -1308,7 +1308,7 @@ function streamEvent(stream, instance, event) {
     { key: stream.key, instance })
   if (entry === null) return
   settle(entry, decision.resolve ? undefined : new NoReply(
-    `operation.${entry.call.op}: its stream was closed before its answer`, 'stream'))
+    `action.${entry.call.op}: its stream was closed before its answer`, 'stream'))
   // A live call answered with the failure notice failed as any call
   // does: the server opened no stream and ended its answer. The call is
   // not sent again, and no stream of its key is opened again.
@@ -1362,7 +1362,7 @@ function streamRetry(stream, ended) {
   const entry = riding(stream)
   if (entry !== null && entry.expired) {
     settle(entry, new NoReply(
-      `operation.${entry.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
+      `action.${entry.call.op}: no answer within ${options.replyBeginMs} ms`, 'stream'))
   }
   const wait = streamWait(stream)
   remember(record.waits, { key: stream.key, ended, failures: stream.failures, wait })
@@ -1375,21 +1375,21 @@ function streamRetry(stream, ended) {
   callsCheck()
 }
 
-export const operation = Object.freeze(Object.fromEntries(
+export const action = Object.freeze(Object.fromEntries(
   Object.keys(routes).map((name) => [name, (id, data) => {
   const request = requestOf(name, id, data)
   if (order >= orderMax) throw new RangeError('this page has made its last call')
   order += 1
   const { entry, promise } = callMake({ op: name, order, read: routes[name].read })
   // A page that is out of date opens no stream: its call of a live
-  // operation goes as any call, and is answered with the notice.
+  // action goes as any call, and is answered with the notice.
   if (routes[name].live && !state.outOfDate) streamOpen(name, request, { entry })
   else callPlain(entry, request)
   return promise
 }])))
 
-// The document's own operation, by its address: the key of its stream.
-function documentOperation() {
+// The document's own action, by its address: the key of its stream.
+function documentAction() {
   for (const [name, route] of Object.entries(routes)) {
     if (route.method !== 'GET') continue
     const pattern = route.path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(':id', '[^/]+')
@@ -1469,7 +1469,7 @@ function init() {
     dom.style(dom.documentElement(document)).visibility = ''
     if (development) unmarkedBraces(dom.body(document))
     if (answer !== null && answer.live) {
-      const key = documentOperation()
+      const key = documentAction()
       const request = { url: location.pathname + location.search,
         init: { method: 'GET', headers: {}, credentials: 'same-origin', cache: 'no-store' } }
       if (key === null) report('a live document whose address no route takes', location.pathname)
@@ -1576,7 +1576,7 @@ if (!second) {
   // `genId`, declared in any of them, is the one its code then means.
   globalThis.genId = genId
   globalThis.kissly = {
-    operation,
+    action,
     genId,
     get ready() { return ready },
     debug: !development ? null : {

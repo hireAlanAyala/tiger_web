@@ -24,7 +24,7 @@ CREATE TABLE products (
     weight_grams INTEGER NOT NULL DEFAULT 0
         CONSTRAINT product_weight_not_negative CHECK (weight_grams >= 0),
     -- The image update_product asked for, and how making its thumbnail
-    -- went: written by the operations the process_image worker names
+    -- went: written by the actions the process_image worker names
     -- (image_processed, image_failed).
     image_status TEXT NOT NULL DEFAULT ''
         CONSTRAINT product_image_status_known
@@ -59,7 +59,7 @@ CREATE TABLE orders (
         CHECK (status IN ('pending', 'confirmed', 'failed', 'cancelled')),
     timeout_at INTEGER NOT NULL DEFAULT 0,
     payment_ref TEXT NOT NULL DEFAULT '',
-    -- Written by create_order and retry_payment, and by the operations
+    -- Written by create_order and retry_payment, and by the actions
     -- the charge_payment worker names (payment_charged,
     -- payment_declined, payment_failed).
     payment_status TEXT NOT NULL DEFAULT ''
@@ -73,7 +73,7 @@ CREATE TABLE orders (
     -- The provider's charge: an order is paid by one charge, and one
     -- charge pays one order (the partial index below).
     charge_id TEXT NOT NULL DEFAULT '',
-    -- Written by complete_order, and by the operations the
+    -- Written by complete_order, and by the actions the
     -- send_order_email worker names (order_email_sent,
     -- order_email_failed).
     email_status TEXT NOT NULL DEFAULT ''

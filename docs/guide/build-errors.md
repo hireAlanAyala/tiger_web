@@ -239,10 +239,10 @@ error[return_type_in_braces]: the function under an annotation writes its return
 
 ## `phase_repeated`
 
-a phase of an operation is written twice.
+a phase of an action is written twice.
 
 ```
-error[phase_repeated]: a phase of an operation is written twice
+error[phase_repeated]: a phase of an action is written twice
  --> src/orders.ts:4:4
   |
 3 |
@@ -254,16 +254,16 @@ error[phase_repeated]: a phase of an operation is written twice
   |    ^^^^^^^^^^^^^^^^^^^^^ first written here
   |
   = in: [handle] .place_order
-  = why: each phase of an operation runs one function, and of two the build could not say which runs
-  = help: remove one of the two, or give one of them the name of another operation
+  = why: each phase of an action runs one function, and of two the build could not say which runs
+  = help: remove one of the two, or give one of them the name of another action
 ```
 
-## `operation_in_two_languages`
+## `action_in_two_languages`
 
-an operation's phases are written in two languages.
+an action's phases are written in two languages.
 
 ```
-error[operation_in_two_languages]: an operation's phases are written in two languages
+error[action_in_two_languages]: an action's phases are written in two languages
  --> handlers/orders.zig:1:4
   |
 1 | // [render] .get_order
@@ -274,72 +274,72 @@ error[operation_in_two_languages]: an operation's phases are written in two lang
   |    ^^^^^^^^^^^^^^^^^^ another phase is written here, in the other language
   |
   = in: [render] .get_order
-  = why: an operation runs in one place, the server for Zig or the sidecar for TypeScript, from its route to its render
-  = help: write every phase of the operation in one language
+  = why: an action runs in one place, the server for Zig or the sidecar for TypeScript, from its route to its render
+  = help: write every phase of the action in one language
 ```
 
-## `operation_name_uppercase`
+## `action_name_uppercase`
 
-an operation's name has an uppercase letter.
+an action's name has an uppercase letter.
 
 ```
-error[operation_name_uppercase]: an operation's name has an uppercase letter
+error[action_name_uppercase]: an action's name has an uppercase letter
  --> src/orders.ts:1:4
   |
 1 | // [route] .PlaceOrder
   |    ^^^^^^^^^^^^^^^^^^^ `PlaceOrder` has an uppercase letter
   |
   = in: [route] .PlaceOrder
-  = why: an operation's name is the same in every language and file the build writes, which take lowercase letters, digits and `_`
-  = help: rename the operation in every annotation that names it, in snake_case: `.place_order`
+  = why: an action's name is the same in every language and file the build writes, which take lowercase letters, digits and `_`
+  = help: rename the action in every annotation that names it, in snake_case: `.place_order`
 ```
 
-## `operation_name_starts_with_digit`
+## `action_name_starts_with_digit`
 
-an operation's name begins with a digit.
+an action's name begins with a digit.
 
 ```
-error[operation_name_starts_with_digit]: an operation's name begins with a digit
+error[action_name_starts_with_digit]: an action's name begins with a digit
  --> src/orders.ts:1:4
   |
 1 | // [route] .1st_order
   |    ^^^^^^^^^^^^^^^^^^ `1st_order` begins with a digit
   |
   = in: [route] .1st_order
-  = why: an operation's name is an identifier in every language the build writes, and an identifier does not begin with a digit
-  = help: rename the operation in every annotation that names it, beginning with a letter: `.first_order`
+  = why: an action's name is an identifier in every language the build writes, and an identifier does not begin with a digit
+  = help: rename the action in every annotation that names it, beginning with a letter: `.first_order`
 ```
 
-## `operation_name_too_long`
+## `action_name_too_long`
 
-an operation's name is longer than 255 characters.
+an action's name is longer than 255 characters.
 
 ```
-error[operation_name_too_long]: an operation's name is longer than 255 characters
+error[action_name_too_long]: an action's name is longer than 255 characters
  --> src/orders.ts:1:4
   |
 1 | // [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_plac...
   |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_or...` is longer than 255 characters
   |
   = in: [route] .place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_order_place_o...
-  = why: a server checks that its sidecar was built with the same operations by a checksum of their names, which holds each name's length in one byte
-  = help: give the operation a shorter name, in every annotation that names it
+  = why: a server checks that its sidecar was built with the same actions by a checksum of their names, which holds each name's length in one byte
+  = help: give the action a shorter name, in every annotation that names it
 ```
 
-## `operation_name_reserved`
+## `action_name_reserved`
 
-an operation is named `__proto__`.
+an action is named `__proto__`.
 
 ```
-error[operation_name_reserved]: an operation is named `__proto__`
+error[action_name_reserved]: an action is named `__proto__`
  --> src/orders.ts:1:4
   |
 1 | // [route] .__proto__
   |    ^^^^^^^^^^^^^^^^^^ `__proto__` is JavaScript's name for an object's prototype
   |
   = in: [route] .__proto__
-  = why: a TypeScript project keeps its operations in objects by name, and in an object `__proto__` is no name but the object's prototype; an operation's name is kept for good in `operations.json`, so a project in Zig, which may take TypeScript handlers later, is held to it too
-  = help: give the operation another name in every annotation that names it
+  = why: a TypeScript project keeps its actions in objects by name, and in an object `__proto__` is no name but the object's prototype; an action's name is kept for good in `operations.json`, so a project in Zig, which may take TypeScript handlers later, is held to it too
+  = help: give the action another name in every annotation that names it
 ```
 
 ## `match_without_route`
@@ -388,8 +388,8 @@ error[match_repeated]: a [route] has a second `// match`
   | ^^^^^^^^^^^^^^^^^^^^^^^ a second match
   |
   = in: [route] .get_order
-  = why: a route has one method and one path; two routes that share a path are two operations
-  = help: keep one `// match`, and write the other as a route of its own operation
+  = why: a route has one method and one path; two routes that share a path are two actions
+  = help: keep one `// match`, and write the other as a route of its own action
 ```
 
 ## `route_pattern_trailing_slash`
@@ -479,10 +479,10 @@ error[route_parameter_name_invalid]: a route parameter's name has a character th
 
 ## `route_shared`
 
-two operations match the same method and path.
+two actions match the same method and path.
 
 ```
-error[route_shared]: two operations match the same method and path
+error[route_shared]: two actions match the same method and path
  --> src/search.ts:2:1
   |
 1 | // [route] .search_orders
@@ -495,8 +495,8 @@ error[route_shared]: two operations match the same method and path
   | ^^^^^^^^^^^^^^^^^^^^ the other route
   |
   = in: [route] .search_orders
-  = why: a method and a path are one operation: which of two a request is for would be decided by the order their routes are tried in
-  = help: make them one operation whose [route] reads the difference (a query parameter or the body), or give one of them another path
+  = why: a method and a path are one action: which of two a request is for would be decided by the order their routes are tried in
+  = help: make them one action whose [route] reads the difference (a query parameter or the body), or give one of them another path
 ```
 
 ## `query_before_match`
@@ -666,10 +666,10 @@ error[live_route_not_get]: a live [route] does not match a GET
 
 ## `live_route_without_render`
 
-a live [route]'s operation has no [render].
+a live [route]'s action has no [render].
 
 ```
-error[live_route_without_render]: a live [route]'s operation has no [render]
+error[live_route_without_render]: a live [route]'s action has no [render]
  --> src/orders.ts:1:4
   |
 1 | // [route] .order_page
@@ -677,15 +677,15 @@ error[live_route_without_render]: a live [route]'s operation has no [render]
   |
   = in: [route] .order_page
   = why: what is sent again when a table changes is the page the [render] returns
-  = help: write the operation's `// [render]`
+  = help: write the action's `// [render]`
 ```
 
 ## `live_route_writes`
 
-a live [route]'s operation writes.
+a live [route]'s action writes.
 
 ```
-error[live_route_writes]: a live [route]'s operation writes
+error[live_route_writes]: a live [route]'s action writes
  --> src/orders.ts:1:4
   |
 1 | // [route] .order_page
@@ -693,7 +693,7 @@ error[live_route_writes]: a live [route]'s operation writes
   |
   = in: [route] .order_page
   = why: a live page is rendered again on every change, and each time its [handle] runs again, so it may only read
-  = help: move the write to an operation of its own, and keep the live page a read
+  = help: move the write to an action of its own, and keep the live page a read
 ```
 
 ## `request_phase_missing`
@@ -709,7 +709,7 @@ error[request_phase_missing]: a request is missing a phase
   |
   = in: [route] .get_order
   = why: a request is routed, read, written and rendered: it has a [route], a [prefetch], a [handle] and a [render]
-  = help: write the operation's `// [render]` above an exported function that does it
+  = help: write the action's `// [render]` above an exported function that does it
 ```
 
 ## `worker_in_zig`
@@ -741,8 +741,8 @@ error[worker_has_phase]: a worker has a phase a worker cannot have
   |    ^^^^^^^^^^^^^^^^^^^^^^^^ a worker has no [render]
   |
   = in: [render] .charge_payment
-  = why: a worker is one function, run for a dispatch: the operation it names has the [prefetch] and [handle] that record its run
-  = help: remove the [render], or give it to an operation of its own that the worker names with `operation.<name>(id, data)`
+  = why: a worker is one function, run for a dispatch: the action it names has the [prefetch] and [handle] that record its run
+  = help: remove the [render], or give it to an action of its own that the worker names with `action.<name>(id, data)`
 ```
 
 ## `cron_in_zig`
@@ -859,16 +859,16 @@ error[cron_prefetch_needs_request]: a cron's [prefetch] reads something only a r
   |    ^^^^^^^^^^^^^^^^^^^^^^^ the server cannot run this with no request
   |
   = in: [prefetch] .purge_carts
-  = why: the server runs a cron's prefetch with no request, so each query's parameters are the operation's time or a number
+  = why: the server runs a cron's prefetch with no request, so each query's parameters are the action's time or a number
   = help: pass `ctx.now` or a number, and do any arithmetic in SQL: `WHERE created_at < ?1 - 86400000`, given `ctx.now`
 ```
 
 ## `submitted_has_render`
 
-an operation a worker submits has a [render].
+an action a worker submits has a [render].
 
 ```
-error[submitted_has_render]: an operation a worker submits has a [render]
+error[submitted_has_render]: an action a worker submits has a [render]
  --> src/orders.ts:3:4
   |
 2 |
@@ -876,32 +876,32 @@ error[submitted_has_render]: an operation a worker submits has a [render]
   |    ^^^^^^^^^^^^^^^^^^^^^^ nothing renders it
   |
   = in: [render] .payment_done
-  = why: an operation a worker submits has no address and no request, so it has no page
+  = why: an action a worker submits has no address and no request, so it has no page
   = help: remove the [render]: it has a [prefetch] and a [handle]
 ```
 
 ## `submitted_phase_missing`
 
-an operation a worker submits is missing a phase.
+an action a worker submits is missing a phase.
 
 ```
-error[submitted_phase_missing]: an operation a worker submits is missing a phase
+error[submitted_phase_missing]: an action a worker submits is missing a phase
  --> src/orders.ts:1:4
   |
 1 | // [handle] .payment_done
   |    ^^^^^^^^^^^^^^^^^^^^^^ no [prefetch], and a worker submits it
   |
   = in: [handle] .payment_done
-  = why: the framework records a worker's run by running the operation it names, which reads in its [prefetch] and writes in its [handle]
-  = help: write the operation's `// [prefetch]` above an exported function that does it
+  = why: the framework records a worker's run by running the action it names, which reads in its [prefetch] and writes in its [handle]
+  = help: write the action's `// [prefetch]` above an exported function that does it
 ```
 
 ## `submitted_handle_without_function`
 
-the [handle] of an operation a worker submits has no function under it.
+the [handle] of an action a worker submits has no function under it.
 
 ```
-error[submitted_handle_without_function]: the [handle] of an operation a worker submits has no function under it
+error[submitted_handle_without_function]: the [handle] of an action a worker submits has no function under it
  --> src/orders.ts:3:4
   |
 2 |
@@ -1011,7 +1011,7 @@ error[worker_timeout_too_long]: a worker's timeout is over 10 minutes
   |
   = in: [worker] .charge_payment
   = why: a running worker holds one of the server's 16 places for workers while it runs, and while every place is held no other worker runs
-  = help: split the job into workers that each name an operation that dispatches the next, each from 1s to 10m
+  = help: split the job into workers that each name an action that dispatches the next, each from 1s to 10m
 ```
 
 ## `worker_failed_missing`
@@ -1026,8 +1026,8 @@ error[worker_failed_missing]: a [worker] does not say what runs when it fails
   |    ^^^^^^^^^^^^^^^^^^^^^^^^ no `// failed`
   |
   = in: [worker] .charge_payment
-  = why: a run that throws or passes its timeout is recorded by an operation, and the worker names which, with no default
-  = help: name the operation that records a failed run: `// failed .payment_failed`
+  = why: a run that throws or passes its timeout is recorded by an action, and the worker names which, with no default
+  = help: name the action that records a failed run: `// failed .payment_failed`
 ```
 
 ## `worker_failed_repeated`
@@ -1043,33 +1043,33 @@ error[worker_failed_repeated]: a [worker] has a second `// failed`
   | ^^^^^^^^^^^^^^^^^ a second `// failed`
   |
   = in: [worker] .charge_payment
-  = why: a worker has one operation that runs when it fails
-  = help: keep one `// failed .operation`
+  = why: a worker has one action that runs when it fails
+  = help: keep one `// failed .action`
 ```
 
 ## `worker_failed_names_nothing`
 
-a worker's `// failed` names no operation.
+a worker's `// failed` names no action.
 
 ```
-error[worker_failed_names_nothing]: a worker's `// failed` names no operation
+error[worker_failed_names_nothing]: a worker's `// failed` names no action
  --> src/orders.ts:2:11
   |
 1 | // [worker] .charge_payment
 2 | // failed payment_failed
-  |           ^^^^^^^^^^^^^^ no operation named
+  |           ^^^^^^^^^^^^^^ no action named
   |
   = in: [worker] .charge_payment
-  = why: the framework submits the named operation when a run of the worker fails
-  = help: write the operation's name with its dot: `// failed .payment_failed`
+  = why: the framework submits the named action when a run of the worker fails
+  = help: write the action's name with its dot: `// failed .payment_failed`
 ```
 
 ## `worker_failed_not_one_name`
 
-a worker's `// failed` is not one operation's name.
+a worker's `// failed` is not one action's name.
 
 ```
-error[worker_failed_not_one_name]: a worker's `// failed` is not one operation's name
+error[worker_failed_not_one_name]: a worker's `// failed` is not one action's name
  --> src/orders.ts:2:11
   |
 1 | // [worker] .charge_payment
@@ -1077,7 +1077,7 @@ error[worker_failed_not_one_name]: a worker's `// failed` is not one operation's
   |           ^^^^^^^^^^^^^^^^^^^^^^^ not one name
   |
   = in: [worker] .charge_payment
-  = why: a worker has one operation that runs when it fails
+  = why: a worker has one action that runs when it fails
   = help: write one name with its dot and nothing after it: `// failed .payment_failed`
 ```
 
@@ -1217,7 +1217,7 @@ error[status_not_literal]: a [handle] returns a status the build cannot read
   |          ^^^^^^ not a status written out
   |
   = in: [handle] .place_order
-  = why: an operation's statuses are collected from its handle's own returns, and its render is checked against each, so every return writes its status out
+  = why: an action's statuses are collected from its handle's own returns, and its render is checked against each, so every return writes its status out
   = help: return the status itself: `return "sold_out";`, `return full ? "sold_out" : "ok";` or `return { status: "ok", session: "signOut" };`
 ```
 
@@ -1290,7 +1290,7 @@ error[write_rows_unstated]: a write that can miss does not say how many rows it 
   |   ^^^^^^^^^^ an UPDATE: how many rows?
   |
   = in: [handle] .pay_order
-  = why: only an INSERT of one row with no conflict clause makes exactly one row or fails; any other write can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed (not those a trigger or a foreign key's action changed), and fails the operation, nothing saved, when they differ; the count is a whole number written out, or "any"
+  = why: only an INSERT of one row with no conflict clause makes exactly one row or fails; any other write can change no row, or more than one; the server compares the rows the write says with the rows SQLite changed (not those a trigger or a foreign key's action changed), and fails the action, nothing saved, when they differ; the count is a whole number written out, or "any"
   = help: an UPDATE says its rows after the call: `db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id).expectRows(1);`, or `.expectRows("any")` for a write that may rightly change any number
 ```
 
@@ -1324,8 +1324,8 @@ error[statuses_too_many]: a project's handlers return more statuses than a proje
   |           ^^^^^^^^^^^^^^^^^^^^^ `gift_wrap_unavailable` is one past the limit
   |
   = in: [handle] .place_order
-  = why: the server holds an operation's status in one byte, and keeps two of its values for the framework's own statuses
-  = help: let operations share statuses (`not_found`, `invalid`) rather than each its own
+  = why: the server holds an action's status in one byte, and keeps two of its values for the framework's own statuses
+  = help: let actions share statuses (`not_found`, `invalid`) rather than each its own
 ```
 
 ## `worker_not_declared`
@@ -1345,46 +1345,46 @@ error[worker_not_declared]: a [handle] dispatches a worker that does not exist
   = help: declare the worker: `// [worker] .charge_payment` above its function, with its `// timeout` and `// failed`
 ```
 
-## `worker_names_missing_operation`
+## `worker_names_missing_action`
 
-a worker names an operation that does not exist.
+a worker names an action that does not exist.
 
 ```
-error[worker_names_missing_operation]: a worker names an operation that does not exist
- --> src/orders.ts:3:13
+error[worker_names_missing_action]: a worker names an action that does not exist
+ --> src/orders.ts:3:10
   |
 2 | export async function charge(ctx, db) {
-3 |   operation.payment_done(ctx.id, {});
-  |             ^^^^^^^^^^^^ no operation `.payment_done`
+3 |   action.payment_done(ctx.id, {});
+  |          ^^^^^^^^^^^^ no action `.payment_done`
   |
   = in: [worker] .charge_payment
-  = why: the framework records a worker's run by submitting the operation it names
-  = help: write the operation `.payment_done` with a `// [prefetch]` and a `// [handle]`, or fix the name
+  = why: the framework records a worker's run by submitting the action it names
+  = help: write the action `.payment_done` with a `// [prefetch]` and a `// [handle]`, or fix the name
 ```
 
 ## `worker_names_worker`
 
-a worker names another worker as the operation that records its run.
+a worker names another worker as the action that records its run.
 
 ```
-error[worker_names_worker]: a worker names another worker as the operation that records its run
- --> src/orders.ts:3:13
+error[worker_names_worker]: a worker names another worker as the action that records its run
+ --> src/orders.ts:3:10
   |
 2 | export async function charge(ctx, db) {
-3 |   operation.send_receipt(ctx.id, {});
-  |             ^^^^^^^^^^^^ `.send_receipt` is a worker
+3 |   action.send_receipt(ctx.id, {});
+  |          ^^^^^^^^^^^^ `.send_receipt` is a worker
   |
   = in: [worker] .charge_payment
-  = why: the operation that records a run has a [prefetch] and a [handle], and a worker has neither
-  = help: name an operation with a [prefetch] and a [handle]; to start `.send_receipt`, dispatch it from a [handle] with `worker.send_receipt(id, data)`
+  = why: the action that records a run has a [prefetch] and a [handle], and a worker has neither
+  = help: name an action with a [prefetch] and a [handle]; to start `.send_receipt`, dispatch it from a [handle] with `worker.send_receipt(id, data)`
 ```
 
 ## `worker_names_cron`
 
-a worker names a cron as the operation that records its run.
+a worker names a cron as the action that records its run.
 
 ```
-error[worker_names_cron]: a worker names a cron as the operation that records its run
+error[worker_names_cron]: a worker names a cron as the action that records its run
  --> src/orders.ts:3:11
   |
 2 | // timeout 30s
@@ -1393,49 +1393,49 @@ error[worker_names_cron]: a worker names a cron as the operation that records it
   |
   = in: [worker] .charge_payment
   = why: a cron runs on its own schedule, and is not submitted for a run
-  = help: name an operation of its own, with a [prefetch] and a [handle]
+  = help: name an action of its own, with a [prefetch] and a [handle]
 ```
 
 ## `worker_names_live_route`
 
-a worker names a live page's operation.
+a worker names a live page's action.
 
 ```
-error[worker_names_live_route]: a worker names a live page's operation
- --> src/orders.ts:3:13
+error[worker_names_live_route]: a worker names a live page's action
+ --> src/orders.ts:3:10
   |
 2 | export async function charge(ctx, db) {
-3 |   operation.order_page(ctx.id, {});
-  |             ^^^^^^^^^^ `.order_page` is live
+3 |   action.order_page(ctx.id, {});
+  |          ^^^^^^^^^^ `.order_page` is live
   |
   = in: [worker] .charge_payment
-  = why: an operation a worker names writes, and a live page is a read that is rendered again on every change
-  = help: name an operation of its own that writes, and keep `.order_page` a read
+  = why: an action a worker names writes, and a live page is a read that is rendered again on every change
+  = help: name an action of its own that writes, and keep `.order_page` a read
 ```
 
 ## `worker_names_handle_without_function`
 
-a worker names an operation whose [handle] has no function.
+a worker names an action whose [handle] has no function.
 
 ```
-error[worker_names_handle_without_function]: a worker names an operation whose [handle] has no function
- --> src/orders.ts:3:13
+error[worker_names_handle_without_function]: a worker names an action whose [handle] has no function
+ --> src/orders.ts:3:10
   |
 2 | export async function charge(ctx, db) {
-3 |   operation.list_orders(ctx.id, {});
-  |             ^^^^^^^^^^^ `.list_orders` has no [handle] function
+3 |   action.list_orders(ctx.id, {});
+  |          ^^^^^^^^^^^ `.list_orders` has no [handle] function
   |
   = in: [worker] .charge_payment
-  = why: the framework records a worker's run with what the operation's [handle] writes
+  = why: the framework records a worker's run with what the action's [handle] writes
   = help: write the [handle] of `.list_orders` as a function
 ```
 
-## `worker_names_zig_operation`
+## `worker_names_zig_action`
 
-a worker names an operation written in Zig.
+a worker names an action written in Zig.
 
 ```
-error[worker_names_zig_operation]: a worker names an operation written in Zig
+error[worker_names_zig_action]: a worker names an action written in Zig
  --> src/orders.ts:3:11
   |
 2 | // timeout 30s
@@ -1443,21 +1443,21 @@ error[worker_names_zig_operation]: a worker names an operation written in Zig
   |           ^^^^^^^^^^^^^^^ `.payment_failed` is written in Zig
   |
   = in: [worker] .charge_payment
-  = why: a worker's operations run in the TypeScript sidecar, as workers do; Zig ones are not built yet
+  = why: a worker's actions run in the TypeScript sidecar, as workers do; Zig ones are not built yet
   = help: write `.payment_failed` in a `.ts` file
 ```
 
-## `worker_calls_failure_operation`
+## `worker_calls_failure_action`
 
-a worker calls an operation that runs when a worker fails.
+a worker calls an action that runs when a worker fails.
 
 ```
-error[worker_calls_failure_operation]: a worker calls an operation that runs when a worker fails
- --> src/orders.ts:5:13
+error[worker_calls_failure_action]: a worker calls an action that runs when a worker fails
+ --> src/orders.ts:5:10
   |
 4 | export async function charge(ctx, db) {
-5 |   operation.refund_failed(ctx.id, {});
-  |             ^^^^^^^^^^^^^ `.refund_failed` runs when a worker fails
+5 |   action.refund_failed(ctx.id, {});
+  |          ^^^^^^^^^^^^^ `.refund_failed` runs when a worker fails
  --> src/refunds.ts:3:11
   |
 2 | // timeout 30s
@@ -1465,8 +1465,8 @@ error[worker_calls_failure_operation]: a worker calls an operation that runs whe
   |           ^^^^^^^^^^^^^^ named here, by a worker's `// failed`
   |
   = in: [worker] .charge_payment
-  = why: the framework submits a worker's failure operation itself, when a run of that worker fails
-  = help: to fail, throw: the framework then submits the operation this worker's `// failed` names
+  = why: the framework submits a worker's failure action itself, when a run of that worker fails
+  = help: to fail, throw: the framework then submits the action this worker's `// failed` names
 ```
 
 ## `sdk_imported_as_namespace`
@@ -1480,7 +1480,7 @@ error[sdk_imported_as_namespace]: the SDK is imported as a namespace
 1 | import * as sdk from "tigerweb-node";
   |                      ^^^^^^^^^^^^^^^ `import * as`
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name
   = help: import the SDK by name, in one statement: `import { worker } from "tigerweb-node";`
 ```
 
@@ -1495,7 +1495,7 @@ error[sdk_imported_by_default]: the SDK is imported by default
 1 | import sdk from "tigerweb-node";
   |                 ^^^^^^^^^^^^^^^ a default import
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name
   = help: import the SDK by name, in one statement: `import { worker } from "tigerweb-node";`
 ```
 
@@ -1510,7 +1510,7 @@ error[sdk_required]: the SDK is loaded with `require`
 1 | const sdk = require("tigerweb-node");
   |                     ^^^^^^^^^^^^^^^ required
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name
   = help: import the SDK by name, in one statement: `import { worker } from "tigerweb-node";`
 ```
 
@@ -1525,7 +1525,7 @@ error[sdk_imported_at_run_time]: the SDK is imported at run time
 1 | const sdk = await import("tigerweb-node");
   |                          ^^^^^^^^^^^^^^^ `import(...)`
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name
   = help: import the SDK by name, in one statement: `import { worker } from "tigerweb-node";`
 ```
 
@@ -1540,7 +1540,7 @@ error[sdk_exported_again]: the SDK is exported again from a handler file
 1 | export { worker } from "tigerweb-node";
   |                        ^^^^^^^^^^^^^^^ `export ... from`
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name, in each file that uses it
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name, in each file that uses it
   = help: import from the SDK in each file itself: `import { worker } from "tigerweb-node";`
 ```
 
@@ -1570,22 +1570,22 @@ error[sdk_named_outside_import]: the SDK's name is written other than as the sou
 1 | const name = "tigerweb-node";
   |              ^^^^^^^^^^^^^^^ not an import
   |
-  = why: the build reads every use of `worker` and `operation` only when the SDK is imported by name
+  = why: the build reads every use of `worker` and `action` only when the SDK is imported by name
   = help: import the SDK by name, in one statement: `import { worker } from "tigerweb-node";`
 ```
 
 ## `name_imported_from_other_module`
 
-`worker` or `operation` is imported from a module that is not the SDK.
+`worker` or `action` is imported from a module that is not the SDK.
 
 ```
-error[name_imported_from_other_module]: `worker` or `operation` is imported from a module that is not the SDK
+error[name_imported_from_other_module]: `worker` or `action` is imported from a module that is not the SDK
  --> src/orders.ts:1:10
   |
 1 | import { worker } from "./jobs";
   |          ^^^^^^ `worker` from another module
   |
-  = why: in handler files `worker` and `operation` are the SDK's names, so the build can read every dispatch and every operation a worker names
+  = why: in handler files `worker` and `action` are the SDK's names, so the build can read every dispatch and every action a worker names
   = help: import it from the SDK, or give the other module's export another name: `import { jobs } from "./jobs";`
 ```
 
@@ -1639,71 +1639,86 @@ error[worker_call_in_template]: `worker` is called inside a template literal
   = help: make the call a statement of its own: `worker.charge_payment(ctx.id, data);`
 ```
 
-## `operation_used_outside_worker`
+## `action_used_outside_worker`
 
-`operation` is used outside the body of a [worker].
+`action` is used outside the body of a [worker].
 
 ```
-error[operation_used_outside_worker]: `operation` is used outside the body of a [worker]
+error[action_used_outside_worker]: `action` is used outside the body of a [worker]
  --> src/orders.ts:2:3
   |
 1 | function done(id: string) {
-2 |   operation.payment_done(id, {});
-  |   ^^^^^^^^^ outside a [worker]
+2 |   action.payment_done(id, {});
+  |   ^^^^^^ outside a [worker]
   |
-  = why: only a worker names the operation that records its run, and it does so itself
-  = help: name it in the [worker]'s own body: `operation.payment_done(ctx.id, data);`
+  = why: only a worker names the action that records its run, and it does so itself
+  = help: name it in the [worker]'s own body: `action.payment_done(ctx.id, data);`
 ```
 
-## `operation_not_called`
+## `action_not_called`
 
-`operation` is used other than as a call.
+`action` is used other than as a call.
 
 ```
-error[operation_not_called]: `operation` is used other than as a call
+error[action_not_called]: `action` is used other than as a call
  --> src/orders.ts:3:18
   |
 2 | export async function charge(ctx, db) {
-3 |   const record = operation;
-  |                  ^^^^^^^^^ not a call
+3 |   const record = action;
+  |                  ^^^^^^ not a call
   |
   = in: [worker] .charge_payment
-  = why: the build reads every operation a worker names as `operation.<name>(...)`
-  = help: call it: `operation.payment_done(ctx.id, data);`; it cannot be renamed, passed on or stored
+  = why: the build reads every action a worker names as `action.<name>(...)`
+  = help: call it: `action.payment_done(ctx.id, data);`; it cannot be renamed, passed on or stored
 ```
 
-## `operation_indexed`
+## `action_indexed`
 
-`operation` is indexed rather than called by name.
+`action` is indexed rather than called by name.
 
 ```
-error[operation_indexed]: `operation` is indexed rather than called by name
+error[action_indexed]: `action` is indexed rather than called by name
  --> src/orders.ts:3:3
   |
 2 | export async function charge(ctx, db) {
-3 |   operation[ctx.data.next](ctx.id, {});
-  |   ^^^^^^^^^ a computed name
+3 |   action[ctx.data.next](ctx.id, {});
+  |   ^^^^^^ a computed name
   |
   = in: [worker] .charge_payment
-  = why: the build reads every operation a worker names, so each is written out
-  = help: write the name out: `operation.payment_done(ctx.id, data);`
+  = why: the build reads every action a worker names, so each is written out
+  = help: write the name out: `action.payment_done(ctx.id, data);`
 ```
 
-## `operation_call_in_template`
+## `action_call_in_template`
 
-`operation` is called inside a template literal.
+`action` is called inside a template literal.
 
 ```
-error[operation_call_in_template]: `operation` is called inside a template literal
+error[action_call_in_template]: `action` is called inside a template literal
  --> src/orders.ts:3:7
   |
 2 | export async function charge(ctx, db) {
-3 |   log(`${operation.payment_done(ctx.id, {})}`);
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ inside a template
+3 |   log(`${action.payment_done(ctx.id, {})}`);
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ inside a template
   |
   = in: [worker] .charge_payment
   = why: the build does not read calls inside a template literal
-  = help: make the call a statement of its own: `operation.payment_done(ctx.id, data);`
+  = help: make the call a statement of its own: `action.payment_done(ctx.id, data);`
+```
+
+## `operation_renamed`
+
+`operation` is now called `action`.
+
+```
+error[operation_renamed]: `operation` is now called `action`
+ --> src/orders.ts:1:10
+  |
+1 | import { operation } from "tigerweb-node";
+  |          ^^^^^^^^^ the old name of `action`
+  |
+  = why: the SDK exports `action`, the name a worker names what records its run with; `operation` was its name before, and the SDK has no export of that name now
+  = help: import `action` instead, and write `action.payment_done(ctx.id, data);` where the worker wrote `operation.payment_done(ctx.id, data);`
 ```
 
 ## `worker_db_not_named`
@@ -1770,8 +1785,8 @@ error[worker_sql_not_select]: a worker's SQL is not a SELECT
   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a SELECT
   |
   = in: [worker] .charge_payment
-  = why: a worker reads, and what it does is recorded by the operation it names
-  = help: read with SELECT, and write in the [handle] of the operation the worker names
+  = why: a worker reads, and what it does is recorded by the action it names
+  = help: read with SELECT, and write in the [handle] of the action the worker names
 ```
 
 ## `route_async`
@@ -1872,25 +1887,25 @@ error[clock_read]: a handler reads the machine's clock
   |                 ^^^^^^^^^^ `Date.now()` reads the clock
   |
   = in: [render] .get_order
-  = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-  = help: use the operation's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
+  = why: a handler run again on the same action (a live page, a replay, a test) must give the same answer
+  = help: use the action's time: `req.now` in a [route], `ctx.now` in a [prefetch], [handle] or [render]
 ```
 
 ## `randomness_unseeded`
 
-a handler draws randomness that is not the operation's.
+a handler draws randomness that is not the action's.
 
 ```
-error[randomness_unseeded]: a handler draws randomness that is not the operation's
+error[randomness_unseeded]: a handler draws randomness that is not the action's
  --> src/orders.ts:3:16
   |
 2 | export function handle(ctx, db) {
 3 |   const code = Math.random();
-  |                ^^^^^^^^^^^^^ `Math.random()` is not the operation's randomness
+  |                ^^^^^^^^^^^^^ `Math.random()` is not the action's randomness
   |
   = in: [handle] .place_order
-  = why: a handler run again on the same operation (a live page, a replay, a test) must give the same answer
-  = help: use the operation's randomness: `req.random` in a [route], `ctx.random` in a [prefetch], [handle] or [render]
+  = why: a handler run again on the same action (a live page, a replay, a test) must give the same answer
+  = help: use the action's randomness: `req.random` in a [route], `ctx.random` in a [prefetch], [handle] or [render]
 ```
 
 ## `outside_reached`
@@ -1906,7 +1921,7 @@ error[outside_reached]: a handler reaches outside the server
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `fetch()` reaches outside
   |
   = in: [handle] .place_order
-  = why: a handler run again on the same operation must give the same answer, and the outside may answer differently
+  = why: a handler run again on the same action must give the same answer, and the outside may answer differently
   = help: do it in a [worker], dispatched from the [handle] with `worker.<name>(id, data)`
 ```
 
@@ -3115,11 +3130,11 @@ error[client_binding_in_template]: a `{{ }}` inside a <template>
 
 ```
 error[client_handler_async_returns_false]: `return false` in a handler that awaits
- --> src/notes.ts:2:64
+ --> src/notes.ts:2:61
   |
 1 | export function render() {
-2 |   return `<form onsubmit="await operation.save_note(null, {}); return false">x</form>`;
-  |                                                                ^^^^^^^^^^^^ returned after the event is over
+2 |   return `<form onsubmit="await action.save_note(null, {}); return false">x</form>`;
+  |                                                             ^^^^^^^^^^^^ returned after the event is over
   |
   = why: a handler that uses `await` is an async function: what it returns is a promise, and by the time it settles the browser has already done the event's default
   = help: call `event.preventDefault()` before the first `await`
@@ -3444,52 +3459,68 @@ error[client_literals_unreadable]: the build cannot read this literal
   = help: fix the escape; the TypeScript compiler says what is wrong with it
 ```
 
-## `client_operation_computed`
+## `client_action_computed`
 
-`operation[...]`: the build cannot tell which operation this sends.
+`action[...]`: the build cannot tell which action this sends.
 
 ```
-error[client_operation_computed]: `operation[...]`: the build cannot tell which operation this sends
+error[client_action_computed]: `action[...]`: the build cannot tell which action this sends
  --> src/notes.ts:2:28
   |
 1 | export function render() {
-2 |   return `<button onclick="operation[name](null, {})">x</button>`;
-  |                            ^^^^^^^^^^^^^^^ computed
+2 |   return `<button onclick="action[name](null, {})">x</button>`;
+  |                            ^^^^^^^^^^^^ computed
   |
-  = why: the build checks each operation a page calls against the server's
-  = help: call it by name: `operation.save_note(id, data)`
+  = why: the build checks each action a page calls against the server's
+  = help: call it by name: `action.save_note(id, data)`
 ```
 
-## `client_operation_unknown`
+## `client_action_unknown`
 
-the server has no operation of this name.
+the server has no action of this name.
 
 ```
-error[client_operation_unknown]: the server has no operation of this name
- --> src/notes.ts:2:38
+error[client_action_unknown]: the server has no action of this name
+ --> src/notes.ts:2:35
   |
 1 | export function render() {
-2 |   return `<button onclick="operation.save_nte(null, {})">x</button>`;
-  |                                      ^^^^^^^^ `save_nte` is not an operation
+2 |   return `<button onclick="action.save_nte(null, {})">x</button>`;
+  |                                   ^^^^^^^^ `save_nte` is not an action
   |
-  = why: a page calls the operations the handlers route; their `[route]` annotations name them
+  = why: a page calls the actions the handlers route; their `[route]` annotations name them
   = help: check `save_nte` against the handlers' `[route]` annotations
 ```
 
-## `client_operation_in_binding`
+## `client_action_in_binding`
 
-an operation called inside `{{ }}`.
+an action called inside `{{ }}`.
 
 ```
-error[client_operation_in_binding]: an operation called inside `{{ }}`
+error[client_action_in_binding]: an action called inside `{{ }}`
  --> src/notes.ts:2:16
   |
 1 | export function render() {
-2 |   return `<p>{{operation.save_note(null, {})}}</p>`;
-  |                ^^^^^^^^^^^^^^^^^^^ sent at every redraw
+2 |   return `<p>{{action.save_note(null, {})}}</p>`;
+  |                ^^^^^^^^^^^^^^^^ sent at every redraw
   |
   = why: a `{{ }}` is worked out again whenever any signal changes
   = help: call it from a handler, or a function a handler calls
+```
+
+## `client_operation_renamed`
+
+`operation` is now called `action`.
+
+```
+error[client_operation_renamed]: `operation` is now called `action`
+ --> src/notes.ts:2:28
+  |
+1 | export function render() {
+2 |   return `<button onclick="operation.save_note(null, {})">x</button>`;
+  |                            ^^^^^^^^^ the old name of `action`
+  |
+  = why: a page calls the server's actions through `action`; `operation` was its name before, and a page has no global of that name now
+  = help: write `action.save_note(...)` instead of `operation.save_note(...)`
 ```
 
 ## `client_document_write`

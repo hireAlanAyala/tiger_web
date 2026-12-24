@@ -20,7 +20,7 @@
 // in. There is no list a second handle could add to, and a call made
 // anywhere else (in a worker, a render, a route, at import, or in a
 // callback that outlives its handle) has no open scope and throws.
-// `operation` (operation.ts), a worker's own call, is built the same
+// `action` (action.ts), a worker's own call, is built the same
 // way.
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -90,7 +90,7 @@ export const idPattern = /^[0-9a-fA-F]{32}$/;
 const idSize = 16;
 
 /** An id as the wire carries it: 16 bytes, little-endian. For a string
- *  `idPattern` accepts. Shared with `operation` (operation.ts). */
+ *  `idPattern` accepts. Shared with `action` (action.ts). */
 export function idBytes(id: string): Uint8Array {
   const bytes = new Uint8Array(idSize);
   for (let i = 0; i < idSize; i++) {
@@ -101,7 +101,7 @@ export function idBytes(id: string): Uint8Array {
 
 /**
  * The JSON of the data a call carries: what `worker.<name>(id, data)`
- * dispatches, and what `operation.<name>(id, data)` names. The server
+ * dispatches, and what `action.<name>(id, data)` names. The server
  * gives it to a function as its `ctx.data`, so it is a JSON object,
  * and none is `{}`. `noun` names it as the call's caller wrote it,
  * and `given` says what it is for. Returns the JSON, or why `body` is

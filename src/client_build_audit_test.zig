@@ -371,8 +371,8 @@ test "review 4: the table names each marker's element, event and kind" {
     const table = result.output.table;
     const wanted = [_][]const u8{
         // One text compiled once for each element and event it is on.
-        "e: \"click\", t: \"button\", f: function ($ks, $kf, operation, event) {\n$ks.n++\n}",
-        "e: \"click\", t: \"a\", f: function ($ks, $kf, operation, event) {\n$ks.n++\n}",
+        "e: \"click\", t: \"button\", f: function ($ks, $kf, action, event) {\n$ks.n++\n}",
+        "e: \"click\", t: \"a\", f: function ($ks, $kf, action, event) {\n$ks.n++\n}",
         "e: \"input\", t: \"textarea\", f: function",
         // HTML's parser makes an `<image>` an `<img>`.
         "e: \"error\", t: \"img\", f: function",

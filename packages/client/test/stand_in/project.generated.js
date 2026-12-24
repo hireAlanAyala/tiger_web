@@ -60,55 +60,55 @@ window.__jsIds = (window.__jsIds || []).concat([genId()])
   "document.getElementById(id).click()": function (values) { const { id } = values;
 document.getElementById(id).click()
 },
-  "kissly.operation.get_inventory(null, { filter: next })": function (values) { const { next } = values;
-kissly.operation.get_inventory(null, { filter: next })
+  "kissly.action.get_inventory(null, { filter: next })": function (values) { const { next } = values;
+kissly.action.get_inventory(null, { filter: next })
 },
 }
 const handlers = {
-  0: { e: "input", t: "input", f: function ($ks, $kf, operation, event) {
+  0: { e: "input", t: "input", f: function ($ks, $kf, action, event) {
 $ks.draft = this.value
 } },
-  1: { e: "input", t: "input", f: function ($ks, $kf, operation, event) {
+  1: { e: "input", t: "input", f: function ($ks, $kf, action, event) {
 $ks.q = this.value
 } },
-  10: { e: "submit", t: "form", f: function ($ks, $kf, operation, event) {
+  10: { e: "submit", t: "form", f: function ($ks, $kf, action, event) {
 $kf.save()
 } },
-  11: { e: "input", t: "textarea", f: function ($ks, $kf, operation, event) {
+  11: { e: "input", t: "textarea", f: function ($ks, $kf, action, event) {
 $ks.body = this.value
 } },
-  20: { e: "resize", t: "body", f: function ($ks, $kf, operation, event) {
+  20: { e: "resize", t: "body", f: function ($ks, $kf, action, event) {
 $ks.seen += 'resize:' + (this === window) + ' '
 } },
-  21: { e: "load", t: "body", f: function ($ks, $kf, operation, event) {
+  21: { e: "load", t: "body", f: function ($ks, $kf, action, event) {
 $ks.seen += 'load:' + (this === window) + ' '
 } },
-  22: { e: "hashchange", t: "body", f: function ($ks, $kf, operation, event) {
+  22: { e: "hashchange", t: "body", f: function ($ks, $kf, action, event) {
 $ks.seen += 'hashchange:' + (this === window) + ' '
 } },
-  23: { e: "load", t: "img", f: function ($ks, $kf, operation, event) {
+  23: { e: "load", t: "img", f: function ($ks, $kf, action, event) {
 $ks.seen += 'img-load:' + this.id + ' '
 } },
-  24: { e: "error", t: "img", f: function ($ks, $kf, operation, event) {
+  24: { e: "error", t: "img", f: function ($ks, $kf, action, event) {
 $ks.seen += 'img-error:' + this.id + ' '
 } },
-  25: { w: "pages/form.js:50:20", e: "click", t: "button", f: function ($ks, $kf, operation, event) {
+  25: { w: "pages/form.js:50:20", e: "click", t: "button", f: function ($ks, $kf, action, event) {
 $ks.seen += 'plain '; throw new Error('plain threw')
 } },
-  26: { e: "click", t: "button", f: async function ($ks, $kf, operation, event) {
+  26: { e: "click", t: "button", f: async function ($ks, $kf, action, event) {
 await null; $ks.seen += 'later '; throw new Error('later threw')
 } },
-  27: { e: "click", t: "a", f: function ($ks, $kf, operation, event) {
+  27: { e: "click", t: "a", f: function ($ks, $kf, action, event) {
 $ks.seen += 'stay '; return false
 } },
-  30: { e: "submit", t: "form", f: function ($ks, $kf, operation, event) {
+  30: { e: "submit", t: "form", f: function ($ks, $kf, action, event) {
 $ks.q = 'submitted'
 } },
-  31: { e: "click", t: "button", f: function ($ks, $kf, operation, event) {
+  31: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
 $ks.q = 'submitted'
 } },
-  32: { e: "click", t: "button", f: function ($ks, $kf, operation, event) {
-window.__made = genId(); operation.create_thing(window.__made, {})
+  32: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
+window.__made = genId(); action.create_thing(window.__made, {})
 } },
 }
 const texts = {
@@ -141,36 +141,36 @@ const attrs = {
   20: { n: "class", t: "form", b: false, p: ["m-",32] },
 }
 const scripts = {
-  0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, operation) {
+  0: { names: ["note", "draft"], first: ["", ""], functions: [], make: function ($ks, $kf, action) {
 
 return {  }
 } },
-  1: { names: ["d"], first: ["before"], functions: [], make: function ($ks, $kf, operation) {
+  1: { names: ["d"], first: ["before"], functions: [], make: function ($ks, $kf, action) {
 return {  }
 } },
-  2: { names: ["tick"], first: [0], functions: [], make: function ($ks, $kf, operation) {
+  2: { names: ["tick"], first: [0], functions: [], make: function ($ks, $kf, action) {
 return {  }
 } },
-  3: { names: ["message", "resultsFor", "q"], first: ["", "", ""], functions: [], make: function ($ks, $kf, operation) {
+  3: { names: ["message", "resultsFor", "q"], first: ["", "", ""], functions: [], make: function ($ks, $kf, action) {
 
 return {  }
 } },
-  4: { names: ["seen"], first: [""], functions: [], make: function ($ks, $kf, operation) {
+  4: { names: ["seen"], first: [""], functions: [], make: function ($ks, $kf, action) {
 return {  }
 } },
-  5: { names: ["noteId", "body", "message", "sending"], first: [null, null, "", false], functions: ["left", "save"], make: function ($ks, $kf, operation) {
+  5: { names: ["noteId", "body", "message", "sending"], first: [null, null, "", false], functions: ["left", "save"], make: function ($ks, $kf, action) {
     function left() { return 20 - $ks.body.length; }
     async function save() {
       $ks.sending = true;
-      try { await operation.save_note(null, { body: $ks.body }); }
+      try { await action.save_note(null, { body: $ks.body }); }
       finally { $ks.sending = false; }
     }
 return { left, save }
 } },
-  6: { names: ["d"], first: ["other"], functions: [], make: function ($ks, $kf, operation) {
+  6: { names: ["d"], first: ["other"], functions: [], make: function ($ks, $kf, action) {
 return {  }
 } },
-  7: { names: ["extra"], first: ["e"], functions: [], make: function ($ks, $kf, operation) {
+  7: { names: ["extra"], first: ["e"], functions: [], make: function ($ks, $kf, action) {
 return {  }
 } },
 }

@@ -17,7 +17,7 @@ exactly.
 
 ## 1. Say what happened: the handler already knows
 
-One operation at a time runs between reading its rows and committing
+One action at a time runs between reading its rows and committing
 its writes, so nothing else changes those rows in between. What
 `handle` decided is what the database will hold.
 
@@ -50,11 +50,11 @@ export function render(ctx) {
 No read is needed to know `left`: it is the row that was read, less
 what was written.
 
-## 2. Show the new state: a read operation does it
+## 2. Show the new state: a read action does it
 
-The page that shows an order is a read operation of its own. Make it a
+The page that shows an order is a read action of its own. Make it a
 [live page](live-partial-updates.md) and it shows every change to the
-order without any code in the operations that write:
+order without any code in the actions that write:
 
 ```ts
 // [route] .get_order
@@ -104,12 +104,12 @@ the commit. Commit, tell the client, then read.
 The database assigns nothing a page needs. A value the person will be
 shown is made by the handler, so `render` has it without reading.
 
-An id, made by the page when it calls the operation, with `genId()`:
+An id, made by the page when it calls the action, with `genId()`:
 
 ```html
 <script type="kissly">sig note = "";
 async function order() {
-  await operation.create_order(genId(), { note });
+  await action.create_order(genId(), { note });
 }</script>
 ```
 
@@ -127,7 +127,7 @@ hexadecimal digits). Use it rather than `crypto.randomUUID()`, which a
 browser gives only to a secure origin: a page opened by the machine's
 IP address over plain http would break.
 
-A running order number, from a counter row the operation reads and
+A running order number, from a counter row the action reads and
 writes itself:
 
 ```ts
@@ -208,12 +208,12 @@ mistake fails the request in your render's name with nothing applied.
 
 **Only the page's script delivers them.** A `js` or `signals` item
 reaches the browser only when the page's script (the engine) sent the
-request: a call of `operation.<name>(...)`. A request that came without
+request: a call of `action.<name>(...)`. A request that came without
 it (a form or a link while the page's script is off, another program
 such as curl, a Datastar request) cannot carry one, so a render that
 returns one for it fails before the commit: nothing is saved, the page
 says it needs its script, and the failure record names the cause
-`items_undeliverable`. If an operation should also work without the
+`items_undeliverable`. If an action should also work without the
 page's script, return its markup alone when `ctx.dispatch` is null,
 which it is for every request no call of the page's script made.
 
@@ -221,7 +221,7 @@ which it is for every request no call of the page's script made.
 
 | You want | Do |
 |---|---|
-| to say what the write did | compute it in `render` from the rows read and the operation's data (`ctx.data`) |
-| to show the record after the write | a read operation, live or asked for after the answer |
+| to say what the write did | compute it in `render` from the rows read and the action's data (`ctx.data`) |
+| to show the record after the write | a read action, live or asked for after the answer |
 | to show a number or id made at the write | make it in the handler, not in the database |
 | to know whether a row was there | prefetch it and return a status |

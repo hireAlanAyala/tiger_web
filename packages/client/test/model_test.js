@@ -6,7 +6,7 @@
 //   node packages/client/test/model_test.js [seed] [runs]
 //
 // The seed is printed; the same seed runs the same runs. Each run is a
-// random sequence of calls (reads, writes, a live operation's filter, a
+// random sequence of calls (reads, writes, a live action's filter, a
 // failure), deliveries of any waiting answer or of the next event of any
 // connection (a replaced one's too, as if the engine had not aborted it),
 // kills of a stream and its reopening, commits from elsewhere, and now and
@@ -18,7 +18,7 @@
 //   rule 2  markup for an element a stream drew, inside one or holding one
 //           is not applied but by that stream; no element a stream drew
 //           changes but by its stream's events
-//   rule 3  of one read operation, an answer to a call older than one
+//   rule 3  of one read action, an answer to a call older than one
 //           applied is ignored whole and resolves its promise
 //   rule 4  every other answer is applied whole: each target that has an
 //           id, is on the page and is not rule 2's is applied, and every
@@ -193,7 +193,7 @@ function runOne(run) {
     }
   }
 
-  const operations = documentMode
+  const actions = documentMode
     ? ['search', 'select', 'buy', 'buy', 'fail', 'filter', 'filter', 'misc']
     : ['search', 'select', 'buy', 'buy', 'restock', 'restyle', 'fail', 'filter', 'filter', 'filter', 'misc']
   const element = (id, keeps = []) => ({ kind: 'html', targets: [{ kind: 'element', id, keeps }] })
@@ -212,7 +212,7 @@ function runOne(run) {
   }
 
   function callMake(step) {
-    const op = random.pick(operations)
+    const op = random.pick(actions)
     order += 1
     if (op === 'filter') {
       const filter = random.pick(['', 'x', 'y'])

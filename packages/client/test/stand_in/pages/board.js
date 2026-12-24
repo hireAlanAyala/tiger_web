@@ -1,4 +1,4 @@
-// A live operation whose render is a whole document. Its head changes with
+// A live action whose render is a whole document. Its head changes with
 // the board's version: the title and a stylesheet's address.
 import { esc } from '../../../../ts/src/types.ts'
 import { html, js, signals } from '../../../../ts/src/items.ts'

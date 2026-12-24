@@ -64,8 +64,8 @@ const require = createRequire(import.meta.url);
 const nodeCrypto = require("node:crypto");
 
 // --- Each source: refused in a phase, the same outside ---------------------
-const clock = "reads the machine's clock: use `ctx.now`, the operation's time";
-const random = "is not the operation's randomness: use `ctx.random`";
+const clock = "reads the machine's clock: use `ctx.now`, the action's time";
+const random = "is not the action's randomness: use `ctx.random`";
 const outside = "reaches outside the server: do it in a [worker]";
 const wait = "waits: work that waits belongs in a [worker]";
 const sources: Array<[string, () => unknown, string]> = [
@@ -108,9 +108,9 @@ for (const [form, reach, why] of sources) {
 
 // --- Named in the phase's own words, as the build names them ---------------
 check("route: `req.now`", refusedIn("route", () => Date.now())?.message ===
-  "uses `Date.now()`, which reads the machine's clock: use `req.now`, the operation's time");
+  "uses `Date.now()`, which reads the machine's clock: use `req.now`, the action's time");
 check("prefetch: `ctx.random`", refusedIn("prefetch", () => Math.random())?.message ===
-  "uses `Math.random()`, which is not the operation's randomness: use `ctx.random`");
+  "uses `Math.random()`, which is not the action's randomness: use `ctx.random`");
 check("render: `ctx.now`",
   refusedIn("render", () => new Date())?.message?.includes("`ctx.now`") === true);
 

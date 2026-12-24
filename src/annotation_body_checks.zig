@@ -4,7 +4,7 @@
 //! that function's body and header): the token reader they share
 //! (`CodeTokenIterator`); where the SDK's module may be named
 //! (`sdk_imports_check`); every use of `worker` (`worker_uses_check`)
-//! and of `operation` (`operation_uses_check`), the names a body calls
+//! and of `action` (`operation_uses_check`), the names a body calls
 //! either with (`PrimitiveCallIterator`), a worker's reads
 //! (`worker_reads_check`) and the operations it names
 //! (`worker_targets`); whether a `[handle]` may write
@@ -219,10 +219,14 @@ pub const CodeTokenIterator = struct {
 };
 
 /// The two primitives a handler names by calling them, `primitive.<name>(`:
-/// `worker`, which a `[handle]` dispatches with, and `operation`, which
+/// `worker`, which a `[handle]` dispatches with, and `action`, which
 /// a `[worker]` names the operation that records its run with.
 pub const primitive_worker = "worker";
-pub const primitive_operation = "operation";
+pub const primitive_operation = "action";
+/// The name `primitive_operation` had before the rename at the edge: an
+/// import of it from the SDK is refused with the new name
+/// (`operation_renamed`).
+pub const primitive_operation_before = "operation";
 
 /// The names a body calls a primitive with (`primitive_worker` or
 /// `primitive_operation`): each `<word>.<name>(` that is code, in order.
@@ -313,7 +317,7 @@ const CodeSeen = struct {
 // In a sidecar's files the SDK's module (`LanguageAdapter.sdk_specifier`,
 // "tigerweb-node" for TypeScript) is reached only by a static named
 // import: `import { worker, operation } from "tigerweb-node"`, or
-// `import type { ... }`. So `worker` and `operation` are the SDK's
+// `import type { ... }`. So `worker` and `action` are the SDK's
 // exactly where they are bare words, and a member, `<x>.worker`, is a
 // field of something else (`failure.worker`). The two checks of the
 // words (`worker_uses_check`, `operation_uses_check`) read a binding
@@ -323,7 +327,7 @@ const CodeSeen = struct {
 // half of each pair: a module named by a string built at run time, or a
 // file outside the scanned directory. There the SDK refuses an
 // operation its worker's body does not name (`scope.operations.has` in
-// `packages/ts/src/operation.ts`) and a dispatch while no handle runs
+// `packages/ts/src/action.ts`) and a dispatch while no handle runs
 // (`packages/ts/src/worker.ts`); the server refuses an operation a
 // worker names that the build did not read (`App.worker_names`, in
 // `named_take`), and a dispatch whose target is not a worker.
@@ -658,17 +662,17 @@ fn import_names_use(
     return .import;
 }
 
-/// Classifies every appearance of `operation` in a file of a sidecar
+/// Classifies every appearance of `action` in a file of a sidecar
 /// language, and reports each one that is not the SDK import or a call
-/// `operation.<name>(` written in the body of a `[worker]`. Returns the
+/// `action.<name>(` written in the body of a `[worker]`. Returns the
 /// number reported.
 ///
 /// This is what makes the operation a worker names something the build
 /// can see (`worker_targets`), as `worker_uses_check` does for a
-/// dispatch: a helper cannot name one, a worker cannot hand `operation`
-/// on, and `operation["x"]` is not a name written out. A member,
+/// dispatch: a helper cannot name one, a worker cannot hand `action`
+/// on, and `action["x"]` is not a name written out. A member,
 /// `ctx.operation`, is something else's (`sdk_imports_check`); a string
-/// is not code. Any other bare `operation`, a variable or a parameter
+/// is not code. Any other bare `action`, a variable or a parameter
 /// of that name included, is refused: the name is taken in these files,
 /// as `worker` is. A Zig file is not read: workers are written in
 /// TypeScript (`phases_check`).
@@ -704,11 +708,24 @@ pub fn operation_uses_check(
             // The template's own text names the call. In a worker's
             // body the build cannot tell what the text is for; anywhere
             // else it is a page's, whose script and handlers call the
-            // browser's `operation` (`client_build.zig` reads those).
+            // browser's `action` (`client_build.zig` reads those).
             if (!template_calls(text, primitive_operation)) continue;
             if (!in_phase_body(file, annotations, .worker, token.start)) continue;
             break :use .in_template;
         } else use: {
+            if (!token.member and std.mem.eql(u8, text, primitive_operation_before)) {
+                // The SDK's name before the owner's rename at the edge
+                // (docs/internal/decision-action-at-the-edge.md): an
+                // import of it from the SDK is a worker written against
+                // the old name, which the SDK no longer exports.
+                const imported = import_names_use(content, adapter, token, seen) orelse continue;
+                if (imported == .import_other) continue;
+                const span = token_span(token);
+                diagnostics.add(diagnostic.make(.operation_renamed, file_index, span, .{
+                    .annotation = annotation_around(file, annotations, token.start),
+                }));
+                continue;
+            }
             if (!std.mem.eql(u8, text, primitive_operation)) continue;
             if (token.member) continue;
             break :use operation_use(file, annotations, adapter, token, seen);
@@ -716,10 +733,10 @@ pub fn operation_uses_check(
         const kind: diagnostic.Kind = switch (use) {
             .import, .call => continue,
             .import_other => .name_imported_from_other_module,
-            .outside_phase => .operation_used_outside_worker,
-            .not_a_call => .operation_not_called,
-            .indexed => .operation_indexed,
-            .in_template => .operation_call_in_template,
+            .outside_phase => .action_used_outside_worker,
+            .not_a_call => .action_not_called,
+            .indexed => .action_indexed,
+            .in_template => .action_call_in_template,
         };
         diagnostics.add(diagnostic.make(kind, file_index, token_span(token), .{
             .annotation = annotation_around(file, annotations, token.start),
@@ -767,7 +784,7 @@ fn in_zig_worker_binding(content: []const u8, at: usize) bool {
 }
 
 /// Whether `at` is in the body of one of this file's annotations of
-/// `phase` (a `[handle]` for `worker`, a `[worker]` for `operation`).
+/// `phase` (a `[handle]` for `worker`, a `[worker]` for `action`).
 fn in_phase_body(file: FileRecord, annotations: []const Annotation, phase: Phase, at: usize) bool {
     assert(at < file.content.len);
     assert(phase == .execute or phase == .worker);
@@ -1674,7 +1691,7 @@ fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const
 //
 // A worker reads one query after another, each with `db.query` or
 // `db.queryAll` of its parameter `db`, and names the operation that
-// records its run with `operation.<name>(id, data)`. Its reads hold to
+// records its run with `action.<name>(id, data)`. Its reads hold to
 // a prefetch's rule on SQL: each is a SELECT written out as one string
 // literal, so that the build reads every statement a worker can run.
 // Its names are written out (`operation_uses_check`), so that the build
@@ -1689,7 +1706,7 @@ pub const WorkerReadError = error{
 };
 
 /// A worker's reads. It reads through its second parameter, named `db`,
-/// and `db` in its body is a primitive, as `operation` is: it is only
+/// and `db` in its body is a primitive, as `action` is: it is only
 /// called, `db.query(` or `db.queryAll(`, so every read is one this
 /// check finds. A `db` given another name, passed on, stored or reached
 /// through something else would read SQL the build never sees, and the
@@ -1855,7 +1872,7 @@ fn worker_read_sql(body: []const u8, open: usize, line_comment: []const u8) Work
 }
 
 /// The operations the workers name: each worker's `// failed`, and each
-/// name of `operation.<name>(` in its body, in the order its body has
+/// name of `action.<name>(` in its body, in the order its body has
 /// them, once per worker. In the order of `annotations`; what each may
 /// be is `worker_targets_check`'s.
 pub fn worker_targets(

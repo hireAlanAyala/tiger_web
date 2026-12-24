@@ -528,7 +528,7 @@ test "sidecar: a read operation that returns a write is refused" {
     try std.testing.expect(h.storage.execute(row_insert, .{}));
     h.sidecar.write_sql = "DELETE FROM login_codes";
 
-    const mark = marks.check("sidecar: read operation");
+    const mark = marks.check("sidecar: read action");
     h.io.inject_get(TestHarness.http_slot, "/products");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();

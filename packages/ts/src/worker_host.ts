@@ -6,7 +6,7 @@
 // (`<shm>-workers`), not the request region, sends READY with its role,
 // and polls the slots for a CALL that names it (worker_slot.ts). A run
 // is the worker's function, given `ctx = { id, data, signal }` and a
-// read-only `db`, inside a scope of its own (operation.ts). When the
+// read-only `db`, inside a scope of its own (action.ts). When the
 // function settles, its RESULT says what the run did (protocol 16):
 //
 //   success  [flag 0x00][operation: u16 BE]           operation 0: none
@@ -49,7 +49,7 @@ import {
   workerCallOwned, workerSlotAnswered, workerSlotHolds, workerSlotOwner, workerSlotStopped,
   type WorkerCall,
 } from "./worker_slot.ts";
-import { runWorker, RunScope } from "./operation.ts";
+import { runWorker, RunScope } from "./action.ts";
 import { controlConnect, readyPayload } from "./sidecar.ts";
 import type { SidecarRegistry } from "./dispatch.ts";
 import { assert } from "./types.ts";
@@ -78,7 +78,7 @@ export function workerResultEncode(buf: Uint8Array, start: number, result: Worke
       assert(result.operation > 0 && result.operation <= 0xffff, "a named operation is not root");
       assert(result.id.length === 16, "an id is 16 bytes");
       assert(result.data.length >= 2 && result.data.length <= worker_result_max,
-        "the data is checked at the call (operation.ts)");
+        "the data is checked at the call (action.ts)");
       dv.setUint8(pos, ResultFlag.success); pos += 1;
       dv.setUint16(pos, result.operation, false); pos += 2;
       buf.set(result.id, pos); pos += 16;

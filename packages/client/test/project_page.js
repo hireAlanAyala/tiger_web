@@ -10,7 +10,7 @@
 // Run by `zig build test-project` (src/project_tests_client.zig), which
 // builds the project, starts its server and gives its address. The page
 // is that test's `/tally`: a signals script, a handler, two `{{ }}`, a
-// call of a write operation whose render sends markup and a signal, and
+// call of a write action whose render sends markup and a signal, and
 // three files of the project's `assets/` (a stylesheet, its font, an
 // image).
 // No browser: the run fails, naming where it looked.

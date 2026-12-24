@@ -213,7 +213,7 @@ assertEq(routedBody({ data: { b: 2 } }), { b: 2 }, "route data");
   assertEq(refusal({}), "", "none");
   // `body`, the key's old name: told that a route returns `data`.
   assertEq(refusal({ id: uuid_a, body: { a: 1 } }),
-    "[route] .get_thing: route returned `body`: a route returns the operation's data as " +
+    "[route] .get_thing: route returned `body`: a route returns the action's data as " +
     "`data` (`req.body` is the request's own)", "body refused, naming data");
   // A misspelling: the key, and the keys that are read.
   assertEq(refusal({ id: uuid_a, Data: { a: 1 } }),

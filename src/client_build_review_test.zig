@@ -284,39 +284,39 @@ test "review 3: a `{{ }}` that reads no signal of the project is refused, not er
 test "review 4: a plain handler is a plain function, an awaiting one async" {
     const source = page(signals ++
         "<a onclick=\"n++; return false\">a</a>" ++
-        "<b onclick=\"await operation.save_note(null, {}); n++\">b</b>" ++
-        "<i onclick=\"go(async function () { await operation.save_note(null, {}); })\">i</i>" ++
+        "<b onclick=\"await action.save_note(null, {}); n++\">b</b>" ++
+        "<i onclick=\"go(async function () { await action.save_note(null, {}); })\">i</i>" ++
         "<u onclick=\"for await (const x of xs) n++\">u</u>");
     const result = try built(source);
     defer build_done(result);
 
     const table = result.output.table;
-    const plain = "function ($ks, $kf, operation, event) {\n$ks.n++; return false\n}";
+    const plain = "function ($ks, $kf, action, event) {\n$ks.n++; return false\n}";
     try testing.expect(std.mem.indexOf(u8, table, ": " ++ plain) != null);
     try testing.expect(std.mem.indexOf(u8, table, "async " ++ plain) == null);
-    const awaiting = ": async function ($ks, $kf, operation, event) {\nawait operation.save_note";
+    const awaiting = ": async function ($ks, $kf, action, event) {\nawait action.save_note";
     try testing.expect(std.mem.indexOf(u8, table, awaiting) != null);
     // An `await` in a function nested in the handler is that function's.
-    const nested = ": function ($ks, $kf, operation, event) {\ngo(async function () {";
+    const nested = ": function ($ks, $kf, action, event) {\ngo(async function () {";
     try testing.expect(std.mem.indexOf(u8, table, nested) != null);
-    const loop = ": async function ($ks, $kf, operation, event) {\nfor await (";
+    const loop = ": async function ($ks, $kf, action, event) {\nfor await (";
     try testing.expect(std.mem.indexOf(u8, table, loop) != null);
 }
 
 test "review 4: `return false` in a handler that awaits is refused" {
     try refused(
-        page("<form onsubmit=\"await operation.save_note(null, {}); return false\">x</form>"),
+        page("<form onsubmit=\"await action.save_note(null, {}); return false\">x</form>"),
         .client_handler_async_returns_false,
         "return false",
     );
     try refused(
         page("<form onsubmit=\"if (!ok) return (false); " ++
-            "await operation.save_note(null, {})\"></form>"),
+            "await action.save_note(null, {})\"></form>"),
         .client_handler_async_returns_false,
         "return (false)",
     );
     // Not the handler's own return.
-    const nested = try built(page("<form onsubmit=\"await operation.save_note(null, {}); " ++
+    const nested = try built(page("<form onsubmit=\"await action.save_note(null, {}); " ++
         "xs.filter(function (x) { return false })\">x</form>"));
     build_done(nested);
 }

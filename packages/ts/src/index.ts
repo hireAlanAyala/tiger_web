@@ -3,7 +3,7 @@
 // Handlers import types and utilities from "tigerweb-node":
 //   import type { RouteRequest, HandleContext, WriteDb } from "tigerweb-node";
 //   import { esc, price } from "tigerweb-node";
-//   import { operation, worker } from "tigerweb-node";
+//   import { action, worker } from "tigerweb-node";
 
 export type {
   Now,
@@ -17,7 +17,7 @@ export type {
   HandleContext,
   WriteDb,
   Workers,
-  Operations,
+  Actions,
   WorkerContext,
   WorkerEnded,
   WorkerFailure,
@@ -41,4 +41,4 @@ export { html, js, signals, value, type RenderItem } from "./items.ts";
 // One specifier for each of these modules everywhere in the package: the
 // sidecar, the worker host and the handlers must load the same one.
 export { worker } from "./worker.ts";
-export { operation } from "./operation.ts";
+export { action } from "./action.ts";

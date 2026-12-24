@@ -84,7 +84,7 @@ const declarationSql = "SELECT name FROM items WHERE name = ?1";
 const declarationsFixed = 1 + 2 * (1 + 2 + declarationSql.length + 1 + 1 + 2) + 1 + 2 * 3;
 
 // An answer's bytes besides its page, with status "ok" and no writes or
-// dispatches: the status (2 + 2), the session action, keep, write
+// dispatches: the status (2 + 2), the session change, keep, write
 // count, dispatch count and item count (1 each).
 const answerNoWrites = 4 + 5;
 
@@ -969,7 +969,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const routed = failure(await call("route_prefetch", routePrefetchArgs("/ambient-route")));
   check("a route that draws its own randomness fails the request",
     routed.startsWith("[route] .ambient_route: uses `crypto.randomUUID()`, which is not the " +
-      "operation's randomness: use `req.random`"), routed);
+      "action's randomness: use `req.random`"), routed);
   const prefetched = failure(await call("route_prefetch", routePrefetchArgs("/ambient-prefetch")));
   check("a prefetch that reads the clock fails the request",
     prefetched.startsWith(
@@ -1220,7 +1220,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("a cron's run is answered", answer.flag === ResultFlag.success, failure(answer));
   check("with no writes and no page", answer.data.length === answerNoWrites,
     `${answer.data.length} bytes`);
-  check("its handle is given the operation", cronSaw?.operation === "cron_sweep",
+  check("its handle is given the operation", cronSaw?.action === "cron_sweep",
     JSON.stringify(cronSaw));
   check("an id of zeros", cronSaw?.id === "0".repeat(32), cronSaw?.id);
   check("empty data", JSON.stringify(cronSaw?.data) === "{}", JSON.stringify(cronSaw?.data));

@@ -11,7 +11,7 @@ from the example shop (`examples/ecommerce-ts`) for each.
 | One row, or something that must be unique | The schema: `CHECK`, `UNIQUE` | The database refuses the write; nothing of the request is saved |
 | What a handler expects of the rows it was given | An `assert` in the handler | The handler throws; nothing is saved |
 | A value that depends on the current one | A relative write: `SET inventory = inventory - ?2` | |
-| Two calls from one page that may cross | The design of the operation: a relative write, the version the page saw, or one call at a time | |
+| Two calls from one page that may cross | The design of the action: a relative write, the version the page saw, or one call at a time | |
 | Time: what may follow what | The handler that decides the change, or rows that keep the history | |
 | Who may see what | Your `prefetch` and `render`, with `ctx.visitor` and `ctx.user` | |
 
@@ -36,7 +36,7 @@ CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '
 ```
 
 The database then checks it on every write, whoever makes it: every
-handler, the operation a worker names, a cron, you in the `sqlite3` tool. A
+handler, the action a worker names, a cron, you in the `sqlite3` tool. A
 `CHECK` can say anything about the row being written: a range, a list of
 allowed values (`status IN ('pending', 'confirmed', 'failed',
 'cancelled')`), or how two of its columns agree (`line_total_cents =
@@ -50,7 +50,7 @@ catches the handler that forgot to check.
 ### What you see when one is broken
 
 A handler's write that breaks a constraint is refused by the database.
-Everything the operation would have done is undone: all its writes (the
+Everything the action would have done is undone: all its writes (the
 ones before the refused one too), the workers it asked for, and a sign
 in or sign out. The user gets the failure page:
 
@@ -66,7 +66,7 @@ Under `tiger-web dev` the page also shows the record, with what the
 database said, which write it was and its SQL:
 
 ```
-operation  .create_order
+action     .create_order
 stage      execute_writes
 cause      write_failed (application)
 applied    nothing
@@ -81,9 +81,9 @@ your users' data, and are in the record only with `--failures-inputs`
 it answers as it did: the refusal came after your handler, in the
 database. See [When something fails](failures.md).
 
-The server goes on serving. When the operation a worker named has a
-write refused, the worker's failure operation runs, with `ended:
-"operation_failed"`; when the failure operation's write is refused,
+The server goes on serving. When the action a worker named has a
+write refused, the worker's failure action runs, with `ended:
+"operation_failed"`; when the failure action's write is refused,
 the dispatch ends there, recorded ([workers](workers.md)). A
 cron's run that is refused counts as a failed run and waits longer
 before the next ([crons](cron.md)).
@@ -159,7 +159,7 @@ number), or `.expectRows("any")` for one that may rightly change any
 number; the build refuses one that does not (`write_rows_unstated`,
 naming its form). The server compares SQLite's count of the rows the
 statement changed, in the transaction: a difference fails the
-operation, nothing of it saved, and the failure's record names the
+action, nothing of it saved, and the failure's record names the
 write, the count it said and the count it found.
 
 SQLite does not count the rows a trigger changes, the rows a foreign
@@ -218,7 +218,7 @@ version (`version_conflict`).
 
 A page sends a call when it is made, and does not wait for the one
 before it: two writes from quick clicks may reach the server in either
-order. The framework does not reorder them. An operation is designed so
+order. The framework does not reorder them. An action is designed so
 that the order does not matter, or so that the late one is refused.
 
 The case that goes wrong is a call that sends a result: "set the
@@ -249,7 +249,7 @@ control waits for it. This is the page's own code:
 sig state = "idle";
 async function save() {
   state = "saving";
-  await operation.add_note(genId(), { text });
+  await action.add_note(genId(), { text });
   state = "idle";
 }
 </script>
