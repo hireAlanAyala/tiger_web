@@ -155,7 +155,9 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # (install: see the top of src/scripts/gates.sh). --docs: tidy only,
 # accepted for a commit of Markdown files only. Either mode first
 # refuses a changed file over tidy's 256 KiB blob limit. A failing
-# gate's output is kept in .git/tiger-gates/failures/. The gates: ci -- smoke (fmt,
+# gate's output is kept in .git/tiger-gates/failures/, and the run stops
+# there (--keep-going runs the rest). Clones on one machine share a
+# queue: three full runs at once. The gates: ci -- smoke (fmt,
 # check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
 # unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
@@ -163,6 +165,7 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # ci, the example's own build, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
+bash src/scripts/gates.sh --keep-going
 bash src/scripts/gates.sh --docs
 #
 # bench — measure how fast the internals are (per-operation ns/µs, budget assertions)
