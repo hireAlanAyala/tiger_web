@@ -26,6 +26,7 @@ const assert = std.debug.assert;
 const App = @import("app.zig");
 const constants = @import("framework/constants.zig");
 const failure_page = @import("framework/failure_page.zig");
+const failure_record = @import("framework/failure_record.zig");
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
@@ -160,6 +161,72 @@ test "engine: the same list to a Datastar request is refused, nothing applied, a
     h.inject_post_datastar();
     const response = h.wait_response() orelse return error.TestUnexpectedResult;
     try response.expect_failure_datastar(.failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+}
+
+test "engine: the same list to a navigation of a write: nothing saved, and its page says why" {
+    // A form or a link with no script, or another program such as
+    // curl, to a write that is no engine's page: its answer cannot carry
+    // the js and signals items, so it is refused before the commit. Its
+    // page says the page needs its script, not that trying again will not
+    // help; its record has the cause; in development the record's
+    // section says what the developer can do.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    var list_buf: [512]u8 = undefined;
+    h.sidecar.items = list_encode(&list_buf, &items_ordered);
+    h.sidecar.write_sql = row_insert;
+    const rows_before = sidecar_harness.rows_count(&h);
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try response.expect_failure(.failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    for ([_][]const u8{
+        "<h1>This page needs its script</h1>",
+        "Its script did not run, so this could not be done. Nothing was changed.",
+    }) |part| try std.testing.expect(std.mem.indexOf(u8, response.body, part) != null);
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "Trying again") == null);
+    // Production: the record's section is not on the page.
+    try std.testing.expect(std.mem.indexOf(u8, response.body, "ctx.dispatch") == null);
+    const found = h.failure_find(response.reference().?) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(
+        @intFromEnum(failure_record.Cause.items_undeliverable),
+        found.header.cause,
+    );
+    h.prepare_next_request();
+
+    // In development: the cause, and what the developer can do.
+    h.failures_on_page("tiger_web.db");
+    h.inject_post();
+    const shown = h.wait_response() orelse return error.TestUnexpectedResult;
+    try shown.expect_failure(.failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    for ([_][]const u8{
+        "<h1>This page needs its script</h1>",
+        "cause      items_undeliverable (limit)",
+        "Only the page&#39;s script, the engine, applies one",
+        "when <code>ctx.dispatch</code> is null",
+    }) |part| {
+        if (std.mem.indexOf(u8, shown.body, part) == null) {
+            std.debug.print("not found: {s}\nin: {s}\n", .{ part, shown.body });
+            return error.TestUnexpectedResult;
+        }
+    }
+    h.prepare_next_request();
+
+    // A Datastar request ran its page's script: its notice says only
+    // that this could not be done, and the help is the same.
+    h.inject_post_datastar();
+    const datastar = h.wait_response() orelse return error.TestUnexpectedResult;
+    try datastar.expect_failure_datastar(.failed);
+    try std.testing.expect(std.mem.indexOf(u8, datastar.body, "needs its script") == null);
+    try std.testing.expect(std.mem.indexOf(u8, datastar.body, "ctx.dispatch") != null);
     try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
 }
 

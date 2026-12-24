@@ -942,7 +942,14 @@ test "failures: without --failures-on-page the page is the production page, byte
 
         var expected: [failure_page.response_size_max]u8 = undefined;
         const reference = response.reference();
-        const len = failure_page.write(&expected, outcome, case.datastar, null, reference);
+        const len = failure_page.write(
+            &expected,
+            outcome,
+            .outcome,
+            case.datastar,
+            null,
+            reference,
+        );
         const head_end = std.mem.indexOf(u8, expected[0..len], "\r\n\r\n").? + 4;
         const expected_body = expected[head_end..len];
         try std.testing.expectEqualStrings(expected_body, response.body);

@@ -226,11 +226,13 @@ pub const Cause = enum(u8) {
     /// A sidecar handle's answer whose render's list holds a js or
     /// signals item, to a request whose answer cannot deliver one: a
     /// Datastar request's, or a navigation of a page that does not use
-    /// the browser's engine (protocol 19): none of its writes applied.
-    /// The engine's answers carry the whole list
-    /// (`framework/server_answers.zig`). A tracked follow-up: it ends
-    /// when Datastar's path is deleted (`docs/plans/client-travel.md`,
-    /// step 6).
+    /// the browser's engine (protocol 19), such as a form or a link with
+    /// no script, or another program, to a write: none of its writes
+    /// applied. The engine's answers carry the whole list
+    /// (`framework/server_answers.zig`). The Datastar case ends when
+    /// Datastar's path is deleted (`docs/plans/client-travel.md`, step
+    /// 6); the navigation's stays, and its page says that it needs its
+    /// script (`failure_page.Words.needs_script`).
     items_undeliverable = 21,
     /// A request that waited past `constants.request_deadline_ms` before
     /// its last CALL was sent: for a slot, a sidecar's handshake or the

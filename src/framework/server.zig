@@ -4048,7 +4048,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                             told.reference,
                         );
                     } else {
-                        server.failure_respond(told.conn, page, told.session, told.reference);
+                        // A navigation whose write answered for the
+                        // page's script: its page says it needs it.
+                        const cause = if (failure) |value| value.cause else null;
+                        const needs_script = cause == .items_undeliverable and
+                            told.conn.client() == .navigation;
+                        server.failure_respond(
+                            told.conn,
+                            page,
+                            if (needs_script) .needs_script else .outcome,
+                            told.session,
+                            told.reference,
+                        );
                     }
                 } else {
                     server.unmapped_respond(told.conn);
@@ -4749,11 +4760,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// cookie on any of them, as on a handler's page: its identity
         /// was resolved before anything could fail (`try_dispatch`).
         /// The page carries the request's `reference` when it held a
-        /// slot; one answered before it did has none.
+        /// slot; one answered before it did has none. `words`: what it
+        /// says beyond its outcome (`failure_page.Words`).
         pub fn failure_respond(
             server: *Server,
             conn: *Connection,
             outcome: failure_page.Outcome,
+            words: failure_page.Words,
             session: App.SessionAction,
             reference: ?u128,
         ) void {
@@ -4773,6 +4786,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server,
                 &conn.send_buf,
                 outcome,
+                words,
                 conn.client(),
                 if (cookie_header.len > 0) cookie_header.slice() else null,
                 StreamRenders.poll_retry(server, conn),

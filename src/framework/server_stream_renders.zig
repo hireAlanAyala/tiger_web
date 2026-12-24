@@ -243,7 +243,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         ) void {
             assert(conn.state == .ready);
             switch (server.live.place_of(server.connections, conn)) {
-                .none => server.failure_respond(conn, outcome, session, reference),
+                .none => server.failure_respond(conn, outcome, .outcome, session, reference),
                 .held, .ended => {
                     assert(session == .none);
                     stream_first_render_failed(server, conn, outcome, reference);

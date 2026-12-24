@@ -239,12 +239,15 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             server: *const Server,
             buffer: []u8,
             outcome: failure_page.Outcome,
+            words: failure_page.Words,
             client: http.Client,
             set_cookie: ?[]const u8,
             retry_ms: ?u32,
             reference: ?u128,
         ) u32 {
             if (retry_ms != null) assert(client == .engine_stream);
+            // Only a navigation's page says more than its outcome.
+            if (words != .outcome) assert(client == .navigation);
             const is_datastar_request = switch (client) {
                 // The engine's call: its notice, the record in it in
                 // development (`failure_page.write_engine`).
@@ -264,6 +267,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 return failure_page.write(
                     buffer,
                     outcome,
+                    words,
                     is_datastar_request,
                     set_cookie,
                     reference,
@@ -271,6 +275,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             return failure_page.write_development(
                 buffer,
                 outcome,
+                words,
                 is_datastar_request,
                 set_cookie,
                 reference,
@@ -335,7 +340,14 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                         headers,
                     )
                 else
-                    failure_page.write(&conn.send_buf, .failed, client == .datastar, null, null),
+                    failure_page.write(
+                        &conn.send_buf,
+                        .failed,
+                        .outcome,
+                        client == .datastar,
+                        null,
+                        null,
+                    ),
             };
             assert(len > 0);
             server.respond(conn, 0, len, .close);

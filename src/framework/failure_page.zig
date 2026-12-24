@@ -72,6 +72,21 @@ pub const Outcome = enum {
     saved_not_shown,
 };
 
+/// What a page says beyond its outcome, where the server knows more
+/// that is true for the reader. Its outcome is the same, and so its
+/// marker: tools and tests read the outcome (`outcome_of`).
+pub const Words = enum {
+    /// The outcome's own words.
+    outcome,
+    /// A navigation (a form or a link with no script, or another
+    /// program) to a write whose render answered for the page's script,
+    /// a js or signals item (cause `items_undeliverable`): only the
+    /// engine's call carries one, and the answer was refused before the
+    /// commit. Outcome `failed`, never to a Datastar request, whose page
+    /// did run its script.
+    needs_script,
+};
+
 const Wording = struct {
     heading: []const u8,
     paragraph: []const u8,
@@ -80,6 +95,19 @@ const Wording = struct {
 };
 
 fn wording(comptime outcome: Outcome) Wording {
+    return words_wording(outcome, .outcome);
+}
+
+fn words_wording(comptime outcome: Outcome, comptime words: Words) Wording {
+    if (words == .needs_script) {
+        assert(outcome == .failed);
+        return .{
+            .heading = "This page needs its script",
+            .paragraph = "Its script did not run, so this could not be done. " ++
+                "Nothing was changed.",
+            .marker = wording(.failed).marker,
+        };
+    }
     return switch (outcome) {
         .nothing_applied => .{
             .heading = "Something went wrong",
@@ -109,8 +137,12 @@ const reference_digits = 32;
 
 /// The whole response to a navigation: a complete small document,
 /// never cached (it describes one request, not the URL).
-fn navigation_response(comptime outcome: Outcome, comptime with_reference: bool) []const u8 {
-    const body = navigation_body(outcome, with_reference);
+fn navigation_response(
+    comptime outcome: Outcome,
+    comptime words: Words,
+    comptime with_reference: bool,
+) []const u8 {
+    const body = navigation_body(outcome, words, with_reference);
     return navigation_head(std.fmt.comptimePrint("{d}", .{body.len})) ++ "\r\n" ++ body;
 }
 
@@ -124,8 +156,12 @@ fn navigation_head(comptime content_length: []const u8) []const u8 {
         "Connection: close\r\n";
 }
 
-fn navigation_body(comptime outcome: Outcome, comptime with_reference: bool) []const u8 {
-    const words = comptime wording(outcome);
+fn navigation_body(
+    comptime outcome: Outcome,
+    comptime page_words: Words,
+    comptime with_reference: bool,
+) []const u8 {
+    const words = comptime words_wording(outcome, page_words);
     const reference = if (with_reference)
         "<p>" ++ reference_label ++ reference_placeholder ++ "</p>\n"
     else
@@ -186,13 +222,25 @@ fn datastar_response(comptime outcome: Outcome, comptime with_reference: bool) [
 
 fn response(
     comptime outcome: Outcome,
+    comptime words: Words,
     comptime is_datastar_request: bool,
     comptime with_reference: bool,
 ) []const u8 {
+    if (words == .needs_script) assert(!is_datastar_request);
     return if (is_datastar_request)
         datastar_response(outcome, with_reference)
     else
-        navigation_response(outcome, with_reference);
+        navigation_response(outcome, words, with_reference);
+}
+
+/// Whether `words` is said on a page of `outcome`: the outcome's own
+/// on every page; that the page needs its script, on a navigation's
+/// page of a failure.
+fn words_valid(outcome: Outcome, words: Words, is_datastar_request: bool) bool {
+    return switch (words) {
+        .outcome => true,
+        .needs_script => outcome == .failed and !is_datastar_request,
+    };
 }
 
 /// The bytes of a response before the blank line that ends its
@@ -219,9 +267,15 @@ pub const response_size_max: u32 = size_max: {
     @setEvalBranchQuota(100_000);
     var size: usize = 0;
     for (std.enums.values(Outcome)) |outcome| {
-        for ([_]bool{ false, true }) |is_datastar_request| {
-            for ([_]bool{ false, true }) |with_reference| {
-                size = @max(size, response(outcome, is_datastar_request, with_reference).len);
+        for (std.enums.values(Words)) |words| {
+            for ([_]bool{ false, true }) |is_datastar_request| {
+                if (!words_valid(outcome, words, is_datastar_request)) continue;
+                for ([_]bool{ false, true }) |with_reference| {
+                    size = @max(
+                        size,
+                        response(outcome, words, is_datastar_request, with_reference).len,
+                    );
+                }
             }
         }
     }
@@ -235,37 +289,74 @@ comptime {
     assert(response_size_max > 0);
 }
 
-/// Copy the failure page for `outcome` into `buffer`, with the
-/// `set_cookie` header line when there is one (the server's: a new
+/// Copy the failure page for `outcome` into `buffer`, in `words`, with
+/// the `set_cookie` header line when there is one (the server's: a new
 /// visitor's cookie, or the session change of writes saved and not
 /// shown), and the operation's `reference` when it held a slot; returns
 /// its length. The caller sends it and closes the connection.
 pub fn write(
     buffer: []u8,
     outcome: Outcome,
+    words: Words,
     is_datastar_request: bool,
     set_cookie: ?[]const u8,
     reference: ?u128,
 ) u32 {
     assert(buffer.len >= response_size_max);
+    assert(words_valid(outcome, words, is_datastar_request));
     if (set_cookie) |cookie_header| {
         assert(cookie_header.len == auth.set_cookie_header_max);
         assert(std.mem.startsWith(u8, cookie_header, "Set-Cookie: "));
         assert(std.mem.endsWith(u8, cookie_header, "\r\n"));
     }
     if (reference) |value| assert(value != 0);
+    return switch (words) {
+        inline else => |words_comptime| write_words(
+            buffer,
+            outcome,
+            words_comptime,
+            is_datastar_request,
+            set_cookie,
+            reference,
+        ),
+    };
+}
+
+fn write_words(
+    buffer: []u8,
+    outcome: Outcome,
+    comptime words: Words,
+    is_datastar_request: bool,
+    set_cookie: ?[]const u8,
+    reference: ?u128,
+) u32 {
     switch (outcome) {
         inline else => |outcome_comptime| switch (is_datastar_request) {
-            inline else => |datastar_comptime| if (reference) |value| {
-                const bytes = comptime response(outcome_comptime, datastar_comptime, true);
-                const len = write_bytes(buffer, bytes, set_cookie);
-                const offset = comptime reference_offset(bytes);
-                const cookie_len = if (set_cookie) |cookie_header| cookie_header.len else 0;
-                reference_write(buffer[offset + cookie_len ..][0..reference_digits], value);
-                return len;
-            } else {
-                const bytes = comptime response(outcome_comptime, datastar_comptime, false);
-                return write_bytes(buffer, bytes, set_cookie);
+            inline else => |datastar_comptime| {
+                // `write` asserted the combination.
+                if (comptime !words_valid(outcome_comptime, words, datastar_comptime)) {
+                    unreachable;
+                } else if (reference) |value| {
+                    const bytes = comptime response(
+                        outcome_comptime,
+                        words,
+                        datastar_comptime,
+                        true,
+                    );
+                    const len = write_bytes(buffer, bytes, set_cookie);
+                    const offset = comptime reference_offset(bytes);
+                    const cookie_len = if (set_cookie) |cookie_header| cookie_header.len else 0;
+                    reference_write(buffer[offset + cookie_len ..][0..reference_digits], value);
+                    return len;
+                } else {
+                    const bytes = comptime response(
+                        outcome_comptime,
+                        words,
+                        datastar_comptime,
+                        false,
+                    );
+                    return write_bytes(buffer, bytes, set_cookie);
+                }
             },
         },
     }
@@ -439,12 +530,14 @@ pub const Development = struct {
 pub fn write_development(
     buffer: []u8,
     outcome: Outcome,
+    words: Words,
     is_datastar_request: bool,
     set_cookie: ?[]const u8,
     reference: ?u128,
     development: *const Development,
 ) u32 {
     assert(buffer.len >= development_response_size_max);
+    assert(words_valid(outcome, words, is_datastar_request));
     if (set_cookie) |cookie_header| assert(cookie_header.len == auth.set_cookie_header_max);
     const shown: ?*const Shown = if (reference) |value| shown: {
         assert(value != 0);
@@ -462,28 +555,38 @@ pub fn write_development(
     // was escaped (`Out.escaped`). On a failure, in development only.
     assert(std.mem.indexOfAny(u8, section, "\r\n") == null);
 
-    const len = switch (outcome) {
-        inline else => |outcome_comptime| switch (is_datastar_request) {
-            inline else => |datastar_comptime| if (reference) |value|
-                development_assemble(
-                    buffer,
+    const len = switch (words) {
+        inline else => |words_comptime| switch (outcome) {
+            inline else => |outcome_comptime| switch (is_datastar_request) {
+                inline else => |datastar_comptime| if (comptime !words_valid(
                     outcome_comptime,
+                    words_comptime,
                     datastar_comptime,
-                    true,
-                    set_cookie,
-                    value,
-                    section,
-                )
-            else
-                development_assemble(
-                    buffer,
-                    outcome_comptime,
-                    datastar_comptime,
-                    false,
-                    set_cookie,
-                    0,
-                    section,
-                ),
+                ))
+                    unreachable
+                else if (reference) |value|
+                    development_assemble(
+                        buffer,
+                        outcome_comptime,
+                        words_comptime,
+                        datastar_comptime,
+                        true,
+                        set_cookie,
+                        value,
+                        section,
+                    )
+                else
+                    development_assemble(
+                        buffer,
+                        outcome_comptime,
+                        words_comptime,
+                        datastar_comptime,
+                        false,
+                        set_cookie,
+                        0,
+                        section,
+                    ),
+            },
         },
     };
     assert(len <= development_response_size_max);
@@ -534,6 +637,7 @@ pub fn write_refused_development(
         inline else => |datastar_comptime| development_assemble(
             buffer,
             .failed,
+            .outcome,
             datastar_comptime,
             false,
             null,
@@ -606,6 +710,7 @@ fn refused_value_write(out: *Out, value: http.HeaderValue, shown_max: u32) void 
 fn development_assemble(
     buffer: []u8,
     comptime outcome: Outcome,
+    comptime words: Words,
     comptime is_datastar_request: bool,
     comptime with_reference: bool,
     set_cookie: ?[]const u8,
@@ -621,7 +726,7 @@ fn development_assemble(
         const insert = std.mem.lastIndexOf(u8, bytes, "</div>").?;
         break :parts .{ bytes[0..insert], bytes[insert..] };
     } else parts: {
-        const body = navigation_body(outcome, with_reference);
+        const body = navigation_body(outcome, words, with_reference);
         @setEvalBranchQuota(16 * body.len);
         const insert = std.mem.indexOf(u8, body, "</body>").?;
         break :parts .{ body[0..insert], body[insert..] };
@@ -740,6 +845,7 @@ fn section_write(
         out.escaped(shown.text);
     }
     out.raw("</pre>");
+    if (shown.cause == .items_undeliverable) out.raw(items_undeliverable_help);
     const written = shown.written orelse {
         out.raw("<p>Not recorded: this server keeps no failure record (there was no room " ++
             "for it when it started; its log says so).</p></section>");
@@ -775,6 +881,20 @@ fn section_write(
     }
     out.raw("</section>");
 }
+
+/// What a developer can do about `items_undeliverable`: what happened,
+/// why nothing was saved, and the two ways on. Words alone, so that the
+/// section's bound (`section_words_max`) holds it.
+const items_undeliverable_help = "<p>Its render returned a <code>js</code> or " ++
+    "<code>signals</code> item. Only the page&#39;s script, the engine, applies one, " ++
+    "when its call (<code>operation.&lt;name&gt;(...)</code>) sent the request; this " ++
+    "request did not come from it: a form or a link with no script, another program " ++
+    "such as curl, or a Datastar request. The answer was checked before the commit, " ++
+    "so nothing was saved, and the reader was told so. If the operation is only ever " ++
+    "called by the page&#39;s script, nothing needs to change. If it should work " ++
+    "without it too, return its markup alone (strings or <code>html</code> items) " ++
+    "when <code>ctx.dispatch</code> is null: it is for every request no call of the " ++
+    "page&#39;s script made.</p>";
 
 /// `failure_record.Duration.write`, for `Out.print`.
 const DurationText = struct {
@@ -1176,7 +1296,7 @@ fn header(head: []const u8, comptime name: []const u8) ?[]const u8 {
 test "failure page: navigation is a complete response with its Content-Length" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, false, null, null);
+        const len = write(&buffer, outcome, .outcome, false, null, null);
         try testing.expect(len <= response_size_max);
         const parsed = try parse(buffer[0..len]);
         const content_length_text = header(parsed.head, "Content-Length").?;
@@ -1205,7 +1325,7 @@ test "failure page: navigation is a complete response with its Content-Length" {
 test "failure page: Datastar is one append event with the SSE headers" {
     var buffer: [http.send_buf_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
-        const len = write(&buffer, outcome, true, null, null);
+        const len = write(&buffer, outcome, .outcome, true, null, null);
         try testing.expect(len <= response_size_max);
         const bytes = buffer[0..len];
         try testing.expect(std.mem.startsWith(u8, bytes, sse.status_and_headers ++ "\r\n"));
@@ -1227,7 +1347,7 @@ test "failure page: every response fits the smallest send buffer" {
         for ([_]bool{ false, true }) |is_datastar_request| {
             for ([_]?u128{ null, std.math.maxInt(u128) }) |reference| {
                 var buffer: [response_size_max]u8 = undefined;
-                const len = write(&buffer, outcome, is_datastar_request, null, reference);
+                const len = write(&buffer, outcome, .outcome, is_datastar_request, null, reference);
                 try testing.expect(len <= http.send_buf_max);
                 try testing.expect(len > 0);
             }
@@ -1249,8 +1369,8 @@ test "failure page: a cookie's header sits among the headers, the body unchanged
     var with_cookie: [response_size_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |is_datastar_request| {
-            const plain_len = write(&plain, outcome, is_datastar_request, null, 0x1234);
-            const len = write(&with_cookie, outcome, is_datastar_request, cookie, 0x1234);
+            const plain_len = write(&plain, outcome, .outcome, is_datastar_request, null, 0x1234);
+            const len = write(&with_cookie, outcome, .outcome, is_datastar_request, cookie, 0x1234);
             try testing.expectEqual(plain_len + cookie.len, len);
             const parsed = try parse(with_cookie[0..len]);
             const parsed_plain = try parse(plain[0..plain_len]);
@@ -1268,7 +1388,7 @@ test "failure page: the reference is on both pages, and read back; none without 
     var buffer: [response_size_max]u8 = undefined;
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |is_datastar_request| {
-            const len = write(&buffer, outcome, is_datastar_request, null, reference);
+            const len = write(&buffer, outcome, .outcome, is_datastar_request, null, reference);
             const parsed = try parse(buffer[0..len]);
             try testing.expect(std.mem.indexOf(u8, parsed.body, reference_label ++ hex) != null);
             try testing.expectEqual(@as(?u128, reference), reference_of(parsed.body));
@@ -1279,7 +1399,7 @@ test "failure page: the reference is on both pages, and read back; none without 
                 try testing.expectEqual(parsed.body.len, length);
             }
 
-            const plain_len = write(&buffer, outcome, is_datastar_request, null, null);
+            const plain_len = write(&buffer, outcome, .outcome, is_datastar_request, null, null);
             const plain = try parse(buffer[0..plain_len]);
             try testing.expect(std.mem.indexOf(u8, plain.body, reference_label) == null);
             try testing.expectEqual(@as(?u128, null), reference_of(plain.body));
@@ -1316,9 +1436,9 @@ test "failure page: production is these bytes, the record nowhere in it" {
         "<span>Reference: 0123456789abcdeffedcba9876543210</span></div>\n\n";
     var buffer: [response_size_max]u8 = undefined;
     const reference: u128 = 0x0123456789abcdef_fedcba9876543210;
-    const len = write(&buffer, .failed, false, null, reference);
+    const len = write(&buffer, .failed, .outcome, false, null, reference);
     try testing.expectEqualStrings(navigation, buffer[0..len]);
-    const datastar_len = write(&buffer, .failed, true, null, reference);
+    const datastar_len = write(&buffer, .failed, .outcome, true, null, reference);
     try testing.expectEqualStrings(datastar, buffer[0..datastar_len]);
     try testing.expect(std.mem.indexOf(u8, datastar, "data-tiger-web-record") == null);
 }
@@ -1361,6 +1481,7 @@ test "failure page: in development, both forms show the record and the commands"
         const len = write_development(
             buffer,
             .failed,
+            .outcome,
             is_datastar_request,
             null,
             shown.reference,
@@ -1396,7 +1517,7 @@ test "failure page: in development, both forms show the record and the commands"
         }
         // The production page, the section taken out.
         const production_len =
-            write(buffer[len..], .failed, is_datastar_request, null, shown.reference);
+            write(buffer[len..], .failed, .outcome, is_datastar_request, null, shown.reference);
         const production = buffer[len..][0..production_len];
         const production_body = body_of(production);
         const section_start = std.mem.indexOf(u8, parsed.body, "<section ").?;
@@ -1425,8 +1546,15 @@ test "failure page: in development, an error text cannot leave its place" {
     development.shown_set(test_shown(hostile));
     for ([_]bool{ false, true }) |is_datastar_request| {
         const reference: u128 = 0x3f9a0c51d27e4b8890a1c6d2e5f70b13;
-        const len =
-            write_development(buffer, .failed, is_datastar_request, null, reference, &development);
+        const len = write_development(
+            buffer,
+            .failed,
+            .outcome,
+            is_datastar_request,
+            null,
+            reference,
+            &development,
+        );
         const body = body_of(buffer[0..len]);
         try testing.expect(std.mem.indexOf(u8, body, "<script") == null);
         try testing.expect(std.mem.indexOf(u8, body, "<p>owned") == null);
@@ -1453,6 +1581,7 @@ test "failure page: in development, a request with no slot is told it has no rec
         const len = write_development(
             &buffer,
             .nothing_applied,
+            .outcome,
             is_datastar_request,
             null,
             null,
@@ -1499,8 +1628,15 @@ test "failure page: in development, what is not recorded says so, and replay's r
         shown.call_duration = if (case.timed) .{ .ticks = 0, .tick_ms = 10 } else null;
         development.shown_set(shown);
         const reference = shown.reference;
-        const len =
-            write_development(&buffer, .nothing_applied, false, null, reference, &development);
+        const len = write_development(
+            &buffer,
+            .nothing_applied,
+            .outcome,
+            false,
+            null,
+            reference,
+            &development,
+        );
         const body = body_of(buffer[0..len]);
         try testing.expect(std.mem.indexOf(u8, body, case.says) != null);
         const commands = std.mem.indexOf(u8, body, "tiger-web replay") != null;
@@ -1512,8 +1648,15 @@ test "failure page: in development, what is not recorded says so, and replay's r
     shown = test_shown("");
     shown.applied_op = 412;
     development.shown_set(shown);
-    const len =
-        write_development(&buffer, .saved_not_shown, false, null, shown.reference, &development);
+    const len = write_development(
+        &buffer,
+        .saved_not_shown,
+        .outcome,
+        false,
+        null,
+        shown.reference,
+        &development,
+    );
     const applied = "applied    the writes, in log entry 412";
     try testing.expect(std.mem.indexOf(u8, buffer[0..len], applied) != null);
 }
@@ -1549,6 +1692,13 @@ test "failure page: the record's section: the worst case fits" {
     var words = Out{ .buffer = &section_buffer };
     section_write(&words, .saved_not_shown, &development.shown.?, development.db_path(), .page);
     try testing.expect(words.written().len <= section_words_max);
+    // The cause with words of its own (`items_undeliverable_help`).
+    least.cause = .items_undeliverable;
+    development.shown_set(least);
+    words = Out{ .buffer = &section_buffer };
+    section_write(&words, .failed, &development.shown.?, development.db_path(), .page);
+    try testing.expect(std.mem.indexOf(u8, words.written(), items_undeliverable_help) != null);
+    try testing.expect(words.written().len <= section_words_max);
 
     // Every value at its longest, each byte the one that grows most.
     const path = "'" ** db_path_max;
@@ -1571,6 +1721,7 @@ test "failure page: the record's section: the worst case fits" {
         const len = write_development(
             buffer,
             .saved_not_shown,
+            .outcome,
             is_datastar_request,
             cookie,
             most.reference,
@@ -1578,6 +1729,41 @@ test "failure page: the record's section: the worst case fits" {
         );
         try testing.expect(len <= development_response_size_max);
         try testing.expect(len <= http.send_buf_max);
+    }
+    // The cause with words of its own, on the page that says more.
+    most.cause = .items_undeliverable;
+    development.shown_set(most);
+    const len = write_development(
+        buffer,
+        .failed,
+        .needs_script,
+        false,
+        cookie,
+        most.reference,
+        &development,
+    );
+    try testing.expect(len <= development_response_size_max);
+    try testing.expect(len <= http.send_buf_max);
+}
+
+test "failure page: a navigation that needs its page's script: its words, the outcome failed" {
+    var buffer: [response_size_max]u8 = undefined;
+    for ([_]?u128{ null, 0xabc }) |reference| {
+        const len = write(&buffer, .failed, .needs_script, false, null, reference);
+        const parsed = try parse(buffer[0..len]);
+        const content_length = try std.fmt.parseInt(
+            usize,
+            header(parsed.head, "Content-Length").?,
+            10,
+        );
+        try testing.expectEqual(parsed.body.len, content_length);
+        // Its outcome, as tools read it, is the failure's.
+        try testing.expectEqual(@as(?Outcome, .failed), outcome_of(parsed.body));
+        try testing.expectEqual(reference, reference_of(parsed.body));
+        const heading = "<h1>This page needs its script</h1>";
+        try testing.expect(std.mem.indexOf(u8, parsed.body, heading) != null);
+        try testing.expect(std.mem.indexOf(u8, parsed.body, "Nothing was changed.") != null);
+        try testing.expect(std.mem.indexOf(u8, parsed.body, "Trying again") == null);
     }
 }
 
