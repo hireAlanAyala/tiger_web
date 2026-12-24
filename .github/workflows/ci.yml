@@ -87,6 +87,25 @@ jobs:
       - run: npm ci
       - run: ./zig/zig build ci -- test
 
+  # The same suite on 64-bit ARM Linux. Shared memory between the
+  # server and its sidecar processes depends on memory ordering that
+  # x86-64 hides and aarch64 does not, so the sim, unit, adapter and
+  # fuzz tests run on an aarch64 runner too (GitHub's standard arm64
+  # runners are free on public repositories). The shared-memory
+  # hand-off (the adapter design's PR A3) waits for this job to be
+  # green before it merges.
+  test-arm64:
+    needs: changes
+    if: needs.changes.outputs.site_only != 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh zig/download.sh
+      - uses: actions/setup-node@v5
+        with: { node-version: '22' }
+      - run: npm ci
+      - run: ./zig/zig build ci -- test
+
   clients:
     needs: changes
     if: needs.changes.outputs.site_only != 'true'
