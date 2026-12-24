@@ -78,11 +78,59 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const posix = std.posix;
 
+const stdx = @import("stdx");
+
 const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
 const ProcessRole = protocol.ProcessRole;
 
 const log = std.log.scoped(.supervisor);
+
+/// A process an OS started: its pid, and what the OS keeps to learn how
+/// it ended (`OS.Link`; nothing, `void`, in a test's table of processes).
+pub fn StartedType(comptime Link: type) type {
+    return struct { pid: posix.pid_t, link: Link };
+}
+
+/// How a started command ended, as the supervisor learns it at the reap
+/// (`OS.reap`): logged with its command when it exited before it paired
+/// (`Supervisor.exit_log`).
+pub const Exit = union(enum) {
+    /// It could not be executed: execvp's errno.
+    exec_failed: u32,
+    /// It exited, with this status.
+    exited: u8,
+    /// A signal ended it.
+    signalled: u8,
+    /// No word of it: its guard was killed with its group (the server's
+    /// kill, or another's) before the command ended.
+    unreported,
+
+    pub fn format(
+        exit: Exit,
+        comptime fmt: []const u8,
+        options: std.fmt.FormatOptions,
+        writer: anytype,
+    ) !void {
+        _ = fmt;
+        _ = options;
+        switch (exit) {
+            .exec_failed => |errno| {
+                const name = if (std.math.cast(u16, errno)) |value|
+                    std.enums.tagName(posix.E, @enumFromInt(value))
+                else
+                    null;
+                try writer.print("could not be executed: {s} (errno {d})", .{
+                    name orelse "unknown",
+                    errno,
+                });
+            },
+            .exited => |status| try writer.print("exited with status {d}", .{status}),
+            .signalled => |signal| try writer.print("was ended by signal {d}", .{signal}),
+            .unreported => try writer.writeAll("was killed with its group"),
+        }
+    }
+};
 
 /// The process calls a supervisor makes, made on the system. No state:
 /// a supervisor's calls name their process.
@@ -108,36 +156,73 @@ pub const OS = struct {
         assert(current.flags & posix.SA.NOCLDWAIT == 0);
     }
 
-    /// Start `argv` in `env` as a child of the server: the leader of a
-    /// process group of its own (so that a kill of the group takes its
-    /// whole tree: npx, node, tsx, the handlers), no input, the
-    /// server's output and error, none of its other descriptors, and,
-    /// on Linux, killed by the kernel when the server dies
-    /// (`PR_SET_PDEATHSIG`). Its pid.
+    /// The server's end of the link to the guard of a process it started
+    /// (`spawn`): a Unix socket, close-on-exec. The server never writes
+    /// on it. The guard reads its closing as the server's death, and
+    /// writes on it how the command ended (`Report`), which `reap` reads.
+    pub const Link = posix.fd_t;
+    pub const link_none: Link = -1;
+    pub const Started = StartedType(Link);
+
+    /// Start `argv` in `env` under a guard: the guard is the server's
+    /// child and the leader of a process group of its own, and the
+    /// command is the guard's child, in that group. A kill of the group
+    /// takes the whole tree (the guard, npx, node, tsx, the handlers).
+    /// The command has no input, the server's output and error, and
+    /// none of its other descriptors. The guard's pid, which is the
+    /// group's number, and the server's end of its link.
     ///
-    /// Why the kernel: the server has no shutdown procedure, it is
-    /// killed. A process that is connected exits when its control
-    /// socket closes, but one that has not connected yet (still loading
-    /// its handlers, or a command that never connects) has nothing to
-    /// notice the death by. It lived on, held the server's output open,
-    /// and, when it was the SDK's, connected later to whichever server
-    /// next listened on the socket's path. The signal reaches the
-    /// process started here; a tree under it goes when that process's
-    /// death takes it (a node process started directly, as the CLI
-    /// starts it, is the whole tree).
+    /// Why a guard: the server has no shutdown procedure, it is killed,
+    /// and nothing of it runs after a SIGKILL, so what it started must
+    /// see the death by itself. A process that has not connected yet
+    /// (still loading its handlers, or a command that never connects)
+    /// has no closed socket to see it by. It lived on, held the
+    /// server's output open, and, when it was the SDK's, connected
+    /// later to whichever server next listened on the socket's path.
+    /// The guard and the server share a socket pair, and only the
+    /// server holds the other end. The kernel closes that end at the
+    /// server's death, however it dies. The guard waits on its end and
+    /// on the command at once (a pidfd on Linux, kqueue on macOS):
+    /// - The server's end closed: the guard kills its group (SIGKILL),
+    ///   itself with it.
+    /// - The command exited: the guard writes how it ended on the link
+    ///   (`Report`) and kills its group the same way, so that what the
+    ///   command left in it goes too, even when the server dies before
+    ///   it reaps the guard. The server reads the report at the reap.
+    ///
+    /// `PR_SET_PDEATHSIG`, which this replaces, reached only the process
+    /// it was set in: what that process started (`sh -c 'sleep 3000' &`)
+    /// lived on after a SIGKILL of the server. It is not kept beside the
+    /// guard: it would add only that the command dies when the guard
+    /// alone is killed by someone else, and then the server's reap
+    /// kills the group (`Process.reap_try`). One mechanism.
+    ///
+    /// The limit: a descendant that leaves the group (`setsid`,
+    /// `setpgid`: a daemon) is reached by no kill of the group, the
+    /// guard's nor the server's. Accepted: it left its parent's lifetime
+    /// on purpose.
+    ///
+    /// Between the fork and the exec, in the guard and in the command,
+    /// only async-signal-safe libc calls are made: no allocation (all
+    /// is built before the fork), no logging, no lock, and every exit is
+    /// `_exit`, which runs no atexit handler and flushes nothing of the
+    /// server's (`posix.exit` is libc's `exit` in a binary that links
+    /// libc, as the server does for SQLite).
+    ///
+    /// A command that cannot be executed: its process writes execvp's
+    /// errno on the link before it exits with 127, and `reap` names it.
     ///
     /// Not `std.process.Child` (TB's LoggedProcess uses it): it has no
-    /// place for a call between the fork and the exec. Everything that
-    /// allocates is done before the fork; between it and the exec only
-    /// system calls are made. A command that cannot be executed is a
-    /// child that exits at once with 127: the supervisor sees an exit
-    /// and starts it again after its backoff, as for any other.
+    /// place for a call between the fork and the exec.
+    ///
+    /// The cost: the guard is a fork of the server that does not exec,
+    /// so it shares the server's memory copy-on-write while it lives.
     pub fn spawn(
         os: *OS,
         argv: []const []const u8,
         env: *const std.process.EnvMap,
         allocator: std.mem.Allocator,
-    ) !posix.pid_t {
+    ) !Started {
         _ = os;
         assert(argv.len > 0);
         var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -148,47 +233,261 @@ pub const OS = struct {
         for (argv, argv_z) |argument, *argument_z| argument_z.* = try arena.dupeZ(u8, argument);
         const env_z = try std.process.createNullDelimitedEnvMap(arena, env);
 
-        const server = std.c.getpid();
-        const child = try posix.fork();
-        if (child == 0) {
-            if (builtin.os.tag == .linux) {
-                _ = posix.prctl(.SET_PDEATHSIG, .{posix.SIG.KILL}) catch posix.exit(127);
-                // The server died between the fork and the call above:
-                // no signal comes for a death that is past.
-                if (std.c.getppid() != server) posix.exit(127);
-            }
-            posix.setpgid(0, 0) catch posix.exit(127);
-            // Nothing of the server's but its output: every descriptor
-            // from 3 up is closed here, whatever opened it and with
-            // whatever flags (the listening sockets, the database, the
-            // log, the ring), so that none is inherited by a flag
-            // forgotten at an open. Close-on-exec on each open is the
-            // second lock, and the only one where there is no
-            // `close_range`.
-            if (builtin.os.tag == .linux) {
-                const linux = std.os.linux;
-                // `close_range(first, last, flags)`: no wrapper in this
-                // compiler's library. Linux 5.9; an older kernel
-                // refuses the call, and the process is not started
-                // without it.
-                const closed = linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0);
-                if (linux.E.init(closed) != .SUCCESS) posix.exit(127);
-            }
-            const input = posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch
-                posix.exit(127);
-            posix.dup2(input, posix.STDIN_FILENO) catch posix.exit(127);
-            if (input != posix.STDIN_FILENO) posix.close(input);
-            posix.execvpeZ(argv_z[0].?, argv_z.ptr, env_z.ptr) catch {};
-            posix.exit(127);
-        }
-        assert(child > 0);
+        var link_pair: [2]posix.fd_t = undefined;
+        try link_pair_open(&link_pair);
+        errdefer for (link_pair) |fd| posix.close(fd);
+
+        const guard = try posix.fork();
+        if (guard == 0) guard_run(argv_z, env_z, link_pair[1], link_pair[0]);
+        assert(guard > 0);
+        posix.close(link_pair[1]);
         // In the parent too, so that the group is there before anything
-        // here signals it; the child's own call may not have run yet.
-        // Refused once the child has executed its command: it is in its
-        // group by then, by its own call.
-        posix.setpgid(child, child) catch {};
-        return child;
+        // here signals it; the guard's own call may not have run yet.
+        // Refused only when the guard has exited already.
+        posix.setpgid(guard, guard) catch {};
+        return .{ .pid = guard, .link = link_pair[0] };
     }
+
+    /// A socket pair, both ends close-on-exec (set apart from the
+    /// socket call: macOS has no `SOCK_CLOEXEC`; the server forks from
+    /// its one thread, so no exec runs between the two).
+    fn link_pair_open(pair: *[2]posix.fd_t) !void {
+        const result = std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, pair);
+        switch (posix.errno(result)) {
+            .SUCCESS => {},
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            else => |errno| return stdx.unexpected_errno("socketpair", errno),
+        }
+        assert(pair[0] >= 0);
+        assert(pair[1] >= 0);
+        assert(pair[0] != pair[1]);
+        errdefer for (pair) |fd| posix.close(fd);
+        for (pair) |fd| _ = try posix.fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC);
+    }
+
+    /// What a guard, or its command's process when its exec failed,
+    /// writes on the link: 8 bytes, one write, which a stream socket
+    /// delivers whole.
+    pub const Report = extern struct {
+        kind: u32,
+        value: u32,
+
+        pub const Kind = enum(u32) {
+            /// `value`: execvp's errno. Written by the command's process;
+            /// the guard's report of its exit (127) follows it.
+            exec_failed = 1,
+            /// `value`: the exit status.
+            exited = 2,
+            /// `value`: the signal that ended it.
+            signalled = 3,
+        };
+
+        comptime {
+            assert(@sizeOf(Report) == 8);
+            assert(stdx.no_padding(Report));
+        }
+    };
+
+    /// The most reports one link carries: the command's failed exec,
+    /// then the guard's word of that process's exit. Nothing else
+    /// writes on it: the command after its exec does not hold it.
+    const reports_max = 2;
+
+    /// The descriptor the guard, and the command until its exec, hold
+    /// their end of the link at: the first after input, output and
+    /// error, so that everything above it is closed with one call.
+    const guard_link_fd: posix.fd_t = 3;
+
+    /// The guard, in the server's child. Never returns.
+    fn guard_run(
+        argv_z: [:null]const ?[*:0]const u8,
+        env_z: [:null]const ?[*:0]const u8,
+        link: posix.fd_t,
+        link_server: posix.fd_t,
+    ) noreturn {
+        // Its own group, which it leads: the command and all it starts
+        // are in it.
+        if (std.c.setpgid(0, 0) != 0) child_exit();
+        if (link != guard_link_fd) {
+            if (std.c.dup2(link, guard_link_fd) < 0) child_exit();
+            _ = std.c.close(link);
+        }
+        // A copy made by dup2 is not close-on-exec: the command's exec
+        // must close it.
+        if (std.c.fcntl(guard_link_fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC)) < 0) {
+            child_exit();
+        }
+        // The server's end, which only the server may hold: when it is
+        // below the link's number no range below closes it.
+        if (link_server != guard_link_fd) _ = std.c.close(link_server);
+        // Nothing of the server's but its output: every descriptor above
+        // the link is closed here, whatever opened it and with whatever
+        // flags (the listening sockets, the database, the log, the ring,
+        // the links of the other guards), so that none is inherited by a
+        // flag forgotten at an open. Close-on-exec on each open is the
+        // second lock, and the only one where there is no `close_range`:
+        // on macOS a guard holds the server's ends of the guards started
+        // before it, so at the server's death the guards end newest
+        // first, each as the last one started before it ends.
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            // `close_range(first, last, flags)`: no wrapper in this
+            // compiler's library. Linux 5.9; an older kernel refuses the
+            // call, and the process is not started without it.
+            const closed = linux.syscall3(.close_range, guard_link_fd + 1, std.math.maxInt(u32), 0);
+            if (linux.E.init(closed) != .SUCCESS) child_exit();
+        }
+        const input = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+        if (input < 0) child_exit();
+        if (input != posix.STDIN_FILENO) {
+            if (std.c.dup2(input, posix.STDIN_FILENO) < 0) child_exit();
+            _ = std.c.close(input);
+        }
+        const command = std.c.fork();
+        if (command < 0) child_exit();
+        if (command == 0) command_exec(argv_z, env_z);
+        // A report written to a server that is gone is an error here,
+        // not a death by SIGPIPE that would leave the group alive. After
+        // the fork: the command keeps the server's disposition.
+        const ignore = posix.Sigaction{
+            .handler = .{ .handler = posix.SIG.IGN },
+            .mask = posix.empty_sigset,
+            .flags = 0,
+        };
+        if (std.c.sigaction(posix.SIG.PIPE, &ignore, null) != 0) group_kill();
+        switch (builtin.os.tag) {
+            .linux => guard_wait_linux(command),
+            .macos, .ios, .tvos, .watchos, .visionos => guard_wait_kqueue(command),
+            else => comptime unreachable,
+        }
+        // The command exited.
+        var status: c_int = 0;
+        while (std.c.waitpid(command, &status, 0) < 0) {
+            if (posix.errno(@as(c_int, -1)) != .INTR) group_kill();
+        }
+        const status_bits: u32 = @bitCast(status);
+        const report: Report = if (posix.W.IFEXITED(status_bits))
+            .{ .kind = @intFromEnum(Report.Kind.exited), .value = posix.W.EXITSTATUS(status_bits) }
+        else
+            .{ .kind = @intFromEnum(Report.Kind.signalled), .value = posix.W.TERMSIG(status_bits) };
+        _ = std.c.write(guard_link_fd, std.mem.asBytes(&report), @sizeOf(Report));
+        group_kill();
+    }
+
+    /// The command, in the guard's child: executed, or its errno told
+    /// on the link. Never returns.
+    fn command_exec(
+        argv_z: [:null]const ?[*:0]const u8,
+        env_z: [:null]const ?[*:0]const u8,
+    ) noreturn {
+        // execvp gives the new image `environ`, and searches the `PATH`
+        // there (the server's own, `env` is built from it). Not Zig's
+        // `execvpeZ`: it returns an error set, and the errno is lost.
+        std.c.environ = @constCast(@ptrCast(env_z.ptr));
+        _ = execvp(argv_z[0].?, argv_z.ptr);
+        const report: Report = .{
+            .kind = @intFromEnum(Report.Kind.exec_failed),
+            .value = @intFromEnum(posix.errno(@as(c_int, -1))),
+        };
+        _ = std.c.write(guard_link_fd, std.mem.asBytes(&report), @sizeOf(Report));
+        child_exit();
+    }
+
+    /// Wait for the command's exit, or the server's end closing (the
+    /// server never writes on it: whatever the poll says of it is its
+    /// end gone), on Linux: a pidfd of the command (Linux 5.3; the
+    /// `close_range` above needs 5.9 already).
+    fn guard_wait_linux(command: posix.pid_t) void {
+        const linux = std.os.linux;
+        const pidfd = linux.pidfd_open(command, 0);
+        if (linux.E.init(pidfd) != .SUCCESS) group_kill();
+        var fds = [2]posix.pollfd{
+            .{ .fd = guard_link_fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = @intCast(pidfd), .events = posix.POLL.IN, .revents = 0 },
+        };
+        // Ends by a return or the guard's death; only a signal's
+        // interruption goes round.
+        while (true) {
+            if (std.c.poll(&fds, fds.len, -1) < 0) {
+                if (posix.errno(@as(c_int, -1)) == .INTR) continue;
+                group_kill();
+            }
+            if (fds[0].revents != 0) group_kill();
+            if (fds[1].revents != 0) return;
+        }
+    }
+
+    /// `guard_wait_linux`, on macOS: kqueue, a read filter on the link
+    /// and a process filter on the command. Not tested on macOS: it is
+    /// compiled for it (`zig build -Dtarget=aarch64-macos`).
+    fn guard_wait_kqueue(command: posix.pid_t) void {
+        const queue = std.c.kqueue();
+        if (queue < 0) group_kill();
+        const flags = std.c.EV.ADD | std.c.EV.RECEIPT;
+        const changes = [2]std.c.Kevent{
+            .{
+                .ident = guard_link_fd,
+                .filter = std.c.EVFILT.READ,
+                .flags = flags,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            },
+            .{
+                .ident = @intCast(command),
+                .filter = std.c.EVFILT.PROC,
+                .flags = flags,
+                .fflags = std.c.NOTE.EXIT,
+                .data = 0,
+                .udata = 0,
+            },
+        };
+        var events: [2]std.c.Kevent = undefined;
+        // With `EV_RECEIPT` each change is answered with its error, 0
+        // when it was added; a command that exited before its filter was
+        // added is `ESRCH`.
+        if (std.c.kevent(queue, &changes, changes.len, &events, events.len, null) != 2) {
+            group_kill();
+        }
+        for (events) |event| {
+            if (event.data == 0) continue;
+            if (event.ident == changes[1].ident and event.data == @intFromEnum(posix.E.SRCH)) {
+                return;
+            }
+            group_kill();
+        }
+        while (true) {
+            const count = std.c.kevent(queue, &changes, 0, &events, events.len, null);
+            if (count < 0) {
+                if (posix.errno(@as(c_int, -1)) == .INTR) continue;
+                group_kill();
+            }
+            for (events[0..@intCast(count)]) |event| {
+                if (event.ident == changes[1].ident) return;
+                group_kill();
+            }
+        }
+    }
+
+    /// SIGKILL to the guard's own group: the command, all it left in
+    /// the group, and the guard. Never returns.
+    fn group_kill() noreturn {
+        _ = std.c.kill(0, posix.SIG.KILL);
+        // Never refused for the caller's own group.
+        child_exit();
+    }
+
+    /// The exit of a forked child that did not exec: `_exit`, never
+    /// libc's `exit` (atexit handlers and stdio buffers are the
+    /// server's).
+    fn child_exit() noreturn {
+        std.c._exit(127);
+    }
+
+    /// execvp(3), which the standard library does not declare.
+    extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
     /// Whether the child `pid` has exited, without reaping it
     /// (waitid(2), `WEXITED | WNOHANG | WNOWAIT`): until it is reaped,
@@ -220,13 +519,41 @@ pub const OS = struct {
         return true;
     }
 
-    /// Reap the child `pid`, which has exited (`exit_peek`) or been
-    /// killed: waitpid(2), which returns when it has exited.
-    pub fn reap(os: *OS, pid: posix.pid_t) void {
+    /// Reap the guard `pid`, which has exited (`exit_peek`) or been
+    /// killed: waitpid(2), which returns when it has exited. Then how
+    /// its command ended, from the reports on its link, which is
+    /// closed. Every writer on the link is gone by then: the guard is
+    /// reaped and its group killed (`Process.reap_try`,
+    /// `Process.shutdown`), so what is on it is all there will be.
+    pub fn reap(os: *OS, pid: posix.pid_t, link: Link) Exit {
         _ = os;
         assert(pid > 0);
+        assert(link >= 0);
         const result = posix.waitpid(pid, 0);
         assert(result.pid == pid);
+        defer posix.close(link);
+
+        var reports: [reports_max]Report = undefined;
+        const size = posix.recv(link, std.mem.sliceAsBytes(&reports), message_dont_wait) catch
+            |err| switch (err) {
+            error.WouldBlock => 0,
+            else => std.debug.panic("supervisor: the link of {d}: {}", .{ pid, err }),
+        };
+        assert(size % @sizeOf(Report) == 0);
+        const count = @divExact(size, @sizeOf(Report));
+        if (count == 0) return .unreported;
+        const first = std.meta.intToEnum(Report.Kind, reports[0].kind) catch unreachable;
+        if (count == 2) {
+            // The guard's word of the failed exec's exit.
+            assert(first == .exec_failed);
+            assert(reports[1].kind == @intFromEnum(Report.Kind.exited));
+            assert(reports[1].value == 127);
+        }
+        return switch (first) {
+            .exec_failed => .{ .exec_failed = reports[0].value },
+            .exited => .{ .exited = @intCast(reports[0].value) },
+            .signalled => .{ .signalled = @intCast(reports[0].value) },
+        };
     }
 
     /// kill(2) to the process group `group`, whose leader is a child of
@@ -270,6 +597,14 @@ pub const OS = struct {
     const wait_no_wait: c_int = switch (builtin.target.os.tag) {
         .linux => posix.W.NOWAIT,
         .macos, .ios, .tvos, .watchos, .visionos => 0x0000_0020,
+        else => unreachable,
+    };
+
+    /// `MSG_DONTWAIT`, which the standard library does not declare for
+    /// macOS: `<sys/socket.h>`.
+    const message_dont_wait: u32 = switch (builtin.target.os.tag) {
+        .linux => posix.MSG.DONTWAIT,
+        .macos, .ios, .tvos, .watchos, .visionos => 0x0000_0080,
         else => unreachable,
     };
 
@@ -356,8 +691,8 @@ pub fn SupervisorType(comptime OSType: type) type {
         /// one started in its place has its role, and an id of its own.
         pub fn tick(self: *Supervisor, tick_count: u64) void {
             for (self.processes) |*p| {
-                const child_exited = if (p.state == .running) p.reap_try(self.os) else false;
-                switch (p.step(tick_count, child_exited)) {
+                const exit = if (p.state == .running) p.reap_try(self.os) else null;
+                switch (p.step(tick_count, exit != null)) {
                     .none => {},
                     .do_spawn => self.process_spawn(p) catch |err| {
                         log.warn("sidecar spawn failed: {}, retrying", .{err});
@@ -365,9 +700,60 @@ pub fn SupervisorType(comptime OSType: type) type {
                         p.restart_at = tick_count + p.backoff_ticks();
                     },
                 }
+                if (exit) |how| self.exit_log(p, how, tick_count);
             }
             self.invariants();
         }
+
+        /// Say how a process reaped this tick ended. A start that failed
+        /// (it exited before it paired, and no one killed it) is named
+        /// with its command and how it ended, its exec's errno when it
+        /// could not be executed: what an operator must fix.
+        fn exit_log(
+            self: *const Supervisor,
+            process: *const Process,
+            exit: Exit,
+            tick_count: u64,
+        ) void {
+            assert(process.state == .exited);
+            assert(process.restart_at >= tick_count);
+            const wait_ms = (process.restart_at - tick_count) * constants.tick_ms;
+            if (process.paired or process.kill_sent) {
+                log.info("sidecar (role={s}) {}: started again in {d} ms", .{
+                    @tagName(process.role),
+                    exit,
+                    wait_ms,
+                });
+            } else {
+                log.warn("sidecar (role={s}) exited before it paired with the server: " ++
+                    "its command '{}' {}: started again in {d} ms", .{
+                    @tagName(process.role),
+                    Command{ .argv = self.argv },
+                    exit,
+                    wait_ms,
+                });
+            }
+        }
+
+        /// A command as one line: its arguments, a space between each.
+        const Command = struct {
+            argv: []const []const u8,
+
+            pub fn format(
+                command: Command,
+                comptime fmt: []const u8,
+                options: std.fmt.FormatOptions,
+                writer: anytype,
+            ) !void {
+                _ = fmt;
+                _ = options;
+                assert(command.argv.len > 0);
+                for (command.argv, 0..) |argument, index| {
+                    if (index > 0) try writer.writeByte(' ');
+                    try writer.writeAll(argument);
+                }
+            }
+        };
 
         /// The environment of a process's role. Pure: testable without
         /// processes.
@@ -462,10 +848,11 @@ pub fn SupervisorType(comptime OSType: type) type {
             const id = self.process_id_draw();
             const env = self.env_of(process);
             try env_process_put(env, id);
-            // New process group — kill(-pgid) kills the entire tree
-            // (npx → node → tsx → handler). Prevents orphaned processes.
-            const pid = try self.os.spawn(self.argv, env, self.allocator);
-            process.spawned(pid, id);
+            // Under a guard, in a process group of its own: kill(-pgid)
+            // kills the entire tree (npx → node → tsx → handler), and the
+            // guard kills it when the server dies (`OS.spawn`).
+            const started = try self.os.spawn(self.argv, env, self.allocator);
+            process.spawned(started.pid, started.link, id);
         }
 
         /// An id for the next process: not 0, which is no process, and
@@ -492,7 +879,8 @@ pub fn SupervisorType(comptime OSType: type) type {
 
         /// Per-process state. One sidecar child process.
         pub const Process = struct {
-            /// The pid of the child last started, until it is reaped:
+            /// The pid of the child last started (in a server, the guard
+            /// of its command: `OS.spawn`), until it is reaped:
             /// while it is not, neither its pid nor the number of the
             /// group it leads can be another process's. Null before the
             /// first and once reaped.
@@ -503,6 +891,10 @@ pub fn SupervisorType(comptime OSType: type) type {
             /// after its reap, until the next start: a kill asked by it
             /// then finds the process reaped, and signals nothing.
             id: u64,
+            /// What the OS keeps to learn how the child last started
+            /// ended (`OS.Link`), read and given back at its reap; none
+            /// while `child` is null.
+            link: OSType.Link,
             state: State,
             /// What the process is started for, every time: a process that
             /// exits is started again in the same role, so the counts of each
@@ -547,6 +939,7 @@ pub fn SupervisorType(comptime OSType: type) type {
                 return .{
                     .child = null,
                     .id = 0,
+                    .link = OSType.link_none,
                     .state = .idle,
                     .role = role,
                     .group = 0,
@@ -574,7 +967,7 @@ pub fn SupervisorType(comptime OSType: type) type {
             }
 
             /// The child `pid`, started with id `id` in its own group.
-            fn spawned(self: *Process, pid: posix.pid_t, id: u64) void {
+            fn spawned(self: *Process, pid: posix.pid_t, link: OSType.Link, id: u64) void {
                 assert(self.state == .idle or self.state == .exited);
                 assert(self.child == null);
                 assert(pid > 0);
@@ -587,6 +980,7 @@ pub fn SupervisorType(comptime OSType: type) type {
                 });
                 self.child = pid;
                 self.group = pid;
+                self.link = link;
                 self.id = id;
                 self.state = .running;
                 self.paired = false;
@@ -608,20 +1002,13 @@ pub fn SupervisorType(comptime OSType: type) type {
                 switch (self.state) {
                     .running => {
                         if (child_exited) {
-                            log.info("sidecar exited (role={s}), will restart after backoff", .{
-                                @tagName(self.role),
-                            });
                             self.state = .exited;
                             self.restart_at = tick_count + self.backoff_ticks();
                             // Never paired, and not killed: it did not
-                            // start, and the next waits longer.
+                            // start, and the next waits longer. Logged
+                            // by `Supervisor.exit_log`, which knows how.
                             if (!self.paired and !self.kill_sent) {
                                 self.restart_count +|= 1;
-                                log.warn("sidecar (role={s}) exited before it paired with the " ++
-                                    "server: started again in {d} ms", .{
-                                    @tagName(self.role),
-                                    (self.restart_at - tick_count) * constants.tick_ms,
-                                });
                             }
                             return .none;
                         }
@@ -704,7 +1091,8 @@ pub fn SupervisorType(comptime OSType: type) type {
                 log.info("shutting down sidecar pid={d}", .{pid});
                 assert(pid == self.group);
                 _ = self.group_signal(os);
-                os.reap(pid);
+                _ = os.reap(pid, self.link);
+                self.link = OSType.link_none;
                 self.child = null;
                 self.group = 0;
                 self.state = .stopped;
@@ -719,17 +1107,18 @@ pub fn SupervisorType(comptime OSType: type) type {
             /// zombie holds that number, then reaped. What it started and
             /// left in its group (a member that outlives its leader) is
             /// killed with it, so that no group runs on once no one can
-            /// signal it with certainty. Whether it had exited.
-            fn reap_try(self: *Process, os: *OSType) bool {
+            /// signal it with certainty. How it ended, null while it runs.
+            fn reap_try(self: *Process, os: *OSType) ?Exit {
                 assert(self.state == .running);
                 const pid = self.child.?;
                 assert(self.group == pid);
-                if (!os.exit_peek(pid)) return false;
+                if (!os.exit_peek(pid)) return null;
                 _ = self.group_signal(os);
-                os.reap(pid);
+                const exit = os.reap(pid, self.link);
+                self.link = OSType.link_none;
                 self.child = null;
                 self.group = 0;
-                return true;
+                return exit;
             }
 
             /// SIGKILL to this process's group, whose leader is not
@@ -1082,6 +1471,10 @@ const OSTest = struct {
 
     const Signal = struct { group: posix.pid_t, signal: u8 };
 
+    /// Nothing to learn an exit by: a test says how each ended.
+    const Link = void;
+    const link_none: Link = {};
+
     fn children_wait_ensure(os: *OSTest) void {
         os.children_wait_ensured = true;
     }
@@ -1091,7 +1484,7 @@ const OSTest = struct {
         argv: []const []const u8,
         env: *const std.process.EnvMap,
         allocator: std.mem.Allocator,
-    ) !posix.pid_t {
+    ) !StartedType(Link) {
         assert(argv.len > 0);
         assert(os.children_wait_ensured);
         _ = allocator;
@@ -1099,7 +1492,7 @@ const OSTest = struct {
         const pid = os.pid_next;
         os.pid_next += 1;
         os.add(pid, pid, id);
-        return pid;
+        return .{ .pid = pid, .link = {} };
     }
 
     /// A process outside the supervisor's children: a descendant of one
@@ -1133,10 +1526,12 @@ const OSTest = struct {
         return os.child(pid).exited;
     }
 
-    fn reap(os: *OSTest, pid: posix.pid_t) void {
+    fn reap(os: *OSTest, pid: posix.pid_t, link: Link) Exit {
+        _ = link;
         const process = os.child(pid);
         assert(process.exited);
         process.reaped = true;
+        return .unreported;
     }
 
     fn signal_group(os: *OSTest, group: posix.pid_t, signal: u8) posix.KillError!void {
@@ -1468,7 +1863,8 @@ test "OS: a child's exit looked at without reaping it, then reaped; its group ki
     var env = try std.process.getEnvMap(std.testing.allocator);
     defer env.deinit();
 
-    const pid = try os.spawn(&.{ "sh", "-c", "exit 0" }, &env, std.testing.allocator);
+    const started = try os.spawn(&.{ "sh", "-c", "exit 0" }, &env, std.testing.allocator);
+    const pid = started.pid;
     for (0..1_000) |_| {
         if (os.exit_peek(pid)) break;
         std.Thread.sleep(std.time.ns_per_ms);
@@ -1480,5 +1876,85 @@ test "OS: a child's exit looked at without reaping it, then reaped; its group ki
     os.signal_group(pid, posix.SIG.KILL) catch |err| {
         try std.testing.expectEqual(error.ProcessNotFound, err);
     };
-    os.reap(pid);
+    try std.testing.expectEqual(Exit{ .exited = 0 }, os.reap(pid, started.link));
+}
+
+test "OS: how a command ended, as its guard says it: an exec's errno, a status, a signal" {
+    // The guard is the child the supervisor reaps; the command is its
+    // child. Each command here ends by itself, and the guard's report
+    // says how; a command that cannot be executed says execvp's errno.
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var os: OS = .{};
+    os.children_wait_ensure();
+    var env = try std.process.getEnvMap(std.testing.allocator);
+    defer env.deinit();
+
+    const cases = [_]struct { argv: []const []const u8, exit: Exit }{
+        .{ .argv = &.{"/nonexistent/tiger-web-command"}, .exit = .{
+            .exec_failed = @intFromEnum(posix.E.NOENT),
+        } },
+        .{ .argv = &.{"tiger-web-no-such-command-on-the-path"}, .exit = .{
+            .exec_failed = @intFromEnum(posix.E.NOENT),
+        } },
+        // A directory: execvp finds it and the kernel refuses it.
+        .{ .argv = &.{"/"}, .exit = .{ .exec_failed = @intFromEnum(posix.E.ACCES) } },
+        .{ .argv = &.{ "sh", "-c", "exit 3" }, .exit = .{ .exited = 3 } },
+        .{ .argv = &.{ "sh", "-c", "kill -TERM $$" }, .exit = .{ .signalled = posix.SIG.TERM } },
+    };
+    for (cases) |case| {
+        const started = try os.spawn(case.argv, &env, std.testing.allocator);
+        for (0..5_000) |_| {
+            if (os.exit_peek(started.pid)) break;
+            std.Thread.sleep(std.time.ns_per_ms);
+        } else return error.TestUnexpectedResult;
+        os.signal_group(started.pid, posix.SIG.KILL) catch {};
+        try std.testing.expectEqual(case.exit, os.reap(started.pid, started.link));
+    }
+    var text_buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "could not be executed: NOENT (errno 2)",
+        try std.fmt.bufPrint(&text_buffer, "{}", .{Exit{ .exec_failed = 2 }}),
+    );
+}
+
+test "OS: what the command started dies with the guard's group when the server's end closes" {
+    // The server's death, as the guard sees it: its end of the link
+    // closed. Here the test is the server and closes it. The guard
+    // kills its group: the command, and what the command started in
+    // the background, which no parent's death signal reached.
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var os: OS = .{};
+    os.children_wait_ensure();
+    var env = try std.process.getEnvMap(std.testing.allocator);
+    defer env.deinit();
+
+    const started = try os.spawn(
+        &.{ "sh", "-c", "sleep 600 & exec sleep 600" },
+        &env,
+        std.testing.allocator,
+    );
+    // The guard is there until the link closes.
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expect(!os.exit_peek(started.pid));
+    posix.close(started.link);
+    for (0..5_000) |_| {
+        if (os.exit_peek(started.pid)) break;
+        std.Thread.sleep(std.time.ns_per_ms);
+    } else return error.TestUnexpectedResult;
+    const result = posix.waitpid(started.pid, 0);
+    try std.testing.expectEqual(started.pid, result.pid);
+    try std.testing.expect(posix.W.IFSIGNALED(result.status));
+    try std.testing.expectEqual(posix.SIG.KILL, posix.W.TERMSIG(result.status));
+    // The guard reaped, its group empties as init reaps what was killed
+    // in it (a signal 0 reaches a zombie too): both `sleep`s are gone.
+    // Its number is free from here, so a match after this is a member,
+    // or a stranger's group of that number within the second: neither
+    // is expected.
+    for (0..1_000) |_| {
+        posix.kill(-started.pid, 0) catch |err| switch (err) {
+            error.ProcessNotFound => break,
+            else => return err,
+        };
+        std.Thread.sleep(std.time.ns_per_ms);
+    } else return error.TestUnexpectedResult;
 }

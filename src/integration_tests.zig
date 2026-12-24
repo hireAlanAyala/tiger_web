@@ -210,6 +210,260 @@ test "start: a process the server starts has none of its descriptors, and dies w
     }
 }
 
+/// A server started with a command for its sidecar, `start ... -- <argv>`,
+/// its port and log in files beside `base` (the log read while it runs),
+/// and its own sidecar socket there. What the started processes do, they
+/// write in files the test reads.
+const ServerCommanded = struct {
+    child: std.process.Child,
+    port: u16,
+    log_path: []const u8,
+
+    fn start(shell: *Shell, base: []const u8, command: []const u8) !ServerCommanded {
+        const arena = shell.arena.allocator();
+        // `$2` is the command, split by the shell into words.
+        var child = std.process.Child.init(&.{
+            "sh",
+            "-c",
+            "exec \"$0\" start --port=0 --db=\"$1.db\" --sidecar=\"$1.sock\" -- $2 " ++
+                ">\"$1.port\" 2>\"$1.log\"",
+            tiger_web,
+            base,
+            command,
+        }, arena);
+        child.stdin_behavior = .Ignore;
+        try child.spawn();
+        errdefer {
+            _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+            _ = child.wait() catch {};
+        }
+
+        const port_path = try shell.fmt("{s}.port", .{base});
+        const port = for (0..500) |_| {
+            const text = std.fs.cwd().readFileAlloc(arena, port_path, 16) catch "";
+            if (std.mem.indexOfScalar(u8, text, '\n')) |line_end| {
+                break try std.fmt.parseInt(u16, text[0..line_end], 10);
+            }
+            std.time.sleep(10 * std.time.ns_per_ms);
+        } else return error.ServerNeverListened;
+        return .{
+            .child = child,
+            .port = port,
+            .log_path = try shell.fmt("{s}.log", .{base}),
+        };
+    }
+
+    /// SIGKILL: the server has no shutdown, and nothing of it runs after.
+    fn kill(server: *ServerCommanded) void {
+        _ = std.posix.kill(server.child.id, std.posix.SIG.KILL) catch {};
+        _ = server.child.wait() catch {};
+        paths.shared_memory_remove(server.port);
+    }
+
+    /// Wait until the log holds `text`; its count then.
+    fn log_wait(server: *const ServerCommanded, arena: std.mem.Allocator, text: []const u8) !u32 {
+        for (0..1_000) |_| {
+            const count = try log_count(arena, server.log_path, text);
+            if (count > 0) return count;
+            std.time.sleep(10 * std.time.ns_per_ms);
+        }
+        const log = std.fs.cwd().readFileAlloc(arena, server.log_path, 1 << 20) catch "";
+        std.debug.print("the log never said '{s}':\n{s}\n", .{ text, log });
+        return error.TheLogNeverSaidSo;
+    }
+};
+
+/// The files of a `ServerCommanded` at `base`, removed.
+fn server_commanded_files_remove(shell: *Shell, base: []const u8) void {
+    for ([_][]const u8{
+        ".db", ".db-wal", ".db-shm", ".db.wal", ".db.failures", ".port", ".log", ".sock",
+        ".sh", ".pids", ".pids.part",
+    }) |end| {
+        const path = shell.fmt("{s}{s}", .{ base, end }) catch continue;
+        std.fs.cwd().deleteFile(path) catch {};
+    }
+}
+
+/// A started command that leaves a process of its own in its group,
+/// in the background, as `npx` leaves `node`, and stays. Each start
+/// adds a line to `<base>.pids`: the command's pid, then the one it
+/// left. Written whole, then renamed: the test never reads half.
+fn script_write(shell: *Shell, base: []const u8) !void {
+    try std.fs.cwd().writeFile(.{
+        .sub_path = try shell.fmt("{s}.sh", .{base}),
+        .data = try shell.fmt(
+            \\sleep 600 &
+            \\{{ cat {s}.pids 2>/dev/null; echo "$$ $!"; }} > {s}.pids.part
+            \\mv {s}.pids.part {s}.pids
+            \\exec sleep 600
+            \\
+        , .{ base, base, base, base }),
+    });
+}
+
+/// The pids each start of the script wrote, once `count` starts have.
+fn script_pids(
+    shell: *Shell,
+    base: []const u8,
+    count: u32,
+) ![]const [2]std.posix.pid_t {
+    const arena = shell.arena.allocator();
+    const path = try shell.fmt("{s}.pids", .{base});
+    for (0..1_000) |_| {
+        const text = std.fs.cwd().readFileAlloc(arena, path, 4096) catch "";
+        if (std.mem.count(u8, text, "\n") >= count) {
+            var pids = std.ArrayList([2]std.posix.pid_t).init(arena);
+            var lines = std.mem.tokenizeScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const command, const left = stdx.cut(line, " ") orelse
+                    return error.TestUnexpectedResult;
+                try pids.append(.{
+                    try std.fmt.parseInt(std.posix.pid_t, command, 10),
+                    try std.fmt.parseInt(std.posix.pid_t, left, 10),
+                });
+            }
+            return pids.items;
+        }
+        std.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.TheCommandNeverStarted;
+}
+
+/// Wait until `pid` is gone: no process has it (a zombie still has it,
+/// until whoever is its parent reaps it). Whether it went in time.
+fn process_gone_wait(pid: std.posix.pid_t) !bool {
+    for (0..500) |_| {
+        std.posix.kill(pid, 0) catch |err| switch (err) {
+            error.ProcessNotFound => return true,
+            else => return err,
+        };
+        std.time.sleep(10 * std.time.ns_per_ms);
+    }
+    return false;
+}
+
+/// The children of `parent` (its own threads' children: it has one
+/// thread), and how many of them are zombies.
+fn children_count(arena: std.mem.Allocator, parent: std.posix.pid_t) !struct {
+    running: u32,
+    zombies: u32,
+} {
+    var running: u32 = 0;
+    var zombies: u32 = 0;
+    const path = try std.fmt.allocPrint(arena, "/proc/{d}/task/{d}/children", .{ parent, parent });
+    const text = try std.fs.cwd().readFileAlloc(arena, path, 4096);
+    var pids = std.mem.tokenizeScalar(u8, text, ' ');
+    while (pids.next()) |pid| {
+        const stat_path = try std.fmt.allocPrint(arena, "/proc/{s}/stat", .{pid});
+        const stat = std.fs.cwd().readFileAlloc(arena, stat_path, 4096) catch continue;
+        // `pid (comm) state ...`: the state follows the last parenthesis.
+        const state_at = std.mem.lastIndexOfScalar(u8, stat, ')').? + 2;
+        if (stat[state_at] == 'Z') zombies += 1 else running += 1;
+    }
+    return .{ .running = running, .zombies = zombies };
+}
+
+test "start: what a started process starts dies with the server, however the server dies" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    // The command leaves a process in its group and stays. The server is
+    // killed with SIGKILL, so nothing of it runs: the guard it started
+    // the command under sees its end of their link close, and kills the
+    // group. A death signal set in the server's child reached that
+    // child only: the process left in the background lived on.
+    var base_buffer: [paths.path_max]u8 = undefined;
+    const base = paths.temporary(&base_buffer, "int_guard_death", "");
+    defer server_commanded_files_remove(shell, base);
+
+    try script_write(shell, base);
+
+    var server = try ServerCommanded.start(
+        shell,
+        base,
+        try shell.fmt("sh {s}.sh", .{base}),
+    );
+    var killed = false;
+    defer if (!killed) server.kill();
+
+    const pids = (try script_pids(shell, base, 1))[0];
+    try std.posix.kill(pids[0], 0);
+    try std.posix.kill(pids[1], 0);
+    server.kill();
+    killed = true;
+    for (pids) |pid| {
+        if (!try process_gone_wait(pid)) {
+            std.debug.print("process {d}, which the server's command started, outlived " ++
+                "the server\n", .{pid});
+            // Not left behind by the test.
+            std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "start: a command that exits is reaped and started again, with no zombie, and named" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const arena = shell.arena.allocator();
+    var base_buffer: [paths.path_max]u8 = undefined;
+    const base = paths.temporary(&base_buffer, "int_guard_restart", "");
+    defer server_commanded_files_remove(shell, base);
+
+    try script_write(shell, base);
+
+    const command = try shell.fmt("sh {s}.sh", .{base});
+    var server = try ServerCommanded.start(shell, base, command);
+    defer server.kill();
+
+    // The command is killed, alone: it did not pair, and no one asked.
+    // Its guard says how it ended and kills what it left; the server
+    // reaps the guard, says the command, and starts it again.
+    const first = (try script_pids(shell, base, 1))[0];
+    try std.posix.kill(first[0], std.posix.SIG.KILL);
+    const second = (try script_pids(shell, base, 2))[1];
+    try std.testing.expect(second[0] != first[0]);
+    try std.testing.expect(try process_gone_wait(first[0]));
+    try std.testing.expect(try process_gone_wait(first[1]));
+    _ = try server.log_wait(arena, try shell.fmt(
+        "exited before it paired with the server: its command '{s}' was ended by signal 9",
+        .{command},
+    ));
+
+    // The server's one child is the new guard, and no zombie of the
+    // old is left.
+    const children = try children_count(arena, server.child.id);
+    try std.testing.expectEqual(@as(u32, 1), children.running);
+    try std.testing.expectEqual(@as(u32, 0), children.zombies);
+    try std.posix.kill(second[0], 0);
+    try std.posix.kill(second[1], 0);
+}
+
+test "start: a command that cannot be executed is named, with the errno of its exec" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    var base_buffer: [paths.path_max]u8 = undefined;
+    const base = paths.temporary(&base_buffer, "int_guard_exec", "");
+    defer server_commanded_files_remove(shell, base);
+
+    var server = try ServerCommanded.start(shell, base, "/nonexistent/tiger-web-command a");
+    defer server.kill();
+
+    // Said at each start that fails; the backoff between them holds.
+    _ = try server.log_wait(
+        shell.arena.allocator(),
+        "its command '/nonexistent/tiger-web-command a' could not be executed: NOENT",
+    );
+}
+
 test "start: a sidecar socket path that is too long is refused, not a crash" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
