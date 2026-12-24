@@ -752,9 +752,16 @@ test "client_assets: every example is refused by the build, with its kind at its
             try testing.expectEqualStrings(example.name, checked.refused.message);
             continue;
         }
-        // Of the directory itself: the build's reading of a real one
-        // says it (`annotation_files.zig`'s test).
-        if (kind == .assets_not_directory) continue;
+        // Of a directory: the build's reading of a real one says it
+        // (`annotation_files.zig`'s tests).
+        switch (kind) {
+            .assets_not_directory,
+            .asset_directory_too_deep,
+            .assets_too_many_directories,
+            .assets_too_many_entries,
+            => continue,
+            else => {},
+        }
         count += 1;
         const project = try project_build(arena, try example_assets(arena, kind));
         errdefer std.debug.print("example: {s}\n", .{@tagName(kind)});

@@ -247,6 +247,59 @@ test "engine: an answer over its buffer is refused before any write is applied" 
     try std.testing.expect(h.server.sidecar_any_ready());
 }
 
+test "engine: an answer of its large buffer's size exactly is sent; one byte more is refused" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    // Lines of one byte, each framed as a data line of the event, then
+    // a last line whose length brings the answer, headers and event, to
+    // the large buffer's size: the limit is the buffer's, and it holds
+    // its size exactly.
+    const markup = try std.testing.allocator.alloc(u8, http_response.answer_page_max);
+    defer std.testing.allocator.free(markup);
+
+    const line_size = http_response.engine_event_size(&.{html("x\nx")}) -
+        http_response.engine_event_size(&.{html("x")});
+    const lines = (http.response_large_max - http_response.engine_event_size(&.{html("x")})) /
+        line_size;
+    for (0..lines) |line| stdx.copy_disjoint(.exact, u8, markup[line * 2 ..][0..2], "x\n");
+    const last = 1 + http.response_large_max -
+        http_response.engine_event_size(&.{html("x")}) - lines * line_size;
+    @memset(markup[lines * 2 ..][0 .. last + 1], 'x');
+    const at_limit = [_]kissly.Item{html(markup[0 .. lines * 2 + last])};
+    const over = [_]kissly.Item{html(markup[0 .. lines * 2 + last + 1])};
+    try std.testing.expectEqual(
+        http.response_large_max,
+        http_response.engine_event_size(&at_limit),
+    );
+    try std.testing.expectEqual(
+        http.response_large_max + 1,
+        http_response.engine_event_size(&over),
+    );
+    const list = try std.testing.allocator.alloc(u8, markup.len + 16);
+    defer std.testing.allocator.free(list);
+
+    h.sidecar.items = list_encode(list, &at_limit);
+    call_post(&h);
+    const event = h.wait_response() orelse return error.TestUnexpectedResult;
+    try event.expect_ok();
+    try std.testing.expectEqual(kissly.event_size(&at_limit), event.body.len);
+    h.prepare_next_request();
+
+    h.sidecar.items = list_encode(list, &over);
+    h.sidecar.write_sql = row_insert;
+    const rows_before = sidecar_harness.rows_count(&h);
+    call_post(&h);
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+    try notice_expect(refused.body, .failed);
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    // The render's failure, not a broken protocol: the sidecar is kept.
+    try std.testing.expect(h.server.sidecar_any_ready());
+}
+
 test "engine: a page at the SDK's limit fits each form; one byte over broke the protocol" {
     var h: TestHarness = undefined;
     try h.init();

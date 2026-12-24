@@ -602,6 +602,58 @@ test tidy_process_exit {
     );
 }
 
+/// The machine's shared directories, as a path names them. Spelled
+/// apart here so that this file names neither: it is held to the rule
+/// as every other is.
+const shared_tmp = "/" ++ "tmp";
+const shared_dev_shm = "/" ++ "dev/shm";
+
+/// Each string that may name a shared directory, and the one file it
+/// may stand in: the rule exempts the string, not the file, so a second
+/// path in the same file (a test's own, `admin.zig`'s once) is found.
+/// Each begins with its opening quote and is matched where a quote
+/// before a shared directory is found.
+const shared_path_exceptions = [_]struct { path: []const u8, literal: []const u8 }{
+    // Where tests, fuzzers and scripts put what they make.
+    .{ .path = "src/framework/testing/paths.zig", .literal = "\"" ++ shared_tmp ++ "/tiger_\"" },
+    .{
+        .path = "src/framework/testing/paths.zig",
+        .literal = "\"" ++ shared_dev_shm ++ "/tiger-{d}{s}\"",
+    },
+    // Its own description of the first.
+    .{
+        .path = "src/framework/testing/paths.zig",
+        .literal = "\"" ++ shared_tmp ++ "/tiger_<name>.<pid><suffix>\"",
+    },
+    // Its tests' expectations of those, which make nothing.
+    .{
+        .path = "src/framework/testing/paths.zig",
+        .literal = "\"" ++ shared_tmp ++ "/tiger_paths_test.\"",
+    },
+    .{
+        .path = "src/framework/testing/paths.zig",
+        .literal = "\"" ++ shared_dev_shm ++ "/tiger-3000-workers\"",
+    },
+    .{
+        .path = "src/framework/testing/paths.zig",
+        .literal = "\"" ++ shared_dev_shm ++ "/tiger-3000\"",
+    },
+    // What an operator is told: the server's admin socket, and the
+    // default of `--sidecar`, each named by the port; and the test of
+    // the first, which makes nothing.
+    .{ .path = "src/framework/admin.zig", .literal = "\"" ++ shared_tmp ++ "/tiger_web_admin_\"" },
+    .{
+        .path = "src/framework/admin.zig",
+        .literal = "\"" ++ shared_tmp ++ "/tiger_web_admin_3000.sock\"",
+    },
+    .{ .path = "src/main.zig", .literal = "\"" ++ shared_tmp ++ "/tiger_web_sidecar_\"" },
+    // `tiger-web dev`'s socket for the server it starts.
+    .{ .path = "cli.zig", .literal = "\"" ++ shared_tmp ++ "/tigerweb-dev-{d}.sock\"" },
+    // TB's file: the system's temporary directory when the environment
+    // names none.
+    .{ .path = "src/framework/multiversion.zig", .literal = "\"" ++ shared_tmp ++ "\")" },
+};
+
 /// Tiger-web addition (no TB analog): a test, a fuzzer or a script
 /// takes a path in the machine's shared directories from one helper
 /// (`framework/testing/paths.zig`), which puts the process's id in it.
@@ -609,45 +661,55 @@ test tidy_process_exit {
 /// machine: the gates of two checkouts met in one project directory,
 /// and a test that counted every server's shared memory failed when
 /// another's tests ran beside it. The rule is on the literal, in every
-/// Zig file but the helper and the product's own paths, each named.
+/// Zig file but the strings the helper and the product's own paths
+/// need, each named with its file (`shared_path_exceptions`).
 fn tidy_shared_paths(file: SourceFile, errors: *Errors) void {
-    const exceptions = [_][]const u8{
-        "src/framework/testing/paths.zig",
-        // The server's admin socket and the default of `--sidecar`:
-        // what an operator is told, not a test's.
-        "src/main.zig",
-        "src/framework/admin.zig",
-        // `tiger-web dev`'s socket for the server it starts.
-        "cli.zig",
-        // TB's file: the system's temporary directory when the
-        // environment names none.
-        "src/framework/multiversion.zig",
-        // This rule's own words.
-        "src/tidy.zig",
-    };
-    for (exceptions) |exception| {
-        if (std.mem.eql(u8, file.path, exception)) return;
-    }
-    inline for (.{ "/tmp", "/dev/shm" }) |directory| {
-        if (std.mem.indexOf(u8, file.text, "\"" ++ directory ++ "/")) |offset| {
-            errors.add_shared_path(file, offset, directory);
-        } else if (std.mem.indexOf(u8, file.text, "\"" ++ directory ++ "\"")) |offset| {
-            errors.add_shared_path(file, offset, directory);
+    inline for (.{ shared_tmp, shared_dev_shm }) |directory| {
+        // A quote, the directory, then its end: a slash or the quote.
+        var offset: usize = 0;
+        while (std.mem.indexOfPos(u8, file.text, offset, "\"" ++ directory)) |found| {
+            offset = found + 1;
+            const after = found + 1 + directory.len;
+            if (after >= file.text.len) break;
+            if (file.text[after] != '/' and file.text[after] != '"') continue;
+            if (shared_path_excepted(file, found)) continue;
+            errors.add_shared_path(file, found, directory);
         }
     }
 }
 
+fn shared_path_excepted(file: SourceFile, offset: usize) bool {
+    assert(file.text[offset] == '"');
+    for (shared_path_exceptions) |exception| {
+        if (!std.mem.eql(u8, file.path, exception.path)) continue;
+        if (std.mem.startsWith(u8, file.text[offset..], exception.literal)) return true;
+    }
+    return false;
+}
+
 test tidy_shared_paths {
     try check_tidy_file(
-        \\src/example_test.zig
-    ,
-        \\pub const log = "/tmp/example.wal";
-        \\pub const dir = openDirAbsolute("/dev/shm", .{});
-        \\// A comment may say /tmp/ and /dev/shm.
-    ,
+        "src/example_test.zig",
+        "pub const log = \"" ++ shared_tmp ++ "/example.wal\";\n" ++
+            "pub const dir = openDirAbsolute(\"" ++ shared_dev_shm ++ "\", .{});\n" ++
+            "// A comment may say " ++ shared_tmp ++ "/ and " ++ shared_dev_shm ++ ".\n" ++
+            "pub const second = \"" ++ shared_tmp ++ "/second.wal\";\n",
         snap(@src(),
             \\src/example_test.zig:1: error: names /tmp; take the path from framework/testing/paths.zig
+            \\src/example_test.zig:4: error: names /tmp; take the path from framework/testing/paths.zig
             \\src/example_test.zig:2: error: names /dev/shm; take the path from framework/testing/paths.zig
+            \\
+        ),
+    );
+    // An exempted string is that string in that file: another path in
+    // the same file is found, as the test path in `admin.zig` was not
+    // while the whole file was exempted.
+    try check_tidy_file(
+        "src/framework/admin.zig",
+        "pub const path_prefix = \"" ++ shared_tmp ++ "/tiger_web_admin_\";\n" ++
+            "pub const test_path = \"" ++ shared_tmp ++ "/tiger_web_admin_test_{d}.sock\";\n",
+        snap(@src(),
+            \\src/framework/admin.zig:2: error: names /tmp; take the path from framework/testing/paths.zig
             \\
         ),
     );

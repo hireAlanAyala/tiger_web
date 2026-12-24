@@ -62,7 +62,32 @@ pub const Assets = struct {
     directory: ?Directory = null,
 };
 
-pub const Directory = struct { kind: diagnostic.Kind, name: []const u8 };
+pub const Directory = struct {
+    kind: diagnostic.Kind,
+    name: []const u8,
+    /// The directory the refusal is of, by its path under `assets/`:
+    /// empty for `assets` itself.
+    path: []const u8 = "",
+
+    /// The order in which one refusal is kept of several
+    /// (`directory_refuse`): by kind, then path, then name, none of
+    /// which depends on the order the system lists a directory in.
+    fn before(a: Directory, b: Directory) bool {
+        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        const path_order = std.mem.order(u8, a.path, b.path);
+        if (path_order != .eq) return path_order == .lt;
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
+};
+
+/// How much of `assets/` the walk lists before it refuses. Ours, not
+/// TigerBeetle's: always `files`' limits but in this file's tests,
+/// which pass smaller ones so that a tree past them is made in
+/// milliseconds.
+const Bounds = struct {
+    directories_max: u32 = files.assets_directories_max,
+    entries_max: u32 = files.assets_entries_max,
+};
 
 /// A project with no file of its own.
 pub const assets_none: Assets = .{ .table = client_assets.empty, .refusals = &.{}, .read = &.{} };
@@ -72,12 +97,19 @@ pub const assets_none: Assets = .{ .table = client_assets.empty, .refusals = &.{
 /// system refuses is a refusal of the build's, never an error of this
 /// program's: `assets` that is not a directory (a file, or a link,
 /// which is not followed), a directory under it that cannot be listed,
-/// a file that cannot be read.
+/// a file that cannot be read, a directory too deep for a file in it
+/// to be served, more directories or entries than the walk lists.
 pub fn assets_read(arena: std.mem.Allocator) !Assets {
     return assets_read_in(arena, std.fs.cwd());
 }
 
 pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
+    return assets_walk(arena, project, .{});
+}
+
+fn assets_walk(arena: std.mem.Allocator, project: std.fs.Dir, bounds: Bounds) !Assets {
+    assert(bounds.directories_max > 0);
+    assert(bounds.entries_max > bounds.directories_max);
     var read = std.ArrayList(client_assets.Asset).init(arena);
     var dir = project.openDir(assets_dir, .{ .iterate = true, .no_follow = true }) catch |err| {
         switch (err) {
@@ -108,11 +140,19 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
     // what it had read depended on the filesystem (ext4 lists by a
     // hash seeded per filesystem), and it takes the system's word for
     // what an entry is, which some filesystems do not give.
+    //
+    // Every loop of the walk is bounded: the directories found (each
+    // listed once: no link is followed), the entries the system gives,
+    // and the depth, by the length of a directory's path. Past the
+    // first two the walk stops and the build refuses, naming the
+    // directory it was listing; what it had read is not served.
     var pending = std.ArrayList([]const u8).init(arena);
     try pending.append("");
+    var directories_found: u32 = 0;
+    var entries_given: u32 = 0;
     // One past the most the table holds: the build says there are too
     // many, and reads no further.
-    while (read.items.len < files.assets_max + 1) {
+    walk: while (read.items.len < files.assets_max + 1) {
         const prefix = pending.pop() orelse break;
         var listed = if (prefix.len == 0) dir else dir.openDir(prefix, .{
             .iterate = true,
@@ -120,7 +160,7 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
         }) catch |err| {
             // A directory under `assets/` that cannot be listed: said,
             // and the rest is read all the same.
-            directory_refuse(&directory, err);
+            directory_refuse(&directory, .{ .kind = .asset_unreadable, .name = @errorName(err) });
             continue;
         };
         defer if (prefix.len != 0) listed.close();
@@ -128,9 +168,17 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
         var entries = listed.iterate();
         while (read.items.len < files.assets_max + 1) {
             const entry = entries.next() catch |err| {
-                directory_refuse(&directory, err);
+                directory_refuse(&directory, .{
+                    .kind = .asset_unreadable,
+                    .name = @errorName(err),
+                });
                 break;
             } orelse break;
+            entries_given += 1;
+            if (entries_given > bounds.entries_max) {
+                directory = .{ .kind = .assets_too_many_entries, .name = "", .path = prefix };
+                break :walk;
+            }
             const name = if (prefix.len == 0)
                 try arena.dupe(u8, entry.name)
             else
@@ -146,7 +194,30 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
                 continue;
             };
             if (kind == .directory) {
+                // Nothing under a hidden directory is served: it is not
+                // listed (a `.git` or a cache is often large).
+                if (client_assets.hidden(name)) continue;
+                if (name.len > files.directory_size_max) {
+                    // No file in it could have an address: not listed,
+                    // which bounds how deep the walk goes.
+                    directory_refuse(&directory, .{
+                        .kind = .asset_directory_too_deep,
+                        .name = "",
+                        .path = name,
+                    });
+                    continue;
+                }
+                directories_found += 1;
+                if (directories_found > bounds.directories_max) {
+                    directory = .{
+                        .kind = .assets_too_many_directories,
+                        .name = "",
+                        .path = prefix,
+                    };
+                    break :walk;
+                }
                 try pending.append(name);
+                assert(pending.items.len <= bounds.directories_max + 1);
                 continue;
             }
             if (client_assets.hidden(name)) continue;
@@ -160,6 +231,8 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
             });
         }
     }
+    assert(directories_found <= bounds.directories_max + 1);
+    assert(entries_given <= bounds.entries_max + 1);
     std.mem.sort(client_assets.Asset, read.items, {}, client_assets.name_before);
     var refusals = std.ArrayList(client_assets.Refusal).init(arena);
     const table = try client_assets.build(arena, read.items, &refusals);
@@ -172,15 +245,16 @@ pub fn assets_read_in(arena: std.mem.Allocator, project: std.fs.Dir) !Assets {
     };
 }
 
-/// The one refusal of a directory the build says: of several, the one
-/// whose name sorts first, so that it is the same in whatever order
-/// the system listed them.
-fn directory_refuse(directory: *?Directory, err: anyerror) void {
-    const name = @errorName(err);
+/// The one refusal of a directory the build says: of several, the
+/// first in `Directory.before`, so that it is the same in whatever
+/// order the system listed them. A refusal that stops the walk is not
+/// given here: it replaces any other, being the last.
+fn directory_refuse(directory: *?Directory, refusal: Directory) void {
+    assert(refusal.kind == .asset_unreadable or refusal.kind == .asset_directory_too_deep);
     if (directory.*) |held| {
-        if (!std.mem.lessThan(u8, name, held.name)) return;
+        if (!refusal.before(held)) return;
     }
-    directory.* = .{ .kind = .asset_unreadable, .name = name };
+    directory.* = refusal;
 }
 
 /// What an entry of a directory is. The system says with the entry on
@@ -229,7 +303,11 @@ pub fn assets_report(
     assets: Assets,
 ) !void {
     if (assets.directory) |directory| {
-        try scan_files.append(.{ .path = assets_dir, .content = "" });
+        const path = if (directory.path.len == 0)
+            assets_dir
+        else
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_dir, directory.path });
+        try scan_files.append(.{ .path = path, .content = "" });
         diagnostics.add(diagnostic.make(
             directory.kind,
             @intCast(scan_files.items.len - 1),
@@ -678,4 +756,143 @@ test "annotation_files: what the system refuses of assets/ is the build's refusa
     try assets_report(arena, &list, &scan_files, read);
     try std.testing.expectEqual(@as(u32, several.len + 3), list.errors_total);
     try std.testing.expectEqualStrings("assets", scan_files.items[0].path);
+}
+
+/// `assets/` a chain of `depth` directories `a/a/...`, with the file
+/// `f.js` in the deepest; returns the deepest's path under `assets/`.
+fn chain_make(arena: std.mem.Allocator, project: std.fs.Dir, depth: u32) ![]const u8 {
+    assert(depth > 0);
+    var path = std.ArrayList(u8).init(arena);
+    for (0..depth) |level| {
+        if (level > 0) try path.append('/');
+        try path.append('a');
+    }
+    const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_dir, path.items });
+    try project.makePath(full);
+    const file = try std.fmt.allocPrint(arena, "{s}/f.js", .{full});
+    try project.writeFile(.{ .sub_path = file, .data = "export {};\n" });
+    return path.items;
+}
+
+test "annotation_files: a directory too deep for a file in it to be served is not listed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project = tmp.dir;
+    // `a/` a level: the deepest directory whose path is no longer than
+    // the most is read, and its file with it, an address of the most
+    // bytes or one fewer.
+    const depth_max: u32 = @intCast((files.directory_size_max + 1) / 2);
+    const deepest = try chain_make(arena, project, depth_max);
+    try std.testing.expect(deepest.len <= files.directory_size_max);
+    try std.testing.expect(deepest.len + 2 > files.directory_size_max);
+    const within = try assets_read_in(arena, project);
+    try std.testing.expect(within.directory == null);
+    try std.testing.expectEqual(@as(usize, 1), within.read.len);
+    try std.testing.expectEqual(@as(usize, 0), within.refusals.len);
+
+    // The chain eight levels deeper, a file at its end: the first
+    // directory past the most is refused by its path, and nothing
+    // under it is listed or read.
+    const deeper = try chain_make(arena, project, depth_max + 8);
+    const too_deep = deeper[0 .. deepest.len + 2];
+    const past = try assets_read_in(arena, project);
+    try std.testing.expectEqual(diagnostic.Kind.asset_directory_too_deep, past.directory.?.kind);
+    try std.testing.expectEqualStrings(too_deep, past.directory.?.path);
+    try std.testing.expectEqual(@as(usize, 1), past.read.len);
+
+    var list: diagnostic.List = .{};
+    var scan_files = std.ArrayList(diagnostic.File).init(arena);
+    try assets_report(arena, &list, &scan_files, past);
+    try std.testing.expectEqual(@as(u32, 1), list.errors_total);
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_dir, too_deep }),
+        scan_files.items[0].path,
+    );
+}
+
+/// `count` empty files in `directory`, each named by its index between
+/// `prefix` and `suffix`.
+fn files_make(
+    project: std.fs.Dir,
+    directory: []const u8,
+    affixes: struct { prefix: []const u8 = "", suffix: []const u8 = "" },
+    count: u32,
+) !void {
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..count) |index| {
+        const path = try std.fmt.bufPrint(
+            &path_buffer,
+            "{s}/{s}{d}{s}",
+            .{ directory, affixes.prefix, index, affixes.suffix },
+        );
+        try project.writeFile(.{ .sub_path = path, .data = "" });
+    }
+}
+
+test "annotation_files: the walk lists at most its directories and entries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const bounds: Bounds = .{ .directories_max = 4, .entries_max = 16 };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Just within both: four directories, sixteen entries. A hidden
+    // directory is one entry, and nothing in it is given.
+    const within = tmp.dir;
+    const within_directories = [_][]const u8{
+        "assets/css",
+        "assets/fonts/inter",
+        "assets/images",
+        "assets/.git",
+    };
+    for (within_directories) |path| try within.makePath(path);
+    try within.writeFile(.{ .sub_path = "assets/.DS_Store", .data = "" });
+    try within.writeFile(.{ .sub_path = "assets/css/app.css", .data = "body { margin: 0 }\n" });
+    try within.writeFile(.{ .sub_path = "assets/css/.DS_Store", .data = "" });
+    try within.writeFile(.{ .sub_path = "assets/fonts/inter/a.woff2", .data = "a" });
+    try within.writeFile(.{ .sub_path = "assets/fonts/inter/b.woff2", .data = "b" });
+    try files_make(within, "assets/images", .{ .suffix = ".png" }, 6);
+    try files_make(within, "assets/.git", .{ .prefix = "object_" }, 64);
+    const read = try assets_walk(arena, within, bounds);
+    try std.testing.expect(read.directory == null);
+    try std.testing.expectEqual(@as(usize, 9), read.read.len);
+    try std.testing.expectEqual(@as(usize, 0), read.refusals.len);
+
+    // One directory more, found while listing `outer`.
+    var directories_tmp = std.testing.tmpDir(.{});
+    defer directories_tmp.cleanup();
+
+    for ([_][]const u8{ "a", "b", "c", "d" }) |name| {
+        const path = try std.fmt.allocPrint(arena, "assets/outer/{s}", .{name});
+        try directories_tmp.dir.makePath(path);
+    }
+    const directories = try assets_walk(arena, directories_tmp.dir, bounds);
+    try std.testing.expectEqual(
+        diagnostic.Kind.assets_too_many_directories,
+        directories.directory.?.kind,
+    );
+    try std.testing.expectEqualStrings("outer", directories.directory.?.path);
+
+    // One entry more, given while listing `cache`: hidden files count.
+    var entries_tmp = std.testing.tmpDir(.{});
+    defer entries_tmp.cleanup();
+
+    try entries_tmp.dir.makePath("assets/cache");
+    try files_make(entries_tmp.dir, "assets/cache", .{ .prefix = ".entry_" }, 16);
+    const entries = try assets_walk(arena, entries_tmp.dir, bounds);
+    try std.testing.expectEqual(diagnostic.Kind.assets_too_many_entries, entries.directory.?.kind);
+    try std.testing.expectEqualStrings("cache", entries.directory.?.path);
+
+    var list: diagnostic.List = .{};
+    var scan_files = std.ArrayList(diagnostic.File).init(arena);
+    try assets_report(arena, &list, &scan_files, entries);
+    try std.testing.expectEqual(@as(u32, 1), list.errors_total);
+    try std.testing.expectEqualStrings("assets/cache", scan_files.items[0].path);
 }

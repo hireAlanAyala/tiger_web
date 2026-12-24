@@ -112,14 +112,15 @@ fn parse_update_json(body: []const u8, path_id: u128) ?t.Product {
     var p = std.mem.zeroes(t.Product);
     p.id = path_id;
 
-    const name = t.parse.json_string_field(body, "name") orelse return null;
-    if (name.len == 0 or name.len > t.product_name_max) return null;
-    stdx.copy_disjoint(.exact, u8, p.name[0..name.len], name);
+    // Decoded into the product: a name longer than it holds is none.
+    const name = t.parse.json_string_field(body, "name", &p.name) orelse return null;
+    if (name.len == 0) return null;
     p.name_len = @intCast(name.len);
 
-    if (t.parse.json_string_field(body, "description")) |desc| {
-        if (desc.len > t.product_description_max) return null;
-        stdx.copy_disjoint(.exact, u8, p.description[0..desc.len], desc);
+    // Present but not a string that fits: no product, as a long one was.
+    if (t.parse.json_value_find(body, "description") != null) {
+        const desc = t.parse.json_string_field(body, "description", &p.description) orelse
+            return null;
         p.description_len = @intCast(desc.len);
     }
 

@@ -312,6 +312,39 @@ signal or, for a process reaped, none; no worker slot is freed while a
 process of its instance runs; no process pairs outside its group; no
 member outlives its leader's reap.
 
+## A started process dies with the server: its guard (2026-12-24)
+
+The server has no shutdown procedure: it is killed, and after a SIGKILL
+nothing of it runs. `PR_SET_PDEATHSIG` on the forked child was how a
+started process noticed: it reached that child only. What the child
+started in its group (`sh -c 'sleep 3000' &`, npm's tree while it
+loads the handlers) lived on, held the server's output open, and the
+SDK's connected to whichever server next listened on the socket's path.
+
+Each command now starts under a guard (`OS.spawn`). The guard is the
+server's child and leads the group; the command is its child, in that
+group. Server and guard share a socket pair, close-on-exec, of which
+only the server holds the other end. The kernel closes that end at the
+server's death, however it dies, and the guard, waiting on it and on
+the command at once (a pidfd and `poll` on Linux, kqueue on macOS),
+kills its whole group. When the command exits first, the guard writes
+how it ended on the socket and kills the group the same way; the server
+reads that at the reap. Everything above stands unchanged from outside:
+the server's child is the group's leader, it signals only that group
+while the child is unreaped, and reaps one child per process.
+
+`PR_SET_PDEATHSIG` is gone: beside the guard it would add only that the
+command dies when the guard alone is killed by someone else, and the
+server's reap kills the group then. The guard runs only async-signal-
+safe libc calls after the fork, allocates nothing, logs nothing, and
+exits by `_exit` (libc's `exit`, which `posix.exit` is when libc is
+linked, would run the server's atexit handlers in a copy of it).
+
+The limit is the one above: a descendant that leaves the group
+(`setsid`, `setpgid`) is reached by no kill of the group. The cost: the
+guard is a fork that does not exec, so it holds the server's memory as
+it was at the fork, copy-on-write, while it lives.
+
 ## Restarting every sidecar process (2026-12-23)
 
 `tiger-web dev` used to start the sidecar and the worker processes

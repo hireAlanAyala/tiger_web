@@ -707,8 +707,27 @@ test "requests together: two and three pages of a sidecar's read, each answered 
 
     h.connect_sidecar();
     h.connect_http();
-    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 2);
-    try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", 3);
+    // Each answer its own page, numbered as its CALL was answered, so
+    // an answer sent twice, lost or out of order is seen.
+    h.sidecar.page_numbered = true;
+    for ([_]u32{ 2, 3 }) |count| {
+        const first = h.sidecar.calls_processed;
+        try requests_together(&h, "GET /products HTTP/1.1\r\n\r\n", count);
+        const sim_client = &h.io.clients[TestHarness.http_slot];
+        const bytes = sim_client.recv_buf[0..sim_client.recv_len];
+        // The answers in the order they were sent: the i-th holds the
+        // i-th page, and no other.
+        var answers = std.mem.splitSequence(u8, bytes, "HTTP/1.1 200 OK\r\n");
+        try std.testing.expectEqual(@as(usize, 0), answers.first().len);
+        for (first..first + count) |number| {
+            const answer = answers.next() orelse return error.TestUnexpectedResult;
+            var page_buf: [32]u8 = undefined;
+            const page = try std.fmt.bufPrint(&page_buf, "<div>sim {d}</div>", .{number});
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, answer, page));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, answer, "<div>sim "));
+        }
+        try std.testing.expect(answers.next() == null);
+    }
 }
 
 test "requests together: two navigations of an engine's page, each its document" {

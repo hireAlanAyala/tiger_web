@@ -9,6 +9,13 @@
 //!   - `mostly_valid`  — start from a real request, mutate one byte.
 //!   - `boundary`      — exercise edge cases (empty path, max body,
 //!     conflicting headers, header injection markers).
+//!   - `ruled`         — a request made of parts, each written as its
+//!     rule allows or, for at most one, as it refuses: the version, the
+//!     `Content-Length`, a `Transfer-Encoding`, a header's name and its
+//!     value; and `Connection` lines of tokens. Its verdict is known:
+//!     refused when one part breaks its rule, else read whole, its body
+//!     and whether its connection is kept the model's. Without it the
+//!     removal of any of those rules passed every mode here.
 //!
 //! Invariants asserted:
 //!   - `parse_request` returns one of three enum variants — must not
@@ -24,6 +31,8 @@
 //!   - A request generated unmutated with a known cookie and cross-site
 //!     headers (`cookie_cases`, `cross_site_cases`) is read exactly as
 //!     the case says: the cookie's value, and the decision.
+//!   - A `ruled` request is refused exactly when one of its parts breaks
+//!     its rule; otherwise its body and `keep_alive` are the model's.
 //!
 //! Follows TigerBeetle's per-protocol fuzz pattern (see
 //! `src/message_bus_fuzz.zig`): cluster sim covers behavior; per-
@@ -41,7 +50,7 @@ const PRNG = stdx.PRNG;
 
 const log = std.log.scoped(.fuzz);
 
-const Mode = enum { random_bytes, mostly_valid, boundary };
+const Mode = enum { random_bytes, mostly_valid, boundary, ruled };
 
 /// The fixed shapes of `.boundary`; two generated ones follow them.
 const fixtures_count = 14;
@@ -184,21 +193,33 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var translates_ok: u64 = 0;
     var routes_matched: u64 = 0;
     var expectations_checked: u64 = 0;
+    // None broken, then each rule but `connection_unbalanced`, which breaks none.
+    var ruled_counts = [_]u64{0} ** @typeInfo(Rule).@"enum".fields.len;
 
     for (0..events_max) |_| {
         const mode_roll = prng.range_inclusive(u32, 0, 99);
-        const mode: Mode = if (mode_roll < 25)
+        const mode: Mode = if (mode_roll < 20)
             .random_bytes
-        else if (mode_roll < 80)
+        else if (mode_roll < 65)
             .mostly_valid
+        else if (mode_roll < 80)
+            .boundary
         else
-            .boundary;
+            .ruled;
 
         var expected: ?Expected = null;
-        const len = generate(allocator, &prng, mode, &buf, &expected);
+        var ruled: Ruled = undefined;
+        const len = if (mode == .ruled)
+            ruled_generate(&prng, &buf, &ruled)
+        else
+            generate(allocator, &prng, mode, &buf, &expected);
         const input = buf[0..len];
 
         const result = http.parse_request(input, app.request_body_max);
+        if (mode == .ruled) {
+            ruled_check(input, &ruled, result);
+            ruled_counts[if (ruled.broken) |rule| @intFromEnum(rule) + 1 else 0] += 1;
+        }
         switch (result) {
             .complete => |c| {
                 // Bounds invariants — the parser must not lie about lengths
@@ -263,6 +284,213 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(routes_matched > 0);
         assert(expectations_checked > 0);
     }
+    // A fifth of the events are ruled, each of seven outcomes about as
+    // likely as another: by 2,000 events, each was seen about 50 times.
+    if (events_max >= 2_000) {
+        for (ruled_counts) |count| assert(count > 0);
+    }
+}
+
+/// A rule of the parser a `ruled` request may break, one at a time.
+/// `connection_unbalanced` breaks none: its `Connection` lines are drawn
+/// as for any, and it weighs the draw toward the lists.
+const Rule = enum {
+    version,
+    content_length,
+    transfer_encoding,
+    header_name,
+    header_value,
+    connection_unbalanced,
+};
+
+/// What a `ruled` request must be read as.
+const Ruled = struct {
+    /// The one rule broken, null for none: then the request is read.
+    broken: ?Rule,
+    body_len: u32,
+    keep_alive: bool,
+};
+
+fn ruled_check(input: []const u8, ruled: *const Ruled, result: http.ParseResult) void {
+    if (ruled.broken) |_| {
+        assert(result == .invalid);
+        return;
+    }
+    const parsed = result.complete;
+    assert(parsed.total_len == input.len);
+    assert(parsed.body.len == ruled.body_len);
+    assert(parsed.keep_alive == ruled.keep_alive);
+}
+
+/// A POST of a body, its version, `Content-Length`, a header of a
+/// random name and value, and `Connection` lines, each part as its rule
+/// allows, but for the one `ruled.broken` names.
+fn ruled_generate(prng: *PRNG, out: []u8, ruled: *Ruled) usize {
+    var stream = std.io.fixedBufferStream(out);
+    const writer = stream.writer();
+    // One request in seven breaks no rule: about as often as each rule.
+    const rule: ?Rule = if (prng.chance(PRNG.ratio(1, 7)))
+        null
+    else
+        prng.enum_uniform(Rule);
+    const broken: ?Rule = if (rule == .connection_unbalanced) null else rule;
+    const http_1_0 = prng.boolean();
+    const body_len = prng.range_inclusive(u32, 0, 64);
+
+    writer.writeAll("POST /products ") catch unreachable;
+    if (broken == .version) {
+        const versions = [_][]const u8{
+            "HTTP/1.2", "HTTP/2.0", "http/1.1", "HTTP/1.1 ", "HTTP/1", "HTTP/1.10", "HTTP/11",
+        };
+        writer.writeAll(versions[prng.index(&versions)]) catch unreachable;
+    } else {
+        writer.writeAll(if (http_1_0) "HTTP/1.0" else "HTTP/1.1") catch unreachable;
+    }
+    writer.writeAll("\r\n") catch unreachable;
+
+    ruled_header_write(prng, writer, broken);
+    const connection = ruled_connection_write(prng, writer);
+    ruled_content_length_write(prng, writer, body_len, broken == .content_length);
+    if (broken == .transfer_encoding) {
+        const names = [_][]const u8{
+            "Transfer-Encoding",
+            "transfer-encoding",
+            "TRANSFER-ENCODING",
+        };
+        const codings = [_][]const u8{ "chunked", "identity", "gzip, chunked", "" };
+        writer.print("{s}: {s}\r\n", .{
+            names[prng.index(&names)],
+            codings[prng.index(&codings)],
+        }) catch unreachable;
+    }
+    writer.writeAll("\r\n") catch unreachable;
+    for (0..body_len) |_| writer.writeByte(prng.int(u8)) catch unreachable;
+
+    ruled.* = .{
+        .broken = broken,
+        .body_len = body_len,
+        .keep_alive = if (connection.close)
+            false
+        else if (connection.keep_alive) true else !http_1_0,
+    };
+    return stream.getWritten().len;
+}
+
+/// A header of a token name and a value of visible bytes, spaces, tabs
+/// and bytes of 0x80 or over; or, when its rule is the one broken, one
+/// byte of its name not a token's, or one byte of its value a control.
+fn ruled_header_write(prng: *PRNG, writer: anytype, broken: ?Rule) void {
+    const token_symbols = "!#$%&'*+-.^_`|~";
+    var name: [8]u8 = undefined;
+    for (&name) |*byte| {
+        byte.* = switch (prng.int_inclusive(u8, 2)) {
+            0 => prng.range_inclusive(u8, 'a', 'z'),
+            1 => prng.range_inclusive(u8, '0', '9'),
+            2 => token_symbols[prng.index(token_symbols)],
+            else => unreachable,
+        };
+    }
+    // `X-` first: never a name the parser reads for a decision.
+    name[0] = 'X';
+    name[1] = '-';
+    if (broken == .header_name) {
+        const separators = "\"(),/;<=>?@[\\]{} \t";
+        name[prng.range_inclusive(usize, 2, name.len - 1)] = if (prng.boolean())
+            separators[prng.index(separators)]
+        else
+            prng.range_inclusive(u8, 0x80, 0xff);
+    }
+    var value: [12]u8 = undefined;
+    for (&value) |*byte| {
+        byte.* = switch (prng.int_inclusive(u8, 3)) {
+            0 => prng.range_inclusive(u8, 0x21, 0x7e),
+            1 => ' ',
+            2 => '\t',
+            3 => prng.range_inclusive(u8, 0x80, 0xff),
+            else => unreachable,
+        };
+    }
+    if (broken == .header_value) {
+        // Not CR or LF here: those end the line, and another rule
+        // refuses what follows.
+        const control: u8 = switch (prng.int_inclusive(u8, 3)) {
+            0 => prng.range_inclusive(u8, 0x00, 0x08),
+            1 => prng.range_inclusive(u8, 0x0e, 0x1f),
+            2 => 0x7f,
+            3 => 0x0b,
+            else => unreachable,
+        };
+        value[prng.index(&value)] = control;
+    }
+    writer.print("{s}: {s}\r\n", .{ &name, &value }) catch unreachable;
+}
+
+/// Zero to three `Connection` lines, each tokens and empty elements with
+/// whitespace and commas around them, in any case. What they say.
+fn ruled_connection_write(prng: *PRNG, writer: anytype) struct { close: bool, keep_alive: bool } {
+    const tokens = [_]struct { text: []const u8, close: bool, keep_alive: bool }{
+        .{ .text = "close", .close = true, .keep_alive = false },
+        .{ .text = "Close", .close = true, .keep_alive = false },
+        .{ .text = "CLOSE", .close = true, .keep_alive = false },
+        .{ .text = "keep-alive", .close = false, .keep_alive = true },
+        .{ .text = "Keep-Alive", .close = false, .keep_alive = true },
+        .{ .text = "te", .close = false, .keep_alive = false },
+        .{ .text = "upgrade", .close = false, .keep_alive = false },
+        .{ .text = "closed", .close = false, .keep_alive = false },
+        .{ .text = "", .close = false, .keep_alive = false },
+    };
+    const spaces = [_][]const u8{ "", " ", "\t", "  " };
+    var close = false;
+    var keep_alive = false;
+    for (0..prng.int_inclusive(u8, 3)) |_| {
+        writer.writeAll(if (prng.boolean()) "Connection:" else "connection:") catch unreachable;
+        for (0..prng.range_inclusive(u8, 1, 3)) |index| {
+            if (index > 0) writer.writeByte(',') catch unreachable;
+            const token = tokens[prng.index(&tokens)];
+            writer.print("{s}{s}{s}", .{
+                spaces[prng.index(&spaces)],
+                token.text,
+                spaces[prng.index(&spaces)],
+            }) catch unreachable;
+            close = close or token.close;
+            keep_alive = keep_alive or token.keep_alive;
+        }
+        writer.writeAll("\r\n") catch unreachable;
+    }
+    return .{ .close = close, .keep_alive = keep_alive };
+}
+
+/// The body's `Content-Length`, absent when the body is empty and the
+/// draw says so, maybe sent twice the same, with spaces round it; or,
+/// when broken, a value that is not its digits.
+fn ruled_content_length_write(prng: *PRNG, writer: anytype, body_len: u32, broken: bool) void {
+    if (broken) {
+        var length_text: [16]u8 = undefined;
+        const length = std.fmt.bufPrint(&length_text, "{d}", .{body_len}) catch unreachable;
+        switch (prng.int_inclusive(u8, 5)) {
+            0 => writer.print("Content-Length: +{s}\r\n", .{length}) catch unreachable,
+            1 => writer.print("Content-Length: -{s}\r\n", .{length}) catch unreachable,
+            2 => writer.print("Content-Length: {s}x\r\n", .{length}) catch unreachable,
+            3 => writer.writeAll("Content-Length: 99999999999\r\n") catch unreachable,
+            4 => writer.writeAll("Content-Length:\r\n") catch unreachable,
+            // Sent twice, differing.
+            5 => writer.print("Content-Length: {s}\r\nContent-Length: {d}\r\n", .{
+                length,
+                body_len + 1,
+            }) catch unreachable,
+            else => unreachable,
+        }
+        return;
+    }
+    if (body_len == 0 and prng.boolean()) return;
+    const twice = prng.chance(PRNG.ratio(1, 4));
+    for (0..@as(u8, if (twice) 2 else 1)) |_| {
+        writer.print("Content-Length:{s}{d}{s}\r\n", .{
+            if (prng.boolean()) " " else "",
+            body_len,
+            if (prng.boolean()) " \t" else "",
+        }) catch unreachable;
+    }
 }
 
 /// The identity cookie and cross-site headers of a parsed request:
@@ -322,6 +550,8 @@ fn generate(
 ) usize {
     assert(expected.* == null);
     switch (mode) {
+        // Its own generator, with its own expectation: `ruled_generate`.
+        .ruled => unreachable,
         .random_bytes => {
             const len = prng.range_inclusive(usize, 0, @min(out.len, 1024));
             for (out[0..len]) |*b| b.* = prng.int(u8);
