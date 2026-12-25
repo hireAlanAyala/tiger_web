@@ -1,5 +1,11 @@
 # Decision: live updates
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** A live page needs only `// live`: the
+engine opens its stream itself, a stream is sent `kissly` events, and
+every stream and refusal ends with the terminating chunk. What Datastar
+did below is history (`docs/plans/client-travel.md`).
+
 Owner, 2026-12-11, after two design reviews and a browser experiment.
 Built the same day. For users: `docs/guide/live-partial-updates.md`.
 

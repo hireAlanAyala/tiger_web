@@ -13,7 +13,7 @@
 //!
 //! A stream's life, as the server tells it:
 //!
-//! - `open`: a Datastar GET to a live route takes a place, or is
+//! - `open`: the engine's stream request to a live route takes a place, or is
 //!   refused with the retry it is told: for no place, for its
 //!   operation's pause, or for a session change it crossed. Before any
 //!   handler runs.

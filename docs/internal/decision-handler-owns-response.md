@@ -1,5 +1,10 @@
 # Design 009: Handler Owns the Complete Response
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The framework's branch on
+`is_datastar_request` and Datastar's event format are gone with it
+(`docs/plans/client-travel.md`).
+
 Supersedes: Design 001 (html-rendering-and-sse.md) for the render path.
 Design 001's routing and SSE framing decisions still hold.
 

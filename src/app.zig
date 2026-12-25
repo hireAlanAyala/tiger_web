@@ -766,12 +766,13 @@ pub fn translate(method: http.Method, raw_path: []const u8, body: []const u8) ?M
 //
 // The SM owns the cross-cutting concerns (auth, tracer).
 
-// Render scratch buffer — module-level, single-threaded. Used by the
-// SSE path because SSE wraps the body in framing, so render's output
-// must be encoded into a separate buffer before being copied through
-// `sse.encode_render_result` into send_buf. The full-page path renders
-// directly into a slice of send_buf via `render_buf_for_response` —
-// no scratch needed, no copy in encode_response.
+// Render scratch buffer — module-level, single-threaded. Used by a
+// native page that answers the engine's call: the page is one item of
+// an event, whose framing wraps it, so render's output is written to a
+// separate buffer and copied into send_buf by the event's writer
+// (`Answers.native_write`). The full-page path renders directly into a
+// slice of send_buf via `render_buf_for_response` — no scratch needed,
+// no copy in encode_response.
 pub var render_scratch_buf: [http.send_buf_max]u8 = undefined;
 
 /// Returns the buffer slice that handler `render` should write into.
@@ -782,27 +783,22 @@ pub var render_scratch_buf: [http.send_buf_max]u8 = undefined;
 /// `state_machine.zig:3045` shape: handler writes through a slice of
 /// the outgoing buffer; encode_response just sets the header offsets.
 ///
-/// For SSE: a separate scratch buffer, because the SSE framing wraps
-/// the rendered body and needs to read it after rendering. The wrapping
-/// step copies through `sse.encode_render_result` into send_buf.
-pub fn render_buf_for_response(send_buf: []u8, is_datastar_request: bool) []u8 {
-    if (is_datastar_request) return &render_scratch_buf;
-    return send_buf[http_response.header_reserve..];
+/// For the engine's request: the scratch buffer (above).
+pub fn render_buf_for_response(send_buf: []u8, client: http.Client) []u8 {
+    return switch (client) {
+        .navigation => send_buf[http_response.header_reserve..],
+        .engine_call, .engine_stream => &render_scratch_buf,
+    };
 }
 
 const http_response = @import("framework/http_response.zig");
-const sse = @import("framework/sse.zig");
 
-/// The most bytes of page one response can carry, for the buffer it is
-/// encoded into: a connection's own, or a large one borrowed for a
-/// sidecar's page. The arithmetic, the numbers for each kind of
-/// response and who checks are beside it, in the framework
-/// (`http_response.page_max`), where the protocol's vectors read it too.
+/// The most bytes of page a navigation's answer can carry, for the
+/// buffer it is encoded into: a connection's own, or a large one
+/// borrowed for a sidecar's page. The arithmetic and who checks are
+/// beside it, in the framework (`http_response.page_max`), where the
+/// protocol's vectors read it too.
 pub const response_body_max = http_response.page_max;
-/// Whether a page fits its response once encoded: for a Datastar
-/// request its size in the response depends on its line breaks
-/// (`http_response.page_fits`).
-pub const response_page_fits = http_response.page_fits;
 pub const ResponseBuffer = http_response.ResponseBuffer;
 
 // commit_and_encode removed — inlined into server.commit_dispatch.
@@ -814,13 +810,13 @@ pub const CommitResult = struct {
     response: http_response.Response,
 };
 
-/// Encode the HTTP response — shared by native and sidecar pipelines.
-/// Formats cookie header, wraps HTML in SSE framing or full-page headers.
+/// Encode a navigation's answer — shared by native and sidecar
+/// pipelines: the cookie header, and `html` behind its backfilled
+/// headers. The engine's answers are `framework/server_answers.zig`'s.
 pub fn encode_response(
     status: Status,
     html: []const u8,
     send_buf: []u8,
-    is_datastar_request: bool,
     identity: *const Identity,
     session: SessionChange,
     secret_key: *const [auth.key_length]u8,
@@ -833,49 +829,27 @@ pub fn encode_response(
     const buffer: ResponseBuffer =
         if (send_buf.len == http.response_large_max) .large else .connection;
     assert(send_buf.len == buffer.size());
-    // The callers checked the page (`server.zig`: `commit_render`,
-    // `page_refused`, `page_buffer_reserve`) and refused one that does
-    // not fit: past them, one is a bug, and is not cut.
-    if (!response_page_fits(buffer, is_datastar_request, html)) {
-        @panic("render output exceeded its response's buffer once encoded");
+    // A native page was rendered into the room `render_buf_for_response`
+    // gave it, and a sidecar's was held to `answer_page_max` where it was
+    // read: past them, one that does not fit is a bug, and is not cut.
+    if (html.len > response_body_max(buffer)) {
+        @panic("render output exceeded its response's buffer");
     }
-    if (is_datastar_request) {
-        var pos: usize = 0;
-        pos += sse.encode_headers(send_buf[pos..], set_cookie, null);
-        if (html.len > 0) {
-            const event_len = sse.encode_render_result(send_buf[pos..], html);
-            // Pair: the size `response_page_fits` checked is the size
-            // written. A second walk of the page: under `verify` only.
-            if (constants.verify) assert(event_len == sse.patch_event_size(html));
-            pos += event_len;
-        }
-        return .{
-            .status = status,
-            .response = .{ .offset = 0, .len = @intCast(pos), .after = .close },
-        };
-    } else {
-        // If `html` was already rendered directly into `send_buf` at
-        // the header reserve offset (full-page native path via
-        // `render_buf_for_response`), skip the copy. The pointer
-        // comparison is exact: render writes `html.ptr =
-        // &send_buf[http_response.header_reserve]` and returns the
-        // slice. encode_response only copies for SHM/sidecar paths
-        // where `html` lives in `entry.html` (a separate SHM buffer).
-        const dest = send_buf[http_response.header_reserve..];
-        const html_in_send_buf = html.len > 0 and html.ptr == dest.ptr;
-        if (html.len > 0 and !html_in_send_buf) {
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                dest[0..html.len],
-                html,
-            );
-        }
-        return .{
-            .status = status,
-            .response = http_response.backfill_headers(send_buf, html.len, set_cookie, false),
-        };
+    // If `html` was already rendered directly into `send_buf` at the
+    // header reserve offset (the native path via
+    // `render_buf_for_response`), skip the copy. The pointer comparison
+    // is exact: render writes `html.ptr =
+    // &send_buf[http_response.header_reserve]` and returns the slice.
+    // Only a sidecar's page, in its slot's own buffer, is copied.
+    const dest = send_buf[http_response.header_reserve..];
+    const html_in_send_buf = html.len > 0 and html.ptr == dest.ptr;
+    if (html.len > 0 and !html_in_send_buf) {
+        stdx.copy_disjoint(.exact, u8, dest[0..html.len], html);
     }
+    return .{
+        .status = status,
+        .response = http_response.backfill_headers(send_buf, html.len, set_cookie, false),
+    };
 }
 
 // Sidecar pipeline removed — sidecar now goes through the same

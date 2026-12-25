@@ -265,7 +265,7 @@ load of a page that has the script, where sig and run are applied
 once the page is read, after all of its markup (a placement or a
 removal never is, above). A request that came without it
 (a form or a link while the page's script is off, another program such
-as curl, a Datastar request) cannot carry one, so a render that writes
+as curl) cannot carry one, so a render that writes
 one for it fails before the commit: nothing is saved, the page says it
 needs its script, and the failure record names the cause
 `items_undeliverable`. If an action should also work without the

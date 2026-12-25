@@ -1,5 +1,9 @@
 # Active plans
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** An item below about its requests or events
+is history.
+
 ## Mission critical
 
 Defects that lose or misdirect a developer's code without a word. Fixed

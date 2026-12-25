@@ -862,9 +862,10 @@ pub fn cron_take(
 // A live page: `// live`
 //
 // On a line of a `[route]`'s block, beside its `// match`: a page of
-// the operation that a browser holds open (a Datastar GET) is sent
-// again when a table it read is written. The word alone, once. Only a
-// read with a GET match and a [render] may be live (`live_check`).
+// the operation that a browser holds open (the engine's stream) is
+// sent again when a table it read is written. The word alone, once.
+// Only a read with a GET match and a [render] may be live
+// (`live_check`).
 // =====================================================================
 
 /// What a `live` directive says: the text after the word, which is

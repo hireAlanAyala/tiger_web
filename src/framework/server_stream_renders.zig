@@ -31,8 +31,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
         const Streams = @FieldType(Server, "live").Streams;
 
-        /// At the first dispatch of a request routed to `operation`: a
-        /// Datastar GET, or the engine's GET with `Kissly-Stream: 1`
+        /// At the first dispatch of a request routed to `operation`: the
+        /// engine's GET with `Kissly-Stream: 1`
         /// (`docs/plans/client-travel.md`, section 5), over HTTP/1.1 to
         /// a live operation takes a place
         /// before any handler runs (`.stream`), or is refused and
@@ -50,7 +50,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             if (!App.is_live(operation)) return .none;
             const request = &conn.request.?;
             switch (request.client) {
-                .datastar, .engine_stream => {},
+                .engine_stream => {},
                 .navigation, .engine_call => return .none,
             }
             if (request.http_1_0) return .none;
@@ -124,13 +124,12 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         /// terminating chunk. The engine resolves the call and does not
         /// send it again by itself (`stream_call_failed_respond`).
         ///
-        /// Any other (Datastar's, the engine's page stream or its
-        /// reopening, order 0) is answered as a refusal is, never with
-        /// the failure page: an event appended to a page that is fine,
-        /// and a clean end, after which Datastar never asks again, so
-        /// that the page would not be live until reloaded. The retry is
-        /// the one a refusal now would be told (`Streams.retry_now`), not
-        /// counted as a refusal: its own counter.
+        /// Any other (the engine's page stream or its reopening, order
+        /// 0) is answered as a refusal is, never with the failure page:
+        /// nobody asked for anything, the page is fine, and the next
+        /// answer may be its page. The retry is the one a refusal now
+        /// would be told (`Streams.retry_now`), not counted as a refusal:
+        /// its own counter.
         pub fn stream_first_render_failed(
             server: *Server,
             conn: *Connection,
@@ -142,13 +141,9 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             assert(outcome != .saved_not_shown);
             server.tracer.count(.streams_first_render_failed, 1);
             server.live.place_release_unrendered(server.connections, conn, server.tick_count);
-            switch (conn.request.?.client) {
-                .engine_stream => |engine| if (engine.order != 0) {
-                    stream_call_failed_respond(server, conn, outcome, reference);
-                    return;
-                },
-                .datastar => {},
-                .navigation, .engine_call => unreachable,
+            if (conn.request.?.client.engine_stream.order != 0) {
+                stream_call_failed_respond(server, conn, outcome, reference);
+                return;
             }
             const random = server.state_machine.prng.int(u64);
             const retry_ms = server.live.streams.retry_now(server.tick_count, random);
@@ -162,7 +157,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         comptime {
             // The notice's event is one chunk of a stream, in the
             // connection's own send buffer with the terminating chunk.
-            assert(failure_page.engine_event_size_max <= http_response.engine_stream_event_max);
+            assert(failure_page.engine_event_size_max <= http_response.stream_event_max);
             assert(sse.stream_event_offset + failure_page.engine_event_size_max +
                 sse.stream_chunk_tail.len + sse.stream_end_chunk.len <= http.send_buf_max);
         }
@@ -203,9 +198,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         }
 
         /// Answer the ready stream request with a stream's headers and
-        /// one `retry` of `retry_ms`, with a new visitor's cookie, and
-        /// hold the connection until `ServerStreams.periodic` ends it
-        /// (`Connection.stream_refuse`, `constants.live_refusal_hold_ms`).
+        /// one `retry` of `retry_ms`, with a new visitor's cookie, ended
+        /// cleanly once sent (`Connection.stream_refuse`), and cut by
+        /// `ServerStreams.periodic` when it is not sent within its hold
+        /// (`constants.live_ending_hold_ms`).
         pub fn stream_retry_respond(server: *Server, conn: *Connection, retry_ms: u32) void {
             assert(conn.state == .ready);
             assert(retry_ms > 0);
@@ -215,15 +211,12 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 server.state_machine.secret_key,
             );
             const cookie = if (cookie_header.len > 0) cookie_header.slice() else null;
-            const sent = conn.stream_refuse(retry_ms, cookie);
+            conn.stream_refuse(retry_ms, cookie);
             switch (conn.state) {
-                // Sent within the call: its hold begins.
-                .refusing => if (sent == .sent) server.stream_sent(conn),
-                // The engine's ends cleanly once sent, held until it is.
                 .ending => server.live.ending_hold(server.connections, conn, server.tick_count),
-                // The engine's, sent whole within the call: ended, and
-                // freed when the kernel gives its receive back.
-                .closing => assert(conn.stream_client() == .engine),
+                // Sent whole within the call: ended, and freed when the
+                // kernel gives its receive back.
+                .closing => {},
                 .free, .receiving, .ready, .sending, .sending_file, .streaming => unreachable,
             }
         }
@@ -363,11 +356,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             // Pair: `stream_page_refused` refused a session change and a
             // page a stream does not carry.
             assert(slot.sidecar.handle_session == .none);
-            // A walk of the page: `stream_page_refused` checked it. The
-            // engine's event is checked where it is written.
-            if (constants.verify and !slot.sidecar.items_kept) {
-                assert(http_response.stream_page_fits(slot.sidecar.html()));
-            }
+            assert(slot.sidecar.items_kept);
             const entry = &server.live.streams.entries[slot.stream.?];
             assert(entry.rendering);
             assert(entry.counter_dispatched <= slot.reads_counter.?);
@@ -410,7 +399,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 .none,
                 server.state_machine.secret_key,
             );
-            const event_len = if (ended == .send) stream_event_write(slot, conn) else 0;
+            const event_len = if (ended == .send)
+                Server.Answers.stream_event_write(slot, conn)
+            else
+                0;
             // Kept before the slot is let go: the request held a slot and
             // made its CALLs under it, and the notice of an engine's call
             // names it, as any call's does.
@@ -440,21 +432,6 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             return false;
         }
 
-        /// The event of the page of `slot`, written at
-        /// `sse.stream_event_offset` of its connection's send buffer for
-        /// `stream_open_written` or `stream_event_written`: the engine's
-        /// `kissly` event, or a Datastar patch event. Its length.
-        fn stream_event_write(slot: *const PipelineSlot, conn: *Connection) usize {
-            switch (conn.stream_client()) {
-                .engine => return Server.Answers.stream_event_write(slot, conn),
-                .datastar => {},
-            }
-            return sse.encode_patch_event(
-                conn.send_buf[sse.stream_event_offset..],
-                slot.sidecar.html(),
-            );
-        }
-
         /// A re-render ended with a page: sent as the stream's next
         /// event, unless it is the page sent last, or the stream ended
         /// while the render ran. Never a failure page.
@@ -471,7 +448,10 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 monotonic_ns(server),
                 page,
             );
-            const event_len = if (ended == .send) stream_event_write(slot, conn) else 0;
+            const event_len = if (ended == .send)
+                Server.Answers.stream_event_write(slot, conn)
+            else
+                0;
             assert(server.commit_dispatch_entered);
             server.commit_dispatch_completed = true;
             server.pipeline_reset(slot);
@@ -567,8 +547,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
         }
 
         /// Null when a stream's first page, answered with no session
-        /// change, fits a stream's event (`stream_page_fits`: a stream
-        /// never borrows a large buffer). Otherwise what its client is
+        /// change, fits a stream's event (`Answers.stream_refused`: a
+        /// stream never borrows a large buffer). Otherwise what its client is
         /// told, with a warning: a session change answered by a live
         /// operation is a violation; a page too long for a stream fails
         /// (a violation past what the SDK lets through, as for any page).
@@ -581,20 +561,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                     "stream and answered a session change", .{ slot.reference, operation });
                 return .violation;
             }
-            if (slot.sidecar.items_kept) return Server.Answers.stream_refused(slot);
-            const html = slot.sidecar.html();
-            if (http_response.stream_page_fits(html)) return null;
-            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
-                "is {d} bytes, a stream's limit is {d} (each line break takes more)", .{
-                slot.reference,
-                operation,
-                html.len,
-                http_response.stream_page_max,
-            });
-            // Pair: the SDK's `page_max` was held where the answer was
-            // read (`sidecar_answer.zig`, `items_read`).
-            assert(html.len <= http_response.answer_page_max);
-            return .failed;
+            assert(slot.sidecar.items_kept);
+            return Server.Answers.stream_refused(slot);
         }
     };
 }

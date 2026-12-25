@@ -1,5 +1,9 @@
 # Plan: Sidecar Batching — Port TB's `MultiBatchEncoder`, Plus a Novel Heterogeneous Executor
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Where it is named below, read a call of
+the engine.
+
 **Status:** active. Spec revised 2026-05-05 — round 2 of TB-perspective review closed. Adopts Option A (TB-faithful): CALL frame persists end-to-end through WAL, replay re-decodes via `MultiBatchDecoder`.
 **Goal:** amortize the 16.5µs per-request SHM round-trip across N requests by batching multiple requests in one CALL frame. Projected: 2.6× sidecar throughput at N=4 (29K → ~75K for TS, 37K → ~95K for Zig sidecar). Closes most of the gap to native (99K).
 **Approach:** port TigerBeetle's `src/vsr/multi_batch.zig` framing primitive verbatim. Build a **novel heterogeneous executor on top of it** — this is *not* a TB port and is acknowledged as our own design, with the load-bearing TB invariants (atomic-at-frame-layer, replay-deterministic, bounded, fuzzable) preserved.

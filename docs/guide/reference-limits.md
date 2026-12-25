@@ -51,7 +51,7 @@ whole reasoning is written beside it.
 - **A page a handler renders:** 130,560 bytes. A page over a connection's own
   64 KiB borrows a 128 KiB buffer; a larger page fills a response the client
   waits on whole, so paginate. `http_response.page_max`
-- **A live page, as one event of its stream:** 65,095 bytes. A stream never
+- **A live page, as one event of its stream:** 65,041 bytes. A stream never
   borrows a larger buffer: one per stream would be held for the stream's whole
   life. `stream_page_max`
 - **Pieces a render writes on `page`:** 16. A render sends a picture, an

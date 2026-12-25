@@ -1,5 +1,8 @@
 # Roadmap v0 — Feature track (preserved 2026-05-06)
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Where it is named below, read the engine.
+
 This is the prior roadmap, preserved as v0 when the foundation-first sequence
 landed in `roadmap_v1.md`. Items here are still real work, but the dependency
 chain in v1 (Release → Logs → Replay → Batching) gates several of them. After

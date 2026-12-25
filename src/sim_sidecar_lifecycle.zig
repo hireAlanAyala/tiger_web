@@ -173,7 +173,7 @@ test "sidecar: down at startup → nothing applied" {
     try expect_failures_counted(&h, failures_before, .requests, .nothing_applied, 1);
 }
 
-test "sidecar: down at startup, a Datastar request gets the failure as an event" {
+test "sidecar: down at startup, an engine's call gets the failure as a notice" {
     // Answered before any slot exists: the kind of request is known
     // from the request itself, set where it is first parsed.
     var h: TestHarness = undefined;
@@ -183,10 +183,10 @@ test "sidecar: down at startup, a Datastar request gets the failure as an event"
     try std.testing.expect(!h.server.sidecar_any_ready());
 
     h.connect_http();
-    h.inject_post_datastar();
+    h.inject_post_call();
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try resp.expect_failure_datastar(.nothing_applied);
+    try resp.expect_failure_notice(.nothing_applied);
 }
 
 test "sidecar: disconnect mid-request → nothing applied" {

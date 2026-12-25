@@ -31,7 +31,7 @@ const handler_random = @import("handler_random.zig");
 /// input) or in the prefetch data (storage results). The framework context
 /// is "things about the request environment that aren't the request itself."
 ///
-/// Response wrapping (full-page HTML vs SSE-framed datastar fragment) is
+/// Response wrapping (full-page HTML vs one event of the engine) is
 /// chosen by the framework at encode time from the connection's request
 /// headers — handlers do not see or branch on the wrapping mode.
 pub fn FrameworkCtxType(comptime Identity: type) type {

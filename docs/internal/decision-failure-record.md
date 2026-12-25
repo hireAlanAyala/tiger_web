@@ -1,5 +1,10 @@
 # Decision: the failure record
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The notice below is the engine's notice,
+one `kissly` event, and `items_undeliverable` is a navigation's of a
+page without the engine.
+
 Decided by the owner on 2026-12-12 (`docs/plans/developer-primitives.md`,
 "The failure record: decided 2026-12-12"), built the same day. For
 users: `docs/guide/failures.md`. Code: `src/framework/failure_record.zig`

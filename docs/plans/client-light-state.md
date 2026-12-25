@@ -1,5 +1,9 @@
 # The client's light state: `sig`, `{{ }}`, `operation`, and the server's pages
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** A live page's event of one line now holds
+65,041 bytes of page.
+
 The browser side of the framework: the state a page holds in the
 browser, how a developer writes it, how the server's answers change
 it, and how the browser sends. Ruled by the owner on 2026-12-22 ("Lets

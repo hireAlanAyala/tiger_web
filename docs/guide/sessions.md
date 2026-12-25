@@ -70,8 +70,8 @@ export function handle(_ctx: HandleContext) {
 - An action a worker submits and a cron cannot sign in or out:
   there is no browser to tell. The SDK refuses it.
 - Signing in or out ends the browser's open [live pages'](live-partial-updates.md)
-  streams. Datastar opens them again, and the pages come back rendered
-  for the new user.
+  streams. The pages open them again by themselves, and come back
+  rendered for the new user.
 
 ## How long a sign-in lasts
 

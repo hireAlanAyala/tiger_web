@@ -26,7 +26,7 @@ const build_wire_frame = @import("sim_io.zig").build_wire_frame;
 const shm_process = @import("framework/shm_process.zig");
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
-const sse = @import("framework/sse.zig");
+const kissly = @import("framework/kissly.zig");
 const wal_framework = @import("framework/wal.zig");
 const EntryHeader = wal_framework.EntryHeader;
 const revocations = @import("framework/revocations.zig");
@@ -2417,10 +2417,16 @@ pub const TestHarness = struct {
         h.io.inject_post(http_slot, "/products", h.post_body(&body_buf));
     }
 
-    /// The same POST, made by Datastar: its answer is an event stream.
-    pub fn inject_post_datastar(h: *TestHarness) void {
+    /// The same POST, made by the browser engine: a call, answered with
+    /// one event.
+    pub fn inject_post_call(h: *TestHarness) void {
         var body_buf: [128]u8 = undefined;
-        h.io.inject_post_datastar(http_slot, "/products", h.post_body(&body_buf));
+        h.io.inject_post_call(
+            http_slot,
+            "/products",
+            h.post_body(&body_buf),
+            App.engine_build,
+        );
     }
 
     pub fn post_body(h: *TestHarness, body_buf: *[128]u8) []const u8 {
@@ -2733,7 +2739,7 @@ pub const TestHarness = struct {
     }
 
     /// Run until HTTP response arrives. Tries both a response with a
-    /// length and one ended by the close (a Datastar answer).
+    /// length and one ended by the close (an event stream's answer).
     pub fn wait_response(h: *TestHarness) ?SimIO.HttpResponse {
         for (0..max_wait_ticks) |_| {
             h.tick_all();
@@ -3435,7 +3441,7 @@ pub const Answer = struct {
     }
 
     /// A page of exactly `content`, as the list's one html item: one
-    /// with line breaks, for a Datastar request's event.
+    /// with line breaks, each a data line of an engine's event.
     pub fn page_bytes(answer: *Answer, content: []const u8) void {
         answer.items_html_header(content.len);
         stdx.copy_disjoint(.exact, u8, answer.buf[answer.len..][0..content.len], content);
@@ -3453,21 +3459,20 @@ pub const Answer = struct {
     }
 };
 
-/// A Datastar response's body carries `page` whole: its one
-/// patch-elements event, read back as the browser reads it
-/// (`sse.read_event_value`), is the page with each line break (CR LF,
-/// CR or LF) as LF. Every line of the page is a data line of its own.
-pub fn expect_datastar_page(body: []const u8, page: []const u8) !void {
-    const read_buf = try std.testing.allocator.alloc(u8, body.len);
-    defer std.testing.allocator.free(read_buf);
+/// An answer to the browser engine carries `page` whole: its one event,
+/// of one html item, is `page` with each line a data line of its own.
+pub fn expect_call_page(body: []const u8, page: []const u8) !void {
+    const items = [_]kissly.Item{.{ .kind = .html, .bytes = page }};
+    const event_buf = try std.testing.allocator.alloc(u8, kissly.event_size(&items));
+    defer std.testing.allocator.free(event_buf);
 
-    const expected = try std.testing.allocator.alloc(u8, page.len);
-    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(page_event(event_buf, page), body);
+}
 
-    const read = sse.read_event_value(body, "datastar-patch-elements", "elements", read_buf) orelse
-        return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(sse.line_breaks_as_lf(page, expected), read);
-    try std.testing.expectEqual(sse.patch_event_size(page), body.len);
+/// The event of an answer of one html item, `page`, by the build of the
+/// server under test, written into `buf`.
+pub fn page_event(buf: []u8, page: []const u8) []const u8 {
+    return @import("sim_io.zig").page_event(buf, App.engine_build, page);
 }
 
 /// What the server gave up on, as its metrics count it

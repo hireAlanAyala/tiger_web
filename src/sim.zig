@@ -77,17 +77,8 @@ fn run_until_response(server: *Server, io: *SimIO, client_index: usize, max_tick
     return null;
 }
 
-fn run_until_close_response(server: *Server, io: *SimIO, client_index: usize, max_ticks: usize) ?SimIO.HttpResponse {
-    for (0..max_ticks) |_| {
-        server.tick();
-        io.run_for_ns(10 * std.time.ns_per_ms);
-        if (io.read_close_response(client_index)) |resp| return resp;
-    }
-    return null;
-}
-
 /// Clear the response and reconnect the client for the next request.
-/// SSE responses use Connection: close; non-SSE use keep-alive.
+/// A request may have asked its connection closed.
 /// Reconnecting works for both: keep-alive connections close when
 /// the old fd becomes unreachable (new fd assigned).
 fn clear_and_reconnect(io: *SimIO, server: *Server, client_index: usize) void {
@@ -994,12 +985,11 @@ test "cross-site: a write from another site is refused and changes nothing; othe
     }
 }
 
-test "no engine: the engine's headers name no engine call; with Datastar's, Datastar's" {
+test "no engine: the engine's headers name no engine call: a navigation" {
     // The shop's build has no engine (`App.engine_build` is 0):
     // `Kissly-Request` gives only the order of dispatch
-    // (`Answers.client_of`). With `Datastar-Request` beside it the
-    // request is Datastar's; alone, a navigation. No notice of the
-    // engine's is ever written, nor its build checked.
+    // (`Answers.client_of`), and the request is a navigation. No notice
+    // of the engine's is ever written, nor its build checked.
     comptime assert(App.engine_build == 0);
     var seed_prng = PRNG.from_seed_testing();
     var io = SimIO.init(seed_prng.int(u64));
@@ -1030,17 +1020,8 @@ test "no engine: the engine's headers name no engine call; with Datastar's, Data
     // A build that is no build of this server: not told it is out of date.
     const kissly_headers = "Kissly-Request: 0000000000000000000000000000a11e 3\r\n" ++
         "Kissly-Build: 00000000000000000000000000000001\r\n";
-    io.inject_get_with_headers(0, "/products", kissly_headers ++ "Datastar-Request: true\r\n");
-    const datastar = run_until_close_response(&server, &io, 0, 300) orelse
-        return error.TestUnexpectedResult;
-    try datastar.expect_ok();
-    const patch = "event: datastar-patch-elements\n";
-    try std.testing.expect(std.mem.startsWith(u8, datastar.body, patch));
-    try std.testing.expect(!body_contains(datastar.body, "event: kissly"));
-    try std.testing.expect(failure_page.notice_of(datastar.body) == null);
-    clear_and_reconnect(&io, &server, 0);
 
-    // Alone: the navigation's page, as without them.
+    // The navigation's page, as without them.
     io.inject_get(0, "/products");
     const plain = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
@@ -1058,18 +1039,18 @@ test "no engine: the engine's headers name no engine call; with Datastar's, Data
     try std.testing.expect(!body_contains(page.body, "event:"));
     clear_and_reconnect(&io, &server, 0);
 
-    // A cross-site write with both: Datastar's failure page, not a notice.
+    // A cross-site write: the navigation's failure page, not a notice.
     const mark = marks.check("cross-site write refused");
     io.inject_post_with_headers(
         0,
         "/collections",
         "{\"id\":\"c2000000000000000000000000000001\",\"name\":\"Refused\"}",
-        kissly_headers ++ "Datastar-Request: true\r\nSec-Fetch-Site: cross-site\r\n",
+        kissly_headers ++ "Sec-Fetch-Site: cross-site\r\n",
     );
-    const refused = run_until_close_response(&server, &io, 0, 300) orelse
+    const refused = run_until_response(&server, &io, 0, 300) orelse
         return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try refused.expect_failure_datastar(.failed);
+    try refused.expect_failure(.failed);
     try std.testing.expect(failure_page.notice_of(refused.body) == null);
 }
 
@@ -1103,11 +1084,6 @@ test "mark: accept failure logs warning" {
     run_ticks(&server, &io, 10);
     // Client connected but never accepted — no connection used.
     try std.testing.expectEqual(@as(u32, 0), server.connections_used);
-}
-
-test "mark: SSE mutation triggers follow-up" {
-    // Follow-up path was removed when handlers started owning the complete
-    // response. SSE mutations are now rendered directly by the handler.
 }
 
 // =====================================================================
@@ -1589,13 +1565,13 @@ test "two-phase order — completion after timeout expires" {
     // Advance time past the order timeout.
     time_sim.advance(message.order_timeout_seconds + 1);
 
-    // Worker tries to complete — order_expired error in the SSE fragment.
-    io.inject_post_datastar(
+    // Worker tries to complete — order_expired error on the page.
+    io.inject_post(
         1,
         "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
-    const resp = run_until_close_response(&server, &io, 1, 2000) orelse return error.TestUnexpectedResult;
+    const resp = run_until_response(&server, &io, 1, 2000) orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
     try std.testing.expect(body_contains(resp.body, "Order Expired"));
     io.clear_response(1);
@@ -1800,13 +1776,13 @@ test "cancel order — client cancels, worker completion rejected" {
     try std.testing.expect(body_contains(cancel_resp.body, "Order cancelled"));
     clear_and_reconnect(&io, &server, 0);
 
-    // Worker tries to complete — rejected (order not pending, error in SSE fragment).
-    io.inject_post_datastar(
+    // Worker tries to complete — rejected (order not pending, error on the page).
+    io.inject_post(
         1,
         "/orders/" ++ test_order_uuid ++ "/complete",
         "{\"result\":\"confirmed\"}",
     );
-    const complete_resp = run_until_close_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
+    const complete_resp = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
     try complete_resp.expect_ok();
     try std.testing.expect(body_contains(complete_resp.body, "Order is not pending"));
     io.clear_response(1);
@@ -1870,9 +1846,9 @@ test "cancel order — cancel already confirmed is rejected" {
     _ = run_until_response(&server, &io, 1, 500) orelse return error.TestUnexpectedResult;
     io.clear_response(1);
 
-    // Client tries to cancel — too late (order not pending, error in SSE fragment).
-    io.inject_post_datastar(0, "/orders/" ++ test_order_uuid ++ "/cancel", "");
-    const cancel_resp = run_until_close_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
+    // Client tries to cancel — too late (order not pending, error on the page).
+    io.inject_post(0, "/orders/" ++ test_order_uuid ++ "/cancel", "");
+    const cancel_resp = run_until_response(&server, &io, 0, 500) orelse return error.TestUnexpectedResult;
     try cancel_resp.expect_ok();
     try std.testing.expect(body_contains(cancel_resp.body, "Order is not pending"));
     clear_and_reconnect(&io, &server, 0);
@@ -1950,6 +1926,7 @@ const Fuzzer = struct {
     }
 
     fn step(self: *Fuzzer, action: FuzzAction, prng: *PRNG, io: *SimIO, server: *Server, storage: *App.Storage) void {
+        io.close_asked = prng.boolean();
         switch (action) {
             .connect_client => self.step_connect(prng, io, server),
             .disconnect_client => self.step_disconnect(prng, io, server),
@@ -2009,13 +1986,8 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id: u128 = prng.int(u128) | 1;
         const body = self.gen_product_body(prng, id);
-        const resp = if (prng.boolean()) blk: {
-            io.inject_post_datastar(client, "/products", body);
-            break :blk run_until_close_response(server, io, client, 500);
-        } else blk: {
-            io.inject_post(client, "/products", body);
-            break :blk run_until_response(server, io, client, 300);
-        };
+        io.inject_post(client, "/products", body);
+        const resp = run_until_response(server, io, client, 300);
         if (resp) |r| {
             if (r.is_ok() and self.product_count < id_pool_max) {
                 self.product_ids[self.product_count] = id;
@@ -2047,13 +2019,8 @@ const Fuzzer = struct {
             3 => "/products?price_min=100&price_max=5000",
             else => unreachable,
         };
-        if (prng.boolean()) {
-            io.inject_get_datastar(client, path);
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_get(client, path);
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_get(client, path);
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2075,13 +2042,8 @@ const Fuzzer = struct {
         const id = self.pick_known_product(prng);
         const body = self.gen_product_body(prng, id);
         const path = path_with_id(&self.path_buf, "/products/", id);
-        if (prng.boolean()) {
-            io.inject_put_datastar(client, path, body);
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_put(client, path, body);
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_put(client, path, body);
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2092,13 +2054,8 @@ const Fuzzer = struct {
         const idx = prng.int_inclusive(u32, self.product_count - 1);
         const id = self.product_ids[idx];
         const path = path_with_id(&self.path_buf, "/products/", id);
-        const resp = if (prng.boolean()) blk: {
-            io.inject_delete_datastar(client, path);
-            break :blk run_until_close_response(server, io, client, 500);
-        } else blk: {
-            io.inject_delete(client, path);
-            break :blk run_until_response(server, io, client, 300);
-        };
+        io.inject_delete(client, path);
+        const resp = run_until_response(server, io, client, 300);
         if (resp) |r| {
             if (r.is_ok()) {
                 // Remove from pool by swapping with last.
@@ -2139,13 +2096,8 @@ const Fuzzer = struct {
         );
         const qty = prng.range_inclusive(u32, 1, 50);
         const body = self.gen_transfer_body(qty);
-        if (prng.boolean()) {
-            io.inject_post_datastar(client, path, body);
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_post(client, path, body);
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_post(client, path, body);
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2156,13 +2108,8 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id: u128 = prng.int(u128) | 1;
         const body = self.gen_collection_body(prng, id);
-        const resp = if (prng.boolean()) blk: {
-            io.inject_post_datastar(client, "/collections", body);
-            break :blk run_until_close_response(server, io, client, 500);
-        } else blk: {
-            io.inject_post(client, "/collections", body);
-            break :blk run_until_response(server, io, client, 300);
-        };
+        io.inject_post(client, "/collections", body);
+        const resp = run_until_response(server, io, client, 300);
         if (resp) |r| {
             if (r.is_ok() and self.collection_count < id_pool_max) {
                 self.collection_ids[self.collection_count] = id;
@@ -2177,26 +2124,16 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id = self.pick_collection_id(prng);
         const path = path_with_id(&self.path_buf, "/collections/", id);
-        if (prng.boolean()) {
-            io.inject_get_datastar(client, path);
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_get(client, path);
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_get(client, path);
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
     fn step_list_collections(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
         self.ensure_connected(io, server);
         const client = self.pick_connected(prng);
-        if (prng.boolean()) {
-            io.inject_get_datastar(client, "/collections");
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_get(client, "/collections");
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_get(client, "/collections");
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2207,13 +2144,8 @@ const Fuzzer = struct {
         const idx = prng.int_inclusive(u32, self.collection_count - 1);
         const id = self.collection_ids[idx];
         const path = path_with_id(&self.path_buf, "/collections/", id);
-        const resp = if (prng.boolean()) blk: {
-            io.inject_delete_datastar(client, path);
-            break :blk run_until_close_response(server, io, client, 500);
-        } else blk: {
-            io.inject_delete(client, path);
-            break :blk run_until_response(server, io, client, 300);
-        };
+        io.inject_delete(client, path);
+        const resp = run_until_response(server, io, client, 300);
         if (resp) |r| {
             if (r.is_ok()) {
                 self.collection_count -= 1;
@@ -2236,13 +2168,8 @@ const Fuzzer = struct {
             "/products/",
             prod_id,
         );
-        if (prng.boolean()) {
-            io.inject_bytes(client, build_simple_request_datastar(&self.body_buf, "POST ", path));
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_bytes(client, build_simple_request(&self.body_buf, "POST ", path));
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_bytes(client, build_simple_request(&self.body_buf, "POST ", path, io.close_asked));
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2259,13 +2186,8 @@ const Fuzzer = struct {
             "/products/",
             prod_id,
         );
-        if (prng.boolean()) {
-            io.inject_bytes(client, build_simple_request_datastar(&self.body_buf, "DELETE ", path));
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_bytes(client, build_simple_request(&self.body_buf, "DELETE ", path));
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_bytes(client, build_simple_request(&self.body_buf, "DELETE ", path, io.close_asked));
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2277,13 +2199,8 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id: u128 = prng.int(u128) | 1;
         const body = self.gen_order_body(prng, id);
-        const resp = if (prng.boolean()) blk: {
-            io.inject_post_datastar(client, "/orders", body);
-            break :blk run_until_close_response(server, io, client, 500);
-        } else blk: {
-            io.inject_post(client, "/orders", body);
-            break :blk run_until_response(server, io, client, 300);
-        };
+        io.inject_post(client, "/orders", body);
+        const resp = run_until_response(server, io, client, 300);
         if (resp) |r| {
             if (r.is_ok() and self.order_count < id_pool_max) {
                 self.order_ids[self.order_count] = id;
@@ -2310,13 +2227,8 @@ const Fuzzer = struct {
             w.raw("\"");
         }
         w.raw("}");
-        if (prng.boolean()) {
-            io.inject_post_datastar(client, path, w.slice());
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_post(client, path, w.slice());
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_post(client, path, w.slice());
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2325,13 +2237,8 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id = self.pick_order_id(prng);
         const path = path_with_id_suffix(&self.path_buf, "/orders/", id, "/cancel");
-        if (prng.boolean()) {
-            io.inject_post_datastar(client, path, "");
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_post(client, path, "");
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_post(client, path, "");
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2340,43 +2247,25 @@ const Fuzzer = struct {
         const client = self.pick_connected(prng);
         const id = self.pick_order_id(prng);
         const path = path_with_id(&self.path_buf, "/orders/", id);
-        if (prng.boolean()) {
-            io.inject_get_datastar(client, path);
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_get(client, path);
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_get(client, path);
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
     fn step_list_orders(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
         self.ensure_connected(io, server);
         const client = self.pick_connected(prng);
-        if (prng.boolean()) {
-            io.inject_get_datastar(client, "/orders");
-            _ = run_until_close_response(server, io, client, 500);
-        } else {
-            io.inject_get(client, "/orders");
-            _ = run_until_response(server, io, client, 300);
-        }
+        io.inject_get(client, "/orders");
+        _ = run_until_response(server, io, client, 300);
         clear_and_reconnect(io, server, client);
     }
 
     fn step_page_load_dashboard(self: *Fuzzer, prng: *PRNG, io: *SimIO, server: *Server) void {
         self.ensure_connected(io, server);
         const client = self.pick_connected(prng);
-        const datastar = prng.boolean();
-
-        if (datastar) {
-            io.inject_get_datastar(client, "/");
-        } else {
-            io.inject_get(client, "/");
-        }
-
-        // Dashboard uses Connection: close (no Content-Length).
-        // Run enough ticks for the full response to arrive (partial sends).
-        _ = run_until_close_response(server, io, client, 500);
+        io.inject_get(client, "/");
+        // Enough ticks for the full response to arrive (partial sends).
+        _ = run_until_response(server, io, client, 500);
         clear_and_reconnect(io, server, client);
     }
 
@@ -2600,21 +2489,18 @@ fn path_with_two_ids(buf: *[256]u8, prefix: []const u8, id1: u128, middle: []con
 }
 
 /// Build "METHOD /path HTTP/1.1\r\nCookie: ...\r\n\r\n" for bodyless requests.
-fn build_simple_request(buf: *[2048]u8, method: []const u8, path: []const u8) []const u8 {
-    return build_simple_request_with_headers(buf, method, path, "");
-}
-
-fn build_simple_request_datastar(buf: *[2048]u8, method: []const u8, path: []const u8) []const u8 {
-    return build_simple_request_with_headers(buf, method, path, "Datastar-Request: true\r\n");
-}
-
-fn build_simple_request_with_headers(buf: *[2048]u8, method: []const u8, path: []const u8, extra_headers: []const u8) []const u8 {
+fn build_simple_request(
+    buf: *[2048]u8,
+    method: []const u8,
+    path: []const u8,
+    close_asked: bool,
+) []const u8 {
     var w = BufWriter{ .buf = buf };
     w.raw(method);
     w.raw(path);
     w.raw(" HTTP/1.1\r\n");
     w.pos += write_cookie_header(default_cookie, buf[w.pos..]);
-    w.raw(extra_headers);
+    if (close_asked) w.raw(SimIO.close_header);
     w.raw("\r\n");
     return w.slice();
 }

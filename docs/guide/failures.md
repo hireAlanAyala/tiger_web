@@ -54,9 +54,8 @@ tiger-web replay tiger_web.db 3f9a0c51d27e4b8890a1c6d2e5f70b13
 
 Copy a command and run it in your project's directory: the first
 shows everything the record holds, the second runs your handlers again
-on the request (below, "Replay"). A page of a Datastar request shows
-the same in its notice at the top of the screen; a click in the record
-does not close the notice, so you can select the commands.
+on the request (below, "Replay"). When the page's script made the
+request, the page shows the same in its failure notice.
 
 What the page says beside the record:
 
@@ -70,7 +69,8 @@ What the page says beside the record:
   handlers, or its inputs were not kept.
 
 Your handler's error text is shown as text, whatever it holds: HTML in
-it is not markup, and a line break in it cannot end the Datastar event.
+it is not markup, and a line break in it cannot end the event a page's script is answered
+with.
 
 Only a server started with `--failures-on-page` does this, and only
 `dev` passes it. A server you deploy with `tiger-web start` says only

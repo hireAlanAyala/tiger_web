@@ -997,7 +997,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub fn stream_sent(server: *Server, conn: *Connection) void {
             switch (conn.state) {
                 .streaming => server.live.sent(server.connections, conn, server.tick_count),
-                .refusing => server.live.refusal_sent(server.connections, conn, server.tick_count),
                 .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
                     unreachable;
                 },
@@ -2155,7 +2154,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Callback: a stream's send ended.
-        /// Also a refusal's answer sent: its hold begins.
         fn on_connection_stream_sent(ctx: *anyopaque, conn: *Connection) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             server.stream_sent(conn);
@@ -3207,16 +3205,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const ro = Storage.ReadView.init(sm.storage);
             // Full-page path renders directly into `send_buf[header_reserve..]`
-            // so encode_response can skip the body copy. SSE path uses
-            // the scratch buffer because SSE framing wraps the body.
+            // so encode_response can skip the body copy.
             // See `App.render_buf_for_response` for the rationale.
             // The engine's call is answered with the page as its one html
             // item (`Answers.native_write`), written from the scratch
-            // buffer as a Datastar page is.
-            const render_buf = App.render_buf_for_response(
-                &conn.send_buf,
-                conn.client() != .navigation,
-            );
+            // buffer, because the event's framing wraps the page.
+            const client = conn.client();
+            const render_buf = App.render_buf_for_response(&conn.send_buf, client);
             const html = handler.handler_render(
                 slot.cache.?,
                 msg.operation,
@@ -3226,45 +3221,33 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 ro,
             ) orelse return false; // sidecar render in-flight
 
-            // A Datastar page is rendered into a scratch buffer the size
+            // The engine's page is rendered into a scratch buffer the size
             // of a connection's send buffer, which holds less once the
             // event's framing is added, and less again for each line
             // break the page holds (each line is a data line of its own,
-            // `http_response.page_fits`): a page that fits the one and
-            // not the other is made and cannot be sent. (A full page is
+            // `Answers.native_fits`): a page that fits the one and not
+            // the other is made and cannot be sent. (A full page is
             // rendered into the send buffer behind the room for its
             // headers, and fits.) This is after the commit: when it kept
             // a write or a dispatch, they stand, and the client is told
             // so. When it kept nothing (a read, or a mutation whose
             // handle wrote nothing), nothing was changed, and the same
             // request makes the same page.
-            const client = conn.client();
             const fits = switch (client) {
                 .engine_call, .engine_stream => Answers.native_fits(html),
-                .navigation, .datastar => App.response_page_fits(
-                    .connection,
-                    client == .datastar,
-                    html,
-                ),
+                .navigation => fits: {
+                    assert(html.len <= App.response_body_max(.connection));
+                    break :fits true;
+                },
             };
             if (!fits) {
                 log.mark.warn("ref={x:0>32}: render: the page of .{s} is {d} bytes, the " ++
-                    "limit is {d}{s}", .{
+                    "limit is {d} for the engine's call of one line (each line break takes " ++
+                    "more)", .{
                     slot.reference,
                     @tagName(msg.operation),
                     html.len,
-                    switch (client) {
-                        .engine_call, .engine_stream => Answers.native_page_max,
-                        .navigation => App.response_body_max(.connection, false),
-                        .datastar => App.response_body_max(.connection, true),
-                    },
-                    switch (client) {
-                        .engine_call, .engine_stream => " for the engine's call of one line " ++
-                            "(each line break takes more)",
-                        .datastar => " for a Datastar request of one line " ++
-                            "(each line break takes 15 more)",
-                        .navigation => "",
-                    },
+                    Answers.native_page_max,
                 });
                 if (slot.native_applied) assert(msg.operation.is_mutation());
                 const outcome: CancelOutcome =
@@ -3314,13 +3297,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     server.respond(conn, response.offset, response.len, response.after);
                     return;
                 },
-                .navigation, .datastar => {},
+                .navigation => {},
             }
             const commit_result = App.encode_response(
                 pipeline_resp.status,
                 html,
                 &conn.send_buf,
-                conn.client() == .datastar,
                 &slot.identity.?,
                 pipeline_resp.session,
                 sm.secret_key,
@@ -3384,19 +3366,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Null when the page of a parsed answer fits the response it
         /// is for once encoded, in a large buffer if not in the
-        /// connection's own (`App.response_page_fits(.large, ...)`: a
-        /// Datastar page by its size as an event, a data line for each
-        /// of its lines); otherwise, with a warning, the render's
+        /// connection's own; otherwise, with a warning, the render's
         /// failure. A page the SDK refuses (`answer.ts`, `itemsEncode`:
         /// over `page_max`, one number for every form) was refused, a
-        /// violation, where the answer was read (`items_read`); a page
-        /// within it whose lines' framing does not fit just fails. Checked
-        /// here, before `.execute_writes`, so a page that cannot be
-        /// sent fails the request with none of its writes applied. A
-        /// submitted operation and a cron's run have no browser and no
-        /// render (the SDK renders only for a CALL with a visitor):
-        /// any page from them is a violation, as a session change from
-        /// them is.
+        /// violation, where the answer was read (`items_read`); one
+        /// within it always fits a navigation's plain document, and one
+        /// whose lines' framing does not fit the engine's event just
+        /// fails (`Answers.refused`). Checked here, before
+        /// `.execute_writes`, so a page that cannot be sent fails the
+        /// request with none of its writes applied. A submitted
+        /// operation and a cron's run have no browser and no render (the
+        /// SDK renders only for a CALL with a visitor): any page from
+        /// them is a violation, as a session change from them is.
         fn page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             const html_len = slot.sidecar.html_len;
@@ -3415,25 +3396,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             };
             if (slot.stream != null) return StreamRenders.stream_page_refused(slot);
             if (slot.sidecar.items_kept) return Answers.refused(slot, conn);
-            const datastar = conn.client() == .datastar;
-            if (App.response_page_fits(.large, datastar, slot.sidecar.html())) return null;
-            log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of .{s} " ++
-                "is {d} bytes, the limit is {d}{s}", .{
-                slot.reference,
-                @tagName(slot.sidecar.operation),
-                html_len,
-                App.response_body_max(.large, datastar),
-                if (datastar)
-                    " for a Datastar request of one line (each line break takes 15 more)"
-                else
-                    "",
-            });
-            // A page over the SDK's `page_max` was refused where the
-            // answer was read (`sidecar_answer.zig`, `items_read`), a
-            // violation: one within it that this request's budget does
-            // not fit is the render's failure.
+            // Pair: refused where it was read otherwise (`items_read`).
+            comptime assert(http_response.answer_page_max <= App.response_body_max(.large));
             assert(html_len <= http_response.answer_page_max);
-            return .failed;
+            return null;
         }
 
         /// Reserve the buffer the page will be sent from: none for a page
@@ -3453,12 +3419,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.items_kept) {
                 if (Answers.fits_connection(slot, conn)) return true;
             } else {
-                const html = slot.sidecar.html();
-                const datastar = conn.client() == .datastar;
-                // Pair: `page_refused` refused a page that does not fit this.
-                assert(html.len <= App.response_body_max(.large, datastar));
-                if (constants.verify) assert(App.response_page_fits(.large, datastar, html));
-                if (App.response_page_fits(.connection, datastar, html)) return true;
+                assert(conn.client() == .navigation);
+                const html_len = slot.sidecar.html_len;
+                // Pair: `page_refused` let it through.
+                assert(html_len <= App.response_body_max(.large));
+                if (html_len <= App.response_body_max(.connection)) return true;
             }
             slot.response_large = server.response_pool.acquire() orelse {
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the answer of .{s} " ++
@@ -4183,16 +4148,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 const html = slot.sidecar.html();
                 const buffer_kind: App.ResponseBuffer =
                     if (buffer == null) .connection else .large;
-                const datastar = conn.client() == .datastar;
-                assert(html.len <= App.response_body_max(buffer_kind, datastar));
-                if (constants.verify) {
-                    assert(App.response_page_fits(buffer_kind, datastar, html));
-                }
+                assert(conn.client() == .navigation);
+                assert(html.len <= App.response_body_max(buffer_kind));
                 break :response App.encode_response(
                     slot.sidecar.handle_status,
                     html,
                     send_buf,
-                    datastar,
                     &slot.identity.?,
                     slot.sidecar.handle_session,
                     sm.secret_key,
@@ -4768,7 +4729,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
                     .sending, .sending_file => connections_sending += 1,
-                    .streaming, .refusing, .ending, .closing, .free => {},
+                    .streaming, .ending, .closing, .free => {},
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.
@@ -4792,7 +4753,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .engine_call, .engine_stream => {
                     return Answers.notice_respond(server, conn, .not_done);
                 },
-                .navigation, .datastar => {},
+                .navigation => {},
             }
             const resp = unmapped_response(conn);
             server.respond(conn, resp.offset, resp.len, .close);
@@ -5161,7 +5122,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 },
                 .stream => {
                     const conn = slot.connection.?;
-                    assert(conn.state == .streaming or conn.state == .closing);
+                    // `.ending`: ended while it rendered, its last
+                    // chunk not yet taken by its client's socket.
+                    assert(conn.state == .streaming or conn.state == .ending or
+                        conn.state == .closing);
                     assert(slot.sidecar.worker_completes_op == 0);
                     assert(slot.cron_index == null);
                     assert(slot.channel != null);

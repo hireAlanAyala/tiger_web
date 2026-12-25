@@ -13,6 +13,7 @@ const stdx = @import("stdx");
 const assert = std.debug.assert;
 const http = @import("framework/http.zig");
 const failure_page = @import("framework/failure_page.zig");
+const kissly = @import("framework/kissly.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const PRNG = @import("stdx").PRNG;
@@ -102,6 +103,9 @@ pub const SimIO = struct {
     /// key signed for these ids (by default a visitor and a user, both
     /// 1), these bytes as they are (a forged or old cookie), or none.
     cookie: RequestCookie,
+    /// Whether every request asks its connection closed after its answer
+    /// (`close_header`).
+    close_asked: bool,
     /// When false, the kernel gives no process group for a peer
     /// (`peer_group` is null), as for a peer in another pid namespace.
     peer_group_known: bool,
@@ -195,6 +199,7 @@ pub const SimIO = struct {
         sim.send_fault_probability = PRNG.Ratio.zero();
         sim.send_now_fault_probability = PRNG.Ratio.zero();
         sim.recv_whole = false;
+        sim.close_asked = false;
         sim.cookie = .{ .signed = .{ .visitor = 1, .user = 1, .issued_ms = cookie_issued_ms } };
         sim.peer_group_known = true;
         sim.peer_groups = null;
@@ -279,20 +284,45 @@ pub const SimIO = struct {
         self.inject_with_body(client_index, "POST ", path, body, "");
     }
 
-    pub fn inject_post_datastar(
+    /// A POST by the browser engine, a call: `Kissly-Request` with an
+    /// order, and `build`, the build of the server under test.
+    pub fn inject_post_call(
         self: *SimIO,
         client_index: usize,
         path: []const u8,
         body: []const u8,
+        build: u128,
     ) void {
-        self.inject_with_body(
-            client_index,
-            "POST ",
-            path,
-            body,
-            "Datastar-Request: true\r\nConnection: close\r\n",
-        );
+        var headers_buf: [engine_headers_max]u8 = undefined;
+        const headers = engine_headers(&headers_buf, client_index, build, .call);
+        self.inject_with_body(client_index, "POST ", path, body, headers);
     }
+
+    const EngineRequest = enum { call, stream };
+
+    /// The page of the engine's requests is `client_index`'s own: two
+    /// clients' streams of one address are two pages', which share no
+    /// place (`live.zig`, `Key`).
+    fn engine_headers(
+        buf: *[engine_headers_max]u8,
+        client_index: usize,
+        build: u128,
+        engine_request: EngineRequest,
+    ) []const u8 {
+        const page: u128 = client_index + 1;
+        return switch (engine_request) {
+            .call => std.fmt.bufPrint(buf, engine_headers_format, .{ page, 1, build, "" }),
+            .stream => std.fmt.bufPrint(buf, engine_headers_format, .{
+                page,
+                0,
+                build,
+                "Kissly-Stream: 1\r\n",
+            }),
+        } catch unreachable;
+    }
+
+    const engine_headers_format = "Kissly-Request: {x:0>32} {d}\r\nKissly-Build: {x:0>32}\r\n{s}";
+    const engine_headers_max = 128;
 
     /// Inject an HTTP POST with `extra_headers` (each line ending in
     /// CRLF), as a browser sends `Origin` and `Sec-Fetch-Site`.
@@ -311,19 +341,12 @@ pub const SimIO = struct {
         self.inject_with_body(client_index, "PUT ", path, body, "");
     }
 
-    pub fn inject_put_datastar(
-        self: *SimIO,
-        client_index: usize,
-        path: []const u8,
-        body: []const u8,
-    ) void {
-        self.inject_with_body(
-            client_index,
-            "PUT ",
-            path,
-            body,
-            "Datastar-Request: true\r\nConnection: close\r\n",
-        );
+    pub const close_header = "Connection: close\r\n";
+
+    fn write_close_header(self: *const SimIO, buf: []u8) usize {
+        if (!self.close_asked) return 0;
+        stdx.copy_disjoint(.exact, u8, buf[0..close_header.len], close_header);
+        return close_header.len;
     }
 
     fn inject_with_body(
@@ -345,6 +368,7 @@ pub const SimIO = struct {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(self.cookie, buf[pos..]);
+        pos += self.write_close_header(buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const cl_hdr = "Content-Length: ";
@@ -370,12 +394,29 @@ pub const SimIO = struct {
         self.inject_get_with_headers(client_index, path, "");
     }
 
-    pub fn inject_get_datastar(self: *SimIO, client_index: usize, path: []const u8) void {
-        self.inject_get_with_headers(
-            client_index,
-            path,
-            "Datastar-Request: true\r\nConnection: close\r\n",
-        );
+    /// A GET by the browser engine, a call (`inject_post_call`).
+    pub fn inject_get_call(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        build: u128,
+    ) void {
+        var headers_buf: [engine_headers_max]u8 = undefined;
+        const headers = engine_headers(&headers_buf, client_index, build, .call);
+        self.inject_get_with_headers(client_index, path, headers);
+    }
+
+    /// A page's own stream, as the browser engine asks for it: order 0
+    /// and `Kissly-Stream`, on the page's address.
+    pub fn inject_get_stream(
+        self: *SimIO,
+        client_index: usize,
+        path: []const u8,
+        build: u128,
+    ) void {
+        var headers_buf: [engine_headers_max]u8 = undefined;
+        const headers = engine_headers(&headers_buf, client_index, build, .stream);
+        self.inject_get_with_headers(client_index, path, headers);
     }
 
     pub fn inject_get_with_headers(
@@ -396,6 +437,7 @@ pub const SimIO = struct {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(self.cookie, buf[pos..]);
+        pos += self.write_close_header(buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
@@ -408,14 +450,6 @@ pub const SimIO = struct {
     /// Inject an HTTP DELETE to a path.
     pub fn inject_delete(self: *SimIO, client_index: usize, path: []const u8) void {
         self.inject_delete_with_headers(client_index, path, "");
-    }
-
-    pub fn inject_delete_datastar(self: *SimIO, client_index: usize, path: []const u8) void {
-        self.inject_delete_with_headers(
-            client_index,
-            path,
-            "Datastar-Request: true\r\nConnection: close\r\n",
-        );
     }
 
     fn inject_delete_with_headers(
@@ -436,6 +470,7 @@ pub const SimIO = struct {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..line2.len], line2);
         pos += line2.len;
         pos += write_cookie_header(self.cookie, buf[pos..]);
+        pos += self.write_close_header(buf[pos..]);
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..extra_headers.len], extra_headers);
         pos += extra_headers.len;
         const end = "\r\n";
@@ -468,9 +503,9 @@ pub const SimIO = struct {
             return auth.verify_cookie(value, test_key) orelse error.TestUnexpectedResult;
         }
 
-        /// Whether this SSE response contains an error fragment.
-        /// Follow-ups always return HTTP 200; the error is in the body.
-        pub fn sse_has_error(self: HttpResponse) bool {
+        /// Whether the page is a shop's handler's error: every answer is
+        /// HTTP 200, and the error is in the body.
+        pub fn page_has_error(self: HttpResponse) bool {
             return std.mem.indexOf(u8, self.body, "<div class=\"error\">") != null;
         }
 
@@ -486,12 +521,12 @@ pub const SimIO = struct {
             return failure_page.reference_of(self.body);
         }
 
-        /// Whether the operation succeeded — works for both HTTP and SSE.
+        /// Whether the operation succeeded.
         /// Status 200 is every answer: a handler's page, not the
-        /// framework's failure page, and no error fragment.
+        /// framework's failure page, and no error of the handler's.
         pub fn is_ok(self: HttpResponse) bool {
             return self.status_code == 200 and self.failure() == null and
-                !self.sse_has_error();
+                !self.page_has_error();
         }
 
         /// A handler's page, not the framework's failure page.
@@ -508,25 +543,21 @@ pub const SimIO = struct {
             try std.testing.expect(std.mem.startsWith(u8, self.body, "<!DOCTYPE html>"));
         }
 
-        /// The framework's failure page for `outcome`, answered 200, as
-        /// a Datastar request gets it: one event that appends a notice.
-        pub fn expect_failure_datastar(
+        /// The framework's failure notice for `outcome`, answered 200, as
+        /// the browser engine's call gets it: one event, no document.
+        pub fn expect_failure_notice(
             self: HttpResponse,
             outcome: failure_page.Outcome,
         ) !void {
             try std.testing.expectEqual(@as(u16, 200), self.status_code);
             try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), self.failure());
-            try std.testing.expect(std.mem.startsWith(
-                u8,
-                self.body,
-                "event: datastar-patch-elements\ndata: selector body\ndata: mode append\n",
-            ));
+            try std.testing.expect(std.mem.startsWith(u8, self.body, "event: kissly\ndata: at "));
         }
     };
 
     /// Read an HTTP response with Content-Length (keep-alive).
-    /// For Connection: close responses without a length (a Datastar
-    /// answer), use read_close_response instead — it waits for
+    /// For Connection: close responses without a length (an
+    /// event stream's answer), use read_close_response instead — it waits for
     /// server_closed. Sidecar sim tests use both.
     pub fn read_response(self: *SimIO, client_index: usize) ?HttpResponse {
         assert(client_index < max_clients);
@@ -994,6 +1025,14 @@ pub const test_key: *const [auth.key_length]u8 = "tiger-web-test-key-0123456789a
 /// clock's start (`TimeSim`'s epoch), in milliseconds. A cookie of a
 /// signed-in user stamped then is valid for 30 days of simulated time.
 pub const cookie_issued_ms: i64 = 1_700_000_000 * std.time.ms_per_s;
+
+/// The event of an answer of one html item, `page`, by the server of
+/// `build`: written into `buf`, for what an engine's client is sent.
+pub fn page_event(buf: []u8, build: u128, page: []const u8) []const u8 {
+    const items = [_]kissly.Item{.{ .kind = .html, .bytes = page }};
+    const stamp: kissly.Stamp = .{ .build = build, .sum = kissly.sum(&items) };
+    return buf[0..kissly.event_write(buf, stamp, &items)];
+}
 
 /// Write "Cookie: <name>=<signed_value>\r\n" into buf. Returns bytes written.
 pub fn write_cookie_header(cookie: SimIO.RequestCookie, buf: []u8) usize {

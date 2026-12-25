@@ -26,9 +26,10 @@
 //! thing that depends on the table is the engine's script element,
 //! written after `<head>` only in a project whose table holds a piece
 //! (`Project.pieces_any`): a fact the build has, not a guess from what
-//! a string looks like. So a project still on the Datastar path is
-//! held to the rules of place (where a server value may stand) and to
-//! the policy's (no inline `<script>`), and loads no engine.
+//! a string looks like. So a project with no piece is held to the
+//! rules of place (where a server value may stand) and to the policy's
+//! (no inline `<script>`), and loads no engine: its links and forms are
+//! the browser's own, and a page of it with `// live` opens no stream.
 
 const std = @import("std");
 const stdx = @import("stdx");

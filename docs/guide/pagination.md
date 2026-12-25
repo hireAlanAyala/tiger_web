@@ -16,8 +16,7 @@ GET /products?cursor=<uuid>  → page 2 (cursor = last item from page 1)
 ```
 
 The client never constructs cursor values. The server embeds the
-cursor in a load-more element that triggers the next fetch
-automatically.
+cursor in a link to the next page.
 
 ## Example: list_products
 
@@ -68,10 +67,8 @@ pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {
 
 ### Render
 
-Render the items, then append a load-more sentinel if there might be
-more pages. The sentinel uses Datastar's `data-on-intersect` — when
-the user scrolls to it, Datastar fires the next SSE request
-automatically.
+Render the items, then append a link to the next page if there might
+be more items.
 
 ```zig
 // [render] .list_products
@@ -85,13 +82,12 @@ pub fn render(ctx: Context) []const u8 {
         pos += render_product_card(ctx.render_buf[pos..], p);
     }
 
-    // Full page = probably more items. Append a sentinel that
-    // triggers the next fetch when the user scrolls to it.
+    // Full page = probably more items.
     if (products.len == page_size) {
         const last_id = products[products.len - 1].id;
-        pos += h.raw(ctx.render_buf[pos..], "<div data-on-intersect=\"@get('/products?cursor=");
+        pos += h.raw(ctx.render_buf[pos..], "<a href=\"/products?cursor=");
         pos += h.uuid(ctx.render_buf[pos..], last_id);
-        pos += h.raw(ctx.render_buf[pos..], "')\" ></div>");
+        pos += h.raw(ctx.render_buf[pos..], "\">More products</a>");
     }
 
     return ctx.render_buf[0..pos];

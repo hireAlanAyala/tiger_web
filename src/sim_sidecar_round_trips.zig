@@ -235,12 +235,12 @@ test "sidecar: rerouting a CALL that carried no route is refused → failed" {
 
 /// One request whose sidecar answers its `calls`-th CALL with the
 /// failure flag; the request is answered `failed` and changes nothing.
-fn expect_failure_flag_failed(h: *TestHarness, calls: u32, datastar: bool) !void {
+fn expect_failure_flag_failed(h: *TestHarness, calls: u32, call: bool) !void {
     const mark = marks.check("sidecar failed: .");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    if (datastar) {
-        try resp.expect_failure_datastar(.failed);
+    if (call) {
+        try resp.expect_failure_notice(.failed);
     } else {
         try resp.expect_failure(.failed);
     }
@@ -262,7 +262,7 @@ test "sidecar: failure flag to a one-trip handle_render → failed" {
     try expect_failure_flag_failed(&h, 1, false);
 }
 
-test "sidecar: failure flag to a one-trip handle_render, Datastar → failed, as an event" {
+test "sidecar: failure flag to a one-trip handle_render, the engine's call → failed, as a notice" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -270,7 +270,7 @@ test "sidecar: failure flag to a one-trip handle_render, Datastar → failed, as
     h.connect_sidecar();
     h.connect_http();
     h.sidecar.handle_fails = true;
-    h.inject_post_datastar();
+    h.inject_post_call();
     try expect_failure_flag_failed(&h, 1, true);
 }
 

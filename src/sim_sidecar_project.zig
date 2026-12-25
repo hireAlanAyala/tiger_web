@@ -110,7 +110,7 @@ pub const live_operations = live: {
 /// A request with no `Kissly-Request` is answered as before, but a
 /// navigation of one of `engine_pages`: the login page, which no other
 /// test navigates to, and `live_operation_two_trips`, a live page,
-/// which the stream tests ask for only as Datastar or the engine.
+/// which the stream tests ask for only as the engine.
 pub const engine_build: u128 = 0x0123456789abcdef0011223344556677;
 pub const engine_page: Operation = .page_load_login;
 pub const engine_pages = pages: {
@@ -288,8 +288,8 @@ pub const native_script = struct {
     /// for the failure page that says the writes were saved.
     pub var render_len: usize = 0;
     /// When set, the page the render makes, written into its buffer
-    /// (`render_len` is then unused): a page with line breaks, for a
-    /// Datastar request's event.
+    /// (`render_len` is then unused): a page with line breaks, for an
+    /// event's data lines.
     pub var render_page: ?[]const u8 = null;
     /// Whether the handle writes its row (and the updates). False for
     /// a mutation whose handle returns and changes nothing, as a

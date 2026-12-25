@@ -22,9 +22,10 @@
 //! whose render each CALL is, and its page names the visitor and user its
 //! CALL carried, the version it read, and the ask. A seed is crowded
 //! (more tabs than the server's places) or not (more tabs than one
-//! visitor's places). Tabs go away (open, during a refusal's hold, or
-//! while asking), send a byte on an open stream or a held refusal, send
-//! one right after their request, and ask again.
+//! visitor's places). Tabs go away (open, while asking, or while the
+//! server ends their connection), send a byte on an open stream or on
+//! one being ended, send one right after their request, stop reading for
+//! a while, and ask again.
 //!
 //! The oracle, from what a tab is sent, the model's version and session
 //! changes (read from the log), and which tabs could or must hold a
@@ -52,9 +53,11 @@
 //!   names another user than the one just set is refused, before any
 //!   CALL, with a retry of about 1 s; one past the window, or with that
 //!   user, is not;
-//! - a refusal is the headers and one retry chunk, nothing more; held
-//!   200 ms (to the tick) and then ended, or ended at once when the tab
-//!   sent a byte; a tab that leaves during it frees its connection;
+//! - a refusal is the headers, one retry chunk and the terminating
+//!   chunk, and a stream the server ends is whole events and the
+//!   terminating chunk: cut short only for a tab that stopped reading,
+//!   200 ms after the server began to end it, or that sent a byte; a tab
+//!   that leaves while it is ended frees its connection;
 //! - a first page not given (a retry after a CALL) has a cause: the
 //!   sidecar answered failure, went away, or the visitor's session
 //!   changed;
@@ -89,6 +92,7 @@ const Trace = @import("trace.zig");
 
 const Storage = App.Storage;
 const Server = @import("framework/server.zig").ServerType(App, SimIO, Storage);
+const Connection = @typeInfo(@FieldType(Server, "connections")).pointer.child;
 const StateMachine = App.StateMachineWithType(Storage);
 const EntryHeader = wal_mod.EntryHeader;
 
@@ -120,7 +124,7 @@ const change_ticks_kept: u32 = 256;
 const per_visitor_max = constants.live_streams_per_visitor_max;
 const streams_max = constants.live_streams_max;
 const window_ticks = constants.live_session_window_ticks;
-const hold_ticks = constants.live_refusal_hold_ticks;
+const hold_ticks = constants.live_ending_hold_ticks;
 
 /// What one request may take, in ticks, before the server is stuck.
 const request_ticks_max: u32 = 2 * constants.sidecar_response_timeout_ticks + 200;
@@ -368,6 +372,13 @@ const Watcher = struct {
     // Refused.
     retry_tick: u64,
 
+    /// The terminating chunk was read: the server ended it, whole.
+    ended_whole: bool,
+    /// The tab stopped reading at some time of this connection, and
+    /// reads again at this tick, if it does not now.
+    stalled: bool,
+    stalled_until: ?u64,
+
     /// The tick after which the answer's first chunk was whole, and the
     /// one after which the server's end of the connection was seen:
     /// looked at after every tick (`answers_observe`), for a step may run
@@ -387,7 +398,7 @@ const Watcher = struct {
         asking,
         /// Its stream's first page read: events follow.
         open,
-        /// Told to retry: the connection is held, then ended.
+        /// Told to retry: the terminating chunk is read, or to come.
         refused,
         /// Ended, or left: the server's side of it not over yet.
         draining,
@@ -424,10 +435,13 @@ const Swarm = struct {
     stale: PRNG.Ratio,
     /// Of an ask: a byte right after its request.
     pipelined: PRNG.Ratio,
-    /// Each step: a tab goes away; one in a refusal's hold goes away;
-    /// one sends a byte on its stream or refusal.
+    /// Of an ask, and each step of an open stream: the tab stops
+    /// reading, for up to twice what the server waits to end it.
+    stall: PRNG.Ratio,
+    /// Each step: a tab goes away; one whose connection the server is
+    /// ending goes away, or sends a byte; one sends a byte on its stream.
     leave: PRNG.Ratio,
-    hold_leave: PRNG.Ratio,
+    ending_leave: PRNG.Ratio,
     byte: PRNG.Ratio,
 
     fn init(prng: *PRNG) Swarm {
@@ -459,7 +473,8 @@ const Swarm = struct {
             .stale = ratio_choose(prng, .{ 2, 3, 4 }),
             .pipelined = ratio_choose(prng, .{ 10, 20, 50 }),
             .leave = ratio_choose(prng, .{ 20, 50, 200 }),
-            .hold_leave = ratio_choose(prng, .{ 3, 5, 10 }),
+            .stall = ratio_choose(prng, .{ 5, 10, 20 }),
+            .ending_leave = ratio_choose(prng, .{ 20, 40, 80 }),
             .byte = ratio_choose(prng, .{ 20, 50, 200 }),
         };
     }
@@ -510,9 +525,15 @@ const Stats = struct {
     ended_pipelined: u64 = 0,
     /// Ended by the server for another reason (its lifetime, failures).
     ended_other: u64 = 0,
-    holds_ended: u64 = 0,
-    holds_cut_by_byte: u64 = 0,
-    hold_leaves: u64 = 0,
+    /// Refusals and streams the server ended, read to the terminating
+    /// chunk, and those cut before it at the end of their hold.
+    ended_whole: u64 = 0,
+    holds_cut: u64 = 0,
+    /// Tabs that left, or sent a byte, while the server ended their
+    /// connection.
+    ending_leaves: u64 = 0,
+    ending_bytes: u64 = 0,
+    stalls: u64 = 0,
     stream_leaves: u64 = 0,
     ask_leaves: u64 = 0,
     /// Watchers open at the end, each shown the last write.
@@ -619,12 +640,12 @@ fn stats_log(env: *const Env) void {
         stats.answers_cut,     stats.stream_events,   stats.heartbeats,
     });
     log.info("streams fuzz: ended_session={d} ended_byte={d} ended_pipelined={d} " ++
-        "ended_other={d} holds_ended={d} holds_cut_by_byte={d} hold_leaves={d} " ++
-        "stream_leaves={d} ask_leaves={d} final_checked={d}", .{
-        stats.ended_session, stats.ended_byte,    stats.ended_pipelined,
-        stats.ended_other,   stats.holds_ended,   stats.holds_cut_by_byte,
-        stats.hold_leaves,   stats.stream_leaves, stats.ask_leaves,
-        stats.final_checked,
+        "ended_other={d} ended_whole={d} holds_cut={d} ending_leaves={d} ending_bytes={d} " ++
+        "stalls={d} stream_leaves={d} ask_leaves={d} final_checked={d}", .{
+        stats.ended_session, stats.ended_byte,   stats.ended_pipelined,
+        stats.ended_other,   stats.ended_whole,  stats.holds_cut,
+        stats.ending_leaves, stats.ending_bytes, stats.stalls,
+        stats.stream_leaves, stats.ask_leaves,   stats.final_checked,
     });
     log.info("streams fuzz: revokes={d} ended_revoke={d} resolved_revoked={d}", .{
         stats.revokes,
@@ -649,8 +670,10 @@ fn reach_check(env: *const Env, events_max: u64) void {
         .{ "refusals for a session change", stats.refused_session },
         .{ "stale cookies", stats.stale_asks },
         .{ "streams ended by a session change", stats.ended_session },
-        .{ "holds ended", stats.holds_ended },
-        .{ "tabs that left during a hold", stats.hold_leaves },
+        .{ "ends read to the terminating chunk", stats.ended_whole },
+        .{ "holds cut", stats.holds_cut },
+        .{ "tabs that left while being ended", stats.ending_leaves },
+        .{ "bytes while being ended", stats.ending_bytes },
         .{ "streams ended by a byte", stats.ended_byte },
         .{ "bytes after a request", stats.pipelined_asks },
         .{ "sign-ins", stats.sign_ins },
@@ -745,6 +768,9 @@ fn watcher_init(env: *Env, watcher: *Watcher, index: u8) void {
         .open_tick = 0,
         .change_limit = std.math.maxInt(i64),
         .retry_tick = 0,
+        .ended_whole = false,
+        .stalled = false,
+        .stalled_until = null,
         .answer_tick = null,
         .closed_tick = null,
         .left_tick = null,
@@ -891,6 +917,7 @@ fn kills_take(env: *Env) void {
 fn finish(env: *Env) void {
     env.swarm.handle_fails = PRNG.Ratio.zero();
     env.swarm.stream_fails = PRNG.Ratio.zero();
+    env.swarm.stall = PRNG.Ratio.zero();
     for (0..4 * request_ticks_max) |_| {
         if (clients_settled(env)) break;
         step(env, false);
@@ -994,15 +1021,61 @@ fn faults_maybe(env: *Env) void {
     if (env.prng.chance(env.swarm.leave)) {
         if (watcher_pick(env, &.{ .open, .asking })) |index| watcher_leave(env, index);
     }
-    if (env.prng.chance(env.swarm.hold_leave)) {
-        if (watcher_pick(env, &.{.refused})) |index| watcher_leave(env, index);
+    if (env.prng.chance(env.swarm.stall)) {
+        if (watcher_pick(env, &.{.open})) |index| watcher_stall(env, index);
+    }
+    if (env.prng.chance(env.swarm.ending_leave)) {
+        if (watcher_ending_pick(env)) |index| {
+            env.stats.ending_leaves += 1;
+            watcher_leave(env, index);
+        }
+    }
+    if (env.prng.chance(env.swarm.ending_leave)) {
+        if (watcher_ending_pick(env)) |index| {
+            env.stats.ending_bytes += 1;
+            watcher_byte(env, index);
+        }
     }
     if (env.prng.chance(env.swarm.byte)) {
         if (watcher_pick(env, &.{.open})) |index| watcher_byte(env, index);
     }
-    if (env.prng.chance(env.swarm.byte)) {
-        if (watcher_pick(env, &.{.refused})) |index| watcher_byte(env, index);
+}
+
+/// A tab whose connection the server is ending, its last bytes not all
+/// sent, that has not left or sent a byte; null when none is.
+fn watcher_ending_pick(env: *Env) ?u8 {
+    for (env.watchers[0..env.swarm.watchers_count], 0..) |*watcher, index| {
+        switch (watcher.state) {
+            .asking, .open, .refused => {},
+            .idle, .connecting, .draining => continue,
+        }
+        if (watcher.byte_tick != null or watcher.pipelined) continue;
+        assert(watcher.left_tick == null);
+        const connection = connection_of(env, watcher.fd) orelse continue;
+        if (connection.state == .ending) return @intCast(index);
     }
+    return null;
+}
+
+/// The tab stops reading, for up to twice what the server waits for it
+/// once it ends its connection (`hold_ticks`).
+fn watcher_stall(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    if (watcher.stalled_until != null) return;
+    watcher.stalled = true;
+    watcher.stalled_until = env.ticks + env.prng.range_inclusive(u32, 1, 2 * hold_ticks);
+    env.io.stall_client(watcher_client_first + index, true);
+    env.stats.stalls += 1;
+}
+
+/// The tab reads again, once its time is over.
+fn watcher_stall_poll(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    const until = watcher.stalled_until orelse return;
+    if (env.ticks < until) return;
+    watcher.stalled_until = null;
+    if (watcher.state == .draining or watcher.state == .idle) return;
+    env.io.stall_client(watcher_client_first + index, false);
 }
 
 /// A tab in one of `states` that has not left or sent a byte, from a
@@ -1029,7 +1102,7 @@ fn watcher_pick(env: *Env, states: []const Watcher.State) ?u8 {
 /// The tab may hold a place now: it asks or holds a stream, a render of
 /// its ask may be running, or its connection, ended, is not free yet. A
 /// refused tab holds none but for a render still running
-/// (`ServerStreams.refusal_sent`).
+/// (`ServerStreams.ending_hold`).
 fn place_maybe(env: *const Env, watcher: *const Watcher) bool {
     return switch (watcher.state) {
         .asking, .open => true,
@@ -1039,28 +1112,45 @@ fn place_maybe(env: *const Env, watcher: *const Watcher) bool {
 }
 
 /// The tab holds a stream, and has throughout the tick if it does
-/// before and after it: open, not ended by the server (its shutdown is
-/// seen at once), and not left or sent a byte, whose end the server is
+/// before and after it: open, not ended by the server (`stream_ended`),
+/// and not left or sent a byte, whose end the server is
 /// yet to see.
 fn held(env: *const Env, index: u8) bool {
     const watcher = &env.watchers[index];
     if (watcher.state != .open) return false;
     if (watcher.left_tick != null or watcher.byte_tick != null) return false;
     if (watcher.pipelined) return false;
+    return !stream_ended(env, index);
+}
+
+/// The server has ended the open tab's stream: its place let go, and its
+/// connection freed, or ending with what is left to send it.
+fn stream_ended(env: *const Env, index: u8) bool {
     const io_client = &env.io.clients[watcher_client_first + index];
-    return io_client.connected and !io_client.server_closed;
+    if (!io_client.connected or io_client.server_closed) return true;
+    const connection = connection_of(env, env.watchers[index].fd) orelse return true;
+    return switch (connection.state) {
+        .streaming => false,
+        .ending, .closing => true,
+        .free, .receiving, .ready, .sending, .sending_file => unreachable,
+    };
 }
 
 fn call_active(env: *const Env, watcher: *const Watcher) bool {
     return watcher.calls_pending > 0 or env.ticks <= watcher.call_tick + 2;
 }
 
-fn connection_live(env: *const Env, fd: SimIO.fd_t) bool {
+/// The server's connection of `fd`, while it has one.
+fn connection_of(env: *const Env, fd: SimIO.fd_t) ?*const Connection {
     assert(fd > 0);
     for (env.server.connections) |*connection| {
-        if (connection.state != .free and connection.fd == fd) return true;
+        if (connection.state != .free and connection.fd == fd) return connection;
     }
-    return false;
+    return null;
+}
+
+fn connection_live(env: *const Env, fd: SimIO.fd_t) bool {
+    return connection_of(env, fd) != null;
 }
 
 /// Before a tick: the most places the tabs could hold in it (only an
@@ -1178,8 +1268,8 @@ fn commit_apply(env: *Env, entry: []const u8) void {
 }
 
 /// A revoke committed, in this tick: every stream whose page names its
-/// user is over, its connection shut down by now, and no event of it
-/// may show this version or later.
+/// user is over (`stream_ended`) by now, and no event of it may
+/// show this version or later.
 fn revoke_apply(env: *Env, cutoff: @import("framework/revocations.zig").Cutoff, user: u128) void {
     assert(cutoff.user == user);
     assert(cutoff.before_ms >= revoke_newest_ms(env));
@@ -1195,8 +1285,7 @@ fn revoke_apply(env: *Env, cutoff: @import("framework/revocations.zig").Cutoff, 
         if (watcher.state != .open) continue;
         if (watcher.user_called != user) continue;
         watcher.change_limit = @min(watcher.change_limit, env.version);
-        const io_client = watcher_io(env, @intCast(index));
-        if (!io_client.server_closed and io_client.connected) std.debug.panic(
+        if (!stream_ended(env, @intCast(index))) std.debug.panic(
             "streams fuzz: user {x} was revoked at version {d}, and watcher {d}'s stream, " ++
                 "whose page names it, open since tick {d}, was not ended",
             .{ user, env.version, index, watcher.open_tick },
@@ -1247,8 +1336,8 @@ fn write_tag(writes: []const u8) u64 {
 }
 
 /// A session change committed for `visitor_index`, in this tick: each
-/// of its streams seen open is over, its connection shut down by now,
-/// and no event of it may show this version or later.
+/// of its streams seen open is over (`stream_ended`) by now, and no
+/// event of it may show this version or later.
 fn visitor_change(env: *Env, visitor_index: u8, user: u128) void {
     const visitor = &env.visitors[visitor_index];
     visitor.user_before = visitor.user;
@@ -1265,8 +1354,7 @@ fn visitor_change(env: *Env, visitor_index: u8, user: u128) void {
         if (watcher.visitor != visitor_index) continue;
         if (watcher.state != .open) continue;
         if (watcher.change_limit == std.math.maxInt(i64)) watcher.change_limit = env.version;
-        const io_client = watcher_io(env, @intCast(index));
-        if (!io_client.server_closed and io_client.connected) std.debug.panic(
+        if (!stream_ended(env, @intCast(index))) std.debug.panic(
             "streams fuzz: visitor {d}'s session changed at version {d}, and watcher {d}'s " ++
                 "stream, open since tick {d}, was not ended",
             .{ visitor_index, env.version, index, watcher.open_tick },
@@ -1537,6 +1625,7 @@ fn watchers_poll(env: *Env) void {
     for (0..env.swarm.watchers_count) |index_usize| {
         const index: u8 = @intCast(index_usize);
         const watcher = &env.watchers[index];
+        watcher_stall_poll(env, index);
         switch (watcher.state) {
             .idle => if (env.wake and env.ticks >= watcher.wake_tick) {
                 env.io.connect_client(watcher_client_first + index, http_listen_fd);
@@ -1552,7 +1641,7 @@ fn watchers_poll(env: *Env) void {
     }
 }
 
-/// A Datastar GET of the row's page, naming the tab and the ask, with
+/// The tab's stream request, on the row's page, naming the tab and the ask, with
 /// the visitor's cookie: the browser's, or the one of before its last
 /// session change.
 fn watcher_ask(env: *Env, index: u8) void {
@@ -1579,7 +1668,7 @@ fn watcher_ask(env: *Env, index: u8) void {
         .user = user,
         .issued_ms = issued_ms,
     } };
-    env.io.inject_get_datastar(watcher_client_first + index, path);
+    env.io.inject_get_stream(watcher_client_first + index, path, App.engine_build);
     env.io.cookie = cookie;
     const pipelined = env.prng.chance(env.swarm.pipelined);
     if (pipelined) env.io.inject_bytes(watcher_client_first + index, "x");
@@ -1616,12 +1705,16 @@ fn watcher_ask(env: *Env, index: u8) void {
         .open_tick = 0,
         .change_limit = std.math.maxInt(i64),
         .retry_tick = 0,
+        .ended_whole = false,
+        .stalled = false,
+        .stalled_until = null,
         .answer_tick = null,
         .closed_tick = null,
         .left_tick = null,
         .byte_tick = null,
     };
     env.stats.asks += 1;
+    if (!pipelined and env.prng.chance(env.swarm.stall)) watcher_stall(env, index);
     if (stale) env.stats.stale_asks += 1;
     if (pipelined) env.stats.pipelined_asks += 1;
 }
@@ -1629,14 +1722,14 @@ fn watcher_ask(env: *Env, index: u8) void {
 const Chunk = struct { payload: []const u8, end: usize };
 
 /// The first whole chunk of `data`, or null when it is not whole yet.
-/// A stream never sends the terminating chunk.
+/// The terminating chunk's payload is empty, and nothing follows it.
 fn chunk_next(data: []const u8) ?Chunk {
     const line_end = std.mem.indexOf(u8, data, "\r\n") orelse return null;
     const size = std.fmt.parseInt(u32, data[0..line_end], 16) catch unreachable;
-    assert(size > 0);
     const end = line_end + 2 + size + 2;
     if (data.len < end) return null;
     assert(std.mem.eql(u8, data[end - 2 .. end], "\r\n"));
+    if (size == 0) assert(data.len == end);
     return .{ .payload = data[line_end + 2 ..][0..size], .end = end };
 }
 
@@ -1676,11 +1769,12 @@ fn watcher_cookie_check(env: *Env, index: u8, headers: []const u8) void {
 }
 
 /// The answer to an ask: the stream's headers, then its first page, or
-/// one retry chunk. Never the failure page; a cookie only for one a
+/// one retry chunk and the terminating one. Never the failure page; a cookie only for one a
 /// revoke covers, which names nobody (`watcher_cookie_check`). Ended
 /// before it is whole only by a byte after the request
-/// (the server ends such a stream at once), or by a session change of
-/// the visitor while its first page was being sent.
+/// (the server ends such a stream at once), by a session change of the
+/// visitor while its first page was being sent, or for a tab that
+/// stopped reading.
 fn watcher_answer_read(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     assert(watcher.state == .asking);
@@ -1698,10 +1792,8 @@ fn watcher_answer_read(env: *Env, index: u8) void {
     );
     watcher_cookie_check(env, index, data[sse.stream_status_and_headers.len .. header_end - 2]);
     const chunk = chunk_next(data[header_end..]) orelse return watcher_answer_cut(env, index);
-    const rest_len = data.len - header_end - chunk.end;
+    assert(chunk.payload.len > 0);
     if (std.mem.startsWith(u8, chunk.payload, "retry: ")) {
-        // Nothing follows a refusal's chunk.
-        assert(rest_len == 0);
         watcher_consume(env, index, header_end + chunk.end);
         watcher_retry_check(env, index, chunk.payload);
         return watcher_refused_poll(env, index);
@@ -1715,12 +1807,20 @@ fn watcher_answer_read(env: *Env, index: u8) void {
 fn watcher_answer_cut(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     const io_client = watcher_io(env, index);
+    if (watcher.byte_tick) |byte_tick| {
+        const closed_tick = watcher.closed_tick orelse env.ticks;
+        if (closed_tick > byte_tick + prompt_ticks) watcher_panic(env, index, "sent a byte " ++
+            "while the server ended its connection, which was not cut");
+    }
     if (!io_client.server_closed) return;
-    if (!watcher.pipelined and !ask_crossed(env, watcher)) std.debug.panic(
+    const cause = watcher.pipelined or watcher.stalled or watcher.byte_tick != null or
+        ask_crossed(env, watcher);
+    if (!cause) std.debug.panic(
         "streams fuzz: watcher {d}'s ask {d} ended with {d} bytes and no whole answer",
         .{ index, watcher.nonce, io_client.recv_len },
     );
     env.stats.answers_cut += 1;
+    if (watcher.stalled and watcher.byte_tick == null) env.stats.holds_cut += 1;
     watcher_drain(env, index);
 }
 
@@ -1867,14 +1967,14 @@ fn watcher_first_page_revokes(env: *Env, index: u8, version: i64) void {
     if (version >= revoke.version) watcher_panic(env, index, "named a revoked user on a page " ++
         "rendered after the revoke");
     watcher.change_limit = @min(watcher.change_limit, revoke.version);
-    if (!watcher_io(env, index).server_closed) watcher_panic(env, index, "was given its " ++
+    if (!stream_ended(env, index)) watcher_panic(env, index, "was given its " ++
         "first page from before a revoke of its user, and the stream was not ended");
 }
 
 /// Session changes of the visitor since the ask. One its page read past
 /// came before the stream opened: the cookie must name its user, unless
 /// its window may have passed. The first its page did not read ends
-/// the stream: it is shut down by now, and no event is as new.
+/// the stream: it is over by now, and no event is as new.
 fn watcher_first_page_changes(env: *Env, index: u8, version: i64) void {
     const watcher = &env.watchers[index];
     const visitor = &env.visitors[watcher.visitor];
@@ -1895,8 +1995,7 @@ fn watcher_first_page_changes(env: *Env, index: u8, version: i64) void {
     }
     if (limit == std.math.maxInt(i64)) return;
     watcher.change_limit = limit;
-    const io_client = watcher_io(env, index);
-    if (!io_client.server_closed) watcher_panic(env, index, "was given its first page from " ++
+    if (!stream_ended(env, index)) watcher_panic(env, index, "was given its first page from " ++
         "before a session change of its visitor, and the stream was not ended");
 }
 
@@ -1924,7 +2023,7 @@ fn event_version(env: *Env, index: u8, event: []const u8) i64 {
         watcher.nonce,
     );
     var event_buffer: [2 * page_max]u8 = undefined;
-    const expected = event_buffer[0..sse.encode_patch_event(&event_buffer, page)];
+    const expected = sim_io.page_event(&event_buffer, App.engine_build, page);
     if (!std.mem.eql(u8, expected, event)) event_panic(env, index, event);
     return version;
 }
@@ -1958,7 +2057,11 @@ fn watcher_events_take(env: *Env, index: u8) void {
     const io_client = watcher_io(env, index);
     for (0..io_client.recv_buf.len) |_| {
         const chunk = chunk_next(io_client.recv_buf[0..io_client.recv_len]) orelse break;
-        watcher_event_check(env, index, chunk.payload);
+        if (chunk.payload.len == 0) {
+            watcher_ended_whole(env, index);
+        } else {
+            watcher_event_check(env, index, chunk.payload);
+        }
         watcher_consume(env, index, chunk.end);
     } else unreachable;
     const byte_tick: ?u64 = if (watcher.pipelined) watcher.open_tick else watcher.byte_tick;
@@ -1968,8 +2071,9 @@ fn watcher_events_take(env: *Env, index: u8) void {
             "(after its request, or on its stream), and the stream was not ended");
     }
     if (!io_client.server_closed) return;
-    // Ended, from the server's side; a send cut short may leave part of
-    // a chunk.
+    // Ended, from the server's side: to its terminating chunk, unless a
+    // byte ended it at once, or it was cut for a tab that did not read.
+    watcher_end_check(env, index);
     if (watcher.pipelined) {
         env.stats.ended_pipelined += 1;
     } else if (watcher.byte_tick != null) {
@@ -1978,6 +2082,27 @@ fn watcher_events_take(env: *Env, index: u8) void {
         env.stats.ended_other += 1;
     }
     watcher_drain(env, index);
+}
+
+/// The terminating chunk was read: the server ended the stream, or
+/// refused it.
+fn watcher_ended_whole(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    assert(!watcher.ended_whole);
+    watcher.ended_whole = true;
+    env.stats.ended_whole += 1;
+}
+
+/// The server closed the tab's connection. Without the terminating
+/// chunk it was cut: for a byte the tab sent, or because it stopped
+/// reading and its hold ended.
+fn watcher_end_check(env: *Env, index: u8) void {
+    const watcher = &env.watchers[index];
+    assert(watcher_io(env, index).server_closed);
+    if (watcher.ended_whole or watcher.pipelined or watcher.byte_tick != null) return;
+    if (!watcher.stalled) watcher_panic(env, index, "was cut with no terminating chunk, and " ++
+        "it read all along");
+    env.stats.holds_cut += 1;
 }
 
 /// An event of an open stream: a heartbeat, or the tab's page at a
@@ -2006,30 +2131,29 @@ fn watcher_event_check(env: *Env, index: u8, event: []const u8) void {
     env.stats.stream_events += 1;
 }
 
-/// A refusal: held its time and then ended, or ended at once by a byte
-/// the tab sent (after the request, or during the hold). Nothing more
-/// is sent.
+/// A refusal, its retry read: the terminating chunk follows, then the
+/// connection's end, within the hold the server gives it to be sent, or
+/// at once for a byte the tab sent.
 fn watcher_refused_poll(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     assert(watcher.state == .refused);
     const io_client = watcher_io(env, index);
-    if (io_client.recv_len > 0) watcher_panic(env, index, "was sent more after its retry");
+    if (chunk_next(io_client.recv_buf[0..io_client.recv_len])) |chunk| {
+        if (chunk.payload.len > 0) watcher_panic(env, index, "was sent more after its retry");
+        watcher_ended_whole(env, index);
+        watcher_consume(env, index, chunk.end);
+    }
     const byte_tick: ?u64 = if (watcher.pipelined) watcher.retry_tick else watcher.byte_tick;
     // Not seen ended yet: as if it were now.
     const closed_tick = watcher.closed_tick orelse env.ticks;
     if (byte_tick) |tick_byte| {
         if (closed_tick > tick_byte + prompt_ticks) watcher_panic(env, index, "sent a byte " ++
             "(after its request, or during its refusal), which was not ended");
-    } else {
-        if (closed_tick > watcher.retry_tick + hold_ticks + 1) {
-            watcher_panic(env, index, "was held past its refusal's hold");
-        }
-        if (io_client.server_closed and closed_tick + 1 < watcher.retry_tick + hold_ticks) {
-            watcher_panic(env, index, "was ended before its refusal's hold");
-        }
+    } else if (closed_tick > watcher.retry_tick + hold_ticks + 1) {
+        watcher_panic(env, index, "was held past its refusal's hold");
     }
     if (!io_client.server_closed) return;
-    if (byte_tick == null) env.stats.holds_ended += 1 else env.stats.holds_cut_by_byte += 1;
+    watcher_end_check(env, index);
     watcher_drain(env, index);
 }
 
@@ -2042,7 +2166,7 @@ fn watcher_drain(env: *Env, index: u8) void {
 }
 
 /// Over once its connection is free and no render of its ask runs; a
-/// tab that left an open stream or a hold has its connection freed
+/// tab that left an open stream or one being ended has its connection freed
 /// within a few ticks.
 fn watcher_release_poll(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
@@ -2079,12 +2203,12 @@ fn watcher_consume(env: *Env, index: u8, len: usize) void {
     io_client.recv_len = remaining;
 }
 
-/// The tab closes: during its ask, its stream, or its refusal's hold.
+/// The tab closes: during its ask, its stream, or its refusal.
 fn watcher_leave(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     switch (watcher.state) {
         .open => env.stats.stream_leaves += 1,
-        .refused => env.stats.hold_leaves += 1,
+        .refused => {},
         .asking => env.stats.ask_leaves += 1,
         .idle, .connecting, .draining => unreachable,
     }
@@ -2094,10 +2218,14 @@ fn watcher_leave(env: *Env, index: u8) void {
     watcher.state = .draining;
 }
 
-/// The tab sends a byte on its open stream or its held refusal.
+/// The tab sends a byte on its open stream, or on a connection the
+/// server is ending.
 fn watcher_byte(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
-    assert(watcher.state == .open or watcher.state == .refused);
+    switch (watcher.state) {
+        .open, .refused, .asking => {},
+        .idle, .connecting, .draining => unreachable,
+    }
     assert(watcher.byte_tick == null);
     watcher.byte_tick = env.ticks;
     env.io.inject_bytes(watcher_client_first + index, "x");

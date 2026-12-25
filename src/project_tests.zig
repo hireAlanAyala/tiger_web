@@ -2834,7 +2834,6 @@ test "example shop: an open order page is sent again when its order is written" 
         first,
         "data: + <script type=application/json data-k-s=",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "datastar") == null);
 
     // A worker's operation: the order is placed (one write to the
     // table the page read) and charged afterwards (payment_charged,

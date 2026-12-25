@@ -1,5 +1,8 @@
 # Developer primitives: building and debugging on Tiger Web
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Where it is named below, read the engine.
+
 Status: started 2026-12-07 at the owner's request. The goals are the
 owner's (below); the shape of each phase is a proposal, and the owner's
 calls are listed at the end. The philosophy it serves:

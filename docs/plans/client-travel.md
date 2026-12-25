@@ -1,5 +1,8 @@
 # How a render's answer travels: from the handler to the page
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Step 6 below is done.
+
 The design of the path that `client-light-state.md` leaves open: what
 a render's list is on the wire, what the server does to it, what the
 browser is sent for a navigation, a call and a live event, and what

@@ -88,9 +88,9 @@ pub fn render(ctx: Context) []const u8 {
 
     if (orders.len == t.list_max) {
         const last_id = orders[orders.len - 1].id;
-        pos += h.raw(buf[pos..], "<div data-on-intersect=\"@get('/orders?cursor=");
+        pos += h.raw(buf[pos..], "<a href=\"/orders?cursor=");
         pos += h.uuid(buf[pos..], last_id);
-        pos += h.raw(buf[pos..], "')\"></div>");
+        pos += h.raw(buf[pos..], "\">More orders</a>");
     }
 
     return buf[0..pos];

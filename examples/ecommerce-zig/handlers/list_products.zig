@@ -119,17 +119,16 @@ pub fn render(ctx: Context) []const u8 {
     }
     if (pos == 0) return "<div class=\"meta\">No products</div>";
 
-    // Cursor pagination: if we got a full page, append a sentinel that
-    // triggers the next fetch when the user scrolls to it (Datastar
-    // data-on-intersect). See docs/guide/pagination.md.
+    // Cursor pagination: if we got a full page, append a link
+    // to the next one. See docs/guide/pagination.md.
     if (items.len == t.list_max) {
         const last_id = items[items.len - 1].id;
         pos += t.html.raw(
             ctx.render_buf[pos..],
-            "<div data-on-intersect=\"@get('/products?cursor=",
+            "<a href=\"/products?cursor=",
         );
         pos += t.html.uuid(ctx.render_buf[pos..], last_id);
-        pos += t.html.raw(ctx.render_buf[pos..], "')\"></div>");
+        pos += t.html.raw(ctx.render_buf[pos..], "\">More products</a>");
     }
 
     return ctx.render_buf[0..pos];

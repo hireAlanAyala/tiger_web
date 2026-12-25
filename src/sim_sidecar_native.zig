@@ -594,8 +594,8 @@ test "native writes: writes that fit alone but not with the dispatches fail the 
     try native_applied(&h, updates[3], 1);
 }
 
-test "native page: a Datastar page over the response's limit says the writes were saved" {
-    // A native render for a Datastar request is made in a scratch
+test "native page: a page over the limit of the engine's call says the writes were saved" {
+    // A native render for the engine's call is made in a scratch
     // buffer longer than the event a connection's buffer carries. A page
     // between the two is made after the mutation's commit: the writes
     // stand, and the client is told so, with no page made up for it.
@@ -607,19 +607,19 @@ test "native page: a Datastar page over the response's limit says the writes wer
     h.connect_sidecar();
     h.connect_http();
     native_script.dispatch_count = 0;
-    const page_max = @import("framework/http_response.zig").page_max(.connection, true);
+    const page_max = sidecar_harness.Server.Answers.native_page_max;
 
     // At the limit: the page, whole, in one event.
     native_script.render_len = page_max;
     const op_at = h.wal.?.op;
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp_at = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp_at.expect_ok();
-    const elements = "data: elements ";
-    const page_start = (std.mem.indexOf(u8, resp_at.body, elements) orelse
-        return error.TestUnexpectedResult) + elements.len;
-    try std.testing.expectEqual(page_start + page_max + "\n\n".len, resp_at.body.len);
-    try std.testing.expectEqual(page_max, std.mem.count(u8, resp_at.body[page_start..], "p"));
+    const page_at = try std.testing.allocator.alloc(u8, page_max);
+    defer std.testing.allocator.free(page_at);
+
+    @memset(page_at, 'p');
+    try sidecar_harness.expect_call_page(resp_at.body, page_at);
     try std.testing.expectEqual(op_at + 1, h.wal.?.op);
     h.prepare_next_request();
 
@@ -628,10 +628,10 @@ test "native page: a Datastar page over the response's limit says the writes wer
     const op_before = h.wal.?.op;
     const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
     const failures_before = failures_counted(&h);
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp_over = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try resp_over.expect_failure_datastar(.saved_not_shown);
+    try resp_over.expect_failure_notice(.saved_not_shown);
     try expect_failures_counted(&h, failures_before, .requests, .saved_not_shown, 1);
     try std.testing.expect(std.mem.indexOf(u8, resp_over.body, "ppp") == null);
     try std.testing.expect(native_row_committed(&h));
@@ -645,10 +645,10 @@ test "native page: a Datastar page over the response's limit says the writes wer
     try resp_next.expect_ok();
 }
 
-test "native page: a Datastar page of many lines arrives with every line" {
+test "native page: a page of many lines to the engine's call arrives with every line" {
     // A Zig render's page goes through the same encoder as a sidecar's:
     // each line of it a data line of its own. A page of only line
-    // breaks is the worst case (16 bytes each once encoded): 4,071 of
+    // breaks is the worst case (8 bytes each once encoded): 8,135 of
     // them fit a connection's buffer, and one more is not sent, the
     // writes saved and the client told so.
     var h: TestHarness = undefined;
@@ -662,29 +662,29 @@ test "native page: a Datastar page of many lines arrives with every line" {
 
     const page = "<div id=\"cancelled\">\n  <p>one</p>\r\n  <p>two</p>\r\ndata: x\n\n</div>\n";
     native_script.render_page = page;
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
-    try sidecar_harness.expect_datastar_page(resp.body, page);
-    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "data: elements "));
+    try sidecar_harness.expect_call_page(resp.body, page);
+    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "\ndata: ") - 1);
     h.prepare_next_request();
 
-    var breaks: [4_072]u8 = undefined;
+    var breaks: [8_136]u8 = undefined;
     @memset(&breaks, '\n');
-    native_script.render_page = breaks[0..4_071];
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    native_script.render_page = breaks[0..8_135];
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp_at = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp_at.expect_ok();
-    try sidecar_harness.expect_datastar_page(resp_at.body, breaks[0..4_071]);
+    try sidecar_harness.expect_call_page(resp_at.body, breaks[0..8_135]);
     h.prepare_next_request();
 
     native_script.render_page = &breaks;
     const op_before = h.wal.?.op;
     const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp_over = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try resp_over.expect_failure_datastar(.saved_not_shown);
+    try resp_over.expect_failure_notice(.saved_not_shown);
     try std.testing.expectEqual(op_before + 1, h.wal.?.op);
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
 }
@@ -703,15 +703,15 @@ test "native page: a mutation that changed nothing, its page over the limit, has
     h.connect_http();
     native_script.dispatch_count = 0;
     native_script.write_row = false;
-    const page_max = @import("framework/http_response.zig").page_max(.connection, true);
+    const page_max = sidecar_harness.Server.Answers.native_page_max;
 
     native_script.render_len = page_max + 1;
     const mark = marks.check("render: the page of .{s} is {d} bytes, the limit is {d}");
     const failures_before = failures_counted(&h);
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try resp.expect_failure_datastar(.failed);
+    try resp.expect_failure_notice(.failed);
     try expect_failures_counted(&h, failures_before, .requests, .failed, 1);
     try std.testing.expect(!native_row_committed(&h));
     try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);

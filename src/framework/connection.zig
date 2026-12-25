@@ -39,9 +39,6 @@ pub fn ConnectionType(
     return struct {
         const Connection = @This();
 
-        /// The two clients a stream is given to.
-        pub const StreamClient = enum { datastar, engine };
-
         pub const Waiting = enum { none, slot, mutation_turn };
 
         /// What became of a response within the call that started its
@@ -99,24 +96,15 @@ pub fn ConnectionType(
             /// buffer, untouched, for the stream's whole life: the
             /// server dispatches it again for each re-render.
             streaming,
-            /// A stream request refused (`stream_refuse`): its answer,
-            /// the stream's headers and one `retry` chunk, is being
-            /// sent or was sent, and the connection is held open until
-            /// the server ends it (`refusal_end`), so that the browser
-            /// reads the chunk before it sees the end. Its receive is
-            /// armed as a stream's: a client that leaves or sends a byte
-            /// ends it at once. It is not a stream: it holds no place,
-            /// and nothing more is sent on it. Ours, not TigerBeetle's.
-            refusing,
-            /// The engine's stream the server ended, or the engine's
-            /// stream request it refused: its last bytes are sent, the
+            /// A stream the server ended, or a stream request it
+            /// refused: its last bytes are sent, the
             /// terminating chunk last (`docs/plans/client-travel.md`,
             /// section 3, "A live event"), and it is terminated when they
             /// are, or when its hold ends first (`ending_cut`). It holds
             /// no place; the server holds it (`ServerStreams.ending_hold`).
-            /// Ours: a Datastar stream is cut, never ended cleanly.
+            /// Ours, not TigerBeetle's.
             ending,
-            /// A stream or a refusal that ended, from either side: its
+            /// A stream that ended, from either side: its
             /// socket is shut down, and the kernel still owns a
             /// completion of it, its receive, its send or both. Freed
             /// (`do_close`) when the last comes back.
@@ -344,7 +332,7 @@ pub fn ConnectionType(
                     assert(conn.recv_completion.operation == .none);
                 },
                 .sending_file => file.invariants(conn),
-                .streaming, .refusing, .ending => conn.invariants_streaming(),
+                .streaming, .ending => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
                     // Else it would be free (`close_join`).
@@ -354,15 +342,13 @@ pub fn ConnectionType(
             }
         }
 
-        /// A stream's and a refusal's: both keep their request, arm a
-        /// receive and send from the connection's own buffer.
+        /// A stream's, ending ones and refusals too: each keeps its
+        /// request, arms a receive and sends from the connection's own
+        /// buffer.
         fn invariants_streaming(conn: *const Connection) void {
-            assert(conn.state == .streaming or conn.state == .refusing or
-                conn.state == .ending);
+            assert(conn.state == .streaming or conn.state == .ending);
             assert(conn.fd > 0);
-            // A Datastar request's, or the engine's stream request's.
-            const stream_client_now = conn.stream_client();
-            if (conn.state == .ending) assert(stream_client_now == .engine);
+            assert(conn.request.?.client == .engine_stream);
             if (conn.ending_chunk_pending) {
                 assert(conn.state == .ending);
                 assert(conn.send_len > 0);
@@ -402,13 +388,6 @@ pub fn ConnectionType(
                 .streaming => {
                     log.mark.debug(
                         "stream: ended by the client fd={d} result={d}",
-                        .{ conn.fd, result },
-                    );
-                    conn.terminate();
-                },
-                .refusing => {
-                    log.mark.debug(
-                        "refusal: ended by the client fd={d} result={d}",
                         .{ conn.fd, result },
                     );
                     conn.terminate();
@@ -482,16 +461,6 @@ pub fn ConnectionType(
         /// Which client the request held is.
         pub fn client(conn: *const Connection) http.Client {
             return conn.request.?.client;
-        }
-
-        /// Which of a stream's two clients the request held is: the
-        /// request of a stream, of its refusal or of its failed call.
-        pub fn stream_client(conn: *const Connection) StreamClient {
-            return switch (conn.request.?.client) {
-                .datastar => .datastar,
-                .engine_stream => .engine,
-                .navigation, .engine_call => unreachable,
-            };
         }
 
         /// Place an encoded HTTP response and send immediately.
@@ -591,7 +560,7 @@ pub fn ConnectionType(
         /// Whether every byte was sent.
         fn send_now_all(conn: *Connection) bool {
             assert(conn.state == .sending or conn.state == .streaming or
-                conn.state == .refusing or conn.state == .ending);
+                conn.state == .ending);
             assert(conn.send_pos < conn.send_len);
             assert(conn.send_completion.operation == .none);
 
@@ -619,8 +588,8 @@ pub fn ConnectionType(
             conn.io.send(conn.fd, buf, &conn.send_completion, @ptrCast(conn), send_callback);
         }
 
-        /// Every byte of a stream's part is sent (a stream's, a
-        /// refusal's, an ending connection's).
+        /// Every byte of a stream's part is sent (a stream's, or an
+        /// ending connection's).
         fn stream_send_done(conn: *Connection, told: Told) void {
             assert(conn.send_pos == conn.send_len);
             assert(conn.send_completion.operation == .none);
@@ -628,9 +597,8 @@ pub fn ConnectionType(
             conn.send_len = 0;
             conn.send_pos = 0;
             switch (conn.state) {
-                // No send in progress: a stream's next may start; a
-                // refusal's hold begins.
-                .streaming, .refusing => switch (told) {
+                // No send in progress: the stream's next may start.
+                .streaming => switch (told) {
                     .callback => conn.on_stream_sent_fn(conn.context, conn),
                     .caller => {},
                 },
@@ -704,7 +672,7 @@ pub fn ConnectionType(
                 },
                 // What was behind the request is not HTTP.
                 .free => return .closed,
-                .sending, .sending_file, .streaming, .refusing, .ending, .closing => unreachable,
+                .sending, .sending_file, .streaming, .ending, .closing => unreachable,
             }
         }
 
@@ -717,7 +685,7 @@ pub fn ConnectionType(
             defer if (constants.verify) conn.invariants();
 
             switch (conn.state) {
-                .sending, .streaming, .refusing, .ending => {},
+                .sending, .streaming, .ending => {},
                 // The stream ended while its send was in flight: the
                 // shutdown made the kernel give it back, sent or not.
                 .closing => {
@@ -733,7 +701,7 @@ pub fn ConnectionType(
                 log.mark.debug("send: error fd={d} result={d}", .{ conn.fd, result });
                 switch (conn.state) {
                     .sending => conn.do_close(),
-                    .streaming, .refusing, .ending => conn.terminate(),
+                    .streaming, .ending => conn.terminate(),
                     else => unreachable,
                 }
                 return;
@@ -750,7 +718,7 @@ pub fn ConnectionType(
             }
             switch (conn.state) {
                 .sending => _ = conn.send_complete(.callback),
-                .streaming, .refusing, .ending => conn.stream_send_done(.callback),
+                .streaming, .ending => conn.stream_send_done(.callback),
                 else => unreachable,
             }
         }
@@ -770,49 +738,28 @@ pub fn ConnectionType(
         //
         // A stream's events are encoded into the connection's own send
         // buffer: a stream never borrows a large one. The server checks
-        // a page with `http_response.stream_page_fits` first.
+        // an answer with `http_response.stream_event_fits` first.
 
-        /// Answer the ready request with `page` as the first event of a
-        /// stream, and keep the connection open: `.streaming`. The
-        /// request is a Datastar request, its identity resolved; its
-        /// bytes stay in the receive buffer for the stream's whole life.
+        /// Answer the ready stream request, its identity resolved, with
+        /// the first event the server wrote at `sse.stream_event_offset`
+        /// of `send_buf`, `event_len` bytes (`kissly.event_write`, within
+        /// a stream's event: `http_response.stream_event_fits`), and keep
+        /// the connection open: `.streaming`. The request's bytes stay in
+        /// the receive buffer for the stream's whole life.
         /// `set_cookie_header` is the cookie the server gives, if any.
         /// The result, or `on_stream_sent_fn`, says when the answer is
         /// sent. Nothing came after the request: the server closed one
-        /// that did (`close_unanswered`).
-        pub fn stream_open(
-            conn: *Connection,
-            page: []const u8,
-            set_cookie_header: ?[]const u8,
-        ) Sent {
-            assert(conn.state == .ready);
-            assert(conn.stream_client() == .datastar);
-            stream_page_check(page);
-            const encoded = sse.encode_stream_open(&conn.send_buf, set_cookie_header, page);
-            return conn.stream_open_encoded(encoded);
-        }
-
-        /// As `stream_open`, for a first event the server wrote at
-        /// `sse.stream_event_offset` of `send_buf`, `event_len` bytes: the
-        /// engine's (`kissly.event_write`, within a stream's event:
-        /// `http_response.engine_stream_event_fits`), or a Datastar patch
-        /// event of a page that fits (`http_response.stream_page_fits`).
-        /// The server writes before it lets go of the slot the page is
-        /// in, and sends after.
+        /// that did (`close_unanswered`). The server writes before it
+        /// lets go of the slot the page is in, and sends after.
         pub fn stream_open_written(
             conn: *Connection,
             event_len: usize,
             set_cookie_header: ?[]const u8,
         ) Sent {
             assert(conn.state == .ready);
-            assert(event_len <= http_response.engine_stream_event_max);
-            return conn.stream_open_encoded(
-                sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len),
-            );
-        }
-
-        fn stream_open_encoded(conn: *Connection, encoded: sse.StreamBytes) Sent {
-            assert(conn.state == .ready);
+            assert(conn.request.?.client == .engine_stream);
+            assert(event_len <= http_response.stream_event_max);
+            const encoded = sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len);
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
@@ -837,21 +784,12 @@ pub fn ConnectionType(
             return conn.stream_send(encoded);
         }
 
-        /// Send `page` as the stream's next event.
-        pub fn stream_event(conn: *Connection, page: []const u8) Sent {
-            assert(conn.state == .streaming);
-            assert(conn.stream_client() == .datastar);
-            assert(!conn.stream_sending());
-            stream_page_check(page);
-            return conn.stream_send(sse.encode_stream_event(&conn.send_buf, page));
-        }
-
-        /// As `stream_event`, for the event the server wrote at
-        /// `sse.stream_event_offset` (`stream_open_written`).
+        /// Send the event the server wrote at `sse.stream_event_offset`
+        /// (`stream_open_written`) as the stream's next.
         pub fn stream_event_written(conn: *Connection, event_len: usize) Sent {
             assert(conn.state == .streaming);
             assert(!conn.stream_sending());
-            assert(event_len <= http_response.engine_stream_event_max);
+            assert(event_len <= http_response.stream_event_max);
             return conn.stream_send(sse.stream_event_frame(&conn.send_buf, event_len));
         }
 
@@ -865,24 +803,24 @@ pub fn ConnectionType(
             return conn.stream_send(sse.encode_stream_heartbeat(&conn.send_buf));
         }
 
-        /// End the stream from the server's side (it lived its time, or
-        /// its visitor's session changed), without the terminating
-        /// chunk, so that the browser opens it again. A send in progress
-        /// is cut short. `on_close_fn` says when the connection is free.
+        /// Cut the stream from the server's side, without the terminating
+        /// chunk: its reader reads nothing, and its send is overdue. The
+        /// send in progress is cut short. `on_close_fn` says when the
+        /// connection is free.
         pub fn stream_end(conn: *Connection) void {
             assert(conn.state == .streaming);
             log.debug("stream: ended by the server fd={d}", .{conn.fd});
             conn.terminate();
         }
 
-        /// End the engine's stream from the server's side cleanly: the
+        /// End the stream from the server's side cleanly (it lived its
+        /// time, or its visitor's session changed): the
         /// terminating chunk is sent, after the send in progress if one
         /// is, and the connection is terminated when it is. `.ending`
         /// until then; the server bounds it with a hold
         /// (`ServerStreams.ending_hold`, `ending_cut`).
         pub fn stream_finish(conn: *Connection) void {
             assert(conn.state == .streaming);
-            assert(conn.stream_client() == .engine);
             assert(!conn.ending_chunk_pending);
             log.debug("stream: ending with its terminating chunk fd={d}", .{conn.fd});
             conn.state = .ending;
@@ -910,36 +848,25 @@ pub fn ConnectionType(
         }
 
         /// Refuse the ready stream request, for no place or because its
-        /// first page could not be given: a stream's headers and one
-        /// chunk with the SSE retry of `retry_ms`, then `.refusing`
-        /// until the server ends it (`refusal_end`) without the
-        /// terminating chunk, so that the browser asks again after the
-        /// retry. `on_stream_sent_fn` says when the answer is sent, the
-        /// hold's start. No stream is opened.
+        /// first page could not be given: a stream's headers, one chunk
+        /// with the SSE retry of `retry_ms`, and the terminating chunk:
+        /// the engine opens a stream again after a clean end too, after
+        /// the wait it read. `.ending` until it is sent, held by the
+        /// server. No stream is opened.
         pub fn stream_refuse(
             conn: *Connection,
             retry_ms: u32,
             set_cookie_header: ?[]const u8,
-        ) Sent {
+        ) void {
             assert(conn.state == .ready);
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
             assert(conn.request_consumed <= conn.recv_pos);
             assert(retry_ms > 0);
-            const encoded = sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms);
-            switch (conn.stream_client()) {
-                // The engine's: ended cleanly once its retry is sent, as
-                // the engine opens a stream again after a clean end too,
-                // after the wait it read. `.ending`, held by the server.
-                .engine => {
-                    conn.stream_answer_ending(encoded);
-                    return .pending;
-                },
-                .datastar => {},
-            }
-            conn.state = .refusing;
-            return conn.stream_answer_send(encoded);
+            conn.stream_answer_ending(
+                sse.encode_stream_refusal(&conn.send_buf, set_cookie_header, retry_ms),
+            );
         }
 
         /// Answer the ready engine stream request of a live call that
@@ -948,8 +875,8 @@ pub fn ConnectionType(
         /// notice's event, `event_len` bytes the server wrote at
         /// `sse.stream_event_offset` (`failure_page.write_engine_event`),
         /// and the terminating chunk. The engine resolves the call and
-        /// opens no stream again. `.ending`, held by the server, as the
-        /// engine's refusal. No stream is opened.
+        /// opens no stream again. `.ending`, held by the server, as a
+        /// refusal. No stream is opened.
         pub fn stream_call_failed_written(
             conn: *Connection,
             event_len: usize,
@@ -960,32 +887,25 @@ pub fn ConnectionType(
             assert(conn.identity != null);
             assert(conn.send_buf_large == null);
             assert(conn.request_consumed > 0);
-            assert(event_len <= http_response.engine_stream_event_max);
+            assert(event_len <= http_response.stream_event_max);
             conn.stream_answer_ending(
                 sse.stream_open_frame(&conn.send_buf, set_cookie_header, event_len),
             );
         }
 
-        /// The engine's stream answer that opens no stream, `encoded`
-        /// (headers and one chunk), with the terminating chunk after it:
-        /// `.ending` until it is sent.
+        /// A stream answer that opens no stream (a refusal's, or a failed
+        /// live call's), `encoded` (headers and one chunk), with the
+        /// terminating chunk after it: `.ending` until it is sent.
         fn stream_answer_ending(conn: *Connection, encoded_answer: sse.StreamBytes) void {
-            assert(conn.stream_client() == .engine);
+            assert(conn.request.?.client == .engine_stream);
+            // As a stream's (`stream_open_written`).
+            assert(conn.request_consumed == conn.recv_pos);
             var encoded = encoded_answer;
             const chunk = sse.stream_end_chunk;
             const end = encoded.offset + encoded.len;
             stdx.copy_disjoint(.exact, u8, conn.send_buf[end..][0..chunk.len], chunk);
             encoded.len += chunk.len;
             conn.state = .ending;
-            _ = conn.stream_answer_send(encoded);
-        }
-
-        /// Send a stream answer that opens no stream, its state set: a
-        /// refusal's or a failed live call's.
-        fn stream_answer_send(conn: *Connection, encoded: sse.StreamBytes) Sent {
-            assert(conn.state == .refusing or conn.state == .ending);
-            // As a stream's (`stream_open_encoded`).
-            assert(conn.request_consumed == conn.recv_pos);
             conn.send_start = 0;
             conn.send_len = 0;
             conn.send_pos = 0;
@@ -997,18 +917,7 @@ pub fn ConnectionType(
                 @ptrCast(conn),
                 recv_callback,
             );
-            return conn.stream_send(encoded);
-        }
-
-        /// End the held refusal: its answer is sent and its hold is
-        /// over. Without the terminating chunk, so the browser asks
-        /// again after the retry it read. `on_close_fn` says when the
-        /// connection is free.
-        pub fn refusal_end(conn: *Connection) void {
-            assert(conn.state == .refusing);
-            assert(conn.send_len == 0);
-            log.debug("refusal: held its time fd={d}", .{conn.fd});
-            conn.terminate();
+            _ = conn.stream_send(encoded);
         }
 
         /// Whether a send of the stream is in progress.
@@ -1022,8 +931,7 @@ pub fn ConnectionType(
         /// (`stream_send_done`) but for telling the server, which the
         /// result does.
         fn stream_send(conn: *Connection, encoded: sse.StreamBytes) Sent {
-            assert(conn.state == .streaming or conn.state == .refusing or
-                conn.state == .ending);
+            assert(conn.state == .streaming or conn.state == .ending);
             assert(conn.send_len == 0);
             assert(encoded.len > 0);
             assert(encoded.offset + encoded.len <= conn.send_buf.len);
@@ -1038,19 +946,6 @@ pub fn ConnectionType(
             return .pending;
         }
 
-        /// A page that does not fit a stream is the server's to refuse
-        /// (`http_response.stream_page_fits`): one that reaches here is
-        /// a bug, and is not cut. A walk of the page, which the server
-        /// made before (`stream_page_refused`): checked only when
-        /// `constants.verify`. Without it, a page that does not fit
-        /// still stops at the encoder's bounded writes into `send_buf`.
-        fn stream_page_check(page: []const u8) void {
-            if (!constants.verify) return;
-            if (!http_response.stream_page_fits(page)) {
-                @panic("stream page exceeded the connection's buffer once encoded");
-            }
-        }
-
         /// End a stream: shut its socket down, both ways, and free the
         /// connection once the kernel has given back every completion it
         /// still holds. The shutdown is what makes it give them back:
@@ -1062,8 +957,7 @@ pub fn ConnectionType(
         /// TigerBeetle's message bus (`terminate`, `terminate_join`,
         /// `terminate_close`); `SimIO` models the kernel's side.
         fn terminate(conn: *Connection) void {
-            assert(conn.state == .streaming or conn.state == .refusing or
-                conn.state == .ending);
+            assert(conn.state == .streaming or conn.state == .ending);
             conn.ending_chunk_pending = false;
             conn.io.shutdown(conn.fd, .both);
             conn.state = .closing;

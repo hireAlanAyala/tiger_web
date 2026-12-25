@@ -1,5 +1,10 @@
 # Design 001: HTML Rendering and SSE
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The two kinds of answer that remain are a
+navigation's document and the engine's event (`docs/plans/client-
+travel.md`).
+
 > **Partially superseded** by Design 009 (handler-owns-response.md).
 > The decision to render HTML server-side and use Datastar SSE still holds.
 > The render implementation changed: the framework's `render.zig` was replaced

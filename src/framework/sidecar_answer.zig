@@ -159,9 +159,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// The answer is the browser engine's (`server_answers.zig`):
             /// its list is kept whole, each item apart, never joined, and
             /// a js or signals item is delivered. Set by the server before
-            /// the answer is read; false for a Datastar request's and a
-            /// document that does not use the engine, whose html items are
-            /// joined into one page.
+            /// the answer is read; false for a navigation's document that
+            /// does not use the engine, whose html items are joined into
+            /// one page.
             items_kept: bool = false,
             /// The answer is one event of the engine's, a call's or a
             /// stream's, which applies a placement or a removal; not a
@@ -545,16 +545,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
         }
 
         /// Only the browser engine's answers carry a js or signals item
-        /// (`items_kept`): a Datastar request's, and a document of a page
-        /// that does not use the engine, carry one page. An answer to one
-        /// of them whose list holds a js or signals item fails, nothing
-        /// of it applied, its cause `items_undeliverable`: refused before
-        /// the commit, because a write must not commit when its answer
-        /// cannot be delivered. A Datastar request's ends with Datastar's
-        /// path (`docs/plans/client-travel.md`, "What changes in the
-        /// code", step 6); a navigation's stays: a form or a link with no
-        /// script, or another program, to a write, whose page is no
-        /// engine's (its page says it needs its script,
+        /// (`items_kept`): a document of a page that does not use the
+        /// engine carries one page. An answer to one whose list holds a
+        /// js or signals item fails, nothing of it applied, its cause
+        /// `items_undeliverable`: refused before the commit, because a
+        /// write must not commit when its answer cannot be delivered.
+        /// Who sends such a request: a form or a link with no script, or
+        /// another program, to a write, whose page is no engine's (its
+        /// page says it needs its script,
         /// `failure_page.Words.needs_script`). Not a violation: the SDK
         /// encodes what the render returned, not knowing which a request
         /// is.

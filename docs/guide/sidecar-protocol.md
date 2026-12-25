@@ -538,12 +538,12 @@ What the server sends depends on who asked
   applied (cause `items_unplaceable`). A
   live page's stream: each render one `kissly` event, nothing sent when
   the list's sum is the last one's.
-- **Datastar, or a page that does not use the engine**: the html items
-  joined in order, held to `page_max`. Neither can deliver a js,
-  signals, placement or remove item: an answer with one fails before the commit, nothing
-  applied (the failure page, "nothing was changed"; to a navigation,
-  that the page needs its script; cause `items_undeliverable`), and the
-  sidecar is kept.
+- **A navigation of a page that does not use the engine**: the html
+  items joined in order, held to `page_max`. It cannot deliver a js,
+  signals, placement or remove item: an answer with one fails before
+  the commit, nothing applied (the failure page, which says the page
+  needs its script; cause `items_undeliverable`), and the sidecar is
+  kept.
 
 The engine's answer is measured on the items before any write is
 applied: one over the largest buffer the server answers from (131,072
@@ -608,9 +608,9 @@ please try again). So an adapter must refuse at the call everything
 the server would refuse here. Three refusals do not close the
 connection, because an adapter cannot always see them coming: a
 dispatch naming no worker, writes or dispatches from an operation that
-does not write, and a Datastar request's page within a full page's
-budget that does not fit once encoded (each line of it is a data line of
-its own, 15 bytes more per line break). The same holds for a route result: one that does not parse
+does not write, and an answer to the engine whose html is within
+`page_max` and does not fit once encoded (each line of it is a data line
+of its own, 8 bytes more per line break). The same holds for a route result: one that does not parse
 or whose declarations are over a limit closes the connection; a route
 body over `body_max` does not. So does a `route_declined` or `rerouted`
 answer to a CALL that carried no route.
@@ -916,7 +916,7 @@ A column has no type of its own: read each value by its own tag.
 | `items_max` | 16 | Max items of a render's list in one handle answer |
 | `json_depth_max` | 16 | Max nesting of a js or signals item, its own object counted |
 | `selector_max` | 256 | Max selector of a placement or a remove item, in bytes |
-| `page_max` | 130320 | Max page of a response: the page of one line every form of answer carries from a large buffer (a full page 130,560, Datastar's 130,672, the engine's event 130,618, its live document 130,320); over a connection's own buffer it borrows a large one, refused when none is free. A page of many lines, or a live page's over a stream's event, can still be refused as the render's failure |
+| `page_max` | 130320 | Max page of a response: the page of one line every form of answer carries from a large buffer (a full page 130,560, the engine's event 130,618, its live document 130,320); over a connection's own buffer it borrows a large one, refused when none is free. A page of many lines, or a live page's over a stream's event, can still be refused as the render's failure |
 
 These limits come from `packages/vectors` (the TypeScript SDK reads
 them from its generated `protocol_generated.ts`): take them from there,
