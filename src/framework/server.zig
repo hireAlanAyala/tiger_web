@@ -318,14 +318,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         const proto_limits = @import("protocol.zig");
 
         comptime {
-            // Whatever a bus delivers fits: a shared-memory slot holds
-            // at most `frame_max` bytes of RESULT, and so does a frame
-            // of the control socket (`sidecar_on_frame`).
+            // Whatever the bus delivers fits: a shared-memory slot holds
+            // at most `frame_max` bytes of RESULT. A frame of the
+            // control socket is never a RESULT (`sidecar_on_frame`).
             const shm_response = @FieldType(ShmBus.SlotPair, "response");
             assert(@sizeOf(shm_response) - proto_limits.result_prefix_size <= handle_answer_max);
-            const socket_frame_max = SidecarBus.Connection.buf_max -
-                SidecarBus.Connection.frame_header_size;
-            assert(socket_frame_max - proto_limits.result_prefix_size <= handle_answer_max);
         }
 
         // CommitStage lives at file scope (above `pub fn ServerType`)
@@ -1688,7 +1685,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Shared memory frame callback — slot-based RESULT routing.
         /// Called by ShmBus.check_response when a new sidecar_seq is
-        /// detected, and by sidecar_on_frame (Unix socket control channel).
+        /// detected, and by nothing else: a frame on a process's
+        /// control socket after its READY is a violation
+        /// (`sidecar_on_frame`), never a RESULT.
         ///
         /// Parses the RESULT, finds the slot by request_id, populates
         /// slot.sidecar.* via the migrated parsers, transitions the
@@ -4168,13 +4167,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // compiled, but they're only invoked once `wire_sidecar` runs
         // (i.e. once `sidecar_bus_wired` is true).
         //
-        // The bus delivers frames via on_frame_fn. The server processes
-        // them through the sidecar client, then resumes the pipeline
-        // if the CALL completed.
-        //
-        // Callback chain:
-        //   bus.on_frame → sidecar_on_frame → client.on_frame
-        //     → if .complete → commit_dispatch (resume pipeline)
+        // The socket bus delivers a process's frames via on_frame_fn:
+        // its READY, and after it nothing. The answers to CALLs come
+        // through shared memory (`poll_shm`), the socket's close tells
+        // of the process's end (`sidecar_on_close`).
         // =============================================================
 
         /// Called by the sidecar bus when a frame is received.
@@ -4182,7 +4178,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// - Before handshake: expects READY frame. Validates version
         ///   and operation registry.
         ///   Marks connection ready.
-        /// - After handshake: routes to connection's paired handler.
+        /// - After handshake: any frame is a protocol violation, and the
+        ///   connection is ended.
         pub fn sidecar_on_frame(ctx: *anyopaque, connection_index: u8, frame: []const u8) void {
             assert(connection_index < sidecar_connections_max);
             assert(frame.len > 0);
@@ -4196,22 +4193,24 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.sidecar_on_ready_frame(connection_index, frame);
                 return;
             }
-            // A worker process says one thing on its socket, its READY:
-            // its runs' frames are in the worker region, read by
-            // `poll_completions`. Anything after is a violation, and
-            // never reaches the request pipeline, which would take it
-            // for a request process's RESULT.
-            if (channel.role == .worker) {
-                log.mark.warn("sidecar: worker process 0x{x} on slot {d} sent a frame of " ++
-                    "{d} bytes on its socket after READY: a violation. Its connection is " ++
-                    "ended", .{ channel.process, connection_index, frame.len });
-                Processes.terminate_sidecar_connection(server, connection_index);
-                return;
-            }
-            assert(channel.role == .requests);
-
-            // SHM dispatch — route frame via slot-based on_frame.
-            shm_on_frame(@ptrCast(server), connection_index, frame);
+            // A process says one thing on its socket, its READY: a
+            // request process answers each CALL in its shared-memory
+            // slot (`shm_on_frame`, from `poll_responses`), a worker
+            // process its run in the worker region (`poll_completions`).
+            // Anything after is a violation, whatever it holds. A
+            // RESULT here is never taken for the answer to a CALL: that
+            // CALL is still out in its slot, the slot still its
+            // process's, and the process may yet answer it there; read
+            // here, its request would go on to a second trip on that
+            // slot, or be refused and its slot held while the CALL is
+            // out. The connection is ended instead, and the kill asked:
+            // what the process held ends as at any process's end, at
+            // its close (`sidecar_on_close`), its slots held until it
+            // is reaped.
+            log.mark.warn("sidecar: {s} process 0x{x} on slot {d} sent a frame of " ++
+                "{d} bytes on its socket after READY: a violation. Its connection is " ++
+                "ended", .{ @tagName(channel.role), channel.process, connection_index, frame.len });
+            Processes.terminate_sidecar_connection(server, connection_index);
         }
 
         /// READY handshake for one connection. Each connection validates

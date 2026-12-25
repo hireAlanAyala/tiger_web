@@ -1547,6 +1547,57 @@ fn one_read_pending(h: *TestHarness) bool {
     return slots_in_stage(h, .handle_pending) == 1;
 }
 
+test "sidecar: a RESULT on a request process's socket ends its connection, not the server" {
+    // A request process answers each CALL in its shared-memory slot
+    // and says one thing on its socket, its READY. A frame after it
+    // breaks the protocol, whatever it holds: a RESULT there is not
+    // taken for the answer to the CALL, which is still out in its slot
+    // to that process. A well-formed answer of either trip and one
+    // the server could not read are refused alike: the connection is
+    // ended and the process's kill asked, the request is answered
+    // nothing applied, and the process started in its place serves.
+    for (std.enums.values(SocketAnswer)) |answer| try socket_answer_refused(answer);
+}
+
+const SocketAnswer = enum { one_trip, two_trips, cut_short };
+
+fn socket_answer_refused(answer: SocketAnswer) !void {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const killed_id = h.sidecar.process;
+    h.sidecar.answer_on_socket = true;
+    h.sidecar.handle_result_cut_short = answer == .cut_short;
+    switch (answer) {
+        .one_trip, .cut_short => h.io.inject_get(TestHarness.http_slot, "/collections"),
+        .two_trips => h.io.inject_post(
+            TestHarness.http_slot,
+            two_trips_path,
+            "{\"q\":\"anything\"}",
+        ),
+    }
+    const violation = marks.check("on its socket after READY: a violation");
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try violation.expect_hit();
+    try resp.expect_failure(.nothing_applied);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expect(!h.server.sidecar_any_ready());
+    try std.testing.expect(h.primary_closed());
+    try std.testing.expectEqualSlices(u64, &.{killed_id}, h.kills());
+
+    h.sidecar.answer_on_socket = false;
+    h.sidecar.handle_result_cut_short = false;
+    h.sidecar_replace_closed();
+    h.prepare_next_request();
+    h.inject_post();
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
+    try std.testing.expect(h.request_slots_unowned());
+}
+
 // =====================================================================
 // A process given up on is killed: the server names it by the id its
 // supervisor started it with, and the supervisor kills its group

@@ -74,6 +74,17 @@ version, another operation registry, a process id that is none or
 another's) is closed and not killed: that sidecar is healthy, and
 exits when its socket closes.
 
+A frame on a process's control socket after its READY, a request
+process's or a worker process's, is a violation whatever it holds
+(`Server.sidecar_on_frame`): a process answers in shared memory and
+says nothing more on its socket. A RESULT read there would be taken
+for the answer to a CALL still out in its slot to that process, which
+may yet answer it there; its request would go on to a second trip on
+that slot, or be refused with its slot held while the CALL was out
+(an assertion of the server's, 2026-12-25). The connection is ended
+and the process killed; its requests get the failure page, nothing
+applied, and their slots are held until it is reaped.
+
 A GC pause does NOT cause a protocol violation. It causes a
 response timeout (separate concern). These have different kill
 triggers: violation = broken code, timeout = degraded environment.
