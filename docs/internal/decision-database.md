@@ -128,10 +128,9 @@ newer than itself. Ship a risky one alone.
 - `PRAGMA journal_mode` and `synchronous` in a handler's write are still
   allowed (`docs/plans/todo.md`).
 
-## For the owner
+## The owner's rulings, 2026-12-25
 
-Settled in the design and not by the rulings; each is one place in the
-code.
+Yes to all seven of these; each is one place in the code.
 
 1. **The command**: `tiger-web schema --db=<path> reset`, and no other
    (`src/schema_command.zig`).
@@ -147,3 +146,16 @@ code.
 6. **One server per database**, by a lock: a deploy that starts the new
    server before it stops the old one is refused (`database_lock.zig`).
 7. **No copy is made before a migration.**
+
+And on the tools for migrations:
+
+- **Few primitives**: `schema.sql`, `migrations/`, `reset`. SQL files,
+  the same for a project in any language.
+- **No `migrate down`.** The way back is a copy, or the next migration.
+- **No `migrate generate`.** The developer, or their AI, writes the SQL,
+  and the build proves it. An error may show the statement it asks for.
+- **The build runs the whole of it**: it finds what is missing, checks
+  what is written and refuses what does not agree. Only applying a
+  migration to a real database is the start's, because only the server
+  has that database. A wish for a new command is first answered with a
+  better build error.
