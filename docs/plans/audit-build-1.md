@@ -134,8 +134,8 @@ is enforced; the build is first wherever the build can know.
 | Mistake | Today | Built as |
 |---|---|---|
 | A handle returns something that is not a literal status | accepted; the build guesses | build error `status_not_literal` |
-| A handle with a path that returns nothing | taken as `ok`, writes commit | build error `handle_return_missing` when the function has no `return` at all or ends without one; at run time a missing or empty status fails the operation and commits nothing |
-| A handle returns a status the build never collected | logged, relabelled `storage_error`, render already ran | the operation fails before its render; nothing commits; the failure record's cause is `status_unknown` |
+| A handle with a path that returns nothing | taken as `ok`, writes commit | build error `handle_return_missing` when the function has no `return` at all or ends without one; at run time a missing or empty status fails the operation and commits nothing (built 2026-12-25) |
+| A handle returns a status the build never collected | logged, relabelled `storage_error`, render already ran | the operation fails before its render; nothing commits; the failure record's cause is `status_unknown` (built 2026-12-25) |
 | A render names a status its handle never returns | passes | build error `render_status_unreturned`, pointing at the case |
 | A render "covers" a status by any `=== "x"` or a comment | passes | covering is a comparison with `ctx.status` (a `case` of a `switch (ctx.status)` or `ctx.status === "x"`), comments not read; `render_status_missing` points at the render and shows the return it does not cover as the second place |
 | `db.query` matches several rows | keeps the first | the server asks for two rows; a second fails the request, cause `query_several_rows`, the SQL in the record (built 2026-12-25) |
@@ -288,7 +288,10 @@ is kept as an alias: a project that still writes `msg` gets
   and whose handle calls `db.execute`, dispatches a worker, or returns
   a `session`. The server holds the same rule at run time for what the
   build cannot see. Error `get_writes`, pointing at the write, the route's
-  `// match` as the second place; help: "match POST".
+  `// match` as the second place; help: "match POST". (Built
+  2026-12-25, `annotation_get_writes.zig`; it took the place of
+  `live_route_writes`, which said the same of live routes only. At run
+  time: cause `get_writes`, `get_refusal` in `sidecar_answer.zig`.)
 - **The cookie is `__Host-tiger_id`, always `Secure`**, `Path=/`, no
   `Domain`. A cookie under the old name is not read: every browser is
   a new visitor once, acceptable before anyone outside runs it.

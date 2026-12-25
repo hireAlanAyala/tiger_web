@@ -511,7 +511,8 @@ pub const HandleLimit = enum {
     session_user_zero,
     session_revoke_zero,
     /// A sign-in or sign-out, or a revoke with a sign-in: refused from
-    /// a submitted operation or a cron, which have no browser.
+    /// a submitted operation or a cron, which have no browser, and from
+    /// a GET, which only reads.
     session_no_browser,
     /// A revoke: refused from a read, as its writes are.
     session_revoke_read,
@@ -520,6 +521,9 @@ pub const HandleLimit = enum {
     page_no_browser,
     /// A keep byte that is neither 0 nor 1: a violation.
     keep_byte_unknown,
+    /// A status the build did not read in the operation's handle,
+    /// keeping what it writes: failed, none applied.
+    status_unknown,
     /// Keep beside `ok`: a violation.
     keep_beside_ok,
     /// A refusal with a write it does not keep: failed, none applied.
@@ -690,7 +694,10 @@ pub const Encoder = struct {
 /// The handle answer a request or a submitted operation is given, as
 /// far as its verdict depends on them.
 pub const HandleContext = struct {
+    operation: App.Operation,
     mutation: bool,
+    /// A GET asks for it: it may only read (`get_writes`).
+    get: bool = false,
     /// The form of the request's answer; null for a submitted operation
     /// or a cron's run, which have no page.
     form: ?AnswerForm,
@@ -724,9 +731,7 @@ pub const HandleShape = struct {
     /// bytes, with a page of `page_len`.
     frame_full: bool = false,
     session: SessionShape = .none,
-    /// A status the project does not have, which the server takes as
-    /// `storage_error`: a refusal. Otherwise `ok`.
-    status_unknown: bool = false,
+    status: StatusShape = .ok,
     /// The keep byte (protocol 17): 1 keeps a refusal's writes and
     /// dispatches, and is refused beside `ok`; past 1, refused.
     keep: u8 = 0,
@@ -743,6 +748,11 @@ pub const HandleShape = struct {
     /// budgets are one line's).
     line_breaks: bool = false,
 };
+
+/// The status of a built handle answer: `ok`; another the build read in
+/// the operation's handle, a refusal (`status_refusal`); or one it did
+/// not (`status_other`), refused whole.
+pub const StatusShape = enum { ok, refusal, unknown };
 
 /// What is wrong with a built render's list (`HandleLimit`'s cases of
 /// items). Each but `script_valid` is a violation.
@@ -2805,8 +2815,8 @@ fn session_aside(env: *Env) bool {
     return true;
 }
 
-/// The tab's request: a navigation to `list_collections` (one trip, a
-/// read), its cookie signed for `visitor` with no user.
+/// The tab's request: a form's POST to `logout` (one trip, a read; a
+/// GET signs nobody out: `get_writes`), its cookie signed for `visitor` with no user.
 fn aside_request_send(env: *Env, visitor: u128) void {
     const identity: auth.CookieIdentity = .{
         .visitor = visitor,
@@ -2822,7 +2832,7 @@ fn aside_request_send(env: *Env, visitor: u128) void {
     var buf: [request_bytes_max]u8 = undefined;
     var stream = std.io.fixedBufferStream(&buf);
     const cookie = cookie_buf[0..cookie_len];
-    request_bytes_write(stream.writer(), "GET", "/collections", false, cookie, &.{}, null);
+    request_bytes_write(stream.writer(), "POST", "/logout", false, cookie, &.{}, "{}");
     env.io.inject_bytes(aside_client, stream.getWritten());
 }
 
@@ -3522,6 +3532,7 @@ fn submitted_answer(env: *Env, call: Call) void {
     if (flag == .failure) answered.verdict = .refuse_kept;
     if (flag == .success) {
         const record = handle_make(env, .{
+            .operation = operation,
             .mutation = true,
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
@@ -3565,6 +3576,7 @@ fn cron_answer(env: *Env, call: Call) void {
     if (flag == .failure) answered.verdict = .refuse_kept;
     if (flag == .success) {
         const record = handle_make(env, .{
+            .operation = operation,
             .mutation = operation.is_mutation(),
             .form = null,
             .pool_free = env.server.response_pool.free_count(),
@@ -3623,7 +3635,13 @@ fn request_context(env: *Env, operation: App.Operation) HandleContext {
     assert(env.request.answer_form ==
         answer_form_of(env.request.form, operation, env.request.stream_held));
     return .{
+        .operation = operation,
         .mutation = operation.is_mutation(),
+        // As `request_start` sends them. The Zig handler's has no CALL.
+        .get = switch (env.request.kind) {
+            .one_trip_read, .live_read => true,
+            .one_trip_mutation, .two_trip => false,
+        },
         .form = env.request.answer_form,
         .live = env.request.live,
         .pool_free = env.server.response_pool.free_count(),

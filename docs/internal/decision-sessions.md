@@ -83,11 +83,16 @@ visitor.
   ten-minute lifetime.
 - **Refused as a violation**: a session byte other than 0 to 4, a
   user of 0 after one that names a user, a change of a browser (sign
-  in, sign out, revoke and sign in) from a completion or a cron, and
-  any session change from the render of a stream. A completion or a
+  in, sign out, revoke and sign in) from a completion or a cron. A
+  completion or a
   cron may revoke: an account closed by a job signs its user out. The
   SDK refuses each at the handler's return, and `sessionAction` (the
   old name) by name.
+- **Any session change from a GET is refused** (`.failed`, cause
+  `get_writes`, not a violation), a live page's stream included: a GET
+  only reads. The build refuses the handle (`get_writes`,
+  `annotation_get_writes.zig`); the server's check is for what the build
+  cannot read (`get_refusal` in `sidecar_answer.zig`). 2026-12-25.
 - **A revoke from a read operation is refused**, as its writes would be
   (`.failed`, not a violation): the scanner counts a `[handle]` that
   names `revoke` as one that may write (`handle_may_write`), so it only

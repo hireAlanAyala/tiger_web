@@ -694,10 +694,10 @@ test "sessions: a revoke from a read operation is refused with the page" {
 
     h.connect_sidecar();
     h.connect_http();
-    assert(!App.Operation.list_products.is_mutation());
+    assert(!App.Operation.logout.is_mutation());
     h.sidecar.session = .{ .revoke = default_identity.user };
     const mark = marks.check("sidecar: read action");
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_post(TestHarness.http_slot, "/logout", "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
     try resp.expect_failure(.failed);

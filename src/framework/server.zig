@@ -1763,9 +1763,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
                     if (server.parse_combined_result_into_slot(slot, data)) |refused| {
-                        server.cancel_slot(slot, .out_of_dispatch, refused, .{
-                            .cause = Failures.refused_cause(slot, refused),
-                        });
+                        const failure = Failures.refused(slot, refused);
+                        server.cancel_slot(slot, .out_of_dispatch, refused, failure);
                         return;
                     }
                     slot.stage = .execute_writes;
@@ -1805,9 +1804,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             else
                 server.parse_route_prefetch_result_into_slot(slot, data);
             if (refused) |refused_outcome| {
-                server.cancel_slot(slot, .out_of_dispatch, refused_outcome, .{
-                    .cause = Failures.refused_cause(slot, refused_outcome),
-                });
+                const failure = Failures.refused(slot, refused_outcome);
+                server.cancel_slot(slot, .out_of_dispatch, refused_outcome, failure);
                 return;
             }
             slot.stage = .execute_route_prefetch;
@@ -3242,6 +3240,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             Answers.items_form_set(slot);
+            // A request's, and a stream's: its request rendered again.
+            slot.sidecar.asked_by_get = if (slot.connection) |conn|
+                conn.request.?.method == .get
+            else
+                false;
             if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data, slot.reference)) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,

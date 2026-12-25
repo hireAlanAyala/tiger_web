@@ -175,10 +175,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         }
 
         /// The causes whose record always says more in its text: the write
-        /// that failed, or the query that found a second row.
+        /// that failed, the query that found a second row, or what a
+        /// handle returned.
         fn text_required(cause: failure_record.Cause) bool {
             return switch (cause) {
-                .write_failed, .query_several_rows => true,
+                .write_failed, .query_several_rows, .status_unknown, .get_writes => true,
                 else => false,
             };
         }
@@ -668,11 +669,22 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             return record;
         }
 
+        /// Why a sidecar's answer was refused when it was read, as its
+        /// record says it.
+        pub fn refused(slot: *const PipelineSlot, outcome: CancelOutcome) Failure {
+            const cause = refused_cause(slot, outcome);
+            // A cause of the handle's with a text of its own is `failed`;
+            // a violation found after it is told as itself.
+            const told = slot.sidecar.refusal_cause == cause;
+            if (told) assert(outcome == .failed);
+            return .{ .cause = cause, .text = if (told) slot.sidecar.refusal_text() else "" };
+        }
+
         /// The cause of a sidecar's answer refused when it was read
         /// (`parse_combined_result_into_slot`, a two-trip route result).
         /// An answer that refused with writes it did not keep failed,
         /// not over a limit: its handle's, an application's, cause.
-        pub fn refused_cause(
+        fn refused_cause(
             slot: *const PipelineSlot,
             outcome: CancelOutcome,
         ) failure_record.Cause {
@@ -690,7 +702,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             if (undeliverable) assert(!unplaceable);
             return switch (outcome) {
                 .violation => .answer_violation,
-                .failed => if (unkept)
+                .failed => if (slot.sidecar.refusal_cause) |cause|
+                    cause
+                else if (unkept)
                     .refusal_unkept
                 else if (undeliverable)
                     .items_undeliverable

@@ -116,6 +116,16 @@ A `db.query` that finds a second row is `query_several_rows`, the
 application's too: its record names the query and its SQL
 ([Prefetch](prefetch.md)).
 
+So are the answers a handle may not give. The build refuses each where
+it can read it in your code, and the server refuses it when it comes all
+the same, nothing of it saved:
+
+| What the handle did | The build says | At run time |
+|---|---|---|
+| Ended without a status, or returned an empty one | `handle_return_missing` | `sidecar_failed`: "handle returned nothing" |
+| Returned a status the build did not read in it | `status_not_literal` | `status_unknown`; the render is not run |
+| Wrote, dispatched a worker or changed the session for a GET | `get_writes` | `get_writes`; use POST |
+
 Nothing of the request was saved. Which rules belong in your schema,
 and which in your handlers: [Where a rule goes](where-a-rule-goes.md).
 

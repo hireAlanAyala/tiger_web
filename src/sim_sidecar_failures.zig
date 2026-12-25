@@ -1103,7 +1103,7 @@ test "failures: a refusal with a write it does not keep: an application's failur
 
     h.connect_sidecar();
     h.connect_http();
-    var answer = try Answer.init_status("zz", 0, 1);
+    var answer = try Answer.init_status("version_conflict", 0, 1);
     defer answer.deinit();
 
     answer.write(Answer.insert_sql, &.{ "a", "code" });

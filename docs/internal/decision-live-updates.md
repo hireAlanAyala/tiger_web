@@ -132,7 +132,8 @@ again: a sidecar restart at the wrong moment left a tab stale until
 reloaded. A request rerouted to an operation that is not live, a
 navigation, and a request over HTTP/1.0 hold no place, and get the
 failure page as any request does. A stream's render whose handle
-answers a session change is refused as a violation. The failure page
+answers a session change fails, as any GET's does (`get_writes`). The
+failure page
 is never written into a stream request, and a stream never borrows a
 large response buffer.
 

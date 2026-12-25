@@ -93,6 +93,7 @@ const registry: SidecarRegistry = {
   phases, routeTable: [], prefetchKeyMap: table({ note_failed: [{ key: "note", mode: "query" }] }),
   prefetchParams: table({}), OperationValues: table(OperationValues), workerFunctions,
   submitted: submittedOf(workerFunctions), crons: table({}), buildDigest: 0x5eedn,
+  statuses: table({ echo: ["ok"], counter: ["ok"], thrower: ["ok"], note_failed: ["ok"] }),
 };
 
 /** A handle_render CALL frame of `operation`, the route already run:
@@ -247,6 +248,7 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   const shared = `const table = (e: any) => Object.freeze(Object.assign(Object.create(null), e));
 export const routeTable = []; export const prefetchKeyMap = table({}); export const prefetchParams = table({}); export const crons = table({}); export const workerFunctions = table({});
 export const OperationValues = table(${JSON.stringify(OperationValues)});
+export const statuses = table({ echo: ["ok"], counter: ["ok"], thrower: ["ok"] });
 export const buildDigest = 0x5eedn;`;
   writeFileSync(join(project, "tigerweb/handlers.generated.ts"), `${shared}
 let seen = 0;
@@ -305,7 +307,7 @@ export const phases = table({
       decoder.decode(frames[2].subarray(10)));
   }
   check("the refusal's whole stack is printed, at the helper's line",
-    stderr.includes("at helper (") && stderr.includes("handlers.generated.ts:6:"), stderr);
+    stderr.includes("at helper (") && stderr.includes("handlers.generated.ts:7:"), stderr);
   const unstarted = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), bin], {
     stdio: "pipe", env: { ...process.env, [replay_fd_variable]: "" },
   });

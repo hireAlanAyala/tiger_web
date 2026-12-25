@@ -680,22 +680,6 @@ error[live_route_without_render]: a live [route]'s action has no [render]
   = help: write the action's `// [render]`
 ```
 
-## `live_route_writes`
-
-a live [route]'s action writes.
-
-```
-error[live_route_writes]: a live [route]'s action writes
- --> src/orders.ts:1:4
-  |
-1 | // [route] .order_page
-  |    ^^^^^^^^^^^^^^^^^^^ its [handle] writes or dispatches
-  |
-  = in: [route] .order_page
-  = why: a live page is rendered again on every change, and each time its [handle] runs again, so it may only read
-  = help: move the write to an action of its own, and keep the live page a read
-```
-
 ## `request_phase_missing`
 
 a request is missing a phase.
@@ -1236,6 +1220,45 @@ error[status_spelling]: a [handle] returns a status that is not lowercase letter
   = in: [handle] .place_order
   = why: a status crosses to every language by its name, which each writes as an identifier, and an empty status names none
   = help: write the status in lowercase letters, digits and `_`: `return "sold_out";`
+```
+
+## `handle_return_missing`
+
+a [handle] can end without returning a status.
+
+```
+error[handle_return_missing]: a [handle] can end without returning a status
+ --> src/orders.ts:5:1
+  |
+4 |   db.execute("INSERT INTO orders (id) VALUES (?1)", ctx.id);
+5 | }
+  | ^ reached with no status returned
+  |
+  = in: [handle] .place_order
+  = why: the status a handle returns is its answer; without one the action fails and nothing it wrote is saved
+  = help: end it with a return: `return "ok";`; or return in every branch: an `if` and its `else`, a `switch` with a `default`, a `try` and its `catch` (a return inside a loop does not count: the loop may not run)
+```
+
+## `get_writes`
+
+a GET's [handle] writes.
+
+```
+error[get_writes]: a GET's [handle] writes
+ --> src/orders.ts:6:26
+  |
+5 | export function handle() {
+6 |   return { status: "ok", session: "signOut" };
+  |                          ^^^^^^^ `session` in a handle that a GET runs
+ --> src/orders.ts:2:1
+  |
+1 | // [route] .sign_out
+2 | // match GET /sign-out
+  | ^^^^^^^^^^^^^^^^^^^^^^ matched as a GET here
+  |
+  = in: [handle] .sign_out
+  = why: a GET only reads: a browser sends one by itself (a link, a restored tab, a preview), another site can make it send one as the signed-in user, and a live page's runs again on every change; writing, dispatching a worker and changing the session are all writes
+  = help: match POST: `// match POST /...`, sent by a form or a button; when the GET is a page, give the write an action of its own
 ```
 
 ## `write_before_refusal`

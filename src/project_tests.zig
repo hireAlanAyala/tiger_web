@@ -786,6 +786,7 @@ comptime {
     _ = @import("project_tests_assets.zig");
     _ = @import("project_tests_dev_refusal.zig");
     _ = @import("project_tests_accounts.zig");
+    _ = @import("project_tests_handle_answers.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -2026,7 +2027,7 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
 
 /// Write `refused` at `path` in the project, build, and expect the build
 /// to fail saying `said`. The file is removed afterwards.
-fn build_refused(
+pub fn build_refused(
     shell: *Shell,
     project: []const u8,
     path: []const u8,

@@ -593,7 +593,6 @@ pub const Kind = enum(u8) {
     live_route_without_match,
     live_route_not_get,
     live_route_without_render,
-    live_route_writes,
     // The phases an operation has.
     request_phase_missing,
     worker_in_zig,
@@ -630,6 +629,8 @@ pub const Kind = enum(u8) {
     render_status_missing,
     status_not_literal,
     status_spelling,
+    handle_return_missing,
+    get_writes,
     write_before_refusal,
     keep_without_write,
     write_rows_unstated,
@@ -1203,13 +1204,6 @@ const texts_live = .{
         "what is sent again when a table changes is the page the [render] writes",
         "write the action's `// [render]`",
     ),
-    .live_route_writes = error_text(
-        "a live [route]'s action writes",
-        "its [handle] writes or dispatches",
-        "a live page is rendered again on every change, and each time its [handle] runs " ++
-            "again, so it may only read",
-        "move the write to an action of its own, and keep the live page a read",
-    ),
 };
 
 const texts_phases = .{
@@ -1447,6 +1441,26 @@ const texts_status = .{
         "a status crosses to every language by its name, which each writes as an " ++
             "identifier, and an empty status names none",
         "write the status in lowercase letters, digits and `_`: `return \"sold_out\";`",
+    ),
+    .handle_return_missing = error_text(
+        "a [handle] can end without returning a status",
+        "reached with no status returned",
+        "the status a handle returns is its answer; without one the action fails and " ++
+            "nothing it wrote is saved",
+        "end it with a return: `return \"ok\";`; or return in every branch: an `if` and " ++
+            "its `else`, a `switch` with a `default`, a `try` and its `catch` (a return " ++
+            "inside a loop does not count: the loop may not run)",
+    ),
+    .get_writes = related_text(
+        "a GET's [handle] writes",
+        "`{name}` in a handle that a GET runs",
+        "matched as a GET here",
+        "a GET only reads: a browser sends one by itself (a link, a restored tab, a " ++
+            "preview), another site can make it send one as the signed-in user, and a " ++
+            "live page's runs again on every change; writing, dispatching a worker and " ++
+            "changing the session are all writes",
+        "match POST: `// match POST /...`, sent by a form or a button; when the GET is a " ++
+            "page, give the write an action of its own",
     ),
     .write_before_refusal = related_text(
         "a [handle] refuses after it has written",

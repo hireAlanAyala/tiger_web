@@ -243,7 +243,11 @@ export const workerFunctions = table<WorkerFunction>({
 /** The crons, by operation: each one's interval in milliseconds. */
 export const crons = table<number>({"purge_login_codes":60000});
 
+/** The statuses each operation's handle may return, as the build read
+ *  them: one it returns that is not here fails the operation. */
+export const statuses = table<readonly string[]>({"add_collection_member":["not_found","ok"],"cancel_order":["not_found","order_not_pending","ok"],"complete_order":["not_found","order_not_pending","ok"],"create_collection":["version_conflict","ok"],"create_order":["too_many_products","not_found","insufficient_inventory","ok"],"create_product":["version_conflict","ok"],"delete_collection":["not_found","ok"],"delete_product":["not_found","ok"],"get_collection":["not_found","ok"],"get_order":["not_found","ok"],"get_product":["not_found","ok"],"get_product_inventory":["not_found","ok"],"image_failed":["not_found","ignored","ok"],"image_processed":["not_found","ignored","ok"],"list_collections":["ok"],"list_orders":["ok"],"list_products":["ok"],"logout":["ok"],"logout_everywhere":["not_signed_in","ok"],"order_email_failed":["not_found","ignored","ok"],"order_email_sent":["not_found","ignored","ok"],"page_load_dashboard":["ok"],"page_load_login":["ok"],"payment_charged":["not_found","ignored","ok"],"payment_declined":["not_found","ignored","ok"],"payment_failed":["not_found","ignored","ok"],"purge_login_codes":["ok"],"remove_collection_member":["not_found","ok"],"request_login_code":["ok"],"retry_payment":["not_found","not_retryable","ok"],"transfer_inventory":["not_found","insufficient_inventory","ok"],"update_product":["not_found","version_conflict","ok"],"verify_login_code":["invalid_code","code_expired","ok"]});
+
 /** The build this table was generated in: the scanner's digest of the
  *  project file the server is compiled with and of the manifest. The
  *  sidecar states it in READY; a server of another build refuses it. */
-export const buildDigest = 0xd8347e5c4678074fc8dc1746c2ea722cn;
+export const buildDigest = 0x7ddb0c7fca86686206a18322370c1392n;

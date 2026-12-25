@@ -1074,9 +1074,10 @@ In the MVP by the owner's word of 2026-12-07; each was investigated on
 - [ ] **A way to stop a server for a deploy** (the chat): the server
   is killed today. With live connections a deploy cuts every stream.
   Decide what a stop does (no new work, finish what is in flight).
-- [ ] **A sidecar's answer read leniently**: an unknown status becomes
-  `storage_error` with a warning (`sidecar_answer.zig`). It should be
-  a violation. (The unknown session byte is one since sessions,
+- [x] **A sidecar's answer read leniently**: an unknown status became
+  `storage_error` with a warning (`sidecar_answer.zig`). Built
+  2026-12-25: it fails the operation, nothing saved, the cause
+  `status_unknown`; not a violation, being the handler's mistake. (The unknown session byte is one since sessions,
   2026-12-11.)
 - [ ] **Server shape** (the audit; none of it changes behaviour):
   a slot's kind as a tagged union carrying its own data, in place of
@@ -1807,8 +1808,8 @@ Reported by the same checks and not yet looked at again:
   one trip, and the server then runs it on every request.
 - `tiger-replay` panics on any file path (`src/replay.zig:623`).
 - The scanner (taking stock, 2026-12-07): a status returned through a
-  variable is not seen, so render need not cover it and it becomes
-  `storage_error` at run time; more than 16 statuses in one handle fail
+  variable was not seen (refused since 2026-12-22,
+  `status_not_literal`); more than 16 statuses in one handle fail
   an assertion in the scanner; a mistyped phase word (`[hanlde]`) is
   read as an ordinary comment; render SQL is checked as reads, but the
   sidecar gives render no `db`.

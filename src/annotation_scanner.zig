@@ -86,6 +86,8 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 // What an annotation binds, read once (`annotation_binding.zig` says
 // how), and the phases an operation needs.
 const annotation_binding = @import("annotation_binding.zig");
+const annotation_get_writes = @import("annotation_get_writes.zig");
+const annotation_statuses = @import("annotation_statuses.zig");
 const handle_checks = @import("annotation_handle_checks.zig");
 const sql_calls = @import("annotation_sql.zig");
 const Binding = annotation_binding.Binding;
@@ -922,16 +924,15 @@ pub const PendingLive = struct {
 };
 
 /// Every live route against its operation: the server reads it as a
-/// GET from its own route table, it renders a page, it is a read (its
-/// [handle] cannot write or dispatch), and it is not a worker or a
-/// cron. A two-trip operation (the sidecar runs its prefetch) may be
+/// GET from its own route table, it renders a page, and it is not a
+/// worker or a cron. That it is a read is every GET's rule
+/// (`annotation_get_writes.zig`). A two-trip operation (the sidecar runs its prefetch) may be
 /// live as well as a one-trip one: a stream is sent again by running
 /// its request through the ordinary pipeline, either way. Each refused
 /// is added to `diagnostics`, at the route's annotation.
 pub fn live_check(
     diagnostics: *Diagnostics,
     annotations: []const Annotation,
-    files: []const FileRecord,
 ) void {
     for (annotations) |route| {
         if (!route.live) continue;
@@ -953,9 +954,6 @@ pub fn live_check(
                 }
             } else null;
             if (render == null) break :refusal .live_route_without_render;
-            if (operation_may_write(annotations, files, route.operation)) {
-                break :refusal .live_route_writes;
-            }
             break :refusal null;
         };
         const kind = refusal orelse continue;
@@ -2085,10 +2083,20 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // each a literal status (`annotation_handle_checks.zig`). A Zig
         // handle's status is its enum's, which its compiler checks.
         const handle_statuses = switch (adapter.runtime) {
-            .native => extract_statuses_from_handle(
-                function.body.text(content),
-                adapter.handle_patterns,
-            ),
+            .native => statuses: {
+                annotation_get_writes.check(
+                    &diagnostics,
+                    annotations.items,
+                    ann,
+                    content,
+                    null,
+                    adapter.comment_prefix,
+                );
+                break :statuses extract_statuses_from_handle(
+                    function.body.text(content),
+                    adapter.handle_patterns,
+                );
+            },
             .sidecar => statuses: {
                 var code = try handle_checks.handle_read(
                     allocator,
@@ -2098,6 +2106,21 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 );
                 defer code.deinit();
 
+                try handle_checks.return_missing_check(
+                    &diagnostics,
+                    allocator,
+                    ann,
+                    content,
+                    &code,
+                );
+                annotation_get_writes.check(
+                    &diagnostics,
+                    annotations.items,
+                    ann,
+                    content,
+                    &code,
+                    adapter.comment_prefix,
+                );
                 handle_checks.refusal_after_write_check(&diagnostics, ann, content, &code);
                 handle_checks.write_rows_check(
                     &diagnostics,
@@ -2427,7 +2450,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     // What the server can run of a cron's prefetch: known only once
     // the queries are extracted, above.
     cron_prefetch_check(&diagnostics, annotations.items);
-    live_check(&diagnostics, annotations.items, files.items);
+    live_check(&diagnostics, annotations.items);
     route_body_returned_check(&diagnostics, annotations.items, files.items);
     // No body limit is held against the workers: the framework sizes a
     // project's message for its failure operation's data (`app.zig`,
@@ -4269,8 +4292,7 @@ pub fn operation_may_write(
         .function => |function| function,
         .skipped => return false,
         // Said already, and the build stops on it before the project's
-        // tables are written: a live route over it is not said to
-        // write too (`live_check`).
+        // tables are written.
         .refused => return false,
         // Only a [cron] binds none.
         .none => unreachable,
@@ -5052,6 +5074,7 @@ fn generated_write(
             body_max,
             out_dir,
         ),
+        try annotation_statuses.project_text(arena, op_statuses, registry),
         served_text,
     });
     const manifest = try annotation_client.manifest_run_add(

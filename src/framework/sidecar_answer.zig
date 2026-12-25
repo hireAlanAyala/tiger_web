@@ -12,8 +12,26 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const constants = @import("constants.zig");
 const checksum = @import("checksum.zig").checksum;
+const FailureCause = @import("failure_record.zig").Cause;
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.sidecar_answer));
+
+/// The most of an unknown status an answer names that its record and log
+/// line show. A status the build reads is a name a developer wrote, far
+/// shorter; one that is longer is no status, and its beginning tells it.
+const status_shown_max = 64;
+
+/// The most bytes a refusal's own text takes (`Slot.refusal_text`), of
+/// the `protocol.failure_text_max` a record holds: the longest operation
+/// name, the sentence, and a status cut to `status_shown_max`. It is in
+/// every slot.
+const refusal_text_max = 512;
+
+comptime {
+    const protocol = @import("protocol.zig");
+    assert(refusal_text_max <= protocol.failure_text_max);
+    assert(refusal_text_max >= protocol.operation_name_max + status_shown_max + 128);
+}
 
 pub fn SidecarAnswerType(comptime App: type) type {
     return struct {
@@ -127,6 +145,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             handle_buf: [handle_answer_max]u8 = undefined,
             handle_len: u32 = 0,
 
+            /// The operation answers a GET: a request's, or a live
+            /// page rendered again. Set by the server before the answer
+            /// is read (`get_refusal`).
+            asked_by_get: bool = false,
             /// Parsed handle-result scalars.
             handle_status: App.Status = .ok,
             /// The handle's session change: sign in (with the user id
@@ -186,6 +208,12 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// a navigation's document of the engine: the answer was
             /// refused, its cause `items_unplaceable`.
             handle_items_unplaceable: bool = false,
+            /// Why the answer was refused, when the cause is the
+            /// handle's and has a text of its own (`refusal_told`):
+            /// what its record says (`Failures.refused`).
+            refusal_cause: ?FailureCause = null,
+            refusal_text_buf: [refusal_text_max]u8 = undefined,
+            refusal_text_len: u16 = 0,
             body_len: u16 = 0,
 
             /// Slice-via-offset fields. Compute slice on demand against
@@ -204,6 +232,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
 
             comptime {
                 assert(handle_answer_max <= std.math.maxInt(u32));
+            }
+
+            pub fn refusal_text(self: *const Slot) []const u8 {
+                assert((self.refusal_cause != null) == (self.refusal_text_len > 0));
+                return self.refusal_text_buf[0..self.refusal_text_len];
             }
 
             pub fn handle_rows(self: *const Slot) []const u8 {
@@ -490,6 +523,15 @@ pub fn SidecarAnswerType(comptime App: type) type {
             };
             assert(dispatches_end <= answer.len);
             if (!items_read(slot, answer, dispatches_end, reference)) return .violation;
+            // Said now, the answer read whole: one that breaks the
+            // protocol is refused for that first.
+            if (slot.refusal_cause != null) {
+                assert(slot.refusal_cause.? == .status_unknown);
+                refusal_log(slot, reference);
+                return .failed;
+            }
+
+            if (get_refusal(slot, reference)) |refusal| return refusal;
 
             // A read operation took no write lock, opened no transaction
             // and gets no WAL entry. Writes or dispatches from one would
@@ -804,6 +846,86 @@ pub fn SidecarAnswerType(comptime App: type) type {
             return len;
         }
 
+        /// A GET only reads. The build refuses a GET's handle that
+        /// writes, dispatches or changes the session, where it can read
+        /// that it does (`get_writes`); this refuses the answer that did
+        /// all the same, nothing of it applied, whatever its status.
+        fn get_refusal(slot: *Slot, reference: u128) ?Refusal {
+            if (!slot.asked_by_get) return null;
+            const reads = slot.handle_write_count == 0 and slot.handle_dispatch_count == 0 and
+                slot.handle_session == .none;
+            if (reads) return null;
+            refusal_told(slot, .get_writes, "a GET only reads, and this one answered " ++
+                "{d} write(s), {d} dispatch(es) and {s} (match POST)", .{
+                slot.handle_write_count,
+                slot.handle_dispatch_count,
+                switch (slot.handle_session) {
+                    .none => "no session change",
+                    .sign_in => "a sign-in",
+                    .sign_out => "a sign-out",
+                    .revoke => "a revoke",
+                    .revoke_sign_in => "a revoke and a sign-in",
+                },
+            });
+            refusal_log(slot, reference);
+            return .failed;
+        }
+
+        /// The answer is refused for `cause`, the handle's, which
+        /// `format` tells: kept for its record, after
+        /// `[handle] .<operation>: `. A text too long is cut.
+        fn refusal_told(
+            slot: *Slot,
+            cause: FailureCause,
+            comptime format: []const u8,
+            args: anytype,
+        ) void {
+            assert(slot.refusal_cause == null);
+            assert(slot.refusal_text_len == 0);
+            var stream = std.io.fixedBufferStream(&slot.refusal_text_buf);
+            const w = stream.writer();
+            // A full buffer cuts the text: the rest is not written.
+            w.print("[handle] .{s}: ", .{@tagName(slot.operation)}) catch {};
+            w.print(format, args) catch {};
+            slot.refusal_cause = cause;
+            slot.refusal_text_len = @intCast(stream.pos);
+            assert(slot.refusal_text_len > 0);
+        }
+
+        fn refusal_log(slot: *const Slot, reference: u128) void {
+            log.mark.warn("ref={x:0>32}: sidecar: answer failed, nothing applied: {s}", .{
+                reference,
+                slot.refusal_text(),
+            });
+        }
+
+        /// The status an answer names. One the build did not read in the
+        /// operation's handle (`App.operation_statuses`) is refused when
+        /// the answer has been read whole (`parse_handle_answer`): the
+        /// build refuses a return it cannot read (`status_not_literal`),
+        /// so it comes of a handle that got past the build, and its
+        /// render was not written for it. The sidecar holds a handle to
+        /// the same list and does not render (`dispatch.ts`); this is
+        /// the check from the other side.
+        fn status_read(slot: *Slot, name: []const u8) App.Status {
+            assert(slot.refusal_cause == null);
+            const statuses = App.operation_statuses[@intFromEnum(slot.operation)];
+            if (App.Status.from_string(name)) |status| {
+                if (std.mem.indexOfScalar(App.Status, statuses, status) != null) return status;
+            }
+            // What a sidecar named may be any bytes: a line of the log
+            // is one line.
+            var shown_buf: [status_shown_max]u8 = undefined;
+            const shown = shown_buf[0..@min(name.len, status_shown_max)];
+            for (shown, name[0..shown.len]) |*to, from| {
+                to.* = if (std.ascii.isPrint(from)) from else '?';
+            }
+            refusal_told(slot, .status_unknown, "returned the status \"{s}\", which is not one " ++
+                "the build read in it", .{shown});
+            // Of no use: the answer is refused.
+            return .storage_error;
+        }
+
         /// A status that is not `ok` is a refusal, and a refusal changes
         /// nothing: an answer that refuses with writes or dispatches it
         /// does not keep (`keep: true`) fails, none of them applied.
@@ -853,13 +975,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             assert(pos + status_len <= data.len);
 
             const status_slice = data[pos..][0..status_len];
-            slot.handle_status = App.Status.from_string(status_slice) orelse blk: {
-                log.warn(
-                    "ref={x:0>32}: sidecar: unknown status '{s}' — treating as storage_error",
-                    .{ reference, status_slice },
-                );
-                break :blk .storage_error;
-            };
+            slot.handle_status = status_read(slot, status_slice);
             pos += status_len;
 
             pos = try parse_session_into_slot(slot, data, pos, reference);

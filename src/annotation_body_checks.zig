@@ -960,17 +960,25 @@ pub fn skip_balanced(content: []const u8, start: usize, open: u8, close: u8) ?us
 /// Zig handlers take `db` whether they use it or not, and discard it
 /// with `_ = db;`. That one statement does not count.
 pub fn handle_may_write(body: []const u8, line_comment: []const u8) bool {
+    return handle_write_word(body, line_comment) != null;
+}
+
+/// The first word of `body` for which it may write (`handle_may_write`).
+pub fn handle_write_word(
+    body: []const u8,
+    line_comment: []const u8,
+) ?CodeTokenIterator.Token {
     var tokens = CodeTokenIterator{ .body = body, .line_comment = line_comment };
     while (tokens.next()) |token| {
         const name = body[token.start..token.end];
-        if (std.mem.eql(u8, name, "worker")) return true;
-        if (std.mem.eql(u8, name, "revoke")) return true;
-        if (std.mem.eql(u8, name, "revoke_sign_in")) return true;
+        if (std.mem.eql(u8, name, "worker")) return token;
+        if (std.mem.eql(u8, name, "revoke")) return token;
+        if (std.mem.eql(u8, name, "revoke_sign_in")) return token;
         if (!std.mem.eql(u8, name, "db")) continue;
         if (token_is_discarded(body, token)) continue;
-        return true;
+        return token;
     }
-    return false;
+    return null;
 }
 
 /// `_ = <token>;`

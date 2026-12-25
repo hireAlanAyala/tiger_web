@@ -354,7 +354,6 @@ fn example_live(kind: Kind) ?Example {
         .live_route_without_match,
         .live_route_not_get,
         .live_route_without_render,
-        .live_route_writes,
         => .{
             .path = ts,
             .source = live_route,
@@ -598,6 +597,25 @@ fn example_names_a(kind: Kind) ?Example {
                 "  if (!ctx.prefetched.stock) return \"sold-out\";\n",
             .at = "\"sold-out\"",
             .in = "[handle] .place_order",
+        },
+        .handle_return_missing => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.prefetched.stock) return \"sold_out\";\n" ++
+                "  db.execute(\"INSERT INTO orders (id) VALUES (?1)\", ctx.id);\n}\n",
+            .at = "}",
+            .after = "ctx.id);\n",
+            .in = "[handle] .place_order",
+        },
+        .get_writes => .{
+            .path = ts,
+            .source = "// [route] .sign_out\n// match GET /sign-out\n\n" ++
+                "// [handle] .sign_out\nexport function handle() {\n" ++
+                "  return { status: \"ok\", session: \"signOut\" };\n",
+            .at = "session",
+            .in = "[handle] .sign_out",
+            .name = "session",
+            .related = .{ .at = "// match GET /sign-out" },
         },
         .write_before_refusal => .{
             .path = ts,

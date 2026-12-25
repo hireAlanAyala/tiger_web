@@ -51,6 +51,9 @@ comptime {
     _ = @import("annotation_body_checks.zig");
     _ = @import("annotation_handle_checks.zig");
     _ = @import("annotation_handle_checks_test.zig");
+    _ = @import("annotation_handle_end.zig");
+    _ = @import("annotation_get_writes.zig");
+    _ = @import("annotation_statuses.zig");
     _ = @import("annotation_sql.zig");
     _ = @import("annotation_binding.zig");
     _ = @import("annotation_binding_test.zig");
@@ -276,6 +279,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_client.zig",
     "src/project_tests_assets.zig",
     "src/project_tests_accounts.zig",
+    "src/project_tests_handle_answers.zig",
     "src/project_tests_dev_refusal.zig",
     // Build-script entry points.
     "build.zig",

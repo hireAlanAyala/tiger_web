@@ -58,8 +58,9 @@ failure operation that followed a named one. The failure text follows, at most 1
 (what a handler threw), or, for `write_failed`, the database's
 (`Storage.write_failure`: SQLite's message, which write, its SQL, never
 its parameters; added 2026-12-13, `decision-application-rules.md`),
-or, for `query_several_rows`, the server's (which query, its SQL;
-`server_prefetch.zig`). Two
+or the server's: for `query_several_rows` (which query, its SQL;
+`server_prefetch.zig`), and for `status_unknown` and `get_writes` (what
+the handle answered; `refusal_told` in `sidecar_answer.zig`). Two
 checksums: one of the header (which covers the second), one of the
 frames.
 
@@ -202,6 +203,8 @@ gives up names a cause; `kind_of` maps each to its kind.
 | `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
 | `worker_failed` | application | a worker's run threw |
 | `refusal_unkept` | application | a handle refused (a status not `ok`) with writes or dispatches and no `keep: true`; none applied (added 2026-12-22) |
+| `status_unknown` | application | a handle returned a status the build did not read in it (`App.operation_statuses`); none of its answer applied, its render not run; its text names the status (added 2026-12-25) |
+| `get_writes` | application | a GET's handle answered writes, dispatches or a session change; none applied; its text says which (added 2026-12-25) |
 | `answer_over_limit` | limit | an answer over a server limit a correct sidecar can reach |
 | `handle_refused` | limit | a Zig handle's writes or dispatches over a limit |
 | `page_too_large` | limit | a Zig render's page over a response |

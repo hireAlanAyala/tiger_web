@@ -591,6 +591,19 @@ is then 1. A keep byte other than 0 or 1, or 1 beside `ok`, breaks the
 protocol. The adapter sends what the handle returned, and the build
 refuses the handle that can answer this (`write_before_refusal`).
 
+The status is one the build read in the operation's handle: its
+`statuses` in the manifest, `ok` always among them. Any other fails the
+operation, nothing of the answer applied (cause `status_unknown`). An
+adapter holds the handle to the same list before it runs the render:
+for a status not on it, it renders nothing and sends the status alone,
+with no session change, writes, dispatches or items, so that the server
+records why. A handle that returns no status, or an empty one, has
+failed: the adapter answers with the failure flag, never with `ok`.
+
+The answer to a GET only reads: one with writes, dispatches or a session
+change fails, nothing applied (cause `get_writes`). The adapter does not
+know a request's method here, and sends what the handle answered.
+
 The session part signs the browser in as a user or out. The server sets
 the cookie only once the answer's writes have committed and the page is
 sent (or the page that says the writes were saved but not shown), with
@@ -605,10 +618,11 @@ sidecar's control socket and kills its process group (SIGKILL; a
 server that started its sidecars, by the id the process paired with),
 and its supervisor starts another (requests still waiting on it are told nothing was changed,
 please try again). So an adapter must refuse at the call everything
-the server would refuse here. Three refusals do not close the
+the server would refuse here. These refusals do not close the
 connection, because an adapter cannot always see them coming: a
-dispatch naming no worker, writes or dispatches from an operation that
-does not write, and an answer to the engine whose html is within
+dispatch naming no worker, a GET that writes, a status not on its list,
+writes or dispatches from an operation that does not write, and an
+answer to the engine whose html is within
 `page_max` and does not fit once encoded (each line of it is a data line
 of its own, 8 bytes more per line break). The same holds for a route result: one that does not parse
 or whose declarations are over a limit closes the connection; a route

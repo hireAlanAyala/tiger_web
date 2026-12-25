@@ -163,6 +163,8 @@ export interface ManifestAnnotation {
   keys?: Array<{ key: string; mode: "query" | "queryAll" }>;
   /** Cron only: its interval in milliseconds, its `// every` directive's. */
   every_ms?: number;
+  /** A handle's statuses, `ok` among them. */
+  statuses?: string[];
 }
 
 /** Each manifest phase's key in the phases table; `worker` and `cron`
@@ -679,6 +681,23 @@ for (const ann of sidecarAnnotations) {
 out += `
 /** The crons, by operation: each one's interval in milliseconds. */
 export const crons = table<number>(${JSON.stringify(cronsData)});
+`;
+
+// The statuses of each operation with a handle, as the build read them
+// in its returns, with "ok". The sidecar and the server hold what a
+// handle returns to them (dispatch.ts, `sidecar_answer.zig`).
+const statusesData: Record<string, string[]> = {};
+for (const ann of sidecarAnnotations) {
+  if (ann.phase !== "execute") continue;
+  if (!Array.isArray(ann.statuses) || !ann.statuses.includes("ok")) {
+    throw new Error(`manifest: the handle of ${ann.operation} has no statuses`);
+  }
+  statusesData[ann.operation] = ann.statuses;
+}
+out += `
+/** The statuses each operation's handle may return, as the build read
+ *  them: one it returns that is not here fails the operation. */
+export const statuses = table<readonly string[]>(${JSON.stringify(statusesData)});
 `;
 
 // The build this table is of: the scanner's digest, as the manifest

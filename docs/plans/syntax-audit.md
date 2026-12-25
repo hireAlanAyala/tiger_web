@@ -941,7 +941,13 @@ wire as its name, not a number.
 
 ### Owed
 
-- The four rulings above; none is built.
+- Of the four rulings above, the literal returns are built (2026-12-22),
+  and the missing return and the unknown status 2026-12-25: build error
+  `handle_return_missing`, and behind it a handle that answers no
+  status, or one the build did not read in it, fails with nothing saved
+  (cause `status_unknown`). Each operation has its own list now, in the
+  project file and the sidecar's table (`operation_statuses`,
+  `statuses`). Open: the render checked both ways.
 - `storage_error` is still in every project's list from an earlier
   design, though no render is given it.
 - The guide does not say what a status is not (an HTTP status, a
@@ -1166,6 +1172,9 @@ TigerBeetle review asked without a hint:
 ### Owed
 
 - **Rulings 1 and 3 built 2026-12-22** (`cross_site.zig`).
+- **Ruling 2 built 2026-12-25**: a GET that writes, dispatches or
+  changes the session is the build error `get_writes`, and the server
+  refuses such an answer behind it.
 - **Ruling 4 built 2026-12-25**: an account takes its own id
   (`verify_login_code.ts`, `docs/guide/sessions.md`;
   `src/project_tests_accounts.zig` signs two emails up on one browser).

@@ -28,6 +28,13 @@ pub const registry_checksum = generated.registry_checksum;
 pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
+/// The second cron has no handler, and the simulated sidecar answers it.
+pub const operation_statuses = statuses: {
+    var statuses = generated.operation_statuses;
+    assert(statuses[@intFromEnum(cron_second)].len == 0);
+    statuses[@intFromEnum(cron_second)] = &.{.ok};
+    break :statuses statuses;
+};
 pub const prefetch_keys = keys: {
     var keys = generated.prefetch_keys;
     keys[@intFromEnum(cron_second)] = &.{"newest"};

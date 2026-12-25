@@ -20,6 +20,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { submittedOf } from "../src/dispatch.ts";
+import { status_unknown_max } from "../src/answer.ts";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
@@ -422,6 +423,8 @@ const registry: SidecarRegistry = {
   crons: table({ cron_sweep: 60_000 }),
   workerFunctions: workers,
   submitted: submittedOf(workers),
+  statuses: table(Object.fromEntries(Object.keys(handlers).filter((name) => name !== workerName)
+    .map((name) => [name, name === "session_answer" ? ["held", "ok"] : ["ok"]]))),
   // The build the table is of, as the generated module gives it.
   buildDigest: 0xd16e57n << 64n | 0xb0b1dn,
 };
@@ -1230,7 +1233,6 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     notKept.flag === ResultFlag.success && notKept.data[keptAt] === 0, failure(notKept));
   const keepRefusals: Array<[string, unknown, string]> = [
     ["beside ok", { status: "ok", keep: true }, "beside \"ok\""],
-    ["a status left out, which is ok", { keep: true }, "beside \"ok\""],
     ["keep: false", { status: "held", keep: false }, "keep is false; it is true or left out"],
     ["keep: 1", { status: "held", keep: 1 }, "keep is 1; it is true or left out"],
   ];
@@ -1238,6 +1240,36 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     const refused = failure(await answerFor(returned));
     check(`keep refused: ${what}`, refused.includes(text), refused);
   }
+  // No status: the handle's answer is missing, and `ok` is not read
+  // into its absence.
+  const noStatus: Array<[string, unknown, string]> = [
+    ["nothing", undefined, "handle returned nothing"],
+    ["null", null, "handle returned null"],
+    ["an empty string", "", "handle returned an empty status"],
+    ["a number", 7, "handle returned number"],
+    ["true", true, "handle returned boolean"],
+    ["an object with none", { keep: true }, "handle returned an object with no status"],
+    ["an object with an empty one", { status: "" }, "handle returned an empty status"],
+    ["an object whose status is a number", { status: 7 }, "an object with no status"],
+    ["an array", ["ok"], "an object with no status"],
+  ];
+  for (const [what, returned, text] of noStatus) {
+    const refused = failure(await answerFor(returned));
+    check(`a handle that returns ${what} fails`, refused.startsWith("[handle] .session_answer: ") &&
+      refused.includes(text) && refused.includes("it returns its status"), refused);
+  }
+  // A status the build did not read: sent alone, no session, writes,
+  // dispatches or items after it, for the server to refuse and record.
+  const alone = (data: Uint8Array, status: string) => data.length === 2 + status.length + 5 &&
+    new TextDecoder().decode(data.subarray(2, 2 + status.length)) === status &&
+    data.subarray(2 + status.length).every((byte) => byte === 0);
+  const unknown = await answerFor({ status: "lost", session: { signIn: user }, keep: true });
+  check("a status the build did not read is sent alone, and nothing rendered",
+    unknown.flag === ResultFlag.success && alone(unknown.data, "lost"), failure(unknown));
+  const unknownLong = await answerFor("x".repeat(70_000));
+  check("one longer than an answer holds is cut, not a failure of its own",
+    unknownLong.flag === ResultFlag.success &&
+      alone(unknownLong.data, "x".repeat(status_unknown_max)), failure(unknownLong));
   const old = failure(await answerFor({ status: "ok", sessionAction: "set_authenticated" }));
   check("the old sessionAction is refused by name", old.includes("`sessionAction` is gone"), old);
   sessionReturned = "ok";
@@ -1331,12 +1363,15 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 
 // A registry of the operations below alone, for the refusals at load.
 function loadRegistry(over: Partial<SidecarRegistry>): SidecarRegistry {
-  return {
+  const registry = {
     phases: table({}), routeTable: [], prefetchKeyMap: table({}), prefetchParams: table({}),
     OperationValues: table({ load_cron: 1, load_worker: 2, load_async: 3 }),
-    workerFunctions: table({}), submitted: new Set(), crons: table({}), buildDigest: 1n,
+    workerFunctions: table({}), submitted: new Set<string>(), crons: table({}), buildDigest: 1n,
     ...over,
   };
+  const handled = Object.keys(registry.phases)
+    .filter((name) => !Object.hasOwn(registry.workerFunctions, name));
+  return { ...registry, statuses: table(Object.fromEntries(handled.map((name) => [name, ["ok"]]))) };
 }
 
 /** What creating a sidecar over `registry` threw, or "". */

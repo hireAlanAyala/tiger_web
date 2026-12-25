@@ -549,21 +549,18 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             return server.time.monotonic().ns;
         }
 
-        /// Null when a stream's first page, answered with no session
-        /// change, fits a stream's event (`Answers.stream_refused`: a
-        /// stream never borrows a large buffer). Otherwise what its client is
-        /// told, with a warning: a session change answered by a live
-        /// operation is a violation; a page too long for a stream fails
-        /// (a violation past what the SDK lets through, as for any page).
+        /// Null when a stream's first page fits a stream's event
+        /// (`Answers.stream_refused`: a stream never borrows a large
+        /// buffer). Otherwise what its client is told, with a warning: a
+        /// page too long for a stream fails (a violation past what the
+        /// SDK lets through, as for any page).
         pub fn stream_page_refused(slot: *const PipelineSlot) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             assert(slot.stream != null);
-            const operation = @tagName(slot.sidecar.operation);
-            if (slot.sidecar.handle_session != .none) {
-                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} opened a " ++
-                    "stream and answered a session change", .{ slot.reference, operation });
-                return .violation;
-            }
+            // Pair: a stream is a GET, and a GET's session change was
+            // refused where the answer was read (`get_refusal`).
+            assert(slot.sidecar.asked_by_get);
+            assert(slot.sidecar.handle_session == .none);
             assert(slot.sidecar.items_kept);
             return Server.Answers.stream_refused(slot);
         }

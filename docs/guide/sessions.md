@@ -72,6 +72,10 @@ export function handle(_ctx: HandleContext) {
 - The sign-in or sign-out takes effect only if the handle's writes are
   saved. If a write fails, or the request fails for any other reason,
   nobody is signed in or out.
+- A GET cannot sign in or out: a browser sends one by itself, for a
+  link or a preview, and another site can make it send one. The build
+  refuses it (`get_writes`); match `POST`, and sign out with a form or a
+  button.
 - An action a worker submits and a cron cannot sign in or out:
   there is no browser to tell. The SDK refuses it.
 - Signing in or out ends the browser's open [live pages'](live-partial-updates.md)
@@ -128,6 +132,7 @@ The example's `handlers/logout_everywhere.ts` does the second.
   that header, when its `Origin` is the address it was sent to; and
   when it carries neither, as a script or `curl` sends it. A form or a
   `fetch` from another site cannot sign a browser in or change
-  anything. A link from another site is a GET and works.
+  anything. A link from another site is a GET and works, and a GET only
+  reads.
 - Changing the server's key (`SECRET_KEY`) signs everyone out and
   makes every browser a new visitor.
