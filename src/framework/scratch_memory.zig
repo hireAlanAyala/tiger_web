@@ -1,3 +1,4 @@
+// cp-discipline: from tigerbeetle@5d934474:src/lsm/scratch_memory.zig, whole.
 //! ScratchMemory is a page-aligned scratch buffer meant for situations where a buffer is required
 //! (e.g., radix sort) and can be shared between components.
 //! The buffer is page-aligned so that smaller alignments are trivially satisfied. See:
@@ -5,6 +6,7 @@
 //!
 const std = @import("std");
 const stdx = @import("stdx");
+const constants = @import("constants.zig");
 const assert = std.debug.assert;
 
 buffer: []align(std.heap.page_size_min) u8,
@@ -59,6 +61,11 @@ pub fn release(scratch: *ScratchMemory, T: type, slice: []T) void {
     defer assert(scratch.state == .free);
 
     scratch.state = .free;
+    // Ours, not TigerBeetle's: the buffer held one visitor's rows, and
+    // the next CALL is another's. Whoever reads past what they wrote
+    // reads garbage, in the builds that check (`message_pool.zig`'s
+    // `unref` does the same for a message).
+    if (constants.verify) @memset(scratch.buffer, undefined);
 }
 
 test "ScratchMemory basic" {
@@ -81,4 +88,19 @@ test "ScratchMemory basic" {
         ptr.* = n;
     }
     scratch.release(u64, slice);
+}
+
+// Ours, for the fill in `release`: nothing of one holder's is left for the next.
+test "ScratchMemory release fills the buffer in a build that checks" {
+    if (!constants.verify) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+
+    var scratch: ScratchMemory = try .init(gpa, 64);
+    defer scratch.deinit(gpa);
+
+    // A part of the buffer held, all of it filled.
+    const held = scratch.acquire(u8, 16);
+    @memset(held, 'x');
+    scratch.release(u8, held);
+    try std.testing.expect(std.mem.allEqual(u8, scratch.buffer, 0xAA));
 }
