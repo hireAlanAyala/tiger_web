@@ -705,6 +705,19 @@ Zig handlers but the second:
   are written only for what is used, and nothing asserts that one user
   holds them at a time.
 
+Found while giving each line of `src/write_ledger.txt` its reason
+(`docs/internal/decision-bounded-work.md`):
+
+- [ ] A handle that dispatches a worker writes about 29 KB for each
+  dispatch, whatever its body's size: `PendingDispatch.init` fills an
+  entry of 8,432 bytes and a name of 4,097, copies the 8,416 out, and
+  `PendingIndex.add` takes it by value, 8,416 more. Built in its place
+  in the index, it would write what the dispatch holds. The one large
+  write of a fixed size on the path of a request that is served.
+- [ ] `engine_event_write` (`failure_page.zig`) fills 44,622 bytes for
+  each refusal or failure told to the engine, room for a development
+  section that production never writes.
+
 ## Escaping in a render: after the alpha (owner, 2026-12-24)
 
 Owner: "the escaping just seems too confusing. I want it to feel like

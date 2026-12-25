@@ -290,6 +290,24 @@ pub fn build(b: *std.Build) void {
         .release_client_min = "0.0.0",
     });
 
+    // The options of the server a project gets (`build_project.zig`), for
+    // what is said of that server whatever this build was asked for: the
+    // write ledger. No commit, so that a new one does not build it again.
+    const project_options = build_options_for(b, .{
+        .sidecar_count = build_project.sidecar_count_default,
+        .pipeline_slots = build_project.pipeline_slots_default,
+        .response_large_buffers = build_project.response_large_buffers_default,
+        .config_verify = false,
+        .git_commit = @splat('0'),
+        .release = build_project.release_default,
+        .release_client_min = build_project.release_client_min_default,
+    });
+    const ledger_update = b.option(
+        bool,
+        "ledger-update",
+        "`ledger` writes src/write_ledger.txt in place of checking it",
+    ) orelse false;
+
     // TigerBeetle's option (`build.zig:124`): the server's LLVM IR beside
     // it, for `src/copyhound.zig` and for a person.
     const emit_llvm_ir = b.option(
@@ -361,6 +379,10 @@ pub fn build(b: *std.Build) void {
             "Run the browser engine's arrival model and its tests in headless Chromium and Firefox",
         ),
         .bench = b.step("bench", "Run micro-benchmarks (real mode)"),
+        .ledger = b.step(
+            "ledger",
+            "Check the production server's large fixed-size writes against src/write_ledger.txt",
+        ),
         .ci = b.step("ci", "Run the full CI pipeline"),
     };
 
@@ -514,6 +536,11 @@ pub fn build(b: *std.Build) void {
         .native_addon = native_addon_step,
     });
     build_client_tests(b, .{ .install = steps.install, .test_client = steps.test_client });
+    build_ledger(b, .{ .ledger = steps.ledger }, .{
+        .stdx_module = stdx_module,
+        .build_options = project_options,
+        .update = ledger_update,
+    });
 
     // --- CI orchestration (must run after scripts_exe is built) ---
     build_ci(b, .{ .ci = steps.ci }, .{
@@ -563,6 +590,9 @@ fn project_is_reference(b: *std.Build) bool {
 }
 
 const project_reference = "examples/ecommerce-zig/project.zig";
+
+/// The TypeScript example's project file, as `tiger-web build` wrote it.
+const project_example = "examples/ecommerce-ts/tigerweb/project.generated.zig";
 
 /// The root file of the project to compile in: `-Dproject=`, or the
 /// shop. For a project with no Zig code it is the file the scanner
@@ -1654,6 +1684,59 @@ fn build_client_tests(
 
 /// CI pipeline — ported from TigerBeetle's build.zig build_ci pattern.
 /// Invokes build steps as subprocesses so each has its own exit code.
+/// `ledger`: the TypeScript example's server compiled for production,
+/// its large writes of a fixed size read out of the compiler's output
+/// (`src/copyhound.zig`) and compared with the committed list
+/// (`src/write_ledger.zig`, which says why). ReleaseSafe, because the
+/// fill of an `undefined` local is only there. One target whatever the
+/// machine, because the sizes and the inlining are the target's: there
+/// is one ledger. Only the IR is asked for, so no machine code is made.
+fn build_ledger(
+    b: *std.Build,
+    steps: struct { ledger: *std.Build.Step },
+    options: struct {
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+        update: bool,
+    },
+) void {
+    const server = build_project.server_add(b, .{
+        .name = "tiger-web",
+        .target = build_project.resolve_target(b, "x86_64-linux", .baseline) catch
+            @panic("unsupported target: see the error above"),
+        .optimize = .ReleaseSafe,
+        .stdx_module = options.stdx_module,
+        .build_options = options.build_options,
+        .project_root = b.path(project_example),
+    });
+    const copyhound = b.addExecutable(.{
+        .name = "copyhound",
+        .root_source_file = b.path("src/copyhound.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    copyhound.root_module.addImport("stdx", options.stdx_module);
+    const copyhound_run = b.addRunArtifact(copyhound);
+    // Under a page is not worth a reason (`src/write_ledger.zig`).
+    copyhound_run.addArgs(&.{ "writes", "--bytes=4096" });
+    copyhound_run.setStdIn(.{ .lazy_path = server.getEmittedLlvmIr() });
+
+    const ledger = b.addExecutable(.{
+        .name = "write-ledger",
+        .root_source_file = b.path("src/write_ledger.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    ledger.root_module.addImport("stdx", options.stdx_module);
+    const ledger_run = b.addRunArtifact(ledger);
+    ledger_run.setCwd(b.path("."));
+    ledger_run.has_side_effects = true;
+    ledger_run.addPrefixedFileArg("--writes=", copyhound_run.captureStdOut());
+    ledger_run.addArg("--ledger=src/write_ledger.txt");
+    if (options.update) ledger_run.addArg("--update");
+    steps.ledger.dependOn(&ledger_run.step);
+}
+
 fn build_ci(
     b: *std.Build,
     steps: struct { ci: *std.Build.Step },

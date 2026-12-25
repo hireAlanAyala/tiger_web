@@ -76,6 +76,7 @@ comptime {
     _ = @import("client_assets_css.zig");
     _ = @import("client_assets_test.zig");
     _ = @import("copyhound.zig");
+    _ = @import("write_ledger.zig");
     _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("build_diagnostic_examples.zig");

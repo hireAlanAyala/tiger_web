@@ -557,6 +557,7 @@ fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
         "src/fuzz_tests.zig",
         "src/source_archive.zig",
         "src/docs_check.zig",
+        "src/write_ledger.zig",
         "src/scripts/cfo.zig",
         "src/scripts/perf.zig",
         // cp of TigerBeetle's: `fatal` while a program reads its

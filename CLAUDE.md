@@ -164,13 +164,20 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
 # example (the TypeScript example's production build and the freshness of
 # its tigerweb/, as CI's clients job; needs `npm ci` in examples/ecommerce-ts
-# and says so), unit-test, bench, test, test-sidecar, fuzz -- smoke,
+# and says so), unit-test, bench, ledger, test, test-sidecar, fuzz -- smoke,
 # test-adapter, test-integration, test-project, test-client. What CI runs
 # beyond them (npm ci, the native addon, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --keep-going
 bash src/scripts/gates.sh --docs
+#
+# ledger — every write of a fixed size over 4096 bytes in the example's
+# production server, against src/write_ledger.txt, where each has a
+# reason. -Dledger-update writes the list again and keeps the reasons of
+# the lines that did not change (docs/internal/decision-bounded-work.md)
+./zig/zig build ledger
+./zig/zig build ledger -Dledger-update
 #
 # bench — measure how fast the internals are (per-operation ns/µs, budget assertions)
 ./zig/zig build bench           # all tiers: primitive (5 files) + pipeline (state_machine)
@@ -705,6 +712,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
 | `src/reference.zig` | `zig build reference`: writes `docs/guide/reference-cli.md` (every command and flag, from the argument structs and the help as printed) and `docs/guide/reference-limits.md` (`framework/limits.zig`). When compiled it checks every flag is named in its program's help and the help names no flag that is not parsed. `ci -- scan` fails when a page is stale; `site/build.py` includes both in the website |
 | `src/docs_check.zig` | `zig build docs-check`, run by `tidy`: every `--flag`, `error[name]` and number with a unit in `docs/guide` and `site/docs` exists in the code (flags, `build_diagnostic.Kind`, the limits' table), or an error names the file and line. What is not the framework's (another program's flag, a measurement) is listed there with what it is, and a list entry no page meets is an error too |
+| `src/copyhound.zig` | TigerBeetle's reader of LLVM IR: large copies, and the size of functions. Ours: `writes`, the fills (`memset`) and moves too. `zig build -Demit-llvm-ir` installs a server's IR |
+| `src/write_ledger.zig` | The write ledger's gate (`zig build ledger`): what `copyhound writes` found in the example's production server against `src/write_ledger.txt`, each line with a reason that begins with when it runs (`startup`, `command`, `failure`, `crash`, `worker`, `request`); `docs/internal/decision-bounded-work.md` |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 

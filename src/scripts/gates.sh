@@ -25,6 +25,9 @@
 #                         freshness of examples/ecommerce-zig/generated/
 #   build unit-test, build bench, build test, build test-sidecar,
 #   build fuzz -- smoke, build test-adapter: the rest of CI's test job
+#   build ledger          after bench, and not in CI: the large writes of
+#                         a fixed size in the production server, against
+#                         src/write_ledger.txt (src/write_ledger.zig)
 #   build test-integration
 #   example               CI's clients job's example script
 #                         (src/scripts/ci.zig): the CLI built, the
@@ -103,6 +106,7 @@ else
         "example"
         "build unit-test"
         "build bench"
+        "build ledger"
         "build test"
         "build test-sidecar"
         "build fuzz -- smoke"
