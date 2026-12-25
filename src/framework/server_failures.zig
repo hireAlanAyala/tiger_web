@@ -139,7 +139,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// text that names no operation leaves the slot's.
         pub fn operation_of(slot: *const PipelineSlot, text: []const u8) App.Operation {
             assert(slot.stage != .idle);
-            if (slot.channel == null) return if (slot.msg) |msg| msg.operation else .root;
+            if (slot.channel == null) return if (slot.msg_set) slot.msg().operation else .root;
             const named = slot.sidecar.operation;
             if (named != .root and !slot.sidecar.route_requested) return named;
             return text_operation(text) orelse named;

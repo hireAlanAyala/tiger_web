@@ -330,6 +330,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         const PipelineResponse = App.PipelineResponse;
 
+        /// The most bytes of a `PipelineSlot`, without the native
+        /// prefetch cache: it is written whole for every request. It is
+        /// 988 bytes: `sidecar` 688 (512 of them a refusal's text), then
+        /// `identity` and `pipeline_resp`, 64 each. What is larger goes
+        /// in `PipelineSlot.Memory`.
+        const slot_size_max = 1024;
+        /// The most bytes of one field of it, but for those two: the
+        /// largest today (`identity`).
+        const slot_field_size_max = @sizeOf(?App.Identity);
+
+        const ScratchMemory = @import("scratch_memory.zig").ScratchMemory;
+
         /// Per-slot sidecar state (`SidecarAnswer.Slot`).
         const SidecarSlot = SidecarAnswer.Slot;
 
@@ -356,8 +368,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// With `.cron`: the cron's index in the schedule
             /// (`App.crons`, `cron_schedule`).
             cron_index: ?u8 = null,
-            /// The message being processed — stored across ticks for async.
-            msg: ?App.Message = null,
+            /// The message being processed: the slot's own, in its
+            /// `Memory`, valid while `msg_set`. Built in place, read
+            /// through `msg()`.
+            msg_memory: *App.Message,
+            msg_set: bool = false,
             /// Pipeline response from handle stage — persists to render stage.
             pipeline_resp: ?PipelineResponse = null,
             /// Prefetch cache — persists from prefetch to render. Set by
@@ -407,7 +422,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// Sidecar per-slot state. Populated when stage is in the
             /// sidecar set (route_prefetch_pending, handle_pending,
             /// execute_writes, plus sidecar-side handle/render).
-            sidecar: SidecarSlot = .{},
+            sidecar: SidecarSlot,
             /// Channel acquired for this dispatch, or null for native
             /// dispatch. Acquired in `try_dispatch`'s `.sidecar` arm,
             /// released in `pipeline_reset`. The channel pins this
@@ -458,16 +473,62 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             call_number: u8 = 0,
             call_stage: CommitStage = .idle,
 
-            /// Reset pipeline state to idle. Uses struct default init —
-            /// total by construction, can't miss a field when new ones are added.
+            const Kind = enum { none, request, submitted, cron, stream };
+
+            /// What of a slot is too large to be written when the slot is
+            /// let go: one for each slot, allocated once
+            /// (`pipeline_slot_memory`), the slot's for the server's life.
+            /// Never lent, never moved.
+            pub const Memory = struct {
+                message: App.Message,
+                sidecar: SidecarSlot.Buffers,
+            };
+
+            comptime {
+                // Written whole for every request. `cache` is a project's
+                // native prefetch, nothing for a project with no Zig
+                // handlers (todo.md says what is owed for it).
+                assert(@sizeOf(PipelineSlot) <= slot_size_max + @sizeOf(?Handlers.Cache));
+                for (@typeInfo(PipelineSlot).@"struct".fields) |field| {
+                    if (std.mem.eql(u8, field.name, "cache")) continue;
+                    // Its own guard (`SidecarAnswer.Slot`).
+                    if (std.mem.eql(u8, field.name, "sidecar")) continue;
+                    assert(@sizeOf(field.type) <= slot_field_size_max);
+                }
+            }
+
+            /// A slot as it is before its first request and after every
+            /// one. The one place a slot's fields are given: a field with
+            /// no default does not compile until it is named here.
+            fn init(slot: *PipelineSlot, memory: *Memory) void {
+                slot.* = .{
+                    .msg_memory = &memory.message,
+                    .sidecar = .{
+                        .declarations_buf = &memory.sidecar.declarations,
+                        .handle_buf = &memory.sidecar.handle,
+                    },
+                };
+            }
+
+            /// Let the slot go: it is initialised again over its own
+            /// memory, which is not written. In a build that checks it is
+            /// filled with the pattern (TigerBeetle's `message_pool.zig`):
+            /// what a request left is not there for the next to read.
             /// A buffer the slot holds is given back first (`pipeline_reset`).
             fn reset(slot: *PipelineSlot) void {
                 assert(slot.response_large == null);
                 assert(slot.stream == null);
-                slot.* = .{};
+                const memory: *Memory = @fieldParentPtr("message", slot.msg_memory);
+                if (constants.verify) @memset(std.mem.asBytes(memory), undefined);
+                slot.init(memory);
             }
 
-            const Kind = enum { none, request, submitted, cron, stream };
+            /// The message, once there is one. Good until the slot is
+            /// let go: nothing keeps it past `pipeline_reset`.
+            pub fn msg(slot: *const PipelineSlot) *const App.Message {
+                assert(slot.msg_set);
+                return slot.msg_memory;
+            }
         };
 
         /// Log metrics every 10,000 ticks (~100s at 10ms/tick).
@@ -541,18 +602,26 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// this slice (`slot_index`), and its index in the shared
         /// memory region.
         ///
-        /// On the heap, allocated once in `init` and freed in `deinit`:
-        /// held by value, the slots would sit on the stack `init`
-        /// returns the Server on (and on every test's). A slot is
-        /// about 400 KB, nearly all of it the sidecar's two buffers:
-        /// `handle_buf` (`handle_answer_max`, 262,134 bytes) and
-        /// `declarations_buf` (`protocol.declarations_max`, 131,072).
-        /// The rest follows the project's `body_max`. That is about
-        /// 1.6 MB at the default 4 slots and about 12.7 MB at the
-        /// largest build's 32, past an 8 MiB stack.
+        /// On the heap, allocated once in `init` and freed in `deinit`.
+        /// A slot is small (`slot_size_max`), because it is written
+        /// whole for every request; what of it is large is in
+        /// `pipeline_slot_memory`.
         /// The slice never moves: a slot's address is stable for the
         /// life of the Server.
         pipeline_slots: []PipelineSlot,
+        /// The slots' large memory: slot i's is element i, for the life
+        /// of the Server (asserted in `pipeline_reset`). An element is
+        /// 393,206 bytes of sidecar buffers and a message, which follows
+        /// the project's `body_max`: about 1.6 MB at the default 4 slots
+        /// and 12.7 MB at the largest build's 32. Never filled, but with
+        /// the pattern in a build that checks.
+        pipeline_slot_memory: []PipelineSlot.Memory,
+        /// The rows of the CALL being built, before they are copied into
+        /// the frame, whose layout needs their length. One for the
+        /// server: a CALL is built without waiting, so no two are built
+        /// at once (`acquire` asserts it). Not a local: a build with
+        /// safety writes all of a local that is `undefined`.
+        call_rows: ScratchMemory,
         /// The large response buffers a sidecar's page over a
         /// connection's own send buffer borrows (`response_pool.zig`,
         /// which says who holds one when). Allocated in `init`.
@@ -843,8 +912,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
             const pipeline_slots = try allocator.alloc(PipelineSlot, pipeline_slots_max);
             errdefer allocator.free(pipeline_slots);
-            for (pipeline_slots) |*slot| slot.* = .{};
             assert(pipeline_slots.len == pipeline_slots_max);
+            const pipeline_slot_memory =
+                try allocator.alloc(PipelineSlot.Memory, pipeline_slots_max);
+            errdefer allocator.free(pipeline_slot_memory);
+            // The pattern a slot let go leaves (`PipelineSlot.reset`).
+            if (constants.verify) {
+                @memset(std.mem.sliceAsBytes(pipeline_slot_memory), undefined);
+            }
+            for (pipeline_slots, pipeline_slot_memory) |*slot, *memory| slot.init(memory);
+
+            var call_rows = try ScratchMemory.init(allocator, HandleRender.rows_max);
+            errdefer call_rows.deinit(allocator);
 
             var response_pool = try ResponsePool.init(allocator);
             errdefer response_pool.deinit(allocator);
@@ -859,6 +938,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .connections = connections,
                 .connections_used = 0,
                 .pipeline_slots = pipeline_slots,
+                .pipeline_slot_memory = pipeline_slot_memory,
+                .call_rows = call_rows,
                 .response_pool = response_pool,
                 .wal = wal,
                 .pending_index = pending_index,
@@ -1400,9 +1481,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return .mutation_turn_taken;
             }
 
-            var msg = std.mem.zeroes(App.Message);
-            msg.operation = route_result.operation;
-            msg.id = route_result.id;
             // The request's body goes to `route` whole, in the message.
             // Pair: the parser refused a body over `App.request_body_max`
             // (`http.parse_request`), and the binding refuses to compile
@@ -1410,25 +1488,27 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // message body shorter than that (`src/app.zig`).
             assert(body.len <= App.request_body_max);
             assert(body.len <= App.body_max);
-            if (body.len > 0) {
-                stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
-                slot.sidecar.body_len = @intCast(body.len);
-            }
+            assert(!slot.msg_set);
+            const msg = slot.msg_memory;
+            msg.set_bytes(route_result.operation, route_result.id, body);
+            if (body.len > 0) slot.sidecar.body_len = @intCast(body.len);
 
             const sd = @import("sidecar_dispatch.zig");
-            var rows_buf: [HandleRender.rows_max]u8 = undefined;
+            const rows = server.call_rows.acquire(u8, HandleRender.rows_max);
+            defer server.call_rows.release(u8, rows);
+
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             StreamRenders.slot_reads_begin(server, slot);
             var failure: Prefetch.Failure = .{};
             const prefetched = Prefetch.execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
-                &msg,
+                msg,
                 &operation_context(slot),
                 &route_result.path_params,
                 if (std.mem.indexOfScalar(u8, path, '?')) |mark| path[mark + 1 ..] else "",
                 body,
-                &rows_buf,
+                rows[0..HandleRender.rows_max],
                 &params_buf,
                 slot.reference,
                 &failure,
@@ -1462,13 +1542,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // the queries would have been given anything else.
             if (!server.send_combined_for_slot(
                 slot,
-                msg,
                 .{
                     .method = method,
                     .path = path,
                     .params = params_buf[0..prefetch_result.params_len],
                 },
-                rows_buf[0..prefetch_result.rows_len],
+                rows[0..prefetch_result.rows_len],
                 prefetch_result.row_set_count,
             )) {
                 slot.sidecar.body_len = 0;
@@ -1478,20 +1557,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Build a combined handle_render CALL directly into the SHM
-        /// slot buffer (zero-copy fast path) and finalize. Sets
-        /// slot.sidecar.{request_id, sequence, operation, is_mutation}
-        /// and slot.msg, transitions to .handle_pending. Updates
+        /// slot buffer (zero-copy fast path) and finalize. The message
+        /// is the slot's, written in its memory by the caller and set
+        /// here, with the CALL. Sets
+        /// slot.sidecar.{request_id, sequence, operation, is_mutation},
+        /// transitions to .handle_pending.
         /// Takes the mutation turn for a mutation: the caller has
         /// checked that it is free.
         pub fn send_combined_for_slot(
             server: *Server,
             slot: *PipelineSlot,
-            msg: App.Message,
             route: ?@import("sidecar_dispatch.zig").Route,
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
             assert(slot.stage == .idle);
+            assert(!slot.msg_set);
+            const msg: *const App.Message = slot.msg_memory;
             assert(msg.operation != .root);
             assert(!slot.sidecar.route_requested);
             // A request's CALL, or a cron's run: the CALL of a request
@@ -1533,7 +1615,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             });
             bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
 
-            slot.msg = msg;
+            slot.msg_set = true;
             slot.sidecar.route_requested = route != null;
             slot.sidecar.request_id = request_id;
             Failures.call_sent(slot, .handle_pending);
@@ -1551,7 +1633,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return true;
         }
 
-        /// Build a 2-RT route_prefetch CALL and send via send_call.
+        /// Build a 2-RT route_prefetch CALL where it is sent.
         /// On success, the caller transitions slot.stage to
         /// .route_prefetch_pending. Sets slot.sidecar.request_id;
         /// other slot.sidecar fields populate when the RESULT arrives.
@@ -1571,30 +1653,21 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (!server.shm_bus.ready) return false;
             const bus = &server.shm_bus;
             const sd = @import("sidecar_dispatch.zig");
-            var args_buf: [sd.route_prefetch_args_max(App.request_body_max)]u8 = undefined;
+            comptime assert(sd.call_header_size(sd.route_prefetch_name) +
+                sd.route_prefetch_args_max(App.request_body_max) <= proto_limits.frame_max);
             assert(slot.kind == .request or slot.kind == .stream);
-            const pos = sd.build_route_prefetch_args(&args_buf, &.{
+            const slot_idx = server.slot_index(slot);
+            const slot_buf = bus.get_slot_request_buf(slot_idx) orelse return false;
+
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            const frame_len = sd.build_route_prefetch_frame(slot_buf, request_id, &.{
                 .context = operation_context(slot),
                 .method = method,
                 .path = path,
                 .body = body,
             });
-
-            const request_id = server.sidecar_next_request_id;
-            server.sidecar_next_request_id +%= 1;
-            const slot_idx = server.slot_index(slot);
-
-            if (!sd.send_call(
-                @TypeOf(bus.*),
-                bus,
-                slot_idx,
-                slot.channel.?.process,
-                "route_prefetch",
-                args_buf[0..pos],
-                request_id,
-            )) {
-                return false;
-            }
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
             slot.sidecar.request_id = request_id;
             Failures.call_sent(slot, .route_prefetch_pending);
             return true;
@@ -1865,7 +1938,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.reads_counter = null;
             slot.sidecar.operation = .root;
             slot.sidecar.body_len = 0;
-            slot.msg = null;
+            slot.msg_set = false;
             slot.stage = .route_prefetch_pending;
             server.shm_route_result(slot, data);
         }
@@ -2192,6 +2265,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             allocator.free(server.connections);
             allocator.free(server.pipeline_slots);
+            allocator.free(server.pipeline_slot_memory);
+            server.call_rows.deinit(allocator);
             server.response_pool.deinit(allocator);
             server.* = undefined;
         }
@@ -2664,14 +2739,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // function. Slots that arrive at `.route` are guaranteed
             // native by construction.
             assert(slot.stage == .route);
-            assert(slot.msg == null); // route hasn't produced one yet
+            assert(!slot.msg_set); // route hasn't produced one yet
             const conn = slot.connection orelse return false;
             assert(conn.state == .ready);
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
 
             const request = &conn.request.?;
-            const msg = handler.handler_route(request.method, request.path, request.body) orelse {
+            slot.msg_memory.* = handler.handler_route(
+                request.method,
+                request.path,
+                request.body,
+            ) orelse {
                 if (handler.is_handler_pending()) return false;
                 log.mark.warn(
                     "unmapped request: {s} {s} fd={d}",
@@ -2690,13 +2769,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: `dispatch_native` gave the slot its connection's.
             assert(slot.identity != null);
 
-            slot.msg = msg;
+            slot.msg_set = true;
             slot.stage = .prefetch;
             server.tracer.start(
                 .{ .pipeline_stage = .{
                     .stage = .prefetch,
                     .slot = idx,
-                    .op = @intFromEnum(msg.operation),
+                    .op = @intFromEnum(slot.msg().operation),
                 } },
             );
             return true;
@@ -2708,11 +2787,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn commit_prefetch(server: *Server, slot: *PipelineSlot) bool {
             // Per-op fork guarantees sidecar slots never reach .prefetch.
             assert(slot.stage == .prefetch);
-            assert(slot.msg != null); // route produced a message
+            assert(slot.msg_set); // route produced a message
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
-            const msg = slot.msg.?;
+            const msg = slot.msg();
 
             if (msg.operation.is_mutation()) {
                 if (server.mutation_turn) |holder| {
@@ -2735,7 +2814,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Pair: `dispatch_native` gave the slot its connection's.
             assert(slot.identity != null);
 
-            slot.cache = handler.handler_prefetch(sm.storage, &msg);
+            slot.cache = handler.handler_prefetch(sm.storage, msg);
             // Prefetch result is null when the row doesn't exist (404)
             // OR when the handler intentionally returns null to skip
             // the handle phase. Both are normal — non-null is the
@@ -2781,7 +2860,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
-            const msg = slot.msg.?;
+            const msg = slot.msg();
 
             assert(slot.cache != null);
             assert(slot.identity != null);
@@ -2817,7 +2896,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var dispatches = fw_worker.DispatchScope.init(&server.native_dispatches_buf);
             const handle_result = handler.handler_execute(
                 slot.cache.?,
-                msg,
+                msg.*,
                 fw,
                 &write_view,
                 &dispatches,
@@ -3086,7 +3165,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const sm = server.state_machine;
             const idx = server.slot_index(slot);
             const handler = &server.handlers[idx];
-            const msg = slot.msg.?;
+            const msg = slot.msg();
 
             assert(slot.pipeline_resp != null);
             assert(slot.identity != null);
@@ -3160,7 +3239,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server: *Server,
             slot: *PipelineSlot,
             conn: *Connection,
-            msg: App.Message,
+            msg: *const App.Message,
             pipeline_resp: PipelineResponse,
             html: []const u8,
         ) void {
@@ -3350,11 +3429,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) ?CancelOutcome {
             assert(slot.stage == .route_prefetch_pending);
 
-            var msg: App.Message = undefined;
+            assert(!slot.msg_set);
             if (SidecarAnswer.parse_route_result(
                 &slot.sidecar,
                 data,
-                &msg,
+                slot.msg_memory,
                 slot.reference,
             )) |refusal| {
                 return switch (refusal) {
@@ -3362,14 +3441,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .failed => .failed,
                 };
             }
-            slot.msg = msg;
+            slot.msg_set = true;
             slot.sidecar.sequence = server.sidecar_next_sequence;
             server.sidecar_next_sequence +%= 1;
             // Routed to an operation that is not live: the request is
             // answered once, as any other, and opens no stream.
             // A re-render so routed renders no page of its stream: it
             // fails, and is tried again.
-            if (slot.stream != null and !App.is_live(msg.operation)) {
+            if (slot.stream != null and !App.is_live(slot.msg().operation)) {
                 log.mark.debug("stream: routed to an action not live", .{});
                 if (slot.kind == .stream) return .failed;
                 StreamRenders.stream_release(server, slot);
@@ -3651,7 +3730,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Stage is only set by sidecar dispatch path.
             assert(server.sidecar_bus_wired);
             assert(slot.stage == .execute_route_prefetch);
-            assert(slot.msg != null);
+            assert(slot.msg_set);
             if (slot.sidecar.is_mutation) {
                 const idx = server.slot_index(slot);
                 if (server.mutation_turn) |holder| {
@@ -3675,10 +3754,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const query_count = data[0];
             assert(query_count <= @import("protocol.zig").queries_max);
 
-            var rows_buf: [HandleRender.rows_max]u8 = undefined;
+            const rows = server.call_rows.acquire(u8, HandleRender.rows_max);
+            defer server.call_rows.release(u8, rows);
+
             var rows_pos: usize = 0;
             var pos: usize = 1;
-            const operation = slot.msg.?.operation;
+            const operation = slot.msg().operation;
             var failure: Prefetch.Failure = .{};
             StreamRenders.slot_reads_begin(server, slot);
             for (0..query_count) |index| {
@@ -3689,7 +3770,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     index,
                     data,
                     &pos,
-                    &rows_buf,
+                    rows[0..HandleRender.rows_max],
                     &rows_pos,
                     &failure,
                 )) {
@@ -3703,7 +3784,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(data[pos] == query_count); // The key count.
             return server.send_handle_render_for_slot(
                 slot,
-                rows_buf[0..rows_pos],
+                rows[0..rows_pos],
                 query_count,
             );
         }
@@ -3719,27 +3800,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             rows_data: []const u8,
             row_set_count: u8,
         ) bool {
-            const msg = slot.msg.?;
+            const msg = slot.msg();
             assert(msg.operation != .root);
             const body = msg.body[0..slot.sidecar.body_len];
             assert(!slot.sidecar.route_requested);
 
-            // No route section: the first CALL ran the handler's
-            // `route`, and msg.id and body are its results.
-            const sd = @import("sidecar_dispatch.zig");
-            var args_buf: [HandleRender.args_max]u8 = undefined;
-            const pos = HandleRender.build_args(&args_buf, &.{
-                .context = operation_context(slot),
-                .operation = @intFromEnum(msg.operation),
-                .id = msg.id,
-                .route = null,
-                .body = body,
-                .rows_data = rows_data,
-                .row_set_count = row_set_count,
-            });
-
-            const request_id = server.sidecar_next_request_id;
-            server.sidecar_next_request_id +%= 1;
             const slot_idx = server.slot_index(slot);
 
             if (!server.shm_bus.ready) {
@@ -3750,24 +3815,29 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             const bus = &server.shm_bus;
             // The first CALL's frames, before this one is written over
-            // them. The send below fails only when the bus is not ready,
-            // checked above; were it to fail, its failure record would
-            // hold the first CALL again.
+            // them, in the same request area. There is an area while the
+            // bus is ready, checked above.
             Failures.call_done(server, slot, null);
-            if (!sd.send_call(
-                @TypeOf(bus.*),
-                bus,
-                slot_idx,
-                slot.channel.?.process,
-                "handle_render",
-                args_buf[0..pos],
-                request_id,
-            )) {
+            const slot_buf = bus.get_slot_request_buf(slot_idx) orelse {
                 server.cancel_slot(slot, .in_dispatch, .nothing_applied, .{
                     .cause = .send_failed,
                 });
                 return false;
-            }
+            };
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            // No route section: the first CALL ran the handler's
+            // `route`, and msg.id and body are its results.
+            const frame_len = HandleRender.build_frame(slot_buf, request_id, &.{
+                .context = operation_context(slot),
+                .operation = @intFromEnum(msg.operation),
+                .id = msg.id,
+                .route = null,
+                .body = body,
+                .rows_data = rows_data,
+                .row_set_count = row_set_count,
+            });
+            bus.finalize_slot_send(slot_idx, @intCast(frame_len), slot.channel.?.process);
             slot.sidecar.request_id = request_id;
             Failures.call_sent(slot, .handle_pending);
             // The clock restarts with this CALL: time spent on the
@@ -3998,7 +4068,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Q3: html lives at slot.sidecar.html() (slice into stable
         /// handle_buf); pass directly to App.encode_response with no
         /// intermediate render_buf. Per Q2: read status/session_change/
-        /// user_id from slot.sidecar/slot.msg directly — no
+        /// user_id from slot.sidecar/slot.msg() directly — no
         /// PipelineResponse materialization.
         fn commit_render_sidecar(server: *Server, slot: *PipelineSlot) bool {
             // Reachability: `commit_render` routes here only when
@@ -4034,7 +4104,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 return StreamRenders.stream_first_render_end(server, slot, conn);
             }
             const sm = server.state_machine;
-            const msg = slot.msg.?;
+            const msg = slot.msg();
             // Pair: `page_buffer_reserve` took a large buffer for an
             // answer over the connection's own, and refused one over that.
             const buffer = slot.response_large;
@@ -4108,6 +4178,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // called from `on_connection_close` for slots whose connection
             // died mid-flight, where no dispatch is in progress.
             const idx = server.slot_index(slot);
+            // Pair: `init` gave each slot its own memory, and nothing moves it.
+            const memory = &server.pipeline_slot_memory[idx];
+            assert(slot.msg_memory == &memory.message);
+            assert(slot.sidecar.declarations_buf == &memory.sidecar.declarations);
+            assert(slot.sidecar.handle_buf == &memory.sidecar.handle);
             // Lock is always free at reset time (acquire/release are
             // bracketed within commit_handle / commit_execute_writes).
             assert(server.handle_lock == null);
@@ -4843,7 +4918,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(!slot.time_limit_passed);
                     assert(slot.cron_index == null);
                     assert(slot.connection == null);
-                    assert(slot.msg == null);
+                    assert(!slot.msg_set);
+                    assert(slot.sidecar.handle_len == 0);
+                    assert(slot.sidecar.declarations_len == 0);
                     assert(slot.pipeline_resp == null);
                     assert(slot.cache == null);
                     assert(slot.identity == null);

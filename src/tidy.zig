@@ -777,6 +777,17 @@ fn tidy_assert_cost(file: SourceFile, errors: *Errors) void {
             .file = "src/framework/supervisor.zig",
             .statement = "assert(std.mem.eql(u8, env.get(env_role_name).?, @tagName(role)));",
         },
+        // TigerBeetle's file, kept as it is. `isAligned` is arithmetic
+        // on an address: it walks nothing.
+        .{
+            .file = "src/framework/scratch_memory.zig",
+            .statement = "assert(std.mem.isAligned(@intFromPtr(scratch_typed.ptr), " ++
+                "@alignOf(T)));",
+        },
+        .{
+            .file = "src/framework/scratch_memory.zig",
+            .statement = "assert(std.mem.isAligned(@intFromPtr(slice.ptr), @alignOf(T)));",
+        },
     };
 
     var exempt_indent: ?usize = null;

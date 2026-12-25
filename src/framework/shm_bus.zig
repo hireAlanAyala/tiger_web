@@ -1,8 +1,8 @@
 //! Shared memory bus — mmap + busy-poll transport.
 //!
-//! Drop-in replacement for MessageBusType when used with the v2 dispatch.
-//! Same interface: send_message_to, is_connection_ready, can_send_to,
-//! get_message, unref.
+//! A CALL is written where it is sent: the caller builds the frame in
+//! the slot's request area (get_slot_request_buf) and publishes it
+//! (finalize_slot_send). There is no queue and no buffer between.
 //!
 //! Layout per slot pair:
 //!   [Header 64B][Request frame_max][Response frame_max]
@@ -40,8 +40,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         const SharedMemoryBus = @This();
         pub const slot_count = options.slot_count;
 
-        pub const frame_header_size: u32 = 0;
-
         // =============================================================
         // Shared memory layout — extern struct, comptime-verified
         // =============================================================
@@ -70,18 +68,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
                 assert(@sizeOf(Region) == 64 + @as(usize, slot_count) * @sizeOf(SlotPair));
                 assert(@sizeOf(Region) <= 32 * 1024 * 1024);
             }
-        };
-
-        // =============================================================
-        // Message — bus interface compat
-        // =============================================================
-
-        pub const Message = struct {
-            buffer: [protocol.frame_max]u8,
-            references: u32,
-            slot_index: u8,
-            /// The sidecar process the CALL is for.
-            owner: u64,
         };
 
         pub const Connection = struct {
@@ -174,10 +160,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// changes one of these words.
         refused: [slot_count]Refused = [_]Refused{.{}} ** slot_count,
 
-        // Message pool — heap-allocated to avoid 4MB inline in Server struct.
-        message_pool: ?[*]Message = null,
-        next_message: u8 = 0,
-
         ready: bool = false,
 
         on_frame_fn: ?*const fn (*anyopaque, u8, []const u8) void = null,
@@ -199,25 +181,12 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Double-init catches the "create on a live bus" bug — would
             // leak the previous region and confuse the sidecar.
             assert(self.region == null);
-            assert(self.message_pool == null);
             assert(name.len > 0);
             assert(name.len < self.shm_name.len);
 
             self.on_frame_fn = on_frame_fn;
             self.context = context;
 
-            // Allocate message pool on the heap (16 × 256KB = 4MB).
-            const pool_count = slot_count * 2;
-            const pool = std.heap.page_allocator.alloc(
-                Message,
-                pool_count,
-            ) catch return error.PoolAllocFailed;
-            for (pool) |*m| {
-                m.references = 0;
-                m.slot_index = 0;
-                m.owner = 0;
-            }
-            self.message_pool = pool.ptr;
             self.answers = std.heap.page_allocator.create([slot_count][slot_data_size]u8) catch
                 return error.PoolAllocFailed;
 
@@ -271,10 +240,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         }
 
         pub fn deinit(self: *SharedMemoryBus) void {
-            if (self.message_pool) |pool| {
-                std.heap.page_allocator.free(pool[0 .. slot_count * 2]);
-                self.message_pool = null;
-            }
             if (self.answers) |answers| {
                 std.heap.page_allocator.destroy(answers);
                 self.answers = null;
@@ -298,7 +263,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             }
             // Post: the bus is fully torn down — any re-use requires create() again.
             assert(self.region == null);
-            assert(self.message_pool == null);
             assert(self.answers == null);
             assert(self.shm_fd == -1);
         }
@@ -311,20 +275,9 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             context: *anyopaque,
         ) void {
             assert(self.region == null);
-            assert(self.message_pool == null);
             self.on_frame_fn = on_frame_fn;
             self.context = context;
 
-            // Message pool.
-            const pool_count = slot_count * 2;
-            const pool = std.heap.page_allocator.alloc(Message, pool_count) catch
-                @panic("shm_bus: test pool alloc failed");
-            for (pool) |*m| {
-                m.references = 0;
-                m.slot_index = 0;
-                m.owner = 0;
-            }
-            self.message_pool = pool.ptr;
             self.answers = std.heap.page_allocator.create([slot_count][slot_data_size]u8) catch
                 @panic("shm_bus: test answers alloc failed");
 
@@ -363,18 +316,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         pub fn can_send_to(self: *const SharedMemoryBus, _: u8) bool {
             return self.region != null and self.ready;
         }
-
-        pub fn get_message(self: *SharedMemoryBus) *Message {
-            const pool = self.message_pool orelse @panic("shm bus: message pool not initialized");
-            const idx = self.next_message;
-            // Ring index must always be in bounds of the pool.
-            assert(idx < slot_count * 2);
-            self.next_message = (self.next_message + 1) % (slot_count * 2);
-            pool[idx].references = 1;
-            return &pool[idx];
-        }
-
-        pub fn unref(_: *SharedMemoryBus, _: *Message) void {}
 
         /// Get direct write access to a slot's request buffer.
         /// Caller writes the CALL frame directly, then calls finalize_slot_send.
@@ -426,58 +367,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             slot.header.slot_state = .call_written;
             @atomicStore(u64, &slot.header.owner, owner, .release);
 
-            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
-            const seq_ptr: *u32 = &slot.header.server_seq;
-            @atomicStore(u32, seq_ptr, self.server_seqs[slot_index], .release);
-        }
-
-        /// Write a CALL payload to shared memory for the given slot.
-        /// The slot is determined by message.slot_index — pinned 1:1
-        /// to dispatch entries. No round-robin, no collisions.
-        pub fn send_message_to(
-            self: *SharedMemoryBus,
-            _: u8,
-            message: *Message,
-            payload_len: u32,
-        ) void {
-            const region = self.region orelse return;
-            const slot_index = message.slot_index;
-            assert(slot_index < slot_count);
-            assert(message.owner != 0);
-            var slot = &region.slots[slot_index];
-
-            // Precondition: slot must be free before writing a new CALL.
-            assert(self.slot_available(slot_index));
-            self.call_outstanding[slot_index] = true;
-            self.owners[slot_index] = message.owner;
-            self.sidecar_seqs_seen[slot_index] =
-                @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
-            self.refused[slot_index] = .{};
-
-            // Write payload to request area.
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                slot.request[0..payload_len],
-                message.buffer[0..payload_len],
-            );
-
-            // Extract request_id from CALL frame for response verification.
-            assert(payload_len >= 9);
-            assert(payload_len <= slot_data_size);
-            self.sent_request_ids[slot_index] = std.mem.readInt(u64, slot.request[1..9], .big);
-            self.sent_request_lens[slot_index] = payload_len;
-            self.delivered_response_lens[slot_index] = 0;
-
-            // Update header (non-atomic — only seq needs ordering).
-            // CRC convention (len ++ payload) is defined in shm_layout.
-            slot.header.request_len = payload_len;
-            slot.header.request_crc = shm_layout.crc_frame(payload_len, &slot.request);
-            slot.header.slot_state = .call_written;
-            @atomicStore(u64, &slot.header.owner, message.owner, .release);
-
-            // Increment seq with release ordering — all payload stores
-            // are visible before the seq update.
             self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
             const seq_ptr: *u32 = &slot.header.server_seq;
             @atomicStore(u32, seq_ptr, self.server_seqs[slot_index], .release);

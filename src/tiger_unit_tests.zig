@@ -115,9 +115,11 @@ comptime {
     _ = @import("framework/read_only_storage.zig");
     _ = @import("framework/response_pool.zig");
     _ = @import("framework/revocations.zig");
+    _ = @import("framework/scratch_memory.zig");
     _ = @import("framework/shm_bus.zig");
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/shm_process.zig");
+    _ = @import("framework/sidecar_dispatch.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
     _ = @import("framework/files.zig");

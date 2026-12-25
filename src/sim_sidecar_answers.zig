@@ -6,6 +6,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
+const sidecar_dispatch = @import("framework/sidecar_dispatch.zig");
 const PRNG = @import("stdx").PRNG;
 const marks = @import("framework/marks.zig");
 const failure_record = @import("framework/failure_record.zig");
@@ -1437,4 +1438,176 @@ test "handle answer: rows of a kind past the kinds, or a count beside one that t
     }
     // Cut short in the rows: a write counted, its rows not there.
     try expect_answer_refused(&h, &.{ 0, 0, 0, 0, 1, 1, 0 }, "are cut short", .violation);
+}
+
+// =====================================================================
+// A slot's buffers (`PipelineSlot.Memory`) are its own for the server's
+// life: what one request leaves in them is not the next one's.
+// =====================================================================
+
+/// The byte `undefined` is written as, in a build that checks.
+const pattern_byte = 0xAA;
+
+/// Every slot is idle and its memory holds nothing of any request: the
+/// pattern, every byte.
+fn expect_slots_empty(h: *TestHarness) !void {
+    comptime assert(constants.verify);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(!slot.msg_set);
+        try std.testing.expectEqual(@as(u32, 0), slot.sidecar.handle_len);
+        try std.testing.expectEqual(@as(u32, 0), slot.sidecar.declarations_len);
+    }
+    const bytes = std.mem.sliceAsBytes(h.server.pipeline_slot_memory);
+    assert(bytes.len > Server.handle_answer_max * h.server.pipeline_slots.len);
+    try std.testing.expect(std.mem.allEqual(u8, bytes, pattern_byte));
+}
+
+test "slot buffers: a slot let go holds nothing of its request" {
+    // A body, declarations and a page, on one trip and on two: the
+    // three things a slot's memory holds.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try expect_slots_empty(&h);
+
+    h.sidecar.page = "<div>marker</div>";
+    h.io.inject_post(TestHarness.http_slot, "/products", "{\"name\":\"marker\"}");
+    const one_trip = h.wait_response() orelse return error.TestUnexpectedResult;
+    try one_trip.expect_ok();
+    try std.testing.expectEqualStrings("<div>marker</div>", one_trip.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try expect_slots_empty(&h);
+
+    h.prepare_next_request();
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
+    h.sidecar.route_query_param = "marker";
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"marker\"}");
+    const two_trips = h.wait_response() orelse return error.TestUnexpectedResult;
+    try two_trips.expect_ok();
+    try std.testing.expectEqualStrings("<div>marker</div>", two_trips.body);
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.calls_processed);
+    try expect_slots_empty(&h);
+}
+
+test "slot buffers: a page holds nothing of the page before it on its slot" {
+    // Requests one after another take the first idle slot, and its
+    // buffer: a short page is written over the start of a long one.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const page_long = "<p>" ++ "marker" ** 2_000 ++ "</p>";
+    const page_short = "<p>ok</p>";
+    for ([_][]const u8{ page_long, page_short }) |page| {
+        h.sidecar.page = page;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp.expect_ok();
+        try std.testing.expectEqualStrings(page, resp.body);
+        // The one slot both used: the server took the first each time.
+        try std.testing.expectEqual(
+            @as(u8, 0),
+            h.sidecar.call_times[h.sidecar.call_times_count - 1].slot,
+        );
+        h.prepare_next_request();
+    }
+}
+
+/// The last CALL of slot 0, still in its request area, is the frame of
+/// these args (its context and request id as the frame has them), byte
+/// for byte.
+fn expect_call_frame(
+    h: *TestHarness,
+    operation: App.Operation,
+    route: ?sidecar_dispatch.Route,
+    rows_data: []const u8,
+) !void {
+    const HandleRender = sidecar_dispatch.HandleRenderType(App.body_max);
+    const slot = &h.server.shm_bus.region.?.slots[0];
+    const frame = slot.request[0..slot.header.request_len];
+    const args_at = sidecar_dispatch.call_header_size("handle_render");
+    const context = protocol.operation_context_read(frame[args_at..]).?;
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
+
+    const expected = try std.testing.allocator.alloc(u8, protocol.frame_max);
+    defer std.testing.allocator.free(expected);
+
+    const len = HandleRender.build_frame(expected, request_id, &.{
+        .context = context,
+        .operation = @intFromEnum(operation),
+        .id = if (route == null) 0 else product_id,
+        .route = route,
+        .body = if (route == null) "{}" else "",
+        .rows_data = rows_data,
+        .row_set_count = 1,
+    });
+    try std.testing.expectEqualSlices(u8, expected[0..len], frame);
+}
+
+const product_id: u128 = 0xaabbccdd11223344aabbccdd11223344;
+
+test "slot buffers: a CALL's rows are its own" {
+    // Every CALL's rows are gathered in one buffer (`Server.call_rows`).
+    // A long row, then none: the second CALL has the row set the
+    // database gives for no rows, and not a byte behind it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const id = "aabbccdd11223344aabbccdd11223344";
+    const param = [_]u8{ @intFromEnum(protocol.TypeTag.text), 0, id.len } ++ id.*;
+    const sql_one_trip = App.prefetch_specs[@intFromEnum(App.Operation.get_product)].?
+        .queries[0].sql;
+    const sql_two_trips = "SELECT name, description FROM products WHERE id = ?1";
+    const path = "/products/" ++ id;
+    const route: sidecar_dispatch.Route = .{
+        .method = .get,
+        .path = path,
+        .params = &([_]u8{ 1, 1 } ++ param), // One query, of one parameter.
+    };
+
+    for ([_]bool{ false, true }) |two_trips| {
+        const sql = if (two_trips) sql_two_trips else sql_one_trip;
+        try std.testing.expect(h.storage.execute(
+            "INSERT INTO products (id, name, description) " ++
+                "VALUES ('" ++ id ++ "', 'pear', printf('%03000d', 0));",
+            .{},
+        ));
+        for ([_]bool{ true, false }) |row| {
+            if (!row) try std.testing.expect(h.storage.execute("DELETE FROM products;", .{}));
+            const calls_before = h.sidecar.calls_processed;
+            if (two_trips) {
+                h.sidecar.route_query_sql = sql_two_trips;
+                h.sidecar.route_query_param = id;
+                h.sidecar.route_query_one = true;
+                h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+            } else {
+                h.io.inject_get(TestHarness.http_slot, path);
+            }
+            const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+            try resp.expect_ok();
+            const trips: u32 = if (two_trips) 2 else 1;
+            try std.testing.expectEqual(calls_before + trips, h.sidecar.calls_processed);
+
+            var rows_buf: [8 * 1024]u8 = undefined;
+            const rows = h.storage.query_raw(sql, &param, 1, .query, &rows_buf).?;
+            try std.testing.expectEqual(row, rows.len > 3000);
+            if (two_trips) {
+                try expect_call_frame(&h, .create_order, null, rows);
+            } else {
+                try expect_call_frame(&h, .get_product, route, rows);
+            }
+            h.prepare_next_request();
+        }
+    }
 }

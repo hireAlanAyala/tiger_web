@@ -1,9 +1,8 @@
-//! Sidecar dispatch — SHM CALL/RESULT wire helpers.
-//!
-//! After substep 2.3b-followup-bc this is just two free functions:
-//! `build_handle_render_frame` (zero-copy direct write into the SHM
-//! slot buffer for the 1-RT fast path) and `send_call` (CALL via the
-//! bus's message-pool path, used for 2-RT route_prefetch).
+//! Sidecar dispatch: the layouts of the CALLs to a sidecar's request
+//! process, each with the function that builds its frame where it is
+//! sent, in the slot's request area of the shared memory
+//! (`shm_bus.get_slot_request_buf`): `HandleRenderType.build_frame`,
+//! `build_route_prefetch_frame` and `build_submitted_prefetch_frame`.
 //!
 //! The state machine and pipeline live in framework/server.zig
 //! (PipelineSlot.sidecar + commit_dispatch loop).
@@ -11,7 +10,6 @@
 const std = @import("std");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
-const log = std.log.scoped(.sidecar_dispatch);
 const protocol = @import("protocol.zig");
 const http = @import("http.zig");
 
@@ -42,8 +40,15 @@ pub const handle_render_params_max = 1024;
 
 const handle_render_name = "handle_render";
 
-/// CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
-const handle_render_header_size = 1 + 8 + 2 + handle_render_name.len;
+/// The bytes of a CALL's header, before its args:
+/// [tag:1][request_id:8 BE][name_len:2 BE][name]
+/// (`protocol.write_call_header`).
+pub fn call_header_size(comptime name: []const u8) usize {
+    comptime assert(name.len <= protocol.function_name_max);
+    return 1 + 8 + 2 + name.len;
+}
+
+const handle_render_header_size = call_header_size(handle_render_name);
 
 /// The handle_render CALL of a project whose message body is at most
 /// `body_max` bytes (the binding's `body_max`): the body a CALL carries
@@ -88,8 +93,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         pub const rows_max = protocol.frame_max -
             handle_render_header_size - args_fixed_max;
 
-        /// Upper bound on handle_render args, for callers that build them on
-        /// the stack before `send_call`.
+        /// The most bytes of handle_render args: with the header, a frame.
         pub const args_max = args_fixed_max + rows_max;
 
         comptime {
@@ -195,22 +199,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// Returns the total frame length.
         pub fn build_frame(buffer: []u8, request_id: u64, args: *const Args) usize {
             assert(buffer.len >= protocol.frame_max);
-            var pos: usize = 0;
-
-            // CALL header: [tag:1][request_id:8 BE][name_len:2 BE][name]
-            buffer[pos] = 0x10;
-            pos += 1;
-            std.mem.writeInt(u64, buffer[pos..][0..8], request_id, .big);
-            pos += 8;
-            std.mem.writeInt(u16, buffer[pos..][0..2], handle_render_name.len, .big);
-            pos += 2;
-            stdx.copy_disjoint(
-                .exact,
-                u8,
-                buffer[pos..][0..handle_render_name.len],
-                handle_render_name,
-            );
-            pos += handle_render_name.len;
+            var pos = protocol.write_call_header(buffer, request_id, handle_render_name);
             assert(pos == handle_render_header_size);
 
             pos += build_args(buffer[pos..], args);
@@ -237,6 +226,9 @@ comptime {
     assert(2 * value_max_encoded < highest.rows_max);
     assert(3 * value_max_encoded > highest.rows_max);
 }
+
+/// The name of the first CALL of a request of two round trips.
+pub const route_prefetch_name = "route_prefetch";
 
 /// What a route_prefetch CALL carries: the first CALL of a request of
 /// two round trips, which runs the handlers' `route` and `prefetch` on
@@ -282,6 +274,23 @@ pub fn build_route_prefetch_args(buffer: []u8, args: *const RoutePrefetch) usize
         stdx.copy_disjoint(.exact, u8, buffer[pos..][0..args.body.len], args.body);
         pos += args.body.len;
     }
+    return pos;
+}
+
+/// Build a route_prefetch CALL frame into the slot's request area.
+/// Returns the frame's length. That the longest args fit a frame is the
+/// caller's to assert, at compile time: they follow the project's body
+/// limit (`route_prefetch_args_max`).
+pub fn build_route_prefetch_frame(
+    buffer: []u8,
+    request_id: u64,
+    args: *const RoutePrefetch,
+) usize {
+    assert(buffer.len >= protocol.frame_max);
+    var pos = protocol.write_call_header(buffer, request_id, route_prefetch_name);
+    assert(pos == comptime call_header_size(route_prefetch_name));
+    pos += build_route_prefetch_args(buffer[pos..], args);
+    assert(pos <= protocol.frame_max);
     return pos;
 }
 
@@ -348,6 +357,22 @@ pub fn build_submitted_prefetch_args(buffer: []u8, args: *const SubmittedPrefetc
     return pos;
 }
 
+/// Build a submitted_prefetch CALL frame into the slot's request area.
+/// Returns the frame's length. That the longest args fit a frame is the
+/// caller's to assert, at compile time (`submitted_prefetch_args_max`).
+pub fn build_submitted_prefetch_frame(
+    buffer: []u8,
+    request_id: u64,
+    args: *const SubmittedPrefetch,
+) usize {
+    assert(buffer.len >= protocol.frame_max);
+    var pos = protocol.write_call_header(buffer, request_id, submitted_prefetch_name);
+    assert(pos == comptime call_header_size(submitted_prefetch_name));
+    pos += build_submitted_prefetch_args(buffer[pos..], args);
+    assert(pos <= protocol.frame_max);
+    return pos;
+}
+
 comptime {
     // At the default body limit and at the highest, the args fit a
     // frame with room to spare: the largest body a project can have.
@@ -355,53 +380,88 @@ comptime {
     assert(submitted_prefetch_args_max(http.body_max_ceiling) < protocol.frame_max);
 }
 
-/// Send a CALL frame for an arbitrary function over the bus. Used for
-/// 2-RT route_prefetch CALLs. The fast-path 1-RT combined CALL writes
-/// directly into the SHM slot buffer via `build_handle_render_frame`
-/// + `bus.finalize_slot_send` (see Server.send_combined_for_slot).
-///
-/// `slot_idx` pins the message to its SHM slot (1:1 mapping). The
-/// `connection_index` parameter that older code passed has been
-/// dropped: `SharedMemoryBus` ignores it (data plane is single-region,
-/// slot-routed); multi-connection only exists at the Unix-socket
-/// control plane (`sidecar_bus`), which doesn't use this function.
-pub fn send_call(
-    comptime Bus: type,
-    bus: *Bus,
-    slot_idx: u8,
-    owner: u64,
-    function_name: []const u8,
-    args: []const u8,
-    request_id: u64,
-) bool {
-    assert(function_name.len > 0);
-    assert(owner != 0);
-    if (!bus.is_connection_ready(0)) {
-        log.warn("send_call: bus not ready for {s}", .{function_name});
-        return false;
-    }
-    if (!bus.can_send_to(0)) {
-        log.warn("send_call: send queue full for {s}", .{function_name});
-        return false;
+// The three frames against `protocol.build_call`, which writes the
+// header on its own: what the server builds in place is the frame that
+// function would build from the same args.
+const testing = struct {
+    const allocator = std.testing.allocator;
+    const request_id: u64 = 0x0102_0304_0506_0708;
+    const body = "{\"name\":\"pear\"}";
+    const path = "/products/1?tab=stock";
+
+    fn context(visitor: u128) protocol.OperationContext {
+        return .{
+            .now_ms = 1_765_000_000_123,
+            .visitor = visitor,
+            .user = 0,
+            .seed = @splat(0x5e),
+            .dispatch = http.Dispatch.none,
+        };
     }
 
-    const msg = bus.get_message();
-    if (@hasField(Bus.Message, "slot_index")) {
-        msg.slot_index = slot_idx;
+    /// `frame` (its buffer, and the length its builder returned) is the
+    /// CALL of `name` with `args`, byte for byte.
+    fn expect_call(name: []const u8, args: []const u8, frame: []const u8) !void {
+        const expected = try allocator.alloc(u8, protocol.frame_max);
+        defer allocator.free(expected);
+
+        const len = protocol.build_call(expected, request_id, name, args).?;
+        try std.testing.expectEqualSlices(u8, expected[0..len], frame);
     }
-    if (@hasField(Bus.Message, "owner")) {
-        msg.owner = owner;
+};
+
+test "handle_render frame: the CALL protocol.build_call builds, with a route and without" {
+    const HandleRender = HandleRenderType(http.body_max);
+    const frame = try testing.allocator.alloc(u8, protocol.frame_max);
+    defer testing.allocator.free(frame);
+
+    const args_buf = try testing.allocator.alloc(u8, HandleRender.args_max);
+    defer testing.allocator.free(args_buf);
+
+    const route: Route = .{ .method = .put, .path = testing.path, .params = &.{0} };
+    for ([_]?Route{ route, null }) |route_or_null| {
+        const args: HandleRender.Args = .{
+            .context = testing.context(7),
+            .operation = 0x0114,
+            .id = 0x0102,
+            .route = route_or_null,
+            .body = testing.body,
+            .rows_data = "rows",
+            .row_set_count = 1,
+        };
+        const len = HandleRender.build_frame(frame, testing.request_id, &args);
+        const args_len = HandleRender.build_args(args_buf, &args);
+        try testing.expect_call("handle_render", args_buf[0..args_len], frame[0..len]);
     }
-    const call_len = protocol.build_call(
-        msg.buffer[Bus.frame_header_size..],
-        request_id,
-        function_name,
-        args,
-    ) orelse {
-        bus.unref(msg);
-        return false;
+}
+
+test "route_prefetch and submitted_prefetch frames: the CALLs protocol.build_call builds" {
+    const frame = try testing.allocator.alloc(u8, protocol.frame_max);
+    defer testing.allocator.free(frame);
+
+    const route_args: RoutePrefetch = .{
+        .context = testing.context(7),
+        .method = .post,
+        .path = testing.path,
+        .body = testing.body,
     };
+    var args_buf: [512]u8 = undefined;
+    const route_args_len = build_route_prefetch_args(&args_buf, &route_args);
+    const route_len = build_route_prefetch_frame(frame, testing.request_id, &route_args);
+    try testing.expect_call("route_prefetch", args_buf[0..route_args_len], frame[0..route_len]);
 
-    bus.send_message_to(0, msg, @intCast(call_len));
-    return true;
+    const submitted_args: SubmittedPrefetch = .{
+        .context = testing.context(0),
+        .operation = 0x0114,
+        .id = 0x0102,
+        .body = testing.body,
+    };
+    const submitted_args_len = build_submitted_prefetch_args(&args_buf, &submitted_args);
+    const submitted_len =
+        build_submitted_prefetch_frame(frame, testing.request_id, &submitted_args);
+    try testing.expect_call(
+        "submitted_prefetch",
+        args_buf[0..submitted_args_len],
+        frame[0..submitted_len],
+    );
 }
