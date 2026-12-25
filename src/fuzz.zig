@@ -183,7 +183,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
-                        assert(probe_status == .ok or probe_status == .storage_error);
+                        assert(probe_status == .ok);
                     }
                 },
                 .create_collection => {
@@ -193,7 +193,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
-                        assert(probe_status == .ok or probe_status == .storage_error);
+                        assert(probe_status == .ok);
                     }
                 },
                 .create_order => {
@@ -203,7 +203,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
                         {},
                     );
                     if (pipeline_execute(&sm, probe)) |probe_status| {
-                        assert(probe_status == .ok or probe_status == .storage_error);
+                        assert(probe_status == .ok);
                     }
                 },
                 else => {},
@@ -276,8 +276,6 @@ pub const IdTracker = struct {
     /// - status is a valid enum value (not undefined)
     /// - response result tag matches the operation's expected result type
     pub fn on_commit(self: *IdTracker, msg: message.Message, resp: anytype) void {
-        if (resp.status == .storage_error) return;
-
         // Structural: status must be a known value (not undefined bits).
         _ = @tagName(resp.status);
 

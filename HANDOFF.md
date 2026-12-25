@@ -168,14 +168,13 @@ machine." The order the owner set, with where each is written down:
 
 1. **Build what the audit ruled.** Each piece of
    `docs/plans/syntax-audit.md` ends with an "Owed" list: what the code
-   does not yet do. Pieces 1, 7, 10 and 13 are done; the rest are open:
+   does not yet do. Pieces 1, 5, 7, 10 and 13 are done; the rest are open:
 
    | Piece | Owed, in short |
    |---|---|
    | 2 Route | the piece's list; of it, two routes on one address are refused (`route_shared`) and `body` is `data`. The rest was not checked again on 2026-12-25 |
    | 3 Prefetch | a required limit on lists |
    | 4 Handle | write ownership (literal SQL and `.expectRows` are built) |
-   | 5 Statuses | render checked both ways (the other three rulings are built) |
    | 6 Render | the render is rewritten (`page`); escaping is deferred past the alpha (owner, 2026-12-24) |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |

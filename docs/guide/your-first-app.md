@@ -214,7 +214,9 @@ anything a person can cause, let it through and answer with a status,
 as here.
 
 The build checks that `render` has a `case` for each status `handle`
-returns.
+returns, and for no other: a `case` that is misspelled, or that is left
+over from a status you removed, stops the build
+([statuses](where-a-rule-goes.md#a-status-and-the-render-that-shows-it)).
 
 ## Change something
 

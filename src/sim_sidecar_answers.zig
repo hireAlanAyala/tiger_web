@@ -1262,12 +1262,11 @@ test "handle answer: a status the build did not read fails it, writes and all, a
     try h.failures_record(8, false);
     h.connect_sidecar();
     h.connect_http();
-    // A status of the project's that is another action's, one of the
-    // framework's, one of nobody's, and one whose bytes would break the
-    // log's line. Each keeps its write (a refusal may), and is refused.
+    // A status of the project's that is another action's, one of nobody's,
+    // and one whose bytes would break the log's line. Each keeps its
+    // write (a refusal may), and is refused.
     for ([_]struct { status: []const u8, shown: []const u8 }{
         .{ .status = "not_found", .shown = "not_found" },
-        .{ .status = "storage_error", .shown = "storage_error" },
         .{ .status = "zz", .shown = "zz" },
         .{ .status = "a\nb", .shown = "a?b" },
         .{ .status = "s" ** 100, .shown = "s" ** 64 },

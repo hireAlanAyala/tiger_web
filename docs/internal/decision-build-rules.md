@@ -86,7 +86,7 @@ change.
 | Group | Depends on | Today |
 |---|---|---|
 | **Universal** | the lifecycle: actions, phases, routes, statuses, workers, crons, live pages | `annotation_scanner.zig`, `annotation_statuses.zig`, `annotation_get_writes.zig` |
-| **Language** | how a sidecar's language is written: a function, a literal, a `return`, an import, the clock | `LanguageAdapter` in `annotation_scanner.zig`; `annotation_binding.zig`, `annotation_body_checks.zig`, `annotation_handle_checks.zig`, `annotation_handle_end.zig`, `client_literals.zig` |
+| **Language** | how a sidecar's language is written: a function, a literal, a `return`, an import, the clock | `LanguageAdapter` in `annotation_scanner.zig`; `annotation_binding.zig`, `annotation_body_checks.zig`, `annotation_handle_checks.zig`, `annotation_handle_end.zig`, `annotation_render_checks.zig`, `client_literals.zig` |
 | **Database** | the SQL dialect, and what the database can prove | `annotation_sql.zig`, `annotation_queries.zig`, `annotation_migrations.zig`, `framework/authorizer.zig`, `framework/migrations.zig` |
 | **Browser** | HTML, JavaScript in a page, assets, the engine | `client_*.zig`, `annotation_client.zig`, `annotation_files.zig` |
 
@@ -99,7 +99,7 @@ The rules' groups in `Kind` map so:
 | Section of `Kind` | Group |
 |---|---|
 | a route's directives; a live page; the phases; a worker's and a cron's directives; dispatching a worker | universal |
-| statuses | universal; finding the `return`s is the language's, and `write_rows_unstated` reads SQL |
+| statuses | universal; finding the `return`s and the render's tests is the language's, and `write_rows_unstated` reads SQL |
 | an annotation and its function; the SDK's names; what a phase may be and call | language, for a rule that is universal |
 | what a worker reads; SQL | database, found by the language |
 | the project's tables | database |
