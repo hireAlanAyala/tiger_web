@@ -179,6 +179,13 @@ bash src/scripts/gates.sh --docs
 ./zig/zig build ledger
 ./zig/zig build ledger -Dledger-update
 #
+# compare — the throughput of the working tree against the last commit
+# measured (docs/internal/throughput-log.md), on a quiet machine: under
+# 0.93 fails, and no verdict when the base differs from itself by over
+# 3%. Before pushing a change to a request's path
+./zig/zig build scripts -- compare
+./zig/zig build scripts -- compare --base=main
+#
 # bench — measure how fast the internals are (per-operation ns/µs, budget assertions)
 ./zig/zig build bench           # all tiers: primitive (5 files) + pipeline (state_machine)
 ```
@@ -726,6 +733,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/scripts/devhub.zig` | Per-commit metrics + coverage uploader to `tiger-web-devhubdb` Pages site; iterates over `src/fuzzers.zig` for kcov coverage |
 | `src/scripts/ci.zig` | CI driver — orchestrates `zig build ci -- {smoke,test,fuzz,clients}` modes |
 | `src/scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
+| `src/scripts/compare.zig` | `zig build scripts -- compare`: the example's server at the last commit measured and in the working tree, run in turn through the real sidecar on pinned cores, medians of five; the verdict and the line in `docs/internal/throughput-log.md` |
 | `src/scripts/perf.zig` | `perf record` driver for hot-path profiling |
 
 ### Source-level discipline files (`src/`) — TB-style mechanical lints

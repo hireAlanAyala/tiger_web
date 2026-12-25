@@ -158,6 +158,7 @@ comptime {
     _ = @import("scripts.zig");
     _ = @import("scripts/cfo.zig");
     _ = @import("scripts/changelog.zig");
+    _ = @import("scripts/compare.zig");
 
     // What the CLI builds a user's server with.
     _ = @import("source_archive.zig");

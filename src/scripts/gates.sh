@@ -343,3 +343,13 @@ if [ $failed -ne 0 ]; then
 fi
 echo "$mode $tree_after" >"$state/passed"
 echo "passed ($mode): tree $tree_after recorded"
+
+# How long since the throughput was measured (src/scripts/compare.zig).
+# Said, not refused: the comparison needs a quiet machine, which no gate
+# can ask for. 50 commits are three to four days of this repository.
+compare_age_max=50
+compare_head=$(tail -n 1 docs/internal/throughput-log.md | cut -d'|' -f4 | tr -d ' ')
+compare_age=$(git rev-list --count "$compare_head..HEAD" 2>/dev/null) || compare_age=unknown
+if [ "$compare_age" = unknown ] || [ "$compare_age" -gt $compare_age_max ]; then
+    echo "throughput last measured: $compare_age commits ago; ./zig/zig build scripts -- compare"
+fi

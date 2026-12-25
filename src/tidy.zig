@@ -559,6 +559,7 @@ fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
         "src/docs_check.zig",
         "src/write_ledger.zig",
         "src/scripts/cfo.zig",
+        "src/scripts/compare.zig",
         "src/scripts/perf.zig",
         // cp of TigerBeetle's: `fatal` while a program reads its
         // arguments, a child after `fork`, and a re-exec that failed.
