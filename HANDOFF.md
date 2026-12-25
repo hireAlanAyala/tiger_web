@@ -1,4 +1,4 @@
-# Handoff: Kissly (formerly Tiger Web), 2026-12-24
+# Handoff: Kissly (formerly Tiger Web), 2026-12-25
 
 For whoever picks this work up from the repository. It covers
 2026-12-12 to 2026-12-22: the debugging tools, the syntax audit, the
@@ -11,7 +11,8 @@ binary and most documents still say Tiger Web.
 - **Every lifecycle of the MVP is built** in the TypeScript SDK:
   request, worker, cron, live page, handler time limits.
 - **The syntax audit is finished**: all 16 pieces are ruled
-  (`docs/plans/syntax-audit.md`). Most rulings are not built yet.
+  (`docs/plans/syntax-audit.md`). What is not built yet is listed under
+  "Left for the MVP".
 - **The three mission-critical fixes are built** (2026-12-17, sidecar
   protocol 16): an annotation binds the function under it, a sidecar
   with another build's table is refused, and a worker names an
@@ -36,6 +37,9 @@ its history, with every adviser round and the owner's rulings: `docs/plans/clien
 
 | Commit | What |
 |---|---|
+| #81 `7b7e1ced` | A developer's silent mistakes are refused: a handle that returns no status, a status the build did not read, a `db.query` that finds a second row, a GET that writes. The example's accounts have their own ids. The gates accept an intended change to the example's generated files. |
+| #78 `d110dfab` | Datastar deleted. The engine is the only client. |
+| #74, #76, #77 | The process side of shared memory in one Zig file; the supervisor's and the timer's tests hold under the coverage tool. |
 | #75 `1e5942f3` | `page.set` is `page.sig`; `esc` is gone from the SDK, the example, the scaffold and the guides; the gates build the example and refuse stale generated files. |
 | #73 `82713544` | A render writes its answer on `page`, in order, and returns nothing (below). Sidecar protocol 23. |
 | #66 `f5749247` | The engine: no event reaches an element before its handler is wired. |
@@ -44,7 +48,10 @@ its history, with every adviser round and the owner's rulings: `docs/plans/clien
 | #57 to #61 | The engine's files served by the server, the fixes from the server's review (#58), the try-out's fixes, the answer copy over shared memory, ARM in CI. |
 | `62a002ee` | Two essays on the site (hidden control flow, two copies of the truth). |
 
-Nothing is in flight. No branch is waiting.
+One branch is open: **#38**, workers through a machine failure (about
+10,700 lines added, in conflict with `main`). Whether it is still
+wanted, and in that shape, is the owner's to say, with a design session
+first.
 
 ### Render, as ruled (owner, 2026-12-24)
 
@@ -94,11 +101,14 @@ the door, the engine refuses its own markers, nothing else):
 
 1. **Live pages**, when the owner picks them up ("ignore live for
    now"; they may be switched off): the three problems the shop's move
-   found are in `docs/plans/todo.md`, "Two places built ahead of need".
+   found are in `docs/plans/todo.md`, "Two places built ahead of need",
+   with a fourth: a live page in a project that uses nothing of the
+   client never updates, and the build does not say so.
 2. Then the order under "Left for the MVP". Suggested to the owner and
    not ruled: let an agent build a small project in isolation before
-   most of the audit's owed refusals, and let what it trips over pick
-   which get built.
+   the rest of the audit's owed refusals, and let what it trips over
+   pick which get built. What a first user would have hit soonest is
+   built (#81), so nothing known stands before it.
 
 Also open: a decision record and guide page for "the server is the
 truth" (private preview first); changes to the docs' story (the owner
@@ -158,16 +168,15 @@ machine." The order the owner set, with where each is written down:
 
 1. **Build what the audit ruled.** Each piece of
    `docs/plans/syntax-audit.md` ends with an "Owed" list: what the code
-   does not yet do. Pieces 1 and 10 are done; the rest are open:
+   does not yet do. Pieces 1, 7 and 10 are done; the rest are open:
 
    | Piece | Owed, in short |
    |---|---|
-   | 2 Route | `null` still reroutes; two operations may share an address; silent defaults; `body` to `data` |
+   | 2 Route | the piece's list; of it, two routes on one address are refused (`route_shared`) and `body` is `data`. The rest was not checked again on 2026-12-25 |
    | 3 Prefetch | a required limit on lists |
-   | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
+   | 4 Handle | write ownership (literal SQL and `.expectRows` are built) |
    | 5 Statuses | render checked both ways (the other three rulings are built) |
    | 6 Render | the render is rewritten (`page`); escaping is deferred past the alpha (owner, 2026-12-24) |
-   | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
    | 11 Crons | a computed prefetch parameter; per-cron statistics |
@@ -176,11 +185,6 @@ machine." The order the owner set, with where each is written down:
    | 14 Project files | rulings 1 to 5: the CLI, the template, `handlers/` to `src/` |
    | 15 CLI | rulings 1 to 5; `benchmark` on a database it can throw away |
    | 16 A CALL as text | rulings 1 to 6 in `failures` and `replay` |
-
-   The ones a first user would hit soonest: a second sign-up from the
-   same browser fails for good in the example, a handle that forgets to
-   return commits as `ok`, nothing refuses a cross-site POST, and
-   `db.query` keeps the first of several rows without a word.
 2. **The adapters for other languages**
    (`docs/plans/multi-language-adapters.md`), to prove the adapter's
    primitives are right for every language, TypeScript included.

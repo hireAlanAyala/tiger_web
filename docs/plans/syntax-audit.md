@@ -846,11 +846,10 @@ operation succeeded, not that the worker's job is done.
 
 ### Owed
 
-- SQL built at run time is accepted in a write.
-- No row expectation exists; an `UPDATE` that matches nothing is
-  silent.
+- **Built:** SQL built at run time is refused (`sql_not_literal`); an
+  `UPDATE`, `DELETE` or upsert says its rows (`write_rows_unstated`,
+  `.expectRows(n)`); `ctx.body` is `ctx.data`.
 - Write ownership is not built.
-- `ctx.body` to `ctx.data` (piece 2).
 - The guide does not say that a status is not a rollback, nor what
   `"ok"` means after a dispatch.
 

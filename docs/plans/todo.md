@@ -671,10 +671,31 @@ awkward:
   same as the last, and an unchanged page is not sent.
 - The engine's own line, "This page is not receiving live updates.",
   is fixed text the page cannot word or place.
+- A live page can never update, without a word (found 2026-12-25, when
+  Datastar was deleted). The build adds the engine only to a project
+  that gives it something to do (`{{ }}`, an `onclick`, a
+  `<script type="kissly">`, a `page.run`). A project with `// live` and
+  none of these serves the page once. The live guide says so; the build
+  does not. Either `// live` counts as a use of the engine, or the build
+  refuses it.
 
 The owner has parked live ("ignore live for now"; live may be switched
-off). When it is picked up, settle these three on a real page before
+off). When it is picked up, settle these four on a real page before
 adding any rule.
+
+## `ctx.write`: a second way to write that does not work (2026-12-25)
+
+A sidecar's handle can write with `ctx.write([sql, ...])` beside
+`db.execute(sql, ...)`. It is not in `HandleContext`, the example does
+not use it, and `docs/guide/where-a-rule-goes.md` names it once. A
+handle that writes only by it always fails: the build decides whether an
+action writes by looking for `db`, `worker` or a revoke
+(`handle_may_write`, `src/annotation_body_checks.zig`), finds none and
+marks it a read, and the server refuses its writes with "Rebuild the
+project", which does not help. Nothing is saved.
+
+Proposed to the owner, not ruled: remove `ctx.write`. The alternative is
+to count it in `handle_may_write` and give it a type.
 
 ## Escaping in a render: after the alpha (owner, 2026-12-24)
 
