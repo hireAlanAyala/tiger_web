@@ -168,7 +168,7 @@ machine." The order the owner set, with where each is written down:
 
 1. **Build what the audit ruled.** Each piece of
    `docs/plans/syntax-audit.md` ends with an "Owed" list: what the code
-   does not yet do. Pieces 1, 7 and 10 are done; the rest are open:
+   does not yet do. Pieces 1, 7, 10 and 13 are done; the rest are open:
 
    | Piece | Owed, in short |
    |---|---|
@@ -181,7 +181,6 @@ machine." The order the owner set, with where each is written down:
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
    | 11 Crons | a computed prefetch parameter; per-cron statistics |
    | 12 Live pages | the build's refusal (ruling 2); streams ending with their session or access |
-   | 13 Schema | numbered migrations and their record; foreign keys on |
    | 14 Project files | rulings 1 to 5: the CLI, the template, `handlers/` to `src/` |
    | 15 CLI | rulings 1 to 5; `benchmark` on a database it can throw away |
    | 16 A CALL as text | rulings 1 to 6 in `failures` and `replay` |

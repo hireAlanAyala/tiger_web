@@ -6,6 +6,21 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#89](https://github.com/hireAlanAyala/tiger_web/pull/89)
+
+  **Breaking.** A project's tables change in numbered migrations (`migrations/0001_name.sql`),
+  which a start applies, each in one transaction with its record of it, and foreign keys are
+  enforced. Before, a change to `schema.sql` never reached a database that existed, and a
+  `REFERENCES` was not checked.
+
+  - A database made before this has no record of migrations and is refused, unchanged. Reset it
+    once: `tiger-web schema --db=<path> reset` deletes every row, and the next start makes a new
+    one. `schema apply` is gone.
+  - The build refuses migrations that do not make what `schema.sql` makes. A start refuses a
+    database that is newer, that was changed by hand, or whose rows break a foreign key.
+  - A second server on one database is refused: a deploy stops the old one first.
+  - The write-ahead log's format is 6. A server from before this does not read its entries.
+
 - [#83](https://github.com/hireAlanAyala/tiger_web/pull/83)
 
   A request process that sends a frame on its socket after its READY is given up on. Before,

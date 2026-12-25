@@ -107,6 +107,7 @@ const Fuzzer = enum {
     client_page,
     json_check,
     prefetch_params,
+    migrations,
     sidecar_answer,
     mutation_turn,
     streams,
@@ -193,6 +194,11 @@ const Fuzzer = enum {
         // native prefetch runs before any handler: cheap per event,
         // and the one test of them against what a client may send.
         .prefetch_params = 2,
+        // A project's migrations on files, with deaths at every step and
+        // SQLite alone as the oracle: slow per event (each commit is
+        // synced), and the one randomized test of what a start does to a
+        // database.
+        .migrations = 3,
         // Every request through the whole server, with SQLite: the
         // slowest per event, and the boundary every sidecar answer
         // crosses.

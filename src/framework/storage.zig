@@ -21,7 +21,6 @@
 //! be removed as handlers migrate to the new API.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 const constants = @import("constants.zig");
@@ -29,26 +28,12 @@ const proto = @import("protocol.zig");
 const wal = @import("wal.zig");
 const revocations = @import("revocations.zig");
 const marks = @import("marks.zig");
+const migrations = @import("migrations.zig");
+const sqlite = @import("sqlite.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
-/// What only a test does to this file's storage (a death at COMMIT,
-/// `test_die_at_commit`): on in test builds, and in an executable
-/// whose root file asks for it (`pub const storage_test_hooks = true;`,
-/// `fuzz_tests.zig`), as `marks.enabled` is: its fuzzers drive a server
-/// through it. Off in every server a user runs.
-pub const test_hooks = builtin.is_test or
-    (if (@hasDecl(@import("root"), "storage_test_hooks"))
-        @import("root").storage_test_hooks
-    else
-        false);
-
-const c = @cImport({
-    @cInclude("sqlite3.h");
-    // Zig shim: wraps SQLITE_TRANSIENT calls in C inline functions.
-    // Zig's c_translation can't cast -1 to a function pointer on macOS
-    // (alignment enforced). See vendor/sqlite3/sqlite3_zig.h.
-    @cInclude("sqlite3_zig.h");
-});
+const c = sqlite.c;
+const test_hooks = sqlite.test_hooks;
 
 /// Statement cache size — must be large enough to avoid FNV-1a
 /// collisions across all SQL strings. 256 slots for ~35 strings.
@@ -71,8 +56,9 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 
 /// The names the framework keeps for its own tables: every table,
 /// index, trigger and view whose name begins with this, in any case
-/// (SQLite's names are not case-sensitive). Today two tables are the
-/// framework's, `tiger_web_log` and `tiger_web_revoked`; the whole
+/// (SQLite's names are not case-sensitive). Two tables are the
+/// framework's in this file, `tiger_web_log` and `tiger_web_revoked`,
+/// and two in `migrations.zig`, the record of the migrations; the whole
 /// prefix is reserved so that a later one cannot meet a project's table
 /// of the same name.
 ///
@@ -81,14 +67,15 @@ fn stmt_cache_slot(comptime sql: [*:0]const u8) comptime_int {
 /// read the log's row could act on it, and one that wrote it would make
 /// the next start misread the log against the database (`wal.zig`,
 /// recovery); one that wrote a cutoff would revoke a user, or bring a
-/// revoked one back, without the framework knowing. What SQL naming it gets: the statement is
-/// not prepared (`authorize`), and fails as any SQL that cannot be run
-/// does: a request's prefetch query or write fails the request with
+/// revoked one back, without the framework knowing. What SQL naming it
+/// gets: the statement is not prepared (`authorize`), and fails as any
+/// SQL that cannot be run does: a request's prefetch query or write fails the request with
 /// nothing applied, a worker's query is answered as a failed query, a
-/// schema applied from outside is refused. Who checks: SQLite, through
+/// migration is refused by the build. Who checks: SQLite, through
 /// the authorizer the framework installs on every connection it opens
-/// (`Storage.init`, and `tiger-web schema apply` in `main.zig`); the
-/// build names it first in the SQL it can read (`annotation_scanner`).
+/// (`Storage.ready`; a migration has its own, `migrations.authorize`);
+/// the build names it first in the SQL it can read
+/// (`annotation_scanner`).
 pub const reserved_prefix = proto.table_name_reserved_prefix;
 
 /// Set while the framework prepares or runs one of its own statements
@@ -106,6 +93,11 @@ pub const reserved_prefix = proto.table_name_reserved_prefix;
 /// pointer to a `Storage`, which is moved after `init`; and SQLite
 /// calls it on the thread that prepares.
 threadlocal var framework_statement: bool = false;
+
+/// Set while a script of the process's own runs (`script_execute`: a
+/// test, a benchmark or a simulation making its tables), which may make
+/// and drop tables and is otherwise held to `authorize`.
+threadlocal var script_statement: bool = false;
 
 fn framework_statement_begin() void {
     assert(!framework_statement);
@@ -132,7 +124,15 @@ fn framework_statement_end() void {
 /// - ATTACH and DETACH: another connection's file, or this one's under
 ///   another name, would reach the table as a table of another schema;
 /// - `PRAGMA writable_schema`: with it, a write to `sqlite_master` could
-///   redefine the table. Without it SQLite refuses such writes itself.
+///   redefine the table. Without it SQLite refuses such writes itself;
+/// - a table, index, trigger or view made, changed or dropped: tables
+///   change in a migration only, which the record knows of
+///   (`migrations.zig`). A server whose tables a handler had changed
+///   would not start again;
+/// - the PRAGMAs that turn a check of the rows off, for every statement
+///   after them on the server's one connection: `foreign_keys`,
+///   `defer_foreign_keys` (a violation would then fail the COMMIT, which
+///   stops the server, and not its statement), `ignore_check_constraints`.
 ///
 /// Everything else is allowed, as it was before: the authorizer adds
 /// refusals, it gives no statement anything SQLite would not. What it
@@ -156,8 +156,7 @@ pub fn authorize(
     }
     const denied = switch (action) {
         c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
-        c.SQLITE_PRAGMA => name_equal(argument_first, "writable_schema") or
-            name_reserved(argument_second),
+        c.SQLITE_PRAGMA => pragma_denied(argument_first) or name_reserved(argument_second),
         // An object's name, and for an index or a trigger its table's.
         c.SQLITE_CREATE_INDEX,
         c.SQLITE_CREATE_TABLE,
@@ -175,7 +174,8 @@ pub fn authorize(
         c.SQLITE_DROP_TEMP_VIEW,
         c.SQLITE_DROP_TRIGGER,
         c.SQLITE_DROP_VIEW,
-        => name_reserved(argument_first) or name_reserved(argument_second),
+        => !script_statement or name_reserved(argument_first) or
+            name_reserved(argument_second),
         // The table (or index) first; for READ and UPDATE a column next.
         c.SQLITE_INSERT,
         c.SQLITE_DELETE,
@@ -183,11 +183,12 @@ pub fn authorize(
         c.SQLITE_UPDATE,
         c.SQLITE_ANALYZE,
         c.SQLITE_REINDEX,
+        => name_reserved(argument_first),
         c.SQLITE_CREATE_VTABLE,
         c.SQLITE_DROP_VTABLE,
-        => name_reserved(argument_first),
+        => !script_statement or name_reserved(argument_first),
         // The database's name first, the table's next.
-        c.SQLITE_ALTER_TABLE => name_reserved(argument_second),
+        c.SQLITE_ALTER_TABLE => !script_statement or name_reserved(argument_second),
         else => false,
     };
     if (denied) return c.SQLITE_DENY;
@@ -204,10 +205,18 @@ fn name_reserved(name: [*c]const u8) bool {
     return std.ascii.eqlIgnoreCase(text[0..reserved_prefix.len], reserved_prefix);
 }
 
-fn name_equal(name: [*c]const u8, expected: []const u8) bool {
-    assert(expected.len > 0);
-    if (name == null) return false;
-    return std.ascii.eqlIgnoreCase(std.mem.span(name), expected);
+fn pragma_denied(name: [*c]const u8) bool {
+    if (name == null) return true;
+    const denied = [_][]const u8{
+        "writable_schema",
+        "foreign_keys",
+        "defer_foreign_keys",
+        "ignore_check_constraints",
+    };
+    for (denied) |pragma| {
+        if (std.ascii.eqlIgnoreCase(std.mem.span(name), pragma)) return true;
+    }
+    return false;
 }
 
 /// Prepare one of the framework's statements that the connection keeps
@@ -384,11 +393,10 @@ fn capture_action(action: c_int, first: [*c]const u8, second: [*c]const u8) void
         c.SQLITE_ALTER_TABLE => .{ .table = second, .write = true },
         else => return,
     };
-    // No statement is captured: a script runs (`exec`: the schema,
-    // BEGIN, COMMIT; `script_execute` marks every table written), or
-    // the authorizer guards another connection (`tiger-web schema
-    // apply`). Every statement of the project's this connection
-    // prepares or runs is captured (`prepare_captured`, `run_begin`).
+    // No statement is captured: a script runs (`exec`: BEGIN, COMMIT;
+    // `script_execute` marks every table written). Every statement of
+    // the project's this connection prepares or runs is captured
+    // (`prepare_captured`, `run_begin`).
     const target = capture orelse return;
     const bit = if (touch.table == null)
         tables_all
@@ -437,22 +445,11 @@ pub const LogIdentity = struct {
     marker_checksum: u128,
 };
 
-pub const Schema = struct {
-    /// DDL for a fresh database (`PRAGMA user_version` 0).
-    sql: [:0]const u8,
-    /// The `user_version` of a database created from `sql`.
-    version: u32,
-    /// Set when the next deploy needs a schema change: DDL that brings
-    /// an existing database below `version` up to it. After deploying,
-    /// clear it back to null and update `sql` from production.
-    /// Additive only — no drops, no renames, no type changes.
-    /// See docs/internal/decision-database.md.
-    migration: ?[:0]const u8,
-};
-
-/// `schema`: applied when a database is opened. Null for a project
-/// whose schema is applied from outside (`tiger-web schema apply`).
-pub fn SqliteStorageType(comptime schema: ?Schema) type {
+/// `project_schema`: the project's tables, which the database is brought
+/// to before anything is served (`migrations.zig`). Null in tests only:
+/// a storage that makes its own tables (`script_execute`) and keeps no
+/// record of them.
+pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
     return struct {
         const Storage = @This();
         pub const QueryMode = proto.QueryMode;
@@ -814,6 +811,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
         db: *c.sqlite3,
 
+        /// The database is the project's, and its statements may run
+        /// (`ready`). Until then the connection only checks and changes
+        /// the tables.
+        is_ready: bool = false,
+
         /// Prepared statement cache for the typed SQL API (query/execute).
         /// Indexed by comptime slot — each unique SQL string gets a unique
         /// index resolved at compile time. Eliminates sqlite3_prepare_v2
@@ -851,9 +853,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// The capture of the statement running (`run_begin`), here
         /// so that the authorizer's pointer to it outlives the call.
         run_capture: Capture = undefined,
-        /// `PRAGMA data_version`, prepared at `init` as the framework's
+        /// `PRAGMA data_version`, prepared at `ready` as the framework's
         /// own statement, and its value at the last `changes_check`.
-        data_version_stmt: *c.sqlite3_stmt,
+        data_version_stmt: *c.sqlite3_stmt = undefined,
         data_version: i64 = 0,
         /// The `changes_check` calls in a row that could not read
         /// `data_version`, saturating: its warning is logged when they
@@ -868,7 +870,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         log_marker_op: u64 = 0,
 
         /// The revocations' statements (`revoke_write`, `revoked_read`),
-        /// prepared at `init`, when the table is made.
+        /// prepared at `ready`, when the table is made.
         revoke_upsert_stmt: *c.sqlite3_stmt = undefined,
         revoke_prune_stmt: *c.sqlite3_stmt = undefined,
         revoked_read_stmt: *c.sqlite3_stmt = undefined,
@@ -908,18 +910,75 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// after the death does reaches neither file.
         test_log_fd: ?std.posix.fd_t = null,
 
+        /// The database opened, checked, brought to the project's schema
+        /// and ready: what a start does in steps, with the log opened
+        /// between them (`server_run` in `main.zig`), in one call for a
+        /// test, a benchmark or a tool. One that a server refuses stops
+        /// the process, with the refusal said.
         pub fn init(path: [*:0]const u8) !Storage {
+            var storage = try open(path);
+            if (storage.check()) |refusal| refused(&refusal, path);
+            storage.journal_begin();
+            if (storage.migrate(&.{})) |refusal| refused(&refusal, path);
+            storage.ready();
+            return storage;
+        }
+
+        fn refused(refusal: *const migrations.Refusal, path: [*:0]const u8) noreturn {
+            const schema = if (project_schema) |*schema| schema else unreachable;
+            var buffer: [4096]u8 = undefined;
+            var stream = std.io.fixedBufferStream(&buffer);
+            migrations.refusal_write(
+                stream.writer(),
+                refusal,
+                schema,
+                std.mem.span(path),
+            ) catch {};
+            std.debug.panic("{s}", .{stream.getWritten()});
+        }
+
+        /// Open the connection, and change nothing in the file: whether
+        /// it is this server's to change is not known yet (`check`).
+        pub fn open(path: [*:0]const u8) error{SqliteOpenFailed}!Storage {
             var db: ?*c.sqlite3 = null;
             const rc = c.sqlite3_open(path, &db);
             if (rc != c.SQLITE_OK) {
                 if (db) |d| _ = c.sqlite3_close(d);
                 return error.SqliteOpenFailed;
             }
-
             const real_db = db.?;
+            // Closing the last connection moves SQLite's -wal file into
+            // the database, which changes both: not for a database this
+            // server refuses. `ready` takes it back.
+            checkpoint_on_close_set(real_db, false);
 
-            // Enable WAL mode.
-            exec(real_db, "PRAGMA journal_mode=WAL;");
+            // Busy timeout: 1 second.
+            _ = c.sqlite3_busy_timeout(real_db, 1000);
+            return .{ .db = real_db, .stmt_cache = .{null} ** stmt_cache_size };
+        }
+
+        fn checkpoint_on_close_set(db: *c.sqlite3, on: bool) void {
+            const code = c.sqlite3_db_config(
+                db,
+                c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                @as(c_int, @intFromBool(!on)),
+                @as(?*c_int, null),
+            );
+            assert(code == c.SQLITE_OK);
+        }
+
+        /// Whether the server may use the database: null, or why not.
+        /// Reads only.
+        pub fn check(self: *Storage) ?migrations.Refusal {
+            assert(!self.is_ready);
+            return migrations.check(self.db, if (project_schema) |*schema| schema else return null);
+        }
+
+        /// The database is the server's to change: SQLite's own log for
+        /// it, before the first write.
+        pub fn journal_begin(self: *Storage) void {
+            assert(!self.is_ready);
+            exec(self.db, "PRAGMA journal_mode=WAL;");
 
             // Skip fsync on regular commits — safe against process crash,
             // not bare-metal power loss. SQLite's WAL journal survives process
@@ -929,37 +988,42 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             //
             // Measured impact: 30,574 → 37,099 req/s (+21%) at 128 connections.
             // The fsync per tick (~10-50μs on NVMe) was the hidden floor.
-            exec(real_db, "PRAGMA synchronous=NORMAL;");
+            exec(self.db, "PRAGMA synchronous=NORMAL;");
+        }
 
-            // Busy timeout: 1 second.
-            _ = c.sqlite3_busy_timeout(real_db, 1000);
+        /// Bring the database to the project's schema; null when it is.
+        pub fn migrate(self: *Storage, report: *const migrations.Report) ?migrations.Refusal {
+            assert(!self.is_ready);
+            const schema = if (project_schema) |*schema| schema else return null;
+            return migrations.migrate(self.db, schema, report);
+        }
 
-            // Before any statement of the project's, its schema's
-            // included: once, because installing an authorizer expires
-            // every statement prepared on the connection.
-            const authorizer_rc = c.sqlite3_set_authorizer(real_db, authorize, null);
+        /// The tables are the project's: from here the connection runs
+        /// its statements.
+        pub fn ready(self: *Storage) void {
+            assert(!self.is_ready);
+            assert(!self.in_transaction());
+            migrations.foreign_keys_set(self.db, true);
+            checkpoint_on_close_set(self.db, true);
+
+            // Before any statement of the project's: once, because
+            // installing an authorizer expires every statement prepared
+            // on the connection.
+            const authorizer_rc = c.sqlite3_set_authorizer(self.db, authorize, null);
             assert(authorizer_rc == c.SQLITE_OK);
-
-            ensure_schema(real_db);
 
             framework_statement_begin();
             var data_version_stmt: ?*c.sqlite3_stmt = null;
             const data_version_rc =
-                prepare_persistent(real_db, "PRAGMA data_version;", &data_version_stmt);
+                prepare_persistent(self.db, "PRAGMA data_version;", &data_version_stmt);
             framework_statement_end();
             if (data_version_rc != c.SQLITE_OK) @panic("storage: cannot prepare data_version");
 
-            log.info("storage initialized: {s}", .{path});
-
-            var storage: Storage = .{
-                .db = real_db,
-                .stmt_cache = .{null} ** stmt_cache_size,
-                .data_version_stmt = data_version_stmt.?,
-            };
-            storage.revoked_prepare();
-            storage.data_version = storage.data_version_read() orelse
+            self.data_version_stmt = data_version_stmt.?;
+            self.revoked_prepare();
+            self.data_version = self.data_version_read() orelse
                 @panic("storage: cannot read data_version");
-            return storage;
+            self.is_ready = true;
         }
 
         /// Once a tick (`tick` in `server.zig`), outside any
@@ -967,9 +1031,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// transaction of this connection committing: writes run
         /// outside a transaction (each committed as it ran; a script's
         /// are every table), and every table when another connection
-        /// committed (`PRAGMA data_version`: the `sqlite3` tool,
-        /// `tiger-web schema apply`), which this connection's own
-        /// commits do not change.
+        /// committed (`PRAGMA data_version`: the `sqlite3` tool),
+        /// which this connection's own commits do not change.
         pub fn changes_check(self: *Storage) void {
             assert(!self.in_transaction());
             self.writes_outside_transaction_mark();
@@ -1077,12 +1140,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             self.collected.writes |= self.run_capture.sets.writes;
         }
 
-        /// Run a script of statements: what `tiger-web schema apply`
-        /// does to a database file, for a database only this process
-        /// can reach. The sidecar simulation's project gives no
-        /// schema, as no project without Zig code does, and its
-        /// databases are in memory.
+        /// Run a script of statements, which may make tables: for the
+        /// tests and tools that bring their own (a null
+        /// `project_schema`), and the seeding of a benchmark's rows.
+        /// A server changes its tables in migrations only.
         pub fn script_execute(self: *Storage, script: [*:0]const u8) void {
+            assert(self.is_ready);
+            assert(!script_statement);
+            script_statement = true;
+            defer script_statement = false;
+
             exec(self.db, script);
             // What a script writes is not captured (`capture_action`):
             // taken as every table, when its transaction is taken.
@@ -1095,7 +1162,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// trigger that refuses the marker's write, a row changed by
         /// hand), which the tests give the server to meet.
         pub fn script_execute_framework(self: *Storage, script: [*:0]const u8) void {
-            comptime assert(builtin.is_test);
+            comptime assert(test_hooks);
             framework_statement_begin();
             defer framework_statement_end();
 
@@ -1298,7 +1365,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         // whose cutoff is past every cookie's lifetime deleted, so the
         // table holds the revocations of the last
         // `constants.session_lifetime_ms` before the newest. Made at
-        // `init` in every database the server opens: it is the
+        // `ready` in every database the server opens: it is the
         // framework's, as `tiger_web_log` is.
 
         const revoked_create_sql =
@@ -1508,14 +1575,16 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
         pub fn deinit(self: *Storage) void {
             self.statements_finalize();
-            _ = c.sqlite3_finalize(self.data_version_stmt);
+            if (self.is_ready) _ = c.sqlite3_finalize(self.data_version_stmt);
             if (self.log_marker_stmt) |stmt| {
                 _ = c.sqlite3_finalize(stmt);
                 self.log_marker_stmt = null;
             }
-            _ = c.sqlite3_finalize(self.revoke_upsert_stmt);
-            _ = c.sqlite3_finalize(self.revoke_prune_stmt);
-            _ = c.sqlite3_finalize(self.revoked_read_stmt);
+            if (self.is_ready) {
+                _ = c.sqlite3_finalize(self.revoke_upsert_stmt);
+                _ = c.sqlite3_finalize(self.revoke_prune_stmt);
+                _ = c.sqlite3_finalize(self.revoked_read_stmt);
+            }
 
             // Closing with a statement still open is refused, and the
             // connection would stay open with its file: every
@@ -1969,9 +2038,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 if (stmt) |s| _ = c.sqlite3_finalize(s);
                 if (rc == c.SQLITE_AUTH) {
                     // Nothing is cached: the caller has no statement.
-                    log.mark.warn("prepare_raw: refused: the SQL names a table whose name " ++
-                        "begins with " ++ reserved_prefix ++ ", the framework's own, or " ++
-                        "attaches a database or sets writable_schema: {s}: \"{s}\"", .{
+                    log.mark.warn("prepare_raw: refused: the SQL makes, changes or drops " ++
+                        "a table (a migration does), names one of the framework's own (" ++
+                        reserved_prefix ++ "), attaches a database, or sets a PRAGMA that " ++
+                        "turns a check off: {s}: \"{s}\"", .{
                         c.sqlite3_errmsg(self.db),
                         sql[0..@min(sql.len, 64)],
                     });
@@ -2494,56 +2564,8 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(capture == null);
             const rc = c.sqlite3_exec(db, stmt_sql, null, null, null);
             if (rc != c.SQLITE_OK) {
-                // A project's schema that names a table reserved for the
-                // framework is refused here, at start (`authorize`).
                 std.debug.panic("sqlite3_exec failed: {s}", .{c.sqlite3_errmsg(db)});
             }
-        }
-
-        // =================================================================
-        // Schema versioning
-        // =================================================================
-
-        fn ensure_schema(db: *c.sqlite3) void {
-            const project_schema = schema orelse return;
-            comptime assert(project_schema.version > 0);
-            const version = get_schema_version(db);
-            if (version > project_schema.version) {
-                @panic("database schema is newer than the server");
-            }
-            if (version == 0) {
-                exec(db, project_schema.sql);
-                set_schema_version(db, project_schema.version);
-            } else if (version < project_schema.version) {
-                // A database behind the code with no way forward is a
-                // deploy mistake; stop before reading it.
-                const migration = project_schema.migration orelse
-                    @panic("database schema is older than the server and no migration is set");
-                exec(db, migration);
-                set_schema_version(db, project_schema.version);
-            }
-        }
-
-        fn get_schema_version(db: *c.sqlite3) u32 {
-            var stmt: ?*c.sqlite3_stmt = null;
-            const rc = c.sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, null);
-            if (rc != c.SQLITE_OK) @panic("PRAGMA user_version failed");
-            defer _ = c.sqlite3_finalize(stmt.?);
-
-            if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) {
-                @panic("PRAGMA user_version returned no row");
-            }
-            return @intCast(c.sqlite3_column_int(stmt.?, 0));
-        }
-
-        fn set_schema_version(db: *c.sqlite3, version: u32) void {
-            var buf: [64]u8 = undefined;
-            const pragma = std.fmt.bufPrint(
-                &buf,
-                "PRAGMA user_version = {d};\x00",
-                .{version},
-            ) catch unreachable;
-            exec(db, @ptrCast(pragma.ptr));
         }
     };
 }
@@ -2554,8 +2576,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
 
 // The tests bring their own table. This file holds none, and it is
 // compiled into the test binaries of more than one project.
-const SqliteStorage = SqliteStorageType(.{
-    .sql =
+const SqliteStorage = SqliteStorageType(migrations.test_schema(
     \\CREATE TABLE products (
     \\    id BLOB(16) PRIMARY KEY,
     \\    name TEXT NOT NULL,
@@ -2566,10 +2587,7 @@ const SqliteStorage = SqliteStorageType(.{
     \\    active INTEGER NOT NULL DEFAULT 1,
     \\    weight_grams INTEGER NOT NULL DEFAULT 0
     \\);
-    ,
-    .version = 1,
-    .migration = null,
-});
+));
 
 const ProductRow = struct {
     id: u128,
@@ -2682,7 +2700,7 @@ test "typed: u128 round-trip edge values" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (id BLOB(16) NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (id BLOB(16) NOT NULL);");
 
     const IdRow = struct { id: u128 };
     const edges = [_]u128{
@@ -2704,7 +2722,7 @@ test "typed: bool round-trip" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (flag INTEGER NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (flag INTEGER NOT NULL);");
     const FlagRow = struct { flag: bool };
 
     try std.testing.expect(s.execute("INSERT INTO t (flag) VALUES (?1);", .{true}));
@@ -2725,7 +2743,7 @@ test "typed: packed struct round-trip" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (flags INTEGER NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (flags INTEGER NOT NULL);");
     const Flags = packed struct(u8) { active: bool, featured: bool, padding: u6 = 0 };
     const FlagsRow = struct { flags: Flags };
 
@@ -2748,7 +2766,7 @@ test "typed: text field max length" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (name TEXT NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (name TEXT NOT NULL);");
     const NameRow = struct { name: [64]u8 };
 
     // Fill to exact capacity.
@@ -2765,7 +2783,7 @@ test "typed: text field empty string" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (name TEXT NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (name TEXT NOT NULL);");
     const NameRow = struct { name: [64]u8 };
 
     try std.testing.expect(s.execute("INSERT INTO t (name) VALUES (?1);", .{@as([]const u8, "")}));
@@ -2779,7 +2797,7 @@ test "typed: i64 round-trip" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t (val INTEGER NOT NULL);", .{}));
+    s.script_execute("CREATE TABLE t (val INTEGER NOT NULL);");
     const ValRow = struct { val: i64 };
 
     const edges = [_]i64{ 0, 1, -1, std.math.maxInt(i64), std.math.minInt(i64) };
@@ -2803,7 +2821,7 @@ test "seeded: typed interface round-trip" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute(
+    s.script_execute(
         "CREATE TABLE fuzz_t (" ++
             "id BLOB(16) NOT NULL," ++
             "name TEXT NOT NULL," ++
@@ -2813,8 +2831,7 @@ test "seeded: typed interface round-trip" {
             "active INTEGER NOT NULL," ++
             "score INTEGER NOT NULL" ++
             ");",
-        .{},
-    ));
+    );
 
     const FuzzRow = struct {
         id: u128,
@@ -2873,10 +2890,9 @@ test "query_raw: single row round trip" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute(
+    s.script_execute(
         "CREATE TABLE raw_t (id INTEGER, name TEXT, price INTEGER);",
-        .{},
-    ));
+    );
     try std.testing.expect(s.execute(
         "INSERT INTO raw_t VALUES (?1, ?2, ?3);",
         .{ @as(i64, 42), "Widget", @as(i64, 999) },
@@ -2924,10 +2940,9 @@ test "query_raw: empty result returns 0 rows" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute(
+    s.script_execute(
         "CREATE TABLE raw_empty (id INTEGER);",
-        .{},
-    ));
+    );
 
     var out_buf: [4096]u8 = undefined;
     const result = s.query_raw(
@@ -2977,7 +2992,7 @@ test "query_raw: each value has its own type" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE raw_mixed (id INTEGER, v);", .{}));
+    s.script_execute("CREATE TABLE raw_mixed (id INTEGER, v);");
     try std.testing.expect(s.execute(
         "INSERT INTO raw_mixed VALUES " ++
             "(1, NULL), (2, 'ab'), (3, x''), (4, 2.5), (5, ''), (6, 7), (7, x'0102');",
@@ -3041,7 +3056,7 @@ test "query_raw: multiple rows (mode all)" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE raw_multi (id INTEGER, val TEXT);", .{}));
+    s.script_execute("CREATE TABLE raw_multi (id INTEGER, val TEXT);");
     try std.testing.expect(s.execute("INSERT INTO raw_multi VALUES (?1, ?2);", .{ @as(i64, 1), "alpha" }));
     try std.testing.expect(s.execute("INSERT INTO raw_multi VALUES (?1, ?2);", .{ @as(i64, 2), "beta" }));
     try std.testing.expect(s.execute("INSERT INTO raw_multi VALUES (?1, ?2);", .{ @as(i64, 3), "gamma" }));
@@ -3092,7 +3107,7 @@ test "query_raw: rejects write statement" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE raw_ro (id INTEGER);", .{}));
+    s.script_execute("CREATE TABLE raw_ro (id INTEGER);");
 
     const mark = marks.check("query_raw: statement is not read-only");
     var out_buf: [4096]u8 = undefined;
@@ -3105,7 +3120,7 @@ test "execute_raw: rejects read statement" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE raw_wo (id INTEGER);", .{}));
+    s.script_execute("CREATE TABLE raw_wo (id INTEGER);");
 
     const mark = marks.check("execute_raw: statement is read-only");
     const result = s.execute_raw("SELECT id FROM raw_wo;", &[_]u8{}, 0);
@@ -3117,10 +3132,9 @@ test "execute_raw: insert and verify" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute(
+    s.script_execute(
         "CREATE TABLE raw_w (id INTEGER, name TEXT);",
-        .{},
-    ));
+    );
 
     // Binary params: 2 params
     // Param 1: integer(0x01), value 7
@@ -3151,7 +3165,7 @@ test "query_raw: cache distinguishes different SQL at same buffer address" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE t1 (id TEXT, name TEXT);", .{}));
+    s.script_execute("CREATE TABLE t1 (id TEXT, name TEXT);");
     try std.testing.expect(s.execute("INSERT INTO t1 VALUES ('a', 'Alice');", .{}));
 
     // Two different SQL strings that we'll write to the SAME buffer.
@@ -3214,7 +3228,7 @@ test "WriteView recording captures SQL and params" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE rec_t (id INTEGER, name TEXT);", .{}));
+    s.script_execute("CREATE TABLE rec_t (id INTEGER, name TEXT);");
 
     const record_buf = try std.testing.allocator.alloc(u8, SqliteStorage.WriteView.writes_size_max);
     defer std.testing.allocator.free(record_buf);
@@ -3275,7 +3289,7 @@ test "WriteView recording multiple writes" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE rec2_t (id INTEGER);", .{}));
+    s.script_execute("CREATE TABLE rec2_t (id INTEGER);");
 
     const record_buf = try std.testing.allocator.alloc(u8, SqliteStorage.WriteView.writes_size_max);
     defer std.testing.allocator.free(record_buf);
@@ -3296,7 +3310,7 @@ test "WriteView without recording works normally" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE norec_t (id INTEGER);", .{}));
+    s.script_execute("CREATE TABLE norec_t (id INTEGER);");
 
     var wv = SqliteStorage.WriteView.init(&s);
 
@@ -3321,7 +3335,7 @@ test "WriteView: limits hold without recording; the first refusal stops every la
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE lim_t (id INTEGER, name TEXT);", .{}));
+    s.script_execute("CREATE TABLE lim_t (id INTEGER, name TEXT);");
     const Count = struct { n: i64 };
     const count_sql = "SELECT count(*) AS n FROM lim_t;";
     const WriteView = SqliteStorage.WriteView;
@@ -3389,7 +3403,7 @@ test "query_raw: mode all returns every row, bounded by the buffer" {
     var s = try SqliteStorage.init(":memory:");
     defer s.deinit();
 
-    try std.testing.expect(s.execute("CREATE TABLE raw_many (id INTEGER);", .{}));
+    s.script_execute("CREATE TABLE raw_many (id INTEGER);");
     for (0..50) |_| {
         try std.testing.expect(s.execute("INSERT INTO raw_many VALUES (1);", .{}));
     }
@@ -3487,7 +3501,6 @@ test "schema: a project with none gets an empty database" {
     try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM sqlite_master"));
     try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM sqlite_master " ++
         "WHERE name = 'tiger_web_revoked'"));
-    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "PRAGMA user_version"));
 }
 
 test "lookaside: the framework's statements kept for the connection's life take none of it" {
@@ -3554,55 +3567,58 @@ test "revoked: a cutoff only grows, older ones are pruned, the newest loaded wit
     try std.testing.expectEqual(@as(i64, 0), all.floor_ms);
 }
 
-test "schema: created when fresh, migrated when behind, left alone when current" {
-    // A directory of its own: storage tests run in several test
-    // binaries at once.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+test "ready: foreign keys are checked, whatever a handler asks" {
+    // Never on before migrations were numbered: a REFERENCES refused
+    // nothing.
+    var s = try SqliteStorageType(migrations.test_schema(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);" ++
+            "CREATE TABLE children (parent INTEGER NOT NULL REFERENCES parents (id));",
+    )).init(":memory:");
+    defer s.deinit();
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = try tmp.dir.realpath(".", &path_buf);
-    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&file_buf, "{s}/schema.db", .{dir_path});
-
-    const V1 = SqliteStorageType(.{
-        .sql = "CREATE TABLE things (id INTEGER);",
-        .version = 1,
-        .migration = null,
-    });
-    const V2 = SqliteStorageType(.{
-        .sql = "CREATE TABLE things (id INTEGER, name TEXT);",
-        .version = 2,
-        .migration = "ALTER TABLE things ADD COLUMN name TEXT;",
-    });
-    const columns = "SELECT count(*) FROM pragma_table_info('things')";
-
-    {
-        var s = try V1.init(path);
-        defer s.deinit();
-
-        try std.testing.expectEqual(@as(i64, 1), test_count(&s, "PRAGMA user_version"));
-        try std.testing.expectEqual(@as(i64, 1), test_count(&s, columns));
-        try std.testing.expect(s.execute("INSERT INTO things VALUES (7);", .{}));
+    const off = [_][]const u8{
+        "PRAGMA foreign_keys = OFF;",
+        "PRAGMA defer_foreign_keys = ON;",
+        "PRAGMA ignore_check_constraints = ON;",
+    };
+    for (off) |sql| {
+        const mark = marks.check("prepare_raw: refused");
+        try std.testing.expect(!s.execute_raw(sql, &.{}, 0));
+        try mark.expect_hit();
     }
-    {
-        // Behind: the migration runs, the row stays.
-        var s = try V2.init(path);
-        defer s.deinit();
+    try std.testing.expect(!s.execute_raw("INSERT INTO children VALUES (7);", &.{}, 0));
+    try std.testing.expectEqualStrings(
+        "FOREIGN KEY constraint failed",
+        s.raw_error_buf[0..s.raw_error_len],
+    );
+    try std.testing.expect(s.execute_raw("INSERT INTO parents VALUES (7);", &.{}, 0));
+    try std.testing.expect(s.execute_raw("INSERT INTO children VALUES (7);", &.{}, 0));
+    try std.testing.expect(!s.execute_raw("DELETE FROM parents;", &.{}, 0));
+}
 
-        try std.testing.expectEqual(@as(i64, 2), test_count(&s, "PRAGMA user_version"));
-        try std.testing.expectEqual(@as(i64, 2), test_count(&s, columns));
-        try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM things"));
-    }
-    {
-        // Current: neither the schema nor the migration runs again
-        // (either would fail: the table and the column exist).
-        var s = try V2.init(path);
-        defer s.deinit();
+test "authorizer: a handler's SQL makes, changes and drops no table" {
+    var s = try test_storage(
+        "CREATE TABLE things (id INTEGER); CREATE INDEX by_id ON things (id);",
+    );
+    defer s.deinit();
 
-        try std.testing.expectEqual(@as(i64, 2), test_count(&s, columns));
-        try std.testing.expectEqual(@as(i64, 1), test_count(&s, "SELECT count(*) FROM things"));
+    const ddl = [_][]const u8{
+        "CREATE TABLE more (id INTEGER);",
+        "CREATE TEMP TABLE more (id INTEGER);",
+        "CREATE INDEX again ON things (id);",
+        "CREATE VIEW seen AS SELECT id FROM things;",
+        "CREATE TRIGGER told AFTER INSERT ON things BEGIN SELECT 1; END;",
+        "ALTER TABLE things ADD COLUMN name TEXT;",
+        "ALTER TABLE things RENAME TO others;",
+        "DROP INDEX by_id;",
+        "DROP TABLE things;",
+    };
+    for (ddl) |sql| {
+        const mark = marks.check("prepare_raw: refused");
+        try std.testing.expect(!s.execute_raw(sql, &.{}, 0));
+        try mark.expect_hit();
     }
+    try std.testing.expect(s.execute_raw("INSERT INTO things VALUES (1);", &.{}, 0));
 }
 
 test "log identity: a database has none until it is given one, and keeps it" {
@@ -3756,9 +3772,9 @@ test "authorizer: a project's SQL cannot reach the framework's table, nor its fi
     try std.testing.expectEqual(identity, try test_identity(&s));
 
     // Its own tables, of any other name, are the project's to use.
-    try std.testing.expect(s.execute_raw("CREATE TABLE things (id INTEGER);", &.{}, 0));
+    s.script_execute("CREATE TABLE things (id INTEGER);");
     try std.testing.expect(s.execute_raw("INSERT INTO things VALUES (1);", &.{}, 0));
-    try std.testing.expect(s.execute_raw("CREATE TABLE my_tiger_web_log (id INTEGER);", &.{}, 0));
+    s.script_execute("CREATE TABLE my_tiger_web_log (id INTEGER);");
     const rows = s.query_raw("SELECT id FROM things;", &.{}, 0, .query_all, &out_buf);
     try std.testing.expect(rows != null);
 
@@ -4008,7 +4024,6 @@ test "tables: a trigger's writes are its statement's" {
 
 test "tables: ON DELETE CASCADE writes the child table" {
     var s = try test_storage(
-        \\PRAGMA foreign_keys = ON;
         \\CREATE TABLE parent (id INTEGER PRIMARY KEY);
         \\CREATE TABLE child (id INTEGER, parent INTEGER
         \\    REFERENCES parent (id) ON DELETE CASCADE);
@@ -4050,8 +4065,9 @@ test "tables: a statement SQLite prepares again after a schema change is capture
     try std.testing.expectEqual(a | view, test_tables(&s, sql).reads);
 
     // The server's own statements change the view.
-    try std.testing.expect(s.execute_raw("DROP VIEW v;", &.{}, 0));
-    try std.testing.expect(s.execute_raw("CREATE VIEW v AS SELECT y AS z FROM b;", &.{}, 0));
+    s.script_execute("DROP VIEW v;");
+    s.script_execute("CREATE VIEW v AS SELECT y AS z FROM b;");
+    s.changes_check();
 
     // Both cached statements run again: SQLite prepares each anew in
     // its step, and what it reads then is joined to its sets. The
@@ -4347,7 +4363,6 @@ test "commits: data_version sees another connection's commit after a query of on
 // action changes and the rows REPLACE deletes are not counted.
 test "execute_raw: the rows SQLite counts, for each form of write" {
     var s = try test_storage(
-        \\PRAGMA foreign_keys = ON;
         \\CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INTEGER);
         \\CREATE TABLE audit (id INTEGER);
         \\CREATE TABLE child (id INTEGER, item INTEGER
@@ -4403,12 +4418,10 @@ test "execute_raw: the rows SQLite counts, for each form of write" {
     // A conflict clause in the schema changes what a plain INSERT does:
     // ignored, 0 rows; replaced, 1 row counted and the row it replaced
     // deleted without a word.
-    try std.testing.expect(s.execute_raw(
+    s.script_execute(
         "CREATE TABLE tags (name TEXT UNIQUE ON CONFLICT IGNORE, " ++
             "code TEXT UNIQUE ON CONFLICT REPLACE);",
-        &.{},
-        0,
-    ));
+    );
     try std.testing.expect(s.execute_raw("INSERT INTO tags VALUES ('a', '1');", &.{}, 0));
     try std.testing.expect(s.execute_raw("INSERT INTO tags VALUES ('a', '2');", &.{}, 0));
     try std.testing.expectEqual(@as(i64, 0), c.sqlite3_changes64(s.db));

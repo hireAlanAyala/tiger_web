@@ -44,8 +44,6 @@ Kept as "operation", because a tool or the user's own code parses it:
   (`framework/project.zig`): they speak of its fields.
 - The SDK's internal names (`OperationKind`, `OperationValues`,
   `OperationCall`, parameters and locals), which are not exported.
-- A migration already applied (`examples/ecommerce-ts/migrations/`):
-  its comments are history.
 - `docs/internal/`, `docs/plans/` and `HANDOFF.md`: history.
 - `docs/guide/sidecar-protocol.md`, for adapter authors: the wire's
   words, with one note at its top that an operation is an action.

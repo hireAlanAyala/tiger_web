@@ -35,9 +35,9 @@ CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '
   to build: it was only made visible (below, "What was built").
 - **Costs:** only rules about one row, or uniqueness, can be said.
   SQLite cannot add a constraint to a table it holds: a change is a
-  table rebuilt (`examples/ecommerce-ts/migrations/`). Foreign keys are
-  not enforced by this server: SQLite checks them only on a connection
-  that turns them on, and the server's connection does not.
+  table rebuilt (`examples/ecommerce-ts/migrations/`). Foreign keys
+  were not enforced when this was written; they are since 2026-12-25
+  (`decision-database.md`).
 
 ### 2. Assertions in a handler on its prefetched rows
 

@@ -35,10 +35,10 @@ EXPOSE 3000
 # ten seconds before doing the same.
 STOPSIGNAL SIGKILL
 
-# Create the tables if this is a new database (schema.sql is written to
-# be applied again, as `tiger-web dev` does on every start), then
-# become the server. The server runs the command after `--` as its
-# sidecar, restarts it if it dies, and tells it where to attach
-# through SHM and SOCK. The command must become node itself (`exec`,
-# no npx): the server pairs only the process it started.
-CMD ["sh", "-c", "./tigerweb/bin/tiger-web schema --db=/data/app.db apply schema.sql && exec ./tigerweb/bin/tiger-web start --port=3000 --db=/data/app.db -- sh -c 'exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts \"$SHM\" \"$SOCK\"'"]
+# The server makes the tables of a new database and applies the
+# migrations an older one lacks, then serves; both are compiled into it.
+# It runs the command after `--` as its sidecar, restarts it if it dies,
+# and tells it where to attach through SHM and SOCK. The command must
+# become node itself (`exec`, no npx): the server pairs only the process
+# it started.
+CMD ["./tigerweb/bin/tiger-web", "start", "--port=3000", "--db=/data/app.db", "--", "sh", "-c", "exec node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-sidecar.ts \"$SHM\" \"$SOCK\""]

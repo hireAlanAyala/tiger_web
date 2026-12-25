@@ -147,10 +147,6 @@ const route_valid_only = fuzz_answers.route_valid_only;
 const script_shape = fuzz_answers.script_shape;
 const scripts_check = fuzz_answers.scripts_check;
 
-/// The example's tables: a project without Zig code gives the server no
-/// schema, so the database is made from the example's file.
-const project_schema: [:0]const u8 = @embedFile("project_schema");
-
 pub const test_key: *const [auth.key_length]u8 = "tiger-web-fuzz-key-0123456789ab!";
 
 /// Comptime: the checksum walks the operations' names.
@@ -1726,7 +1722,6 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     const wal_path = try std.fmt.bufPrintZ(&env.wal_path_buf, "{s}/app.db.wal", .{dir});
 
     env.storage = try Storage.init(":memory:");
-    env.storage.script_execute(project_schema);
     const taken = "INSERT INTO login_codes (email, code, expires_at) VALUES ('taken', 'x', 1);";
     assert(env.storage.execute(taken, .{}));
 

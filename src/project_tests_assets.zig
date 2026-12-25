@@ -175,7 +175,6 @@ test "scaffolded project: its assets/ files are served at the addresses of their
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
     // The developer's files are as written; the copy that runs holds
     // the address, and there is no engine's file.
@@ -249,7 +248,7 @@ test "scaffolded project: its assets/ files are served at the addresses of their
         try std.testing.expect(start.term.Exited != 124);
         for ([_][]const u8{
             "/assets/css/site.",
-            "the file compiled into this server is not the one the build made that address from",
+            "the file compiled into this server is not the one the build read",
         }) |text| {
             if (std.mem.indexOf(u8, start.stderr, text) != null) continue;
             std.debug.print("not found: {s}\nin: {s}\n", .{ text, start.stderr });
