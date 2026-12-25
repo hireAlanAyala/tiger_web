@@ -9,6 +9,7 @@
 //
 // Run: npx tsx packages/ts/test/items_test.ts
 
+import { readFileSync } from "node:fs";
 import { pageMake, pageSeal, value, type Page, type RenderItem } from "../src/items.ts";
 import { handleAnswerEncode } from "../src/answer.ts";
 import {
@@ -228,5 +229,18 @@ check(one((page) => page.html("a".repeat(page_max), { after: "#" + "s".repeat(20
 throws(() => handleAnswerEncode(large, largeView, 0, "op", "ok", { kind: "none" }, false, [], [],
   [{ kind: "html", text: "a".repeat(page_max - 1) }, { kind: "append", text: "#x\nbb" }]),
   `the page is ${page_max + 1} bytes`, "a placement's markup over page_max, at the encoder too");
+
+// json_vectors.json (src/framework/wire_vectors.zig): a string as an SDK
+// writes it in an item, `JSON.stringify`'s escapes and then `<`, U+2028,
+// U+2029 and DEL (the Zig test reads each back, and puts it in a
+// signals item the server's reader takes).
+{
+  const vectors = JSON.parse(readFileSync(
+    new URL("../../vectors/json_vectors.json", import.meta.url), "utf-8"));
+  for (const row of vectors.canonical) {
+    check(value(row.string) === row.written, `json vector: ${row.name}`, value(row.string));
+  }
+  check(vectors.canonical.length >= 6, "json vectors: the canonical strings");
+}
 
 console.log(`items_test: ${passed} assertions passed`);

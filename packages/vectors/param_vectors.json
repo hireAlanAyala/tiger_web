@@ -1,0 +1,51 @@
+{
+  "description": "How a value becomes a statement's parameter, in bytes (a tag, then its bytes; protocol.TypeTag). values: each kind of value. sources: what the server binds for a one-trip prefetch, by where it takes it from, for the request below, and the value the handler's prefetch gives for it: an SDK's parameters must be these bytes. lists: a list is one parameter, its JSON text, read by SQLite's json_each; each element's type and value as SQLite reads them. Written by src/framework/prefetch_params.zig.",
+  "values": [
+    {"name": "null", "value": null, "hex": "05"},
+    {"name": "an integer, 8 bytes little-endian", "value": {"integer": "258"}, "hex": "010201000000000000"},
+    {"name": "a negative integer", "value": {"integer": "-1"}, "hex": "01ffffffffffffffff"},
+    {"name": "the least integer", "value": {"integer": "-9223372036854775808"}, "hex": "010000000000000080"},
+    {"name": "the greatest integer", "value": {"integer": "9223372036854775807"}, "hex": "01ffffffffffffff7f"},
+    {"name": "an integer past 2^53", "value": {"integer": "9007199254740993"}, "hex": "010100000000002000"},
+    {"name": "a float, its 8 bytes little-endian", "value": {"float_bits": "4004000000000000"}, "hex": "020000000000000440"},
+    {"name": "a float of no fraction is still a float", "value": {"float_bits": "3ff0000000000000"}, "hex": "02000000000000f03f"},
+    {"name": "negative zero", "value": {"float_bits": "8000000000000000"}, "hex": "020000000000000080"},
+    {"name": "the greatest float", "value": {"float_bits": "7fefffffffffffff"}, "hex": "02ffffffffffffef7f"},
+    {"name": "text, its length u16 BE then its bytes", "value": {"text": "abc"}, "hex": "030003616263"},
+    {"name": "empty text", "value": {"text": ""}, "hex": "030000"},
+    {"name": "text counted in bytes", "value": {"text": "é€😀"}, "hex": "030009c3a9e282acf09f9880"},
+    {"name": "an id is text: 32 lowercase hex digits", "value": {"text": "0102030405060708090a0b0c0d0e0f10"}, "hex": "0300203031303230333034303530363037303830393061306230633064306530663130"},
+    {"name": "a blob", "value": {"blob": "00ff09"}, "hex": "04000300ff09"},
+    {"name": "an empty blob", "value": {"blob": ""}, "hex": "040000"},
+    {"name": "true is the integer 1", "value": {"boolean": true}, "hex": "010100000000000000"},
+    {"name": "false is the integer 0", "value": {"boolean": false}, "hex": "010000000000000000"}
+  ],
+  "request": {"id": "0102030405060708090a0b0c0d0e0f10", "path": "/products/blue%20mugs", "path_params": {"slug": "blue mugs"}, "query": "q=a+b&page=", "body": "{\"name\":\"Mug \\\"Big\\\"\",\"empty\":\"\",\"items\":[{\"pid\":\"a1\"},{\"pid\":\"b2\"}]}", "now_ms": "1765000000123", "visitor": "000000000000000000000000000000ab", "user": "0000000000000000000000000000beef"},
+  "sources": [
+    {"name": "the request's id: 32 lowercase hex digits", "source": "id", "field": "", "absent": "null_value", "value": {"text": "0102030405060708090a0b0c0d0e0f10"}, "hex": "0300203031303230333034303530363037303830393061306230633064306530663130"},
+    {"name": "the id of zero", "source": "zero_id", "field": "", "absent": "null_value", "value": {"text": "00000000000000000000000000000000"}, "hex": "0300203030303030303030303030303030303030303030303030303030303030303030"},
+    {"name": "a path parameter", "source": "path_param", "field": "slug", "absent": "null_value", "value": {"text": "blue mugs"}, "hex": "030009626c7565206d756773"},
+    {"name": "a path parameter the pattern lacks: NULL", "source": "path_param", "field": "missing", "absent": "null_value", "value": null, "hex": "05"},
+    {"name": "a body field, decoded", "source": "body_field", "field": "name", "absent": "null_value", "value": {"text": "Mug \"Big\""}, "hex": "0300094d7567202242696722"},
+    {"name": "a body field absent: NULL", "source": "body_field", "field": "nope", "absent": "null_value", "value": null, "hex": "05"},
+    {"name": "a body field absent, `|| \"\"`", "source": "body_field", "field": "nope", "absent": "empty", "value": {"text": ""}, "hex": "030000"},
+    {"name": "a body field empty, an id's `|| zeros`", "source": "body_field", "field": "empty", "absent": "zeros", "value": {"text": "00000000000000000000000000000000"}, "hex": "0300203030303030303030303030303030303030303030303030303030303030303030"},
+    {"name": "a query parameter, decoded", "source": "query_param", "field": "q", "absent": "null_value", "value": {"text": "a b"}, "hex": "030003612062"},
+    {"name": "a query parameter absent, `?? \"none\"`", "source": "query_param", "field": "nope", "absent": "fallback", "value": {"text": "none"}, "hex": "0300046e6f6e65"},
+    {"name": "a query parameter empty, `|| \"1\"`", "source": "query_param", "field": "page", "absent": "fallback_or_empty", "value": {"text": "1"}, "hex": "03000131"},
+    {"name": "an integer literal", "source": "literal_int", "field": "", "absent": "null_value", "value": {"integer": "-7"}, "hex": "01f9ffffffffffffff"},
+    {"name": "ctx.now: an integer of milliseconds", "source": "now", "field": "", "absent": "null_value", "value": {"integer": "1765000000123"}, "hex": "017bb232f29a010000"},
+    {"name": "ctx.visitor: an id", "source": "visitor", "field": "", "absent": "null_value", "value": {"text": "000000000000000000000000000000ab"}, "hex": "0300203030303030303030303030303030303030303030303030303030303030306162"},
+    {"name": "ctx.user: an id", "source": "user", "field": "", "absent": "null_value", "value": {"text": "0000000000000000000000000000beef"}, "hex": "0300203030303030303030303030303030303030303030303030303030303062656566"},
+    {"name": "a list from a body field's objects: JSON text", "source": "body_json_array", "field": "items", "absent": "null_value", "value": {"text": "[\"a1\",\"b2\"]"}, "hex": "03000b5b226131222c226232225d"}
+  ],
+  "lists": [
+    {"name": "ids, as text", "json": "[\"0102030405060708090a0b0c0d0e0f10\",\"00000000000000000000000000000002\"]", "hex": "0300475b223031303230333034303530363037303830393061306230633064306530663130222c223030303030303030303030303030303030303030303030303030303030303032225d", "json_each": [{"type": "text", "sql": "'0102030405060708090a0b0c0d0e0f10'"}, {"type": "text", "sql": "'00000000000000000000000000000002'"}]},
+    {"name": "integers", "json": "[1,-2,9007199254740993]", "hex": "0300175b312c2d322c393030373139393235343734303939335d", "json_each": [{"type": "integer", "sql": "1"}, {"type": "integer", "sql": "-2"}, {"type": "integer", "sql": "9007199254740993"}]},
+    {"name": "floats, and an integer written with an exponent", "json": "[2.5,-0.0,1e3,1.0]", "hex": "0300125b322e352c2d302e302c3165332c312e305d", "json_each": [{"type": "real", "sql": "2.5"}, {"type": "real", "sql": "0.0"}, {"type": "real", "sql": "1000.0"}, {"type": "real", "sql": "1.0"}]},
+    {"name": "true, false and null", "json": "[true,false,null]", "hex": "0300115b747275652c66616c73652c6e756c6c5d", "json_each": [{"type": "true", "sql": "1"}, {"type": "false", "sql": "0"}, {"type": "null", "sql": "NULL"}]},
+    {"name": "text with escapes", "json": "[\"a\\\"b\",\"\\u00e9\",\"\\ud83d\\ude00\",\"\"]", "hex": "0300235b22615c2262222c225c7530306539222c225c75643833645c7564653030222c22225d", "json_each": [{"type": "text", "sql": "'a\"b'"}, {"type": "text", "sql": "'é'"}, {"type": "text", "sql": "'😀'"}, {"type": "text", "sql": "''"}]},
+    {"name": "arrays and objects are their JSON text", "json": "[[1,2],{\"a\":1}]", "hex": "03000f5b5b312c325d2c7b2261223a317d5d", "json_each": [{"type": "array", "sql": "'[1,2]'"}, {"type": "object", "sql": "'{\"a\":1}'"}]},
+    {"name": "empty", "json": "[]", "hex": "0300025b5d", "json_each": []}
+  ]
+}
