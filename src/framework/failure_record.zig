@@ -242,6 +242,16 @@ pub const Cause = enum(u8) {
     /// its document is the page whole, and only a call's answer or a
     /// stream's event places or removes. None of its writes applied.
     items_unplaceable = 23,
+    /// A prefetch's query for one row (`db.query`) found a second: the
+    /// text names the query by its key, and its SQL. The handle was not
+    /// called.
+    query_several_rows = 24,
+    /// A handle returned a status the build did not read in it: refused,
+    /// none of it applied.
+    status_unknown = 25,
+    /// A handle a GET runs answered with writes, dispatches or a session
+    /// change: refused, none of it applied.
+    get_writes = 26,
 };
 
 /// Every cause's kind, in one place.
@@ -249,6 +259,9 @@ pub fn kind_of(cause: Cause) Kind {
     return switch (cause) {
         .sidecar_failed,
         .query_failed,
+        .query_several_rows,
+        .status_unknown,
+        .get_writes,
         .write_failed,
         .worker_failed,
         .refusal_unkept,

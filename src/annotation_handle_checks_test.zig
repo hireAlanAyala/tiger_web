@@ -33,11 +33,18 @@ const TestHandle = struct {
     statuses: StatusSet,
 
     fn init(content: []const u8) !TestHandle {
-        return init_checked(content, false);
+        return init_checked(content, .{});
     }
 
-    /// With `rows_checked`, each write's rows are checked too.
-    fn init_checked(content: []const u8, rows_checked: bool) !TestHandle {
+    /// The checks beside the statuses' and the refusals'.
+    const Checks = struct {
+        /// Each write's rows.
+        rows: bool = false,
+        /// That it ends by returning.
+        returns: bool = false,
+    };
+
+    fn init_checked(content: []const u8, checks: Checks) !TestHandle {
         var handle: TestHandle = .{
             .annotations = std.ArrayList(Annotation).init(std.testing.allocator),
             .diagnostics = .{},
@@ -65,8 +72,17 @@ const TestHandle = struct {
             );
             defer code.deinit();
 
+            if (checks.returns) {
+                try handle_checks.return_missing_check(
+                    &handle.diagnostics,
+                    std.testing.allocator,
+                    ann,
+                    content,
+                    &code,
+                );
+            }
             handle_checks.refusal_after_write_check(&handle.diagnostics, ann, content, &code);
-            if (rows_checked) {
+            if (checks.rows) {
                 handle_checks.write_rows_check(&handle.diagnostics, ann, content, &code, "//");
             }
             handle.statuses = handle_checks.handle_statuses(
@@ -376,10 +392,99 @@ test "refusal after a write: keep: true keeps the writes, and is refused where i
     ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 20 }});
 }
 
+/// The handle whose body is `body` ends by returning, or, with a
+/// `line`, is refused at the `}` there (its own, on the last line).
+fn test_ends(comptime body: []const u8, line_refused: ?u32) !void {
+    var handle = try TestHandle.init_checked(test_wrap(body), .{ .returns = true });
+    defer handle.deinit();
+
+    const expected: []const Expected = if (line_refused) |line| &.{.{
+        .kind = .handle_return_missing,
+        .path = test_path,
+        .line = line,
+        .column = 1,
+        .operation = "t",
+    }} else &.{};
+    try expect_errors(&handle.files, &handle.diagnostics, expected);
+}
+
+test "return missing: a handle that returns or throws at its end, or in every branch" {
+    const ends = [_][]const u8{
+        "  return \"ok\";\n",
+        "  throw new Error(\"no\");\n",
+        "  { return \"ok\"; }\n",
+        // Without `;`, and over lines.
+        "  const id = ctx.id\n  return ctx.data.full\n    ? \"sold_out\"\n    : \"ok\"\n",
+        // An `else`, in braces, without, and in a chain.
+        "  if (ctx.id) { return \"a\"; } else { return \"ok\"; }\n",
+        "  if (ctx.id) return \"a\"; else return \"ok\";\n",
+        "  if (ctx.id) return \"a\"; else if (ctx.now) return \"b\"; else return \"ok\";\n",
+        "  if (ctx.id) if (ctx.now) return \"a\"; else return \"b\"; else return \"ok\";\n",
+        // A `switch` with its `default`: a case falls into the next.
+        "  switch (ctx.id) { case 1: case 2: return \"a\"; default: return \"ok\"; }\n",
+        "  switch (ctx.id) { default: return \"ok\"; case 1: { return \"a\"; } }\n",
+        "  switch (ctx.id) { case 1: ctx.now; default: throw 1; }\n",
+        // A `try`: with its `catch`, or by its `finally` alone.
+        "  try { return \"ok\"; } catch (e) { return \"a\"; }\n",
+        "  try { return \"ok\"; } catch { throw 1; } finally { ctx.now; }\n",
+        "  try { ctx.now; } finally { return \"ok\"; }\n",
+        "  try { return \"ok\"; } finally { ctx.now; }\n",
+        // After a loop.
+        "  for (const a of ctx.data) { if (a) return \"a\"; }\n  return \"ok\";\n",
+        "  do { ctx.now; } while (ctx.id);\n  return \"ok\";\n",
+        // A word inside a string, a comment, a member or a key is none.
+        "  const o = { default: 1, if: 2 };\n  o.return; // else\n  return \"ok\";\n",
+    };
+    inline for (ends) |body| {
+        try test_ends(body, null);
+    }
+    // An arrow whose body is an expression returns it.
+    var arrow = try TestHandle.init_checked(
+        "// [handle] .t\nexport const handle = () => \"ok\";\n",
+        .{ .returns = true },
+    );
+    defer arrow.deinit();
+
+    try expect_errors(&arrow.files, &arrow.diagnostics, &.{});
+}
+
+test "return missing: a handle with a path to its end is refused at its last brace" {
+    const falls = [_][]const u8{
+        "",
+        "  ctx.now;\n",
+        "  if (ctx.id) return \"ok\";\n",
+        "  if (ctx.id) { return \"ok\"; } else { ctx.now; }\n",
+        "  if (ctx.id) { return \"ok\"; } else if (ctx.now) { return \"a\"; }\n",
+        // The `else` is the inner `if`'s.
+        "  if (ctx.id) if (ctx.now) return \"a\"; else return \"ok\";\n",
+        // No `default`; a `break`, also one in a branch.
+        "  switch (ctx.id) { case 1: return \"a\"; case 2: return \"ok\"; }\n",
+        "  switch (ctx.id) { case 1: break; default: return \"ok\"; }\n",
+        "  switch (ctx.id) { case 1: if (ctx.now) break; return \"a\"; default: return \"ok\"; }\n",
+        "  switch (ctx.id) { case 1: return \"a\"; default: ctx.now; }\n",
+        "  try { return \"ok\"; } catch (e) { ctx.now; }\n",
+        "  try { ctx.now; } catch (e) { return \"ok\"; }\n",
+        // A loop never counts: it may not run.
+        "  for (const a of ctx.data) { return \"ok\"; }\n",
+        "  while (true) { return \"ok\"; }\n",
+        "  do { return \"ok\"; } while (true);\n",
+        "  for (;;) return \"ok\";\n",
+        // Out of a block by its label.
+        "  out: { if (ctx.id) break out; return \"ok\"; }\n",
+        // A return of a function written inside is not the handle's.
+        "  ctx.data.map(function (a) { return \"ok\"; });\n",
+        "  ctx.data.map((a) => { return \"ok\"; });\n",
+        "  // return \"ok\";\n",
+    };
+    inline for (falls) |body| {
+        try test_ends(body, if (body.len == 0) 3 else 4);
+    }
+}
+
 /// The handle in `content`, its writes' rows checked, is refused exactly
 /// as `expected` says.
 fn test_rows_refused(content: []const u8, expected: []const TestRefusal) !void {
-    var handle = try TestHandle.init_checked(content, true);
+    var handle = try TestHandle.init_checked(content, .{ .rows = true });
     defer handle.deinit();
 
     var wanted: [16]Expected = undefined;

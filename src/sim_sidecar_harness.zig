@@ -275,6 +275,9 @@ pub const SimSidecar = struct {
     /// query (mode `query_all`), with no parameters unless
     /// `route_query_param` is set.
     route_query_sql: ?[]const u8,
+    /// Whether that query is declared for one row (`db.query`), not for
+    /// a list.
+    route_query_one: bool,
 
     /// When set along with `route_query_sql`, the query declared has
     /// this one text parameter.
@@ -598,6 +601,7 @@ pub const SimSidecar = struct {
             .write_sql_second = null,
             .writes_mutations_only = false,
             .route_query_sql = null,
+            .route_query_one = false,
             .route_query_param = null,
             .route_query_param_cut = false,
             .route_declarations = null,
@@ -968,7 +972,8 @@ pub const SimSidecar = struct {
                 // [mode: 1][sql_len: u16 BE][sql][param_count: 1][params]
                 data_pos -= 2;
                 data_buf[data_pos] = 1; // query_count
-                data_buf[data_pos + 1] = 0x01; // mode = query_all
+                const mode: protocol.QueryMode = if (self.route_query_one) .query else .query_all;
+                data_buf[data_pos + 1] = @intFromEnum(mode);
                 std.mem.writeInt(u16, data_buf[data_pos + 2 ..][0..2], @intCast(sql.len), .big);
                 data_pos += 4;
                 stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..sql.len], sql);
@@ -983,12 +988,12 @@ pub const SimSidecar = struct {
                     stdx.copy_disjoint(.exact, u8, data_buf[data_pos..][0..param.len], param);
                     data_pos += param.len;
                     if (!self.route_query_param_cut) {
-                        data_pos += write_one_key(data_buf[data_pos..]);
+                        data_pos += write_one_key(data_buf[data_pos..], mode);
                     }
                 } else {
                     data_buf[data_pos] = 0; // param_count
                     data_pos += 1;
-                    data_pos += write_one_key(data_buf[data_pos..]);
+                    data_pos += write_one_key(data_buf[data_pos..], mode);
                 }
             }
             flag = switch (self.route_decline) {
@@ -1314,11 +1319,11 @@ pub const SimSidecar = struct {
 
     /// The keys of one query (mode `query_all`), named "k":
     /// [key_count: 1][key_len: 1]["k"][mode: 1].
-    fn write_one_key(buf: []u8) usize {
+    fn write_one_key(buf: []u8, mode: protocol.QueryMode) usize {
         buf[0] = 1; // key_count
         buf[1] = 1; // key_len
         buf[2] = 'k';
-        buf[3] = @intFromEnum(protocol.QueryMode.query_all);
+        buf[3] = @intFromEnum(mode);
         return 4;
     }
 

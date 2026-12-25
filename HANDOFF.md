@@ -163,9 +163,9 @@ machine." The order the owner set, with where each is written down:
    | Piece | Owed, in short |
    |---|---|
    | 2 Route | `null` still reroutes; two operations may share an address; silent defaults; `body` to `data` |
-   | 3 Prefetch | a required limit on lists; a second row failing `db.query`; SQL as a literal; `msg` to `ctx` |
+   | 3 Prefetch | a required limit on lists |
    | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
-   | 5 Statuses | the four rulings (literal returns, a missing return and an unknown status as errors, render checked both ways) |
+   | 5 Statuses | render checked both ways (the other three rulings are built) |
    | 6 Render | the render is rewritten (`page`); escaping is deferred past the alpha (owner, 2026-12-24) |
    | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |

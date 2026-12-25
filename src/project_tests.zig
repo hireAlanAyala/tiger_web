@@ -785,6 +785,8 @@ comptime {
     _ = @import("project_tests_client.zig");
     _ = @import("project_tests_assets.zig");
     _ = @import("project_tests_dev_refusal.zig");
+    _ = @import("project_tests_accounts.zig");
+    _ = @import("project_tests_handle_answers.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -2025,7 +2027,7 @@ test "scaffolded project: a cron runs at its interval and dispatches a worker" {
 
 /// Write `refused` at `path` in the project, build, and expect the build
 /// to fail saying `said`. The file is removed afterwards.
-fn build_refused(
+pub fn build_refused(
     shell: *Shell,
     project: []const u8,
     path: []const u8,
@@ -2662,11 +2664,13 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try std.testing.expectEqualStrings("0" ** 32, cookie_user(visitor_cookie));
 
     // A code is asked for and given; the cookie is sent back each time.
-    // Signed in: the same visitor, and the user made for it, whose id
-    // is the visitor's (`verify_login_code.ts`).
+    // Signed in: the same visitor, and the user made for the email, whose
+    // id is its own (`verify_login_code.ts`).
     const email = "buyer@example.com";
     const user_cookie = try login(&dev, shell, project, email, visitor_cookie);
-    try std.testing.expectEqualStrings(visitor, cookie_user(user_cookie));
+    const user = cookie_user(user_cookie);
+    try std.testing.expect(!std.mem.eql(u8, user, visitor));
+    try std.testing.expect(!std.mem.eql(u8, user, "0" ** 32));
 
     // A later request is the user's: its prefetch reads the account by
     // `ctx.user`, and its render sees it too.
@@ -2674,7 +2678,7 @@ test "example shop: a visitor signs in with a code, is signed in on later reques
     try signed_in.response.expect_ok();
     const expected = try shell.fmt(
         "<div data-user=\"{s}\">Signed in as {s}</div>",
-        .{ visitor, email },
+        .{ user, email },
     );
     try std.testing.expect(std.mem.indexOf(u8, signed_in.response.body, expected) != null);
     try std.testing.expectEqual(@as(?[]const u8, null), signed_in.set_cookie);
@@ -3225,12 +3229,12 @@ fn engine_build_of(dev: *const ProjectServer) ![]const u8 {
 /// each id 32 hex digits, the stamp 16 (`auth.zig`).
 const cookie_value_len = 32 + 1 + 32 + 1 + 16 + 1 + 64;
 
-fn cookie_visitor(value: []const u8) []const u8 {
+pub fn cookie_visitor(value: []const u8) []const u8 {
     assert(value.len == cookie_value_len);
     return value[0..32];
 }
 
-fn cookie_user(value: []const u8) []const u8 {
+pub fn cookie_user(value: []const u8) []const u8 {
     assert(value.len == cookie_value_len);
     return value[33..65];
 }
@@ -3238,7 +3242,7 @@ fn cookie_user(value: []const u8) []const u8 {
 /// The browser whose cookie is `visitor_cookie` signs in as `email`
 /// with a code (`request_login_code.ts`, `verify_login_code.ts`): the
 /// cookie that names it signed in.
-fn login(
+pub fn login(
     dev: *const ProjectServer,
     shell: *Shell,
     project: []const u8,
@@ -4762,7 +4766,7 @@ pub const ProjectServer = struct {
 
     /// A request that sends `cookie` as its `__Host-tiger_id`, and the
     /// `__Host-tiger_id` its response sets, if any.
-    fn request_with_cookie(
+    pub fn request_with_cookie(
         dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,

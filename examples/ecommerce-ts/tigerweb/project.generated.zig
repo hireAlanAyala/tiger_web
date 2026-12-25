@@ -740,6 +740,51 @@ pub const prefetch_keys = [40][]const []const u8{
 /// the sidecar. The framework derives dispatch from this table.
 pub const handlers = struct {};
 
+/// The statuses each operation's handle may return: those the build
+/// read in it, and `ok`. Indexed by operation value.
+pub const operation_statuses = [40][]const Status{
+    &.{}, // .root
+    &.{ .version_conflict, .ok }, // .create_product
+    &.{ .not_found, .ok }, // .get_product
+    &.{.ok}, // .list_products
+    &.{ .not_found, .version_conflict, .ok }, // .update_product
+    &.{ .not_found, .ok }, // .delete_product
+    &.{ .not_found, .ok }, // .get_product_inventory
+    &.{ .version_conflict, .ok }, // .create_collection
+    &.{ .not_found, .ok }, // .get_collection
+    &.{.ok}, // .list_collections
+    &.{ .not_found, .ok }, // .delete_collection
+    &.{ .not_found, .ok }, // .add_collection_member
+    &.{ .not_found, .ok }, // .remove_collection_member
+    &.{ .not_found, .insufficient_inventory, .ok }, // .transfer_inventory
+    &.{ .too_many_products, .not_found, .insufficient_inventory, .ok }, // .create_order
+    &.{ .not_found, .ok }, // .get_order
+    &.{.ok}, // .list_orders
+    &.{ .not_found, .order_not_pending, .ok }, // .complete_order
+    &.{ .not_found, .order_not_pending, .ok }, // .cancel_order
+    &.{}, // .search_products
+    &.{.ok}, // .page_load_dashboard
+    &.{.ok}, // .request_login_code
+    &.{ .invalid_code, .code_expired, .ok }, // .verify_login_code
+    &.{.ok}, // .logout
+    &.{.ok}, // .page_load_login
+    &.{}, // .charge_payment
+    &.{}, // .process_image
+    &.{}, // .send_order_email
+    &.{}, // .list_items
+    &.{}, // .create_item
+    &.{.ok}, // .purge_login_codes
+    &.{ .not_signed_in, .ok }, // .logout_everywhere
+    &.{ .not_found, .ignored, .ok }, // .image_failed
+    &.{ .not_found, .ignored, .ok }, // .image_processed
+    &.{ .not_found, .ignored, .ok }, // .order_email_failed
+    &.{ .not_found, .ignored, .ok }, // .order_email_sent
+    &.{ .not_found, .ignored, .ok }, // .payment_charged
+    &.{ .not_found, .ignored, .ok }, // .payment_declined
+    &.{ .not_found, .ignored, .ok }, // .payment_failed
+    &.{ .not_found, .not_retryable, .ok }, // .retry_payment
+};
+
 /// The browser engine's build: the first 16 bytes of the SHA-256 of
 /// the engine's file (`kissly.generated.js`, beside this file), which
 /// is served at `/kissly-<build>.js`. Every answer to the engine is
@@ -809,4 +854,4 @@ pub fn files(comptime File: type) []const File {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0xd8347e5c4678074fc8dc1746c2ea722c;
+pub const build_digest: u128 = 0x7ddb0c7fca86686206a18322370c1392;

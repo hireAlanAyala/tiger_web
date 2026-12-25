@@ -14,6 +14,7 @@ const fw_worker = @import("worker.zig");
 const cron = @import("cron.zig");
 const revocations = @import("revocations.zig");
 const ServerStreamsType = @import("server_streams.zig").ServerStreamsType;
+const ServerPrefetchType = @import("server_prefetch.zig").ServerPrefetchType;
 const ServerWorkersType = @import("server_workers.zig").ServerWorkersType;
 const ServerFailuresType = @import("server_failures.zig").ServerFailuresType;
 const ServerStreamRendersType = @import("server_stream_renders.zig").ServerStreamRendersType;
@@ -274,6 +275,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         const Server = @This();
         /// Its workers and crons (`server_workers.zig`).
         const Workers = ServerWorkersType(App, Server);
+        pub const Prefetch = ServerPrefetchType(App, Server);
         /// Its failures' references, lines and records (`server_failures.zig`).
         pub const Failures = ServerFailuresType(App, Server);
         /// Its live pages' renders (`server_stream_renders.zig`).
@@ -1168,9 +1170,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // SHM dispatch — 1-RT/2-RT pipelined protocol (slot-based)
         // =============================================================
 
-        const project_shapes = @import("project.zig");
-        const prefetch_params = @import("prefetch_params.zig");
-
         /// Acquire a free pipeline slot, parse HTTP, attempt 1-RT
         /// dispatch (native route + prefetch SQL + combined CALL).
         /// On 1-RT success: slot.stage = .handle_pending, awaiting RESULT.
@@ -1278,10 +1277,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     slot.reset();
                     server.suspend_connection(conn);
                 },
+                // Answered, and the slot reset (`one_trip_failed`).
+                .failed => {},
             }
         }
 
-        const SidecarSend = enum { sent, mutation_turn_taken, not_sent };
+        const SidecarSend = enum { sent, mutation_turn_taken, not_sent, failed };
         /// A request the parser read whole.
         /// Send the first CALL of the request on `slot`, a request's
         /// or a stream's re-render: one trip when the server can run
@@ -1304,6 +1305,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             )) {
                 .sent => return .sent,
                 .mutation_turn_taken => return .mutation_turn_taken,
+                .failed => return .failed,
                 .two_trips => {},
             }
             // 2-RT fallback: send route_prefetch CALL to sidecar.
@@ -1347,7 +1349,31 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// long, a query that failed on predicted parameters): the
             /// caller falls back to 2-RT.
             two_trips,
+            /// A query for one row found a second. The request failed:
+            /// it was answered, and the slot is idle.
+            failed,
         };
+
+        /// A one-trip prefetch's query for one row found a second: the
+        /// request, or the stream's re-render, fails here and is not
+        /// tried over two trips, which would run the same query again.
+        /// No CALL went out and nothing was held that another waits for.
+        fn one_trip_failed(
+            server: *Server,
+            slot: *PipelineSlot,
+            operation: App.Operation,
+            failure: *const Prefetch.Failure,
+        ) void {
+            assert(slot.stage == .idle);
+            assert(slot.kind == .request or slot.kind == .stream);
+            assert(failure.cause == .query_several_rows);
+            slot.stage = .prefetch;
+            slot.sidecar.operation = operation;
+            // The stream it is for learns how its render ended.
+            StreamRenders.stream_render_start(server, slot, slot.connection.?);
+            server.cancel_slot(slot, .out_of_dispatch_caller_drains, .failed, failure.told());
+            assert(slot.stage == .idle);
+        }
 
         /// 1-RT slot dispatch: execute the matched route's prefetch
         /// SQL, send combined handle_render CALL.
@@ -1396,7 +1422,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var rows_buf: [HandleRender.rows_max]u8 = undefined;
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             StreamRenders.slot_reads_begin(server, slot);
-            const prefetched = execute_prefetch_queries(
+            var failure: Prefetch.Failure = .{};
+            const prefetched = Prefetch.execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
                 &msg,
@@ -1407,9 +1434,14 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 &rows_buf,
                 &params_buf,
                 slot.reference,
+                &failure,
             );
             StreamRenders.slot_reads_end(server, slot);
             const prefetch_result = prefetched orelse {
+                if (failure.cause == .query_several_rows) {
+                    one_trip_failed(server, slot, route_result.operation, &failure);
+                    return .failed;
+                }
                 // Too many parameters to send along, a query
                 // parameter not read here (`query_string.zig`), or a
                 // query failed: two round trips. Rows of a failed query are
@@ -1640,140 +1672,6 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
         }
 
-        /// Execute prefetch SQL queries and serialize row sets into
-        /// rows_buf, and the parameters each query was given into
-        /// params_buf (layout: `sidecar_dispatch.Route.params`). Null
-        /// if the parameters do not fit or a query fails (bad SQL, rows
-        /// that do not fit); nothing has been changed, the queries only
-        /// read. A failed query is never passed on as an empty row set:
-        /// a handler cannot tell that from an empty table.
-        pub fn execute_prefetch_queries(
-            storage: *Storage,
-            spec: *const project_shapes.PrefetchSpec,
-            msg: *const App.Message,
-            context: *const proto_limits.OperationContext,
-            path_params: *const @import("parse.zig").RouteParams,
-            target_query: []const u8,
-            body: []const u8,
-            rows_buf: *[HandleRender.rows_max]u8,
-            params_buf: *[@import("sidecar_dispatch.zig").handle_render_params_max]u8,
-            reference: u128,
-        ) ?struct { rows_len: usize, row_set_count: u8, params_len: usize } {
-            assert(reference != 0);
-            assert(spec.queries.len <= std.math.maxInt(u8));
-            var rows_pos: usize = 0;
-            const row_set_count: u8 = @intCast(spec.queries.len);
-            params_buf[0] = row_set_count;
-            var params_pos: usize = 1;
-
-            for (spec.queries) |query| {
-                var param_buf: [4096]u8 = undefined;
-                const params = prefetch_params.assemble_query_params(
-                    App.Message,
-                    query.params,
-                    msg,
-                    context,
-                    path_params,
-                    target_query,
-                    body,
-                    &param_buf,
-                ) orelse return null;
-                if (params_pos + 1 + params.len > params_buf.len) return null;
-                params_buf[params_pos] = params.count;
-                params_pos += 1;
-                stdx.copy_disjoint(
-                    .exact,
-                    u8,
-                    params_buf[params_pos..][0..params.len],
-                    param_buf[0..params.len],
-                );
-                params_pos += params.len;
-
-                const result = storage.query_raw(
-                    query.sql,
-                    param_buf[0..params.len],
-                    params.count,
-                    query.mode,
-                    rows_buf[rows_pos..],
-                );
-
-                const rows = result orelse {
-                    log.mark.warn("ref={x:0>32}: 1-RT: prefetch query failed: .{s}: " ++
-                        "\"{s}\" (params={d}), its rows given {d} of the CALL's {d} bytes. " ++
-                        "A request takes two round trips; a cron's run fails.", .{
-                        reference,
-                        @tagName(msg.operation),
-                        query.sql,
-                        params.count,
-                        rows_buf.len - rows_pos,
-                        rows_buf.len,
-                    });
-                    return null;
-                };
-                rows_pos += rows.len;
-            }
-
-            assert(rows_pos <= rows_buf.len);
-            assert(params_pos <= params_buf.len);
-            return .{
-                .rows_len = rows_pos,
-                .row_set_count = row_set_count,
-                .params_len = params_pos,
-            };
-        }
-
-        /// Run the query declared at `pos` against storage, and append
-        /// its row set to `rows_buf`. Advances `pos` past the
-        /// declaration and `rows_pos` past the appended rows. The
-        /// declarations were checked whole when the RESULT was read
-        /// (`declarations_check`): this reads them as given. Returns
-        /// false if the query fails (SQL the database refuses, a value
-        /// over `protocol.cell_value_max`, rows that do not fit what is
-        /// left of the CALL's `HandleRender.rows_max`): the caller
-        /// fails the request. A failed query is never passed on as an
-        /// empty row set, nor a row set cut short: a handler cannot
-        /// tell those from the database's answer.
-        /// Params are already in wire format (matches storage.bind_raw_params).
-        fn execute_prefetch_query(
-            server: *Server,
-            reference: u128,
-            operation: App.Operation,
-            data: []const u8,
-            pos: *usize,
-            rows_buf: []u8,
-            rows_pos: *usize,
-        ) bool {
-            assert(pos.* < data.len);
-            assert(rows_pos.* <= rows_buf.len);
-            assert(operation != .root);
-
-            // Pair assertion: `declarations_check` read these bytes.
-            const declaration = SidecarAnswer.parse_prefetch_declaration(data, pos) catch
-                unreachable;
-            const result = server.state_machine.storage.query_raw(
-                declaration.sql,
-                declaration.params,
-                declaration.param_count,
-                declaration.mode,
-                rows_buf[rows_pos.*..],
-            );
-            const rows = result orelse {
-                log.mark.warn("ref={x:0>32}: prefetch query failed: .{s}: \"{s}\" " ++
-                    "(params={d}), its rows given {d} of the CALL's {d} bytes. The request " ++
-                    "fails; the warning before this one says why.", .{
-                    reference,
-                    @tagName(operation),
-                    declaration.sql,
-                    declaration.param_count,
-                    rows_buf.len - rows_pos.*,
-                    rows_buf.len,
-                });
-                return false;
-            };
-            rows_pos.* += rows.len;
-            return true;
-        }
-
         /// Poll SHM for new sidecar responses and worker completions.
         /// Called on every pass of the event loop while a request is
         /// in flight — cost is slot_count atomic loads + worker
@@ -1865,9 +1763,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         .op = @intFromEnum(slot.sidecar.operation),
                     } });
                     if (server.parse_combined_result_into_slot(slot, data)) |refused| {
-                        server.cancel_slot(slot, .out_of_dispatch, refused, .{
-                            .cause = Failures.refused_cause(slot, refused),
-                        });
+                        const failure = Failures.refused(slot, refused);
+                        server.cancel_slot(slot, .out_of_dispatch, refused, failure);
                         return;
                     }
                     slot.stage = .execute_writes;
@@ -1907,9 +1804,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             else
                 server.parse_route_prefetch_result_into_slot(slot, data);
             if (refused) |refused_outcome| {
-                server.cancel_slot(slot, .out_of_dispatch, refused_outcome, .{
-                    .cause = Failures.refused_cause(slot, refused_outcome),
-                });
+                const failure = Failures.refused(slot, refused_outcome);
+                server.cancel_slot(slot, .out_of_dispatch, refused_outcome, failure);
                 return;
             }
             slot.stage = .execute_route_prefetch;
@@ -3344,6 +3240,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
             Answers.items_form_set(slot);
+            // A request's, and a stream's: its request rendered again.
+            slot.sidecar.asked_by_get = if (slot.connection) |conn|
+                conn.request.?.method == .get
+            else
+                false;
             if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data, slot.reference)) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,
@@ -3779,19 +3680,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var rows_pos: usize = 0;
             var pos: usize = 1;
             const operation = slot.msg.?.operation;
+            var failure: Prefetch.Failure = .{};
             StreamRenders.slot_reads_begin(server, slot);
-            for (0..query_count) |_| {
-                if (!server.execute_prefetch_query(
+            for (0..query_count) |index| {
+                if (!Prefetch.execute_prefetch_query(
+                    server,
                     slot.reference,
                     operation,
+                    index,
                     data,
                     &pos,
                     &rows_buf,
                     &rows_pos,
+                    &failure,
                 )) {
                     // The handler is not called with rows that
                     // are not its queries' answers.
-                    server.cancel_slot(slot, .in_dispatch, .failed, .{ .cause = .query_failed });
+                    server.cancel_slot(slot, .in_dispatch, .failed, failure.told());
                     return false;
                 }
             }

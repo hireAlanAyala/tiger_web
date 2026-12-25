@@ -1444,7 +1444,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             var rows_buf: [HandleRender.rows_max]u8 = undefined;
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             const no_path_params: @import("parse.zig").RouteParams = .{};
-            const prefetched = Server.execute_prefetch_queries(
+            var failure: Server.Prefetch.Failure = .{};
+            const prefetched = Server.Prefetch.execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
                 &msg,
@@ -1455,6 +1456,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 &rows_buf,
                 &params_buf,
                 slot.reference,
+                &failure,
             );
             const sent = if (prefetched) |rows| server.send_combined_for_slot(
                 slot,
@@ -1468,7 +1470,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                     server,
                     slot,
                     operation,
-                    if (prefetched == null) .query_failed else .send_failed,
+                    if (prefetched == null) failure.told() else .{ .cause = .send_failed },
                 );
                 // Its query's failure is logged where it ran; a CALL
                 // not sent (the shared memory is not set up) is a

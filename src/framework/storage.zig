@@ -884,6 +884,10 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// which write it was, and its SQL. Set by `WriteView.execute_raw`.
         write_failure_buf: [proto.failure_text_max]u8 = undefined,
         write_failure_len: u16 = 0,
+        /// The last `query_raw` failed because a query for one row
+        /// (`.query`) found a second: its caller says so of the operation
+        /// it ran for (`server_prefetch.zig`).
+        raw_several_rows: bool = false,
         /// A write that failed ended the transaction itself: its conflict
         /// clause was ROLLBACK (`UPDATE OR ROLLBACK`, or `ON CONFLICT
         /// ROLLBACK` in the schema), and SQLite rolled back every write
@@ -1646,7 +1650,9 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// its last rows, would reach a handler as the answer.
         ///
         /// SQL is `[]const u8` (length-prefixed from wire), not null-terminated.
-        /// `mode`: .query = at most 1 row, .query_all = up to list_max rows.
+        /// `mode`: `.query` is for one row, or none: a second row fails
+        /// the query (`raw_several_rows` then says so); `.query_all`
+        /// takes every row.
         /// `params_buf`: binary params from the sidecar wire format.
         /// `params_count`: number of params in params_buf.
         ///
@@ -1660,6 +1666,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             mode: proto.QueryMode,
             out_buf: []u8,
         ) ?[]const u8 {
+            self.raw_several_rows = false;
             // Try cached prepared statement (keyed by the SQL's text).
             const slot = sql_hash(sql);
             const real_stmt = if (self.raw_cache_get(slot, sql)) |stmt| blk: {
@@ -1771,7 +1778,11 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
         /// Step the statement and write each row's values at `pos`:
         /// the number of rows, or null, with a warning, when a step
         /// fails, a value is over `protocol.cell_value_max`, or a value
-        /// does not fit `out_buf`. `query` takes the first row.
+        /// does not fit `out_buf`. `query` is for one row: the statement
+        /// is stepped once more after it, and a second row fails the
+        /// query, since keeping the first of several would hide a
+        /// question that has more than one answer. The SQL is run as
+        /// written, no limit added to it.
         /// `query_all` takes every row the statement yields: the buffer
         /// is the bound (each row writes at least one byte), and how
         /// many rows a list holds is the query's own LIMIT, not a
@@ -1787,14 +1798,13 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
             assert(columns.len >= 1);
             assert(pos.* <= out_buf.len);
             var row_count: u32 = 0;
-            const rows_max: u32 = switch (mode) {
-                .query => 1,
-                .query_all => std.math.maxInt(u32),
-            };
-
-            while (row_count < rows_max) {
+            while (row_count < std.math.maxInt(u32)) {
                 switch (step_result(stmt)) {
-                    .row => {},
+                    .row => if (mode == .query and row_count == 1) {
+                        self.raw_several_rows = true;
+                        log.mark.warn("query_raw: a query for one row found a second", .{});
+                        return null;
+                    },
                     .done => break,
                     // Not the end of the rows: the rows so far are
                     // not the query's answer.
@@ -1812,6 +1822,7 @@ pub fn SqliteStorageType(comptime schema: ?Schema) type {
                 }
                 row_count += 1;
             }
+            if (mode == .query) assert(row_count <= 1);
             return row_count;
         }
 
@@ -4265,9 +4276,9 @@ test "commits: data_version that cannot be read marks every table, logged as it 
 }
 
 test "commits: data_version sees another connection's commit after a query of one row" {
-    // A query that stops at its first row, the sidecar's (`query_raw`,
-    // `.query`) and a native handler's (`query`), and one that fails
-    // between rows (a value over its limit), each followed by another
+    // A query of one row, the sidecar's (`query_raw`, `.query`), that
+    // finds one and that stops at a second, a native handler's
+    // (`query`), and one that fails between rows (a value over its limit), each followed by another
     // connection's commit: every table is marked. A statement left at a
     // row kept its snapshot, and with it the old data_version, until
     // its next run: a stream was not sent a write from outside.
@@ -4294,16 +4305,21 @@ test "commits: data_version sees another connection's commit after a query of on
 
     const Row = struct { x: i64 };
     var out_buf: [1024]u8 = undefined;
-    for (0..3) |run| {
+    for (0..4) |run| {
         switch (run) {
             0 => try std.testing.expect(
-                s.query_raw("SELECT x FROM a ORDER BY x;", &.{}, 0, .query, &out_buf) != null,
+                s.query_raw("SELECT min(x) FROM a;", &.{}, 0, .query, &out_buf) != null,
             ),
             1 => try std.testing.expect(s.query(Row, "SELECT x FROM a ORDER BY x;", .{}) != null),
             // The third row's value is over `protocol.cell_value_max`.
             2 => try std.testing.expect(
                 s.query_raw("SELECT v FROM a ORDER BY x;", &.{}, 0, .query_all, &out_buf) == null,
             ),
+            3 => {
+                const sql = "SELECT x FROM a ORDER BY x;";
+                try std.testing.expect(s.query_raw(sql, &.{}, 0, .query, &out_buf) == null);
+                try std.testing.expect(s.raw_several_rows);
+            },
             else => unreachable,
         }
         // No statement of the connection is left mid-run.

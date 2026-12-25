@@ -39,6 +39,7 @@ const answer_form_engine = answer_fuzz.answer_form_engine;
 const answer_max = answer_fuzz.answer_max;
 const buffer_size = answer_fuzz.buffer_size;
 const declaration_sql = answer_fuzz.declaration_sql;
+const declaration_sql_two_rows = answer_fuzz.declaration_sql_two_rows;
 const engine_page_operations = answer_fuzz.engine_page_operations;
 const engine_sizes = answer_fuzz.engine_sizes;
 const engine_stream_event_max = answer_fuzz.engine_stream_event_max;
@@ -109,10 +110,10 @@ pub fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
     const prng = &env.prng;
     var shape: HandleShape = .{ .page_len = page_len_random(env, context) };
     // A request's answer signs in or out now and then; a submitted
-    // operation's or a cron's does not (`.session_no_browser`). A mutation's, any
+    // operation's, a cron's or a GET's does not (`.session_no_browser`). A mutation's, any
     // of them, revokes now and then (`.session_revoke_read`).
     if (prng.chance(PRNG.ratio(1, 4))) {
-        const browser = context.form != null;
+        const browser = context.form != null and !context.get;
         shape.session = switch (prng.int_inclusive(u8, 3)) {
             0 => if (browser) .sign_in else .none,
             1 => if (browser) .sign_out else .none,
@@ -135,9 +136,14 @@ pub fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
     }
     // A refusal now and then, keeping its writes when it has some
     // (`.refusal_unkept` is the one that does not).
-    if (prng.chance(PRNG.ratio(1, 8))) {
-        shape.status_unknown = true;
+    if (status_refusal(prng, context.operation) != null and prng.chance(PRNG.ratio(1, 8))) {
+        shape.status = .refusal;
         if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
+    }
+    // Now and then one the build did not read, whatever it writes.
+    if (prng.chance(PRNG.ratio(1, 24))) {
+        shape.status = .unknown;
+        shape.keep = prng.int_inclusive(u8, 1);
     }
     // A short page now and then of many lines: a data line each in
     // the engine's event.
@@ -271,7 +277,7 @@ pub fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
             shape.items = 1;
         },
         .keep_byte_unknown => {
-            shape.status_unknown = prng.boolean();
+            shape.status = if (prng.boolean()) .unknown else .ok;
             shape.keep = prng.range_inclusive(u8, 2, 255);
         },
         .keep_beside_ok => shape.keep = 1,
@@ -283,8 +289,16 @@ pub fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
             shape.writes = prng.range_inclusive(u8, 1, 3);
             shape.rows_wrong_index = prng.int_inclusive(u8, shape.writes - 1);
         },
+        .status_unknown => {
+            shape.status = .unknown;
+            shape.keep = prng.int_inclusive(u8, 1);
+            shape.writes = prng.int_inclusive(u8, 2);
+        },
         .refusal_unkept => {
-            shape.status_unknown = true;
+            shape.status = if (status_refusal(prng, context.operation) == null)
+                .unknown
+            else
+                .refusal;
             shape.writes = prng.int_inclusive(u8, 2);
             if (shape.writes == 0) shape.dispatches = 1;
         },
@@ -335,7 +349,7 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
         .unknown_byte, .sign_in_zero, .revoke_zero => return .refuse,
     }
     if (shape.keep > 1) return .refuse;
-    if (shape.keep == 1 and !shape.status_unknown) return .refuse;
+    if (shape.keep == 1 and shape.status == .ok) return .refuse;
     if (shape.writes > protocol.writes_max) return .refuse;
     if (shape.rows_kind != 0) return .refuse;
     if (shape.sql_len_index != null) {
@@ -361,13 +375,20 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
     // The page, its html items together, over the SDK's `page_max`,
     // whatever form the request is answered in: read with the list.
     if (list.page_len > sdk_page_max()) return .refuse;
+    // An operation no handler serves any more, which a route may name,
+    // has no status, `ok` neither.
+    const statuses = App.operation_statuses[@intFromEnum(context.operation)];
+    if (shape.status == .unknown or statuses.len == 0) return .refuse_kept;
+    // A GET only reads (`get_writes`), its session with it.
+    const reads = shape.writes == 0 and shape.dispatches == 0 and shape.session == .none;
+    if (context.get and !reads) return .refuse_kept;
     const revokes = shape.session == .revoke or shape.session == .revoke_sign_in;
     if (!context.mutation and (shape.writes > 0 or shape.dispatches > 0 or revokes)) {
         return .refuse_kept;
     }
     // A refusal that writes or dispatches and does not keep them.
-    if (shape.status_unknown and shape.keep == 0 and (shape.writes > 0 or shape.dispatches > 0)) {
-        return .refuse_kept;
+    if (shape.status == .refusal and shape.keep == 0) {
+        if (shape.writes > 0 or shape.dispatches > 0) return .refuse_kept;
     }
     // A js or signals item: failed, the sidecar kept, whatever the page,
     // but to the engine's forms, which keep the list whole.
@@ -380,10 +401,8 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
         return .refuse_kept;
     }
     const stream = if (context.form) |form| form == .stream_event else false;
-    // A live operation's answer that opens a stream changes no session:
-    // a violation (`stream_page_refused`). A revoke from a read is
-    // refused above.
-    if (stream and (shape.session == .sign_in or shape.session == .sign_out)) return .refuse;
+    // A stream is a GET: what changes no row and no session.
+    if (stream) assert(shape.session == .none);
     const page_len = list.page_len;
     assert(page_len <= sdk_page_max());
     if (context.form) |form| {
@@ -416,6 +435,27 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
     return .accept;
 }
 
+/// A status the build read in the operation's handle that is not `ok`;
+/// null when it has none.
+fn status_refusal(prng: *PRNG, operation: App.Operation) ?App.Status {
+    const statuses = App.operation_statuses[@intFromEnum(operation)];
+    if (statuses.len <= 1) return null;
+    assert(std.mem.indexOfScalar(App.Status, statuses, .ok) != null);
+    const start = prng.index(statuses);
+    // `ok` is there once: one of two in a row is another.
+    const status = statuses[start];
+    return if (status == .ok) statuses[(start + 1) % statuses.len] else status;
+}
+
+/// A status the build did not read in the operation's handle: one of the
+/// project's that is another's, when it draws one, or no status at all.
+fn status_other(prng: *PRNG, operation: App.Operation) []const u8 {
+    const statuses = App.operation_statuses[@intFromEnum(operation)];
+    const drawn = prng.enum_uniform(App.Status);
+    if (std.mem.indexOfScalar(App.Status, statuses, drawn) == null) return @tagName(drawn);
+    return ([_][]const u8{ "zz", "", "OK", "ok\n", "s" ** 300 })[prng.int_inclusive(u8, 4)];
+}
+
 pub fn handle_build(
     env: *Env,
     encoder: *Encoder,
@@ -423,9 +463,11 @@ pub fn handle_build(
     shape: HandleShape,
 ) HandleRecord {
     const prng = &env.prng;
-    // The status: "ok", or one the project does not have, which the
-    // server takes as `storage_error`.
-    const status: []const u8 = if (shape.status_unknown) "zz" else "ok";
+    const status: []const u8 = switch (shape.status) {
+        .ok => "ok",
+        .refusal => @tagName(status_refusal(prng, context.operation).?),
+        .unknown => status_other(prng, context.operation),
+    };
     encoder.int(u16, @intCast(status.len));
     encoder.bytes(status);
     const session = session_build(prng, encoder, shape.session);
@@ -957,10 +999,14 @@ pub fn handle_random(env: *Env, encoder: *Encoder) HandleRecord {
         else => unreachable,
     };
     prng.fill(encoder.buf[0..len]);
-    // Now and then a header the server reads past: a short status, no
-    // session change, keep now and then, a few writes.
+    // Now and then a header the server reads past: a short status,
+    // mostly `ok`, no session change, keep now and then, a few writes.
     if (len >= 7 and prng.boolean()) {
-        const status_len = prng.int_inclusive(u16, 2);
+        const status_len: u16 = if (prng.chance(PRNG.ratio(3, 4)))
+            2
+        else
+            prng.int_inclusive(u16, 2);
+        encoder.buf[2..4].* = "ok".*;
         std.mem.writeInt(u16, encoder.buf[0..2], status_len, .big);
         encoder.buf[2 + status_len] = 0;
         encoder.buf[3 + status_len] = prng.int_inclusive(u8, 1);
@@ -1086,10 +1132,13 @@ pub fn handle_field_mutate(
     const len = record.len;
     switch (field) {
         .status_len => {
-            const value = value_mutate(prng, 2, u16, len);
+            const actual = std.mem.readInt(u16, buf[0..2], .big);
+            const value = value_mutate(prng, actual, u16, len);
             std.mem.writeInt(u16, buf[0..2], value, .big);
-            if (value == 2) return record.verdict;
-            return if (2 + @as(u32, value) + 3 > len) .refuse else .either;
+            if (value == actual) return record.verdict;
+            // A status cut short, or with bytes that are not its own, is
+            // none the build read.
+            return if (2 + @as(u32, value) + 3 > len) .refuse else .refuse_any;
         },
         .write_count => {
             const at = record.write_count_at;
@@ -1351,6 +1400,7 @@ pub fn route_shape_limit(env: *Env) RouteShape {
         .key_mode => shape.key_mode_wrong_index = prng.int_inclusive(u8, shape.queries - 1),
         .trailing => shape.trailing = prng.range_inclusive(u8, 1, 8),
         .no_query_count => shape.no_query_count = true,
+        .rows_two => shape.rows_two_index = prng.int_inclusive(u8, shape.queries - 1),
     }
     return shape;
 }
@@ -1384,6 +1434,7 @@ pub fn route_verdict(shape: RouteShape, declarations_len: u32) Verdict {
     if (shape.keys_delta != 0) return .refuse;
     if (shape.key_mode_wrong_index != null) return .refuse;
     if (shape.trailing > 0) return .refuse;
+    if (shape.rows_two_index != null) return .refuse_kept;
     return .accept;
 }
 
@@ -1401,6 +1452,7 @@ pub fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord 
         .operation = shape.operation,
         .body_len = shape.body_len,
         .query_count = shape.queries,
+        .rows_two = shape.rows_two_index != null,
         .key_count_at = 0,
     };
     const declarations_at = encoder.len;
@@ -1410,6 +1462,7 @@ pub fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord 
         for (modes[0..shape.queries], 0..) |*mode, index| {
             record.query_at[index] = encoder.len;
             mode.* = if (prng.boolean()) .query else .query_all;
+            if (shape.rows_two_index == @as(u8, @intCast(index))) mode.* = .query;
             declaration_build(env, encoder, shape, @intCast(index), mode.*);
         }
         record.key_count_at = encoder.len;
@@ -1444,7 +1497,8 @@ pub fn declaration_build(
     encoder.int(u16, @intCast(sql_len));
     if (sql_len > 0) {
         assert(sql_len >= declaration_sql.len);
-        encoder.bytes(declaration_sql);
+        const rows_two = shape.rows_two_index == index;
+        encoder.bytes(if (rows_two) declaration_sql_two_rows else declaration_sql);
         @memset(encoder.buf[encoder.len..][0 .. sql_len - declaration_sql.len], ' ');
         encoder.len += sql_len - @as(u32, declaration_sql.len);
     }

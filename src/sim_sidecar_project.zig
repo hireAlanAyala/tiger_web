@@ -28,7 +28,18 @@ pub const registry_checksum = generated.registry_checksum;
 pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
-pub const prefetch_keys = generated.prefetch_keys;
+/// The second cron has no handler, and the simulated sidecar answers it.
+pub const operation_statuses = statuses: {
+    var statuses = generated.operation_statuses;
+    assert(statuses[@intFromEnum(cron_second)].len == 0);
+    statuses[@intFromEnum(cron_second)] = &.{.ok};
+    break :statuses statuses;
+};
+pub const prefetch_keys = keys: {
+    var keys = generated.prefetch_keys;
+    keys[@intFromEnum(cron_second)] = &.{"newest"};
+    break :keys keys;
+};
 
 /// The workers' failure operations: the example's, but that
 /// `send_order_email` fails to the operation `charge_payment` fails
@@ -213,13 +224,15 @@ fn file_pattern(comptime size: usize, comptime salt: u8) []const u8 {
 /// The crons: the example's (`purge_login_codes`, every minute), and a
 /// second for the tests of two crons (`sim_sidecar_cron.zig`):
 /// `list_items`, an operation the registry keeps with no handler and no
-/// route, so no request reaches it. Its prefetch has no queries, and it
+/// route, so no request reaches it. Its prefetch is one query for one
+/// row (`cron_second_sql`), for the test of one that finds two, and it
 /// is taken for a mutation (an operation the scan has no handler for
 /// is). Every two minutes, and before the example's in the table (its
 /// operation value is lower): the two are due together at start, and
 /// the tie goes to the table's order.
 pub const cron_second: Operation = .list_items;
 pub const cron_second_interval_ms = 120_000;
+pub const cron_second_sql = "SELECT id FROM collections";
 pub const cron_intervals_ms = intervals: {
     var intervals = generated.cron_intervals_ms;
     assert(intervals[@intFromEnum(cron_second)] == null);
@@ -254,6 +267,12 @@ pub fn prefetch_specs(
     specs[@intFromEnum(native_operation)] = null;
     assert(specs[@intFromEnum(live_operation)] != null);
     specs[@intFromEnum(live_operation_two_trips)] = null;
+    specs[@intFromEnum(cron_second)] = .{ .queries = &.{.{
+        .sql = cron_second_sql,
+        .mode = .query,
+        .params = &.{},
+        .key = "newest",
+    }} };
     return specs;
 }
 

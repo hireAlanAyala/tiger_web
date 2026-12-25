@@ -201,6 +201,30 @@ function sessionObjectRead(session: object): SessionAnswer | null {
   return null;
 }
 
+/// The status a handle returned: a string, or the `status` of an
+/// object. Throws, failing the operation, for anything else (nothing, a
+/// number, an empty string, an object with none): the status is the
+/// handle's answer, and `ok` is never read into its absence. The build
+/// refuses a handle that can end without one (`handle_return_missing`);
+/// this is for what gets past it.
+export function statusRead(returned: unknown): string {
+  const status = returned !== null && typeof returned === "object"
+    ? (returned as Record<string, unknown>).status : returned;
+  if (typeof status === "string" && status.length > 0) return status;
+  const isObject = returned !== null && typeof returned === "object";
+  const what = returned === undefined ? "nothing"
+    : status === "" ? "an empty status"
+    : isObject ? "an object with no status" : `${returned === null ? "null" : typeof returned}`;
+  throw new Error(`handle returned ${what}; it returns its status: "ok", or ` +
+    `{ status: "ok", ... }`);
+}
+
+/// The most characters of a status the build did not read that are sent
+/// to the server, which refuses it and records its beginning
+/// (`status_shown_max`, sidecar_answer.zig): one longer than an answer
+/// holds would fail as that instead.
+export const status_unknown_max = 256;
+
 /// The session change a handle returned beside its status, `session`
 /// of `{ status, session }`: absent, `"signOut"`, `{ signIn: id }`,
 /// `{ signIn: id, revoke: true }` or `{ revoke: id }`, with `id` the 32

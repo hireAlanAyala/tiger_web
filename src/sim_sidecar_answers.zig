@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
 const PRNG = @import("stdx").PRNG;
 const marks = @import("framework/marks.zig");
+const failure_record = @import("framework/failure_record.zig");
 const App = @import("app.zig");
 const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
@@ -1158,16 +1159,15 @@ test "sidecar: a cron's run that answers a page is refused as a failure of the r
 }
 
 test "handle answer: a refusal with a write it does not keep fails; one that keeps it commits" {
-    // A status that is not `ok` (one the project does not have is
-    // `storage_error`) with one write: failed, nothing applied, the
-    // sidecar kept (the SDK sends what the handle returned).
+    // A status that is not `ok` with one write: failed, nothing applied,
+    // the sidecar kept (the SDK sends what the handle returned).
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
 
     h.connect_sidecar();
     h.connect_http();
-    var unkept = try Answer.init_status("zz", 0, 1);
+    var unkept = try Answer.init_status("version_conflict", 0, 1);
     defer unkept.deinit();
 
     unkept.write(Answer.insert_sql, &.{ "a", "code" });
@@ -1186,7 +1186,7 @@ test "handle answer: a refusal with a write it does not keep fails; one that kee
     h.prepare_next_request();
 
     // The same, keeping its write: committed, its page served.
-    var kept = try Answer.init_status("zz", 1, 1);
+    var kept = try Answer.init_status("version_conflict", 1, 1);
     defer kept.deinit();
 
     kept.write(Answer.insert_sql, &.{ "a", "code" });
@@ -1209,7 +1209,7 @@ test "handle answer: a refusal that writes nothing needs no keep; a dispatch is 
 
     h.connect_sidecar();
     h.connect_http();
-    var nothing = try Answer.init_status("zz", 0, 0);
+    var nothing = try Answer.init_status("version_conflict", 0, 0);
     defer nothing.deinit();
 
     nothing.int(u8, 0);
@@ -1221,7 +1221,7 @@ test "handle answer: a refusal that writes nothing needs no keep; a dispatch is 
     h.prepare_next_request();
 
     // A dispatch and no write, not kept: failed.
-    var dispatch = try Answer.init_status("zz", 0, 0);
+    var dispatch = try Answer.init_status("version_conflict", 0, 0);
     defer dispatch.deinit();
 
     dispatch.int(u8, 1);
@@ -1241,6 +1241,109 @@ test "handle answer: a refusal that writes nothing needs no keep; a dispatch is 
     h.sidecar.handle_result_data = null;
 }
 
+/// The newest failure's record: its cause is `cause`, and its text
+/// `text`.
+fn expect_failure_told(
+    h: *TestHarness,
+    cause: failure_record.Cause,
+    text: []const u8,
+) !void {
+    const header = h.failure_newest() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(cause), header.cause);
+    try std.testing.expectEqualStrings(text, header.text());
+}
+
+test "handle answer: a status the build did not read fails it, writes and all, and is recorded" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    // A status of the project's that is another action's, one of the
+    // framework's, one of nobody's, and one whose bytes would break the
+    // log's line. Each keeps its write (a refusal may), and is refused.
+    for ([_]struct { status: []const u8, shown: []const u8 }{
+        .{ .status = "not_found", .shown = "not_found" },
+        .{ .status = "storage_error", .shown = "storage_error" },
+        .{ .status = "zz", .shown = "zz" },
+        .{ .status = "a\nb", .shown = "a?b" },
+        .{ .status = "s" ** 100, .shown = "s" ** 64 },
+    }) |case| {
+        var answer = try Answer.init_status(case.status, 1, 1);
+        defer answer.deinit();
+
+        answer.write(Answer.insert_sql, &.{ "a", "code" });
+        answer.int(u8, 0);
+        answer.page(16);
+        h.sidecar.handle_result_data = answer.data();
+        const mark = marks.check("answer failed, nothing applied");
+        h.inject_post();
+        const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try refused.expect_failure(.failed);
+        try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+        // The handler's mistake, not the protocol's.
+        try std.testing.expect(h.server.sidecar_any_ready());
+        var text_buf: [256]u8 = undefined;
+        try expect_failure_told(&h, .status_unknown, try std.fmt.bufPrint(
+            &text_buf,
+            "[handle] .create_product: returned the status \"{s}\", which is not one the " ++
+                "build read in it",
+            .{case.shown},
+        ));
+        h.prepare_next_request();
+    }
+    h.sidecar.handle_result_data = null;
+}
+
+test "handle answer: a GET's that writes, dispatches or changes the session fails" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const Said = enum { write, dispatch, sign_out };
+    for (std.enums.values(Said)) |said| {
+        var answer = try Answer.init(if (said == .write) 1 else 0);
+        defer answer.deinit();
+
+        if (said == .write) answer.write(Answer.insert_sql, &.{ "a", "code" });
+        answer.int(u8, if (said == .dispatch) 1 else 0);
+        if (said == .dispatch) {
+            answer.int(u8, worker_name.len);
+            answer.bytes(worker_name);
+            answer.int(u16, 16 + 2);
+            answer.bytes(&([_]u8{1} ** 16));
+            answer.bytes("{}");
+        }
+        answer.page(16);
+        h.sidecar.handle_result_data = if (said == .sign_out) null else answer.data();
+        h.sidecar.session = if (said == .sign_out) .sign_out else .none;
+        const mark = marks.check("answer failed, nothing applied");
+        h.io.inject_get(TestHarness.http_slot, "/products");
+        const refused = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try refused.expect_failure(.failed);
+        try std.testing.expectEqual(@as(i64, 0), rows_count(&h));
+        try std.testing.expectEqual(@as(u8, 0), h.server.pending_index.len);
+        try std.testing.expect(h.server.sidecar_any_ready());
+        try expect_failure_told(&h, .get_writes, switch (said) {
+            .write => "[handle] .list_products: a GET only reads, and this one answered " ++
+                "1 write(s), 0 dispatch(es) and no session change (match POST)",
+            .dispatch => "[handle] .list_products: a GET only reads, and this one answered " ++
+                "0 write(s), 1 dispatch(es) and no session change (match POST)",
+            .sign_out => "[handle] .list_products: a GET only reads, and this one answered " ++
+                "0 write(s), 0 dispatch(es) and a sign-out (match POST)",
+        });
+        h.prepare_next_request();
+    }
+    h.sidecar.handle_result_data = null;
+}
+
 test "handle answer: a keep byte past 1, or keep beside ok, is a violation" {
     var h: TestHarness = undefined;
     try h.init();
@@ -1249,7 +1352,7 @@ test "handle answer: a keep byte past 1, or keep beside ok, is a violation" {
     h.connect_sidecar();
     h.connect_http();
     for ([_]struct { status: []const u8, keep: u8 }{
-        .{ .status = "zz", .keep = 2 },
+        .{ .status = "version_conflict", .keep = 2 },
         .{ .status = "ok", .keep = 255 },
         .{ .status = "ok", .keep = 1 },
     }) |case| {

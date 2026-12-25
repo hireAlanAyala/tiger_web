@@ -471,6 +471,38 @@ pub fn live_operations_check(
     }
 }
 
+/// Validate a project's statuses at compile time (`operation_statuses`
+/// in the project file, by operation value): the statuses a sidecar's
+/// answer may name. Each operation has an entry; one that is not empty
+/// holds `ok`, and none twice. A worker's is empty: it has no handle.
+pub fn operation_statuses_check(
+    comptime Operation: type,
+    comptime Status: type,
+    comptime operation_statuses: anytype,
+) void {
+    comptime {
+        for (@typeInfo(Operation).@"enum".fields) |field| {
+            if (field.value >= operation_statuses.len) {
+                @compileError("operation " ++ field.name ++ " has no entry in operation_statuses");
+            }
+            const statuses: []const Status = operation_statuses[field.value];
+            const operation: Operation = @enumFromInt(field.value);
+            if (operation.is_worker() and statuses.len > 0) {
+                @compileError("worker " ++ field.name ++ " has statuses, and no handle");
+            }
+            if (statuses.len == 0) continue;
+            if (std.mem.count(Status, statuses, &.{.ok}) != 1) {
+                @compileError("operation " ++ field.name ++ "'s statuses do not hold ok once");
+            }
+            for (statuses, 0..) |status, index| {
+                if (std.mem.indexOfScalar(Status, statuses[0..index], status) != null) {
+                    @compileError("operation " ++ field.name ++ " has a status twice");
+                }
+            }
+        }
+    }
+}
+
 /// Validate a project's prefetch keys at compile time (`prefetch_keys`
 /// in the project file, by operation value): the names a sidecar gives
 /// a CALL's row sets, one per query. Each operation has an entry; an

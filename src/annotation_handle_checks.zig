@@ -4,9 +4,9 @@
 //! its blocks each is, and the status each returns (`return_branches`,
 //! `handle_statuses`), and which returns a write or a dispatch can
 //! reach (`refusal_after_write_check`), and that each write that can
-//! miss says its rows (`write_rows_check`): the rules of
-//! `docs/plans/audit-build-1.md`,
-//! section 2, that need the handle's control flow and not only its
+//! miss says its rows (`write_rows_check`), and that the handle ends by
+//! returning (`return_missing_check`): the rules of
+//! `docs/plans/audit-build-1.md`, section 2, that need the handle's control flow and not only its
 //! words. In a file of its own because the scanner and its body checks
 //! are near the 256 KiB a file may have (tidy, "tidy no large blobs").
 //!
@@ -26,6 +26,7 @@ const body_checks = @import("annotation_body_checks.zig");
 const sql = @import("annotation_sql.zig");
 const annotation_binding = @import("annotation_binding.zig");
 const diagnostic = @import("build_diagnostic.zig");
+const handle_end = @import("annotation_handle_end.zig");
 
 const Annotation = scanner.Annotation;
 const StatusSet = scanner.StatusSet;
@@ -83,8 +84,11 @@ pub const HandleCode = struct {
     blocks: std.ArrayList(Block),
     returns: std.ArrayList(Return),
     writes: std.ArrayList(Write),
+    /// Its own words and marks, for how it ends (`return_missing_check`).
+    tokens: std.ArrayList(handle_end.Token),
 
     pub fn deinit(code: *HandleCode) void {
+        code.tokens.deinit();
         code.blocks.deinit();
         code.returns.deinit();
         code.writes.deinit();
@@ -121,6 +125,7 @@ pub fn handle_read(
             .blocks = std.ArrayList(Block).init(allocator),
             .returns = std.ArrayList(Return).init(allocator),
             .writes = std.ArrayList(Write).init(allocator),
+            .tokens = std.ArrayList(handle_end.Token).init(allocator),
         },
         .stack = std.ArrayList(Open).init(allocator),
     };
@@ -204,6 +209,17 @@ const Walk = struct {
         }
     }
 
+    /// A word or mark of the handle's own code: nothing inside a bracket
+    /// that is not one of its blocks. Several of `other` are one.
+    fn token(walk: *Walk, kind: handle_end.Token.Kind, start: usize) !void {
+        if (walk.foreign > 0) return;
+        const tokens = &walk.code.tokens;
+        if (kind == .other and tokens.items.len > 0) {
+            if (tokens.items[tokens.items.len - 1].kind == .other) return;
+        }
+        try tokens.append(.{ .kind = kind, .start = start });
+    }
+
     /// One thing of code at `pos`, and where the next begins.
     fn step(walk: *Walk, pos: usize, end: usize) !usize {
         const content = walk.content;
@@ -211,22 +227,30 @@ const Walk = struct {
         if (code_skip(content, pos, end, walk.line_comment)) |skipped| return skipped;
         if (char == '"' or char == '\'' or char == '`') {
             walk.previous = .{ .other = '"' };
+            try walk.token(.other, pos);
             return @min(skip_string_literal(content, pos), end);
         }
         if (char == '/' and walk.regex_may_begin()) {
             walk.previous = .{ .other = '"' };
+            try walk.token(.other, pos);
             return regex_skip(content, pos, end);
         }
         if (is_identifier_char(char)) return walk.word(pos, end);
         if (std.mem.startsWith(u8, content[pos..end], "=>")) {
             walk.previous = .arrow;
+            try walk.token(.other, pos);
             return pos + 2;
         }
         switch (char) {
             '{' => try walk.brace_open(pos),
             '(', '[' => try walk.bracket_open(pos),
-            '}', ')', ']' => walk.close(pos),
+            '}', ')', ']' => try walk.close(pos),
             else => if (!std.ascii.isWhitespace(char)) {
+                try walk.token(switch (char) {
+                    ';' => .semicolon,
+                    ':' => .colon,
+                    else => .other,
+                }, pos);
                 walk.previous = .{ .other = char };
             },
         }
@@ -244,6 +268,7 @@ const Walk = struct {
             .other => |other| other == '.',
             else => false,
         };
+        try walk.token(if (member) .other else handle_end.Token.Kind.of_word(text), pos);
         if (!member) {
             if (std.mem.eql(u8, text, "return") and walk.foreign == 0) {
                 try walk.code.returns.append(.{
@@ -287,9 +312,11 @@ const Walk = struct {
         assert(walk.content[pos] == '{');
         const kind = walk.brace_kind();
         if (walk.foreign > 0 or kind == null) {
+            try walk.token(.group, pos);
             try walk.stack.append(.{ .char = '{', .block = null, .word = null });
             walk.foreign += 1;
         } else {
+            try walk.token(.block_open, pos);
             const block: u32 = @intCast(walk.code.blocks.items.len);
             try walk.code.blocks.append(.{
                 .parent = walk.block_innermost(),
@@ -359,6 +386,7 @@ const Walk = struct {
             .word => |before| before,
             else => null,
         };
+        try walk.token(.group, pos);
         try walk.stack.append(.{ .char = char, .block = null, .word = before });
         walk.foreign += 1;
         walk.previous = .{ .other = char };
@@ -366,13 +394,14 @@ const Walk = struct {
 
     /// A closing bracket. One that closes nothing open (code the
     /// language's own compiler refuses) is passed over.
-    fn close(walk: *Walk, pos: usize) void {
+    fn close(walk: *Walk, pos: usize) !void {
         const char = walk.content[pos];
         const open = walk.stack.pop() orelse {
             walk.previous = .{ .other = char };
             return;
         };
         if (open.block) |block| {
+            try walk.token(.block_close, pos);
             walk.code.blocks.items[block].end = pos + 1;
             walk.previous = .{ .close_brace = walk.code.blocks.items[block].chain };
             return;
@@ -550,7 +579,9 @@ pub const Branch = union(enum) {
         /// The status's name, inside its quotes.
         name: Span,
         /// The object's own `keep: true`, when it has one.
-        keep: ?Span,
+        keep: ?Span = null,
+        /// The object's own `session`, when it has one (`get_writes`).
+        session: ?Span = null,
     },
     refused: struct { kind: Kind, at: Span },
 };
@@ -693,7 +724,7 @@ fn literal_status(content: []const u8, part: Span) Branch {
     const text = part.text(content);
     const refused_here: Branch = .{ .refused = .{ .kind = .status_not_literal, .at = part } };
     if (text.len == 0) return refused_here;
-    if (text[0] == '"' or text[0] == '\'') return string_status(content, part, null);
+    if (text[0] == '"' or text[0] == '\'') return string_status(content, part);
     if (text[0] == '{' and skip_balanced(content[0..part.end], part.start, '{', '}') == part.end) {
         return object_status(content, part);
     }
@@ -703,7 +734,7 @@ fn literal_status(content: []const u8, part: Span) Branch {
 /// A string literal that is all of `part`, as a status: refused when it
 /// is not one string, and spelled wrong when its text is not
 /// `[a-z0-9_]+` (`"sold-out"`, `""`).
-fn string_status(content: []const u8, part: Span, keep: ?Span) Branch {
+fn string_status(content: []const u8, part: Span) Branch {
     const text = part.text(content);
     assert(text.len > 0);
     assert(text[0] == '"' or text[0] == '\'');
@@ -718,16 +749,18 @@ fn string_status(content: []const u8, part: Span, keep: ?Span) Branch {
         if (!allowed) return .{ .refused = .{ .kind = .status_spelling, .at = part } };
     }
     if (name.start == name.end) return .{ .refused = .{ .kind = .status_spelling, .at = part } };
-    return .{ .status = .{ .name = name, .keep = keep } };
+    return .{ .status = .{ .name = name } };
 }
 
 /// An object literal that is all of `part`: its own `status:`, which is
-/// a string literal, and its own `keep: true`, if it has one.
+/// a string literal, and its own `keep: true` and `session`, if it has
+/// them.
 fn object_status(content: []const u8, part: Span) Branch {
     assert(content[part.start] == '{');
     assert(content[part.end - 1] == '}');
     var status: ?Span = null;
     var keep: ?Span = null;
+    var session: ?Span = null;
     var entries = EntryIterator{ .content = content, .pos = part.start + 1, .end = part.end - 1 };
     while (entries.next()) |entry| {
         const key = entry.key orelse continue;
@@ -737,15 +770,34 @@ fn object_status(content: []const u8, part: Span) Branch {
         } else if (std.mem.eql(u8, key_text, "keep")) {
             const value = expression_trim(content, entry.value orelse continue);
             if (std.mem.eql(u8, value.text(content), "true")) keep = key;
+        } else if (std.mem.eql(u8, key_text, "session")) {
+            session = key;
         }
     }
     const value = expression_trim(content, status orelse
         return .{ .refused = .{ .kind = .status_not_literal, .at = part } });
     const value_text = value.text(content);
     if (value_text.len > 0 and (value_text[0] == '"' or value_text[0] == '\'')) {
-        return string_status(content, value, keep);
+        var branch = string_status(content, value);
+        if (branch == .status) {
+            branch.status.keep = keep;
+            branch.status.session = session;
+        }
+        return branch;
     }
     return .{ .refused = .{ .kind = .status_not_literal, .at = value } };
+}
+
+/// The `session` of an object a return names: the handle signs the
+/// browser in or out, or revokes a user. A return that is refused is
+/// not read for it.
+pub fn session_returned(content: []const u8, returned: Return) ?Span {
+    const branches = return_branches(content, returned);
+    for (branches.slice()) |branch| switch (branch) {
+        .status => |status| if (status.session) |session| return session,
+        .refused => {},
+    };
+    return null;
 }
 
 /// The entries of an object literal, between its braces: each split at
@@ -914,6 +966,29 @@ pub fn refusal_after_write_check(
             }));
         }
     }
+}
+
+/// A handle that can run off its end, refused at the `}` it would reach:
+/// it gives no status, which is its answer (`annotation_handle_end.zig`
+/// says which code is taken to end). An arrow whose body is an
+/// expression returns it.
+pub fn return_missing_check(
+    diagnostics: *Diagnostics,
+    allocator: std.mem.Allocator,
+    handle: Annotation,
+    content: []const u8,
+    code: *const HandleCode,
+) !void {
+    assert(handle.phase == .execute);
+    const function = handle.binding.function;
+    if (function.body_kind == .expression) return;
+    if (try handle_end.body_ends(allocator, content, code.tokens.items)) return;
+    const close = function.body.end - 1;
+    assert(content[close] == '}');
+    diagnostics.add(diagnostic.make(.handle_return_missing, handle.file_index, .{
+        .start = @intCast(close),
+        .end = @intCast(close + 1),
+    }, .{ .annotation = handle.span }));
 }
 
 // =====================================================================

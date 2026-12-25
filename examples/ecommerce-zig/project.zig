@@ -25,6 +25,7 @@ pub const worker_failures = generated.worker_failures;
 pub const worker_operations = generated.worker_operations;
 pub const live_operations = generated.live_operations;
 pub const prefetch_keys = generated.prefetch_keys;
+pub const operation_statuses = generated.operation_statuses;
 pub const cron_intervals_ms = generated.cron_intervals_ms;
 pub const handlers = generated.handlers;
 

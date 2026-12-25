@@ -1221,7 +1221,7 @@ fn test_scan_one_error(content: []const u8, expected: TestScanError, operation: 
         result.annotations.items,
         &result.files,
     );
-    live_check(&result.diagnostics, result.annotations.items, &result.files);
+    live_check(&result.diagnostics, result.annotations.items);
     try expect_errors(&result.files, &result.diagnostics, &.{.{
         .kind = expected.kind,
         .path = "src/t.ts",
@@ -4988,38 +4988,17 @@ test "route_body_returned_check: a route's `body` and `params` keys are refused,
     } });
 }
 
-test "live_check: a read's GET route with a page, not a worker or a cron" {
-    // A read: its [handle] has no body, or one that cannot write.
+test "live_check: a GET route with a page, not a worker or a cron" {
+    // That its [handle] only reads is `get_writes`'s to say.
     const read_file =
         \\// [handle] .a
         \\export function handle(ctx: HandleContext): string {
         \\  return "ok";
         \\}
     ;
-    const write_file =
-        \\// [handle] .a
-        \\export function handle(ctx: HandleContext, db: WriteDb): string {
-        \\  db.execute("UPDATE t SET x = 1");
-        \\  return "ok";
-        \\}
-    ;
-    const dispatch_file =
-        \\// [handle] .a
-        \\export function handle(ctx: HandleContext): string {
-        \\  worker.charge(ctx.id, {});
-        \\  return "ok";
-        \\}
-    ;
-    const read = [_]FileRecord{.{ .path = "src/h.ts", .content = read_file }};
-    const write = [_]FileRecord{.{ .path = "src/h.ts", .content = write_file }};
-    const dispatch = [_]FileRecord{.{ .path = "src/h.ts", .content = dispatch_file }};
     // Each file's [handle], bound as the walk binds it.
     var handle = test_phase(.execute, "a", "src/h.ts", 1);
     handle.binding = .{ .function = test_function(read_file, 1) };
-    var handle_write = handle;
-    handle_write.binding = .{ .function = test_function(write_file, 1) };
-    var handle_dispatch = handle;
-    handle_dispatch.binding = .{ .function = test_function(dispatch_file, 1) };
     var handle_bodyless = handle;
     handle_bodyless.binding = .skipped;
     const render = test_phase(.render, "a", "src/a.ts", 20);
@@ -5028,68 +5007,45 @@ test "live_check: a read's GET route with a page, not a worker or a cron" {
     for ([_]Annotation{ handle, handle_bodyless }) |the_handle| {
         const annotations = [_]Annotation{ get, the_handle, render };
         var diagnostics: Diagnostics = .{};
-        live_check(&diagnostics, &annotations, &read);
+        live_check(&diagnostics, &annotations);
         try expect_errors(&test_live_route_files, &diagnostics, &.{});
     }
     // A route that is not live is not checked.
     var post_not_live = test_live_route("a", "POST");
     post_not_live.live = false;
     var diagnostics: Diagnostics = .{};
-    live_check(&diagnostics, &.{post_not_live}, &.{});
+    live_check(&diagnostics, &.{post_not_live});
     try expect_errors(&test_live_route_files, &diagnostics, &.{});
 
     // Each refused at the route's annotation.
     const cases = [_]struct {
         annotations: []const Annotation,
-        files: []const FileRecord,
         kind: Kind,
     }{
         .{
             .annotations = &.{ test_live_route("a", "POST"), handle, render },
-            .files = &read,
             .kind = .live_route_not_get,
         },
         .{
             .annotations = &.{ test_live_route("a", null), handle, render },
-            .files = &read,
             .kind = .live_route_without_match,
         },
         .{
             .annotations = &.{ get, handle },
-            .files = &read,
             .kind = .live_route_without_render,
         },
         .{
-            .annotations = &.{ get, handle_write, render },
-            .files = &write,
-            .kind = .live_route_writes,
-        },
-        .{
-            .annotations = &.{ get, handle_dispatch, render },
-            .files = &dispatch,
-            .kind = .live_route_writes,
-        },
-        .{
-            // No [handle] in the scan: taken to write, as the registry
-            // takes it.
-            .annotations = &.{ get, render },
-            .files = &read,
-            .kind = .live_route_writes,
-        },
-        .{
             .annotations = &.{ get, test_phase(.worker, "a", "src/a.ts", 9), handle, render },
-            .files = &read,
             .kind = .live_route_is_worker,
         },
         .{
             .annotations = &.{ get, test_cron("a", "src/a.ts"), handle },
-            .files = &read,
             .kind = .live_route_is_cron,
         },
     };
     for (cases) |case| {
         diagnostics = .{};
-        live_check(&diagnostics, case.annotations, case.files);
+        live_check(&diagnostics, case.annotations);
         try expect_errors(&test_live_route_files, &diagnostics, &.{.{
             .kind = case.kind,
             .path = "src/a.ts",

@@ -588,8 +588,43 @@ pub const handlers = struct {
     };
 };
 
+/// The statuses each operation's handle may return: those the build
+/// read in it, and `ok`. Indexed by operation value.
+pub const operation_statuses = [30][]const Status{
+    &.{}, // .root
+    &.{ .version_conflict, .ok }, // .create_product
+    &.{ .not_found, .ok }, // .get_product
+    &.{.ok}, // .list_products
+    &.{ .not_found, .version_conflict, .ok }, // .update_product
+    &.{ .not_found, .ok }, // .delete_product
+    &.{ .not_found, .ok }, // .get_product_inventory
+    &.{ .version_conflict, .ok }, // .create_collection
+    &.{ .not_found, .ok }, // .get_collection
+    &.{.ok}, // .list_collections
+    &.{ .not_found, .ok }, // .delete_collection
+    &.{ .not_found, .ok }, // .add_collection_member
+    &.{ .not_found, .ok }, // .remove_collection_member
+    &.{ .not_found, .insufficient_inventory, .ok }, // .transfer_inventory
+    &.{ .not_found, .insufficient_inventory, .ok }, // .create_order
+    &.{ .not_found, .ok }, // .get_order
+    &.{.ok}, // .list_orders
+    &.{ .not_found, .order_not_pending, .order_expired, .ok }, // .complete_order
+    &.{ .not_found, .order_not_pending, .ok }, // .cancel_order
+    &.{}, // .search_products
+    &.{.ok}, // .page_load_dashboard
+    &.{.ok}, // .request_login_code
+    &.{.ok}, // .verify_login_code
+    &.{.ok}, // .logout
+    &.{.ok}, // .page_load_login
+    &.{}, // .charge_payment
+    &.{}, // .process_image
+    &.{}, // .send_order_email
+    &.{}, // .list_items
+    &.{}, // .create_item
+};
+
 /// The digest of this build: of this file's text above this comment
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x448fcb6dac0e621d14f0a5f5fc2b1457;
+pub const build_digest: u128 = 0xc82ef7806d31e9b2e8e62e123e3a3685;

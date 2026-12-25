@@ -721,8 +721,11 @@ survey's sources were not opened by the session.
 - The build requires a limit on every `db.queryAll`; today nothing in
   the TypeScript path does, and the Zig path looks only for the text
   `LIMIT`.
-- `db.query` keeps the first row and ignores the rest
-  (`query_raw_rows`, `rows_max = 1`).
+- **Built 2026-12-25:** a `db.query` that finds a second row fails, on
+  one trip and on two, in a cron's prefetch and a live page's render,
+  cause `query_several_rows`, naming the query's key and its SQL
+  (`storage.zig` `query_raw_rows`, `server_prefetch.zig`). A one-trip
+  request that fails so does not fall back to two.
 - The build finds a query only by the text `db.query(`: a parameter of
   another name gives no queries and no error.
 - A route parameter named `id`, `body` or `operation` overwrites that
@@ -938,7 +941,13 @@ wire as its name, not a number.
 
 ### Owed
 
-- The four rulings above; none is built.
+- Of the four rulings above, the literal returns are built (2026-12-22),
+  and the missing return and the unknown status 2026-12-25: build error
+  `handle_return_missing`, and behind it a handle that answers no
+  status, or one the build did not read in it, fails with nothing saved
+  (cause `status_unknown`). Each operation has its own list now, in the
+  project file and the sidecar's table (`operation_statuses`,
+  `statuses`). Open: the render checked both ways.
 - `storage_error` is still in every project's list from an earlier
   design, though no render is given it.
 - The guide does not say what a status is not (an HTTP status, a
@@ -1162,7 +1171,13 @@ TigerBeetle review asked without a hint:
 
 ### Owed
 
-- The four rulings that change code (1 to 4); none is built.
+- **Rulings 1 and 3 built 2026-12-22** (`cross_site.zig`).
+- **Ruling 2 built 2026-12-25**: a GET that writes, dispatches or
+  changes the session is the build error `get_writes`, and the server
+  refuses such an answer behind it.
+- **Ruling 4 built 2026-12-25**: an account takes its own id
+  (`verify_login_code.ts`, `docs/guide/sessions.md`;
+  `src/project_tests_accounts.zig` signs two emails up on one browser).
 - Tests and scripts that post will need an `Origin` or a
   `Sec-Fetch-Site` that passes, or none at all.
 

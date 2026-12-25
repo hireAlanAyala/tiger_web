@@ -27,7 +27,8 @@ import {
 } from "./synchronous.ts";
 import {
   declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
-  routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, writeRecord,
+  routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, statusRead, status_unknown_max,
+  writeRecord,
   type SessionAnswer, Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
@@ -96,6 +97,9 @@ export interface SidecarRegistry {
    *  (codegen.ts). The server runs them on its schedule; a cron's CALL
    *  is a handle_render with no route, and nothing is rendered for it. */
   crons: Readonly<Record<string, number>>;
+  /** Per operation with a handle, the statuses the build read in it, and
+   *  "ok" (codegen.ts): one it returns that is not among them fails it. */
+  statuses: Readonly<Record<string, readonly string[]>>;
   /** The build the table was generated in (codegen.ts, from the manifest's
    *  build_digest): stated in READY, where a server of another build refuses it. */
   buildDigest: bigint;
@@ -104,6 +108,7 @@ export interface SidecarRegistry {
 /** The tables of a registry that are keyed by operation. */
 const operationTables = [
   "phases", "workerFunctions", "crons", "prefetchKeyMap", "prefetchParams", "OperationValues",
+  "statuses",
 ] as const;
 
 /** A table as `table` in the generated module makes one: an object
@@ -189,6 +194,7 @@ export function registryCheck(registry: SidecarRegistry): void {
     counts[kind] += 1;
   }
   routesCheck(registry);
+  statusesCheck(registry);
   assert(counts.request + counts.worker + counts.cron + counts.submitted ===
     Object.keys(phases).length,
     "every operation of the phases table is a request, a worker, a cron or submitted");
@@ -215,6 +221,27 @@ function workersAndCronsCheck(registry: SidecarRegistry): void {
     if (!Object.hasOwn(phases, operation)) throw new Error(`${operation}: its cron has no phases`);
     if (!Number.isInteger(every) || every <= 0) {
       throw new Error(`${operation}: its cron's interval is not a positive whole number`);
+    }
+  }
+}
+
+/** The statuses table: an entry for each operation with a handle, a list
+ *  of names that holds "ok", and none for a worker, which has no handle. */
+function statusesCheck(registry: SidecarRegistry): void {
+  const { phases, statuses } = registry;
+  for (const operation of Object.keys(phases)) {
+    if (operationKind(registry, operation) === "worker") continue;
+    if (!Object.hasOwn(statuses, operation)) {
+      throw new Error(`${operation}: it has a handle and no statuses`);
+    }
+  }
+  for (const [operation, names] of Object.entries(statuses)) {
+    if (!Object.hasOwn(phases, operation) || operationKind(registry, operation) === "worker") {
+      throw new Error(`${operation}: it has statuses and no handle`);
+    }
+    if (!Array.isArray(names) || !names.includes("ok") ||
+      !names.every((name) => typeof name === "string" && name.length > 0)) {
+      throw new Error(`${operation}: its statuses are not a list of names with "ok"`);
     }
   }
 }
@@ -325,6 +352,12 @@ export function registryFrom(generated: any): SidecarRegistry {
     throw new Error("tigerweb/handlers.generated.ts: its `buildDigest` is not a 128-bit " +
       "number. Run `tiger-web build`");
   }
+  // A module generated before the statuses: a status the build did not
+  // read could not be told from one it did.
+  if (generated.statuses === undefined) {
+    throw new Error("tigerweb/handlers.generated.ts has no `statuses` table: it was generated " +
+      "by an older tiger-web. Run `tiger-web build`");
+  }
   const registry: SidecarRegistry = {
     phases: generated.phases,
     routeTable: generated.routeTable,
@@ -334,6 +367,7 @@ export function registryFrom(generated: any): SidecarRegistry {
     workerFunctions: generated.workerFunctions,
     submitted: new Set<string>(),
     crons: generated.crons,
+    statuses: generated.statuses,
     bodyMax: generated.bodyMax,
     buildDigest: generated.buildDigest,
   };
@@ -998,6 +1032,7 @@ function handleRender(
   let status = "ok";
   let session: SessionAnswer = { kind: "none" };
   let keep = false;
+  let known = true;
   // Null: a request's handle the project skipped, which writes nothing
   // and answers "ok". Any other kind's is a function (`registryCheck`).
   const handle = entry.handle;
@@ -1018,21 +1053,34 @@ function handleRender(
       settleIgnored(r);
       throw phaseError("handle", opName, `handle returned a promise; ${notAsync}`);
     }
-    if (typeof r === "string") status = r || "ok";
-    else if (r && typeof r === "object") {
-      status = (r as any).status || "ok";
+    try {
+      status = statusRead(r);
+    } catch (e: any) {
+      throw phaseError("handle", opName, e);
+    }
+    known = registry.statuses[opName].includes(status);
+    if (known && r !== null && typeof r === "object") {
       // Only a request has a browser to sign in or out: `render` is
       // true for a request alone.
       session = sessionRead(opName, r as Record<string, unknown>, render);
       keep = keepRead(opName, r as Record<string, unknown>, status);
     }
   }
+  // A status the build did not read in the handle: no render was written
+  // for it, so none is run, and nothing the handle wrote is sent. The
+  // status alone goes to the server, which holds it to the same list and
+  // fails the operation, its record saying so (`status_unknown`).
+  if (!known) {
+    status = status.slice(0, status_unknown_max);
+    _writes.length = 0;
+    scope.dispatches.length = 0;
+  }
   const t2 = _budgetProfileEnabled ? performance.now() : 0;
 
   // Render phase — reuse pre-allocated ctx. A render that is not run
   // (a cron's, a submitted operation's) has no items.
   let items: readonly RenderItem[] = _noItems;
-  if (render) {
+  if (render && known) {
     // A request's: it has a render (`registryCheck`).
     const renderFn = entry.render;
     assert(typeof renderFn === "function", `${opName} has a render`);

@@ -518,15 +518,16 @@ test "sidecar: a read operation that returns a write is refused" {
     h.connect_sidecar();
     h.connect_http();
 
-    // list_products is a read: the server took no write lock, opened no
-    // transaction and will append no WAL entry for it.
-    assert(!App.Operation.list_products.is_mutation());
+    // .logout, asked for by a POST, is a read: the server took no write
+    // lock, opened no transaction and will append no WAL entry for it.
+    // (A GET's is refused for being one: `get_writes`.)
+    assert(!App.Operation.logout.is_mutation());
     const row_insert = "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', 'b', 1);";
     try std.testing.expect(h.storage.execute(row_insert, .{}));
     h.sidecar.write_sql = "DELETE FROM login_codes";
 
     const mark = marks.check("sidecar: read action");
-    h.io.inject_get(TestHarness.http_slot, "/products");
+    h.io.inject_post(TestHarness.http_slot, "/logout", "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
 

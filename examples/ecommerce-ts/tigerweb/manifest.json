@@ -1,5 +1,5 @@
 {
-  "build_digest": "d8347e5c4678074fc8dc1746c2ea722c",
+  "build_digest": "7ddb0c7fca86686206a18322370c1392",
   "run": "tigerweb/run",
   "body_max": 8192,
   "annotations": [

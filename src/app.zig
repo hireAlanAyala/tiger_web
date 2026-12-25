@@ -374,6 +374,15 @@ comptime {
     project_shapes.prefetch_keys_check(Operation, &prefetch_keys, prefetch_specs);
 }
 
+/// The statuses each operation's handle may return, by operation value:
+/// a sidecar's answer that names another fails
+/// (`framework/sidecar_answer.zig`).
+pub const operation_statuses = project.operation_statuses;
+
+comptime {
+    project_shapes.operation_statuses_check(Operation, Status, &operation_statuses);
+}
+
 /// Whether a request routed to `operation` may open a stream.
 pub fn is_live(operation: Operation) bool {
     return live_operations[@intFromEnum(operation)];

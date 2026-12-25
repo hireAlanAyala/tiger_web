@@ -64,8 +64,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         const Connection = std.meta.Child(@FieldType(Server, "connections"));
 
         /// Why a slot is given up on: the cause, and the sidecar's own
-        /// text when it answered with the failure flag, or the
-        /// database's when it refused a handler's write.
+        /// text when it answered with the failure flag, the database's
+        /// when it refused a handler's write, or the server's own
+        /// (`text_required`).
         pub const Failure = struct {
             cause: failure_record.Cause,
             text: []const u8 = "",
@@ -173,6 +174,16 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             });
         }
 
+        /// The causes whose record always says more in its text: the write
+        /// that failed, the query that found a second row, or what a
+        /// handle returned.
+        fn text_required(cause: failure_record.Cause) bool {
+            return switch (cause) {
+                .write_failed, .query_several_rows, .status_unknown, .get_writes => true,
+                else => false,
+            };
+        }
+
         /// A slot given up on, before its client is answered and the
         /// slot reset: the one line every failure gets, with its
         /// reference, and a failed request's record. `unmapped` is not
@@ -188,12 +199,13 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             // Pair: `unmapped` is the one outcome with no cause.
             assert((outcome == .unmapped) == (failure_maybe == null));
             const failure = failure_maybe orelse return;
-            // The text is the sidecar's (what a handler threw) or the
-            // database's (why it refused a write: `Storage.write_failure`).
+            // The text is the sidecar's (what a handler threw), the
+            // database's (why it refused a write: `Storage.write_failure`)
+            // or the server's (`text_required`).
             if (failure.text.len > 0) {
-                assert(failure.cause == .sidecar_failed or failure.cause == .write_failed);
+                assert(failure.cause == .sidecar_failed or text_required(failure.cause));
             }
-            if (failure.cause == .write_failed) assert(failure.text.len > 0);
+            if (text_required(failure.cause)) assert(failure.text.len > 0);
             assert(failure.text.len <= protocol.failure_text_max);
             // Only a sidecar's text names an operation (`operation_of`).
             const operation = operation_of(
@@ -526,12 +538,15 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             server: *Server,
             slot: *const PipelineSlot,
             operation: App.Operation,
-            cause: failure_record.Cause,
+            failure: Failure,
         ) void {
             assert(slot.kind == .cron);
             assert(slot.stage == .idle);
             assert(slot.reference != 0);
-            assert(cause == .query_failed or cause == .send_failed);
+            const cause = failure.cause;
+            assert(cause == .query_failed or cause == .query_several_rows or
+                cause == .send_failed);
+            assert((failure.text.len > 0) == (cause == .query_several_rows));
             log.mark.warn("ref={x:0>32}: given up: cron .{s} at prefetch: {s} ({s}), failed", .{
                 slot.reference,
                 @tagName(operation),
@@ -546,6 +561,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .stage = .prefetch,
                 .cause = cause,
                 .outcome = .failed,
+                .failure_text = failure.text,
             });
         }
 
@@ -653,11 +669,22 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             return record;
         }
 
+        /// Why a sidecar's answer was refused when it was read, as its
+        /// record says it.
+        pub fn refused(slot: *const PipelineSlot, outcome: CancelOutcome) Failure {
+            const cause = refused_cause(slot, outcome);
+            // A cause of the handle's with a text of its own is `failed`;
+            // a violation found after it is told as itself.
+            const told = slot.sidecar.refusal_cause == cause;
+            if (told) assert(outcome == .failed);
+            return .{ .cause = cause, .text = if (told) slot.sidecar.refusal_text() else "" };
+        }
+
         /// The cause of a sidecar's answer refused when it was read
         /// (`parse_combined_result_into_slot`, a two-trip route result).
         /// An answer that refused with writes it did not keep failed,
         /// not over a limit: its handle's, an application's, cause.
-        pub fn refused_cause(
+        fn refused_cause(
             slot: *const PipelineSlot,
             outcome: CancelOutcome,
         ) failure_record.Cause {
@@ -675,7 +702,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             if (undeliverable) assert(!unplaceable);
             return switch (outcome) {
                 .violation => .answer_violation,
-                .failed => if (unkept)
+                .failed => if (slot.sidecar.refusal_cause) |cause|
+                    cause
+                else if (unkept)
                     .refusal_unkept
                 else if (undeliverable)
                     .items_undeliverable

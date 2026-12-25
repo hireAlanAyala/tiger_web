@@ -50,10 +50,11 @@ the order once it is placed, then "paid" when the worker's handler
 writes the payment, with no reload.
 
 The build refuses `// live` on a route with no `// match GET`, on an
-action with no `[render]`, on a cron or a worker, and on an action
-whose `handle` may write or dispatch a worker: a live page is rendered
-again and again, so it must only read. A live action must be written in
-TypeScript: the build refuses one with a Zig handler.
+action with no `[render]`, and on a cron or a worker. As on every GET,
+it refuses a `handle` that may write, dispatch a worker or change the
+session: a live page is rendered again and again, so it must only read.
+A live action must be written in TypeScript: the build refuses one with
+a Zig handler.
 
 ### Part of a page
 
