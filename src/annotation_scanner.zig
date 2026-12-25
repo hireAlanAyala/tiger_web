@@ -98,6 +98,7 @@ const diagnostic = @import("build_diagnostic.zig");
 const annotation_client = @import("annotation_client.zig");
 const annotation_files = @import("annotation_files.zig");
 const annotation_migrations = @import("annotation_migrations.zig");
+const annotation_queries = @import("annotation_queries.zig");
 pub const Diagnostics = diagnostic.List;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Kind = diagnostic.Kind;
@@ -2491,7 +2492,14 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     var schema: annotation_migrations.Input = .none;
     if (opts.schema_dir) |schema_dir| {
-        schema = try schema_read(allocator, &diagnostics, &files, schema_dir, stderr);
+        schema = try schema_read(
+            allocator,
+            &diagnostics,
+            annotations.items,
+            &files,
+            schema_dir,
+            stderr,
+        );
     }
 
     // Summary: every diagnostic, once, sorted.
@@ -2606,11 +2614,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
     }
 }
 
-/// The project's tables, read from `schema_dir` and checked. What is
-/// wrong with them joins the diagnostics, and stops the build there.
+/// The project's tables, read from `schema_dir` and checked, and every
+/// handler's SQL against them (`annotation_queries.zig`). What is wrong
+/// joins the diagnostics, and stops the build there.
 fn schema_read(
     allocator: std.mem.Allocator,
     diagnostics: *Diagnostics,
+    annotations: []const Annotation,
     files: *std.ArrayList(FileRecord),
     schema_dir: []const u8,
     stderr: anytype,
@@ -2624,9 +2634,17 @@ fn schema_read(
     const prefix = if (std.mem.eql(u8, schema_dir, ".")) "" else schema_dir;
     const errors_before = diagnostics.errors_total;
     const input = try annotation_migrations.read(allocator, diagnostics, files, dir, prefix);
-    if (diagnostics.errors_total == errors_before) {
-        try annotation_migrations.check(allocator, diagnostics, files, input, prefix);
-    }
+    if (diagnostics.errors_total > errors_before) return input;
+    const tables = try annotation_migrations.check(
+        allocator,
+        diagnostics,
+        files,
+        input,
+        prefix,
+    ) orelse return input;
+    defer tables.made.close();
+
+    try annotation_queries.check(allocator, diagnostics, annotations, files.items, tables);
     return input;
 }
 

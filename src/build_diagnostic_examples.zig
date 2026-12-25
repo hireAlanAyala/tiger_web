@@ -83,6 +83,7 @@ const example_groups = .{
     example_sdk_b,
     example_code_a,
     example_code_b,
+    example_queries,
     client.example_place,
     client.example_piece,
     client.example_script,
@@ -1012,6 +1013,53 @@ fn example_code_b(kind: Kind) ?Example {
                 "  db.execute(\"REPLACE INTO stock (id, n) VALUES (?1, ?2)\", ctx.id, 5);\n",
             .at = "REPLACE INTO stock (id, n) VALUES (?1, ?2)",
             .in = "[handle] .place_order",
+        },
+        else => null,
+    };
+}
+
+/// SQL against the project's tables. `annotation_queries_test.zig` builds
+/// a project with each of these mistakes and holds the build to these
+/// words.
+fn example_queries(kind: Kind) ?Example {
+    const in = "[prefetch] .get_order";
+    const prefetch = "// [prefetch] .get_order\nexport function prefetch(ctx, db) {\n";
+    return switch (kind) {
+        .sql_column_unknown => .{
+            .path = ts,
+            .source = prefetch ++ "  return { order: db.query(\"SELECT id, totl FROM orders " ++
+                "WHERE id = ?1\", ctx.id) };\n",
+            .at = "totl",
+            .in = in,
+            .name = "no column `totl`; there is `orders.total`",
+            .help_code = "`orders`, last changed by 0001_initial.sql, has: id, total, state",
+        },
+        .sql_table_unknown => .{
+            .path = ts,
+            .source = prefetch ++
+                "  return { order: db.query(\"SELECT id FROM receipts WHERE id = ?1\", " ++
+                "ctx.id) };\n",
+            .at = "receipts",
+            .in = in,
+            .name = "no table `receipts`",
+            .help_code = "The tables are: orders, stock",
+        },
+        .sql_not_prepared => .{
+            .path = ts,
+            .source = prefetch ++
+                "  return { order: db.query(\"SELECT id FORM orders WHERE id = ?1\", ctx.id) };\n",
+            .at = "orders",
+            .in = in,
+            .name = "near \"orders\": syntax error",
+            .help_code = "`orders`, last changed by 0001_initial.sql, has: id, total, state",
+        },
+        .sql_values_count => .{
+            .path = ts,
+            .source = prefetch ++
+                "  return { order: db.query(\"SELECT total FROM orders WHERE id = ?1\") };\n",
+            .at = "db.query",
+            .in = in,
+            .name = "its SQL has 1 parameter and it gives 0 values",
         },
         else => null,
     };

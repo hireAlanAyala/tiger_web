@@ -451,6 +451,92 @@ pub fn argument_sql(
     return literal;
 }
 
+/// How many values a call gives after its SQL, whose argument ends at
+/// `stop`, or null when the text alone does not say: a spread
+/// (`...values`), and what this reads no further (`<`, which opens the
+/// types of a generic call as well as it compares; `/`, a regular
+/// expression as well as a division; a template with a quote in its
+/// `${}`; code that does not close). Null is never taken for a number.
+pub fn values_count(
+    content: []const u8,
+    stop: usize,
+    end: usize,
+    line_comment: []const u8,
+) ?u32 {
+    assert(stop <= end);
+    assert(end <= content.len);
+    if (stop == end) return null;
+    if (content[stop] == ')') return 0;
+    if (content[stop] != ',') return null;
+    var count: u32 = 0;
+    var depth: u32 = 0;
+    var begun = false;
+    var pos = stop + 1;
+    while (pos < end) {
+        pos = space_skip(content, pos, end, line_comment);
+        if (pos == end) return null;
+        const char = content[pos];
+        if (char == ')' and depth == 0) return count + @intFromBool(begun);
+        if (char == ',' and depth == 0) {
+            if (!begun) return null;
+            count += 1;
+            begun = false;
+            pos += 1;
+            continue;
+        }
+        begun = true;
+        pos = switch (char) {
+            '"', '\'', '`' => string_end(content[0..end], pos) orelse return null,
+            '/' => return null,
+            '<' => if (depth == 0) return null else pos + 1,
+            '.' => if (depth == 0 and std.mem.startsWith(u8, content[pos..end], "..."))
+                return null
+            else
+                pos + 1,
+            '(', '[', '{' => next: {
+                depth += 1;
+                break :next pos + 1;
+            },
+            ')', ']', '}' => next: {
+                if (depth == 0) return null;
+                depth -= 1;
+                break :next pos + 1;
+            },
+            else => pos + 1,
+        };
+    }
+    return null;
+}
+
+/// Past the literal at `start`, or null when it does not close, or is a
+/// template with a quote, a brace or a slash inside a `${}`.
+fn string_end(code: []const u8, start: usize) ?usize {
+    const quote = code[start];
+    var hole = false;
+    var pos = start + 1;
+    while (pos < code.len) : (pos += 1) {
+        const char = code[pos];
+        if (hole) {
+            switch (char) {
+                '}' => hole = false,
+                '"', '\'', '`', '{', '/' => return null,
+                else => {},
+            }
+        } else if (char == '\\') {
+            pos += 1;
+        } else if (char == quote) {
+            return pos + 1;
+        } else if (quote == '`') {
+            if (!std.mem.startsWith(u8, code[pos..], "${")) continue;
+            hole = true;
+            pos += 1;
+        } else if (char == '\n') {
+            return null;
+        }
+    }
+    return null;
+}
+
 /// Past white space and comments from `from`.
 pub fn space_skip(content: []const u8, from: usize, end: usize, line_comment: []const u8) usize {
     assert(from <= end);
@@ -524,10 +610,25 @@ pub fn statement_check(
     span: Span,
     text: []const u8,
 ) void {
+    if (statement_refused(ann.phase, text)) |kind| {
+        diagnostics.add(diagnostic.make(kind, ann.file_index, span, .{ .annotation = ann.span }));
+    }
+    if (scanner.sql_names_reserved(text)) {
+        diagnostics.add(diagnostic.make(.sql_names_reserved_table, ann.file_index, span, .{
+            .annotation = ann.span,
+        }));
+    }
+}
+
+/// Why the phase may not run the statement, by its words; null when it
+/// may. A worker only reads, as a prefetch does; its refusal is worded
+/// apart (`worker_reads_check`).
+pub fn statement_refused(phase: scanner.Phase, text: []const u8) ?Kind {
     const statement = statement_read(text);
-    const refused: ?Kind = switch (ann.phase) {
+    return switch (phase) {
         .prefetch => if (statement.verb == .select) null else .prefetch_sql_not_select,
         .render => if (statement.verb == .select) null else .render_sql_not_select,
+        .worker => if (statement.verb == .select) null else .worker_sql_not_select,
         .execute => switch (statement.verb) {
             .insert, .update, .delete => if (statement.conflict == .replace)
                 .write_replace
@@ -536,16 +637,8 @@ pub fn statement_check(
             .replace => .write_replace,
             .select, .values, .other => .handle_sql_not_write,
         },
-        .translate, .worker, .cron => unreachable,
+        .translate, .cron => unreachable,
     };
-    if (refused) |kind| {
-        diagnostics.add(diagnostic.make(kind, ann.file_index, span, .{ .annotation = ann.span }));
-    }
-    if (scanner.sql_names_reserved(text)) {
-        diagnostics.add(diagnostic.make(.sql_names_reserved_table, ann.file_index, span, .{
-            .annotation = ann.span,
-        }));
-    }
 }
 
 // =====================================================================
@@ -1046,5 +1139,35 @@ test "rows: only an INSERT of one row with no conflict clause says none" {
     };
     for (said) |case| {
         try std.testing.expectEqualStrings(case.form, rows_form(statement_read(case.sql)).?);
+    }
+}
+
+test "values: how many a call gives, or that its text does not say" {
+    const cases = [_]struct { []const u8, ?u32 }{
+        .{ ")", 0 },
+        .{ ", ctx.id)", 1 },
+        .{ ", ctx.id,)", 1 },
+        .{ ", f(a, b), [c, d], { e, f: 1 })", 3 },
+        .{ ", \"a, b)\", 'c, d', `e, ${f}, g`)", 3 },
+        .{ ", a, /* b, c */ d // e, f\n)", 2 },
+        .{ ", rows.map((row) => row.id), (a < b))", 2 },
+        .{ ", a as string, b ?? 0, !c, ctx.data?.d)", 4 },
+        // Not said.
+        .{ ", ...values)", null },
+        .{ ", a, ...values)", null },
+        .{ ", f<A, B>(c))", null },
+        .{ ", a / 2)", null },
+        .{ ", a.replace(/,/g, b))", null },
+        .{ ", `${f(`a`)}`)", null },
+        .{ ", a", null },
+        .{ ", 'a", null },
+        .{ ", , a)", null },
+        .{ "]", null },
+        .{ "", null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const count = values_count(case[0], 0, case[0].len, "//");
+        try std.testing.expectEqual(case[1], count);
     }
 }

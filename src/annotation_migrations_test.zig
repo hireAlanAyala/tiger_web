@@ -44,13 +44,15 @@ fn build(arena: std.mem.Allocator, project: std.fs.Dir) !Built {
         project,
         "",
     );
-    if (built.diagnostics.errors_total == 0) try annotation_migrations.check(
+    if (built.diagnostics.errors_total > 0) return built;
+    const tables = try annotation_migrations.check(
         arena,
         &built.diagnostics,
         &built.files,
         built.input,
         "",
     );
+    if (tables) |made| made.made.close();
     return built;
 }
 
@@ -104,6 +106,8 @@ const cases = [_]Case{
             .{ first, "CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT NOT NULL " ++
                 "CHECK (name != ''));" },
         },
+        .says = " --> schema.sql:4:1\n  |\n3 |   name TEXT NOT NULL\n4 | );\n" ++
+            "  | ^ `)` here, `CHECK` after the migrations\n",
     },
     // The same columns, one after the other the other way.
     .{
@@ -114,6 +118,7 @@ const cases = [_]Case{
             .{ first, items },
             .{ second, add_weight },
         },
+        .says = "`weight` here, `name` after the migrations",
     },
     .{
         .kinds = &.{ .schema_not_migrated, .migration_not_in_schema },
@@ -290,11 +295,180 @@ test "a project's tables: the words of the guide are the build's" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
+    const plans = "CREATE TABLE plans (name TEXT PRIMARY KEY, seats INTEGER);\n";
+    const projects = [_]struct { Kind, []const File }{
+        .{ .schema_not_migrated, &.{ .{ "schema.sql", items_weight }, .{ first, items } } },
+        .{ .schema_object_differs, &.{
+            .{ "schema.sql", "CREATE TABLE items (\n  id TEXT PRIMARY KEY,\n" ++
+                "  name TEXT NOT NULL CHECK (name != '')\n);\n" },
+            .{ first, items },
+        } },
+        .{ .schema_rows_differ, &.{
+            .{ "schema.sql", plans ++ "INSERT INTO plans VALUES ('free', 3);\n" },
+            .{ first, plans ++ "INSERT INTO plans VALUES ('free', 2);\n" },
+        } },
+    };
     const arena = arena_state.allocator();
-    var built = try files_build(arena, &.{ .{ "schema.sql", items_weight }, .{ first, items } });
-    var example = std.ArrayList(u8).init(arena);
-    try examples.example_write(example.writer(), .schema_not_migrated);
-    try testing.expect(std.mem.startsWith(u8, try built.text(arena), example.items));
+    for (projects) |project| {
+        var built = try files_build(arena, project[1]);
+        const text = try built.text(arena);
+        var example = std.ArrayList(u8).init(arena);
+        try examples.example_write(example.writer(), project[0]);
+        errdefer std.debug.print("{s}\n{s}\n", .{ text, example.items });
+        try testing.expect(std.mem.startsWith(u8, text, example.items));
+    }
+}
+
+/// What a build says of a table, or an index, or a row, that differs.
+const Difference = struct {
+    kind: Kind = .schema_object_differs,
+    schema: []const u8,
+    initial: []const u8,
+    second: []const u8 = "SELECT 1;",
+    says: []const []const u8,
+    never: []const u8 = "never said",
+};
+
+const long = "x" ** 200;
+const wide = "CREATE TABLE w (k, a, b, c, d, e, f, g, h);\n";
+const differences = [_]Difference{
+    // A word in the middle of a line, and the migration that wrote it.
+    .{
+        .schema = "-- The items.\nCREATE TABLE items (id TEXT, n INTEGER DEFAULT 1);",
+        .initial = "CREATE TABLE items (id TEXT);",
+        .second = "ALTER TABLE items ADD COLUMN n INTEGER DEFAULT 2;",
+        .says = &.{
+            " --> schema.sql:2:48\n",
+            "^ `1` here, `2` after the migrations\n",
+            "`items` as the migrations leave it, last changed by 0002_add_weight.sql:\n" ++
+                "          CREATE TABLE items (id TEXT, n INTEGER DEFAULT 2)\n" ++
+                "                                                         ^\n",
+        },
+    },
+    // One that ends before the other, each way.
+    .{
+        .schema = "CREATE TABLE a (b TEXT) STRICT;",
+        .initial = "CREATE TABLE a (b TEXT);",
+        .says = &.{
+            ":1:25\n",
+            "`STRICT` here, the end after the migrations",
+            "last changed by 0001_initial.sql:\n          CREATE TABLE a (b TEXT)\n" ++
+                "                                 ^\n",
+        },
+    },
+    .{
+        .schema = "CREATE TABLE a (b TEXT);",
+        .initial = "CREATE TABLE a (b TEXT) STRICT;",
+        .says = &.{ ":1:23\n", "the end here, `STRICT` after the migrations" },
+    },
+    // Before the name: SQLite keeps no other word there.
+    .{
+        .schema = "CREATE TABLE a (b);\nCREATE UNIQUE INDEX by_b ON a (b);",
+        .initial = "CREATE TABLE a (b);\nCREATE INDEX by_b ON a (b);",
+        .says = &.{ ":2:21\n", "`UNIQUE` here, `INDEX` after the migrations" },
+    },
+    // A table of one, a view of the other.
+    .{
+        .schema = "CREATE TABLE a (b); CREATE TABLE v (b);",
+        .initial = "CREATE TABLE a (b); CREATE VIEW v AS SELECT b FROM a;",
+        .says = &.{"`TABLE` here, `VIEW` after the migrations"},
+    },
+    // Two long texts that differ far from where they start.
+    .{
+        .schema = "CREATE TABLE a (b DEFAULT '" ++ long ++ "one');",
+        .initial = "CREATE TABLE a (b DEFAULT '" ++ long ++ "two');",
+        .says = &.{"xone'` here, `..."},
+        .never = "x" ** 161,
+    },
+    // SQL of many lines: those around the word.
+    .{
+        .schema = "CREATE TABLE a (" ++ checks ++ " z DEFAULT 1\n);",
+        .initial = "CREATE TABLE a (" ++ checks ++ " z DEFAULT 2\n);",
+        .says = &.{
+            "last changed by 0001_initial.sql:\n           ...\n",
+            "            z DEFAULT 2\n                      ^\n           )\n",
+        },
+        .never = "(1)",
+    },
+    // A row of one key, both sides of it, and how many more there are.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = wide ++ "INSERT INTO w (k, a, h) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);",
+        .initial = wide ++ "INSERT INTO w (k, a, h) VALUES (1, 1, 1), (2, 2, 7), (4, 4, 4);",
+        .says = &.{
+            "          schema.sql makes:     k = 2, h = 2\n" ++
+                "          the migrations make: k = 2, h = 7\n" ++
+                "          rows only schema.sql makes: 2; only the migrations: 2\n",
+        },
+    },
+    // A row that one side does not have.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = "CREATE TABLE t (id, n); INSERT INTO t VALUES ('a', NULL);",
+        .initial = "CREATE TABLE t (id, n);",
+        .says = &.{"schema.sql makes:     id = 'a', n = NULL\n" ++
+            "          the migrations make: no such row\n" ++
+            "          rows only schema.sql makes: 1; only the migrations: 0\n"},
+    },
+    .{
+        .kind = .schema_rows_differ,
+        .schema = "CREATE TABLE t (id, n); INSERT INTO t VALUES ('a', 1);",
+        .initial = "CREATE TABLE t (id, n); INSERT INTO t VALUES ('a', 1), ('a', 1);",
+        .says = &.{"schema.sql makes:     no such row\n" ++
+            "          the migrations make: id = 'a', n = 1\n"},
+    },
+    // Long values: the part that differs.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = "CREATE TABLE t (id, n);\n\nINSERT INTO t VALUES (1, '" ++ long ++ "one');",
+        .initial = "CREATE TABLE t (id, n);\n\nINSERT INTO t VALUES (1, '" ++ long ++ "two');",
+        .says = &.{ "id = 1, n = ...x", "xone'\n", "xtwo'\n" },
+        .never = "x" ** 41,
+    },
+    // Not cut within a character.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = "CREATE TABLE t (id); INSERT INTO t VALUES ('" ++ "\u{e9}" ** 60 ++ "');",
+        .initial = "CREATE TABLE t (id);",
+        .says = &.{"schema.sql makes:     id = '" ++ "\u{e9}" ** 19 ++ "...\n"},
+    },
+    // On one line.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = "CREATE TABLE t (id); INSERT INTO t VALUES ('a\nb');",
+        .initial = "CREATE TABLE t (id);",
+        .says = &.{"schema.sql makes:     id = 'a\\nb'\n"},
+    },
+    // Many columns.
+    .{
+        .kind = .schema_rows_differ,
+        .schema = wide ++ "INSERT INTO w VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9);",
+        .initial = wide,
+        .says = &.{"k = 1, a = 2, b = 3, c = 4, d = 5, e = 6, and 3 more columns\n"},
+    },
+};
+const checks = "\n b CHECK (1),\n" ++ " -- a line\n" ** 20;
+
+test "a project's tables: what differs is shown, from both sides, and bounded" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    for (&differences, 0..) |*case, index| {
+        var built = try files_build(arena, &.{
+            .{ "schema.sql", case.schema }, .{ first, case.initial }, .{ second, case.second },
+        });
+        const text = try built.text(arena);
+        errdefer std.debug.print("case {d}:\n{s}", .{ index, text });
+        const errors = built.diagnostics.errors_slice();
+        try testing.expectEqual(@as(usize, 1), errors.len);
+        try testing.expectEqual(case.kind, errors[0].kind);
+        for (case.says) |says| {
+            errdefer std.debug.print("not said: {s}\n", .{says});
+            try testing.expect(std.mem.indexOf(u8, text, says) != null);
+        }
+        try testing.expect(std.mem.indexOf(u8, text, case.never) == null);
+    }
 }
 
 test "a project's tables: a statement is written only when it was run and brought agreement" {
@@ -302,15 +476,27 @@ test "a project's tables: a statement is written only when it was run and brough
     defer arena_state.deinit();
 
     const arena = arena_state.allocator();
+    const note = "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT ";
     const columns = [_]struct { []const u8, bool }{
         // The column, and whether its ALTER TABLE is offered.
-        .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT", true },
+        .{ note, true },
         .{
             "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT CHECK (note != ','), CHECK (1)",
             false,
         },
         .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT DEFAULT ('a' || 'b')", false },
         .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT NOT NULL", false },
+        // What SQLite adds to no table, or only to one without rows.
+        .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT DEFAULT CURRENT_TIMESTAMP", false },
+        .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT DEFAULT (datetime('now'))", false },
+        .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT NOT NULL DEFAULT NULL", false },
+        .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT UNIQUE", false },
+        .{ "id TEXT, name TEXT NOT NULL, note TEXT PRIMARY KEY", false },
+        .{ note ++ "DEFAULT 'a' REFERENCES items (id)", false },
+        .{ note ++ "DEFAULT 'a' CHECK (note != 'a')", false },
+        .{ note ++ "NOT NULL DEFAULT '' CHECK (name != note)", false },
+        .{ note ++ "REFERENCES items (id)", true },
+        .{ note ++ "NOT NULL DEFAULT 'a' CHECK (note != '')", true },
         .{ "id TEXT PRIMARY KEY, note TEXT, name TEXT NOT NULL", false },
         .{ "id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT, more TEXT", false },
     };
@@ -320,11 +506,30 @@ test "a project's tables: a statement is written only when it was run and brough
         const text = try built.text(arena);
         errdefer std.debug.print("{s}\n{s}", .{ case[0], text });
         try testing.expectEqual(.schema_not_migrated, built.diagnostics.errors_slice()[0].kind);
-        const offered = std.mem.indexOf(u8, text, "ADD COLUMN note TEXT;") != null;
+        const offered = std.mem.indexOf(u8, text, "ALTER TABLE items ADD COLUMN note") != null;
         try testing.expectEqual(case[1], offered);
         const any = std.mem.indexOf(u8, text, "-- migrations/0002") != null;
         try testing.expectEqual(case[1], any);
     }
+}
+
+test "a project's tables: a column with a parent by default is not written for a developer" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    // The row its default names is there, in this database: in one that
+    // exists it may have been deleted.
+    const arena = arena_state.allocator();
+    const row = "INSERT INTO items (id, name) VALUES ('a', 'one');\n";
+    var built = try files_build(arena, &.{
+        .{ "schema.sql", "CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT NOT NULL, " ++
+            "note TEXT DEFAULT 'a' REFERENCES items (id));\n" ++ row },
+        .{ first, items ++ row },
+    });
+    const text = try built.text(arena);
+    errdefer std.debug.print("{s}\n", .{text});
+    try testing.expectEqual(.schema_not_migrated, built.diagnostics.errors_slice()[0].kind);
+    try testing.expect(std.mem.indexOf(u8, text, "ADD COLUMN") == null);
 }
 
 test "a project's tables: too many files, and one that cannot be read" {

@@ -6,6 +6,34 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#97](https://github.com/hireAlanAyala/tiger_web/pull/97)
+
+  Four mistakes that passed in silence stop, and say what they are.
+
+  - Breaking: `undefined`, `NaN` or an object given to SQL, and `undefined` in what a worker, an
+    action, `page.run` or `session` is given, throws at the line that gave it. Write `null` where
+    empty is meant, and leave `session` out for no change. Before, SQL stored NULL.
+  - Breaking: reading a column its query did not return, or a name its prefetch did not, throws
+    and lists the names there are. Use `"name" in row` where one function reads rows of several
+    queries.
+  - The server reads back the settings its safety rests on, and refuses to start on a database
+    that did not take one. A handler's SQL may run no `PRAGMA`: the build refuses it, and
+    `SELECT ... FROM pragma_...`.
+  - `zig build scripts -- seeds` runs the seeded tests from many seeds, every night on GitHub.
+
+- [#95](https://github.com/hireAlanAyala/tiger_web/pull/95)
+
+  The build refuses a handler's SQL that does not fit the project's tables. Before, a misspelt
+  column passed the build and failed every request that ran it.
+
+  - Each statement is prepared by SQLite on the tables `schema.sql` makes, with the refusals the
+    server has (`src/framework/authorizer.zig`). New errors: `sql_column_unknown`,
+    `sql_table_unknown`, `sql_not_prepared`, and `sql_values_count` for a call that gives another
+    number of values than its SQL has parameters.
+  - Breaking for a project whose SQL never worked: SQL that always fails is an error of the build,
+    also where the handler catches it.
+  - `schema_object_differs` and `schema_rows_differ` show the first difference from both sides.
+
 - [#91](https://github.com/hireAlanAyala/tiger_web/pull/91)
 
   A new project type-checks, says once why its handlers do not load, and installs with no

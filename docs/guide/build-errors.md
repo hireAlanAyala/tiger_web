@@ -2279,6 +2279,77 @@ error[write_replace]: a write replaces rows (REPLACE)
   = help: write an upsert, which changes the one row it names, and say its row: `db.execute("INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET n = excluded.n", ctx.id, n).expectRows(1);`
 ```
 
+## `sql_column_unknown`
+
+SQL names a column that is not there.
+
+```
+error[sql_column_unknown]: SQL names a column that is not there
+ --> src/orders.ts:3:40
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query("SELECT id, totl FROM orders WHERE id = ?1", ctx.id) };
+  |                                        ^^^^ no column `totl`; there is `orders.total`
+  |
+  = in: [prefetch] .get_order
+  = why: the server runs this SQL on the tables `schema.sql` makes, where SQLite refuses it: whatever runs it would fail, each time
+  = help: name a column the table has. A new column is made in `schema.sql` and in a migration: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+          `orders`, last changed by 0001_initial.sql, has: id, total, state
+```
+
+## `sql_table_unknown`
+
+SQL names a table that is not there.
+
+```
+error[sql_table_unknown]: SQL names a table that is not there
+ --> src/orders.ts:3:44
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query("SELECT id FROM receipts WHERE id = ?1", ctx.id) };
+  |                                            ^^^^^^^^ no table `receipts`
+  |
+  = in: [prefetch] .get_order
+  = why: the server runs this SQL on the tables `schema.sql` makes, where SQLite refuses it: whatever runs it would fail, each time
+  = help: name a table the project has. A new table is made in `schema.sql` and in a migration: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+          The tables are: orders, stock
+```
+
+## `sql_not_prepared`
+
+SQL that SQLite cannot run on the project's tables.
+
+```
+error[sql_not_prepared]: SQL that SQLite cannot run on the project's tables
+ --> src/orders.ts:3:44
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query("SELECT id FORM orders WHERE id = ?1", ctx.id) };
+  |                                            ^^^^^^ SQLite's words: near "orders": syntax error
+  |
+  = in: [prefetch] .get_order
+  = why: the server runs this SQL on the tables `schema.sql` makes, where SQLite refuses it: whatever runs it would fail, each time
+  = help: correct the statement; or, when SQLite's words are about a view or a trigger the statement uses, correct that in `schema.sql` and in a migration
+          `orders`, last changed by 0001_initial.sql, has: id, total, state
+```
+
+## `sql_values_count`
+
+a call gives its SQL more or fewer values than the SQL has parameters.
+
+```
+error[sql_values_count]: a call gives its SQL more or fewer values than the SQL has parameters
+ --> src/orders.ts:3:19
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { order: db.query("SELECT total FROM orders WHERE id = ?1") };
+  |                   ^^^^^^^^ its SQL has 1 parameter and it gives 0 values
+  |
+  = in: [prefetch] .get_order
+  = why: the server binds one value to each parameter, `?1` to the first value after the SQL, and refuses a statement that is given another number
+  = help: a statement has as many parameters as the highest number in it: `?3` alone makes three. Give a value for each, and none more
+```
+
 ## `client_tagged_template`
 
 a handler, a signals script or `{{ }}` in a tagged template.
@@ -4121,13 +4192,20 @@ schema.sql and the migrations make two different things of one name.
 
 ```
 error[schema_object_differs]: schema.sql and the migrations make two different things of one name
- --> schema.sql:1:14
+ --> schema.sql:3:22
   |
-1 | CREATE TABLE items (
-  |              ^^^^^ `items` is not as the migrations leave it
+2 |   id TEXT PRIMARY KEY,
+3 |   name TEXT NOT NULL CHECK (name != '')
+  |                      ^^^^^ `CHECK` here, `)` after the migrations
   |
   = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ. They are compared word by word: the order of the columns, every default and every constraint; not the comments, the white space or the case of a word
   = help: write the change as the next migration, or copy the words from one to the other if they mean the same. A constraint on a table that exists needs the table made again: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+          `items` as the migrations leave it, last changed by 0001_initial.sql:
+          CREATE TABLE items (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+          )
+          ^
 ```
 
 ## `schema_rows_differ`
@@ -4143,6 +4221,8 @@ error[schema_rows_differ]: schema.sql and the migrations put different rows in a
   |
   = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ, rows included
   = help: write the same INSERT, value for value, in `schema.sql` and in a migration; a value that is random is written as a literal
+          schema.sql makes:     name = 'free', seats = 3
+          the migrations make: name = 'free', seats = 2
 ```
 
 ## `schema_row_from_clock`

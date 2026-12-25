@@ -25,6 +25,7 @@ database to it when it starts. The code: `src/framework/migrations.zig`
 | Numbers run from 0001, none missing, none twice; nothing else is in `migrations/` | the build | as above |
 | A migration holds no BEGIN, COMMIT, SAVEPOINT, ATTACH, PRAGMA (but `quick_check`, which SQLite runs itself for some `ADD COLUMN`), temporary object or `tiger_web_` name | SQLite's authorizer | the build, and again at the start |
 | No column that SQLite adds only to an empty table | the build, from SQLite's own program for the statement (`EXPLAIN`) | the build |
+| Every handler's SQL can be prepared on the tables `schema.sql` makes, and is given a value for each parameter where the call's text says how many it gives | the build: SQLite, never running it, with foreign keys on and the server's own refusals (`framework/authorizer.zig`) | the build (`src/annotation_queries.zig`) |
 | The files compiled into the server are the ones the build checked | their SHA-256 (`digests_verify`) | every start |
 | The database's migrations are the first of the server's, unchanged | the record, `tiger_web_migrations` | every start |
 | The tables are as the last migration left them | the copy of them, `tiger_web_schema` | every start |
@@ -133,6 +134,10 @@ newer than itself. Ship a risky one alone.
 
 ## Not done
 
+- SQL that a Zig handler names by a constant (`sql.orders.insert`) is not
+  prepared by the build, nor are a Zig call's values counted: the scanner
+  reads a handler's text and does not evaluate Zig. SQL written at the
+  call is prepared.
 - No copy of the database is made before a migration: the developer's
   backup is the way back, and the guide says so. An automatic one would
   cost the database's size and a pause at every deploy.
@@ -168,3 +173,9 @@ And on the tools for migrations:
   migration to a real database is the start's, because only the server
   has that database. A wish for a new command is first answered with a
   better build error.
+- **An error gives what is needed to write the fix, and not the fix**:
+  what differs, where, both sides, and the table as it is, for a reader
+  who is often an AI. SQL is offered only where it is one small
+  statement that was proved right: the `ADD COLUMN` of a forgotten
+  column, run first, and its default given to a row
+  (`migration_written`). Never a guess, never a query rewritten.

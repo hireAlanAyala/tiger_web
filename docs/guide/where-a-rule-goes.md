@@ -153,9 +153,14 @@ tiger_web.db: applying migration 2 (0002_add_items_weight.sql)
 tiger_web.db: migration 2 applied in 1 ms
 ```
 
-Then use the column in your handlers, and commit both files. The first
-start of the deployed server applies the migration to its database and
-says so. Copy the database first ([backups](build-dev-deploy.md)): a
+Then use the column in your handlers, and commit both files. The build
+has SQLite prepare the SQL of every handler on the tables `schema.sql`
+makes, so a misspelt name, or a column that a migration dropped or renamed
+and a handler still uses, is an error of the build at that place in the
+handler, with the columns the table has.
+
+The first start of the deployed server applies the migration to its
+database and says so. Copy the database first ([backups](build-dev-deploy.md)): a
 build without the migration does not start on it any more.
 
 **The rules of a migration.**

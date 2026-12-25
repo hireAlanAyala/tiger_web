@@ -32,8 +32,10 @@ pub fn example(kind: diagnostic.Kind) ?Example {
             .path = schema,
             .source = "CREATE TABLE items (\n  id TEXT PRIMARY KEY,\n" ++
                 "  name TEXT NOT NULL CHECK (name != '')\n);\n",
-            .at = "items",
-            .name = "items",
+            .at = "CHECK",
+            .name = "`CHECK` here, `)` after the migrations",
+            .help_code = "`items` as the migrations leave it, last changed by " ++
+                "0001_initial.sql:\n" ++ items ++ "\n)\n^",
         },
         .schema_rows_differ => .{
             .path = schema,
@@ -41,6 +43,8 @@ pub fn example(kind: diagnostic.Kind) ?Example {
                 "INSERT INTO plans VALUES ('free', 3);\n",
             .at = "plans",
             .name = "plans",
+            .help_code = "schema.sql makes:     name = 'free', seats = 3\n" ++
+                "the migrations make: name = 'free', seats = 2",
         },
         .schema_row_from_clock => .{
             .path = schema,
