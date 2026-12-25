@@ -1,5 +1,6 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
-import { price, worker } from "tigerweb-node";
+import { worker } from "tigerweb-node";
+import { price } from "./money.js";
 
 // [route] .complete_order
 // match POST /orders/:id/complete

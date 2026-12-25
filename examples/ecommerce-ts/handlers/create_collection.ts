@@ -4,8 +4,8 @@ import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleCont
 // match POST /collections
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
-  const name = String(parsed.name || "");
-  if (name.length === 0) return null;
+  const name = parsed.name;
+  if (typeof name !== "string" || name.length === 0) return null;
   // The client names it: 32 lowercase hex digits (create_order.ts).
   const id = String(parsed.id || "");
   if (!/^[0-9a-f]{32}$/.test(id)) return null;

@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { price } from "tigerweb-node";
+import { price } from "./money.js";
 
 // [route] .list_orders
 // match GET /orders

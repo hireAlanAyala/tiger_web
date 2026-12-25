@@ -792,6 +792,7 @@ comptime {
     _ = @import("project_tests_handle_answers.zig");
     _ = @import("project_tests_first_app.zig");
     _ = @import("project_tests_load_failure.zig");
+    _ = @import("project_tests_assert.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -2606,6 +2607,20 @@ test "example shop: an order is checked before it is placed" {
     for (refused) |body| {
         const answer = try dev.request_with_cookie(.POST, "/orders", body, cookie);
         try std.testing.expectEqualStrings("invalid request\n", answer.response.body);
+    }
+    // Nor are these products: a name that is not a text is not made one,
+    // and a price or a stock that was not sent is not zero.
+    for ([_][]const u8{
+        "\"name\":{},\"price_cents\":1,\"inventory\":1}",
+        "\"name\":7,\"price_cents\":1,\"inventory\":1}",
+        "\"name\":\"Lamp\",\"inventory\":1}",
+        "\"name\":\"Lamp\",\"price_cents\":1}",
+    }) |rest| {
+        const body = try shell.fmt("{{\"id\":\"{s}\",{s}", .{ order_id, rest });
+        const new = try dev.request(.POST, "/products", body);
+        try std.testing.expectEqualStrings("invalid request\n", new.body);
+        const edit = try dev.request(.PUT, "/products/" ++ product_id, body);
+        try std.testing.expectEqualStrings("invalid request\n", edit.body);
     }
     // Not JSON: `route` throws, and the request fails with nothing applied.
     const malformed = try dev.request_with_cookie(.POST, "/orders", "{\"id\":", cookie);

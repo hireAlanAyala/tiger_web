@@ -49,6 +49,7 @@ import { runWorker, RunScope } from "./action.js";
 import { controlConnect, readyPayload } from "./sidecar.js";
 import type { SidecarRegistry } from "./dispatch.js";
 import { assert } from "./types.js";
+import { assertion_name } from "./assert.js";
 
 /** What a run did, as its RESULT says it. */
 export type WorkerResult =
@@ -244,7 +245,7 @@ export class WorkerHost {
         ? { kind: "none" }
         : { kind: "named", operation: call.operation, id: call.id, data: call.data };
     } catch (e: any) {
-      const text = String(e?.message || e || "the worker threw");
+      const text = String(e?.message || e || "the worker threw") + assertionPlace(e);
       this.report(`[worker] .${run.worker} failed: ${text}`);
       // For the server's log and the failure record. Cut to what a
       // RESULT may carry.
@@ -457,6 +458,16 @@ export class WorkerHost {
     }
     return mode === "queryAll" ? rows : (rows.length > 0 ? rows[0] : null);
   }
+}
+
+/** Where a failed assertion was made, " (at charge (/app/src/x.ts:9:3))",
+ *  or "" for anything else thrown: an assertion has no message, so its
+ *  line is what the log and the failure record say of it. As a request's
+ *  failure says it (dispatch.ts, `answerCall`). */
+function assertionPlace(thrown: any): string {
+  if (thrown?.name !== assertion_name) return "";
+  const at = /^\s+(at .+)$/m.exec(String(thrown.stack ?? ""));
+  return at === null ? "" : ` (${at[1]})`;
 }
 
 /** The context of a run, from its CALL's args: [id:16 LE][data JSON].
