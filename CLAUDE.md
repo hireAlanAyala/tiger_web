@@ -162,9 +162,11 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # queue: three full runs at once. The gates: ci -- smoke (fmt,
 # check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
-# unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
-# test-integration, test-project, test-client. What CI runs beyond them (npm
-# ci, the example's own build, the seeded fuzz run): the top of
+# example (the TypeScript example's production build and the freshness of
+# its tigerweb/, as CI's clients job; needs `npm ci` in examples/ecommerce-ts
+# and says so), unit-test, bench, test, test-sidecar, fuzz -- smoke,
+# test-adapter, test-integration, test-project, test-client. What CI runs
+# beyond them (npm ci, the native addon, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --keep-going
