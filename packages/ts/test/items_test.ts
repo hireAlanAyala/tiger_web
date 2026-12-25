@@ -80,6 +80,10 @@ check(js("x", { deep }).kind === "js", "js: nested to the limit");
 throws(() => js("x", { deep: [deep] }), `nests more than ${json_depth_max} deep`,
   "js: one level more");
 
+throws(() => js("x(total)", { total: undefined } as any), "page.run(code, values): values' total " +
+  "is undefined, which JSON cannot carry; write null if empty is meant", "js: undefined");
+throws(() => js("x(o)", { o: { rate: NaN } }), "values' o.rate is NaN", "js: NaN");
+
 // --- signals
 check(signals({ draft: "", count: -2.5, open: true }).text ===
   '{"draft":"","count":-2.5,"open":true}', "signals: one line");

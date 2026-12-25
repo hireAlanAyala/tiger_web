@@ -188,6 +188,24 @@ that trying again will not help: the same request fails the same way.
 The log line:
 `sidecar failed: .<action> (...): [prefetch] .<action>: ...`.
 
+## A value a query or a write is given
+
+A parameter is `null`, a number, a string, a boolean, a bigint or a
+`Uint8Array`. `null` is SQL's NULL. Anything else is refused where you
+give it, in a `prefetch`, a `handle` and a worker alike: the action
+fails, nothing of it is saved, and the server's log and the failure's
+record name the value, the SQL and your line:
+
+```
+[handle] .create_product: db.execute: ?2 is undefined, as a misspelt name is; write null if empty is meant. The SQL: INSERT INTO products (id, price_cents) VALUES (?1, ?2)
+```
+
+`undefined` is what `ctx.data.pirce` reads as. It is never stored as
+NULL for you. A field a client may leave out is one you name: give it a
+value in `route` (`note: parsed.note ?? null`), or where you use it
+(`ctx.data.note ?? null`). `NaN` is refused too: SQLite has none, and
+would store NULL. `Infinity` is a number SQLite keeps.
+
 ## One round trip or two
 
 A query's SQL is written out where it is run: the first argument of
@@ -228,7 +246,9 @@ query reads is one the build follows: a path parameter
 (`req.params.id`), a field of the JSON body, or a `// query` parameter
 passed on as it is (`req.params.q`), or with a string for when it is
 missing: `req.params.q ?? "none"` (missing), `req.params.q || "none"`
-(missing or empty). The server reads the query as `route` is given it,
+(missing or empty), or `req.params.q ?? null` for no value: the query
+is given NULL. One passed on as it is fails the action when the client
+leaves it out. The server reads the query as `route` is given it,
 `+` a space and `%20` decoded alike, the first `q` of several, so the
 rows are the ones two trips would give. A query with characters that
 are not ASCII (a browser sends them escaped), or a value too long to

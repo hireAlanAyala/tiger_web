@@ -330,6 +330,11 @@ text in the next, so every value carries its own tag.
 | blob | 0x04 | u16 BE length + bytes (an empty blob is length 0, not null) |
 | null | 0x05 | nothing |
 
+A handler's null is the only value written as null. A value the
+language has for "not there" (`undefined`), and a float that is NaN,
+which SQLite would store as NULL, are refused where the handler gives
+them, the CALL answered as a failure that names the parameter.
+
 ## Function-Specific Payloads
 
 ### The operation's context: its time, who is asking, its seed, its order of dispatch
@@ -448,7 +453,10 @@ The route section says whether the handler's `route` still has to run.
   result (the manifest lists them per operation, under `queries`) and
   compare them with `params`, byte for byte. If they differ, the rows
   are for the wrong parameters and must not reach `handle`: answer
-  `rerouted` with this same operation's `route_prefetch` result. The
+  `rerouted` with this same operation's `route_prefetch` result. A
+  field the data does not have (`undefined`) is not the NULL the server
+  sent for it: the prefetch, run in its place, refuses the value, and
+  the CALL fails. A field that is null is NULL. The
   server then runs the queries as declared and sends a second
   `handle_render`. A route that takes its id from the body is the
   usual case.

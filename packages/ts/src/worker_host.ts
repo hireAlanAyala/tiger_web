@@ -42,7 +42,7 @@ import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams } from "./serde.ts";
-import { statementRefusal } from "./answer.ts";
+import { statementRefusal, thrownAt } from "./answer.ts";
 import { crcFrame, sequenceNext } from "./shm_layout.ts";
 import { shmAddon, idle_after_ms } from "./shm_client.ts";
 import {
@@ -260,8 +260,10 @@ export class WorkerHost {
     this.run = run;
     const scope = new RunScope(worker, new Set(entry.operations), this.operationValues);
     const db = {
-      query: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "query"),
-      queryAll: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "queryAll"),
+      query: (sql: string, ...params: unknown[]) =>
+        this.query(run, db.query, sql, params, "query"),
+      queryAll: (sql: string, ...params: unknown[]) =>
+        this.query(run, db.queryAll, sql, params, "queryAll"),
     };
     // A copy: the run goes on after this turn, and the slot's bytes are
     // the server's to write over.
@@ -329,9 +331,11 @@ export class WorkerHost {
     workerSlotAnswered(buf, header);
   }
 
-  /** A query of `run`'s, over the QUERY sub-protocol of its slot. */
+  /** A query of `run`'s, over the QUERY sub-protocol of its slot.
+   *  `call` is the function the worker called: a statement refused here
+   *  has its stack start at the worker's line. */
   private query(
-    run: Run, sql: string, params: unknown[], mode: "query" | "queryAll",
+    run: Run, call: Function, sql: string, params: unknown[], mode: "query" | "queryAll",
   ): Promise<any> {
     // A run the server stopped sends nothing more: its slot is not a
     // place to write, and nothing would answer.
@@ -353,7 +357,7 @@ export class WorkerHost {
       const length = this.queryEncode(run.requestId, queryId, String(sql), params, mode);
       return this.querySend(run, queryId, length, mode, String(sql));
     } catch (e) {
-      return Promise.reject(e);
+      return Promise.reject(e instanceof Error ? thrownAt(e, call) : e);
     }
   }
 

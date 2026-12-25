@@ -21,7 +21,7 @@ import {
   items_max, ItemKind,
 } from "./protocol_generated.ts";
 import type { RenderItem } from "./items.ts";
-import { readRowSet, writeParams, writeText16 } from "./serde.ts";
+import { readRowSet, valueRefusal, writeParams, writeText16 } from "./serde.ts";
 import { assert, type DispatchOrder } from "./types.ts";
 import { random_seed_size } from "./random.ts";
 import type { Dispatch } from "./worker.ts";
@@ -68,13 +68,17 @@ export const prefetch_key_max = 0xFF;
 /// What is wrong with a statement, for the server's limits, or null.
 /// `sql` is the statement as it is sent. A text or blob parameter is
 /// at most `cell_value_max` bytes, the one limit of a value, read or
-/// written (protocol.zig): what a write stores, a read returns.
+/// written (protocol.zig): what a write stores, a read returns. A value
+/// SQL cannot be given as it is (`valueRefusal`: undefined, NaN, an
+/// object) is refused by its place in the statement, `?2`, with the SQL.
 export function statementRefusal(sql: string, params: unknown[]): string | null {
   const bytes = Buffer.byteLength(sql, "utf8");
   if (bytes === 0 || bytes > sql_max) return `the SQL is ${bytes} bytes; it is 1 to ${sql_max}`;
   if (params.length > params_max) return `${params.length} parameters; the most is ${params_max}`;
   for (let i = 0; i < params.length; i++) {
     const param = params[i];
+    const refusal = valueRefusal(param);
+    if (refusal !== null) return `?${i + 1} ${refusal}. The SQL: ${sqlShown(sql)}`;
     let size = 0;
     if (typeof param === "string") size = Buffer.byteLength(param, "utf8");
     else if (param instanceof Uint8Array) size = param.length;
@@ -84,6 +88,17 @@ export function statementRefusal(sql: string, params: unknown[]): string | null 
     }
   }
   return null;
+}
+
+/// The most characters of a statement an error shows: enough to know
+/// which it is, and short of the `failure_text_max` (1024 bytes) that
+/// reaches the server's log, with the line that made it after it.
+const sql_shown_max = 200;
+
+/// A statement on one line, cut to `sql_shown_max`.
+function sqlShown(sql: string): string {
+  const line = sql.replace(/\s+/g, " ").trim();
+  return line.length <= sql_shown_max ? line : `${line.slice(0, sql_shown_max)}...`;
 }
 
 /// `error`, with its stack starting at whoever called `call`: the
@@ -226,7 +241,7 @@ export function statusRead(returned: unknown): string {
 export const status_unknown_max = 256;
 
 /// The session change a handle returned beside its status, `session`
-/// of `{ status, session }`: absent, `"signOut"`, `{ signIn: id }`,
+/// of `{ status, session }`: left out, `"signOut"`, `{ signIn: id }`,
 /// `{ signIn: id, revoke: true }` or `{ revoke: id }`, with `id` the 32
 /// hex characters of a user id that is not zero. `browser` is false for
 /// an operation a worker submits and a cron's run, which have none: a change of
@@ -243,8 +258,15 @@ export function sessionRead(
       `[handle] .${operation}: \`sessionAction\` is gone; return ` +
       `\`session: { signIn: id }\` or \`session: "signOut"\``);
   }
+  if (!Object.hasOwn(answer, "session")) return sessionNone;
   const session = answer.session;
-  if (session === undefined) return sessionNone;
+  // Written, and undefined: a name misspelt, most likely. Read as no
+  // change it would sign nobody in, and say nothing.
+  if (session === undefined) {
+    throw new Error(
+      `[handle] .${operation}: session is undefined; leave it out for no change, or it is ` +
+      sessionShapes);
+  }
   let read: SessionAnswer | null = null;
   if (session === "signOut") {
     read = sessionSignOut;

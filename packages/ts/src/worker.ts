@@ -107,7 +107,7 @@ export function idBytes(id: string): Uint8Array {
  * and `given` says what it is for. Returns the JSON, or why `body` is
  * not one: an object that writes as something else (a `toJSON` that
  * returns an array) is refused as well, since the rule is on what is
- * sent.
+ * sent. So is one that holds a value JSON would lose (`jsonLoss`).
  */
 export function bodyJson(
   body: unknown, noun: string, given: string,
@@ -124,7 +124,43 @@ export function bodyJson(
   if (json === undefined || !json.startsWith("{")) {
     return { refused: `${noun} is an object, ${given}; written as JSON it is ${String(json)}` };
   }
+  const loss = jsonLoss(body);
+  if (loss !== null) return { refused: `${noun}'s ${loss}` };
   return { json };
+}
+
+/**
+ * The first value in `body` that JSON.stringify loses without a word:
+ * undefined, a function or a symbol (the key is left out; in an array,
+ * null is written) and NaN or an infinity (null is written). Said after
+ * the owner's noun ("the data's order.total is undefined; ..."), or
+ * null when there is none. For values a developer's code made, which
+ * the reader on the other side cannot tell from ones meant to be empty;
+ * not for a route's `data`, which holds what a client sent or did not.
+ * Only for a body JSON.stringify has written: it has no cycle.
+ */
+export function jsonLoss(body: unknown): string | null {
+  // The path to each object JSON.stringify opens, by the object it
+  // reads the keys of: `this` in the replacer.
+  const paths = new Map<unknown, string>();
+  let found: string | null = null;
+  JSON.stringify(body, function (this: unknown, key: string, value: unknown) {
+    if (found !== null) return null;
+    const holder = paths.get(this);
+    // The first call is for the body itself, under the key "".
+    const path = holder === undefined ? "" : Array.isArray(this) ? `${holder}[${key}]`
+      : holder === "" ? key : `${holder}.${key}`;
+    if (value !== null && typeof value === "object") paths.set(value, path);
+    const lost = value === undefined || typeof value === "function" ||
+      typeof value === "symbol" || (typeof value === "number" && !Number.isFinite(value));
+    if (lost && holder !== undefined) {
+      const what = typeof value === "function" || typeof value === "symbol"
+        ? `a ${typeof value}` : String(value);
+      found = `${path} is ${what}, which JSON cannot carry; write null if empty is meant`;
+    }
+    return value;
+  });
+  return found;
 }
 
 /** A value, for what a refusal says: its JSON where it has one. */

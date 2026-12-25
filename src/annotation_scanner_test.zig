@@ -3381,6 +3381,17 @@ test "route trace: a declared query parameter, as it is or with ?? or || and a s
     try expectEqualStrings("a b", filled.fallback);
     try expectEqualStrings("", trace.field("other").query_param.fallback);
 
+    // `?? null`: NULL when it is absent, a query parameter or a field
+    // of the body.
+    const nulled = test_route_trace_query(arena,
+        \\  const parsed = JSON.parse(req.body || "{}");
+        \\  return { data: { q: req.params.q ?? null, note: parsed.note ?? null } };
+    );
+    try expect(nulled.field("q").query_param.absent == .null_value);
+    try expectEqualStrings("q", nulled.field("q").query_param.name);
+    try expect(nulled.field("note").body_field.absent == .null_value);
+    try expectEqualStrings("note", nulled.field("note").body_field.field);
+
     // Not followed: a fallback that is not one string, a template with
     // a substitution, a name of a path parameter too, a name every
     // object has, String() with no fallback, a fallback stacked on a
@@ -3395,10 +3406,13 @@ test "route trace: a declared query parameter, as it is or with ?? or || and a s
         \\    member: req.params.toString,
         \\    stringified: String(req.params.q),
         \\    stacked: q ?? "x",
+        \\    string_of_null: String(req.params.q ?? null),
+        \\    empty_is_null: req.params.q || null,
         \\  } };
     );
     for ([_][]const u8{
-        "number", "joined", "template", "id", "member", "stringified", "stacked",
+        "number",      "joined",  "template",       "id",            "member",
+        "stringified", "stacked", "string_of_null", "empty_is_null",
     }) |name| {
         errdefer std.debug.print("field {s}\n", .{name});
         try expect(not_followed.field(name) == .unknown);

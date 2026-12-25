@@ -273,6 +273,14 @@ take places from new requests'.
   Changing the object afterwards changes nothing. Over the limit, or
   with an id that is not 32 hex characters, the call throws and the
   run fails.
+- **Nothing in it is `undefined`.** JSON leaves `undefined` out, and
+  writes `NaN` and `Infinity` as `null`, without a word: an amount
+  misspelt here would be missing there. So a value like that, however
+  deep in the data, throws at the call (`action.payment_charged: the
+  data's charge_id is undefined, which JSON cannot carry; write null if
+  empty is meant`), and the same in `worker.<name>(id, data)`. Say
+  `null` for a field a provider may leave out:
+  `{ receipt: charge.receipt ?? null }`.
 
 ### The action a worker names
 

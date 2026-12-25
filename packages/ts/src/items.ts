@@ -50,6 +50,7 @@
 import {
   ItemKind, items_max, json_depth_max, page_max, selector_max,
 } from "./protocol_generated.ts";
+import { jsonLoss } from "./worker.ts";
 
 export type RenderItemKind = keyof typeof ItemKind;
 
@@ -177,6 +178,8 @@ export function pageMake(): Page {
           `the values the code reads, by name`);
       }
       const text = jsonLine("page.run(code, values)", { code, values: given });
+      const loss = jsonLoss(given);
+      if (loss !== null) throw new Error(`page.run(code, values): values' ${loss}`);
       push(state, "js", text, "page.run(code, values)");
     },
   });

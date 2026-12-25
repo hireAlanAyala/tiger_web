@@ -177,17 +177,49 @@ const I64_MAX = 2n ** 63n - 1n;
 const I64_MIN = -(2n ** 63n);
 
 /**
+ * Why SQL cannot be given `val` as it is, said after the name of the
+ * value ("?2 is undefined; ..."), or null when it can. The one rule of
+ * what a developer's value may be, checked at the call that gives it
+ * (`statementRefusal`, answer.ts), where the error can point at the
+ * line, and again by the writer below.
+ *
+ * `undefined` is what a misspelt name reads as. Written as NULL it
+ * would be stored, and nobody told. NaN is the same loss: SQLite has no
+ * NaN and stores NULL for it. The infinities are not lost: SQLite
+ * stores them, and gives them back.
+ */
+export function valueRefusal(val: unknown): string | null {
+  switch (typeof val) {
+    case "string": case "boolean": case "bigint": return null;
+    case "number":
+      return Number.isNaN(val)
+        ? "is NaN, which SQLite would store as NULL; write null if empty is meant" : null;
+    case "undefined":
+      return "is undefined, as a misspelt name is; write null if empty is meant";
+  }
+  if (val === null || val instanceof Uint8Array) return null;
+  const what = typeof val === "object" ? (Array.isArray(val) ? "an array" : "an object")
+    : `a ${typeof val}`;
+  return `is ${what}, and SQL takes null, a number, a string, a boolean, a bigint or a ` +
+    `Uint8Array`;
+}
+
+/**
  * Write a single typed parameter value.
  * JS type → wire type mapping:
  *   number → integer (if safe integer) or float
  *   string → text (length must fit u16)
  *   boolean → integer (0 or 1)
  *   Uint8Array → blob (length must fit u16)
- *   null/undefined → null
+ *   null → null
  *   bigint → integer (must fit i64)
+ * Throws for anything else, undefined and NaN among it (`valueRefusal`).
  */
 export function writeTypedParam(buf: DataView, pos: number, val: unknown): number {
-  if (val === null || val === undefined) {
+  const refusal = valueRefusal(val);
+  if (refusal !== null) throw new Error(`a parameter ${refusal}`);
+
+  if (val === null) {
     buf.setUint8(pos, TypeTag.null);
     return pos + 1;
   }
@@ -247,7 +279,7 @@ export function writeTypedParam(buf: DataView, pos: number, val: unknown): numbe
     return pos + val.length;
   }
 
-  throw new Error("unsupported param type: " + typeof val);
+  throw new Error("unreachable: valueRefusal refused it");
 }
 
 // --- Frame IO helpers ---

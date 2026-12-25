@@ -8,7 +8,7 @@
 // same handler input whichever way it arrived.
 
 import { matchRoute } from "./routing.ts";
-import { writeTypedParam } from "./serde.ts";
+import { valueRefusal, writeTypedParam } from "./serde.ts";
 import { params_max } from "./answer.ts";
 import { cell_value_max } from "./protocol_generated.ts";
 import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
@@ -259,24 +259,19 @@ const encoder = new TextEncoder();
 /**
  * Write one of the parameters the server's own queries would be given,
  * for comparing with what the server sent. Encoded by the one encoder
- * (`writeTypedParam`). A value SQL has no type for (an object, an
- * array) is written as NULL here and not refused: the comparison then
- * fails or not, and the handler's own `prefetch`, which is where such
- * a value would be an error, is what refuses it.
+ * (`writeTypedParam`), for a value `paramSize` gave a size.
  */
-export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: unknown): number {
-  switch (typeof value) {
-    case "number": case "bigint": case "string": case "boolean":
-      return writeTypedParam(dv, pos, value);
-  }
-  if (value instanceof Uint8Array) return writeTypedParam(dv, pos, value);
-  buf[pos] = 0x05;
-  return pos + 1;
+export function writeParam(dv: DataView, pos: number, value: unknown): number {
+  return writeTypedParam(dv, pos, value);
 }
 
 /**
  * The bytes `writeParam` writes for `value`, exactly; -1 for text or a
- * blob over `cell_value_max` (65535), which its u16 length cannot say.
+ * blob over `cell_value_max` (65535), which its u16 length cannot say,
+ * and for a value SQL cannot be given (`valueRefusal`: undefined, for a
+ * field `route` did not return; an object): the server sent NULL for
+ * it, and the handler's own `prefetch`, run in its place, is what
+ * refuses it, with its line.
  * Text is its UTF-8 bytes as the writer encodes them (`writeText16`, a
  * TextEncoder): a lone surrogate is U+FFFD, 3 bytes, as
  * `Buffer.byteLength` counts it.
@@ -284,6 +279,7 @@ export function writeParam(buf: Uint8Array, dv: DataView, pos: number, value: un
  * ASCII text that fits.
  */
 export function paramSize(value: unknown): number {
+  if (valueRefusal(value) !== null) return -1;
   switch (typeof value) {
     case "number": case "bigint": case "boolean": return 1 + 8;
     case "string": {
@@ -357,10 +353,11 @@ export function expectedParams(
       const value = paramValue(spec, msg);
       const size = paramSize(value);
       // Text or a blob longer than its u16 length can say is not what
-      // the server sent: its values are at most `cell_value_max`.
+      // the server sent: its values are at most `cell_value_max`. Nor
+      // is a value SQL cannot be given: the server's NULL is not it.
       if (size < 0) return -1;
       if (pos + size > out.length) return -1;
-      const end = writeParam(out, dv, pos, value);
+      const end = writeParam(dv, pos, value);
       assert(end === pos + size, "a parameter's size is the bytes written");
       pos = end;
     }
