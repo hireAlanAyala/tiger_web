@@ -1,5 +1,7 @@
 # Build, develop and deploy a project
 
+New here? Start with [Your first app](your-first-app.md).
+
 You are handed one program, `tiger-web`. Everything on this page is a
 subcommand of it.
 
@@ -39,15 +41,22 @@ Builds the server, applies `schema.sql`, starts the server, and
 watches `src/`. The server is started as a deployed one is (below,
 with your `.tigerweb` start hook as the command after `--`): it starts
 the sidecar that runs your TypeScript and, in a project with workers,
-2 worker processes, and starts each again when it dies. What a saved
-file causes depends on what changed:
+2 worker processes, and starts each again when it dies.
+
+It prints its address, `Tiger Web running on http://localhost:3000`,
+once a page can be served. After a saved file it says what was
+restarted, once that serves. Between the save and that line a page
+opened is the failure page. If the handlers do not start, or are not
+ready after 10 seconds, it says so and goes on watching: save a fix.
+
+What a saved file causes depends on what changed:
 
 | You changed | What happens | How long |
 |---|---|---|
 | The body of a handler | The server replaces the sidecar and the worker processes: it kills each, and starts it again at once with the new code. The server keeps running. A request waiting on the sidecar at that moment gets the failure page (nothing was changed); a worker that was running ends `"no_answer"` and its failure action runs ([workers](workers.md)); nothing is run again | about a second |
 | An action, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
 | Something that does not scan or compile | The error is printed. What was running keeps running | |
-| A handler file that does not load (a syntax error the scan does not see) | The sidecar prints the error and exits. The server starts it again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
+| A handler file that does not load (a syntax error the scan does not see) | The sidecar prints the error and exits, and `dev` says that your handlers did not start. The server starts it again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
 | `schema.sql` | A message asks you to restart `dev` | |
 
 Across a server restart the database and its write-ahead log are kept,
