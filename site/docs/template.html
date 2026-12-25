@@ -37,6 +37,7 @@ section[hidden]{display:none}
 .pager a span{display:block;font-size:12px;font-weight:400;color:var(--soft)}
 .pager a.next{text-align:right;margin-left:auto}
 .pager a:hover{border-color:var(--soft)}
+main footer{margin-top:40px;font-size:14px;color:var(--soft)}
 @media (max-width:760px){#menu{display:block}nav.side{display:none;position:fixed;top:56px;left:0;right:0;height:auto;max-height:calc(100vh - 56px);border-right:0;border-bottom:1px solid var(--line);z-index:2;padding:16px}body.open nav.side{display:block}}
 h1{font-size:clamp(28px,5vw,38px);line-height:1.1;letter-spacing:-.02em;margin:0 0 16px}
 p{margin:0 0 16px}
@@ -66,6 +67,7 @@ header a.home{color:var(--ink);text-decoration:none}header nav.top{display:flex;
 <main>
 {{SECTIONS}}
 <div class="pager" id="pager"></div>
+<footer>Created by Alan Marks</footer>
 </main>
 </div>
 <script>
