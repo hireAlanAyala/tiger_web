@@ -1,7 +1,6 @@
 // The pages and answers of the edges the tenth review found (the browser
 // test's sections L to P): markup whose names shadow the DOM's own, forms,
 // answers no SDK would write, and streams that fail.
-import { esc } from '../../../../ts/src/types.ts'
 import { pagePushUnchecked } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
@@ -12,7 +11,7 @@ const script = `<script type=application/json data-k-s=3>[]</script>`
 // shadows the form's own property of that name.
 function clobberForm(names, value) {
   return `<form id="cf" action="/clobber-submitted" data-k-h-submit="30" data-k-a-20=1 class="">` +
-    names.map((name) => `<input type="hidden" name="${esc(name)}" value="x">`).join('') +
+    names.map((name) => `<input type="hidden" name="${name}" value="x">`).join('') +
     `<span id="cf-v">${value}</span><button id="cf-go">go</button></form>`
 }
 
@@ -27,11 +26,11 @@ function livePart(shape, qty) {
 function clobberDocument(ctx, value, title) {
   const { clobber, shape, root } = ctx.prefetched
   return `<!DOCTYPE html>
-<html${root === '' ? '' : ` id="${esc(root)}"`}>
+<html${root === '' ? '' : ` id="${root}"`}>
 <head>${engineElement}<meta charset="utf-8"><title>${title}</title></head>
 <body>
 ${script}
-<div id="named">${clobber.document.map((name) => `<img name="${esc(name)}" alt="">`).join('')}</div>
+<div id="named">${clobber.document.map((name) => `<img name="${name}" alt="">`).join('')}</div>
 ${clobberForm(clobber.form, value)}
 <p id="c-message"><!--k:3--><!--/k--></p>
 ${livePart(shape, clobber.qty)}

@@ -1056,6 +1056,14 @@ run.
 
 ### Owed
 
+- **Done (2026-12-24): `esc` is out of the developer's source.** The
+  owner deferred escaping past the alpha (`docs/plans/todo.md`,
+  "Escaping in a render: after the alpha"): the example, the scaffold,
+  the client's stand-in pages and the guides write holes as plain
+  `${x}`, the SDK no longer exports `esc` (the function and its test are
+  deleted), and the guide says once, in "What a render writes", that the
+  alpha escapes nothing. What follows is the history of the road, for
+  when escaping is built.
 - Nothing enforces escaping today. **Not to be built now.** The owner,
   2026-12-22, asked which road the TypeScript adapter takes (a build
   check, the build inserting the escape, a tagged template): "I think

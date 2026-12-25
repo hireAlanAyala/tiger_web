@@ -52,8 +52,8 @@ pub fn example_place(kind: Kind) ?Example {
         },
         .client_srcdoc => .{
             .path = ts,
-            .source = page("<iframe srcdoc=\"${esc(preview)}\"></iframe>"),
-            .at = "${esc(preview)}",
+            .source = page("<iframe srcdoc=\"${preview}\"></iframe>"),
+            .at = "${preview}",
             .name = "a server value",
         },
         .client_script_type_not_exact => .{
@@ -117,7 +117,7 @@ pub fn example_place(kind: Kind) ?Example {
         },
         .client_literal_ends_open => .{
             .path = ts,
-            .source = "const open = '<p title=\"' + esc(title) + '\">x</p>';\n",
+            .source = "const open = '<p title=\"' + title + '\">x</p>';\n",
             .at = "\"' +",
             .name = "in a \"...\" value",
         },
@@ -178,7 +178,7 @@ pub fn example_place(kind: Kind) ?Example {
         },
         .client_raw_text_read_two_ways => .{
             .path = ts,
-            .source = page("<select><xmp><option title=\"</xmp>${esc(name)}</option></select>"),
+            .source = page("<select><xmp><option title=\"</xmp>${label}</option></select>"),
             .at = "<xmp>",
             .name = "xmp",
         },
@@ -570,8 +570,8 @@ pub fn example_code(kind: Kind) ?Example {
             .path = ts,
             .source = "// [render] .get_note\n" ++
                 "export function render(ctx: RenderContext, page: Page) {\n" ++
-                "  return `<p id=\"note\">${esc(ctx.prefetched.note.body)}</p>`;\n}\n",
-            .at = "return `<p id=\"note\">${esc(ctx.prefetched.note.body)}</p>`;",
+                "  return `<p id=\"note\">${ctx.prefetched.note.body}</p>`;\n}\n",
+            .at = "return `<p id=\"note\">${ctx.prefetched.note.body}</p>`;",
         },
         .client_js_code_not_literal => .{
             .path = ts,
@@ -580,7 +580,7 @@ pub fn example_code(kind: Kind) ?Example {
         },
         .client_selector_invalid => .{
             .path = ts,
-            .source = "page.html(`<li>${esc(item.name)}</li>`, { append: \"#list >\" });\n",
+            .source = "page.html(`<li>${item.name}</li>`, { append: \"#list >\" });\n",
             .at = "\"#list >\"",
             .name = "a `>`, `+` or `~` has nothing after it",
         },

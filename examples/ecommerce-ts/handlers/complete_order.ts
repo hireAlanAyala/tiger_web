@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
-import { esc, price, worker } from "tigerweb-node";
+import { price, worker } from "tigerweb-node";
 
 // [route] .complete_order
 // match POST /orders/:id/complete
@@ -52,7 +52,7 @@ export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      page.html(`<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}</div>`); return;
+      page.html(`<div class="card">Order ${o.id.slice(0, 8)}... &mdash; ${o.status} &mdash; ${price(o.total_cents)}</div>`); return;
     }
     case "not_found": page.html('<div class="error">Order not found</div>'); return;
     case "order_not_pending": page.html('<div class="error">Order is not pending</div>'); return;

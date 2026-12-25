@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc, price } from "tigerweb-node";
+import { price } from "tigerweb-node";
 
 // [route] .get_product
 // match GET /products/:id
@@ -26,13 +26,13 @@ export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const p = ctx.prefetched.product;
-      page.html(`<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
-        ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}` +
+      page.html(`<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)}` +
+        ` &mdash; inv: ${p.inventory} &mdash; v${p.version}` +
         (!p.active ? ` <span class="error">[inactive]</span>` : ``) +
-        `<div class="meta">${esc(p.id)}</div>` +
-        (p.description ? `<div class="meta">${esc(p.description)}</div>` : ``) +
-        (p.image_status === "ready" ? `<img src="${esc(p.thumbnail_url)}" alt="">` : ``) +
-        (p.image_status && p.image_status !== "ready" ? `<div class="meta">image: ${esc(p.image_status)}</div>` : ``) +
+        `<div class="meta">${p.id}</div>` +
+        (p.description ? `<div class="meta">${p.description}</div>` : ``) +
+        (p.image_status === "ready" ? `<img src="${p.thumbnail_url}" alt="">` : ``) +
+        (p.image_status && p.image_status !== "ready" ? `<div class="meta">image: ${p.image_status}</div>` : ``) +
         `</div>`); return;
     }
     case "not_found":

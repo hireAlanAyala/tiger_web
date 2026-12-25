@@ -1,5 +1,4 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc } from "tigerweb-node";
 
 // [route] .page_load_login
 // match GET /login
@@ -26,7 +25,7 @@ export function render(ctx: RenderContext, page: Page): void {
   // Who is signed in on this browser, if anyone.
   const account = ctx.prefetched.account;
   if (ctx.user !== null && account) {
-    page.html(`<div data-user="${esc(ctx.user)}">Signed in as ${esc(account.email)}</div>`); return;
+    page.html(`<div data-user="${ctx.user}">Signed in as ${account.email}</div>`); return;
   }
   page.html("<div>Login</div>");
 }

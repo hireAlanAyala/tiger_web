@@ -1,12 +1,11 @@
 // A live action whose render is a whole document. Its head changes with
 // the board's version: the title and a stylesheet's address.
-import { esc } from '../../../../ts/src/types.ts'
 import { engineElement } from './head.js'
 
 export function render(ctx, page) {
   const board = ctx.prefetched.board
   const lines = Array.from({ length: 60 }, (_, i) => `<p>line ${i}</p>`).join('')
-  const cards = board.cards.map((card) => `<li id="card-${esc(card.id)}">${esc(card.text)}</li>`).join('')
+  const cards = board.cards.map((card) => `<li id="card-${card.id}">${card.text}</li>`).join('')
   page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}

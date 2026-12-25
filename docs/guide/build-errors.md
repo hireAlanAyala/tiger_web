@@ -1727,10 +1727,10 @@ error[operation_renamed]: `operation` is now called `action`
 
 ```
 error[render_list_renamed]: `html`, `js` and `signals` are now methods of `page`
- --> src/orders.ts:1:15
+ --> src/orders.ts:1:17
   |
-1 | import { esc, signals } from "tigerweb-node";
-  |               ^^^^^^^ `signals` is no export now
+1 | import { value, signals } from "tigerweb-node";
+  |                 ^^^^^^^ `signals` is no export now
   |
   = why: a render writes its answer on its second parameter, `page`, one piece per call, and the browser applies them in the order written; the SDK has no export `html`, `js` or `signals` now, and a render returns nothing
   = help: remove the import, and write `page.html(markup)` for `html(markup)`, `page.sig({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for `js(code, { ... })`, in the order the list had them
@@ -2297,7 +2297,7 @@ error[client_literal_ends_in_tag]: a literal ends inside a tag
 1 | const open = '<button class="save" ' + more;
   |                                   ^^ ends between attributes
   |
-  = why: what follows it (glued on with `+` or by a function) is read by the browser inside the tag, where the markup encoder does not escape a space, `=` or letters: a value there can add attributes of its own, a `data-k-` marker among them
+  = why: what follows it (glued on with `+` or by a function) is read by the browser inside the tag, where HTML escaping leaves a space, `=` and letters as they are: a value there can add attributes of its own, a `data-k-` marker among them
   = help: end the literal after the tag's `>` and write the tag whole; put a server value in a quoted attribute with `${}`
 ```
 
@@ -2309,7 +2309,7 @@ a literal ends inside a value or an element it leaves open.
 error[client_literal_ends_open]: a literal ends inside a value or an element it leaves open
  --> src/notes.ts:1:24
   |
-1 | const open = '<p title="' + esc(title) + '">x</p>';
+1 | const open = '<p title="' + title + '">x</p>';
   |                        ^^^^ ends in a "..." value
   |
   = why: the build reads every literal that is not inside another's `${}` as starting in text; what follows this one (glued on with `+` or by a function) is read by the browser where this one ends, so a server value glued on there, or a hole of the next literal, lands where the build did not check it: past the value's quote, or as markup where the build reads text
@@ -2327,7 +2327,7 @@ error[client_text_lt_starts_tag]: a `<` in a string the build cannot tell is not
 1 | const less = "a <";
   |                 ^^^ ends right after `<`
   |
-  = why: the build reads every string as a piece of a page unless the code shows it is not (compared with `===`, a `case`, searched or split by): glued before more text (with `+`, by a function, in an array that is joined), a `<` here is the start of a tag to the browser, and the letters, spaces and `=` after it, a server value's among them, which the markup encoder leaves as they are, are its name and attributes
+  = why: the build reads every string as a piece of a page unless the code shows it is not (compared with `===`, a `case`, searched or split by): glued before more text (with `+`, by a function, in an array that is joined), a `<` here is the start of a tag to the browser, and the letters, spaces and `=` after it, a server value's among them, which HTML escaping leaves as they are, are its name and attributes
   = help: if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or search with it where you write it (`c === "<"`, `s.split("<")`), however the character is written (`"\x3c"` is the same `<`); a server value never goes right after a `<`: put it in text or a quoted attribute
 ```
 
@@ -2375,8 +2375,8 @@ error[client_hole_in_plain_script]: a server value in a script that is not a sig
 2 |   page.html(`<script type="application/json">{"who":"${customer}"}</script>`);
   |                                                      ^^^^^^^^^^^ a server value here
   |
-  = why: a script's text is code, or data its reader parses, and the markup encoder writes neither: in a plain script the value runs as code, and in a data script (`application/json`) a quote in it ends the string
-  = help: send it as a signal's first value, `sig name = ${value(...)};` in a `<script type="kissly">`, or in a `data-` attribute through the markup encoder
+  = why: a script's text is code, or data its reader parses, and HTML escaping makes a value safe in neither: in a plain script the value runs as code, and in a data script (`application/json`) a quote in it ends the string
+  = help: send it as a signal's first value, `sig name = ${value(...)};` in a `<script type="kissly">`, or in a quoted `data-` attribute
 ```
 
 ## `client_hole_unquoted`
@@ -2391,7 +2391,7 @@ error[client_hole_unquoted]: a server value in an unquoted attribute value
 2 |   page.html(`<input value=${draft}>`);
   |                           ^^^^^^^^ not in quotes
   |
-  = why: the markup encoder does not escape a space, `=` or letters, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
+  = why: HTML escaping leaves a space, `=` and letters as they are, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
   = help: quote the value: `name="${...}"`
 ```
 
@@ -2407,7 +2407,7 @@ error[client_hole_in_tag]: a server value inside a tag
 2 |   page.html(`<p ${attributes}>x</p>`);
   |                 ^^^^^^^^^^^^^ a server value between attributes
   |
-  = why: the markup encoder does not escape a space, `=` or letters, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
+  = why: HTML escaping leaves a space, `=` and letters as they are, so a visitor's text there becomes attributes or a tag of its own, a `data-k-` marker among them, and the build cannot know what the browser will read
   = help: write the tag and its attributes in the literal and put the value in a quoted attribute; to choose attributes, choose between whole literals: `${cond ? ` hidden` : ""}`
 ```
 
@@ -2423,7 +2423,7 @@ error[client_hole_in_comment]: a server value in a comment
 2 |   page.html(`<!-- ${note} -->`);
   |                   ^^^^^^^ a server value in a comment
   |
-  = why: the markup encoder does not escape `-` or letters: text at a comment's start can make the engine's own `<!--k:...-->` marker, or end the comment
+  = why: HTML escaping leaves `-` and letters as they are: text at a comment's start can make the engine's own `<!--k:...-->` marker, or end the comment
   = help: leave the value out of the comment
 ```
 
@@ -2484,7 +2484,7 @@ error[client_raw_text_read_two_ways]: an element whose content is read two ways
  --> src/notes.ts:2:22
   |
 1 | export function render(ctx, page) {
-2 |   page.html(`<select><xmp><option title="</xmp>${esc(name)}</option></select>`);
+2 |   page.html(`<select><xmp><option title="</xmp>${label}</option></select>`);
   |                      ^^^^^ the content of <xmp>
   |
   = why: a browser reads the content of <style>, <script>, <textarea>, <title>, <xmp>, <iframe>, <noembed>, <noframes> and <noscript> as text in most places and as markup in others (inside <svg> and <math>, in a <select>, a <noscript> read without scripts). The build does not guess where this one stands: its content must be safe read both ways, and read as markup this one holds a handler, a script or a marker, does not end where its text ends, or puts a server value where markup's rules do not allow one
@@ -2648,7 +2648,7 @@ error[client_value_outside_sig]: `value(...)` in an attribute
   |                        ^^^^^^^^^^^^^^^ the encoder for a script
   |
   = why: `value` writes JSON for a `sig`'s first value: a string's own `"` ends the attribute, and the rest of it is read as attributes
-  = help: encode an attribute's value with the markup encoder (`esc`); `value` is for `sig x = ${value(x)};`
+  = help: write the server value itself in the attribute, `title="${x}"`; `value` is for `sig x = ${value(x)};`
 ```
 
 ## `client_srcdoc`
@@ -2660,8 +2660,8 @@ error[client_srcdoc]: a server value or `{{ }}` in `srcdoc`
  --> src/notes.ts:2:30
   |
 1 | export function render(ctx, page) {
-2 |   page.html(`<iframe srcdoc="${esc(preview)}"></iframe>`);
-  |                              ^^^^^^^^^^^^^^^ a server value in a page of its own
+2 |   page.html(`<iframe srcdoc="${preview}"></iframe>`);
+  |                              ^^^^^^^^^^ a server value in a page of its own
   |
   = why: `srcdoc` is a whole page of the same origin: the browser decodes the attribute and reads its text as markup again, so a visitor's text there is tags and scripts the build never read
   = help: write `srcdoc` as fixed text, or serve the page from a route and name it in `src`
@@ -2899,7 +2899,7 @@ error[client_hole_beside_binding]: a server value beside `{{ }}` in one value
   |                                     ^^^^^^ a server value in a bound value
   |
   = why: the engine works a bound value out whole from what the build read; the server's part changes per request and is not in it, so the engine would write over it
-  = help: make the whole value one `{{ }}` and give it the server's part through a `data-` attribute: `title="{{greeting + this.dataset.name}}" data-name="${esc(name)}"`
+  = help: make the whole value one `{{ }}` and give it the server's part through a `data-` attribute: `title="{{greeting + this.dataset.name}}" data-name="${person}"`
 ```
 
 ## `client_binding_not_closed`
@@ -3649,8 +3649,8 @@ error[client_render_returns_value]: a [render] returns a value
  --> src/notes.ts:3:3
   |
 2 | export function render(ctx: RenderContext, page: Page) {
-3 |   return `<p id="note">${esc(ctx.prefetched.note.body)}</p>`;
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returned, never sent
+3 |   return `<p id="note">${ctx.prefetched.note.body}</p>`;
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returned, never sent
   |
   = why: a render writes its answer on its second parameter, `page`, and returns nothing: the browser applies what it wrote, in the order written, and what it returns would be lost
   = help: write it on the page: `page.html(markup)` for markup, `page.sig({ ... })` for signals, `page.run(code, { ... })` for code; a list of `html(...)`, `signals(...)` and `js(...)` is those calls, in its order
@@ -3727,10 +3727,10 @@ a selector of a placement or a removal is not one a browser reads.
 
 ```
 error[client_selector_invalid]: a selector of a placement or a removal is not one a browser reads
- --> src/notes.ts:1:51
+ --> src/notes.ts:1:46
   |
-1 | page.html(`<li>${esc(item.name)}</li>`, { append: "#list >" });
-  |                                                   ^^^^^^^^^ a `>`, `+` or `~` has nothing after it
+1 | page.html(`<li>${item.name}</li>`, { append: "#list >" });
+  |                                              ^^^^^^^^^ a `>`, `+` or `~` has nothing after it
   |
   = why: the browser finds the element to place beside, or to remove, with `document.querySelectorAll`, which refuses this selector: the answer would stop at this piece
   = help: name one element the page marked: `"#list"`, `".cart > li:last-child"`, `"[data-row='7']"`

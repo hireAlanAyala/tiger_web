@@ -1,5 +1,4 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc } from "tigerweb-node";
 
 // [route] .list_collections
 // match GET /collections
@@ -23,5 +22,5 @@ export function handle(_ctx: HandleContext): string {
 export function render(ctx: RenderContext, page: Page): void {
   const items = ctx.prefetched.collections as unknown[] | null;
   if (!items || items.length === 0) { page.html("<div>No collections</div>"); return; }
-  page.html(items.map((c: any) => `<div class="card">${esc(c.name)}</div>`).join(""));
+  page.html(items.map((c: any) => `<div class="card">${c.name}</div>`).join(""));
 }

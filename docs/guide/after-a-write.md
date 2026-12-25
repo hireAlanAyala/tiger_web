@@ -193,6 +193,10 @@ export function render(ctx, page) {
 ```
 
 - `page.html(markup)` is markup, put in place by its elements' ids.
+  **The alpha escapes nothing.** A value you put in markup with `${x}`
+  reaches the page exactly as written, so a `<` in a visitor's text is
+  the start of a tag to the browser. Escaping by default is planned;
+  when it comes, your `${x}` stays as it is.
 - `page.sig(values)` sets signals by name, each to a boolean, a finite
   number or a string.
 - `page.run(code, values)` is code the browser runs when its turn
@@ -215,7 +219,7 @@ as `document.querySelector` takes:
 ```ts
 // [render] .post_message
 export function render(ctx, page) {
-  page.html(`<li id="message-${ctx.id}">${esc(ctx.data.text)}</li>`, { append: "#messages" });
+  page.html(`<li id="message-${ctx.id}">${ctx.data.text}</li>`, { append: "#messages" });
   page.remove("#messages-empty");
   page.sig({ draft: "" });
 }

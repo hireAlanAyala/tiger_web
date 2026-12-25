@@ -29,7 +29,7 @@ fn related_text(
 const server_value_help = "put it in a `sig` (`sig x = ${value(x)};`) or in a `data-` " ++
     "attribute and read `this.dataset`";
 
-const encoder_why = "the markup encoder does not escape a space, `=` or letters, so a " ++
+const encoder_why = "HTML escaping leaves a space, `=` and letters as they are, so a " ++
     "visitor's text there becomes attributes or a tag of its own, a `data-k-` marker " ++
     "among them, and the build cannot know what the browser will read";
 
@@ -61,8 +61,8 @@ pub const texts_place = .{
         "a literal ends inside a tag",
         "ends {name}",
         "what follows it (glued on with `+` or by a function) is read by the browser " ++
-            "inside the tag, where the markup encoder does not escape a space, `=` or " ++
-            "letters: a value there can add attributes of its own, a `data-k-` marker " ++
+            "inside the tag, where HTML escaping leaves a space, `=` and letters as " ++
+            "they are: a value there can add attributes of its own, a `data-k-` marker " ++
             "among them",
         "end the literal after the tag's `>` and write the tag whole; put a server value " ++
             "in a quoted attribute with `${}`",
@@ -85,7 +85,7 @@ pub const texts_place = .{
             "not (compared with `===`, a `case`, searched or split by): glued before more " ++
             "text (with `+`, by a function, in an array that is joined), a `<` here is the " ++
             "start of a tag to the browser, and the letters, spaces and `=` after it, a " ++
-            "server value's among them, which the markup encoder leaves as they are, are " ++
+            "server value's among them, which HTML escaping leaves as they are, are " ++
             "its name and attributes",
         "if it is text on the page, write `&lt;` (`a &lt; b`); if it is data, compare or " ++
             "search with it where you write it (`c === \"<\"`, `s.split(\"<\")`), " ++
@@ -110,11 +110,11 @@ pub const texts_place = .{
     .client_hole_in_plain_script = error_text(
         "a server value in a script that is not a signals script",
         "a server value here",
-        "a script's text is code, or data its reader parses, and the markup encoder " ++
-            "writes neither: in a plain script the value runs as code, and in a data " ++
+        "a script's text is code, or data its reader parses, and HTML escaping makes " ++
+            "a value safe in neither: in a plain script the value runs as code, and in a data " ++
             "script (`application/json`) a quote in it ends the string",
         "send it as a signal's first value, `sig name = ${value(...)};` in a " ++
-            "`<script type=\"kissly\">`, or in a `data-` attribute through the markup encoder",
+            "`<script type=\"kissly\">`, or in a quoted `data-` attribute",
     ),
     .client_hole_unquoted = error_text(
         "a server value in an unquoted attribute value",
@@ -133,7 +133,7 @@ pub const texts_place = .{
     .client_hole_in_comment = error_text(
         "a server value in a comment",
         "a server value {name}",
-        "the markup encoder does not escape `-` or letters: text at a comment's start " ++
+        "HTML escaping leaves `-` and letters as they are: text at a comment's start " ++
             "can make the engine's own `<!--k:...-->` marker, or end the comment",
         "leave the value out of the comment",
     ),
@@ -248,7 +248,7 @@ pub const texts_place = .{
         "the encoder for a script",
         "`value` writes JSON for a `sig`'s first value: a string's own `\"` ends the " ++
             "attribute, and the rest of it is read as attributes",
-        "encode an attribute's value with the markup encoder (`esc`); `value` is for " ++
+        "write the server value itself in the attribute, `title=\"${x}\"`; `value` is for " ++
             "`sig x = ${value(x)};`",
     ),
     .client_srcdoc = error_text(
@@ -389,7 +389,7 @@ pub const texts_pieces = .{
             "the engine would write over it",
         "make the whole value one `{{ }}` and give it the server's part through a " ++
             "`data-` attribute: `title=\"{{greeting + this.dataset.name}}\" " ++
-            "data-name=\"${esc(name)}\"`",
+            "data-name=\"${person}\"`",
     ),
     .client_binding_not_closed = error_text(
         "`{{` is not closed in its literal",

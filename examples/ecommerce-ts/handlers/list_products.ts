@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc, price } from "tigerweb-node";
+import { price } from "tigerweb-node";
 
 // The products, or with `?q=` those whose name holds it: one action,
 // as one method and path is one action.
@@ -40,14 +40,14 @@ export function render(ctx: RenderContext, page: Page): void {
   if (ctx.data.query) {
     if (!products || products.length === 0) { page.html('<div class="search-results">No results</div>'); return; }
     page.html(`<div class="search-results">${products.map((p: any) =>
-      `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}</div>`
+      `<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)}</div>`
     ).join("")}</div>`); return;
   }
   if (!products || products.length === 0) { page.html('<div class="meta">No products</div>'); return; }
   page.html(products
     .filter((p: any) => p.active)
     .map((p: any) =>
-      `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
-      ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}</div>`)
+      `<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)}` +
+      ` &mdash; inv: ${p.inventory} &mdash; v${p.version}</div>`)
     .join(""));
 }

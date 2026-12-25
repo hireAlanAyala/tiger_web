@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc, price } from "tigerweb-node";
+import { price } from "tigerweb-node";
 
 // [route] .list_orders
 // match GET /orders
@@ -27,6 +27,6 @@ export function render(ctx: RenderContext, page: Page): void {
   const orders = ctx.prefetched.orders as unknown[] | null;
   if (!orders || orders.length === 0) { page.html("<div>No orders</div>"); return; }
   page.html(orders.map((o: any) =>
-    `<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)} &mdash; ${esc(String(o.items_len))} items</div>`
+    `<div class="card">Order ${o.id.slice(0, 8)}... &mdash; ${o.status} &mdash; ${price(o.total_cents)} &mdash; ${o.items_len} items</div>`
   ).join(""));
 }

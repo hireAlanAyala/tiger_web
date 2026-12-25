@@ -1,14 +1,13 @@
 // A page that is not live with a live part, the inventory, which the live
 // action get_inventory draws once it is called; and the writes and reads
 // that answer beside it.
-import { esc } from '../../../../ts/src/types.ts'
 import { engineElement } from './head.js'
 
 export function inventoryMarkup(inventory, filter, drawnBy) {
   const items = inventory.items.filter((item) => item.name.includes(filter))
   const mark = drawnBy === '' ? '' : ` data-drawn-by="${drawnBy}"`
-  return `<ul id="inventory" data-filter="${esc(filter)}" data-version="${inventory.version}"${mark}>` +
-    items.map((item) => `<li id="item-${esc(item.id)}"><span id="qty-${esc(item.id)}">${item.qty}</span> ${esc(item.name)}</li>`).join('') +
+  return `<ul id="inventory" data-filter="${filter}" data-version="${inventory.version}"${mark}>` +
+    items.map((item) => `<li id="item-${item.id}"><span id="qty-${item.id}">${item.qty}</span> ${item.name}</li>`).join('') +
     '</ul>'
 }
 
@@ -57,8 +56,8 @@ export function renderInventory(ctx, page) {
 // (not applied, rule 2), markup beside it, and a signal.
 export function renderBuy(ctx, page) {
   const item = ctx.prefetched.item
-  page.html(`<li id="item-${esc(item.id)}" data-drawn-by="buy"><span id="qty-${esc(item.id)}">${item.qty}</span> ${esc(item.name)} (bought)</li>`)
-  page.html(`<p id="buy-note">Bought ${esc(item.name)}: ${item.qty} left</p>`)
+  page.html(`<li id="item-${item.id}" data-drawn-by="buy"><span id="qty-${item.id}">${item.qty}</span> ${item.name} (bought)</li>`)
+  page.html(`<p id="buy-note">Bought ${item.name}: ${item.qty} left</p>`)
   page.sig({ message: 'Bought ' + item.name })
 }
 
@@ -81,11 +80,11 @@ export function renderRestyle(ctx, page) {
 
 export function renderSearch(ctx, page) {
   const q = ctx.prefetched.q
-  page.html(`<ul id="results" data-q="${esc(q)}">${ctx.prefetched.hits.map((hit) => `<li>${esc(hit)}</li>`).join('')}</ul>`)
+  page.html(`<ul id="results" data-q="${q}">${ctx.prefetched.hits.map((hit) => `<li>${hit}</li>`).join('')}</ul>`)
   page.sig({ resultsFor: q })
   page.run('window.__searchJs = (window.__searchJs || []).concat([q])', { q })
 }
 
 export function renderSelect(ctx, page) {
-  page.html(`<div id="detail" data-id="${esc(ctx.id)}">Item ${esc(ctx.id)}</div>`)
+  page.html(`<div id="detail" data-id="${ctx.id}">Item ${ctx.id}</div>`)
 }

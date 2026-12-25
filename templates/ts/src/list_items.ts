@@ -1,5 +1,4 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc } from "tigerweb-node";
 
 // [route] .list_items
 // match GET /
@@ -26,5 +25,5 @@ export function render(ctx: RenderContext, page: Page): void {
     page.html("<p>No items yet. POST / to create one.</p>");
     return;
   }
-  page.html("<ul>" + items.map((i: any) => `<li>${esc(i.name)}</li>`).join("") + "</ul>");
+  page.html("<ul>" + items.map((i: any) => `<li>${i.name}</li>`).join("") + "</ul>");
 }
