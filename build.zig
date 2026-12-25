@@ -427,6 +427,11 @@ pub fn build(b: *std.Build) void {
         .stdx_module = stdx_module,
         .build_options = sidecar_sim_options,
     });
+    build_memory_snapshot(b, .{ .test_sidecar = steps.test_sidecar }, .{
+        .target = target,
+        .stdx_module = stdx_module,
+        .build_options = project_options,
+    });
     build_fuzz(
         b,
         .{
@@ -764,6 +769,39 @@ fn build_sidecar_sim(
     const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
     run_sidecar_sim.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     steps.test_sidecar.dependOn(&run_sidecar_sim.step);
+}
+
+/// The memory snapshot (`src/memory_snapshot_test.zig`), under
+/// `test-sidecar`. A binary of its own, because its numbers are of the
+/// server a project gets: the example's project and production's options,
+/// where the simulation has a project, options and IO of its own. The
+/// filter leaves out the tests of the files it reaches, which are run by
+/// `unit-test`.
+fn build_memory_snapshot(
+    b: *std.Build,
+    steps: struct { test_sidecar: *std.Build.Step },
+    options: struct {
+        target: std.Build.ResolvedTarget,
+        stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
+    },
+) void {
+    const snapshot = b.addTest(.{
+        .name = "memory-snapshot",
+        .root_source_file = b.path("src/memory_snapshot_test.zig"),
+        .target = options.target,
+        // Production's: a safety check may be part of a type's size.
+        .optimize = .ReleaseSafe,
+        .filters = &.{"memory snapshot"},
+    });
+    snapshot.root_module.addImport("stdx", options.stdx_module);
+    snapshot.root_module.addOptions("build_options", options.build_options);
+    build_project.project_add(b, snapshot, options.stdx_module, b.path(project_example));
+    link_sqlite(snapshot);
+    const snapshot_run = b.addRunArtifact(snapshot);
+    // `SNAP_UPDATE=1` writes the source file (stdx's Snap).
+    snapshot_run.setCwd(b.path("."));
+    steps.test_sidecar.dependOn(&snapshot_run.step);
 }
 
 /// Give a binary the sidecar simulation's project

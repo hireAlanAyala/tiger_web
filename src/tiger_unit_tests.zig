@@ -237,6 +237,9 @@ const excluded_files = [_][]const u8{
     "src/message_bus_fuzz.zig",
     "src/row_format_fuzz.zig",
     "src/worker_dispatch_fuzz.zig",
+    // A binary of its own (`build_memory_snapshot` in build.zig), run by
+    // `test-sidecar`: its numbers are of the example's production server.
+    "src/memory_snapshot_test.zig",
     // Simulation entry (sim.zig imports its own deps).
     "src/sim.zig",
     "src/sim_sidecar.zig",

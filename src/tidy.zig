@@ -1887,6 +1887,7 @@ const DeadFilesDetector = struct {
             "main.zig",
             "sim.zig",
             "sim_sidecar.zig",
+            "memory_snapshot_test.zig",
             // The root of the sidecar simulation's project module.
             "sim_sidecar_project.zig",
             // The root of the module that holds the browser engine's
