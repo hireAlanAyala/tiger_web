@@ -920,7 +920,7 @@ test "1-RT: a prefetch query that fails is not sent as an empty table" {
     h.connect_sidecar();
     h.connect_http();
 
-    try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
+    h.storage.script_execute("DROP TABLE products;");
     const mark = marks.check("1-RT: prefetch query failed");
     h.io.inject_post(TestHarness.http_slot, "/products", "{}");
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;

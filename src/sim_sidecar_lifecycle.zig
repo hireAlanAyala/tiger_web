@@ -68,8 +68,8 @@ test "project: the server under test is a TypeScript project's" {
     try std.testing.expect(App.prefetch_specs[@intFromEnum(App.Operation.root)] == null);
     try std.testing.expect(App.prefetch_specs[@intFromEnum(App.Operation.get_product)] != null);
 
-    // No schema compiled in: the tables come from the example's file.
-    try std.testing.expect(!@hasDecl(@import("project"), "schema"));
+    // Its tables are compiled in, as every project's.
+    try std.testing.expect(App.schema.migrations.len > 0);
 }
 
 test "CRC wire frame: SimSidecar build agrees with Connection validate" {

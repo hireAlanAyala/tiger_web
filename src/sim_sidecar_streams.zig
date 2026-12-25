@@ -1058,11 +1058,8 @@ test "streams: a re-render that fails sends nothing, and is tried again after a 
 /// Two rows under the id the tests' order page reads: a table made again
 /// with nothing unique, as a query by something not unique finds them.
 fn orders_double(h: *TestHarness) !void {
-    try std.testing.expect(h.storage.execute("ALTER TABLE orders RENAME TO orders_once;", .{}));
-    try std.testing.expect(h.storage.execute(
-        "CREATE TABLE orders AS SELECT * FROM orders_once;",
-        .{},
-    ));
+    h.storage.script_execute("ALTER TABLE orders RENAME TO orders_once;");
+    h.storage.script_execute("CREATE TABLE orders AS SELECT * FROM orders_once;");
     const order = "INSERT INTO orders (id, total_cents, items_len, visitor, user_id) VALUES " ++
         "('" ++ order_path["/orders/".len..] ++ "', 1, 1, '" ++ "0" ** 31 ++ "1', NULL);";
     for (0..2) |_| try std.testing.expect(h.storage.execute(order, .{}));

@@ -37,12 +37,6 @@ const CallText = call_text.CallTextType(call_text.ProjectType(App));
 const checksum = @import("framework/checksum.zig").checksum;
 const pd = @import("framework/pending_dispatch.zig");
 
-/// The example's tables. A project without Zig code gives the server
-/// no schema: `tiger-web schema apply` creates its tables in the
-/// database file. These databases are in memory, so each test applies
-/// the same file itself.
-const project_schema: [:0]const u8 = @embedFile("project_schema");
-
 /// A request that takes two round trips: `POST /orders`, whose handler
 /// builds its queries from the request (the order's items), so the
 /// project file has no queries the server could run ahead of it. A
@@ -1798,7 +1792,6 @@ pub const TestHarness = struct {
         h.tick_observer = null;
         h.kills_observer = null;
         h.storage = try Storage.init(":memory:");
-        h.storage.script_execute(project_schema);
         h.os = SimOS.init(options.seed ^ 0x05);
         h.env_requests = std.process.EnvMap.init(allocator);
         h.env_workers = std.process.EnvMap.init(allocator);

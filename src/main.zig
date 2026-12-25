@@ -20,9 +20,12 @@ const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
 const failure_record = @import("framework/failure_record.zig");
 const failure_page = @import("framework/failure_page.zig");
+const database_lock = @import("framework/database_lock.zig");
 const framework_files = @import("framework/files.zig");
+const migrations = @import("framework/migrations.zig");
 const protocol = @import("framework/protocol.zig");
 const call_text = @import("call_text.zig");
+const schema_command = @import("schema_command.zig");
 /// The commands and their flags (`server_arguments.zig`, which the
 /// reference page of the command line is written from).
 const arguments = @import("server_arguments.zig");
@@ -111,7 +114,11 @@ pub fn cmd_start(cli: StartArgs, args: *std.process.ArgIterator) void {
         .failures_on_page = cli.failures_on_page,
         .workers = cli.workers,
     }) catch |err| {
-        log.err("server failed: {}", .{err});
+        // Said whole already, and the last line should be what to do.
+        switch (err) {
+            error.StartRefused => {},
+            else => log.err("server failed: {}", .{err}),
+        }
         std.process.exit(1);
     };
 }
@@ -159,19 +166,6 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     var io = try IO.init();
     defer io.deinit();
 
-    var storage = try App.Storage.init(opts.db);
-    defer storage.deinit();
-
-    var sm = StateMachine.init(
-        &storage,
-        @truncate(std.crypto.random.int(u128)),
-        secret_key,
-    );
-
-    const listen_addr = std.net.Address.parseIp4("0.0.0.0", opts.port) catch unreachable;
-    const listen_fd = try io.open_listener(listen_addr);
-    const actual_port = resolve_port(listen_fd, opts.port);
-
     // The write-ahead log belongs to one database and is kept beside
     // it, under its name: two servers in one directory each have their
     // own, and a database moved or mounted elsewhere takes its log
@@ -183,6 +177,46 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         return error.InvalidConfig;
     };
 
+    // The files compiled into the server are the ones the build read:
+    // a browser keeps each served file for a year by its address
+    // (`framework/files.zig`, `verify`), and a migration that is not
+    // the one the build checked is not run (`framework/migrations.zig`).
+    if (framework_files.verify(App.files)) |file| {
+        build_differs(file.path);
+        return error.InvalidConfig;
+    }
+    if (migrations.digests_verify(&App.schema)) |name| {
+        build_differs(name);
+        return error.InvalidConfig;
+    }
+
+    // The order from here to the first request is what a crash or a
+    // refusal rests on (`docs/internal/decision-database.md`, "A start"):
+    // one server at a time; the database checked before anything is
+    // written; the port, so that a taken one changes nothing; the log
+    // against the database; the tables; then the statements and the
+    // workers, which are the new schema's.
+    const lock = database_lock.acquire(wal_path) catch |err| {
+        switch (err) {
+            error.DatabaseInUse => {
+                schema_command.in_use_write(std.io.getStdErr().writer(), opts.db) catch {};
+            },
+            error.LogUnopenable => {}, // Said by `acquire`.
+        }
+        return error.StartRefused;
+    };
+    defer std.posix.close(lock);
+
+    var storage = try App.Storage.open(opts.db);
+    defer storage.deinit();
+
+    if (storage.check()) |refusal| return database_refused(&refusal, opts.db);
+
+    const listen_addr = std.net.Address.parseIp4("0.0.0.0", opts.port) catch unreachable;
+    const listen_fd = try io.open_listener(listen_addr);
+    const actual_port = resolve_port(listen_fd, opts.port);
+
+    storage.journal_begin();
     var pending_index = App.Wal.PendingIndex{};
     const wal_opened = App.Wal.open(
         wal_path,
@@ -195,6 +229,24 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     };
     var wal = wal_opened;
     defer wal.deinit();
+
+    // On stderr and not in the log output, which `--log-quiet` cuts: a
+    // migration changes the database once, and is said once.
+    const refusal_migrate = storage.migrate(&.{
+        .writer = std.io.getStdErr().writer().any(),
+        .db_path = opts.db,
+        .now_ms = std.time.milliTimestamp(),
+    });
+    if (refusal_migrate) |refusal| return database_refused(&refusal, opts.db);
+    storage.ready();
+    assert(wal.migration == 0);
+    wal.migration = @intCast(App.schema.migrations.len);
+
+    var sm = StateMachine.init(
+        &storage,
+        @truncate(std.crypto.random.int(u128)),
+        secret_key,
+    );
 
     // The failure record, beside the log (`failure_record.zig`).
     var failures_path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -229,16 +281,6 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     if (opts.failures_on_page) {
         log.info("failure pages show their record (--failures-on-page): for development; " ++
             "a server that users reach must not be started with it", .{});
-    }
-
-    // The files compiled into the server are the ones their addresses
-    // were made from (`framework/files.zig`, `verify`): a browser keeps
-    // each for a year by its address.
-    if (framework_files.verify(App.files)) |file| {
-        log.err("{s}: the file compiled into this server is not the one the build " ++
-            "made that address from. Build the project again (`tiger-web build`); " ++
-            "nothing under tigerweb/ is edited by hand", .{file.path});
-        return error.InvalidConfig;
     }
 
     var time_real = TimeOS{};
@@ -864,77 +906,24 @@ fn replay_text_run(
     return replay.run_text(allocator, stdout, frame[0..len], handlers, replay_project().names);
 }
 
+/// `tiger-web schema --db=<path> reset`.
 pub fn cmd_schema(cli: SchemaArgs) void {
     const stdout = std.io.getStdOut().writer();
-
-    if (std.mem.eql(u8, cli.action, "reset")) {
-        // Delete the database file and recreate from schema.
-        std.fs.cwd().deleteFile(cli.db) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => {
-                stdout.print("error: could not delete {s}: {}\n", .{ cli.db, err }) catch {};
-                std.process.exit(1);
-            },
-        };
-        stdout.print("deleted {s}\n", .{cli.db}) catch {};
-    } else if (!std.mem.eql(u8, cli.action, "apply")) {
-        stdout.print(
-            "error: unknown schema action '{s}' — use 'apply' or 'reset'\n",
-            .{cli.action},
-        ) catch {};
+    if (!std.mem.eql(u8, cli.action, "reset")) {
+        stdout.print("error: unknown schema action '{s}': the only one is `reset`. A start " ++
+            "makes the tables, from schema.sql and migrations/\n", .{cli.action}) catch {};
         std.process.exit(1);
     }
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
 
-    // Read the SQL file, ended by the zero `sqlite3_exec` reads to.
-    const sql = std.fs.cwd().readFileAllocOptions(
-        gpa.allocator(),
-        cli.file,
-        1024 * 1024,
-        null,
-        @alignOf(u8),
-        0,
-    ) catch |err| {
-        stdout.print("error: could not read {s}: {}\n", .{ cli.file, err }) catch {};
+    schema_command.reset(arena.allocator(), stdout.any(), cli.db) catch |err| {
+        switch (err) {
+            error.Refused => {}, // Said by `reset`.
+            else => log.err("schema reset: {}", .{err}),
+        }
         std.process.exit(1);
     };
-
-    // Open SQLite directly (not through Storage — schema is arbitrary DDL).
-    const c = @cImport(@cInclude("sqlite3.h"));
-    var db: ?*c.sqlite3 = null;
-    if (c.sqlite3_open(cli.db.ptr, &db) != c.SQLITE_OK) {
-        stdout.print("error: could not open database {s}\n", .{cli.db}) catch {};
-        std.process.exit(1);
-    }
-    defer _ = c.sqlite3_close(db);
-    // The server's own refusals: a schema may not create, change or
-    // reach a table whose name begins with `tiger_web_` (the
-    // framework's), nor ATTACH a database or set writable_schema.
-    const storage = @import("framework/storage.zig");
-    if (c.sqlite3_set_authorizer(db, storage.authorize, null) != c.SQLITE_OK) {
-        stdout.print("error: could not open database {s}\n", .{cli.db}) catch {};
-        std.process.exit(1);
-    }
-
-    // Execute the SQL file (may contain multiple statements).
-    var err_msg: [*c]u8 = null;
-    const rc = c.sqlite3_exec(db, sql.ptr, null, null, &err_msg);
-    if (rc == c.SQLITE_AUTH) {
-        const msg: []const u8 = if (err_msg) |e| std.mem.sliceTo(e, 0) else "not authorized";
-        stdout.print("error: schema refused: {s}\n  file: {s}\n  Names beginning with " ++
-            storage.reserved_prefix ++ " are reserved for the framework's own tables: " ++
-            "a schema may not create, change or use a table, index, trigger or view " ++
-            "named so, nor ATTACH a database or set PRAGMA writable_schema. " ++
-            "Statements before the refused one were applied.\n", .{ msg, cli.file }) catch {};
-        if (err_msg) |e| c.sqlite3_free(e);
-        std.process.exit(1);
-    }
-    if (rc != c.SQLITE_OK) {
-        const msg: []const u8 = if (err_msg) |e| std.mem.sliceTo(e, 0) else "unknown error";
-        stdout.print("error: schema failed: {s}\n  file: {s}\n", .{ msg, cli.file }) catch {};
-        if (err_msg) |e| c.sqlite3_free(e);
-        std.process.exit(1);
-    }
-    stdout.print("schema applied: {s} → {s}\n", .{ cli.file, cli.db }) catch {};
 }
 
 // --- Init helpers (each under 70 lines) ---
@@ -1097,7 +1086,7 @@ fn log_startup_opts(opts: ServerOptions, actual_port: u16) void {
 
 /// The write-ahead log's file is the database's path with this added.
 /// SQLite's own files beside a database are `-wal` and `-shm`.
-const wal_suffix = ".wal";
+const wal_suffix = @import("framework/wal.zig").file_suffix;
 
 /// The failure record's file, as the log's (`failure_record.zig`).
 const failures_suffix = ".failures";
@@ -1109,6 +1098,23 @@ fn lineage_new() u128 {
         const lineage = std.crypto.random.int(u128);
         if (lineage != 0) return lineage;
     }
+}
+
+/// Why the server does not start on this database, as the last thing
+/// said (`migrations.refusal_write`). The caller returns without
+/// changing the file: `Storage.open` keeps the close from moving SQLite's
+/// own log into it.
+fn database_refused(refusal: *const migrations.Refusal, db: []const u8) error{StartRefused} {
+    var buffered = std.io.bufferedWriter(std.io.getStdErr().writer());
+    migrations.refusal_write(buffered.writer(), refusal, &App.schema, db) catch {};
+    buffered.flush() catch {};
+    return error.StartRefused;
+}
+
+fn build_differs(name: []const u8) void {
+    log.err("{s}: the file compiled into this server is not the one the build read. " ++
+        "Build the project again (`tiger-web build`); nothing under tigerweb/ is " ++
+        "edited by hand", .{name});
 }
 
 /// Why the server does not start on this database and this log. It

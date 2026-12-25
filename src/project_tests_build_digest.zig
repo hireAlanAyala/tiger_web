@@ -49,7 +49,6 @@ test "scaffolded project: the server refuses a table of another build of the sam
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
     const table_old = try dir.readFileAlloc(arena, table_path, generated_size_max);
     const registry_old = try dir.readFileAlloc(arena, registry_path, generated_size_max);

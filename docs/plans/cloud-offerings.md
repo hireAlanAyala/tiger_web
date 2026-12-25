@@ -71,6 +71,6 @@ This is the "is my sidecar handler pure?" answer that developers can't easily ge
 ### Deploy pipeline
 
 - Push to deploy (merge to main triggers build + deploy)
-- Migration runs on startup (ensure_schema)
-- Rollback = start old binary (additive-only migrations guarantee compatibility)
+- Migrations run on startup (`docs/internal/decision-database.md`)
+- Rollback = the copy made before the migration and the old binary, or a new build that goes forward
 - Single VPS, single writer, millisecond downtime

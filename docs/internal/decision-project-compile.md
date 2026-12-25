@@ -304,6 +304,8 @@ design:
   tests on this machine never take on the baseline side.
 - **`dev` loses requests in flight on a rebuild,** and the port is
   closed for a moment between the two servers.
-- **A change to `schema.sql` needs `dev` restarted.**
+- **A migration saved under `dev` is applied at once,** as soon as it
+  agrees with `schema.sql`: editing it afterwards is refused by the next
+  start, and the development database is reset (`decision-database.md`).
 - **macOS:** the build and the CLI are written for it; the per-project
   compile has only been run on Linux.

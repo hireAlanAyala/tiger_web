@@ -69,7 +69,10 @@ When the gate shows a line you did not expect:
 The function named is the one the compiler left the write in, so a line
 can move with an edit to another function. When this was built, four
 servers of main's history and four small edits to a request's path were
-compared: no line moved.
+compared: no line moved. A larger edit to `main.server_run` did move
+some (#89): the compiler stopped putting four functions of the startup
+into it, and 14 lines came back under other names, to be given their
+reasons again.
 
 ### The memory snapshot
 

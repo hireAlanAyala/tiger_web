@@ -828,8 +828,10 @@ test "failures: a one-trip query for one row that finds two is not run again in 
     h.connect_sidecar();
     h.connect_http();
     // The shop's schema has no such query: every id is a primary key.
-    try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
-    try std.testing.expect(h.storage.execute("CREATE TABLE products (id);", .{}));
+    // Nor could a table with a REFERENCES to it stay.
+    h.storage.script_execute("DROP TABLE collection_members;");
+    h.storage.script_execute("DROP TABLE products;");
+    h.storage.script_execute("CREATE TABLE products (id);");
     const id = "aabbccdd11223344aabbccdd11223344";
     const row = "INSERT INTO products (id) VALUES ('" ++ id ++ "');";
     for (0..2) |_| try std.testing.expect(h.storage.execute(row, .{}));

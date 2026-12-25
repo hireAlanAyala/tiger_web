@@ -8,7 +8,7 @@ from the example shop (`examples/ecommerce-ts`) for each.
 
 | The rule is about | It goes | When it is broken |
 |---|---|---|
-| One row, or something that must be unique | The schema: `CHECK`, `UNIQUE` | The database refuses the write; nothing of the request is saved |
+| One row, something that must be unique, or a row that must exist | The schema: `CHECK`, `UNIQUE`, `REFERENCES` | The database refuses the write; nothing of the request is saved |
 | What a handler expects of the rows it was given | An `assert` in the handler | The handler throws; nothing is saved |
 | A value that depends on the current one | A relative write: `SET inventory = inventory - ?2` | |
 | Two calls from one page that may cross | The design of the action: a relative write, the version the page saw, or one call at a time | |
@@ -88,30 +88,143 @@ the dispatch ends there, recorded ([workers](workers.md)). A
 cron's run that is refused counts as a failed run and waits longer
 before the next ([crons](cron.md)).
 
-### Foreign keys are not checked
+### A row that must exist: `REFERENCES`
 
-SQLite checks a `REFERENCES` clause only on a connection that turns
-checking on, and the server's connection does not. A foreign key in
-your schema documents a link; it refuses nothing. To refuse an order
-line for a product that does not exist, read the product in `prefetch`
-and answer "not found" in `handle`, as the shop does.
-
-### Adding a constraint to a database that has data
-
-SQLite cannot add a `CHECK` to a table that exists. The table is made
-again with its constraints, and its rows copied into it. The shop's
-`migrations/2026-12-13-constraints.sql` does that, in one transaction;
-stop the server, then:
-
-```
-tiger-web schema --db=tiger_web.db apply migrations/2026-12-13-constraints.sql
+```sql
+CREATE TABLE order_items (
+    order_id TEXT NOT NULL REFERENCES orders (id),
+    ...
+);
 ```
 
-A row the new constraints refuse (a product already below zero) stops
-it with the constraint's name, and nothing is changed: correct the row
-and apply it again. A database you can lose is simpler to make again:
-stop `dev`, move `tiger_web.db` and its log `tiger_web.db.wal` out of
-the way, and start `dev`.
+The database refuses a line of an order that is not there, and the
+deletion of an order that still has lines, as it refuses a broken
+`CHECK`: `FOREIGN KEY constraint failed`. Say `ON DELETE CASCADE` where
+the lines are to go with the order. As with the stock, a user's mistake
+is still answered by the handler: read the product in `prefetch` and
+answer "not found".
+
+- **Index the child's column** (`CREATE INDEX order_items_order ON
+  order_items (order_id)`). Deleting an order looks for its lines, and
+  without an index reads the whole table.
+- `DEFERRABLE INITIALLY DEFERRED` is refused by the build: write the
+  parent's row before the child's.
+- The `sqlite3` tool does not check foreign keys unless you tell it to
+  (`PRAGMA foreign_keys = ON;`). The server checks every row there is
+  when it starts, and refuses to start when one names nothing.
+  With 3 million such rows it took 1.4 seconds, and about 3 after the
+  machine itself was restarted.
+
+## Changing the tables
+
+`schema.sql` says what the tables are. `migrations/` says how a database
+gets there. A change is written in both, and the build refuses the
+project while they differ, so neither can be forgotten.
+
+**A new column.** Write it in `schema.sql`, as the last column of its
+table:
+
+```sql
+CREATE TABLE items (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  weight INTEGER NOT NULL DEFAULT 0
+);
+```
+
+`tiger-web dev` says what is missing and goes on with the server it has:
+
+```
+error[schema_not_migrated]: schema.sql has what no migration makes
+ --> schema.sql:4:3
+  |
+3 |   name TEXT NOT NULL,
+4 |   weight INTEGER NOT NULL DEFAULT 0
+  |   ^^^^^^ `items.weight` is in schema.sql, and no migration makes it
+  ...
+          -- migrations/0002_add_items_weight.sql
+          ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL DEFAULT 0;
+```
+
+Save those lines as that file. The server is built again and applies it:
+
+```
+tiger_web.db: applying migration 2 (0002_add_items_weight.sql)
+tiger_web.db: migration 2 applied in 1 ms
+```
+
+Then use the column in your handlers, and commit both files. The first
+start of the deployed server applies the migration to its database and
+says so. Copy the database first ([backups](build-dev-deploy.md)): a
+build without the migration does not start on it any more.
+
+**The rules of a migration.**
+
+- Its name is four digits, `_`, a name and `.sql`. Numbers run from 0001
+  with none missing. `0001_initial.sql` makes the first tables.
+- It runs once per database. Never edit one that was applied anywhere
+  that matters: write the next one. On your own machine, `tiger-web
+  schema --db=tiger_web.db reset` deletes the database, and the next
+  start makes a new one.
+- It is one transaction with its record: applied whole, or not at all.
+  It holds no `BEGIN`, `COMMIT`, `ATTACH` or `PRAGMA`.
+- When two are pending and the second fails, the first stays applied. If
+  one may fail (a new constraint on rows you have not seen), ship it
+  alone, and try it on a copy of the database first.
+- A row it inserts is written in `schema.sql` too, with every value as a
+  literal.
+
+**A constraint on a table that exists**, or a column removed, moved or
+of another type. SQLite cannot change those in place: the table is made
+again. In this order:
+
+```sql
+-- migrations/0003_items_named.sql
+DROP VIEW item_names;
+
+CREATE TABLE items_new (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL CHECK (name != ''),
+  weight INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO items_new (id, name, weight) SELECT id, name, weight FROM items;
+DROP TABLE items;
+ALTER TABLE items_new RENAME TO items;
+
+CREATE INDEX items_by_name ON items (name);
+CREATE VIEW item_names AS SELECT name FROM items;
+```
+
+- **Rename the new table last.** Renaming the old one out of the way
+  first makes every `REFERENCES items` of other tables follow it. The
+  build finds that.
+- **A view that reads the table is dropped first and made again after.**
+  With the view there, SQLite refuses the rename.
+- The table's indexes and triggers go with the old one: make them again.
+- Rows of other tables that name this one are kept. Foreign keys are not
+  checked while a migration runs, and all of them are before it is
+  saved.
+- **It needs disk: about twice the table's size**, until it ends.
+- A row the new constraint refuses stops it, names the constraint, and
+  changes nothing. Correct the rows with the `sqlite3` tool, or in the
+  migration before the copy, and start again.
+
+### When the server refuses a database
+
+It says which of these it found, and what to do. In all but the last two
+nothing was changed.
+
+| The database | What to do |
+|---|---|
+| is newer than this server | Start the build that has the migration, or put back the copy made before it |
+| had a migration that has changed since | Put the file back as it was, and write the change as a new one |
+| had another migration under the number (two branches) | Keep the one that was applied, and give the other the next number |
+| has tables and no record of migrations | It was not made by a server: check `--db` |
+| has tables something else changed | Undo it, and write it as a migration |
+| is in use, or locked | Stop the other server, or the program that holds it |
+| has a record that cannot be read | Put back a copy |
+| has rows whose foreign key names no row | Correct them with the `sqlite3` tool. After a migration that left some: that migration was undone |
+| has rows a migration cannot take, or no disk for it | Correct them, or make room. That migration was undone |
 
 ## A rule about the rows a handler was given: `assert`
 
@@ -329,7 +442,8 @@ the same rule holds there. See [sessions](sessions.md).
   someone reading the handler, its record or its replay does not see
   it. Explicit checks are preferred. The example uses none, and this
   guide recommends none.
-- **No checking of foreign keys** (above).
+- **No undoing of a migration.** The way back is the copy made before
+  it, or a new migration.
 
 What was considered, and why it was not built:
 `docs/internal/decision-application-rules.md`.

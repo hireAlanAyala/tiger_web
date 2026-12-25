@@ -79,8 +79,8 @@ statement run for it (`slot_reads_begin`, `slot_reads_end` in
 `server.zig`).
 
 **Writes from outside.** Once a tick the server reads `PRAGMA
-data_version`; when it has changed (the `sqlite3` tool, `tiger-web
-schema apply`), every table is marked written. When it cannot be read,
+data_version`; when it has changed (the `sqlite3`
+tool), every table is marked written. When it cannot be read,
 every table is marked written too.
 
 **Re-render.** A due stream's request, kept in its connection's receive

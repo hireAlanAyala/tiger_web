@@ -415,7 +415,6 @@ test "scaffolded project: one page of the client's end to end, by HTTP and in a 
         try dir.deleteFile("src/unparsed.ts");
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
     const arena = shell.arena.allocator();
 

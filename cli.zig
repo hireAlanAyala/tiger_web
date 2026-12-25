@@ -29,6 +29,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const scanner = @import("src/annotation_scanner.zig");
+const annotation_migrations = @import("src/annotation_migrations.zig");
 const http = @import("src/framework/http.zig");
 const failure_record = @import("src/framework/failure_record.zig");
 const protocol = @import("src/framework/protocol.zig");
@@ -116,7 +117,7 @@ pub fn main() !u8 {
 // =============================================================
 
 const server_commands = arguments.server_commands;
-const server_commands_reading = arguments.server_commands_reading;
+const server_commands_either = arguments.server_commands_either;
 
 /// How `replay` runs a TypeScript project's handlers, from the
 /// project's directory (`packages/ts/src/bin/tigerweb-replay.ts`): by
@@ -127,9 +128,9 @@ const replay_handlers_typescript =
     "node --import tsx node_modules/tigerweb-node/src/bin/tigerweb-replay.ts";
 
 comptime {
-    for (server_commands_reading) |reading| {
+    for (server_commands_either) |either| {
         for (server_commands) |command| {
-            if (std.mem.eql(u8, reading, command)) break;
+            if (std.mem.eql(u8, either, command)) break;
         } else unreachable;
     }
 }
@@ -141,8 +142,8 @@ comptime {
 /// (`exec`, not a child process: nothing stays in between to pass
 /// signals and exit codes through). The arguments go on unchanged, so
 /// `tiger-web start ...` is one command line in a project directory
-/// and on the machine the server is copied to. A command that only
-/// reads takes the server `dev` left when `build` left none
+/// and on the machine the server is copied to. A command that is
+/// the same from both takes the server `dev` left when `build` left none
 /// (`server_for`).
 ///
 /// Returns when the command is this program's own.
@@ -155,13 +156,13 @@ fn server_forward(gpa: std.mem.Allocator) !void {
         if (std.mem.eql(u8, argv[1], command)) break;
     } else return;
 
-    const reading = for (server_commands_reading) |command| {
+    const either = for (server_commands_either) |command| {
         if (std.mem.eql(u8, argv[1], command)) break true;
     } else false;
     const release_exists = path_exists(server_release_path);
     const dev_exists = path_exists(server_dev_path);
-    const server_path = server_for(reading, release_exists, dev_exists) orelse {
-        if (reading) {
+    const server_path = server_for(either, release_exists, dev_exists) orelse {
+        if (either) {
             stderr.print(
                 "error: no server at {s} or {s}: '{s}' is a command of this project's " ++
                     "server.\nBuild it or run it first, from the project's directory: " ++
@@ -205,11 +206,11 @@ fn server_forward(gpa: std.mem.Allocator) !void {
 }
 
 /// Which of the project's servers a command is passed to: the one that
-/// ships, `build`'s, when it exists; else, for a command that only
-/// reads, the one `dev` runs; else none.
-fn server_for(reading: bool, release_exists: bool, dev_exists: bool) ?[]const u8 {
+/// ships, `build`'s, when it exists; else, for a command
+/// that is the same from both, the one `dev` runs; else none.
+fn server_for(either: bool, release_exists: bool, dev_exists: bool) ?[]const u8 {
     if (release_exists) return server_release_path;
-    if (reading and dev_exists) return server_dev_path;
+    if (either and dev_exists) return server_dev_path;
     return null;
 }
 
@@ -243,6 +244,8 @@ fn cmd_new(args: NewArgs) !void {
     // Write template files. No framework code — that lives in the "tigerweb-node" npm package.
     const templates = .{
         .{ "schema.sql", @embedFile("templates/ts/schema.sql") },
+        // The first migration is the first schema: the same bytes.
+        .{ "migrations/0001_initial.sql", @embedFile("templates/ts/schema.sql") },
         .{ ".tigerweb", @embedFile("templates/ts/dot-tigerweb") },
         .{ ".gitignore", @embedFile("templates/ts/dot-gitignore") },
         .{ "Dockerfile", @embedFile("templates/ts/Dockerfile") },
@@ -262,6 +265,7 @@ fn cmd_new(args: NewArgs) !void {
 
     const dir = try std.fs.cwd().openDir(name, .{});
     dir.makeDir("src") catch {};
+    dir.makeDir(annotation_migrations.migrations_dir) catch {};
     // tigerweb/ directory is created by `tiger-web build` for generated output only.
 
     inline for (templates) |t| {
@@ -353,6 +357,7 @@ fn project_generate(
         .project_zig_path = project_file_path,
         .body_max = body_max.value,
         .client = .{ .development = options.development },
+        .schema_dir = ".",
     });
 
     // Step 2: Run the user's build hook (from .tigerweb file).
@@ -427,14 +432,8 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     // Watched from before the first compile, which takes the longest: a
     // file saved during it is a change the loop below then finds.
     var watcher = try FileWatcher.init(gpa, path);
-    const schema_mtime = get_file_mtime("schema.sql");
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
     try server_compile(gpa, .Debug, .baseline);
-
-    // Schema apply is best-effort — absent schema.sql is fine.
-    if (std.fs.cwd().access("schema.sql", .{})) |_| {
-        try schema_apply(gpa, hooks.db_name);
-    } else |_| {}
 
     // Handlers reach the signal's flag, not the server: installed
     // before it exists, so there is no moment at which a Ctrl-C leaves
@@ -454,10 +453,8 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     };
     defer dev.stop();
 
-    try dev.start();
-    dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = null };
-
-    try dev_watch_loop(gpa, path, deadline, &dev, &watcher, schema_mtime);
+    try dev.start_or_wait(null);
+    try dev_watch_loop(gpa, path, deadline, &dev, &watcher);
 }
 
 /// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
@@ -478,22 +475,6 @@ fn read_dev_hooks(gpa: std.mem.Allocator) !DevHooks {
     };
     const db_name = dot_tigerweb.values.get(.db) orelse "tiger_web.db";
     return .{ .dot_tigerweb = dot_tigerweb, .start_hook = start_hook, .db_name = db_name };
-}
-
-/// Apply schema.sql with the project's own server binary: the schema
-/// command is part of the server, and the CLI holds no database code.
-fn schema_apply(gpa: std.mem.Allocator, db_name: []const u8) !void {
-    var arena_instance = std.heap.ArenaAllocator.init(gpa);
-    defer arena_instance.deinit();
-
-    const arena = arena_instance.allocator();
-    try run_cmd(arena, &.{
-        server_dev_path,
-        "schema",
-        try std.fmt.allocPrint(arena, "--db={s}", .{db_name}),
-        "apply",
-        "schema.sql",
-    });
 }
 
 /// The worker processes `dev` has the server start for a project with a
@@ -568,7 +549,9 @@ const DevProcesses = struct {
     const Starting = struct {
         since_ns: i128,
         /// What a saved file had restarted, said once it serves; null at
-        /// the start of `dev`.
+        /// the start of `dev`. The first server that serves is said to be
+        /// running, whichever it is: the start's may have been refused
+        /// (`start_or_wait`).
         reloaded: ?Reloaded,
         /// Said once each, however long it lasts.
         failed_said: bool = false,
@@ -585,9 +568,31 @@ const DevProcesses = struct {
         dev.port = dev.server.?.port;
     }
 
+    /// `start`, and `ready_check` says when the handlers are ready, and
+    /// what was reloaded. A server that refused to start has said why (a
+    /// migration that failed, or was changed after it was applied): what
+    /// to do about it is most often in a file, so `dev` goes on with no
+    /// server and tries again at the next save.
+    fn start_or_wait(dev: *DevProcesses, reloaded: ?Reloaded) !void {
+        dev.starting = null;
+        dev.start() catch |err| switch (err) {
+            error.ServerExitedBeforeReady => {
+                stderr.print("{s}[server]{s}  did not start, for what is said above. " ++
+                    "Waiting for the next save\n", .{
+                    color("\x1b[31m"), color("\x1b[0m"),
+                }) catch {};
+                assert(dev.server == null);
+                return;
+            },
+            else => return err,
+        };
+        dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = reloaded };
+    }
+
     /// A server that stopped on its own has found something wrong, and
     /// the reason is on stderr above. It is not restarted: `dev` ends.
     fn server_check(dev: *DevProcesses) !void {
+        if (dev.server == null) return; // `start_or_wait`.
         const exit_code = dev.server.?.check_exited() orelse return;
         dev.server.?.remove_leftovers();
         dev.server = null;
@@ -853,7 +858,6 @@ const ServerChild = struct {
         while (line_len < line_buf.len) {
             const read = try stdout.read(line_buf[line_len..][0..1]);
             if (read == 0) {
-                stderr.print("error: the server exited before it was ready\n", .{}) catch {};
                 return error.ServerExitedBeforeReady;
             }
             if (line_buf[line_len] == '\n') {
@@ -911,10 +915,8 @@ fn dev_watch_loop(
     deadline: ?i128,
     dev: *DevProcesses,
     watcher: *FileWatcher,
-    schema_mtime_applied: i128,
 ) !void {
     const stdout = std.io.getStdOut().writer();
-    var schema_mtime = schema_mtime_applied;
 
     while (true) {
         if (shutdown_requested.load(.acquire)) {
@@ -947,19 +949,7 @@ fn dev_watch_loop(
             break :blk remaining_ms;
         } else slice_ms;
 
-        if (!watcher.wait(poll_ms)) {
-            // No source change — check schema separately. Schema edits
-            // can't be hot-applied (prepared-statement cache, SQLITE_SCHEMA).
-            const new_schema_mtime = get_file_mtime("schema.sql");
-            if (new_schema_mtime != schema_mtime and new_schema_mtime != 0) {
-                schema_mtime = new_schema_mtime;
-                try stdout.print(
-                    "{s}[watch]{s}   schema.sql changed — restart tiger-web dev to apply\n",
-                    .{ color("\x1b[33m"), color("\x1b[0m") },
-                );
-            }
-            continue;
-        }
+        if (!watcher.wait(poll_ms)) continue;
 
         // The wait can be a second long: a server that died during it
         // is not reloaded into.
@@ -969,19 +959,20 @@ fn dev_watch_loop(
             "{s}[watch]{s}   change detected, rebuilding...\n",
             .{ color("\x1b[33m"), color("\x1b[0m") },
         );
-        const reloaded = dev_reload(gpa, path, dev) catch |err| switch (err) {
+        dev_reload(gpa, path, dev) catch |err| switch (err) {
             error.ServerBuildFailed, error.ScanFailed => {
-                try stdout.print(
-                    "{s}[watch]{s}   build failed — still running the previous build\n",
-                    .{ color("\x1b[33m"), color("\x1b[0m") },
-                );
+                try stdout.print("{s}[watch]{s}   build failed — {s}\n", .{
+                    color("\x1b[33m"),
+                    color("\x1b[0m"),
+                    if (dev.server == null)
+                        "no server is running"
+                    else
+                        "still running the previous build",
+                });
                 continue;
             },
             else => return err,
         };
-        // Said once the new handlers are ready (`ready_check`): before
-        // that, a page opened to see the change is the failure page.
-        dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = reloaded };
     }
 }
 
@@ -1002,7 +993,13 @@ const Reloaded = enum { sidecar, server_and_sidecar };
 /// The scanner is deterministic, so "the same bytes" is the whole test.
 /// If the scan or the compile fails, nothing is restarted: the server
 /// and the sidecar that are running still agree with each other.
-fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Reloaded {
+///
+/// `schema.sql` and the migrations are in the project file by their
+/// digests, so a change to one is the second kind: the new server applies
+/// the migration as it starts, or refuses to start (`start_or_wait`).
+///
+/// What was restarted is said once it serves (`DevProcesses.ready_check`).
+fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !void {
     const size_max = 16 * 1024 * 1024;
     const before = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
     defer gpa.free(before);
@@ -1019,19 +1016,19 @@ fn dev_reload(gpa: std.mem.Allocator, path: []const u8, dev: *DevProcesses) !Rel
     const after = try std.fs.cwd().readFileAlloc(gpa, project_file_path, size_max);
     defer gpa.free(after);
 
-    if (std.mem.eql(u8, before, after)) {
+    if (std.mem.eql(u8, before, after) and dev.server != null) {
         // The project file ends with the digest of the manifest too: the
         // same bytes are the same annotations, a worker's among them.
         assert(workers_run == dev.workers_run);
         try dev.sidecars_restart();
-        return .sidecar;
+        dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = .sidecar };
+        return;
     }
 
     try server_compile(gpa, .Debug, .baseline);
     dev.stop();
     dev.workers_run = workers_run;
-    try dev.start();
-    return .server_and_sidecar;
+    try dev.start_or_wait(.server_and_sidecar);
 }
 
 // =============================================================
@@ -1450,12 +1447,16 @@ else
 /// The project's own files (`src/annotation_files.zig`): the build
 /// compiles them in, so a change to one is a change.
 const watch_assets = "assets";
+/// The project's tables (`src/annotation_migrations.zig`), as well.
+const watch_migrations = annotation_migrations.migrations_dir;
+const watch_schema = annotation_migrations.schema_name;
 
 const FileWatcher = struct {
     inotify_fd: if (builtin.os.tag == .linux) i32 else void,
-    /// The project's directory itself: watched for `assets` being made,
-    /// renamed or removed, and for nothing else (the server writes its
-    /// database and its logs there).
+    /// The project's directory itself: watched for `assets`,
+    /// `migrations` and `schema.sql` being made, renamed or removed, and
+    /// for nothing else (the server writes its database and its logs
+    /// there). `schema.sql` has a watch of its own for a save in place.
     project_watch: i32,
     gpa: std.mem.Allocator,
     path: []const u8,
@@ -1486,7 +1487,7 @@ const FileWatcher = struct {
                 .project_watch = 0,
                 .gpa = gpa,
                 .path = path,
-                .last_mtime = get_dir_mtime(path) catch 0,
+                .last_mtime = project_mtime(path) catch 0,
             };
         }
     }
@@ -1500,9 +1501,18 @@ const FileWatcher = struct {
             // The source directory is there when `dev` starts.
             if (first) return err;
         };
-        add_watches_recursive(self.inotify_fd, self.gpa, watch_assets) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => if (first) return err,
+        for ([_][]const u8{ watch_assets, watch_migrations }) |tree| {
+            add_watches_recursive(self.inotify_fd, self.gpa, tree) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => if (first) return err,
+            };
+        }
+        const modified = std.os.linux.IN.MODIFY;
+        _ = std.posix.inotify_add_watch(self.inotify_fd, watch_schema, modified) catch |err| {
+            switch (err) {
+                error.FileNotFound => {},
+                else => if (first) return err,
+            }
         };
     }
 
@@ -1535,7 +1545,7 @@ const FileWatcher = struct {
             };
             for (0..iterations) |_| {
                 std.time.sleep(1 * std.time.ns_per_s);
-                const new_mtime = get_dir_mtime(self.path) catch continue;
+                const new_mtime = project_mtime(self.path) catch continue;
                 if (new_mtime != self.last_mtime) {
                     self.last_mtime = new_mtime;
                     return true;
@@ -1562,9 +1572,13 @@ const FileWatcher = struct {
                 const event: *const std.os.linux.inotify_event = @alignCast(@ptrCast(&buf[offset]));
                 offset += @sizeOf(std.os.linux.inotify_event) + event.len;
                 if (event.wd == self.project_watch) {
-                    // Of the project's directory, only `assets`.
+                    // Of the project's directory, only what the build
+                    // reads there.
                     const name = event.getName() orelse continue;
-                    if (!std.mem.eql(u8, name, watch_assets)) continue;
+                    const watched = std.mem.eql(u8, name, watch_assets) or
+                        std.mem.eql(u8, name, watch_migrations) or
+                        std.mem.eql(u8, name, watch_schema);
+                    if (!watched) continue;
                     directories = true;
                     changed = true;
                     continue;
@@ -1627,6 +1641,12 @@ fn get_dir_mtime(path: []const u8) !i128 {
         if (mtime > max_mtime) max_mtime = mtime;
     }
     return max_mtime;
+}
+
+/// The latest change of the source tree and of the project's tables.
+fn project_mtime(path: []const u8) !i128 {
+    const migrations_mtime = get_dir_mtime(watch_migrations) catch 0;
+    return @max(try get_dir_mtime(path), migrations_mtime, get_file_mtime(watch_schema));
 }
 
 /// Get mtime of a single file (0 if not found).

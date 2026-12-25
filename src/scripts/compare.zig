@@ -320,7 +320,11 @@ fn measure(shell: *Shell, name: []const u8, dir: []const u8) !u32 {
 
     var db_buf: [paths.path_max]u8 = undefined;
     const db = paths.temporary(&db_buf, "compare", ".db");
-    try shell.exec("tigerweb/bin/tiger-web schema --db={db} apply schema.sql", .{ .db = db });
+    // A server makes its tables as it starts. One from before migrations
+    // (#89, 2026-12-25) was given them by a command that is gone.
+    if (!try shell.dir_exists("migrations")) {
+        try shell.exec("tigerweb/bin/tiger-web schema --db={db} apply schema.sql", .{ .db = db });
+    }
 
     // A key to sign cookies with: any will do.
     try shell.env.put("SECRET_KEY", "0123456789abcdef0123456789abcdef");

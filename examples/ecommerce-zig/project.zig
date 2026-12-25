@@ -32,16 +32,8 @@ pub const handlers = generated.handlers;
 /// The largest request body: the order request.
 pub const body_max = message.body_max;
 
-/// The shop's tables, created when a fresh database is opened.
-pub const schema: tiger_web.storage.Schema = .{
-    .sql = @embedFile("storage/schema.sql"),
-    .version = 3,
-    // v3: collections can be deactivated, members removed.
-    .migration =
-    \\ALTER TABLE collections ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
-    \\ALTER TABLE collection_members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
-    ,
-};
+/// The shop's tables: `schema.sql` and `migrations/`, beside this file.
+pub const schema = generated.schema;
 
 pub const message = @import("message.zig");
 pub const sql = @import("sql.zig");

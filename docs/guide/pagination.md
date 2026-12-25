@@ -71,8 +71,13 @@ An index on the same columns lets SQLite go straight to the place:
 
 ```sql
 -- The order of the archive's pages: newest first.
-CREATE INDEX IF NOT EXISTS items_by_age ON items (created_at, id);
+CREATE INDEX items_by_age ON items (created_at, id);
 ```
+
+Write it at the end of `schema.sql`, and in a file of its own for the
+databases there are, `migrations/0003_add_items_by_age.sql`
+([a table for the votes](your-first-app.md#add-a-table-and-a-rule) was
+the second).
 
 ## The render
 
