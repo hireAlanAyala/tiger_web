@@ -360,6 +360,7 @@ pub const RequestsMap = struct {
             0,
         ) catch return error.MapFailed;
         errdefer std.posix.munmap(memory);
+
         // The region's header: the server's alone to write.
         try map_read_only(memory, 0, block, fd_read);
         for (0..slot_count) |index| {
@@ -1339,6 +1340,383 @@ test "rule H, worker region: the next run on a slot is not answered by the last 
     v.finish(slot, call_v);
     server.poll(&TestNoStorage{});
     server.wd.release(server.wd.take_completed().?);
+}
+
+// ---------------------------------------------------------------------
+// The cross-language vectors of the hand-off
+// (`packages/vectors/transport_vectors.json`): 2.2's sequences, the
+// server's side run for real (`shm_bus.zig`, `worker_dispatch.zig`) and
+// the process's side by the functions above, every step written with
+// the slot's words after it. An adapter's process side is held to them
+// by playing the server's steps into a region of its own (each server
+// or fault step stores the server's words it lists and, where given,
+// the request area) and running its own for each process step, which
+// must end with the process's words (`done`, `turn`, `response_len`,
+// `response_crc`) and the outcome given.
+// ---------------------------------------------------------------------
+
+const Transport = struct {
+    out: std.ArrayList(u8),
+    steps: u32 = 0,
+    cases: u32 = 0,
+    request_len: u32 = 0,
+    request_crc: u32 = 0,
+
+    fn case_begin(t: *Transport, name: []const u8, region: []const u8) !void {
+        if (t.cases > 0) try t.out.appendSlice(",");
+        t.cases += 1;
+        t.steps = 0;
+        t.request_len = 0;
+        t.request_crc = 0;
+        try t.out.writer().print("\n    {{\"name\": \"{s}\", \"region\": \"{s}\", \"steps\": [", .{
+            name, region,
+        });
+    }
+
+    fn case_end(t: *Transport) !void {
+        try t.out.appendSlice("\n    ]}");
+    }
+
+    /// One step: `fields` (JSON members), then the request area when
+    /// the server wrote a new frame into it, then the slot's words.
+    fn step(t: *Transport, slot: anytype, comptime fields: []const u8, args: anytype) !void {
+        const writer = t.out.writer();
+        if (t.steps > 0) try writer.writeAll(",");
+        t.steps += 1;
+        try writer.print("\n      {{" ++ fields, args);
+        const header = &slot.header;
+        // A length past the area is a fault's, and the area is as it was.
+        const changed = header.request_len != t.request_len or header.request_crc != t.request_crc;
+        if (changed and header.request_len <= slot.request.len) {
+            const request = slot.request[0..header.request_len];
+            try writer.print(", \"request\": \"{s}\"", .{std.fmt.fmtSliceHexLower(request)});
+        }
+        t.request_len = header.request_len;
+        t.request_crc = header.request_crc;
+        try writer.print(", \"words\": {{\"assignment\": \"{d}\", \"owner\": \"{d}\", " ++
+            "\"cancel\": \"{d}\", \"reply\": \"{d}\", \"done\": \"{d}\", \"turn\": \"{d}\", " ++
+            "\"request_len\": {d}, \"request_crc\": {d}, \"response_len\": {d}, " ++
+            "\"response_crc\": {d}}}}}", .{
+            header.assignment,   header.owner,        header.cancel,      header.reply,
+            header.done,         header.turn,         header.request_len, header.request_crc,
+            header.response_len, header.response_crc,
+        });
+    }
+
+    fn take(t: *Transport, slot: anytype, process: u64, taken: Taken) !void {
+        switch (taken) {
+            .call => |call| try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                "\"do\": \"take\", \"outcome\": \"run\", \"request_id\": \"{d}\"", .{
+                process,
+                call.request_id,
+            }),
+            .finished => |why| try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                "\"do\": \"take\", \"outcome\": \"finished_{s}\"", .{ process, @tagName(why) }),
+            .none, .other => try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                "\"do\": \"take\", \"outcome\": \"{s}\"", .{ process, @tagName(taken) }),
+        }
+    }
+
+    /// The process's answer, as it wrote it into the answer area.
+    fn answered(t: *Transport, slot: anytype, process: u64) !void {
+        const response = slot.response[0..slot.header.response_len];
+        try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", \"do\": \"answer\", " ++
+            "\"response\": \"{s}\"", .{ process, std.fmt.fmtSliceHexLower(response) });
+    }
+
+    fn requests_poll(t: *Transport, server: *TestServer) !void {
+        const answers = server.answers;
+        const broken = server.broken;
+        server.bus.poll_responses();
+        const outcome = if (server.answers > answers)
+            "answered"
+        else if (server.broken > broken) "failed" else "nothing";
+        try t.step(server.slot(0), "\"by\": \"server\", \"do\": \"poll\", \"outcome\": \"{s}\", " ++
+            "\"available\": {}", .{ outcome, server.bus.slot_available(0) });
+    }
+
+    fn requests_publish(t: *Transport, server: *TestServer, request_id: u64, owner: u64) !void {
+        server.publish(0, request_id, owner);
+        try t.step(server.slot(0), "\"by\": \"server\", \"do\": \"publish\", \"available\": {}", .{
+            server.bus.slot_available(0),
+        });
+    }
+
+    fn requests_cancel(t: *Transport, server: *TestServer) !void {
+        server.bus.release(0);
+        try t.step(server.slot(0), "\"by\": \"server\", \"do\": \"cancel\", \"available\": {}", .{
+            server.bus.slot_available(0),
+        });
+    }
+
+    fn workers_poll(t: *Transport, server: *TestWorkersServer, index: u8, storage: anytype) !void {
+        server.poll(storage);
+        var outcome: []const u8 = "nothing";
+        if (server.wd.take_completed()) |entry| {
+            outcome = "completed";
+            server.wd.release(entry);
+        } else if (server.wd.take_settled()) |entry| {
+            outcome = "settled";
+            server.wd.release(entry);
+        }
+        const slot = server.slot(index);
+        if (std.mem.eql(u8, outcome, "nothing") and slot.header.reply != 0 and
+            slot.header.reply == slot.header.turn and t.request_crc != slot.header.request_crc)
+        {
+            outcome = "query_answered";
+        }
+        try t.step(slot, "\"by\": \"server\", \"do\": \"poll\", \"outcome\": \"{s}\"", .{outcome});
+    }
+};
+
+const RequestsCase = enum {
+    answer_publish_again,
+    cancelled_untaken,
+    cancelled_running,
+    unreadable_crc,
+    unreadable_length,
+    unreadable_tag,
+    ran_already,
+    finished_nothing,
+    gone,
+
+    fn name(case: RequestsCase) []const u8 {
+        return switch (case) {
+            .answer_publish_again => "publish, answer, publish again",
+            .cancelled_untaken => "given up before it was taken: not run, finished with nothing",
+            .cancelled_running => "given up while it ran: its answer is not read, " ++
+                "the slot then another's",
+            .unreadable_crc => "a CALL it cannot read: a CRC that does not match",
+            .unreadable_length => "a CALL it cannot read: a length past the area",
+            .unreadable_tag => "a CALL it cannot read: a frame that is not a CALL",
+            .ran_already => "the request id it ran last: not run again, finished with nothing",
+            .finished_nothing => "finished with nothing after it ran: the CALL fails at once",
+            .gone => "its process gone before done: the slot is held until the reap",
+        };
+    }
+};
+
+/// Each case on a region of its own, as a server makes it, and
+/// processes that start with it.
+fn transport_requests(t: *Transport) !void {
+    const p = try std.testing.allocator.create(TestProcess);
+    defer std.testing.allocator.destroy(p);
+
+    const r = try std.testing.allocator.create(TestProcess);
+    defer std.testing.allocator.destroy(r);
+
+    for (std.enums.values(RequestsCase)) |case| {
+        var server: TestServer = .{};
+        server.create();
+        defer server.bus.deinit();
+
+        const slot = server.slot(0);
+        p.* = .{ .id = 7 };
+        r.* = .{ .id = 8 };
+        try t.case_begin(case.name(), "requests");
+        try t.requests_publish(&server, 41, p.id);
+        switch (case) {
+            .answer_publish_again => {
+                const call = p.take(slot).call;
+                try t.take(slot, p.id, .{ .call = call });
+                try t.requests_poll(&server);
+                p.answer(slot, call);
+                try t.answered(slot, p.id);
+                server.republish = .{ .owner = p.id, .request_id = 42 };
+                try t.requests_poll(&server);
+                const again = p.take(slot).call;
+                try t.take(slot, p.id, .{ .call = again });
+                try t.take(slot, p.id, p.take(slot));
+                p.answer(slot, again);
+                try t.answered(slot, p.id);
+                try t.requests_poll(&server);
+            },
+            .cancelled_untaken => {
+                try t.requests_cancel(&server);
+                try t.take(slot, r.id, r.take(slot));
+                try t.take(slot, p.id, p.take(slot));
+                try t.requests_poll(&server);
+            },
+            .cancelled_running => {
+                const late = p.take(slot).call;
+                try t.take(slot, p.id, .{ .call = late });
+                try t.requests_cancel(&server);
+                p.answer(slot, late);
+                try t.answered(slot, p.id);
+                try t.requests_poll(&server);
+                try t.requests_publish(&server, 42, r.id);
+                try t.take(slot, p.id, p.take(slot));
+                const call_r = r.take(slot).call;
+                try t.take(slot, r.id, .{ .call = call_r });
+                r.answer(slot, call_r);
+                try t.answered(slot, r.id);
+                try t.requests_poll(&server);
+            },
+            .unreadable_crc, .unreadable_length, .unreadable_tag => {
+                switch (case) {
+                    .unreadable_crc => slot.header.request_crc +%= 1,
+                    .unreadable_length => slot.header.request_len = protocol.frame_max + 1,
+                    .unreadable_tag => {
+                        slot.request[0] = @intFromEnum(protocol.CallTag.query_result);
+                        slot.header.request_crc =
+                            shm_layout.crc_frame(slot.header.request_len, &slot.request);
+                    },
+                    else => unreachable,
+                }
+                try t.step(slot, "\"by\": \"fault\", \"do\": \"{s}\"", .{@tagName(case)});
+                try t.take(slot, p.id, p.take(slot));
+                try t.requests_poll(&server);
+            },
+            .ran_already => {
+                const first = p.take(slot).call;
+                try t.take(slot, p.id, .{ .call = first });
+                p.answer(slot, first);
+                try t.answered(slot, p.id);
+                try t.requests_poll(&server);
+                try t.requests_publish(&server, 41, p.id);
+                try t.take(slot, p.id, p.take(slot));
+                try t.requests_poll(&server);
+            },
+            .finished_nothing => {
+                const nothing = p.take(slot).call;
+                try t.take(slot, p.id, .{ .call = nothing });
+                call_finish_nothing(slot, nothing.assignment, p.id);
+                try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                    "\"do\": \"finish_nothing\"", .{p.id});
+                try t.requests_poll(&server);
+            },
+            .gone => {
+                try t.take(slot, p.id, p.take(slot));
+                _ = server.bus.process_gone(p.id);
+                try t.step(slot, "\"by\": \"server\", \"do\": \"process_gone\", " ++
+                    "\"available\": {}", .{
+                    server.bus.slot_available(0),
+                });
+                try t.requests_cancel(&server);
+                try t.requests_poll(&server);
+                server.bus.process_reaped(p.id);
+                try t.step(slot, "\"by\": \"server\", \"do\": \"process_reaped\", " ++
+                    "\"available\": {}", .{server.bus.slot_available(0)});
+            },
+        }
+        try t.case_end();
+    }
+}
+
+fn transport_workers(t: *Transport) !void {
+    const w = try std.testing.allocator.create(TestWorker);
+    defer std.testing.allocator.destroy(w);
+
+    w.* = .{ .id = 0x31 };
+
+    var queries: u32 = 0;
+    const storage = TestEmptyStorage{ .queries = &queries };
+    const Stop = enum { none, untaken, running, query_unread, query_answered, result_stored };
+    for (std.enums.values(Stop), 1..) |stop, op| {
+        var server = TestWorkersServer.init();
+        defer server.deinit();
+
+        w.holder = .{};
+        try t.case_begin(switch (stop) {
+            .none => "a worker's run with one query, step by step",
+            .untaken => "stopped before it took the CALL: not run, finished with nothing",
+            .running => "stopped while it ran and had stored nothing: its query is refused",
+            .query_unread => "stopped with its QUERY unread: the QUERY is not read",
+            .query_answered => "stopped with its QUERY answered and the answer not taken",
+            .result_stored => "stopped after it stored its RESULT: the RESULT is not read",
+        }, "workers");
+        const index = server.dispatch(w.id, op);
+        const slot = server.slot(index);
+        try t.step(slot, "\"by\": \"server\", \"do\": \"publish\"", .{});
+        if (stop == .untaken) {
+            server.stop(index);
+            try t.step(slot, "\"by\": \"server\", \"do\": \"cancel\"", .{});
+            try t.take(slot, w.id, w.take(slot));
+            try t.workers_poll(&server, index, &TestNoStorage{});
+            try t.case_end();
+            continue;
+        }
+        const call = w.take(slot).call;
+        try t.take(slot, w.id, .{ .call = call });
+        if (stop == .running) {
+            server.stop(index);
+            try t.step(slot, "\"by\": \"server\", \"do\": \"cancel\"", .{});
+        }
+        var stood: Stood = .stopped;
+        if (stop != .result_stored) {
+            stood = w.query(slot, call, 1);
+            try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", \"do\": \"query\", " ++
+                "\"k\": 1, \"query\": \"{s}\", \"outcome\": \"{s}\"", .{
+                w.id, std.fmt.fmtSliceHexLower(w.query_frame(call, 1)), @tagName(stood),
+            });
+        }
+        if (stop == .query_unread) {
+            server.stop(index);
+            try t.step(slot, "\"by\": \"server\", \"do\": \"cancel\"", .{});
+        }
+        if (stop == .none or stop == .query_unread or stop == .query_answered) {
+            if (stop == .query_unread) {
+                try t.workers_poll(&server, index, &TestNoStorage{});
+            } else {
+                try t.workers_poll(&server, index, &storage);
+            }
+        }
+        if (stop == .query_answered) {
+            server.stop(index);
+            try t.step(slot, "\"by\": \"server\", \"do\": \"cancel\"", .{});
+        }
+        if (stood == .stood) {
+            const reply = w.reply(slot, call, 1);
+            switch (reply) {
+                .answer => |frame| try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                    "\"do\": \"reply\", \"k\": 1, \"query_id\": 0, \"outcome\": \"answer\", " ++
+                    "\"answer\": \"{s}\"", .{ w.id, std.fmt.fmtSliceHexLower(frame) }),
+                else => try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                    "\"do\": \"reply\", \"k\": 1, \"query_id\": 0, \"outcome\": \"{s}\"", .{
+                    w.id, @tagName(reply),
+                }),
+            }
+        }
+        if (stop == .none or stop == .result_stored) {
+            if (stop == .none) try t.workers_poll(&server, index, &storage);
+            w.finish(slot, call);
+            try t.answered(slot, w.id);
+            if (stop == .result_stored) {
+                server.stop(index);
+                try t.step(slot, "\"by\": \"server\", \"do\": \"cancel\"", .{});
+            }
+        } else {
+            call_finish_nothing(slot, call.assignment, w.id);
+            try t.step(slot, "\"by\": \"process\", \"process\": \"{d}\", " ++
+                "\"do\": \"finish_nothing\"", .{w.id});
+        }
+        try t.workers_poll(&server, index, &TestNoStorage{});
+        try t.take(slot, w.id, w.take(slot));
+        try t.case_end();
+    }
+}
+
+test "transport vectors: rule H's sequences, both regions, as committed" {
+    var t: Transport = .{ .out = std.ArrayList(u8).init(std.testing.allocator) };
+    defer t.out.deinit();
+
+    try t.out.writer().print("{{\n  \"description\": \"Rule H, the hand-off, step by step: the " ++
+        "server's side of each region run for real and the process's by the reference process " ++
+        "(src/framework/shm_process.zig), the slot's words after every step. A server or fault " ++
+        "step stores the server's words (assignment, owner, cancel, reply, request_len, " ++
+        "request_crc) and the request area, where given; a process step is the process's own " ++
+        "and must end with its words (done, turn, response_len, response_crc) and outcome. " ++
+        "Outcomes of a take: none (nothing new), other (another process's), run, " ++
+        "finished_unreadable, finished_ran_already, finished_cancelled (finished with " ++
+        "nothing at " ++
+        "the take). Of a server's poll: nothing, answered, failed (the CALL failed at once), " ++
+        "query_answered, completed, settled. Every case is on slot 0 of a region of its own of " ++
+        "one slot, its areas frame_max bytes; the words are u64 (decimal strings) and u32.\",\n" ++
+        "  \"frame_max\": {d},\n  \"cases\": [", .{protocol.frame_max});
+    try transport_requests(&t);
+    try transport_workers(&t);
+    try t.out.appendSlice("\n  ]\n}\n");
+    try @import("vectors.zig").check("packages/vectors/transport_vectors.json", .text, t.out.items);
 }
 
 test "RequestsMap: a store into a request area faults, and mprotect cannot lift it" {

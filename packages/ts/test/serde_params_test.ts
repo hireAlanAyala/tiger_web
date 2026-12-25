@@ -6,6 +6,7 @@
 //
 // Run: npx tsx packages/ts/test/serde_params_test.ts
 
+import { readFileSync } from "node:fs";
 import { writeParams, writeText16, readRowSet, cell_value_max } from "../src/serde.ts";
 import { statementRefusal } from "../src/answer.ts";
 
@@ -206,6 +207,50 @@ check("parameters follow one another",
   for (const value of [null, 0, -0, 1.5, "", false, 1n, Infinity, new Uint8Array(0)]) {
     check(`${typeof value} ${String(value)} is taken`, statementRefusal(sql, ["a", value]) === null);
   }
+}
+
+// --- param_vectors.json (src/framework/prefetch_params.zig): each value's
+// bytes, the bytes a one-trip prefetch's server binds from each source
+// (the SDK's own parameters must be these, or the CALL takes two trips),
+// and a list as one parameter, its JSON text.
+{
+  type Typed = null | { integer: string } | { float_bits: string } | { text: string } |
+    { blob: string } | { boolean: boolean };
+  /** The value as a handler gives it: an integer a number holds exactly
+   *  is a number, any other a bigint; a float whose value is a whole
+   *  number has no form of its own here (a number is written as an
+   *  integer when it is one), so it is not given. */
+  function given(value: Typed): { value: unknown } | null {
+    if (value === null) return { value: null };
+    if ("integer" in value) {
+      const n = BigInt(value.integer);
+      return { value: n >= -(2n ** 53n) && n <= 2n ** 53n ? Number(n) : n };
+    }
+    if ("float_bits" in value) {
+      const float = Buffer.from(value.float_bits, "hex").readDoubleBE(0);
+      return Number.isInteger(float) ? null : { value: float };
+    }
+    if ("text" in value) return { value: value.text };
+    if ("blob" in value) return { value: new Uint8Array(Buffer.from(value.blob, "hex")) };
+    return { value: value.boolean };
+  }
+  const vectors = JSON.parse(readFileSync(
+    new URL("../../vectors/param_vectors.json", import.meta.url), "utf-8"));
+  let rows = 0;
+  for (const row of [...vectors.values, ...vectors.sources]) {
+    const value = given(row.value);
+    if (value === null) continue;
+    check(`vector: ${row.name}`, written([value.value], 4096) === row.hex, written([value.value], 4096));
+    rows += 1;
+  }
+  for (const row of vectors.lists) {
+    // The list a handler holds, as JSON.stringify writes it, is the
+    // vectors' text: then SQLite reads its elements as they say.
+    const text = JSON.stringify(JSON.parse(row.json));
+    if (text === row.json) check(`list vector: ${row.name}`, written([text], 4096) === row.hex);
+    rows += 1;
+  }
+  check("every vector row read", rows >= 30, String(rows));
 }
 
 if (failed > 0) {

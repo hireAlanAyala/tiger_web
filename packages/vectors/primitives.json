@@ -5,8 +5,11 @@
     "note": "Standard IEEE 802.3 / zlib CRC32. Same as Zig std.hash.crc.Crc32 and Node.js zlib.crc32()"
   },
   "endianness": {
-    "lengths_and_ids": "big-endian",
-    "row_data_integers": "little-endian",
+    "per_field": "frames.json, byte_order",
+    "lengths_counts_request_ids_operations_times": "big-endian",
+    "ids_of_16_bytes": "little-endian",
+    "ready_fingerprint_and_digest": "big-endian",
+    "value_integers_and_floats": "little-endian",
     "shm_header_fields": "little-endian"
   },
   "type_tags": {"integer":1,"float":2,"text":3,"blob":4,"null":5},

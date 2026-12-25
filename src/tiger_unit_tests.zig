@@ -135,6 +135,7 @@ comptime {
     _ = @import("framework/sidecar_dispatch.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
+    _ = @import("framework/wire_vectors.zig");
     _ = @import("framework/files.zig");
     _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");
