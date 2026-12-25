@@ -75,8 +75,8 @@ pub const server_commands = [_][]const u8{
     "benchmark",
 };
 
-/// The commands that only read a file the server left, and so are the
-/// same from either of the project's servers: a project that has only
-/// been run with `dev` has only the Debug one. The others run, write or
-/// measure as the server that ships, and take only that one.
-pub const server_commands_reading = [_][]const u8{ "failures", "replay" };
+/// The commands that are the same from either of the project's servers:
+/// they read, or delete, files a server left. A project that has only
+/// been run with `dev` has only the Debug one. The others run or measure
+/// as the server that ships, and take only that one.
+pub const server_commands_either = [_][]const u8{ "schema", "failures", "replay" };

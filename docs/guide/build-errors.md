@@ -4082,6 +4082,326 @@ error[assets_too_many_entries]: too many entries in assets/
   = help: take out of `assets/` what no page loads: a hidden directory is never listed, but each hidden file is an entry
 ```
 
+## `schema_not_migrated`
+
+schema.sql has what no migration makes.
+
+```
+error[schema_not_migrated]: schema.sql has what no migration makes
+ --> schema.sql:4:3
+  |
+3 |   name TEXT NOT NULL,
+4 |   weight INTEGER NOT NULL DEFAULT 0
+  |   ^^^^^^ `items.weight` is in schema.sql, and no migration makes it
+  |
+  = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ
+  = help: write the change as the next migration too, and leave the ones before it as they are. A new column goes last among its table's columns, where ALTER TABLE puts it. Anything else: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+          -- migrations/0002_add_items_weight.sql
+          ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL DEFAULT 0;
+```
+
+## `migration_not_in_schema`
+
+a migration makes what schema.sql does not have.
+
+```
+error[migration_not_in_schema]: a migration makes what schema.sql does not have
+ --> migrations/0002_add_weight.sql:1:30
+  |
+1 | ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL DEFAULT 0;
+  |                              ^^^^^^ `items.weight` is made here, and schema.sql does not have it
+  |
+  = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ
+  = help: write it in `schema.sql` too; or, if it is not wanted any more, write a new migration that drops it
+```
+
+## `schema_object_differs`
+
+schema.sql and the migrations make two different things of one name.
+
+```
+error[schema_object_differs]: schema.sql and the migrations make two different things of one name
+ --> schema.sql:1:14
+  |
+1 | CREATE TABLE items (
+  |              ^^^^^ `items` is not as the migrations leave it
+  |
+  = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ. They are compared word by word: the order of the columns, every default and every constraint; not the comments, the white space or the case of a word
+  = help: write the change as the next migration, or copy the words from one to the other if they mean the same. A constraint on a table that exists needs the table made again: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+```
+
+## `schema_rows_differ`
+
+schema.sql and the migrations put different rows in a table.
+
+```
+error[schema_rows_differ]: schema.sql and the migrations put different rows in a table
+ --> schema.sql:1:14
+  |
+1 | CREATE TABLE plans (name TEXT PRIMARY KEY, seats INTEGER);
+  |              ^^^^^ the rows of `plans` are not the same
+  |
+  = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ, rows included
+  = help: write the same INSERT, value for value, in `schema.sql` and in a migration; a value that is random is written as a literal
+```
+
+## `schema_row_from_clock`
+
+a row takes a value from the clock.
+
+```
+error[schema_row_from_clock]: a row takes a value from the clock
+ --> schema.sql:1:14
+  |
+1 | CREATE TABLE plans (name TEXT, since TEXT DEFAULT CURRENT_TIMESTAMP);
+  |              ^^^^^ a row of `plans` holds the time it was inserted
+  |
+  = why: the row would hold one time in a new database and another in a migrated one, and the build could not tell a row that was forgotten from one that was late
+  = help: write the value in the INSERT, as a literal, in `schema.sql` and in the migration
+```
+
+## `schema_missing`
+
+migrations/ without a schema.sql.
+
+```
+error[schema_missing]: migrations/ without a schema.sql
+ --> schema.sql:1:1
+  |
+1 |
+  | ^ there is no `schema.sql`
+  |
+  = why: a new database is made from `schema.sql`, which holds the tables as they are after every migration; it is also the one place to read them
+  = help: write `schema.sql` with the tables the migrations make, beside `migrations/`
+```
+
+## `migrations_missing`
+
+schema.sql without a migration.
+
+```
+error[migrations_missing]: schema.sql without a migration
+ --> migrations:1:1
+  |
+1 |
+  | ^ there is no migration
+  |
+  = why: the database records its tables by the migrations applied to it, the first of which makes the first tables; without one, the next change to `schema.sql` would have nothing to follow
+  = help: copy `schema.sql` to `migrations/0001_initial.sql`
+```
+
+## `migration_name`
+
+a file of migrations/ that is not named as a migration.
+
+```
+error[migration_name]: a file of migrations/ that is not named as a migration
+ --> migrations/add_weight.sql:1:1
+  |
+1 |
+  | ^ not a number of four digits, `_`, a name and `.sql`
+  |
+  = why: the number is the order the migrations are applied in; a file the build passed over for its name would be a change that never reaches a database
+  = help: name it `0002_add_weight.sql`: from 0001, lowercase letters, digits and `_`, at most 64 characters between the number and `.sql`. What is not a migration goes beside `migrations/`, not in it
+```
+
+## `migration_number_twice`
+
+two migrations have one number.
+
+```
+error[migration_number_twice]: two migrations have one number
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 |
+  | ^ `0002_add_color.sql` has this number too
+  |
+  = why: the number is a migration's place in the order they are applied in, and what the database records; two branches that each add a migration often take the same
+  = help: give the one that has not been deployed the next free number. A development database that has it already is made again with `tiger-web schema --db=<path> reset`
+```
+
+## `migration_number_missing`
+
+a migration's number leaves a gap.
+
+```
+error[migration_number_missing]: a migration's number leaves a gap
+ --> migrations/0003_add_weight.sql:1:1
+  |
+1 |
+  | ^ 0002 is missing before it
+  |
+  = why: a database is behind or ahead by a count, so the numbers run from 0001 with none missing; a gap is most often a file that was deleted or not committed
+  = help: bring the missing file back, or, if this one was never deployed, give it the missing number
+```
+
+## `migration_empty`
+
+a file of the project's tables with no statement in it.
+
+```
+error[migration_empty]: a file of the project's tables with no statement in it
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 |
+  | ^ nothing but comments and white space
+  |
+  = why: a migration is recorded as applied and never run again: one saved before it was written would be recorded empty
+  = help: write its SQL, or delete the file until it is written
+```
+
+## `migration_refused_sql`
+
+a statement a migration may not hold.
+
+```
+error[migration_refused_sql]: a statement a migration may not hold
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 | BEGIN;
+  | ^^^^^ SQLite's words: not authorized
+  |
+  = why: each migration is one transaction with its record in the database, so it may not begin, commit or roll back one, nor ATTACH a file; it may not run a PRAGMA, which would outlive it, make a temporary table, or touch a name that begins with `tiger_web_`, which are the framework's
+  = help: take the statement out. The framework begins and commits the transaction, and turns the check of foreign keys off for a migration and on after it
+```
+
+## `migration_needs_empty_table`
+
+a column SQLite adds only to an empty table.
+
+```
+error[migration_needs_empty_table]: a column SQLite adds only to an empty table
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 | ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ SQLite's words: Cannot add a NOT NULL column with default value NULL
+  |
+  = why: the statement works here, where the tables have no rows, and fails on a database that has some: every row there needs a value for the new column, and SQLite takes only a constant for it
+  = help: give the column a constant DEFAULT (`DEFAULT 0`, `DEFAULT ''`), leave NOT NULL out, or make the table again with the rows' values written by the migration: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+```
+
+## `migration_failed`
+
+SQLite cannot run a statement of the project's tables.
+
+```
+error[migration_failed]: SQLite cannot run a statement of the project's tables
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 | ALTER TABLE itens ADD COLUMN weight INTEGER;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ SQLite's words: no such table: itens
+  |
+  = why: the build runs `schema.sql`, and the migrations one after the other, on empty databases in memory, as a server does when it starts; this one stopped there
+  = help: correct the statement. A table that is made again is made under a new name, filled, and renamed last, and a view that reads it is dropped first and made again after: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+```
+
+## `foreign_key_no_parent`
+
+a REFERENCES names a table that is not there.
+
+```
+error[foreign_key_no_parent]: a REFERENCES names a table that is not there
+ --> schema.sql:2:27
+  |
+1 | CREATE TABLE lines (
+2 |   item_id TEXT REFERENCES itens (id)
+  |                           ^^^^^ schema.sql makes no table `itens`
+  |
+  = why: the server checks foreign keys: every write to this table would fail
+  = help: correct the table's name, or make the table
+```
+
+## `foreign_key_deferred`
+
+a foreign key checked only at the end of the transaction.
+
+```
+error[foreign_key_deferred]: a foreign key checked only at the end of the transaction
+ --> schema.sql:6:38
+  |
+5 | CREATE TABLE lines (
+6 |   item_id TEXT REFERENCES items (id) DEFERRABLE INITIALLY DEFERRED
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ checked at the COMMIT, not at the write
+  |
+  = why: a row that breaks it would fail the COMMIT and not its own statement, after the operation is in the server's log, and a COMMIT that fails stops the server: one bad request would take it down
+  = help: leave `DEFERRABLE INITIALLY DEFERRED` out, and write the parent's row before the child's
+```
+
+## `schema_file_too_large`
+
+a file of the project's tables is too large.
+
+```
+error[schema_file_too_large]: a file of the project's tables is too large
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 |
+  | ^ more than 1048576 bytes
+  |
+  = why: the files are compiled into the server, and each migration is one transaction that a start waits for
+  = help: keep the tables and the changes to their rows here; load data with a worker
+```
+
+## `migrations_too_large`
+
+the migrations are too large together.
+
+```
+error[migrations_too_large]: the migrations are too large together
+ --> migrations/0009_load_cities.sql:1:1
+  |
+1 |
+  | ^ with this one they and schema.sql pass 4194304 bytes
+  |
+  = why: every one of them is compiled into the server
+  = help: load data with a worker, not with a migration
+```
+
+## `migrations_too_many`
+
+too many files in migrations/.
+
+```
+error[migrations_too_many]: too many files in migrations/
+ --> migrations:1:1
+  |
+1 |
+  | ^ more than 1000 migrations, or a directory of something else
+  |
+  = why: every migration is compiled into the server and run by every build, and the build stops at a bound
+  = help: keep nothing but the migrations in `migrations/`
+```
+
+## `migrations_not_directory`
+
+`migrations` cannot be read as a directory.
+
+```
+error[migrations_not_directory]: `migrations` cannot be read as a directory
+ --> migrations:1:1
+  |
+1 |
+  | ^ the system refused: NotDir
+  |
+  = why: the build reads the project's migrations from it; it follows no link, which may lead outside the project
+  = help: make `migrations` a directory of the project and put the migrations in it
+```
+
+## `schema_file_unreadable`
+
+a file of the project's tables the build cannot read.
+
+```
+error[schema_file_unreadable]: a file of the project's tables the build cannot read
+ --> migrations/0002_add_weight.sql:1:1
+  |
+1 |
+  | ^ the system refused: AccessDenied
+  |
+  = why: a migration the build left out would be a change that never reaches a database
+  = help: let the build read the file (its permissions), or put the file itself where a link leads nowhere
+```
+
 ## `engine_file_refused`
 
 the browser's file does not parse.

@@ -1897,6 +1897,11 @@ answer. Recorded as the verdict:
 
 ### Owed
 
+All of it built on the branch `migrations`, 2026-12-25
+(`docs/internal/decision-database.md`). Seven points it had to settle
+and the rulings do not cover wait for the owner's word: they are listed
+there, "For the owner".
+
 - Rulings 1 and 2 in the server, for both languages; the record of
   migrations applied; the guide's "Adding a constraint", the
   Dockerfile and `dev` changed to match; `decision-database.md`

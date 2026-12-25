@@ -91,6 +91,8 @@ const excused = [_]Excused{
     .{ .path = "docs/guide/scaling.md", .text = "50MB", .why = example },
     .{ .path = "docs/guide/scaling.md", .text = "5KB", .why = example },
     .{ .path = "docs/guide/where-a-rule-goes.md", .text = "10 ms", .why = tick },
+    .{ .path = "docs/guide/where-a-rule-goes.md", .text = "1.4 seconds", .why = measurement },
+    .{ .path = "docs/guide/where-a-rule-goes.md", .text = "1 ms", .why = example },
     .{ .path = "docs/guide/workers.md", .text = "4,080 bytes", .why = derived },
     .{
         .path = "site/docs/13-dev-tools-and-the-cli.md",

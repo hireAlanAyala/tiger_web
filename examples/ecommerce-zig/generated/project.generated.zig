@@ -623,8 +623,28 @@ pub const operation_statuses = [30][]const Status{
     &.{}, // .create_item
 };
 
+/// The project's tables: schema.sql makes a new database, and the
+/// migrations bring an older one to the same (the build proved it).
+/// Each with the SHA-256 of its bytes, which the server checks when it
+/// starts and keeps in the database with each migration it applies.
+pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
+    const migrations: []const Migration = &.{
+        .{
+            .number = 1,
+            .name = "0001_initial.sql",
+            .sql = @embedFile("schema/0001_initial.sql"),
+            .digest = 0x0462da5634b89beec3958682f1439592a198b90308d76ee2fa3a777da0ef06b5,
+        },
+    };
+    return .{
+        .sql = @embedFile("schema/schema.sql"),
+        .digest = 0x0462da5634b89beec3958682f1439592a198b90308d76ee2fa3a777da0ef06b5,
+        .migrations = migrations,
+    };
+}
+
 /// The digest of this build: of this file's text above this comment
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0xc82ef7806d31e9b2e8e62e123e3a3685;
+pub const build_digest: u128 = 0xf45d317341b6d6604fe9bd63a3d0f90e;

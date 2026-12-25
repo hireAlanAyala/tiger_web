@@ -679,7 +679,7 @@ test "execute_entry_writes round trip" {
     var storage = try Storage.init(":memory:");
     defer storage.deinit();
 
-    try std.testing.expect(storage.execute("CREATE TABLE t (id INTEGER, name TEXT);", .{}));
+    storage.script_execute("CREATE TABLE t (id INTEGER, name TEXT);");
 
     // Build a write entry: INSERT INTO t VALUES (?1, ?2) with params (42, "Hello").
     var data: [256]u8 = undefined;

@@ -432,7 +432,7 @@ fn phase_2_replay_writes(wal_path: [:0]const u8, revokes: *const Revokes) !Phase
     var storage = try Storage.init(":memory:");
     defer storage.deinit();
 
-    assert(storage.execute("CREATE TABLE fuzz_t (val INTEGER);", .{}));
+    storage.script_execute("CREATE TABLE fuzz_t (val INTEGER);");
 
     const fd = std.posix.open(wal_path, .{ .ACCMODE = .RDONLY }, 0) catch unreachable;
     defer std.posix.close(fd);

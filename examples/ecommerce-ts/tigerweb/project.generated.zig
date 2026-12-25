@@ -850,8 +850,34 @@ pub fn files(comptime File: type) []const File {
     };
 }
 
+/// The project's tables: schema.sql makes a new database, and the
+/// migrations bring an older one to the same (the build proved it).
+/// Each with the SHA-256 of its bytes, which the server checks when it
+/// starts and keeps in the database with each migration it applies.
+pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
+    const migrations: []const Migration = &.{
+        .{
+            .number = 1,
+            .name = "0001_initial.sql",
+            .sql = @embedFile("schema/0001_initial.sql"),
+            .digest = 0xbc068a30df26082368e5e817beddac86ba864a86e394f4ef300e8c53b37e4234,
+        },
+        .{
+            .number = 2,
+            .name = "0002_references.sql",
+            .sql = @embedFile("schema/0002_references.sql"),
+            .digest = 0xf93f02efd77f4917e8912d84f6a640af66b1141d1bedcddc39f2333ff0860db4,
+        },
+    };
+    return .{
+        .sql = @embedFile("schema/schema.sql"),
+        .digest = 0xb267c0d89a9b33cdc2cf18f1dd9bbc95fbd16654749bec6675c27f8ad3e9fb4a,
+        .migrations = migrations,
+    };
+}
+
 /// The digest of this build: of this file's text above this comment
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x7ddb0c7fca86686206a18322370c1392;
+pub const build_digest: u128 = 0x70bd042dc7676a2dcb42993177981604;

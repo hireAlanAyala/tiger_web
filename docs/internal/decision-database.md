@@ -1,101 +1,145 @@
-# Database Migrations
+# The database's tables: numbered migrations
 
-SQLite is the authority. The WAL is a diagnostic notebook.
+Owner, 2026-12-17 (`docs/plans/syntax-audit.md`, section 13), and the
+design of 2026-12-25. It replaces the single `next_migration` function
+and `tiger-web schema apply`.
 
-## Invariant: Additive Only
+A project says its tables twice, on purpose:
 
-Schema changes are forward-rolling and additive:
+- `migrations/0001_initial.sql` onwards: how a database gets from
+  nothing to what it is now. Each file runs once per database.
+- `schema.sql`: what the tables are now. It makes a new database, and is
+  the one place to read them.
 
-- `CREATE TABLE`
-- `ALTER TABLE ADD COLUMN`
-- `UPDATE ... SET ... WHERE` (backfill)
+The build proves that the two make the same database. The server is
+compiled with both, runs on exactly that schema, and brings an older
+database to it when it starts. The code: `src/framework/migrations.zig`
+(the record, the refusals, one transaction per migration),
+`src/annotation_migrations.zig` (the build's checks).
 
-No drops, no renames, no type changes. If a destructive change is
-truly necessary, do it manually, outside the framework. The friction
-is intentional.
+## What is held, and by whom
 
-## How It Works
+| | Who | When |
+|---|---|---|
+| All migrations on an empty database make what `schema.sql` makes: every table, index, trigger and view by the tokens of its SQL, every row by its value | the build, in two databases in memory | every build, and every save under `dev` |
+| Numbers run from 0001, none missing, none twice; nothing else is in `migrations/` | the build | as above |
+| A migration holds no BEGIN, COMMIT, SAVEPOINT, ATTACH, PRAGMA (but `quick_check`, which SQLite runs itself for some `ADD COLUMN`), temporary object or `tiger_web_` name | SQLite's authorizer | the build, and again at the start |
+| No column that SQLite adds only to an empty table | the build, from SQLite's own program for the statement (`EXPLAIN`) | the build |
+| The files compiled into the server are the ones the build checked | their SHA-256 (`digests_verify`) | every start |
+| The database's migrations are the first of the server's, unchanged | the record, `tiger_web_migrations` | every start |
+| The tables are as the last migration left them | the copy of them, `tiger_web_schema` | every start |
+| Each foreign key names a row | `PRAGMA foreign_key_check` | in each migration's transaction, and at every start |
+| Each write's foreign keys | `PRAGMA foreign_keys` on the server's one connection | every write |
+| One server per database | a lock on `<db>.wal` | for as long as the server runs |
 
-Two pieces:
+A migration that a real row refuses (a new `CHECK`, a new `UNIQUE`) can
+only be found on the real database: it is rolled back whole and the
+server does not start.
 
-- **`schema.sql`** — the current prod schema. Fresh databases load this
-  on first startup via `@embedFile`. After each deploy, capture it from
-  prod: `sqlite3 prod.db .schema > schema.sql`. This file is never
-  hand-maintained from scratch — it always comes from production.
-- **`next_migration`** — a function pointer in `storage.zig`. `null`
-  when there's nothing to migrate. Set to a function when the next
-  deploy needs a schema change. Runs on every startup (prod and dev).
+## The record
 
-```
-ensure_schema:
-  if fresh database → load schema.sql, mark as initialized
-  if next_migration set → run it
-```
+`tiger_web_migrations` has a row per migration: number, name, the
+SHA-256 of the file (what `sha256sum` prints), the time. The number and
+the bytes are what a migration is. Its name is only shown.
 
-## Workflow
+`tiger_web_schema` is the project's part of `sqlite_master`, copied in
+the transaction of each migration. A digest would find the same
+differences; the copy can also say which table was changed. It is a copy
+of SQLite's own words and not a second statement of the schema: nothing
+reads it but the comparison.
 
-**During development:**
+`PRAGMA user_version` is not used.
 
-1. Write the migration function in `storage.zig`.
-2. Set `next_migration` to point to it.
-3. Update `schema.sql` to include the change.
-4. Same commit — migration, schema, and application code together.
-5. `zig build test` — tests create fresh databases from `schema.sql`
-   and exercise the full stack.
+## A start
 
-**Deploy:**
+The order in `server_run` (`src/main.zig`), and what a crash at each
+step leaves:
 
-6. Deploy the binary. `next_migration` runs against prod on startup.
+1. **The lock**, on the log file, made empty when absent (an empty log
+   is no log). Close-on-exec, or a sidecar would keep it after the
+   server's death; tried for a second, because io_uring keeps a killed
+   process's files open for a moment.
+2. **The database is opened and checked**: the record, the tables, and
+   the foreign keys when no migration is pending. Reads only. Every
+   refusal here changes nothing, which is why the connection is told not
+   to move SQLite's `-wal` into the database when it closes.
+3. **The port.** A taken one stops here, with nothing changed.
+4. **`journal_mode`, then the write-ahead log** against the database's
+   lineage and marker (`decision-wal-dispatch-crash.md`). Before the
+   migrations: a log and a database that do not belong together are
+   refused with the database as it was.
+5. **The migrations**, each in one transaction with its record: foreign
+   keys off (before BEGIN: inside a transaction the PRAGMA does
+   nothing, and with them on the DROP of a table made again deletes or
+   refuses its children), the file, the foreign keys checked, the
+   record, COMMIT with `synchronous=FULL`, then the `-wal` given back. A
+   crash leaves the database before or after one of them, never
+   between, and the next start goes on from the record.
+6. **Foreign keys on**, read back, and the handlers' statements allowed.
+7. **The workers** that were unresolved end `no_answer`, and their
+   failure actions run on the new tables, whose SQL they are.
 
-**Post-deploy:**
+When the second of two pending migrations fails, the first stays: each
+is a transaction of its own. The old server then refuses the database as
+newer than itself. Ship a risky one alone.
 
-7. Capture prod schema: `sqlite3 prod.db .schema > schema.sql`
-8. Clean up formatting (SQLite's ALTER TABLE output is ugly).
-9. Set `next_migration` back to `null`.
-10. Commit.
+## Refused, and why
 
-## Examples
+- **A database with tables and no record.** The server cannot tell what
+  they are, and never guesses (TigerBeetle: a file that is not ours is
+  not opened). No database of before 2026-12-25 was kept (owner), so
+  there is no way in but `schema reset`.
+- **A newer database.** Down migrations are not written: they are code
+  that runs once, on the day everything else has gone wrong. Going back
+  is putting back the copy made before (`decision-production.md`).
+- **`DEFERRABLE INITIALLY DEFERRED`.** A deferred violation fails the
+  COMMIT and not its statement, after the operation is in the log, and a
+  COMMIT that fails stops the server by design: one bad request would
+  bring it down.
+- **DDL in a handler**, and the PRAGMAs that turn a check off
+  (`foreign_keys`, `defer_foreign_keys`, `ignore_check_constraints`):
+  they would act on every later statement of the one connection.
+- **`schema apply`.** A file run by hand is what the record exists to
+  prevent.
 
-**Add a column:**
+## Costs
 
-```zig
-// storage.zig
-const next_migration: ?*const fn (*c.sqlite3) void = &migrate_add_weight;
+- **Foreign keys on each write**: nothing for a table without
+  `REFERENCES`; about 0.2 µs per reference written (SQLite alone, in
+  memory: 4 inserts in a transaction 7.70 µs off, 7.72 µs on; with 6
+  references 7.78 µs and 8.94 µs).
+- **Foreign keys at each start**: it reads every row that has a
+  `REFERENCES`. 3 million order lines naming a million orders, 384 MiB
+  on a SATA SSD: a start takes 1.4 s, and 2.5 to 3.4 s with nothing of
+  the file in memory; with no rows, 6 ms (2026-12-25).
+- **A table made again** needs about twice its size on the disk until
+  the migration ends (3 million rows, 213 MiB: 215 MiB of `-wal`, 1.9 s).
+- The CLI carries SQLite, for the build's two databases (about 1 MB).
 
-fn migrate_add_weight(db: *c.sqlite3) void {
-    exec(db, "ALTER TABLE products ADD COLUMN weight_grams INTEGER NOT NULL DEFAULT 0;");
-}
-```
+## Not done
 
-```sql
--- schema.sql (add weight_grams to the products table)
-CREATE TABLE products (
-    ...
-    weight_grams INTEGER NOT NULL DEFAULT 0
-);
-```
+- No copy of the database is made before a migration: the developer's
+  backup is the way back, and the guide says so. An automatic one would
+  cost the database's size and a pause at every deploy.
+- `PRAGMA journal_mode` and `synchronous` in a handler's write are still
+  allowed (`docs/plans/todo.md`).
 
-**Replace a column** (rename `x` to `y`, or change semantics):
+## For the owner
 
-```zig
-fn migrate_rename_x_to_y(db: *c.sqlite3) void {
-    exec(db, "ALTER TABLE products ADD COLUMN y INTEGER NOT NULL DEFAULT 0;");
-    exec(db, "UPDATE products SET y = x WHERE y = 0;");
-}
-```
+Settled in the design and not by the rulings; each is one place in the
+code.
 
-Update application code to read/write `y`. Stop using `x`. It stays
-in the table, inert.
-
-## Why
-
-- **No migration files.** One slot, one function, cleared after deploy.
-- **No ordering conflicts.** Two developers both edit `storage.zig`
-  and `schema.sql`. Normal git merge.
-- **No untested migrations.** Tests create databases from `schema.sql`
-  and exercise the full stack. Same code path as prod.
-- **No expand-contract.** Changes happen on startup. No phase two.
-- **No version chain.** No numbered history accumulating in the codebase.
-- **Schema is always visible.** `schema.sql` shows exactly what prod
-  looks like. Not reconstructed from migration history — captured
-  directly.
+1. **The command**: `tiger-web schema --db=<path> reset`, and no other
+   (`src/schema_command.zig`).
+2. **The file name**: `0001_name.sql`, and the first migration is the
+   first schema, so `tiger-web new` writes it (`name_valid`).
+3. **`dev` applies a migration when it is saved** and agrees with
+   `schema.sql`. Its cost: a change to the file afterwards is refused.
+4. **SQL refused in a migration**: every PRAGMA, temporary objects, a
+   new column SQLite takes only on an empty table, `DEFERRABLE INITIALLY
+   DEFERRED` (`authorize`, `empty_table_needed`, `references_check`).
+5. **Column order is part of the agreement**, so a new column goes last
+   in `schema.sql` (`objects_compare`).
+6. **One server per database**, by a lock: a deploy that starts the new
+   server before it stops the old one is refused (`database_lock.zig`).
+7. **No copy is made before a migration.**

@@ -25,7 +25,7 @@ pub const Command = union(enum) {
         \\Usage:
         \\  tiger-web start     [options] [-- sidecar-command...]
         \\  tiger-web trace     --max=<size> :<port>
-        \\  tiger-web schema    --db=<path> apply|reset <file.sql>
+        \\  tiger-web schema    --db=<path> reset
         \\  tiger-web failures  [--calls] [--call=<n>] [--raw | --export=<file>]
         \\                      <db> [<reference>]
         \\  tiger-web replay    --handlers=<command> [--call=<n>]
@@ -65,8 +65,10 @@ pub const Command = union(enum) {
         \\             server writes trace-YYYY-MM-DD-HHMMSS.json, the time it
         \\             began, in its working directory, never over another,
         \\             and stops at the bound
-        \\  schema     apply: run the SQL of <file.sql> on the database --db
-        \\             names. reset: delete that database first, then apply
+        \\  schema     reset: delete the database --db names, every row of it, and
+        \\             what its log holds. The next start makes a new one. Its
+        \\             tables are made and changed by start, from the migrations
+        \\             the server was built with
         \\  failures   The failure record beside <db> (<db>.failures; a path with
         \\             .failures in it, one moved aside too, is read as given):
         \\             every failure, newest first, and with --calls every call
@@ -240,8 +242,7 @@ pub const ReplayArgs = struct {
 
 pub const SchemaArgs = struct {
     db: [:0]const u8,
-    /// Positional: subcommand (apply/reset) + file path
+    /// Positional: what to do, `reset`.
     @"--": void,
-    action: []const u8, // "apply" or "reset"
-    file: []const u8, // "schema.sql"
+    action: []const u8,
 };

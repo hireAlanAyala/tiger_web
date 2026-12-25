@@ -312,16 +312,12 @@ signals it").
      (`tiger_web_log`). Fixed (2026-12-11): SQLite's authorizer
      (`authorize` in `storage.zig`) denies a handler's SQL any action on
      a name beginning with `tiger_web_`, and ATTACH, DETACH and `PRAGMA
-     writable_schema`; `schema apply` installs it too; the scanner stops
+     writable_schema`; a migration has its own; the scanner stops
      at SQL literals that name the prefix.
    - [ ] **Refuse a handler's SQL a `tiger_web_` name: indirect paths
-     left open.** (1) `ALTER TABLE x RENAME TO tiger_web_y`, in a schema
-     or a handler's write: SQLite gives the authorizer the old name
-     only, so a project can take a reserved name for a table of its
-     own. It cannot reach the framework's table this way (that name is
-     taken), only squat a later one. Closing it: compare the reserved
-     names in `sqlite_master` before and after `schema apply`, and
-     refuse ALTER in a handler's SQL. (2) A Zig handler's SQL that names
+     left open.** (1) `ALTER TABLE x RENAME TO tiger_web_y`: closed
+     (2026-12-25). A migration's reserved names are counted before and
+     after it, and a handler's SQL may run no ALTER. (2) A Zig handler's SQL that names
      the prefix and gets past the scanner (built outside it) stops the
      server at its prepare's assertion, as any native SQL that does not
      prepare, instead of failing the request. (3) Other PRAGMAs a
@@ -1827,8 +1823,10 @@ Reported by the same checks and not yet looked at again:
   5634944): a result longer than the slot is not written and no length
   is published; the addon throws. Test in
   `packages/ts/test/shm_poll_test.ts`.
-- `tiger-web schema reset` leaves the log and SQLite's `-wal` and
-  `-shm` beside the new database, and the next start is refused.
+- ~~`tiger-web schema reset` leaves the log and SQLite's `-wal` and
+  `-shm` beside the new database, and the next start is refused.~~
+  Done (2026-12-25): it deletes them and empties the log
+  (`src/schema_command.zig`).
 - ~~A worker past its deadline that then queries the database waits,
   keeping a sidecar core busy, until its slot is given to another.~~
   Done (2026-12-17): its slot is `stopping` and given to no other run;

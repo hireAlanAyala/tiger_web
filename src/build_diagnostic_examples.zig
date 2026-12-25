@@ -19,6 +19,7 @@ const Kind = diagnostic.Kind;
 const Span = diagnostic.Span;
 const client = @import("build_diagnostic_examples_client.zig");
 const assets = @import("build_diagnostic_examples_assets.zig");
+const schema = @import("build_diagnostic_examples_schema.zig");
 
 /// A file the example is in. Each place is named by its text: the first
 /// time `at` appears, after the first `after` when one is given.
@@ -32,6 +33,7 @@ pub const Example = struct {
     in: []const u8 = "",
     name: []const u8 = "",
     related: ?Place = null,
+    help_code: ?[]const u8 = null,
 };
 
 /// A second place: in the example's file, or in a file of its own.
@@ -86,6 +88,7 @@ const example_groups = .{
     client.example_script,
     client.example_code,
     assets.example,
+    schema.example,
 };
 
 fn example_annotation_a(kind: Kind) ?Example {
@@ -1061,12 +1064,13 @@ pub fn example_write(writer: anytype, kind: Kind) !void {
             .span = span_find(files[file].content, place.at, place.after),
         };
     }
-    const diagnostic_example = diagnostic.make(
+    var diagnostic_example = diagnostic.make(
         kind,
         0,
         example_span(example),
         .{ .annotation = annotation, .name = example.name, .related = related },
     );
+    diagnostic_example.help_code = example.help_code;
     var list: diagnostic.List = .{};
     // `add` holds an example to the rules a check is held to.
     list.add(diagnostic_example);

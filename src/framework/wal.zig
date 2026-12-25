@@ -469,6 +469,9 @@ comptime {
 /// people, never by recovery.
 pub const aside_suffix = ".aside-";
 
+/// The log of a database is beside it, under its name with this after it.
+pub const file_suffix = ".wal";
+
 /// WAL entry header. Extern struct, largest-alignment-first to avoid padding.
 /// 80 bytes: all fields packed, no tail padding.
 pub const EntryHeader = extern struct {

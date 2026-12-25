@@ -779,6 +779,7 @@ comptime {
     _ = @import("project_tests_call_text.zig");
     _ = @import("project_tests_failure_page.zig");
     _ = @import("project_tests_constraints.zig");
+    _ = @import("project_tests_migrations.zig");
     _ = @import("project_tests_binding.zig");
     _ = @import("project_tests_build_digest.zig");
     _ = @import("project_tests_query_param.zig");
@@ -3699,14 +3700,16 @@ test "scaffolded project: the CLI passes the server's commands on to the built s
     // `schema` is a command of the project's server, which the CLI
     // does not hold. Before a build there is no server to pass it to,
     // and the CLI says so instead of calling it an unknown command.
-    const schema_command = "{cli} schema --db=forwarded.db apply schema.sql";
+    const schema_command = "{cli} schema --db=forwarded.db reset";
+    try shell.cwd.writeFile(.{ .sub_path = "forwarded.db", .data = "a database" });
     const unbuilt = try shell.exec_raw(schema_command, .{ .cli = cli_exe });
     try std.testing.expect(unbuilt.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), unbuilt.term.Exited);
     try std.testing.expect(std.mem.indexOf(u8, unbuilt.stderr, "tiger-web build") != null);
-    try std.testing.expectError(error.FileNotFound, shell.cwd.access("forwarded.db", .{}));
-    // `failures` only reads, and the server `dev` runs would do too:
-    // with neither, the CLI names both ways to have one.
+    try shell.cwd.access("forwarded.db", .{});
+    // The server `dev` runs would do too, for this one and for
+    // `failures`: with neither, the CLI names both ways to have one.
+    try std.testing.expect(std.mem.indexOf(u8, unbuilt.stderr, "tiger-web dev") != null);
     const unread = try shell.exec_raw("{cli} failures forwarded.db", .{ .cli = cli_exe });
     try std.testing.expect(unread.term == .Exited);
     try std.testing.expectEqual(@as(u8, 1), unread.term.Exited);
@@ -3716,12 +3719,17 @@ test "scaffolded project: the CLI passes the server's commands on to the built s
     try shell.exec("{cli} build src/", .{ .cli = cli_exe });
 
     // After it, the same command line is the server's: its output and
-    // its exit code, and the database it made.
+    // its exit code, and the database it deleted.
     const built = try shell.exec_raw(schema_command, .{ .cli = cli_exe });
     try std.testing.expect(built.term == .Exited);
     try std.testing.expectEqual(@as(u8, 0), built.term.Exited);
-    try std.testing.expect(std.mem.indexOf(u8, built.stdout, "schema applied") != null);
-    try shell.cwd.access("forwarded.db", .{});
+    try std.testing.expect(std.mem.indexOf(u8, built.stdout, "deleted forwarded.db") != null);
+    try std.testing.expectError(error.FileNotFound, shell.cwd.access("forwarded.db", .{}));
+
+    // The one that applied a file is gone: a start makes the tables.
+    const apply = try shell.exec_raw("{cli} schema --db=forwarded.db apply", .{ .cli = cli_exe });
+    try std.testing.expectEqual(@as(u8, 1), apply.term.Exited);
+    try std.testing.expect(std.mem.indexOf(u8, apply.stdout, "A start makes the tables") != null);
 
     // A command that is neither's is still refused.
     const unknown = try shell.exec_raw("{cli} serve", .{ .cli = cli_exe });
@@ -3745,7 +3753,6 @@ test "scaffolded project: the built server runs and restarts its sidecar and its
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
 
     // Short, and not in the project: a socket path has 107 bytes.
@@ -3878,7 +3885,6 @@ test "scaffolded project: a server held up pairs every process that connected me
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
 
     var socket_path_buf: [paths.path_max]u8 = undefined;
@@ -3938,7 +3944,6 @@ test "scaffolded project: the built server kills a sidecar stuck in a handler an
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
 
     var socket_path_buf: [paths.path_max]u8 = undefined;
@@ -4007,7 +4012,6 @@ test "scaffolded project: a start line with a process around the sidecar stops t
         defer shell.popd();
 
         try shell.exec("{cli} build src/", .{ .cli = cli_exe });
-        try shell.exec("{cli} schema --db=built.db apply schema.sql", .{ .cli = cli_exe });
     }
 
     const lines = [_][]const u8{
@@ -4267,6 +4271,16 @@ pub fn project_scaffold_example(shell: *Shell) ![]const u8 {
     }
     assert(copied > 0);
     try std.fs.cwd().copyFile(example ++ "/schema.sql", dir, "schema.sql", .{});
+    try dir.deleteTree("migrations");
+    try dir.makeDir("migrations");
+    var migrations = try std.fs.cwd().openDir(example ++ "/migrations", .{ .iterate = true });
+    defer migrations.close();
+
+    var files = migrations.iterate();
+    while (try files.next()) |file| {
+        const target = try shell.fmt("migrations/{s}", .{file.name});
+        try migrations.copyFile(file.name, dir, target, .{});
+    }
     return project;
 }
 
