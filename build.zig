@@ -364,6 +364,10 @@ pub fn build(b: *std.Build) void {
             "Check the flags, build errors and limits the guide and the website name",
         ),
         .unit_test = b.step("unit-test", "Run unit tests"),
+        .vectors = b.step(
+            "vectors",
+            "Write packages/vectors/ again from the tests that generate it",
+        ),
         .unit_test_build = b.step(
             "unit-test-build",
             "Build unit tests as ./zig-out/bin/tiger-unit-test",
@@ -378,6 +382,10 @@ pub fn build(b: *std.Build) void {
             "Scaffold a project with the CLI and run it end to end",
         ),
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
+        .test_rust = b.step(
+            "test-rust",
+            "Run the Rust SDK's rustfmt, clippy and tests on the pinned toolchain",
+        ),
         .test_client = b.step(
             "test-client",
             "Run the browser engine's arrival model and its tests in headless Chromium and Firefox",
@@ -514,7 +522,11 @@ pub fn build(b: *std.Build) void {
     steps.seeds_build.dependOn(steps.unit_test_build);
     build_unit_test_binary(
         b,
-        .{ .unit_test = steps.unit_test, .unit_test_build = steps.unit_test_build },
+        .{
+            .unit_test = steps.unit_test,
+            .unit_test_build = steps.unit_test_build,
+            .vectors = steps.vectors,
+        },
         .{
             .target = target,
             .optimize = optimize,
@@ -548,6 +560,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = steps.test_adapter,
         .native_addon = native_addon_step,
     });
+    build_rust_tests(b, .{ .test_rust = steps.test_rust });
     build_client_tests(b, .{ .install = steps.install, .test_client = steps.test_client });
     build_ledger(b, .{ .ledger = steps.ledger }, .{
         .stdx_module = stdx_module,
@@ -1344,6 +1357,8 @@ fn build_unit_tests(
         "src/annotation_body_checks.zig",
         "src/annotation_handle_checks.zig",
         "src/annotation_handle_checks_test.zig",
+        "src/annotation_render_checks.zig",
+        "src/annotation_render_checks_test.zig",
         "src/annotation_get_writes.zig",
         "src/annotation_sql.zig",
         "src/annotation_binding.zig",
@@ -1502,6 +1517,7 @@ fn build_unit_test_binary(
     steps: struct {
         unit_test: *std.Build.Step,
         unit_test_build: *std.Build.Step,
+        vectors: *std.Build.Step,
     },
     options: struct {
         target: std.Build.ResolvedTarget,
@@ -1512,11 +1528,59 @@ fn build_unit_test_binary(
 ) void {
     if (!project_is_reference(b)) return;
 
+    const unit_test_binary = unit_test_binary_add(b, options, &.{});
+    steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
+
+    const run_unit_test_binary = b.addRunArtifact(unit_test_binary);
+    run_unit_test_binary.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    steps.unit_test.dependOn(&run_unit_test_binary.step);
+
+    // The cross-language vectors (`packages/vectors/`, `framework/vectors.zig`):
+    // the tests that generate them, and only those (every one has
+    // "vector" in its name but the shm layout's), run so that each
+    // writes its file again. `ci -- scan` then compares the files with
+    // the tree, as it does the scanner's output. The shop's two
+    // (`enums.json`, `registry_checksum.json`) are its own tests'.
+    const vectors_binary = unit_test_binary_add(b, options, &.{
+        "vector",
+        "shm_layout.json is generated",
+    });
+    const run_vectors = b.addRunArtifact(vectors_binary);
+    run_vectors.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    run_vectors.setEnvironmentVariable("TIGER_WEB_VECTORS_WRITE", "1");
+    run_vectors.setCwd(b.path("."));
+    run_vectors.has_side_effects = true;
+    steps.vectors.dependOn(&run_vectors.step);
+
+    // stdx tests as a separate target. Mirrors TigerBeetle's
+    // `test-stdx` at `tigerbeetle/build.zig:895-903`: separate
+    // `b.addTest`, separate install artifact, separate run artifact,
+    // both wired into the unit-test pipeline.
+    const stdx_test_binary = b.addTest(.{
+        .name = "tiger-stdx-test",
+        .root_source_file = b.path("src/framework/stdx/stdx.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    steps.unit_test_build.dependOn(&b.addInstallArtifact(stdx_test_binary, .{}).step);
+    const run_stdx_tests = b.addRunArtifact(stdx_test_binary);
+    run_stdx_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
+    steps.unit_test.dependOn(&run_stdx_tests.step);
+}
+
+/// The aggregated unit-test binary (`src/tiger_unit_tests.zig`), with
+/// the tests whose names hold one of `filters`, or every test.
+fn unit_test_binary_add(
+    b: *std.Build,
+    options: anytype,
+    filters: []const []const u8,
+) *std.Build.Step.Compile {
     const unit_test_binary = b.addTest(.{
-        .name = "tiger-unit-test",
+        .name = if (filters.len == 0) "tiger-unit-test" else "tiger-vectors-test",
         .root_source_file = b.path("src/tiger_unit_tests.zig"),
         .target = options.target,
         .optimize = options.optimize,
+        .filters = filters,
     });
     unit_test_binary.root_module.addImport("stdx", options.stdx_module);
     project_add(b, unit_test_binary, options.stdx_module);
@@ -1548,26 +1612,7 @@ fn build_unit_test_binary(
     unit_test_binary.linkLibC();
     tree_sitter_link(b, unit_test_binary);
     client_engine_add(b, unit_test_binary);
-    steps.unit_test_build.dependOn(&b.addInstallArtifact(unit_test_binary, .{}).step);
-
-    const run_unit_test_binary = b.addRunArtifact(unit_test_binary);
-    run_unit_test_binary.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    steps.unit_test.dependOn(&run_unit_test_binary.step);
-
-    // stdx tests as a separate target. Mirrors TigerBeetle's
-    // `test-stdx` at `tigerbeetle/build.zig:895-903`: separate
-    // `b.addTest`, separate install artifact, separate run artifact,
-    // both wired into the unit-test pipeline.
-    const stdx_test_binary = b.addTest(.{
-        .name = "tiger-stdx-test",
-        .root_source_file = b.path("src/framework/stdx/stdx.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-    });
-    steps.unit_test_build.dependOn(&b.addInstallArtifact(stdx_test_binary, .{}).step);
-    const run_stdx_tests = b.addRunArtifact(stdx_test_binary);
-    run_stdx_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
-    steps.unit_test.dependOn(&run_stdx_tests.step);
+    return unit_test_binary;
 }
 
 /// `tidy` — discipline-as-tests. Sole mechanical-discipline checker
@@ -1652,6 +1697,7 @@ fn build_adapter_tests(
         "packages/ts/test/route_request_test.ts",
         "packages/ts/test/random_test.ts",
         "packages/ts/test/ambient_test.ts",
+        "packages/ts/test/assert_test.ts",
         "packages/ts/test/items_test.ts",
         "packages/ts/test/prefetch_capture_test.ts",
         "packages/ts/test/worker_test.ts",
@@ -1692,6 +1738,18 @@ fn build_adapter_tests(
     });
     limits.step.dependOn(steps.native_addon);
     steps.test_adapter.dependOn(&limits.step);
+}
+
+/// The Rust SDK (`packages/rust/kissly/`): on the toolchain
+/// `packages/rust/rust-toolchain.toml` pins, refusing any other,
+/// `cargo fmt --check`, clippy with every warning an error, and its tests,
+/// offline and locked (`src/scripts/test_rust.sh`). Its vector tests read
+/// the committed `packages/vectors/`; their freshness is `ci -- scan`'s.
+fn build_rust_tests(b: *std.Build, steps: struct { test_rust: *std.Build.Step }) void {
+    const run = b.addSystemCommand(&.{ "bash", "src/scripts/test_rust.sh" });
+    run.setName("test_rust.sh");
+    run.has_side_effects = true;
+    steps.test_rust.dependOn(&run.step);
 }
 
 /// The browser engine (packages/client/): the server's answers against
@@ -1952,6 +2010,26 @@ fn build_ci(
         reference_freshness.setName("freshness check: reference pages");
         reference_freshness.step.dependOn(&reference.step);
         step_ci.dependOn(&reference_freshness.step);
+
+        // The cross-language vectors, written again by the tests that
+        // generate them (`zig build vectors`): what is committed must be
+        // what they write, as for the scanner's output. The tests fail
+        // on a stale file too, but only this names every file that is.
+        // The Rust SDK's constants are written by the same run
+        // (`framework/rust_constants.zig`).
+        const vectors = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "vectors" });
+        vectors.setName("vectors");
+        vectors.has_side_effects = true;
+        const vectors_freshness = b.addSystemCommand(&.{
+            "git",
+            "diff",
+            "--exit-code",
+            "packages/vectors",
+            "packages/rust/kissly/src/protocol_generated.rs",
+        });
+        vectors_freshness.setName("freshness check: packages/vectors, protocol_generated.rs");
+        vectors_freshness.step.dependOn(&vectors.step);
+        step_ci.dependOn(&vectors_freshness.step);
     }
 
     if (default or mode == .@"test") {

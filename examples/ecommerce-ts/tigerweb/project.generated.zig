@@ -172,17 +172,16 @@ pub const Operation = enum(u16) {
 /// stored anywhere and may change between builds.
 pub const Status = enum(u8) {
     ok = 1,
-    storage_error = 2,
-    code_expired = 3,
-    ignored = 4,
-    insufficient_inventory = 5,
-    invalid_code = 6,
-    not_found = 7,
-    not_retryable = 8,
-    not_signed_in = 9,
-    order_not_pending = 10,
-    too_many_products = 11,
-    version_conflict = 12,
+    code_expired = 2,
+    ignored = 3,
+    insufficient_inventory = 4,
+    invalid_code = 5,
+    not_found = 6,
+    not_retryable = 7,
+    not_signed_in = 8,
+    order_not_pending = 9,
+    too_many_products = 10,
+    version_conflict = 11,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -789,7 +788,7 @@ pub const operation_statuses = [40][]const Status{
 /// the engine's file (`kissly.generated.js`, beside this file), which
 /// is served at `/kissly-<build>.js`. Every answer to the engine is
 /// stamped with it, and every call of the engine states it.
-pub const engine_build: u128 = 0x0186f6ae23ed533cd444d463976f6129;
+pub const engine_build: u128 = 0xd2d26754f18b69942f3a7ffbb2cc10e6;
 
 /// Whether a navigation to each operation is answered with the engine's
 /// document: every operation with a GET route that a sidecar renders.
@@ -842,9 +841,9 @@ pub const engine_pages = [40]bool{
 pub fn files(comptime File: type) []const File {
     return &.{
         .{
-            .path = "/kissly-0186f6ae23ed533cd444d463976f6129.js",
+            .path = "/kissly-d2d26754f18b69942f3a7ffbb2cc10e6.js",
             .content_type = "text/javascript; charset=utf-8",
-            .digest = 0x0186f6ae23ed533cd444d463976f6129,
+            .digest = 0xd2d26754f18b69942f3a7ffbb2cc10e6,
             .bytes = @embedFile("kissly.generated.js"),
         },
     };
@@ -880,4 +879,4 @@ pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x70bd042dc7676a2dcb42993177981604;
+pub const build_digest: u128 = 0x1483e042e16936dc49d81d16a3c0bcfd;

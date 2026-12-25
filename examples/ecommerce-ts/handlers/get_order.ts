@@ -1,5 +1,6 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { price, value } from "tigerweb-node";
+import { value } from "tigerweb-node";
+import { price } from "./money.js";
 
 // An order's page, live: a browser that has it open is sent it again
 // when the order changes. The order is charged after it is placed (the
@@ -23,9 +24,6 @@ import { price, value } from "tigerweb-node";
 // match GET /orders/:id
 // live
 export function route(req: RouteRequest): RouteResult | null {
-  // An order's id is 32 lowercase hex digits (create_order.ts). Any
-  // other path is not an order's page.
-  if (!/^[0-9a-f]{32}$/.test(req.params.id)) return null;
   return { id: req.params.id };
 }
 
@@ -82,7 +80,8 @@ function retry_button(payment_status: string): string {
     `Try the payment again</button></div>`;
 }
 
-// `id` is the order's id: 32 hex digits, which `route` checked.
+// `id` is the order's id: 32 lowercase hex digits. The server
+// matches `:id` in an address with nothing else.
 //
 // The signals script is on every render of the page, button or not, so
 // that its signals live while the page is open: a retry's answer may

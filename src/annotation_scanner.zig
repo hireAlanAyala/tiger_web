@@ -12,7 +12,8 @@
 //!
 //! Extracts status literals from [handle] bodies and handled statuses
 //! from [render] bodies using language-specific patterns. Errors if
-//! render doesn't cover every status that handle can return.
+//! render doesn't cover every status that handle can return, or names
+//! one it does not.
 //!
 //! Same check for all languages — Zig, TypeScript, Ruby, anything with
 //! a language adapter. No generated types, no generated enums. The
@@ -88,6 +89,7 @@ const sdk_imports_check = body_checks.sdk_imports_check;
 const annotation_binding = @import("annotation_binding.zig");
 const annotation_get_writes = @import("annotation_get_writes.zig");
 const annotation_statuses = @import("annotation_statuses.zig");
+const render_checks = @import("annotation_render_checks.zig");
 const handle_checks = @import("annotation_handle_checks.zig");
 const sql_calls = @import("annotation_sql.zig");
 const Binding = annotation_binding.Binding;
@@ -1041,8 +1043,10 @@ const StatusPattern = struct {
 /// language's status patterns. No type generation, no compiler plugin.
 /// The scanner's text matching is sufficient because:
 /// - handle statuses are always literals in return expressions
-/// - render statuses are always literals in switch/case/comparison
+/// - render statuses are always literals in a `switch`'s arms
 /// - the self-correcting property catches any false negatives
+/// A sidecar's are read as code, not by patterns
+/// (`annotation_handle_checks.zig`).
 ///
 /// Render patterns must match EXPLICIT status references only — not
 /// negation, not default/else, not catch-all. If the scanner can't see
@@ -1138,22 +1142,20 @@ pub const zig_adapter = LanguageAdapter{
 /// handle: its own returns, each a literal status: `return "not_found"`,
 ///   `return { status: "not_found" }`, or a conditional of them, read as
 ///   statements (`annotation_handle_checks.zig`), not by patterns.
-/// render: `case "not_found":` or `=== "not_found"` → status names
+/// render: its own tests of `ctx.status`, `case "not_found":` of a
+///   `switch` on it or `ctx.status === "not_found"`, read by the same
+///   walk (`annotation_render_checks.zig`).
 ///
-/// `!==` is deliberately excluded. `if (status !== "ok")` is a catch-all
-/// that handles every non-ok status in one branch — the scanner can't
-/// tell which statuses that branch covers. The developer must write
-/// `if (status === "not_found")` for each status so the scanner can
-/// verify each one exists.
+/// `!==` covers nothing. `if (ctx.status !== "ok")` is a catch-all that
+/// handles every other status in one branch, and the scanner can't tell
+/// which. The developer writes `if (ctx.status === "not_found")` for
+/// each status, so that each can be checked.
 pub const ts_adapter = LanguageAdapter{
     .extensions = &.{ ".ts", ".js" },
     .comment_prefix = "//",
     // Read as statements, not by patterns (`annotation_handle_checks.zig`).
     .handle_patterns = &.{},
-    .render_patterns = &.{
-        .{ .prefix = "case \"", .terminators = "\"" },
-        .{ .prefix = "=== \"", .terminators = "\"" },
-    },
+    .render_patterns = &.{},
     .runtime = .sidecar,
     .export_keyword = "export",
     .function_keyword = "function",
@@ -1172,10 +1174,10 @@ comptime {
     for (adapters) |a| {
         assert(a.extensions.len > 0);
         assert(a.comment_prefix.len > 0);
-        // A sidecar's handle is read as statements
-        // (`annotation_handle_checks.zig`), a native one by patterns.
+        // A sidecar's handle and render are read as statements
+        // (`annotation_handle_checks.zig`), native ones by patterns.
         assert((a.runtime == .native) == (a.handle_patterns.len > 0));
-        assert(a.render_patterns.len > 0);
+        assert((a.runtime == .native) == (a.render_patterns.len > 0));
         // Runtime is enum-typed (`Runtime`); the type system enforces
         // that it's a valid variant. No length check needed.
         for (a.handle_patterns) |p| assert(p.prefix.len > 0);
@@ -2043,12 +2045,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
 
     // --- Status exhaustiveness check ---
     //
-    // For each operation, extract status literals from [handle] body and
-    // handled statuses from [render] body. Error if render doesn't cover
-    // every status that handle can return. Same check for all languages.
+    // For each operation, the statuses its [handle] returns, and its
+    // [render] held to them both ways (`annotation_render_checks.zig`).
     //
     // op_statuses collects handle statuses for the manifest only —
-    // the exhaustiveness check uses local variables directly.
+    // the render's check uses local variables directly.
     var op_statuses = std.ArrayList(OperationStatuses).init(allocator);
     defer {
         for (op_statuses.items) |operation| allocator.free(operation.statuses);
@@ -2080,6 +2081,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     .operation = ann.operation,
                     .statuses = try ss.owned(allocator),
                 });
+                try render_checks.check(allocator, &diagnostics, annotations.items, files.items, .{
+                    .handle = ann,
+                    .statuses = &ss,
+                    .read_whole = true,
+                });
                 continue;
             },
         };
@@ -2092,6 +2098,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         // A sidecar's handle is read as statements: its own returns,
         // each a literal status (`annotation_handle_checks.zig`). A Zig
         // handle's status is its enum's, which its compiler checks.
+        var read_whole = false;
         const handle_statuses = switch (adapter.runtime) {
             .native => statuses: {
                 annotation_get_writes.check(
@@ -2139,7 +2146,10 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                     &code,
                     adapter.comment_prefix,
                 );
-                break :statuses handle_checks.handle_statuses(&diagnostics, ann, content, &code);
+                const errors_before = diagnostics.errors_total;
+                const read = handle_checks.handle_statuses(&diagnostics, ann, content, &code);
+                read_whole = diagnostics.errors_total == errors_before;
+                break :statuses read;
             },
         };
         try op_statuses.append(.{
@@ -2147,53 +2157,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             .statuses = try handle_statuses.owned(allocator),
         });
 
-        // Single-status handlers (just ok) don't need a switch in render —
-        // there's only one outcome, so the render body handles it implicitly.
-        if (handle_statuses.len <= 1) continue;
-
-        // Find the matching [render] annotation for this operation. A
-        // worker's and a cron's handle have none (`phases_check`), and
-        // no other phase that must cover their statuses. A request's
-        // missing render is caught by the exhaustiveness check above.
-        const render_ann = for (annotations.items) |r| {
-            if (r.phase == .render and std.mem.eql(u8, r.operation, ann.operation)) break r;
-        } else continue;
-
-        // A render binds its function, or was refused (`file_scan`):
-        // a refused one is said already, and has no body to read.
-        const render_function = switch (render_ann.binding) {
-            .function => |render| render,
-            .refused => continue,
-            .none, .skipped => unreachable,
-        };
-
-        // Render file content must exist — same scan pass stored all file contents.
-        const render_content = for (files.items) |f| {
-            if (std.mem.eql(u8, f.path, render_ann.file)) break f.content;
-        } else unreachable;
-
-        // find_adapter null is unreachable — see explanation at line 1198.
-        const render_adapter = find_adapter(render_ann.file) orelse unreachable;
-        const render_statuses = extract_statuses_from_body(
-            render_function.body.text(render_content),
-            render_adapter.render_patterns,
-        );
-
-        // Check: every handle status must be handled in render.
-        for (0..handle_statuses.len) |status_index| {
-            const status = handle_statuses.get(status_index);
-            if (has_name(&render_statuses, status)) continue;
-            diagnostics.add(diagnostic.make(
-                .render_status_missing,
-                render_ann.file_index,
-                render_ann.span,
-                .{
-                    .annotation = render_ann.span,
-                    .name = status,
-                    .related = status_returned(ann, content, status),
-                },
-            ));
-        }
+        try render_checks.check(allocator, &diagnostics, annotations.items, files.items, .{
+            .handle = ann,
+            .statuses = &handle_statuses,
+            .read_whole = read_whole,
+        });
     }
 
     // --- Dispatch validation ---
@@ -2667,9 +2635,9 @@ fn diagnostics_report(
 }
 
 /// Where `handle`'s body returns `status`: the first place the status's
-/// name was read in it (`extract_statuses_from_body` keeps slices of the
-/// body). Null for an `ok` the build added, which no body returns.
-fn status_returned(
+/// name was read in it (a name read is a slice of the body). Null for an
+/// `ok` the build added, which no body returns.
+pub fn status_returned(
     handle: Annotation,
     content: []const u8,
     status: []const u8,
@@ -4387,10 +4355,9 @@ fn registry_checksum(allocator: std.mem.Allocator, registry: []const OperationEn
     return protocol.registry_checksum_entries(entries);
 }
 
-/// Statuses the framework itself produces, whatever the project.
-/// Every handler can return `ok`; `storage_error` is what a request
-/// gets when its handler's result cannot be used.
-pub const statuses_framework = [_][]const u8{ "ok", "storage_error" };
+/// Statuses every project has: `ok`, which every handler can return, and
+/// which one with no function answers.
+pub const statuses_framework = [_][]const u8{"ok"};
 
 /// The project's status list: the framework's, then every status a
 /// scanned `[handle]` returns, by name. A status crosses the wire as

@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
 import { workerSlotsOpen, type WorkerSlots } from "../src/worker_slot.ts";
 import { action } from "../src/action.ts";
+import { assert } from "../src/assert.ts";
 import { crcFrame } from "../src/shm_layout.ts";
 import { shmAddon } from "../src/shm_client.ts";
 import {
@@ -84,6 +85,13 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
   boom: {
     fn: async () => { throw new Error("the provider is down"); },
     timeout_ms: 30_000, failed: "note_failed", operations: [],
+  },
+  asserts: {
+    fn: async (ctx: any) => {
+      try { assert(ctx.data.amount > 0); } catch { /* the worker goes on */ }
+      action.note_sent(ctx.id, {});
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
   },
   returns: {
     fn: async () => ({ sent: true }), timeout_ms: 30_000, failed: "note_failed", operations: [],
@@ -369,6 +377,9 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
   const failures: Array<[string, bigint, string, string, (text: string) => boolean]> = [
     ["threw: failure, then what it threw", 43n, "boom", "{}",
       (text) => text === "the provider is down"],
+    ["a failed assertion it caught: a failure, naming the line, and no action", 52n, "asserts",
+      "{\"amount\":0}", (text) => /^assertion failed \(at .*worker_host_test\.ts:\d+:\d+\)?\)$/
+        .test(text)],
     ["returned a value: a failure", 44n, "returns", "{}",
       (text) => text.includes("a worker returns nothing")],
     ["data that is not an object: a failure", 45n, "quiet", "[1]",

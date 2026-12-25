@@ -646,6 +646,7 @@ pub const Kind = enum(u16) {
     cron_every_too_long,
     // Statuses.
     render_status_missing,
+    render_status_unreturned,
     status_not_literal,
     status_spelling,
     handle_return_missing,
@@ -1472,8 +1473,20 @@ const texts_status = .{
         "a [render] does not show a status its [handle] returns",
         "no branch for `{name}`",
         "returned here",
-        "the build checks that every outcome of a handle has a page, branch by branch",
-        "add a branch for it: `case \"{name}\":` or `if (ctx.status === \"{name}\")`",
+        "the build checks that every outcome of a handle has a branch, by the render's own " ++
+            "tests of `ctx.status`; a copy of it, a `default` and another function's tests " ++
+            "are not read",
+        "add a branch for it: `case \"{name}\":` in a `switch (ctx.status)`, or " ++
+            "`if (ctx.status === \"{name}\")`",
+    ),
+    .render_status_unreturned = related_text(
+        "a [render] tests for a status its [handle] does not return",
+        "never the status here",
+        "the handle, which returns no such status",
+        "a render is given only a status its handle returns (`ok` alone when no function " ++
+            "is under the [handle]), so this test always comes out the same: a typo, or " ++
+            "what is left of a status that is gone",
+        "write {name}, or remove the test",
     ),
     .status_not_literal = error_text(
         "a [handle] returns a status the build cannot read",
@@ -1551,8 +1564,8 @@ const texts_status = .{
     .statuses_too_many = error_text(
         "a project's handlers return more statuses than a project may have",
         "`{name}` is one past the limit",
-        "the server holds an action's status in one byte, and keeps two of its " ++
-            "values for the framework's own statuses",
+        "the server holds an action's status in one byte, and one of its values is `ok`, " ++
+            "which every project has",
         "let actions share statuses (`not_found`, `invalid`) rather than each its own",
     ),
 };

@@ -734,7 +734,7 @@ fn corrected(
 
 /// The letters to add, take, change or swap with the next to make one
 /// name the other, in any case. Null when a name is too long to compare.
-fn distance(a: []const u8, b: []const u8) ?usize {
+pub fn distance(a: []const u8, b: []const u8) ?usize {
     if (a.len > near_name_max or b.len > near_name_max) return null;
     // The rows for the letter of `a` before the last, the last, and this.
     var rows: [3][near_name_max + 1]usize = undefined;

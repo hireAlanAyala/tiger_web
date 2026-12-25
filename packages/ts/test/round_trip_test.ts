@@ -1,7 +1,7 @@
 // Round-trip test — validates generated protocol code against committed vectors.
 //
 // 1. Build frames with generated builders → parse back → assert equality
-// 2. Parse committed vectors/frames.bin with generated parsers → assert values
+// 2. Parse committed vectors/frames.json with generated parsers → assert values
 // 3. Verify constants match primitives.json
 //
 // Run: npx tsx packages/ts/test/round_trip_test.ts
@@ -221,33 +221,31 @@ let passed = 0;
   console.log("  Registry checksum vector: OK");
 }
 
-// === 6. Parse committed frames.bin with generated parsers ===
+// === 6. Parse every committed CALL and RESULT (frames.json) with generated parsers ===
 {
-  const data = readFileSync(resolve(vectorsDir, "frames.bin"));
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-
-  const frameCount = data[0];
-  assert(frameCount === 5, "frames.bin frame count");
-  let pos = 1;
-
-  // Frame 0: CALL
-  const callLen = dv.getUint32(pos, false); pos += 4;
-  const callData = data.subarray(pos, pos + callLen); pos += callLen;
-  const call = parseCallFrame(callData);
-  assert(call !== null, "frames.bin CALL parse");
-  assert(call!.requestId === 1n, "frames.bin CALL requestId");
-  assert(call!.name === "prefetch", "frames.bin CALL name");
-
-  // Frame 1: RESULT
-  const resultLen = dv.getUint32(pos, false); pos += 4;
-  const resultData = data.subarray(pos, pos + resultLen); pos += resultLen;
-  const result = parseResultFrame(resultData);
-  assert(result !== null, "frames.bin RESULT parse");
-  assert(result!.requestId === 1n, "frames.bin RESULT requestId");
-  assert(result!.flag === ResultFlag.success, "frames.bin RESULT flag");
+  const vectors = JSON.parse(readFileSync(resolve(vectorsDir, "frames.json"), "utf-8"));
+  let calls = 0, results = 0;
+  for (const frame of vectors.frames) {
+    const bytes = new Uint8Array(Buffer.from(frame.hex, "hex"));
+    const field = (name: string) => frame.fields.find((f: { name: string }) => f.name === name);
+    if (bytes[0] === CallTag.call) {
+      const call = parseCallFrame(bytes);
+      assert(call !== null, `${frame.name}: parsed`);
+      assert(String(call!.requestId) === field("request_id").value, `${frame.name}: requestId`);
+      assert(call!.name === field("name").text, `${frame.name}: name`);
+      calls += 1;
+    } else if (bytes[0] === CallTag.result) {
+      const result = parseResultFrame(bytes);
+      assert(result !== null, `${frame.name}: parsed`);
+      assert(String(result!.requestId) === field("request_id").value, `${frame.name}: requestId`);
+      assert(result!.flag === field("flag").value, `${frame.name}: flag`);
+      results += 1;
+    }
+  }
+  assert(calls >= 5 && results >= 10, "frames.json: CALLs and RESULTs");
 
   passed++;
-  console.log("  Committed frames.bin validated: OK");
+  console.log("  Committed frames.json validated: OK");
 }
 
 // === 7. Parser rejects garbage ===

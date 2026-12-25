@@ -38,6 +38,10 @@ load (`const now = Date.now`) is a wrapper too, and so is an ESM named
 import of `node:crypto` (`syncBuiltinESMExports`). A helper is caught
 wherever it lives. A handler that catches the error and goes on still
 fails: the phase's first refusal is thrown again when the phase ends.
+A failed `assert` is kept the same way (`phaseFail`, called by
+`assert.ts`): the first failure of either kind is the one thrown. In a
+worker, which runs in no phase, it is kept by the run (`runFail`,
+`action.ts`).
 
 Withheld: `Date.now()`, `new Date()` with no argument, `Date()`
 (`new Date(x)`, `Date.parse` and `Date.UTC` keep working),
@@ -63,6 +67,16 @@ Cost (measured 2026-12-12, Node 22, in a loop): running a phase through
 more per call outside a phase (`performance.now()` 25 to 36 ns), and
 `new Date(x)` about 56 ns more (27 to 83 ns), because it goes through
 the `Proxy`. A request through the sidecar takes tens of microseconds.
+
+## The process is in UTC
+
+`ambientInstall` also sets the process's time zone to UTC, over the
+machine's and over a `TZ` in the environment. The three processes that
+run a project's code call it before they load that code: the sidecar,
+the worker process and replay. So a page that prints a local time prints
+the same one on every machine and when replayed. It is set in the
+process, not in the environment the server gives it, because a project's
+`start` line is the project's and may set its own.
 
 ## The build's check stays
 
@@ -99,8 +113,9 @@ SQL asks for no time and no randomness".
   read what an earlier one left. The largest hole for replay.
 - Synchronous system calls: `fs.readFileSync`, `child_process.execSync`
   and the like.
-- The environment: `process.env`, and the machine's time zone and
-  locale (`toLocaleString`).
+- The environment: `process.env`, and the machine's locale
+  (`toLocaleString`). Node reads the locale from the environment when it
+  starts, so unlike the time zone it cannot be set from inside.
 - Clocks reached another way: `Intl.DateTimeFormat().format()` with no
   date, `performance.mark()`, `process.uptime()`, an event's
   `timeStamp`.

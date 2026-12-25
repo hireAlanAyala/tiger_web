@@ -587,6 +587,17 @@ fn example_names_a(kind: Kind) ?Example {
             .name = "sold_out",
             .related = .{ .at = "sold_out" },
         },
+        .render_status_unreturned => .{
+            .path = ts,
+            .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++
+                "  if (!ctx.prefetched.stock) return \"sold_out\";\n  return \"ok\";\n}\n\n" ++
+                "// [render] .place_order\nexport function render(ctx, page) {\n" ++
+                "  switch (ctx.status) {\n    case \"soldout\": page.html(\"Sold out\"); return;\n",
+            .at = "\"soldout\"",
+            .in = "[render] .place_order",
+            .name = "`sold_out`, which the handle returns",
+            .related = .{ .at = "[handle] .place_order" },
+        },
         .status_not_literal => .{
             .path = ts,
             .source = "// [handle] .place_order\nexport function handle(ctx, db) {\n" ++

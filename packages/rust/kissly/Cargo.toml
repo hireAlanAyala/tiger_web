@@ -1,0 +1,19 @@
+# The Rust SDK: what a Rust project's handlers are compiled with. Not
+# published to crates.io: the tiger-web CLI is to carry it and copy it
+# into each project, so the SDK a project builds with is the one its
+# CLI was built with. Its version is fixed at 0.0.0 for that reason:
+# the real one is the CLI's, and a project's lockfile does not change
+# on an upgrade.
+[package]
+name = "kissly"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Kissly's SDK for handlers written in Rust"
+
+# None. The SDK depends on std alone: what it needs (CRC-32, SHA-256,
+# HMAC, and next a bounded JSON reader) it holds, each checked against
+# the server's vectors, so a project builds with no network and no crate
+# outside the trust boundary it draws for itself.
+[dependencies]

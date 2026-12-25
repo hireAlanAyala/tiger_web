@@ -128,6 +128,8 @@ tiger-web replay bug.json          # a CALL as text, edited or not: its answer d
 ./zig/zig build unit-test    # unit tests (message, state_machine, http, marks, codec)
 ./zig/zig build test-project # scaffold a project with the CLI, compile its server, run it end to end
 ./zig/zig build test-client  # the browser engine: its arrival model, then headless Chromium, then headless Firefox, then built pages in parse5
+./zig/zig build test-rust    # the Rust SDK on the pinned toolchain: cargo fmt --check, clippy -D warnings, cargo test
+                             # (offline, locked); refuses another rustc. Once: (cd packages/rust && rustup toolchain install)
 node packages/client/test/browser_test.js --browser=webkit  # the same checks in WebKitGTK (MiniBrowser under a headless sway; not a gate)
 node packages/client/test/deployment_measure.js  # a live page through caddy, and seven tabs: measured, not a gate
 node packages/client/test/model_test.js 12345 3000  # the arrival model from a seed, 3000 runs
@@ -161,11 +163,12 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # there (--keep-going runs the rest). Clones on one machine share a
 # queue: three full runs at once. The gates: ci -- smoke (fmt,
 # check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
-# scan + freshness of generated/, of the build errors' page and of the reference pages),
+# scan + freshness of generated/, of the build errors' page, of the reference pages and
+# of packages/vectors/ with the Rust SDK's protocol_generated.rs),
 # example (the TypeScript example's production build and the freshness of
 # its tigerweb/, as CI's clients job; needs `npm ci` in examples/ecommerce-ts
 # and says so), unit-test, bench, ledger, test, test-sidecar, fuzz -- smoke,
-# test-adapter, test-integration, test-project, test-client. What CI runs
+# test-adapter, test-rust, test-integration, test-project, test-client. What CI runs
 # beyond them (npm ci, the native addon, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
@@ -482,7 +485,8 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/bin/tigerweb-replay.ts` | Replay's entry: installs the guard, loads the project's handlers, answers the CALLs the server's `replay` sends. Run by `node --import tsx`, so `NODE_OPTIONS` reaches it |
 | `packages/ts/src/prefetch_capture.ts` | What a `prefetch` declares, learned by running it (two round trips): queries matched to their names by identity; promises and anything that is not a query refused |
 | `packages/ts/src/synchronous.ts` | route, prefetch, handle and render are synchronous: the checks the sidecar makes at load (`async`) and at the call (a returned promise) |
-| `packages/ts/src/ambient.ts` | What a phase is not given: wrappers (`Proxy`) over the clock, randomness (`Math`, Web Crypto, `node:crypto`), `fetch` and the timers, installed before the handler modules load (`ambientInstall`), that throw in the build's words while a phase runs (`phaseRun`), from a helper or a reference taken at load too; `docs/internal/decision-handler-determinism.md` |
+| `packages/ts/src/ambient.ts` | What a phase is not given: wrappers (`Proxy`) over the clock, randomness (`Math`, Web Crypto, `node:crypto`), `fetch` and the timers, installed before the handler modules load (`ambientInstall`), that throw in the build's words while a phase runs (`phaseRun`), from a helper or a reference taken at load too, and even when the handler catches it; sets the process to UTC; `docs/internal/decision-handler-determinism.md` |
+| `packages/ts/src/assert.ts` | `assert(condition: boolean)`, with no message: a failure names its line, and fails its phase (`phaseFail`, `ambient.ts`) or its worker's run (`runFail`, `action.ts`) even when caught; `test/assert_test.ts` |
 | `packages/ts/src/rows.ts` | What a handler and a worker read rows from: a row, and `ctx.prefetched`, throw for a name they do not have (their prototype is a Proxy, which the language asks only for that); `test/rows_test.ts` |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
 | `packages/ts/src/random.ts` | The handlers' `random` (`id`, `int`, `bytes` by name, `node:crypto` HMAC): the derivation of `handler_random.zig`, one object given each CALL's seed; passes `packages/vectors/random_vectors.json` (`test/random_test.ts`) |
@@ -510,6 +514,28 @@ the stand-in's.
 | `packages/client/test/chromium.js`, `firefox.js`, `webkit.js` | The launchers, one small interface (`js`, `navigate`, `back`, `type`, `preload`, `logs`, `newPage`, `close`): Chromium over the DevTools protocol, Firefox over WebDriver BiDi, WebKitGTK's MiniBrowser over its inspector's socket under a headless sway of its own. Each in a new profile, stopped and removed at `close`. A browser that does not say where it listens within 60 s (`KISSLY_BROWSER_START_MS`) is stopped and started again, 3 times in all; the failure names the binary and gives each attempt's stderr. Chrome is looked for before Chromium |
 | `packages/client/test/deployment_measure.js` | A person's measurement, not a gate: a live page through caddy (defaults, `flush_interval`, `encode gzip`, `response_buffers`, HTTP/2 with its own certificate), the time from the server's write to the engine's apply; seven tabs of one profile on one live page. Findings: `docs/plans/client-travel.md`, "Open" 5 and 6 |
 | `packages/client/test/pages_test.js` | The pages the client's build accepts, read by parse5 (a pinned devDependency, this test's alone): `src/client_page_fuzz.zig` (fuzzer `client_page`) writes pages as bytes, cut into literals among regular expressions, and writes out each the build accepted; the test fills every server value with one that would be an attribute in a tag and fails when an element carries it, when it is a script's text, when the tree holds a marker the build did not write, or when a marker the build wrote is text (`<tiger-fuzz> [seed]`) |
+
+### The Rust SDK (`packages/rust/kissly/`)
+
+The crate a Rust project's handlers are compiled with: `kissly`, version
+0.0.0, not published (the CLI is to carry it into each project), edition
+2024, std only, no dependency. What is here is the Rust adapter's first
+piece: the constants, the primitives, their vectors. (The workspace of
+three crates that `docs/plans/multi-language-adapters.md`'s phase 5
+names is not the shape taken: the adapter is this one crate.)
+
+| File | Role |
+|---|---|
+| `packages/rust/rust-toolchain.toml` | The one toolchain (1.97.0, clippy and rustfmt), read by rustup in the crate; `test_rust.sh` refuses any other rustc and CI installs exactly it |
+| `packages/rust/kissly/Cargo.toml`, `Cargo.lock`, `clippy.toml` | The crate; its lockfile, which names the crate alone (builds offline, `--locked`); clippy's `too_many_lines` at tidy's 70 |
+| `packages/rust/kissly/src/lib.rs` | The root: `deny(unsafe_code)` (lifted only in the files tidy's `rust_unsafe_files` names, none yet), `undocumented_unsafe_blocks`, `too_many_lines`; `protocol_generated` under `rustfmt::skip` |
+| `packages/rust/kissly/src/protocol_generated.rs` | Written by `src/framework/rust_constants.zig`, never by hand: the tags (`TypeTag`, `CallTag`, `ResultFlag`, `QueryMode`, `WorkerEnded`, `ProcessRole`, `ItemKind`, `RandomKind`, each with `ALL`, `from_value`, `name`), the constants of `primitives.json` (`PROTOCOL_VERSION`, `FRAME_MAX`, ...), the randomness' limits and label, the region's header and rule H's slot header (`region_header`, `handoff`: each word's `Field`) |
+| `packages/rust/kissly/src/crc.rs` | CRC-32 ISO-HDLC, its table computed by a `const fn` and checked at compile time against the catalogue's check value; `frame` is the shared memory's (the length, u32 LE, then the bytes) |
+| `packages/rust/kissly/src/sha256.rs` | SHA-256 and HMAC-SHA256, `const fn`; the round constants and initial words computed from the primes as FIPS 180-4 defines them, and the digest of "abc" checked at compile time |
+| `packages/rust/kissly/src/random.rs` | `Random` (`ctx.random`): one per CALL from its seed (`from_seed`); `id`, `int` (`u32`), `bytes::<N>` (N from 1 to 256 by a `const` assertion), drawn by name as `handler_random.zig` and `random.ts` draw; a limit broken panics at the caller's line naming it |
+| `packages/rust/kissly/src/id.rs` | `Id`: 128 bits, never zero (`NonZeroU128`), written as 32 lowercase hex digits |
+| `packages/rust/kissly/tests/vectors.rs` | Against `packages/vectors/`: every constant and tag against `primitives.json`, `shm_layout.json`, `random_vectors.json`; the CRC of every frame (`frames.json`), every area of rule H's steps (`transport_vectors.json`, the bad-CRC fault the one that differs), `crc_vectors.json`, the registry's checksum; every draw and the seed; SHA-256 (FIPS 180-4, a million "a") and HMAC (RFC 4231) |
+| `packages/rust/kissly/tests/json/mod.rs` | A JSON reader for those tests alone (numbers kept as text); the SDK's own bounded reader is R2's |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
@@ -558,7 +584,8 @@ No framework file imports from the app root except via comptime generics (e.g. `
 | `src/framework/marks.zig` | Coverage marks — links log sites to test assertions |
 | `src/framework/stdx.zig` | Ported from TB's stdx — `no_padding`, `equal_bytes`, `maybe`, `format_u32`, `parse_uuid` |
 | `src/framework/checksum.zig` | Aegis128L checksum — zero-key MAC, matches TB's vsr/checksum.zig |
-| `src/framework/vectors.zig` | The cross-language vector files (`packages/vectors/`): one `check` that compares a test's generated bytes with the committed file and fails on a difference; the file is written only when asked (`TIGER_WEB_VECTORS_WRITE=1`). Tidy refuses the variable's name elsewhere |
+| `src/framework/vectors.zig` | The cross-language vector files (`packages/vectors/`), and the SDK sources generated the same way (`generated_sources`: the Rust SDK's `protocol_generated.rs`): one `check` that compares a test's generated bytes with the committed file and fails on a difference; the file is written only when asked (`TIGER_WEB_VECTORS_WRITE=1`). Tidy refuses the variable's name elsewhere |
+| `src/framework/rust_constants.zig` | Writes `packages/rust/kissly/src/protocol_generated.rs` from the declarations themselves (`protocol.zig`'s tags, version and limits, `shm_layout.zig`'s headers, `handler_random.zig`'s limits, label and kinds), as TigerBeetle's Rust client gets its bindings; `zig build vectors` writes it, `ci -- scan` fails on a stale one, and the crate's tests compare it with the JSON vectors |
 | `src/framework/testing/paths.zig` | Where tests, fuzzers and scripts put what they make outside the repository, and where they look for a server's shared memory: `temporary` and `temporary_seeded` (the process's id in the name), `shared_memory` (one port's region). The one file that names `/tmp` and `/dev/shm` (`tidy_shared_paths`), so two checkouts' gates on one machine do not meet |
 | `src/framework/prng.zig` | Xoshiro256++ PRNG with Ratio, Combination, Reservoir — matches TigerBeetle's stdx.PRNG |
 | `src/framework/time.zig` | Wall-clock time (real + simulated) |
@@ -630,7 +657,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/annotation_scanner.zig` | Annotation scanner — emits `project.generated.zig` (with `worker_timeouts_ms`, `worker_failures`, `worker_operations`, `cron_intervals_ms`, `live_operations`, `prefetch_keys`: each operation's prefetch keys in order, the names of a CALL's row sets, `operation_statuses`: the statuses of each handle) + `manifest.json` (with a worker's `timeout_ms`, `failed` and `operations`, a cron's `every_ms`, a route's `live`) from handler annotations |
 | `src/annotation_binding.zig` | The function under an annotation, read once by the scanner's walk (`declaration_parse`): its name and its header and body as spans of the file (`Binding`), which every check of a phase's code reads; why a declaration is refused (`Refusal`: not a function, not exported, type parameters, no body, a value not a function, an arrow with no `;`, an arrow that returns one, a return type in braces), the one comment rule (`comment_refused`: under an annotation only its directives, `phase_directives`), and the phases each kind of operation has (`operation_kind`, `phase_need`, `phases_check`). Its own file because the scanner is near the blob limit |
 | `src/annotation_body_checks.zig` | The scanner's checks that read a handler's body as code (the body and header spans of its binding), and the token reader they share (`CodeTokenIterator`): every use of `worker` (`worker_uses_check`) and of `action` (`operation_uses_check`: only `action.<name>(` in a worker's body; the old name `operation` imported from the SDK is `operation_renamed`), a worker's SQL one literal and a SELECT (`worker_reads_check`), `handle_may_write`, what a sidecar handler may not be or call (`declaration_async`, `nondeterminism_check`), what a sidecar's `prefetch` may be (`prefetch_declared`). Its own file because the scanner was near the blob limit |
-| `src/annotation_handle_checks.zig` | A sidecar's `[handle]` read as statements, in one walk (`handle_read`): its own returns and the literal status of each, no refusal after a write, each write's rows, and that it ends by returning (`return_missing_check`) |
+| `src/annotation_handle_checks.zig` | A sidecar's `[handle]` read as statements, in one walk (`handle_read`): its own returns and the literal status of each, no refusal after a write, each write's rows, and that it ends by returning (`return_missing_check`). A render is read by the same walk (`render_read`): its own tests of `ctx.status` |
+| `src/annotation_render_checks.zig` | A render held to its handle's statuses both ways: it covers each one returned (`render_status_missing`) and tests for no other (`render_status_unreturned`). A Zig render's arms are read by patterns, for the first alone |
 | `src/annotation_handle_end.zig` | Whether a handle's body returns on every path (`body_ends`), read from its own words with a stack of open statements, no recursion: `if` needs its `else`, `switch` its `default`, `try` its `catch`; a loop never counts |
 | `src/annotation_get_writes.zig` | A GET only reads: a route matched as a GET whose handle writes, dispatches or returns a `session` is refused where it does, the `// match` beside (`get_writes`); live routes too |
 | `src/annotation_statuses.zig` | The project file's table of each operation's statuses (`operation_statuses`) |
@@ -690,6 +718,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/worker_integration_test.zig` | Worker integration — exercises the full lifecycle: dispatch, run, the submitted operation's commit |
 | `src/project_tests_call_text.zig` | End to end, in `test-project`'s binary: a recorded CALL exported as text, run unchanged (the decoded answer the recorded one), its body edited (another status), a row edited (another page), told to throw (exit 1, the stack), each refusal, and every CALL of the session exported |
 | `src/project_tests_accounts.zig` | End to end, in `test-project`'s binary: two emails sign up on one browser, each an account with an id of its own, and each signs in again as itself |
+| `src/project_tests_assert.zig` | End to end, in `test-project`'s binary: a failed `assert`, caught by the handler and by a worker, names its line on the page, in the log and in the record, and replays the same; the server started with another `TZ`, dates are UTC's in a handler, a worker and replay |
 | `src/project_tests_handle_answers.zig` | End to end, in `test-project`'s binary: the build refuses a handle that can end without a status and a GET that dispatches; behind it, under `dev`, an answer with no status, one the build did not read, and a GET that signs out each fail, nothing saved, the page saying why |
 | `src/framework/migrations_test.zig` | The migrations' tests: every refusal word for word with the database's bytes unchanged, what a migration may not run, tables made again, a start stopped at each step (`Stop`), the disk full, the settings a migration runs under |
 | `src/annotation_queries_test.zig` | The build's check of handlers' SQL: a project with each mistake and the exact place and words, SQL the server runs that must not be refused, what another check refuses said once, several mistakes in one build |
@@ -763,7 +792,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/copyhound.zig` | TigerBeetle's reader of LLVM IR: large copies, and the size of functions. Ours: `writes`, the fills (`memset`) and moves too. `zig build -Demit-llvm-ir` installs a server's IR |
 | `src/write_ledger.zig` | The write ledger's gate (`zig build ledger`): what `copyhound writes` found in the example's production server against `src/write_ledger.txt`, each line with a reason that begins with when it runs (`startup`, `command`, `failure`, `crash`, `worker`, `request`); `docs/internal/decision-bounded-work.md` |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
-| `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
+| `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. For `.rs`: 100 columns, no trailing whitespace, the reminders (and `dbg!`, `todo!`, `unimplemented!`), and `deny(unsafe_code)` lifted only by a file in `rust_unsafe_files` (rustc and clippy hold the rest: `unsafe` itself, its `// SAFETY:`, rustfmt, 70 lines). Wired to `zig build tidy`, run from `ci -- smoke` |
 
 ### Scripts (`src/scripts/`) — CI gates, devhub uploader, perf
 
@@ -776,6 +805,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
 | `src/scripts/compare.zig` | `zig build scripts -- compare`: the example's server at the last commit measured and in the working tree, run in turn through the real sidecar on pinned cores, medians of five; the verdict and the line in `docs/internal/throughput-log.md` |
 | `src/scripts/perf.zig` | `perf record` driver for hot-path profiling |
+| `src/scripts/test_rust.sh` | `zig build test-rust` and CI's rust job (x86-64 and arm64): the pinned rustc or a failure, then `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and `cargo test`, offline and locked, with RUSTFLAGS and compiler wrappers shut out, output under `.zig-cache/kissly-target` |
 
 ### Source-level discipline files (`src/`) — TB-style mechanical lints
 

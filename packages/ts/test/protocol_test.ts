@@ -5,14 +5,25 @@
 // the Zig implementation byte-for-byte. Any drift is caught here.
 //
 // Run: npx tsx packages/ts/test/protocol_test.ts
-// Prereq: zig build unit-test (generates packages/vectors/*.bin)
+// The vectors are committed; `zig build vectors` writes them again.
 
 import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readRowSet, TypeTag, frame_max, columns_max, column_name_max, cell_value_max } from "../src/serde.ts";
-import { operationContextRead } from "../src/answer.ts";
-import { operation_context_size } from "../src/protocol_generated.ts";
+import {
+  declarationsEncode, handleAnswerEncode, operationContextRead, routeAnswerEncode, Write,
+  type SessionAnswer,
+} from "../src/answer.ts";
+import {
+  body_max_default, buildReadyFrame, ItemKind, operation_context_size, parseCallFrame, protocol_version,
+  QueryMode, ready_frame_size, ResultFlag,
+} from "../src/protocol_generated.ts";
+import { crcFrame } from "../src/shm_layout.ts";
+import { workerResultEncode } from "../src/worker_host.ts";
+import type { CapturedQuery } from "../src/prefetch_capture.ts";
+import type { Dispatch } from "../src/worker.ts";
+import type { RenderItem } from "../src/items.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vectorsDir = resolve(__dirname, "../../vectors");
@@ -99,127 +110,207 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
 }
 
 // =====================================================================
-// 2. CALL/RESULT/QUERY/QUERY_RESULT frame vector (packages/vectors/frames.bin)
+// 2. Every frame of the wire (packages/vectors/frames.json, written by
+// src/framework/wire_vectors.zig from the server's builders and checked
+// by its readers): each field read as its encoding says, the fields
+// covering the frame byte for byte; the CALLs read by this SDK's
+// readers, and the answers written by its encoders, byte for byte.
 // =====================================================================
 {
-  const vectorPath = resolve(vectorsDir, "frames.bin");
-  assert(existsSync(vectorPath), "frames.bin exists");
-  const data = readFileSync(vectorPath);
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  let pos = 0;
+  interface Field { name: string; at: number; size: number; encoding: string; value: any; text?: string }
+  interface Frame {
+    name: string; from: string; over: string; answers?: string; length: number; crc: number;
+    socket_header?: string; hex: string; fields: Field[];
+  }
+  const vectors = JSON.parse(readFileSync(resolve(vectorsDir, "frames.json"), "utf-8"));
+  assertEq(vectors.protocol_version, protocol_version, "frames: the protocol's version");
+  const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+  const reversed = (bytes: Uint8Array) => Uint8Array.from(bytes).reverse();
 
-  const frameCount = data[pos]; pos += 1;
-  assertEq(frameCount, 5, "frames: count");
-
-  function readFrame(): { payload: Uint8Array; dv: DataView } {
-    const len = dv.getUint32(pos, false); pos += 4;
-    const payload = new Uint8Array(data.buffer, data.byteOffset + pos, len);
-    pos += len;
-    return { payload, dv: new DataView(payload.buffer, payload.byteOffset, payload.byteLength) };
+  /** A field's value as the vectors write it, read from the frame. */
+  function fieldRead(bytes: Uint8Array, field: Field): string | number {
+    const at = bytes.subarray(field.at, field.at + field.size);
+    const dv = new DataView(at.buffer, at.byteOffset, at.byteLength);
+    switch (field.encoding) {
+      case "u8": return dv.getUint8(0);
+      case "u16 BE": return dv.getUint16(0, false);
+      case "u32 BE": return dv.getUint32(0, false);
+      case "u64 BE": return dv.getBigUint64(0, false).toString();
+      case "i64 LE": return dv.getBigInt64(0, true).toString();
+      case "f64 LE": return dv.getBigUint64(0, true).toString(16).padStart(16, "0");
+      case "u128 LE": return hexOf(reversed(at));
+      case "u128 BE": case "bytes": return hexOf(at);
+    }
+    throw new Error(`an encoding the vectors do not have: ${field.encoding}`);
   }
 
-  // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x0114 BE, id=0x01..0x10]
-  {
-    const { payload, dv: fdv } = readFrame();
-    assertEq(payload[0], 0x10, "CALL: tag");
-    assertEq(fdv.getBigUint64(1, false), 1n, "CALL: request_id");
-    const nameLen = fdv.getUint16(9, false);
-    assertEq(nameLen, 8, "CALL: name_len");
-    const name = new TextDecoder().decode(payload.subarray(11, 11 + nameLen));
-    assertEq(name, "prefetch", "CALL: name");
-    const args = payload.subarray(11 + nameLen);
-    assertEq((args[0] << 8) | args[1], 0x0114, "CALL: args op");
-    for (let i = 0; i < 16; i++) assertEq(args[2 + i], i + 1, `CALL: id byte ${i}`);
-    passed++;
-    console.log("  CALL frame: OK");
+  /** A row's or a parameter's value, as this SDK reads and writes it. */
+  function valueOf(named: Map<string, Field>, prefix: string): unknown {
+    const tag = named.get(`${prefix}.tag`)!.value;
+    if (tag === TypeTag.null) return null;
+    const kind = ["", "integer", "float", "text", "blob"][tag];
+    const field = named.get(`${prefix}.${kind}`)!;
+    const bytes = Buffer.from(field.value, "hex");
+    if (kind === "integer") return BigInt(field.value);
+    if (kind === "float") return bytes.readDoubleBE(0);
+    if (kind === "text") return bytes.toString("utf8");
+    return new Uint8Array(bytes);
+  }
+  function valuesOf(named: Map<string, Field>, prefix: string): unknown[] {
+    const values: unknown[] = [];
+    while (named.has(`${prefix}[${values.length}].tag`)) values.push(valueOf(named, `${prefix}[${values.length}]`));
+    return values;
+  }
+  /** As a handler gives a parameter: an integer a JS number holds is a number. */
+  const asParam = (value: unknown) => typeof value === "bigint" && value >= -(2n ** 53n) &&
+    value <= 2n ** 53n ? Number(value) : value;
+  const text = (named: Map<string, Field>, name: string) =>
+    Buffer.from(named.get(name)!.value, "hex").toString("utf8");
+  const bytesOf = (named: Map<string, Field>, name: string) =>
+    new Uint8Array(Buffer.from(named.get(name)!.value, "hex"));
+  const idBytes = (named: Map<string, Field>, name: string) =>
+    reversed(Buffer.from(named.get(name)!.value, "hex"));
+
+  function queriesOf(named: Map<string, Field>, prefix: string): { queries: CapturedQuery[]; keys: string[] } {
+    const queries: CapturedQuery[] = [];
+    const keys: string[] = [];
+    for (let i = 0; named.has(`${prefix}.queries[${i}].mode`); i++) {
+      queries.push({
+        mode: named.get(`${prefix}.queries[${i}].mode`)!.value === QueryMode.query ? "query" : "queryAll",
+        sql: text(named, `${prefix}.queries[${i}].sql`),
+        params: valuesOf(named, `${prefix}.queries[${i}].parameters`).map(asParam),
+      });
+    }
+    for (let i = 0; named.has(`${prefix}.keys[${i}].key`); i++) keys.push(text(named, `${prefix}.keys[${i}].key`));
+    return { queries, keys };
   }
 
-  // Frame 1: RESULT — request_id=1, flag=success, data=[status_len=2, "ok", write_count=0]
-  {
-    const { payload, dv: fdv } = readFrame();
-    assertEq(payload[0], 0x11, "RESULT: tag");
-    assertEq(fdv.getBigUint64(1, false), 1n, "RESULT: request_id");
-    assertEq(payload[9], 0x00, "RESULT: flag=success");
-    const d = payload.subarray(10);
-    const statusLen = new DataView(d.buffer, d.byteOffset).getUint16(0, false);
-    assertEq(statusLen, 2, "RESULT: status_len");
-    assertEq(new TextDecoder().decode(d.subarray(2, 4)), "ok", "RESULT: status");
-    assertEq(d[4], 0, "RESULT: write_count");
-    passed++;
-    console.log("  RESULT frame: OK");
+  const itemKinds = Object.fromEntries(Object.entries(ItemKind).map(([k, v]) => [v, k]));
+  const sessions = ["none", "signIn", "signOut", "revoke", "revokeSignIn"] as const;
+  /** The answer's data written by this SDK's encoder, from the fields. */
+  function answerEncode(frame: Frame, named: Map<string, Field>, out: Uint8Array): number | null {
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const flag = named.get("flag")!.value;
+    if (frame.answers === "worker" && flag === ResultFlag.failure) {
+      return workerResultEncode(out, 0, { kind: "threw", text: bytesOf(named, "failure.text") });
+    }
+    if (flag === ResultFlag.failure || flag === ResultFlag.route_declined) return null;
+    if (named.has("route_result.operation")) {
+      const { queries, keys } = queriesOf(named, "route_result.declarations");
+      return routeAnswerEncode(out, dv, "op", named.get("route_result.operation")!.value,
+        named.get("route_result.id")!.value, bytesOf(named, "route_result.body"), body_max_default,
+        queries, keys);
+    }
+    if (frame.answers === "declarations") {
+      const { queries, keys } = queriesOf(named, "declarations");
+      return declarationsEncode(out, dv, 0, "op", queries, keys);
+    }
+    if (frame.answers === "worker") {
+      const operation = named.get("worker_result.operation")!.value;
+      return workerResultEncode(out, 0, operation === 0 ? { kind: "none" } : {
+        kind: "named", operation, id: idBytes(named, "worker_result.id"),
+        data: bytesOf(named, "worker_result.data"),
+      });
+    }
+    assertEq(frame.answers, "handle", `${frame.name}: an answer of a kind this test writes`);
+    const kind = sessions[named.get("handle.session")!.value];
+    const session: SessionAnswer = kind === "none" || kind === "signOut" ? { kind } :
+      { kind, user: idBytes(named, "handle.session_user") };
+    const writes: Write[] = [];
+    for (let i = 0; named.has(`handle.writes[${i}].sql`); i++) {
+      const write = new Write(text(named, `handle.writes[${i}].sql`),
+        valuesOf(named, `handle.writes[${i}].parameters`).map(asParam), "db.execute");
+      const rowsKind = named.get(`handle.rows[${i}].kind`)!.value;
+      if (rowsKind !== 0) write.expectRows(rowsKind === 2 ? "any" : named.get(`handle.rows[${i}].count`)!.value);
+      writes.push(write);
+    }
+    const dispatches: Dispatch[] = [];
+    for (let i = 0; named.has(`handle.dispatches[${i}].name`); i++) {
+      dispatches.push({ name: bytesOf(named, `handle.dispatches[${i}].name`),
+        id: idBytes(named, `handle.dispatches[${i}].id`), body: bytesOf(named, `handle.dispatches[${i}].body`) });
+    }
+    const items: RenderItem[] = [];
+    for (let i = 0; named.has(`handle.items[${i}].kind`); i++) {
+      items.push({ kind: itemKinds[named.get(`handle.items[${i}].kind`)!.value] as RenderItem["kind"],
+        text: text(named, `handle.items[${i}].bytes`) });
+    }
+    return handleAnswerEncode(out, dv, 0, "op", text(named, "handle.status"), session,
+      named.get("handle.keep")!.value === 1, writes, dispatches, items);
   }
 
-  // Frame 2: QUERY — request_id=1, query_id=7, sql, mode=query, param=[text, "test_value"]
-  {
-    const { payload, dv: fdv } = readFrame();
-    assertEq(payload[0], 0x12, "QUERY: tag");
-    assertEq(fdv.getBigUint64(1, false), 1n, "QUERY: request_id");
-    assertEq(fdv.getUint16(9, false), 7, "QUERY: query_id");
-    const sqlLen = fdv.getUint16(11, false);
-    const sql = new TextDecoder().decode(payload.subarray(13, 13 + sqlLen));
-    assertEq(sql, "SELECT id FROM products WHERE id = ?1", "QUERY: sql");
-    let p = 13 + sqlLen;
-    assertEq(payload[p], 0x00, "QUERY: mode=query"); p++;
-    assertEq(payload[p], 1, "QUERY: param_count"); p++;
-    assertEq(payload[p], TypeTag.text, "QUERY: param type"); p++;
-    const paramLen = new DataView(payload.buffer, payload.byteOffset + p).getUint16(0, false); p += 2;
-    assertEq(new TextDecoder().decode(payload.subarray(p, p + paramLen)), "test_value", "QUERY: param value");
-    passed++;
-    console.log("  QUERY frame: OK");
-  }
+  const shown = (value: unknown) => value instanceof Uint8Array ? `blob ${hexOf(value)}` :
+    Object.is(value, -0) ? "-0" : JSON.stringify(value);
+  const out = new Uint8Array(frame_max);
+  let calls = 0, encoded = 0, rowSets = 0;
+  for (const frame of vectors.frames as Frame[]) {
+    const bytes = new Uint8Array(Buffer.from(frame.hex, "hex"));
+    assertEq(bytes.length, frame.length, `${frame.name}: its length`);
+    assertEq(crcFrame(bytes.length, bytes), frame.crc, `${frame.name}: its CRC`);
+    let pos = 0;
+    const named = new Map<string, Field>();
+    for (const field of frame.fields) {
+      assertEq(field.at, pos, `${frame.name}: ${field.name} follows the field before it`);
+      pos += field.size;
+      assertEq(fieldRead(bytes, field), field.value, `${frame.name}: ${field.name}`);
+      assertEq(vectors.byte_order[field.name.replace(/\[\d+\]/g, "[]")], field.encoding,
+        `${frame.name}: ${field.name}'s encoding is its byte_order's`);
+      named.set(field.name, field);
+    }
+    assertEq(pos, bytes.length, `${frame.name}: every byte is a field's`);
 
-  // Frame 3: QUERY_RESULT — request_id=1, query_id=7, row_set=[1 col "id" integer, 1 row, value=42]
-  {
-    const { payload, dv: fdv } = readFrame();
-    assertEq(payload[0], 0x13, "QUERY_RESULT: tag");
-    assertEq(fdv.getBigUint64(1, false), 1n, "QUERY_RESULT: request_id");
-    assertEq(fdv.getUint16(9, false), 7, "QUERY_RESULT: query_id");
-    const rsDv = new DataView(payload.buffer, payload.byteOffset + 11, payload.byteLength - 11);
-    const { result } = readRowSet(rsDv, 0);
-    assertEq(result.columns.length, 1, "QUERY_RESULT: col count");
-    assertEq(result.columns[0].name, "id", "QUERY_RESULT: col name");
-    assertEq(result.rows.length, 1, "QUERY_RESULT: row count");
-    assertEq(result.rows[0].id, 42, "QUERY_RESULT: value");
-    passed++;
-    console.log("  QUERY_RESULT frame: OK");
+    // The context of a CALL of an operation, as this SDK reads it.
+    const call = parseCallFrame(bytes);
+    const context = [...named.keys()].find((name) => name.endsWith(".context.now_ms"))?.slice(0, -7);
+    if (call !== null && context !== undefined) {
+      const read = operationContextRead(call.args);
+      assertEq(String(read.now), named.get(`${context}.now_ms`)!.value, `${frame.name}: now`);
+      const idOrNull = (name: string) => /^0+$/.test(named.get(name)!.value) ? null : named.get(name)!.value;
+      assertEq(read.visitor, idOrNull(`${context}.visitor`), `${frame.name}: visitor`);
+      assertEq(read.user, idOrNull(`${context}.user`), `${frame.name}: user`);
+      assertEq(hexOf(read.seed), named.get(`${context}.seed`)!.value, `${frame.name}: seed`);
+      assertEq(read.dispatch?.page ?? null, idOrNull(`${context}.dispatch_page`), `${frame.name}: page`);
+      calls += 1;
+    }
+    // Each row set, as this SDK reads it: its cells, by column name.
+    for (const field of frame.fields.filter((f) => f.name.endsWith("column_count"))) {
+      const prefix = field.name.slice(0, -"column_count".length);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset + field.at, bytes.byteLength - field.at);
+      const { result } = readRowSet(dv, 0);
+      result.rows.forEach((row, r) => result.columns.forEach((column, c) => {
+        const expected = valueOf(named, `${prefix}rows[${r}].cells[${c}]`);
+        // An integer past 2^53 is not read exactly yet (G6, its own change).
+        if (typeof expected === "bigint" && asParam(expected) === expected) return;
+        assertEq(shown(row[column.name]), shown(asParam(expected)), `${frame.name}: ${prefix}${r}.${column.name}`);
+      }));
+      rowSets += 1;
+    }
+    // The answer, written by this SDK: the same bytes.
+    if (frame.from === "process" && frame.answers !== undefined) {
+      const length = answerEncode(frame, named, out);
+      if (length !== null) {
+        const start = frame.answers === "worker" ? 9 : 10;
+        assertEq(hexOf(out.subarray(0, length)), hexOf(bytes.subarray(start)), `${frame.name}: written`);
+        encoded += 1;
+      }
+    }
+    if (named.has("ready.version")) {
+      const ready = new Uint8Array(ready_frame_size);
+      buildReadyFrame(ready, named.get("ready.registry_checksum")!.value,
+        BigInt(named.get("ready.process")!.value),
+        BigInt("0x" + named.get("ready.handlers_fingerprint")!.value),
+        BigInt("0x" + named.get("ready.build_digest")!.value), named.get("ready.role")!.value);
+      assertEq(hexOf(ready), frame.hex, `${frame.name}: written`);
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(bytes.length, 0);
+      header.writeUInt32LE(crcFrame(bytes.length, bytes), 4);
+      assertEq(header.toString("hex"), frame.socket_header, `${frame.name}: the socket's header`);
+      encoded += 1;
+    }
   }
-
-  // Frame 4: handle_render CALL from the server's own builder, after
-  // two trips: the operation's context first (its time, the visitor
-  // with LE bytes 0x21..0x30, the user 0x31..0x40, the seed
-  // 0x41..0x60), then the operation, the id,
-  // no route section, the body "{}" and no row sets.
-  {
-    const { payload, dv: fdv } = readFrame();
-    assertEq(payload[0], 0x10, "handle_render: tag");
-    assertEq(fdv.getBigUint64(1, false), 2n, "handle_render: request_id");
-    const nameLen = fdv.getUint16(9, false);
-    const name = new TextDecoder().decode(payload.subarray(11, 11 + nameLen));
-    assertEq(name, "handle_render", "handle_render: name");
-    const args = payload.subarray(11 + nameLen);
-    const context = operationContextRead(args);
-    assertEq(context.now, 1_765_000_000_123, "handle_render: the operation's time");
-    assertEq(context.visitor, "302f2e2d2c2b2a292827262524232221", "handle_render: the visitor");
-    assertEq(context.user, "403f3e3d3c3b3a393837363534333231", "handle_render: the user");
-    // The seed, as it is: bytes 0x41..0x60.
-    assertEq(context.seed.length, 32, "handle_render: the seed's size");
-    for (let i = 0; i < 32; i++) assertEq(context.seed[i], 0x41 + i, `handle_render: seed byte ${i}`);
-    // The order of dispatch (protocol 20): page LE bytes 0x61..0x70, order 0x71727374.
-    assertEq(context.dispatch?.page, "706f6e6d6c6b6a696867666564636261", "handle_render: the page");
-    assertEq(context.dispatch?.order, 0x71727374, "handle_render: the order");
-    const rest = args.subarray(operation_context_size);
-    const rdv = new DataView(rest.buffer, rest.byteOffset, rest.byteLength);
-    assertEq(rdv.getUint16(0, false), 0x0114, "handle_render: operation");
-    for (let i = 0; i < 16; i++) assertEq(rest[2 + i], i + 1, `handle_render: id byte ${i}`);
-    assertEq(rdv.getUint16(18, false), 0, "handle_render: no route section");
-    assertEq(rdv.getUint16(20, false), 0, "handle_render: no parameters");
-    assertEq(rdv.getUint16(22, false), 2, "handle_render: body_len");
-    assertEq(new TextDecoder().decode(rest.subarray(24, 26)), "{}", "handle_render: body");
-    assertEq(rest[26], 0, "handle_render: row_set_count");
-    assertEq(rest.length, 27, "handle_render: nothing after");
-    passed++;
-    console.log("  handle_render CALL frame: OK");
-  }
+  assert(calls >= 4 && rowSets >= 4 && encoded >= 12, `frames: ${calls} contexts, ${rowSets} row sets, ` +
+    `${encoded} answers written`);
+  passed++;
+  console.log(`  frames.json, ${vectors.frames.length} frames: OK`);
 }
 
 // The order of dispatch (protocol 20): null when zero; both or neither;

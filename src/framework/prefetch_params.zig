@@ -410,3 +410,325 @@ test "assemble_query_params: a query parameter as route passes it on, ?? and ||"
     // A query that is not ASCII is not read here: two trips.
     try std.testing.expect(test_query_assemble(&params, "q=\xc3\xa9", &param_buf) == null);
 }
+
+// =====================================================================
+// The cross-language vectors (`packages/vectors/param_vectors.json`):
+// how a value becomes a parameter, in bytes.
+//
+// - `values`: one row per kind of value a handler gives a statement, as
+//   the protocol writes it (`protocol.write_value`): the one form every
+//   SDK writes, in a write, a prefetch and a worker's query.
+// - `sources`: one row per place a one-trip prefetch takes a parameter
+//   from (`ParamSource`, each `Absent`), the bytes the server writes for
+//   one request, and the value `route` gives the handler's prefetch for
+//   it. The SDK's check of a one-trip CALL compares these bytes with its
+//   own, so the value's bytes must be the server's (asserted below).
+// - `lists`: a list of values is one parameter, its JSON text, read by
+//   SQLite's `json_each`; for each, what SQLite makes of each element
+//   (its `type` and the value as `quote()` writes it), from SQLite
+//   itself.
+// =====================================================================
+
+const ParamValue = union(enum) {
+    integer: i64,
+    float: f64,
+    text: []const u8,
+    blob: []const u8,
+    null,
+    /// No wire type of its own: a boolean is the integer 1 or 0.
+    boolean: bool,
+
+    fn wire(value: ParamValue) @import("protocol.zig").Value {
+        return switch (value) {
+            .integer => |v| .{ .integer = v },
+            .float => |v| .{ .float = v },
+            .text => |v| .{ .text = v },
+            .blob => |v| .{ .blob = v },
+            .null => .{ .null = {} },
+            .boolean => |v| .{ .integer = @intFromBool(v) },
+        };
+    }
+
+    /// `{"integer": "<decimal>"}`, `{"float_bits": "<16 hex>"}`,
+    /// `{"text": "..."}`, `{"blob": "<hex>"}`, `null`, `{"boolean": b}`.
+    fn json(value: ParamValue, writer: anytype) !void {
+        switch (value) {
+            .integer => |v| try writer.print("{{\"integer\": \"{d}\"}}", .{v}),
+            .float => |v| {
+                const bits: u64 = @bitCast(v);
+                try writer.print("{{\"float_bits\": \"{x:0>16}\"}}", .{bits});
+            },
+            .text => |v| {
+                try writer.writeAll("{\"text\": ");
+                try std.json.stringify(v, .{}, writer);
+                try writer.writeAll("}");
+            },
+            .blob => |v| try writer.print("{{\"blob\": \"{s}\"}}", .{std.fmt.fmtSliceHexLower(v)}),
+            .null => try writer.writeAll("null"),
+            .boolean => |v| try writer.print("{{\"boolean\": {}}}", .{v}),
+        }
+    }
+};
+
+const param_vector_values = [_]struct { name: []const u8, value: ParamValue }{
+    .{ .name = "null", .value = .null },
+    .{ .name = "an integer, 8 bytes little-endian", .value = .{ .integer = 258 } },
+    .{ .name = "a negative integer", .value = .{ .integer = -1 } },
+    .{ .name = "the least integer", .value = .{ .integer = std.math.minInt(i64) } },
+    .{ .name = "the greatest integer", .value = .{ .integer = std.math.maxInt(i64) } },
+    .{ .name = "an integer past 2^53", .value = .{ .integer = 9_007_199_254_740_993 } },
+    .{ .name = "a float, its 8 bytes little-endian", .value = .{ .float = 2.5 } },
+    .{ .name = "a float of no fraction is still a float", .value = .{ .float = 1.0 } },
+    .{ .name = "negative zero", .value = .{ .float = -0.0 } },
+    .{ .name = "the greatest float", .value = .{ .float = std.math.floatMax(f64) } },
+    .{ .name = "text, its length u16 BE then its bytes", .value = .{ .text = "abc" } },
+    .{ .name = "empty text", .value = .{ .text = "" } },
+    .{ .name = "text counted in bytes", .value = .{ .text = "\u{e9}\u{20ac}\u{1f600}" } },
+    .{ .name = "an id is text: 32 lowercase hex digits", .value = .{
+        .text = "0102030405060708090a0b0c0d0e0f10",
+    } },
+    .{ .name = "a blob", .value = .{ .blob = &.{ 0x00, 0xff, 0x09 } } },
+    .{ .name = "an empty blob", .value = .{ .blob = "" } },
+    .{ .name = "true is the integer 1", .value = .{ .boolean = true } },
+    .{ .name = "false is the integer 0", .value = .{ .boolean = false } },
+};
+
+const ParamSpec = @import("project.zig").ParamSpec;
+const param_vector_sources = [_]struct { name: []const u8, spec: ParamSpec, value: ParamValue }{
+    .{
+        .name = "the request's id: 32 lowercase hex digits",
+        .spec = .{ .source = .id, .field = "", .int_val = 0 },
+        .value = .{ .text = "0102030405060708090a0b0c0d0e0f10" },
+    },
+    .{
+        .name = "the id of zero",
+        .spec = .{ .source = .zero_id, .field = "", .int_val = 0 },
+        .value = .{ .text = "0" ** 32 },
+    },
+    .{
+        .name = "a path parameter",
+        .spec = .{ .source = .path_param, .field = "slug", .int_val = 0 },
+        .value = .{ .text = "blue mugs" },
+    },
+    .{
+        .name = "a path parameter the pattern lacks: NULL",
+        .spec = .{ .source = .path_param, .field = "missing", .int_val = 0 },
+        .value = .null,
+    },
+    .{
+        .name = "a body field, decoded",
+        .spec = .{ .source = .body_field, .field = "name", .int_val = 0 },
+        .value = .{ .text = "Mug \"Big\"" },
+    },
+    .{
+        .name = "a body field absent: NULL",
+        .spec = .{ .source = .body_field, .field = "nope", .int_val = 0 },
+        .value = .null,
+    },
+    .{
+        .name = "a body field absent, `|| \"\"`",
+        .spec = .{
+            .source = .body_field,
+            .field = "nope",
+            .int_val = 0,
+            .absent = .empty,
+        },
+        .value = .{ .text = "" },
+    },
+    .{
+        .name = "a body field empty, an id's `|| zeros`",
+        .spec = .{
+            .source = .body_field,
+            .field = "empty",
+            .int_val = 0,
+            .absent = .zeros,
+        },
+        .value = .{ .text = "0" ** 32 },
+    },
+    .{
+        .name = "a query parameter, decoded",
+        .spec = .{ .source = .query_param, .field = "q", .int_val = 0 },
+        .value = .{ .text = "a b" },
+    },
+    .{
+        .name = "a query parameter absent, `?? \"none\"`",
+        .spec = .{
+            .source = .query_param,
+            .field = "nope",
+            .int_val = 0,
+            .absent = .fallback,
+            .fallback = "none",
+        },
+        .value = .{ .text = "none" },
+    },
+    .{
+        .name = "a query parameter empty, `|| \"1\"`",
+        .spec = .{
+            .source = .query_param,
+            .field = "page",
+            .int_val = 0,
+            .absent = .fallback_or_empty,
+            .fallback = "1",
+        },
+        .value = .{ .text = "1" },
+    },
+    .{
+        .name = "an integer literal",
+        .spec = .{ .source = .literal_int, .field = "", .int_val = -7 },
+        .value = .{ .integer = -7 },
+    },
+    .{
+        .name = "ctx.now: an integer of milliseconds",
+        .spec = .{ .source = .now, .field = "", .int_val = 0 },
+        .value = .{ .integer = 1_765_000_000_123 },
+    },
+    .{
+        .name = "ctx.visitor: an id",
+        .spec = .{ .source = .visitor, .field = "", .int_val = 0 },
+        .value = .{ .text = "000000000000000000000000000000ab" },
+    },
+    .{
+        .name = "ctx.user: an id",
+        .spec = .{ .source = .user, .field = "", .int_val = 0 },
+        .value = .{ .text = "0000000000000000000000000000beef" },
+    },
+    .{
+        .name = "a list from a body field's objects: JSON text",
+        .spec = .{
+            .source = .body_json_array,
+            .field = "items",
+            .subfield = "pid",
+            .int_val = 0,
+        },
+        .value = .{ .text = "[\"a1\",\"b2\"]" },
+    },
+};
+
+const param_vector_lists = [_]struct { name: []const u8, json: []const u8 }{
+    .{
+        .name = "ids, as text",
+        .json = "[\"0102030405060708090a0b0c0d0e0f10\",\"00000000000000000000000000000002\"]",
+    },
+    .{ .name = "integers", .json = "[1,-2,9007199254740993]" },
+    .{ .name = "floats, and an integer written with an exponent", .json = "[2.5,-0.0,1e3,1.0]" },
+    .{ .name = "true, false and null", .json = "[true,false,null]" },
+    .{ .name = "text with escapes", .json = "[\"a\\\"b\",\"\\u00e9\",\"\\ud83d\\ude00\",\"\"]" },
+    .{ .name = "arrays and objects are their JSON text", .json = "[[1,2],{\"a\":1}]" },
+    .{ .name = "empty", .json = "[]" },
+};
+
+/// What SQLite's `json_each` makes of each element of `json`: its type
+/// and the value as `quote()` writes it, as a JSON array of pairs.
+fn json_each_write(json: []const u8, writer: anytype) !void {
+    const c = @import("sqlite.zig").c;
+    var db: ?*c.sqlite3 = null;
+    if (c.sqlite3_open(":memory:", &db) != c.SQLITE_OK) return error.SqliteOpen;
+    defer _ = c.sqlite3_close(db);
+
+    var stmt: ?*c.sqlite3_stmt = null;
+    const sql = "SELECT type, quote(value) FROM json_each(?1) ORDER BY key";
+    if (c.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.SqlitePrepare;
+    defer _ = c.sqlite3_finalize(stmt);
+
+    _ = c.sqlite3_bind_text_transient(stmt, 1, json.ptr, @intCast(json.len));
+    try writer.writeAll("[");
+    var first = true;
+    while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        try writer.writeAll("{\"type\": ");
+        try std.json.stringify(std.mem.span(c.sqlite3_column_text(stmt, 0)), .{}, writer);
+        try writer.writeAll(", \"sql\": ");
+        try std.json.stringify(std.mem.span(c.sqlite3_column_text(stmt, 1)), .{}, writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]");
+}
+
+test "param vectors: the bytes of each value, source and list, as committed" {
+    const protocol = @import("protocol.zig");
+    var out = std.ArrayList(u8).init(std.testing.allocator);
+    defer out.deinit();
+
+    const writer = out.writer();
+    try writer.writeAll("{\n  \"description\": \"How a value becomes a statement's " ++
+        "parameter, in bytes (a tag, then its bytes; protocol.TypeTag). values: each kind " ++
+        "of value. sources: " ++
+        "what the server binds for a one-trip prefetch, by where it takes it from, for the " ++
+        "request below, and the value the handler's prefetch gives for it: an SDK's " ++
+        "parameters must be these bytes. lists: a list is one parameter, its JSON text, read " ++
+        "by SQLite's json_each; each element's type and value as SQLite reads them. Written " ++
+        "by src/framework/prefetch_params.zig.\",\n  \"values\": [");
+    var bytes_buf: [4096]u8 = undefined;
+    for (param_vector_values, 0..) |row, index| {
+        const len = protocol.write_value(&bytes_buf, 0, row.value.wire()).?;
+        const comma = if (index > 0) "," else "";
+        try writer.print("{s}\n    {{\"name\": \"{s}\", \"value\": ", .{ comma, row.name });
+        try row.value.json(writer);
+        try writer.print(", \"hex\": \"{s}\"}}", .{std.fmt.fmtSliceHexLower(bytes_buf[0..len])});
+    }
+
+    // The one request every source is read from.
+    const Message = struct { operation: enum { root, list }, id: u128 };
+    const message: Message = .{ .operation = .list, .id = 0x0102030405060708090a0b0c0d0e0f10 };
+    const context: protocol.OperationContext = .{
+        .now_ms = 1_765_000_000_123,
+        .visitor = 0xab,
+        .user = 0xbeef,
+        .seed = @splat(0x5e),
+        .dispatch = @import("http.zig").Dispatch.none,
+    };
+    var path_params: parse.RouteParams = .{};
+    path_params.keys[0] = "slug";
+    path_params.values[0] = "blue mugs";
+    path_params.len = 1;
+    const query = "q=a+b&page=";
+    const body = "{\"name\":\"Mug \\\"Big\\\"\",\"empty\":\"\"," ++
+        "\"items\":[{\"pid\":\"a1\"},{\"pid\":\"b2\"}]}";
+    try writer.print("\n  ],\n  \"request\": {{\"id\": \"{x:0>32}\", " ++
+        "\"path\": \"/products/blue%20mugs\", \"path_params\": {{\"slug\": \"blue mugs\"}}, " ++
+        "\"query\": \"{s}\", \"body\": ", .{ message.id, query });
+    try std.json.stringify(body, .{}, writer);
+    try writer.print(", \"now_ms\": \"{d}\", \"visitor\": \"{x:0>32}\", " ++
+        "\"user\": \"{x:0>32}\"}},\n" ++
+        "  \"sources\": [", .{ context.now_ms, context.visitor, context.user });
+    for (param_vector_sources, 0..) |row, index| {
+        var param_buf: [4096]u8 = undefined;
+        const assembled = assemble_query_params(
+            Message,
+            &.{row.spec},
+            &message,
+            &context,
+            &path_params,
+            query,
+            body,
+            &param_buf,
+        ).?;
+        try std.testing.expectEqual(@as(u8, 1), assembled.count);
+        // The value the handler gives is the same bytes.
+        const len = protocol.write_value(&bytes_buf, 0, row.value.wire()).?;
+        try std.testing.expectEqualSlices(u8, bytes_buf[0..len], param_buf[0..assembled.len]);
+        try writer.print("{s}\n    {{\"name\": ", .{if (index > 0) "," else ""});
+        try std.json.stringify(row.name, .{}, writer);
+        try writer.print(", \"source\": \"{s}\", \"field\": \"{s}\", " ++
+            "\"absent\": \"{s}\", \"value\": ", .{
+            @tagName(row.spec.source), row.spec.field, @tagName(row.spec.absent),
+        });
+        try row.value.json(writer);
+        const assembled_hex = std.fmt.fmtSliceHexLower(param_buf[0..assembled.len]);
+        try writer.print(", \"hex\": \"{s}\"}}", .{assembled_hex});
+    }
+    try writer.writeAll("\n  ],\n  \"lists\": [");
+    for (param_vector_lists, 0..) |row, index| {
+        const len = protocol.write_value(&bytes_buf, 0, .{ .text = row.json }).?;
+        const comma = if (index > 0) "," else "";
+        try writer.print("{s}\n    {{\"name\": \"{s}\", \"json\": ", .{ comma, row.name });
+        try std.json.stringify(row.json, .{}, writer);
+        const list_hex = std.fmt.fmtSliceHexLower(bytes_buf[0..len]);
+        try writer.print(", \"hex\": \"{s}\", \"json_each\": ", .{list_hex});
+        try json_each_write(row.json, writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("\n  ]\n}\n");
+    try @import("vectors.zig").check("packages/vectors/param_vectors.json", .text, out.items);
+}

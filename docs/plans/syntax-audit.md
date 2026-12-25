@@ -337,7 +337,11 @@ owner").
   `:id` by a regular expression though the framework already refuses a
   malformed one; `String(parsed.name || "")` coerces, so an object sent
   as a name is accepted as the text `[object Object]`; search writes a
-  zero id by hand.
+  zero id by hand. **Built 2026-12-25:** the coerced names of a product
+  and a collection, and the check of `:id` in `get_order`. Left: a
+  description, an email, a login code, an image's address and the
+  template's item name are still coerced, and an empty name is still
+  refused by the route.
 - A refused request is not visible to the developer.
 - The two runtimes read a query string differently: the TypeScript side
   decodes percent escapes and `+`, the Zig side passes the raw bytes
@@ -345,8 +349,9 @@ owner").
   without a word.
 - A body that is not JSON makes the route throw, so the request fails
   as the sidecar's error and not as a refusal.
-- The example fills in a price and a stock of 0 when none was sent
-  (`?? 0`), and the server's own parameters copy that defaulting
+- **Built 2026-12-25:** the example filled in a price and a stock of 0
+  when none was sent (`?? 0`); it refuses the request now. Still owed:
+  the server's own parameters copy that defaulting
   (`prefetch_params.zig`, `.empty` and `.zeros`).
 - The example's plain list declares `q` and refuses it in its route's
   code: ownership decided by code.
@@ -850,8 +855,8 @@ operation succeeded, not that the worker's job is done.
   `UPDATE`, `DELETE` or upsert says its rows (`write_rows_unstated`,
   `.expectRows(n)`); `ctx.body` is `ctx.data`.
 - Write ownership is not built.
-- The guide does not say that a status is not a rollback, nor what
-  `"ok"` means after a dispatch.
+- The guide says that a refusal saves nothing, and since 2026-12-25 what
+  `"ok"` means after a dispatch (`where-a-rule-goes.md`).
 
 ## 5. Statuses
 
@@ -946,11 +951,18 @@ wire as its name, not a number.
   status, or one the build did not read in it, fails with nothing saved
   (cause `status_unknown`). Each operation has its own list now, in the
   project file and the sidecar's table (`operation_statuses`,
-  `statuses`). Open: the render checked both ways.
-- `storage_error` is still in every project's list from an earlier
-  design, though no render is given it.
-- The guide does not say what a status is not (an HTTP status, a
-  rollback as things stand).
+  `statuses`). The render is checked both ways, 2026-12-25
+  (`annotation_render_checks.zig`): `render_status_missing` and
+  `render_status_unreturned`, by the render's own tests of
+  `ctx.status`. All four are built.
+- `storage_error`, in every project's list from an earlier design though
+  no render was given it, is gone (2026-12-25). A status is written
+  everywhere by its name, so no log, failure record or database holds
+  the number it had.
+- The guide says what a status is not, an HTTP status, and what `"ok"`
+  means after a dispatch (`where-a-rule-goes.md`, 2026-12-25).
+
+Nothing of this piece is owed.
 
 ## 6. Render
 
@@ -1316,7 +1328,9 @@ goes forward, nor the development key.
 
 ### Owed
 
-- Rulings 2 to 5; none is built.
+- Rulings 2, 3 and 5; and of ruling 4 the locale, which is not
+  decided. **UTC built 2026-12-25** (`ambientInstall`, `ambient.ts`):
+  the sidecar, the worker processes and replay.
 - Ruling 1 is built (2026-12-25): `docs/internal/decision-database.md`,
   "A handler's SQL asks for no time and no randomness". The clock fails
   and the server fails the statement that asked, so `'now'` is an error
@@ -1442,20 +1456,26 @@ not words of TigerBeetle's.
 
 ### Owed
 
-- `assert(condition: boolean): asserts condition`, with no message,
-  in `types.ts`; its failure kept as the phase's first failure and
-  thrown again by `phaseRun`.
-- `unreachable` out of `types.ts` and `index.ts`.
-- `price` and `shortId` out of the SDK; `price` into the example's own
-  helpers, with an assertion that its argument is a safe integer.
-- What text a failed assertion leaves in the failure record and log
-  line, with no message: at least the file and line it failed at.
+Rulings 1 to 4 were built 2026-12-25:
+
+- `assert(condition: boolean): asserts condition`, with no message
+  (`packages/ts/src/assert.ts`); a failure is the phase's or the worker
+  run's, caught or not. What the record, the log and the page say of it
+  is `assertion failed (at handle (<file>:<line>:<column>))`. A value
+  that is not true or false (one of type `any`) fails it too.
+- `unreachable`, `price` and `shortId` are out of the SDK. `price` is
+  the example's (`handlers/money.ts`), and asserts a safe integer that
+  is not negative. `shortId` had no caller and is gone.
+- `decision-application-rules.md` and `where-a-rule-goes.md` follow.
+
+Owed:
+
+- The SDK's own checks of itself still have messages (`assert` in
+  `types.ts`, not exported).
 - Ruling 5 needs development and production told apart, which the
   server cannot do today (piece 8, Owed). What a crash means for the
   TypeScript sidecar in development (the sidecar stops, and the server
-  with it) is to be designed with it.
-- `decision-application-rules.md` ("recorded with its text") and the
-  guide's `where-a-rule-goes.md` follow the rulings.
+  with it) is to be designed with it. Not settled (2026-12-25).
 
 ## 10. Workers
 

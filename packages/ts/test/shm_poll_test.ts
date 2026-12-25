@@ -15,6 +15,9 @@ import { unlinkSync, writeFileSync } from "node:fs";
 import { crcFrame } from "../src/shm_layout.ts";
 import { buildCallFrame, HandoffRegion } from "../src/protocol_generated.ts";
 import { answerChecked } from "../src/shm_client.ts";
+import {
+  processWordsDiffer, serverApply, transportCases, transportRegion, transportRegionEnd,
+} from "./transport_vectors.ts";
 
 const require_ = createRequire(import.meta.url);
 const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string>)[process.arch];
@@ -289,6 +292,68 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
     thrown.includes(`an answer of ${frameMax + 1} bytes for a slot of ${frameMax}`), thrown);
   const fits = new Uint8Array(frameMax);
   check("an answer of the slot's size is passed on", answerChecked(fits, frameMax) === fits);
+}
+
+// --- The hand-off's vectors (transport_vectors.json): each request case's
+// server steps played into a region, and this poll held to the words and
+// outcomes of the reference process (src/framework/shm_process.zig). A
+// run's answer is given from inside the poll's callback, with what the
+// server did while it ran played first; a run whose process never
+// finishes leaves the rest of its case to the server.
+{
+  console.log("the hand-off's vectors:");
+  const cases = transportCases("requests");
+  cases.forEach((c, n) => {
+    const region = transportRegion(`tiger-shm-poll-vectors-${process.pid}-${n}`, addon.mmapShm);
+    const clients = new Map<string, any>();
+    const client = (id: string) => {
+      if (!clients.has(id)) clients.set(id, addon.openRequests(`/${region.name}`, BigInt(id), HandoffRegion));
+      return clients.get(id);
+    };
+    let ok = true;
+    const expect = (condition: boolean, what: string) => {
+      if (!condition && ok) check(`${c.name}: ${what}`, false);
+      if (!condition) ok = false;
+    };
+    for (let i = 0; i < c.steps.length; i++) {
+      const step = c.steps[i];
+      if (step.by !== "process") {
+        serverApply(region, step);
+        continue;
+      }
+      expect(step.do === "take", `step ${i} is a take`);
+      if (step.outcome !== "run") {
+        const ran = poll(client(step.process!), () => {
+          throw new Error("not to be run");
+        });
+        expect(ran.length === 0, `step ${i}: ${step.outcome}, not run`);
+        expect(processWordsDiffer(region, step) === "", `step ${i}: ${processWordsDiffer(region, step)}`);
+        continue;
+      }
+      const end = c.steps.findIndex((s, j) => j > i && s.by === "process" && s.process === step.process &&
+        (s.do === "answer" || s.do === "finish_nothing"));
+      if (end < 0) break;
+      let ran: bigint[] = [];
+      try {
+        ran = poll(client(step.process!), (requestId) => {
+          expect(processWordsDiffer(region, step) === "", `step ${i}: taken, nothing stored`);
+          expect(String(requestId) === step.request_id, `step ${i}: run ${requestId}`);
+          for (let j = i + 1; j < end; j++) serverApply(region, c.steps[j]);
+          if (c.steps[end].do === "finish_nothing") throw new Error("finished with nothing");
+          return new Uint8Array(Buffer.from(c.steps[end].response!, "hex"));
+        });
+      } catch (e) {
+        expect(c.steps[end].do === "finish_nothing", `step ${i}: ${(e as Error).message}`);
+        ran = [BigInt(step.request_id!)];
+      }
+      expect(ran.join() === step.request_id, `step ${i}: run once`);
+      expect(processWordsDiffer(region, c.steps[end]) === "", `step ${end}: ${processWordsDiffer(region, c.steps[end])}`);
+      i = end;
+    }
+    if (ok) check(c.name, true);
+    transportRegionEnd(region);
+  });
+  check("every request case of the vectors", cases.length >= 9, String(cases.length));
 }
 
 if (failed > 0) {
