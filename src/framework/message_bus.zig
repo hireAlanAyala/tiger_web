@@ -758,7 +758,8 @@ pub fn MessageBusType(comptime IO: type, comptime options: Options) type {
 
         /// Pool sizing: per connection 1 recv buffer + send_queue_max
         /// send entries. Plus 1 shared burst for send_frame allocations.
-        const messages_max: u32 = connections_max * (1 + options.send_queue_max) + 1;
+        /// Public for the memory snapshot (`memory_snapshot_test.zig`).
+        pub const messages_max: u32 = connections_max * (1 + options.send_queue_max) + 1;
 
         comptime {
             assert(connections_max >= 1);

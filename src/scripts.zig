@@ -18,6 +18,7 @@ const bench_calibrate = @import("./scripts/bench_calibrate.zig");
 const cfo = @import("./scripts/cfo.zig");
 const changelog = @import("./scripts/changelog.zig");
 const ci = @import("./scripts/ci.zig");
+const compare = @import("./scripts/compare.zig");
 const devhub = @import("./scripts/devhub.zig");
 const perf_script = @import("./scripts/perf.zig");
 const release = @import("./scripts/release.zig");
@@ -40,6 +41,7 @@ const CLIArgs = union(enum) {
     cfo: cfo.CLIArgs,
     changelog: void,
     ci: ci.CLIArgs,
+    compare: compare.CLIArgs,
     devhub: devhub.CLIArgs,
     perf: perf_script.CLIArgs,
     release: release.CLIArgs,
@@ -57,6 +59,8 @@ const CLIArgs = union(enum) {
         \\  zig build scripts -- changelog
         \\
         \\  zig build scripts -- ci
+        \\
+        \\  zig build scripts -- compare [--base=<commit>]
         \\
         \\  zig build scripts -- devhub --sha=<sha> [--dry-run]
         \\
@@ -98,6 +102,7 @@ pub fn main() !void {
         .cfo => |args_cfo| try cfo.main(shell, gpa, args_cfo),
         .changelog => try changelog.main(shell, gpa),
         .ci => |args_ci| try ci.main(shell, gpa, args_ci),
+        .compare => |args_compare| try compare.main(shell, gpa, args_compare),
         .devhub => |args_devhub| try devhub.main(shell, gpa, args_devhub),
         .perf => |args_perf| try perf_script.main(shell, gpa, args_perf),
         .release => |args_release| try release.main(shell, gpa, args_release),
