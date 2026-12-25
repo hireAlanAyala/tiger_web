@@ -201,9 +201,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             const failure = failure_maybe orelse return;
             // The text is the sidecar's (what a handler threw), the
             // database's (why it refused a write: `Storage.write_failure`)
-            // or the server's (`text_required`).
+            // or the server's (`text_required`; and `query_failed`, for a
+            // query that asked for the clock or for randomness).
             if (failure.text.len > 0) {
-                assert(failure.cause == .sidecar_failed or text_required(failure.cause));
+                assert(failure.cause == .sidecar_failed or failure.cause == .query_failed or
+                    text_required(failure.cause));
             }
             if (text_required(failure.cause)) assert(failure.text.len > 0);
             assert(failure.text.len <= protocol.failure_text_max);
@@ -546,7 +548,8 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             const cause = failure.cause;
             assert(cause == .query_failed or cause == .query_several_rows or
                 cause == .send_failed);
-            assert((failure.text.len > 0) == (cause == .query_several_rows));
+            if (cause == .query_several_rows) assert(failure.text.len > 0);
+            if (cause == .send_failed) assert(failure.text.len == 0);
             log.mark.warn("ref={x:0>32}: given up: cron .{s} at prefetch: {s} ({s}), failed", .{
                 slot.reference,
                 @tagName(operation),

@@ -1053,6 +1053,22 @@ fn example_queries(kind: Kind) ?Example {
             .name = "near \"orders\": syntax error",
             .help_code = "`orders`, last changed by 0001_initial.sql, has: id, total, state",
         },
+        .sql_clock_read => .{
+            .path = ts,
+            .source = prefetch ++ "  return { late: db.queryAll(\"SELECT id FROM orders " ++
+                "WHERE state < CURRENT_TIMESTAMP\") };\n",
+            .at = "CURRENT_TIMESTAMP",
+            .in = in,
+            .name = "`CURRENT_TIMESTAMP` reads the clock",
+        },
+        .sql_randomness_drawn => .{
+            .path = ts,
+            .source = prefetch ++ "  return { some: db.queryAll(\"SELECT id FROM orders " ++
+                "ORDER BY random() LIMIT 5\") };\n",
+            .at = "random",
+            .in = in,
+            .name = "`random` draws randomness",
+        },
         .sql_values_count => .{
             .path = ts,
             .source = prefetch ++

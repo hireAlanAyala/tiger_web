@@ -23,7 +23,7 @@ language belongs to that language's tools.**
 | A render shows every status its handle returns | two functions, tied by an annotation |
 | A page calls an action that exists | markup, and a file on the server |
 | A prefetch reads, a handle writes, a GET changes nothing | the phases are the framework's |
-| A handler reads no clock and draws no unseeded random number | replay is the framework's promise |
+| A handler reads no clock and draws no unseeded random number, in its language or in its SQL | replay is the framework's promise |
 | A `{{ }}` stands where a browser will read it as meant | a template's text is only a string to its language |
 
 | Left to others | Whose |

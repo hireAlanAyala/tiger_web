@@ -819,6 +819,32 @@ test "failures: a two-trip query for one row that finds two fails the request, n
     try next.expect_ok();
 }
 
+test "failures: a query that asks for the time says what to write instead" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const words = "the SQL asks for the current time ('now', a date function given no time, or " ++
+        "a column's default): pass the action's time, ctx.now, as a parameter";
+    h.sidecar.route_query_sql = "SELECT date('now') AS day";
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const read = h.wait_response() orelse return error.TestUnexpectedResult;
+    try read.expect_failure(.failed);
+    const record = h.failure_newest().?;
+    const key = App.prefetch_keys[@intFromEnum(App.Operation.create_order)][0];
+    var buffer: [512]u8 = undefined;
+    const cause_read: failure_record.Cause = .query_failed;
+    try std.testing.expectEqual(@intFromEnum(cause_read), record.cause);
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buffer, "[prefetch] .create_order: \"{s}\", " ++ words ++
+            ": SELECT date('now') AS day", .{key}),
+        record.text(),
+    );
+}
+
 test "failures: a one-trip query for one row that finds two is not run again in two trips" {
     var h: TestHarness = undefined;
     try h.init();

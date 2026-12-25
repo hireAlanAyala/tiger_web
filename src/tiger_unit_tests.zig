@@ -96,6 +96,7 @@ comptime {
     // SQLite-backed modules.
     _ = @import("framework/storage.zig");
     _ = @import("framework/migrations.zig");
+    _ = @import("framework/authorizer_test.zig");
     _ = @import("framework/migrations_test.zig");
     _ = @import("framework/database_lock.zig");
     _ = @import("schema_command.zig");
@@ -299,6 +300,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_binding.zig",
     "src/project_tests_build_digest.zig",
     "src/project_tests_query_param.zig",
+    "src/project_tests_sql_effects.zig",
     "src/project_tests_client.zig",
     "src/project_tests_assets.zig",
     "src/project_tests_accounts.zig",

@@ -89,6 +89,10 @@ hand its handlers a restricted environment, or check imports, as fits
 the runtime. The TypeScript SDK wraps globals because that is what
 Node allows.
 
+SQL is a third way to the clock and to randomness, and is closed by the
+database's side and not by an SDK: `decision-database.md`, "A handler's
+SQL asks for no time and no randomness".
+
 ## Not caught
 
 - State kept at the top of a module (a counter, a cache): a phase can

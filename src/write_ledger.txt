@@ -43,17 +43,16 @@
 8416 memcpy x1 framework.server.ServerType.commit_dispatch  # request: once for each worker its handle dispatches, into the index
 8416 memcpy x1 framework.wal.WalType.recover_entry_dispatches  # startup: a dispatch read from the log, into the index
 8416 memcpy x1 framework.wal.WalType.recover_resolve  # startup: a dispatch the log says is over, out of the index
-8296 memcpy x1 main.server_run  # startup: the storage, returned by `open`
+8305 memset x1 main.server_run  # startup: the storage, before it is opened
 8288 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
-8272 memset x1 main.server_run  # startup: the storage, before it is opened
 8224 memcpy x2 state_machine.StateMachineType.init  # startup: the revoked sessions the server keeps
 8192 memset x1 framework.supervisor.SupervisorType.exit_log  # failure: why a sidecar process did not start, read from the file it left; for each that ended before it paired
 8192 memset x2 sort.block.block  # command: `failures` and `replay` sort the records they found
 8192 memset x2 state_machine.StateMachineType.init  # startup: the revoked sessions, read from the database and kept
-7480 memcpy x1 main.server_run  # startup: the storage, returned by `open`
-7456 memset x1 main.server_run  # startup: the storage, before it is opened
 5616 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
 5396 memset x1 framework.server.ServerType.request_take  # failure: a cross-site write refused, with --failures-on-page only
+5168 memcpy x1 main.server_run  # startup: the storage, returned by `open`
+5152 memset x1 main.server_run  # startup: the storage, before it is opened
 4368 memset x1 trace.init  # startup: the tracer
 4192 memset x1 framework.server.ServerType.poll_shm  # worker: its place let go, once for a run that ended
 4192 memset x1 framework.worker_dispatch.WorkerDispatchType.free  # worker: its place let go, once for a run that ended

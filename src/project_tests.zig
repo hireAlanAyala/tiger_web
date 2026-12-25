@@ -786,6 +786,7 @@ comptime {
     _ = @import("project_tests_binding.zig");
     _ = @import("project_tests_build_digest.zig");
     _ = @import("project_tests_query_param.zig");
+    _ = @import("project_tests_sql_effects.zig");
     _ = @import("project_tests_client.zig");
     _ = @import("project_tests_assets.zig");
     _ = @import("project_tests_dev_refusal.zig");

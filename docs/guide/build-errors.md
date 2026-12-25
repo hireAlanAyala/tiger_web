@@ -2333,6 +2333,40 @@ error[sql_not_prepared]: SQL that SQLite cannot run on the project's tables
           `orders`, last changed by 0001_initial.sql, has: id, total, state
 ```
 
+## `sql_clock_read`
+
+a handler's SQL reads the clock.
+
+```
+error[sql_clock_read]: a handler's SQL reads the clock
+ --> src/orders.ts:3:67
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { late: db.queryAll("SELECT id FROM orders WHERE state < CURRENT_TIMESTAMP") };
+  |                                                                   ^^^^^^^^^^^^^^^^^ `CURRENT_TIMESTAMP` reads the clock
+  |
+  = in: [prefetch] .get_order
+  = why: a handler run again on the same action (a live page, a replay, a test) must give the same answer, and a write run again from the log must write the same row; the server refuses this SQL too
+  = help: pass the action's time, `ctx.now`, as a parameter: `db.query("SELECT id FROM orders WHERE due_at < ?1", ctx.now)`. It is in milliseconds; as SQLite writes a time it is `datetime(?1 / 1000, 'unixepoch')`
+```
+
+## `sql_randomness_drawn`
+
+a handler's SQL draws randomness.
+
+```
+error[sql_randomness_drawn]: a handler's SQL draws randomness
+ --> src/orders.ts:3:62
+  |
+2 | export function prefetch(ctx, db) {
+3 |   return { some: db.queryAll("SELECT id FROM orders ORDER BY random() LIMIT 5") };
+  |                                                              ^^^^^^ `random` draws randomness
+  |
+  = in: [prefetch] .get_order
+  = why: a handler run again on the same action (a live page, a replay, a test) must give the same answer, and a write run again from the log must write the same row; the server refuses this SQL too
+  = help: draw it with `ctx.random` and pass it as a parameter: `db.execute("INSERT INTO codes (code) VALUES (?1)", ctx.random.int("code", 1000000))`. For rows in a random order, read them and choose with `ctx.random` in the [handle]
+```
+
 ## `sql_values_count`
 
 a call gives its SQL more or fewer values than the SQL has parameters.
@@ -4233,11 +4267,27 @@ a row takes a value from the clock.
 error[schema_row_from_clock]: a row takes a value from the clock
  --> schema.sql:1:14
   |
-1 | CREATE TABLE plans (name TEXT, since TEXT DEFAULT CURRENT_TIMESTAMP);
+1 | CREATE TABLE plans (name TEXT, since TEXT);
   |              ^^^^^ a row of `plans` holds the time it was inserted
   |
   = why: the row would hold one time in a new database and another in a migrated one, and the build could not tell a row that was forgotten from one that was late
   = help: write the value in the INSERT, as a literal, in `schema.sql` and in the migration
+```
+
+## `schema_default_changes`
+
+a column's default is another value each time.
+
+```
+error[schema_default_changes]: a column's default is another value each time
+ --> schema.sql:3:3
+  |
+2 |   name TEXT PRIMARY KEY,
+3 |   since TEXT DEFAULT CURRENT_TIMESTAMP
+  |   ^^^^^ the default of `plans.since` reads the clock
+  |
+  = why: a handler's INSERT that leaves the column out would write a value no replay writes again, so the server refuses the INSERT when it runs
+  = help: take the default out, in `schema.sql` and in a migration, and give the value in the INSERT: `ctx.now` or `ctx.random`, as a parameter. SQLite changes no default in place: the table is made again, `docs/guide/where-a-rule-goes.md`, "Changing the tables"
 ```
 
 ## `schema_missing`

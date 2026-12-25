@@ -313,7 +313,7 @@ const WorkerStorage = struct {
     pub const QueryMode = enum { query, query_all };
     harness: *WorkerHarness,
 
-    pub fn query_raw(
+    pub fn query_raw_worker(
         storage: *const WorkerStorage,
         sql: []const u8,
         _: []const u8,

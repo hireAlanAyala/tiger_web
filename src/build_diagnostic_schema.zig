@@ -60,6 +60,15 @@ pub const texts = .{
             "build could not tell a row that was forgotten from one that was late",
         "write the value in the INSERT, as a literal, in `schema.sql` and in the migration",
     ),
+    .schema_default_changes = error_text(
+        "a column's default is another value each time",
+        "{name}",
+        "a handler's INSERT that leaves the column out would write a value no replay writes " ++
+            "again, so the server refuses the INSERT when it runs",
+        "take the default out, in `schema.sql` and in a migration, and give the value in the " ++
+            "INSERT: `ctx.now` or `ctx.random`, as a parameter. SQLite changes no default in " ++
+            "place: the table is made again, " ++ guide,
+    ),
     .schema_missing = error_text(
         "migrations/ without a schema.sql",
         "there is no `schema.sql`",

@@ -969,7 +969,7 @@ const test_worker_grace_ticks: u32 = 500;
 /// read.
 const TestNoStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(
+    pub fn query_raw_worker(
         _: *const TestNoStorage,
         _: []const u8,
         _: []const u8,
@@ -985,7 +985,7 @@ const TestNoStorage = struct {
 const TestEmptyStorage = struct {
     pub const QueryMode = enum { query, query_all };
     queries: *u32,
-    pub fn query_raw(
+    pub fn query_raw_worker(
         storage: *const TestEmptyStorage,
         _: []const u8,
         _: []const u8,

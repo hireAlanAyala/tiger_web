@@ -953,7 +953,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // Null when the database refuses the SQL, a value is over
             // `protocol.cell_value_max`, or the rows do not fit what a
             // QUERY_RESULT carries (`buffer`): never a part of them.
-            const rows = storage.query_raw(
+            const rows = storage.query_raw_worker(
                 query.sql,
                 query.params_buf,
                 query.param_count,
@@ -1180,7 +1180,7 @@ const EntryState = TestDispatch.Entry.State;
 // Local DummyStorage for tests — can't import fuzz_lib.zig (outside module path).
 const DummyStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(
+    pub fn query_raw_worker(
         _: *const DummyStorage,
         _: []const u8,
         _: []const u8,
@@ -1188,7 +1188,7 @@ const DummyStorage = struct {
         _: QueryMode,
         _: []u8,
     ) ?[]const u8 {
-        @panic("DummyStorage.query_raw called — test should not generate QUERY frames");
+        @panic("DummyStorage.query_raw_worker called — test should not generate QUERY frames");
     }
 };
 
@@ -1609,7 +1609,7 @@ const CountingStorage = struct {
     calls: *u32,
     rows: u32 = 0,
 
-    pub fn query_raw(
+    pub fn query_raw_worker(
         storage: *const CountingStorage,
         _: []const u8,
         _: []const u8,
@@ -1832,7 +1832,7 @@ const PatternStorage = struct {
     rows: []const u8,
     fails: bool,
 
-    pub fn query_raw(
+    pub fn query_raw_worker(
         storage: *const PatternStorage,
         _: []const u8,
         _: []const u8,

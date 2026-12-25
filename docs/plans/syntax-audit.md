@@ -1224,7 +1224,8 @@ refuses `Date.now()`, `new Date()`, `performance.now()`,
 phase runs (`ambient.ts`). A `[worker]` function is given neither and
 may use the platform's.
 
-What is not closed today, read from the code:
+What was not closed on 2026-12-16, read from the code (SQL since is:
+see Owed):
 
 - **SQL.** Nothing refuses `random()`, `randomblob()`,
   `CURRENT_TIMESTAMP`, `date('now')` and the like in a project's SQL.
@@ -1315,7 +1316,12 @@ goes forward, nor the development key.
 
 ### Owed
 
-- Rulings 1 to 5; none is built.
+- Rulings 2 to 5; none is built.
+- Ruling 1 is built (2026-12-25): `docs/internal/decision-database.md`,
+  "A handler's SQL asks for no time and no randomness". The clock fails
+  and the server fails the statement that asked, so `'now'` is an error
+  in every form; the date functions are SQLite's own. The time zone
+  (`'localtime'`, `'utc'`) and `total_changes()` are not refused.
 - No production mode exists for the development key's refusal to hang
   on: `start` serves both. What marks production (a flag, the release
   build, the absence of `--failures-on-page`) is to be named when it is
