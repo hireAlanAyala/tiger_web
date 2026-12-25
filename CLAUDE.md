@@ -199,6 +199,12 @@ Three directories, two audiences:
 
 **Rule:** If you learned it or decided it, put it in `internal/`. If it teaches a user how to do something, put it in `guide/`. If it's work to be done, put it in `plans/`. Plans are disposable. Knowledge is not.
 
+**Before adding a rule to the build, a command or a tool**, read
+`docs/internal/decision-build-rules.md`: the build owns what crosses a
+line between two languages, a language's own tools own the rest, and
+each rule goes in the file of its group (universal, language, database,
+browser).
+
 ## Architecture
 
 Single-threaded event loop on TigerBeetle's IO (io_uring on Linux, kqueue on macOS). No allocations after startup. Request pipeline with prefetch/execute split:
