@@ -6,6 +6,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#106](https://github.com/hireAlanAyala/tiger_web/pull/106)
+
+  The SQL of a handler or a cron reads no clock and draws no randomness, as its code already did
+  not. Before, `CURRENT_TIMESTAMP` or `random()` in a write gave other values when the same action
+  was run again.
+
+  - Breaking: such SQL fails its action and nothing is saved. Pass `ctx.now`, or a value drawn
+    from `ctx.random`, as a parameter. The build refuses `CURRENT_TIMESTAMP`, `CURRENT_DATE`,
+    `CURRENT_TIME`, `random()` and `randomblob()`; `'now'` in a date function is refused when it
+    runs. In a Zig handler that stops the server.
+  - Breaking: the build refuses a column in `schema.sql` whose `DEFAULT` is the time or random.
+  - A worker's own SQL and a migration may still use both.
+
 - [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
 
   `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run
