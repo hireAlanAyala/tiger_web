@@ -87,9 +87,9 @@ All of 2026-12-22 unless dated.
 
 ## What a developer writes in the browser
 
-A note's page, rendered by a read operation in TypeScript. `esc` is the
-markup encoder the example has today; `value` is the encoder for a
-script.
+A note's page, rendered by a read operation in TypeScript. `value` is the encoder for a script; markup is not
+escaped in the alpha (`docs/plans/todo.md`, "Escaping in a render:
+after the alpha").
 
 ```ts
 // [render] .get_note
@@ -226,7 +226,7 @@ export function render(ctx: RenderContext, page: Page) {
   switch (ctx.status) {
     case "ok": {
       const rows = ctx.prefetched.messages
-        .map((m) => `<li id="message-${esc(m.id)}">${esc(m.body)}</li>`)
+        .map((m) => `<li id="message-${m.id}">${m.body}</li>`)
         .join("");
       page.html(`<ul id="messages">${rows}</ul>`);
       page.run("document.getElementById(id).scrollIntoView()",
@@ -284,7 +284,7 @@ id as data from the server:
 ```ts
 return `<ul id="orders">
   <script type="kissly">sig open = "";</script>
-  ${orders.map((o) => `<li id="order-${esc(o.id)}" data-id="${esc(o.id)}">
+  ${orders.map((o) => `<li id="order-${o.id}" data-id="${o.id}">
     <button onclick="open = this.closest('li').dataset.id">Details</button>
     <div hidden="{{open !== this.closest('li').dataset.id}}">...</div>
   </li>`).join("")}
@@ -751,7 +751,8 @@ owner's to change:
   change.
 - **The signals script** is `<script type="kissly">`.
 - **The encoder for a script** is `value`: `sig body =
-  ${value(note.body)};`. The markup encoder stays `esc`.
+  ${value(note.body)};`. Markup has no encoder in the alpha (`esc` was
+  removed, 2026-12-24).
 - **`page.run(code, values)`** (then `js`): the keys of `values` are bare names in the
   code. The object is written in place with literal keys, so the
   build knows the names it compiles the code with.

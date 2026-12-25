@@ -1,4 +1,4 @@
-# Handoff: Kissly (formerly Tiger Web), 2026-12-22
+# Handoff: Kissly (formerly Tiger Web), 2026-12-24
 
 For whoever picks this work up from the repository. It covers
 2026-12-12 to 2026-12-22: the debugging tools, the syntax audit, the
@@ -25,112 +25,112 @@ binary and most documents still say Tiger Web.
   modified in the owner's checkout. It is the owner's own uncommitted
   change. Never commit it and never stash the whole tree.
 
-## The browser client: in flight, 2026-12-24 04:45
+## The browser client and render: 2026-12-24, end of day
 
-The project's own client engine (replacing Datastar) is being built to a
-first end-to-end run. Design and its history, with every adviser round and
-the owner's rulings: `docs/plans/client-light-state.md` and
-`docs/plans/client-light-state-history.md`. Read the history's last two
-sections ("patch or primitive", "The advisers' seventh round") first.
+The project's own client engine (replacing Datastar) is on `main` and
+the example shop runs on it. Design and its history, with every adviser
+round and the owner's rulings: `docs/plans/client-light-state.md` and
+`docs/plans/client-light-state-history.md`.
 
-### On `main`
+### On `main` (newest first)
 
 | Commit | What |
 |---|---|
-| `84c870dc` (#43) | The server's side: engine answers, a request admitted once with its identity, the bounded drain of buffered requests, `respond`, a strict HTTP parser, own fork/exec spawn. |
-| `65209f70` (#53) | The engine after its review: every DOM read through `packages/client/src/dom.js` (a lint enforces it), one path for every call, stream silence and backoff, `genId()`. |
-| `afd5709f` (#42) | The build: the client's pieces read with tree-sitter, the import closure decides what is read, the signals script leaves the page for the generated table, each marker checked against the tag, event and kind the build recorded. |
-| `70119c60` | Gates stop at the first failure and queue machine-wide (three at once). |
+| #75 `1e5942f3` | `page.set` is `page.sig`; `esc` is gone from the SDK, the example, the scaffold and the guides; the gates build the example and refuse stale generated files. |
+| #73 `82713544` | A render writes its answer on `page`, in order, and returns nothing (below). Sidecar protocol 23. |
+| #66 `f5749247` | The engine: no event reaches an element before its handler is wired. |
+| #65 `f428ae92` | The example's order page and retry on the framework's own client. Only those two used Datastar. |
+| #64 `2a3d93e0` | "action" at the edge, "operation" inside (`docs/internal/decision-action-at-the-edge.md`). |
+| #57 to #61 | The engine's files served by the server, the fixes from the server's review (#58), the try-out's fixes, the answer copy over shared memory, ARM in CI. |
+| `62a002ee` | Two essays on the site (hidden control flow, two copies of the truth). |
 
-### Not on `main` yet
+Nothing is in flight. No branch is waiting.
 
-1. **`client-files`** (worktree `/mnt/ssd/replaceable/tiger_web-audit-4`,
-   not pushed): the engine file and assets served by the server, the
-   joiner (`src/client_engine.zig`), eleven asset build errors,
-   `docs/guide/assets.md`, and the end-to-end page (`/tally`). It has
-   merged main (through #42) locally and fitted file answers into #43's
-   structure. Its gates failed twice in `test-project` only: first on
-   its own stale expectations (fixed), then once on "`dev` rebuilding
-   after an edit", which passed three of three alone. Gates were running
-   again when this was written. Next: commit, merge `github/main`, push,
-   open the PR, CI, merge, then **rerun the end-to-end page** over plain
-   HTTP and in Chromium and Firefox, and tell the owner it is ready to
-   try.
-2. **`server-review-fixes`** (worktree
-   `/mnt/ssd/replaceable/tiger_web-audit-11`, started 04:30): fixes for
-   the review of #43. In order: a guard process per started command (a
-   pipe from the server; the guard kills the command's whole group when
-   the pipe closes, so descendants die with the server however it
-   dies); a command that cannot be executed is named in the log; one
-   JSON string reader (`parse.zig`'s `json_string_field` stops at an
-   escaped quote); `Connection` read as a token list, header names and
-   values held to RFC 9110; the default sidecar socket named by port;
-   tests for three mutations that survived and the answer fuzzer's
-   asserts that never run; tidy's path rule's whole-file exemption.
-   The two review reports are summarized in the history document's next
-   section when this lands; until then they exist only in the session.
+### Render, as ruled (owner, 2026-12-24)
 
-### Then
+```ts
+// [render] .send_message
+export function render(ctx, page) {
+  switch (ctx.status) {
+    case "ok":
+      page.html(`<li id="m-${ctx.id}">${ctx.data.text}</li>`, { append: "#log" });
+      page.sig({ draft: "" });
+      page.run("toBottom()");
+      break;
+    case "empty":
+      page.html(`<p id="error">Type a message first.</p>`);
+      break;
+  }
+}
+```
 
-- A controlled benchmark on a quiet machine: main before the client work
-  against main now, the native shop and the TypeScript sidecar path,
-  repeats, no orphaned processes, rows read back. The review's first
-  comparison (native shop, busy machine) showed no difference beyond
-  noise: about 39,000 to 42,000 requests a second on both.
-- Two tests in `test-project` have each failed once under load and
-  passed alone: "the built server runs and restarts its sidecar and its
-  worker processes" (the test notes worker pids before they have
-  paired) and "`dev` rebuilding after an edit". If either fails again,
-  trace it; do not rerun.
-- **Rename at the edge: "operation" becomes "action"** (owner,
-  2026-12-24: "I like action"; "Lets do edge and itll keep use flexible
-  to see if this name sticks"). Only what a user of the framework sees:
-  the client's global (`operation.add_note` to `action.add_note`), build
-  errors and CLI output, the guide, the scaffold template, the
-  TypeScript SDK's exported names, the example's handlers. The Zig
-  source, the manifest, the vectors, the log and the failure record keep
-  "operation" (TigerBeetle's word); the mapping gets one line in
-  `docs/internal/`. `SessionAction` is renamed in the same change so
-  "action" means one thing. `site/` is the owner's to change. Queued
-  behind `server-review-fixes` and `demo-fixes` (worktree
-  `/mnt/ssd/replaceable/tiger_web-audit-12`: the try-out's findings),
-  which touch the same errors, engine and guide.
-- **Client state is the page's `sig` variables and nothing more**
-  (owner, 2026-12-24: "we don't need to manage the data store
-  primitives. We're just going to lean back on the fact that the little
-  variables that we have are going to be enough"). So markup the server
-  draws is the truth, and a value that must stay current is drawn, not
-  held in a signal.
-- **Live updates may be switched off** if the shop's move shows them
-  too implicit (owner, 2026-12-24: "In a pickle, we can disable the
-  live update feature until we figure it out. It might be too much
-  implicitness for our liking"). Move the live pages last and list
-  every implicit behaviour they show.
-- **Calls that cross are designed out, not ordered by the framework**
-  (owner, 2026-12-24: "it might actually just be an exposure of a bad
-  design where the developer needs to do a better design so that this
-  is impossible"): `docs/guide/where-a-rule-goes.md`, "Two calls from
-  one page that may cross". The older draft
-  `docs/plans/draft_per-client-ordered-execution.md` stays shelved.
-- `server-review-fixes` is merged (#58). Its review's reports are still
-  only in the session that ran them.
-- Step 5: move the example's live pages off Datastar. Step 6: delete
-  Datastar, write the guides. Never edit `site/` for accuracy: it
-  states the owner's target.
+- The pieces are applied in the order written; any number of them (16
+  today, `items_max`, likely too low for the style the owner wants).
+- `page.html(markup)` replaces by its elements' ids; with
+  `{ append | prepend | before | after: selector }` it places new
+  markup; `page.remove(selector)`; `page.sig` sets signals;
+  `page.run(code, values)` runs literal code, values beside it.
+- A selector must match exactly one element. A piece that fails stops
+  the rest. A render that wrote nothing fails its request.
+- Decision, with what the agent chose and the owner may change:
+  `docs/internal/decision-render-writes-to-page.md`.
+- The owner on the syntax: "I don't mind the page syntax we can clean
+  it up more later." Held for that cleanup: `page.html` does two jobs,
+  `page.run` is code in a string, the 16-piece limit, the build's
+  selector check (`docs/plans/todo.md`, "Two places built ahead of
+  need").
+
+### Escaping: out of the alpha (owner, 2026-12-24)
+
+The alpha escapes nothing and its source holds no `esc`. The end state
+the owner wants: escaping the developer never sees or writes, "like
+jsx". The shape proposed for it, the reviewers' findings and the note
+to borrow from other frameworks: `docs/plans/todo.md`, "Escaping in a
+render: after the alpha". The position on injected markup (escape at
+the door, the engine refuses its own markers, nothing else):
+`docs/internal/decision-injected-markup.md`.
+
+### Next
+
+1. **Delete Datastar** from the framework, the scaffold and the guides
+   (step 6). Nothing in the example uses it now.
+2. **Live pages**, when the owner picks them up ("ignore live for
+   now"; they may be switched off): the three problems the shop's move
+   found are in `docs/plans/todo.md`, "Two places built ahead of need".
+3. Then the order under "Left for the MVP". Suggested to the owner and
+   not ruled: let an agent build a small project in isolation before
+   most of the audit's owed refusals, and let what it trips over pick
+   which get built.
+
+Also open: a decision record and guide page for "the server is the
+truth" (private preview first); changes to the docs' story (the owner
+has not answered); one concrete story per essay (`docs/plans/todo.md`).
+Never edit `site/` for accuracy: it states the owner's target.
+
+### Standing rulings from this stretch
+
+- **Client state is the page's `sig` variables and nothing more**: "we
+  don't need to manage the data store primitives." Markup the server
+  draws is the truth.
+- **Calls that cross are designed out by the developer**, not ordered
+  by the framework (`docs/guide/where-a-rule-goes.md`).
+- **One clear, powerful primitive** over many ways to do a thing; order
+  is never given up for flexibility.
+- **Ask what a thing should feel like before asking whether it is
+  sound.** The escaping design went to three reviewers before that
+  question, and the owner threw the result out as too confusing.
 
 ### Questions kept for the owner
 
 - The `"\x3c"` escape hatch in scripts was removed: wanted back?
-- Should `esc` refuse `javascript:` addresses?
 - Asset paths must be whole literals (`/assets/icons/${status}.svg` is
   a build error): keep?
-- Foreign markup can still copy a handler onto the same tag and event
-  the project used; an inert container would close it.
 - Nested live regions: the first to draw keeps its element.
 - The engine is about 124 KB unminified (36 KB gzipped): minify at
   build?
-- ChatGPT's preference for an explicit `html(...)` mark over the import
-  closure (two of three advisers chose the closure).
+- #66 changed one rule: an image's or frame's `load` or `error` raised
+  while an answer is applied is kept and run after, not dropped.
+  Treated as accepted.
 
 ### Working rules this stretch added
 
@@ -138,15 +138,18 @@ sections ("patch or primitive", "The advisers' seventh round") first.
   `git stash` (shared across worktrees); ports above 20000; no
   `rm -rf` (the session's permissions refuse it; give the owner the
   command).
-- A usage limit stops agents mid-task: resume each with a message, do
-  not start a new one. Weekly Fable use was 76% on 2026-12-24 with the
-  reset on Wednesday 2026-12-30 13:00: implementation on Opus, Fable
-  for design and reviews.
-- The owner's demo of the client runs on port 3400 from
-  `/mnt/ssd/replaceable/tiger_web-try-project` (see its `TRY.md`):
-  leave it running.
-- Worktrees `tiger_web-audit-5` to `-10` under `/mnt/ssd/replaceable`
-  are merged and can be deleted by the owner.
+- A usage limit or an interrupt stops agents mid-task: resume each with
+  a message, do not start a new one. Weekly Fable use was near its
+  limit on 2026-12-24, reset Wednesday 2026-12-30 13:00:
+  implementation on Opus, Fable for design and review.
+- A change to `packages/client` or the SDK changes the example's
+  generated files: run `npm run build` in `examples/ecommerce-ts` and
+  commit them. The gates now refuse a stale copy.
+- Worktrees `tiger_web-audit-5` to `-17`, `-13a`, `-13s`,
+  `-audit-12-item*`, `tiger_web-bench-*` and `tiger_web-try*` under
+  `/mnt/ssd/replaceable` are merged or spent and can be deleted by the
+  owner. `tiger_web-audit-2` is the repository the worktrees hang
+  from; `tiger_web-site-clone` is a clone of `main` for documents.
 
 ## Left for the MVP
 
@@ -165,7 +168,7 @@ machine." The order the owner set, with where each is written down:
    | 3 Prefetch | a required limit on lists; a second row failing `db.query`; SQL as a literal; `msg` to `ctx` |
    | 4 Handle | SQL as a literal; a write's row expectation; write ownership |
    | 5 Statuses | the four rulings (literal returns, a missing return and an unknown status as errors, render checked both ways) |
-   | 6 Render | escaping is not enforced; waits for the render's rewrite (owner, 2026-12-22) |
+   | 6 Render | the render is rewritten (`page`); escaping is deferred past the alpha (owner, 2026-12-24) |
    | 7 Sessions | cross-site writes refused, a GET that writes refused, the cookie `Secure` |
    | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
    | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |

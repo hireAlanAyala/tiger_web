@@ -287,7 +287,7 @@ a single catch-all for all non-ok statuses:
 ```ts
 // [render] .create_product
 function renderCreateProduct(status, ctx) {
-  if (status !== "ok") return `<div class="error">${esc(status)}</div>`;
+  if (status !== "ok") return `<div class="error">${status}</div>`;
   return `<div class="product">Created</div>`;
 }
 ```
