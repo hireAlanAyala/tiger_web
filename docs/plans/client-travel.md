@@ -19,7 +19,7 @@ the experiment showed.
 ## The shape, in one paragraph
 
 A render writes its answer on `page`: `page.html`, `page.run` and
-`page.set`, one piece per call, in order
+`page.sig`, one piece per call, in order
 (`docs/internal/decision-render-writes-to-page.md`).
 The build has already rewritten the markup in the project's literals.
 The SDK encodes the list as items in the handle answer. The server

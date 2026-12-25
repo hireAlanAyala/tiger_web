@@ -886,7 +886,7 @@ fn section_write(
 /// What a developer can do about `items_undeliverable`: what happened,
 /// why nothing was saved, and the two ways on. Words alone, so that the
 /// section's bound (`section_words_max`) holds it.
-const items_undeliverable_help = "<p>Its render wrote <code>page.set</code>, " ++
+const items_undeliverable_help = "<p>Its render wrote <code>page.sig</code>, " ++
     "<code>page.run</code>, a placement or <code>page.remove</code>. Only the " ++
     "page&#39;s script, the engine, applies one, " ++
     "when its call (<code>action.&lt;name&gt;(...)</code>) sent the request; this " ++

@@ -2,7 +2,7 @@
 //
 // Handlers import types and utilities from "tigerweb-node":
 //   import type { RouteRequest, HandleContext, WriteDb } from "tigerweb-node";
-//   import { esc, price } from "tigerweb-node";
+//   import { price, value } from "tigerweb-node";
 //   import { action, worker } from "tigerweb-node";
 
 export type {
@@ -27,7 +27,6 @@ export type {
 
 export {
   assert,
-  esc,
   unreachable,
   price,
   shortId,

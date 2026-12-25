@@ -351,7 +351,7 @@ const handlers: Record<string, any> = {
   render_order: {
     handle: () => "ok",
     render: (_ctx: any, p: any) => {
-      p.set({ a: 1 });
+      p.sig({ a: 1 });
       p.html("<p id=b>b</p>");
       p.run("c()");
       p.html("<p id=d>d</p>");
@@ -1053,7 +1053,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   }
   const listed = failure(await handle("render_list"));
   check("a list is said in the page's words", listed.includes(
-    "html(...), signals(...) and js(...) in a list are page.html(...), page.set(...) and " +
+    "html(...), signals(...) and js(...) in a list are page.html(...), page.sig(...) and " +
     "page.run(...)"), listed);
   const nothing = failure(await handle("render_nothing"));
   check("a render that writes nothing fails the request", nothing.includes(

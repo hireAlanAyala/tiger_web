@@ -198,7 +198,7 @@ const unparsed_source =
 const tally_source =
     \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
-    \\import { esc, value } from "tigerweb-node";
+    \\import { value } from "tigerweb-node";
     \\
     \\const hex32 = /^[0-9a-f]{32}$/;
     \\
@@ -264,10 +264,10 @@ const tally_source =
     \\// [render] .add_tally
     \\export function add_render(ctx: RenderContext, page: Page): void {
     \\  const total = Number(ctx.prefetched.tally.total);
-    \\  page.html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`);
-    \\  page.html(`<li>${esc(ctx.data.name)}</li>`, { append: "#log" });
+    \\  page.html(`<p id="last">Added ${ctx.data.name}.</p>`);
+    \\  page.html(`<li>${ctx.data.name}</li>`, { append: "#log" });
     \\  if (total === 0) page.remove("#hint");
-    \\  page.set({ total: total + 1 });
+    \\  page.sig({ total: total + 1 });
     \\}
     \\
 ;

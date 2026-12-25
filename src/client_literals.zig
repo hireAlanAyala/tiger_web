@@ -17,11 +17,11 @@
 //! the node): a reading that guessed its way past the error is how a
 //! page went unseen. What the build needs of the code around a literal
 //! is read off the same tree, never off the bytes beside it: the call
-//! it is an argument of (`page.run`, `page.set`, a call that runs SQL, a tag
+//! it is an argument of (`page.run`, `page.sig`, a call that runs SQL, a tag
 //! function), the comparison or `case` it stands in (`lone`), the
 //! import it names (`specifier`), what a hole's expression is
 //! (`Hole.choice`, `Hole.value`), the keys of the object given to
-//! `page.run` and `page.set` (`Call.object`), and what each `return`
+//! `page.run` and `page.sig` (`Call.object`), and what each `return`
 //! of a function gives (`Return`).
 //!
 //! Per literal: its value, with each `${...}` a placeholder the markup
@@ -160,7 +160,7 @@ pub const Failure = struct {
     offset: u32,
 };
 
-/// A call of `page.run(...)` or `page.set(...)`, the methods of a
+/// A call of `page.run(...)` or `page.sig(...)`, the methods of a
 /// render's page whose arguments the build reads: the code of `run` and
 /// the names of the values beside it, the names of the signals a render
 /// sets. A call on a name other than `page` is not one: a render's page
@@ -174,11 +174,11 @@ pub const Call = struct {
     /// `Literals.items`.
     literal: ?u32,
     /// The object the call is given: the second argument of `run`, the
-    /// first of `set`.
+    /// first of `sig`.
     object: Object,
 };
 
-pub const CallName = enum { run, set };
+pub const CallName = enum { run, sig };
 
 /// The name a render's page is written on (`Call`).
 pub const page_name = "page";
@@ -528,7 +528,7 @@ const Reader = struct {
     }
 
     /// The call whose first argument the node is, when it is one of
-    /// `page.run` or `page.set`: the last call recorded, since a call is
+    /// `page.run` or `page.sig`: the last call recorded, since a call is
     /// entered before its arguments and nothing is between them.
     fn call_of(reader: *const Reader, node: ts.Node) ?u32 {
         if (reader.calls.items.len == 0) return null;
@@ -690,7 +690,7 @@ const Reader = struct {
         reader.templates_open -= 1;
     }
 
-    /// A call: one of `page.run` or `page.set` is recorded with the
+    /// A call: one of `page.run` or `page.sig` is recorded with the
     /// object it is given; one that runs SQL opens its frame; one of
     /// `value` marks the hole it is in.
     fn call(reader: *Reader, node: ts.Node, depth: u32) Error!void {
@@ -736,8 +736,8 @@ const Reader = struct {
         }
         const call_name: CallName = if (text_is(property, content, "property_identifier", "run"))
             .run
-        else if (text_is(property, content, "property_identifier", "set"))
-            .set
+        else if (text_is(property, content, "property_identifier", "sig"))
+            .sig
         else
             return;
         try reader.calls.append(reader.arena, .{
@@ -817,7 +817,7 @@ const Reader = struct {
                 if (argument(arguments, 2) != null) return .other;
                 break :given argument(arguments, 1) orelse return .none;
             },
-            .set => argument(arguments, 0) orelse return .other,
+            .sig => argument(arguments, 0) orelse return .other,
         };
         if (!std.mem.eql(u8, given.kind(), "object")) return .other;
         var keys: std.ArrayListUnmanaged(Key) = .{};
@@ -1289,13 +1289,13 @@ test "client_literals: what a hole's expression is" {
     }
 }
 
-test "client_literals: the object page.run and page.set are given" {
+test "client_literals: the object page.run and page.sig are given" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
     const content = "page.run('a()'); page.run('b()', { c, d: 1, /* e */ 'f': g(`,`), });" ++
         " page.run('h()', i); page.run('j()', { ...k }); page.run('l()', {}, m);" ++
-        " page.set({ n: /}/, o }); page.set(p); page.run(q); x.run('r'); js('r2()');" ++
+        " page.sig({ n: /}/, o }); page.sig(p); page.run(q); x.run('r'); js('r2()');" ++
         " page.run('s()', { t() {} }); page.run('u()', { [v]: 1 }); page.html('w');";
     const literals = try read_test(arena.allocator(), content);
     try testing.expect(literals.failure == null);
@@ -1313,7 +1313,7 @@ test "client_literals: the object page.run and page.set are given" {
     try testing.expect(calls[3].object == .other);
     try testing.expect(calls[4].object == .other);
     try testing.expect(calls[0].name == .run);
-    try testing.expect(calls[5].name == .set);
+    try testing.expect(calls[5].name == .sig);
     try testing.expectEqual(@as(usize, 2), calls[5].object.keys.len);
     try testing.expectEqualStrings("o", calls[5].object.keys[1].name);
     try testing.expect(calls[6].object == .other);

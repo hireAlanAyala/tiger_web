@@ -1666,7 +1666,7 @@ const texts_sdk = .{
             "and the browser applies them in the order written; the SDK has no export " ++
             "`html`, `js` or `signals` now, and a render returns nothing",
         "remove the import, and write `page.html(markup)` for `html(markup)`, " ++
-            "`page.set({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for " ++
+            "`page.sig({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for " ++
             "`js(code, { ... })`, in the order the list had them",
     ),
 };

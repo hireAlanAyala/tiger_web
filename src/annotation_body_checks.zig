@@ -1875,10 +1875,10 @@ fn second_parameter(header: []const u8, line_comment: []const u8) SecondParamete
 //
 // A sidecar's render writes its answer on its second parameter, named
 // `page` (packages/ts/src/items.ts): `page.html(markup)`,
-// `page.set(values)`, `page.run(code, values)`. The name is what the
+// `page.sig(values)`, `page.run(code, values)`. The name is what the
 // build reads the calls by (`client_literals.zig`, `Call`): the code of
 // `page.run` is compiled into the client file, and a read's render's
-// `page.set` held to `client_signal_sent_by_read`. A page under another
+// `page.sig` held to `client_signal_sent_by_read`. A page under another
 // name would send code the build never compiled, which the browser
 // refuses at its turn. The SDK no longer exports `html`, `js` and
 // `signals`, the list a render returned before (`render_list_renamed`).

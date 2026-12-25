@@ -48,7 +48,7 @@ All of 2026-12-22 unless dated.
   and a server method for sending the js separately". And "the server
   can also use any js to the client to be ran immediately".
 - The server changes a signal only by `signals({...})` ("Yes this
-  seems fine"), below; since 2026-12-24 written `page.set({...})`.
+  seems fine"), below; since 2026-12-24 written `page.sig({...})`.
 - The engine does no navigation. Whether a read changes the address
   bar and what the back button does: "Maybe this is business logic?"
   Whether the query string is part of a page's identity: "same".
@@ -124,8 +124,8 @@ export function render(ctx: RenderContext): string {
 // [render] .save_note
 export function render(ctx: RenderContext, page: Page) {
   switch (ctx.status) {
-    case "ok": page.set({ message: "Saved" }); return;
-    case "too_long": page.set({ message: "Too long" }); return;
+    case "ok": page.sig({ message: "Saved" }); return;
+    case "too_long": page.sig({ message: "Too long" }); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }
@@ -207,12 +207,13 @@ browser applies the list in the order written
   owner's to change);
 - `page.run(code, values)`: JavaScript the browser runs when its turn
   in the answer comes;
-- `page.set({ name: value, ... })`: new values for signals.
+- `page.sig({ name: value, ... })`: new values for signals.
 
 The list is made fresh for each CALL and sealed when the render
 returns: a later call throws. A render that writes nothing, or returns
-a value, fails its request. The names `html`, `run` and `set` are
-chosen, the owner's to change. Because each method's argument is the
+a value, fails its request. The names `html`, `run` and `sig` are
+chosen, the owner's to change (`sig` was `set` until the owner
+preferred it, 2026-12-24). Because each method's argument is the
 text to read, the build need not take every string of a handler file
 for a page. (Before 2026-12-24 a render returned a string or a list of
 `html(...)`, `js(...)` and `signals(...)`.)
@@ -230,7 +231,7 @@ export function render(ctx: RenderContext, page: Page) {
       page.html(`<ul id="messages">${rows}</ul>`);
       page.run("document.getElementById(id).scrollIntoView()",
         { id: `message-${ctx.id}` });
-      page.set({ draft: "" });
+      page.sig({ draft: "" });
       return;
     }
   }
@@ -248,12 +249,12 @@ in `values`, whose keys are bare names in the code.
 - `sig x = ...` sets the value once: when the signal first appears,
   again after it went and came back, or in a new document.
 - After that, a page that arrives never changes it. The server changes
-  it only by `page.set({ x: ... })` in a render.
+  it only by `page.sig({ x: ... })` in a render.
 - The browser assigns it whenever it likes, with no trip to the
   server: that is what it is for.
 - A read's render may not send a signal that the browser's code
   assigns (refused by the build): a live page's re-render would undo
-  what the person did. A write's render may (`page.set({ body: "" })`
+  what the person did. A write's render may (`page.sig({ body: "" })`
   from the status that saved).
 
 What this gives up: a value that both the person and the server move
@@ -307,7 +308,7 @@ from its `sig`.
 
 - The page carries everything at once, and its markup is rendered on
   the server: the document is the render's `page.html(document)`, the
-  page the browser loads and shows. Its `page.set` and `page.run`
+  page the browser loads and shows. Its `page.sig` and `page.run`
   pieces are inert data in the document's answer script, which the
   engine applies once it has read the page, in their written order,
   after all the markup (all of a document's markup is in place before
@@ -355,7 +356,7 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
 2. **What a stream draws, a call does not touch.** A call's markup
    for an element a stream drew, one inside it or one around it, is
    not applied. On
-   a live page a write's render says what happened with `page.set`,
+   a live page a write's render says what happened with `page.sig`,
    `page.run` and elements outside the live part. Chosen, the owner's to
    change.
 3. **Of two calls of one read operation, an answer to the earlier is
@@ -373,7 +374,7 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
    skipped**, by `sum`: the first event after a navigation repeats
    nothing, and `page.run`'s code does not run again at each reconnect.
 7. **Signals.** A signal not yet live is made with its `sig` value. A
-   live one is changed only by `page.set(...)`. A signal no script on
+   live one is changed only by `page.sig(...)`. A signal no script on
    the page declares any more ends.
 8. **One uninterrupted step.** Reading the answer, the swap, the
    signals, filling the new markup's `{{ }}` and the redraw are one
@@ -662,7 +663,7 @@ of its own, after the engine.
 - After `await` goes only what is true of any answer; what follows
   from an outcome is the render's to send.
 - Text typed while a save is in flight is the developer's. An explicit
-  `page.set({ body: "" })` means that and nothing less. Either empty
+  `page.sig({ body: "" })` means that and nothing less. Either empty
   the box in the handler as the call is made
   (`operation.send_message(id, { body }); body = ''`: the call took its
   data) or wait for the server's confirmation, knowing what each loses.
@@ -678,7 +679,7 @@ of its own, after the engine.
 - A value both the person and the server move is written by hand.
 - A signal keeps its value across every page that arrives: a dialog
   stays open unless a handler closes it or a write's render sends
-  `page.set(...)`.
+  `page.sig(...)`.
 - The address follows a read only by the developer's
   `history.pushState`.
 - No list in the browser: a repeating group is the server's rows;
@@ -746,7 +747,7 @@ owner's to change:
   a render. No primitive.
 - **A render's methods** were `html`, `js` and `signals`, returned in
   a list; since 2026-12-24 (the owner's ruling, above) they are
-  `page.html`, `page.run` and `page.set`, names chosen, the owner's to
+  `page.html`, `page.run` and `page.sig`, names chosen, the owner's to
   change.
 - **The signals script** is `<script type="kissly">`.
 - **The encoder for a script** is `value`: `sig body =

@@ -75,8 +75,13 @@ let visitorAttribute = visitors[0].attribute
 // encoded.
 const first = '</script><script>alert(1)</script><!--<script> "]\'\\ \u2028 --></SCRIPT x>'
 
-// The SDK's `esc` (packages/ts/src/types.ts): the visitor's value holds
-// none of the five characters it encodes, and stays as it is.
+// A markup encoder for the holes the fuzzer writes (`${esc(v)}`): the
+// five characters of the framework's `html.escaped`. The SDK has none in
+// the alpha (docs/plans/todo.md, "Escaping in a render: after the
+// alpha"); this test checks the build's half of the rule for when it
+// does: where the build accepts an escaped hole, the value stays text.
+// The visitor's value holds none of the five characters, and stays as
+// it is.
 function esc(text) {
   return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;')

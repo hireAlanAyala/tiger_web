@@ -162,9 +162,11 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # queue: three full runs at once. The gates: ci -- smoke (fmt,
 # check of both projects, tidy with docs-check, scripts --help), ci -- scan (canonical
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
-# unit-test, bench, test, test-sidecar, fuzz -- smoke, test-adapter,
-# test-integration, test-project, test-client. What CI runs beyond them (npm
-# ci, the example's own build, the seeded fuzz run): the top of
+# example (the TypeScript example's production build and the freshness of
+# its tigerweb/, as CI's clients job; needs `npm ci` in examples/ecommerce-ts
+# and says so), unit-test, bench, test, test-sidecar, fuzz -- smoke,
+# test-adapter, test-integration, test-project, test-client. What CI runs
+# beyond them (npm ci, the native addon, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --keep-going
@@ -442,7 +444,7 @@ TigerBeetle's shape: `docs/internal/decision-runtime-topology.md`.
 | `packages/ts/src/ambient.ts` | What a phase is not given: wrappers (`Proxy`) over the clock, randomness (`Math`, Web Crypto, `node:crypto`), `fetch` and the timers, installed before the handler modules load (`ambientInstall`), that throw in the build's words while a phase runs (`phaseRun`), from a helper or a reference taken at load too; `docs/internal/decision-handler-determinism.md` |
 | `packages/ts/src/serde.ts` | TS binary row reader and the one parameter and text writer (`writeParams`, `writeText16`) |
 | `packages/ts/src/random.ts` | The handlers' `random` (`id`, `int`, `bytes` by name, `node:crypto` HMAC): the derivation of `handler_random.zig`, one object given each CALL's seed; passes `packages/vectors/random_vectors.json` (`test/random_test.ts`) |
-| `packages/ts/src/items.ts` | What a render writes on: `page` (`pageMake`, `pageSeal`), whose `html(markup)`, `html(markup, { append | prepend | before | after: selector })`, `remove(selector)`, `run(code, values)` and `set(values)` each push one piece onto one ordered list, sealed when the render returns (a later call throws, an empty page fails); each piece checked at its call as the server will check it: markup with no control character but tab, line feed and carriage return; js and signals as one line of JSON, `<`, U+2028, U+2029 and DEL escaped, at most `json_depth_max` deep, no lone surrogate; at most `items_max` pieces and `page_max` bytes of markup, the call that passes one throwing; a whole document the only markup of its page, never placed; a selector a string of 1 to `selector_max` bytes with no control character. `test/items_test.ts` |
+| `packages/ts/src/items.ts` | What a render writes on: `page` (`pageMake`, `pageSeal`), whose `html(markup)`, `html(markup, { append | prepend | before | after: selector })`, `remove(selector)`, `run(code, values)` and `sig(values)` each push one piece onto one ordered list, sealed when the render returns (a later call throws, an empty page fails); each piece checked at its call as the server will check it: markup with no control character but tab, line feed and carriage return; js and signals as one line of JSON, `<`, U+2028, U+2029 and DEL escaped, at most `json_depth_max` deep, no lone surrogate; at most `items_max` pieces and `page_max` bytes of markup, the call that passes one throwing; a whole document the only markup of its page, never placed; a selector a string of 1 to `selector_max` bytes with no control character. `test/items_test.ts` |
 | `packages/ts/src/answer.ts` | Encodes what the sidecar answers (route result, declarations, handle answer with its items) and reads the context (time, visitor, user, seed, order of dispatch) and rows of a CALL; asserts the limits the calls checked, refuses a page or answer that does not fit. Limits from the generated vectors |
 | `examples/ecommerce-ts/handlers/*.ts` | Developer's annotated handler functions |
 

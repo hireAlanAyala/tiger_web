@@ -1,7 +1,6 @@
 // The pages and answers of the edges the tenth review found (the browser
 // test's sections L to P): markup whose names shadow the DOM's own, forms,
 // answers no SDK would write, and streams that fail.
-import { esc } from '../../../../ts/src/types.ts'
 import { pagePushUnchecked } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
@@ -12,7 +11,7 @@ const script = `<script type=application/json data-k-s=3>[]</script>`
 // shadows the form's own property of that name.
 function clobberForm(names, value) {
   return `<form id="cf" action="/clobber-submitted" data-k-h-submit="30" data-k-a-20=1 class="">` +
-    names.map((name) => `<input type="hidden" name="${esc(name)}" value="x">`).join('') +
+    names.map((name) => `<input type="hidden" name="${name}" value="x">`).join('') +
     `<span id="cf-v">${value}</span><button id="cf-go">go</button></form>`
 }
 
@@ -27,11 +26,11 @@ function livePart(shape, qty) {
 function clobberDocument(ctx, value, title) {
   const { clobber, shape, root } = ctx.prefetched
   return `<!DOCTYPE html>
-<html${root === '' ? '' : ` id="${esc(root)}"`}>
+<html${root === '' ? '' : ` id="${root}"`}>
 <head>${engineElement}<meta charset="utf-8"><title>${title}</title></head>
 <body>
 ${script}
-<div id="named">${clobber.document.map((name) => `<img name="${esc(name)}" alt="">`).join('')}</div>
+<div id="named">${clobber.document.map((name) => `<img name="${name}" alt="">`).join('')}</div>
 ${clobberForm(clobber.form, value)}
 <p id="c-message"><!--k:3--><!--/k--></p>
 ${livePart(shape, clobber.qty)}
@@ -69,20 +68,20 @@ const edgeAnswers = {
     pagePushUnchecked(page, 'signals', 'null')
     pagePushUnchecked(page, 'signals', '[1]')
     pagePushUnchecked(page, 'js', '{"values":{}}')
-    page.set({ message: 'after them' })
+    page.sig({ message: 'after them' })
   },
   'bad-signal': (page) => {
     pagePushUnchecked(page, 'signals', '{"message":{"a":1},"q":"good"}')
   },
   'set-q': (page) => {
-    page.set({ q: 'good' })
+    page.sig({ q: 'good' })
   },
   'gen-id': (page) => {
     page.run('window.__jsIds = (window.__jsIds || []).concat([genId()])', {})
   },
   'click-in-step': (page) => {
     page.run('document.getElementById(id).click()', { id: 'eb' })
-    page.set({ message: 'clicked' })
+    page.sig({ message: 'clicked' })
   },
   'drop-script': (page) => {
     page.html('<div id="box"><p id="extra-text">no script</p></div>')
@@ -98,23 +97,23 @@ const edgeAnswers = {
   // The pieces in the order written: each js piece records the message as
   // the page draws it and whether markup written after it is there yet.
   'order': (page) => {
-    page.set({ message: 'one' })
+    page.sig({ message: 'one' })
     page.run(seenCode)
     page.html(laterMarkup)
     page.run(seenCode)
-    page.set({ message: 'two' })
+    page.sig({ message: 'two' })
     page.run(seenCode)
   },
   'throw-middle': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.run('throw new Error(why)', { why: 'planted' })
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
     page.html('<div id="parent"><p id="child">new</p></div>')
   },
   'not-compiled-middle': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.run('notCompiled()')
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   // Placement and removal (protocol 23), each at its turn among the rest.
   'place-each': (page) => {
@@ -127,29 +126,29 @@ const edgeAnswers = {
     page.run(listCode)
   },
   'place-none': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.html('<li>x</li>', { append: '#nothing' })
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   'place-two': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.html('<b>x</b>', { after: '.twin' })
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   'remove-none': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.remove('#gone')
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   'place-duplicate': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.html('<div><p id="child">a second</p></div>', { append: '#places' })
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   'place-unread': (page) => {
-    page.set({ message: 'before' })
+    page.sig({ message: 'before' })
     page.html('<b>x</b>', { append: 'ul >' })
-    page.set({ message: 'after' })
+    page.sig({ message: 'after' })
   },
   'place-then-target': (page) => {
     page.html('<li id="l9">placed</li>', { append: '#list' })
@@ -160,18 +159,18 @@ const edgeAnswers = {
     page.html('<span id="pl">x</span>', { append: '#live-part' })
     page.remove('#lqty')
     page.html('<p id="pl2">beside</p>', { after: '#named' })
-    page.set({ message: 'went on' })
+    page.sig({ message: 'went on' })
   },
   'rejects': (page) => {
     page.run('return Promise.reject(new Error(why))', { why: 'later' })
-    page.set({ message: 'after the promise' })
+    page.sig({ message: 'after the promise' })
   },
 }
 const listCode = 'window.__lists = (window.__lists || []).concat([[...document.getElementById("places").querySelectorAll("li, p")].map((e) => e.textContent)])'
 const seenCode = 'window.__seen = (window.__seen || []).concat([[document.getElementById("e-message").textContent, document.getElementById("later") !== null]])'
 const laterMarkup = '<div id="parent"><p id="child">old</p><p id="later">later</p></div>'
 export const renderMade = (ctx, page) => {
-  page.set({ message: 'made ' + ctx.prefetched.made })
+  page.sig({ message: 'made ' + ctx.prefetched.made })
 }
 export const renderEdgeAnswer = (ctx, page) => edgeAnswers[ctx.prefetched.which](page)
 
@@ -183,7 +182,7 @@ export const renderClobberDocument = (ctx, page) => {
 }
 export const renderClobberSwap = (ctx, page) => {
   page.html(clobberForm(ctx.prefetched.clobber.form, 'new'))
-  page.set({ message: 'swapped' })
+  page.sig({ message: 'swapped' })
 }
 export const renderClobberLive = (ctx, page) => {
   page.html(livePart(ctx.prefetched.shape, ctx.prefetched.clobber.qty))

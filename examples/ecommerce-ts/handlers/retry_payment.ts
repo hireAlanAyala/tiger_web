@@ -83,5 +83,5 @@ function answer(ctx: RenderContext, page: Page, message: string, markup: string)
     page.html(markup);
     return;
   }
-  page.set({ retryMessage: message });
+  page.sig({ retryMessage: message });
 }

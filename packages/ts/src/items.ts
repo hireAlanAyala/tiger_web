@@ -6,7 +6,7 @@
 // - `page.html(markup)`: markup, put in place by its elements' ids;
 //   valid UTF-8 (a string always is, once encoded) with no control
 //   character but tab, line feed and carriage return.
-// - `page.set(values)`: new values for signals, by name: one line of
+// - `page.sig(values)`: new values for signals, by name: one line of
 //   JSON, an object of names to a boolean, a finite number or a string.
 // - `page.run(code, values)`: code the browser runs, the text fixed in
 //   the source, a server value beside it in `values`: one line of JSON,
@@ -40,7 +40,7 @@
 // one as an escape, which the server refuses as no JSON a browser reads
 // alike.
 //
-// Only the engine's answers carry a set, run, placement or removal
+// Only the engine's answers carry a sig, run, placement or removal
 // piece: to a request the page's script did not send (a navigation of a
 // page without the engine, a Datastar request) an answer with one fails,
 // nothing of it applied (`items_undeliverable`). A navigation's answer
@@ -72,7 +72,7 @@ export interface Page {
   /// The one element `selector` names, taken away.
   remove(selector: string): void;
   /// New values for signals, by name.
-  set(values: Record<string, boolean | number | string>): void;
+  sig(values: Record<string, boolean | number | string>): void;
   /// JavaScript the browser runs when its turn in the answer comes, with
   /// the values beside it: each key of `values` a name the code reads.
   /// The code is text fixed in the source; a server value goes in
@@ -149,10 +149,10 @@ export function pageMake(): Page {
       if (refusal !== null) throw new Error(`page.remove(selector): ${refusal}`);
       push(state, "remove", selector, "page.remove(selector)");
     },
-    set(values: Record<string, boolean | number | string>): void {
+    sig(values: Record<string, boolean | number | string>): void {
       if (!plainObject(values)) {
         throw new Error(
-          `page.set(values): values is ${describe(values)}; it is a plain object of names ` +
+          `page.sig(values): values is ${describe(values)}; it is a plain object of names ` +
           `to a boolean, a finite number or a string`);
       }
       for (const [name, value] of Object.entries(values)) {
@@ -160,11 +160,11 @@ export function pageMake(): Page {
           (typeof value === "number" && Number.isFinite(value));
         if (!valid) {
           throw new Error(
-            `page.set(values): ${JSON.stringify(name)} is ${describe(value)}; a signal is a ` +
+            `page.sig(values): ${JSON.stringify(name)} is ${describe(value)}; a signal is a ` +
             `boolean, a finite number or a string`);
         }
       }
-      push(state, "signals", jsonLine("page.set(values)", values), "page.set(values)");
+      push(state, "signals", jsonLine("page.sig(values)", values), "page.sig(values)");
     },
     run(code: string, values?: Record<string, unknown>): void {
       if (typeof code !== "string") {
@@ -197,7 +197,7 @@ export function pageSeal(page: Page): readonly RenderItem[] {
   if (state.items.length === 0) {
     throw new Error(
       `the render wrote nothing on page; every branch of a render writes its answer: ` +
-      `page.html(markup), page.set(values) or page.run(code, values)`);
+      `page.html(markup), page.sig(values) or page.run(code, values)`);
   }
   return Object.freeze(state.items.slice());
 }

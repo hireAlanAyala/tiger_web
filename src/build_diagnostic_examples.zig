@@ -793,7 +793,7 @@ fn example_sdk_b(kind: Kind) ?Example {
         },
         .render_list_renamed => .{
             .path = ts,
-            .source = "import { esc, signals } from \"tigerweb-node\";\n",
+            .source = "import { value, signals } from \"tigerweb-node\";\n",
             .at = "signals",
             .name = "signals",
         },

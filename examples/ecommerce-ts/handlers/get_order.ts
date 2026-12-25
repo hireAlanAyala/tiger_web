@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc, price, value } from "tigerweb-node";
+import { price, value } from "tigerweb-node";
 
 // An order's page, live: a browser that has it open is sent it again
 // when the order changes. The order is charged after it is placed (the
@@ -53,10 +53,10 @@ export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      page.html(orderPage(ctx.id, `<div id="order-line">Order ${esc(o.id)} &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}` +
-        (o.payment_status ? ` &mdash; payment: ${esc(o.payment_status)}` : ``) +
-        (o.charge_id ? ` (${esc(o.charge_id)})` : ``) +
-        (o.email_status ? ` &mdash; email: ${esc(o.email_status)}` : ``) +
+      page.html(orderPage(ctx.id, `<div id="order-line">Order ${o.id} &mdash; ${o.status} &mdash; ${price(o.total_cents)}` +
+        (o.payment_status ? ` &mdash; payment: ${o.payment_status}` : ``) +
+        (o.charge_id ? ` (${o.charge_id})` : ``) +
+        (o.email_status ? ` &mdash; email: ${o.email_status}` : ``) +
         `</div>` + retry_button(o.payment_status)));
       return;
     }

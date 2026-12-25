@@ -680,9 +680,15 @@ alpha?" Then: "No pages are in prod so there's no risk of taking out
 eac" (`esc`). So the alpha ships with no `esc` in the examples, the
 scaffold or the guides, and with nothing escaped: a value a render
 interpolates reaches the page as written until this is built. The
-guides must say so plainly. To do once the `page.*` render has landed
-(same files): take the `esc` calls out, and say in the guide that
-escaping is not in the alpha.
+guides must say so plainly. **Done, 2026-12-24:** every `esc` call is
+out of the example shop, the scaffold, the client's stand-in pages and
+`docs/guide` (holes are plain `${x}`); `esc` is no longer exported and,
+used by nothing, is deleted with its test; `after-a-write.md`, "What a
+render writes", says the alpha escapes nothing. Left for the work
+below: the Zig build's own tests and fuzzers still write `${esc(v)}`
+holes in the source text they feed the build (the build reads a hole
+as opaque whatever its call), and `pages_test.js` carries its own copy
+of the encoder to check the build's half of the rule.
 
 The goal, in the owner's words (2026-12-24): "I don't want the esc I
 want it to feel like the ideal world" out of sight, out of mind, "But

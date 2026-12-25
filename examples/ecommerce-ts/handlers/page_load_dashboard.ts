@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc, price } from "tigerweb-node";
+import { price } from "tigerweb-node";
 
 // [route] .page_load_dashboard
 // match GET /
@@ -53,7 +53,7 @@ h2 { margin: 20px 0 8px; font-size: 16px; border-bottom: 1px solid #ccc; padding
 <h2>Products</h2>
 ${products.length === 0 ? '<div class="card">No products</div>' :
   products.map(p =>
-    `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)} &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}<div class="meta">${esc(p.id)}</div></div>`
+    `<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)} &mdash; inv: ${p.inventory} &mdash; v${p.version}<div class="meta">${p.id}</div></div>`
   ).join("\n")}
 </section>
 </div>
@@ -62,14 +62,14 @@ ${products.length === 0 ? '<div class="card">No products</div>' :
 <h2>Collections</h2>
 ${collections.length === 0 ? '<div class="card">No collections</div>' :
   collections.map((c: any) =>
-    `<div class="card"><strong>${esc(c.name)}</strong><div class="meta">${esc(c.id)}</div></div>`
+    `<div class="card"><strong>${c.name}</strong><div class="meta">${c.id}</div></div>`
   ).join("\n")}
 </section>
 <section>
 <h2>Orders</h2>
 ${orders.length === 0 ? '<div class="card">No orders</div>' :
   orders.map((o: any) =>
-    `<div class="card">Order <a href="/orders/${esc(o.id)}"><strong>${esc(o.id.slice(0, 8))}...</strong></a> &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)} &mdash; ${esc(String(o.items_len))} items</div>`
+    `<div class="card">Order <a href="/orders/${o.id}"><strong>${o.id.slice(0, 8)}...</strong></a> &mdash; ${o.status} &mdash; ${price(o.total_cents)} &mdash; ${o.items_len} items</div>`
   ).join("\n")}
 </section>
 </div>

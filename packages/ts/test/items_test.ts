@@ -1,4 +1,4 @@
-// What a render writes (items.ts): the pieces `page.html`, `page.set`
+// What a render writes (items.ts): the pieces `page.html`, `page.sig`
 // and `page.run` add to a page's list, in order, the page sealed when the
 // render returns (`pageSeal`), and the pieces as the handle answer
 // encodes them (answer.ts, `handleAnswerEncode`), protocol 19. Each
@@ -46,7 +46,7 @@ function one(write: (page: Page) => void): RenderItem {
 const html = (markup: string) => one((page) => page.html(markup));
 const js = (code: string, values?: Record<string, unknown>) => one((page) => page.run(code, values));
 const signals = (values: Record<string, boolean | number | string>) =>
-  one((page) => page.set(values));
+  one((page) => page.sig(values));
 
 // --- html
 check(html("<p>a</p>").kind === "html" && html("<p>a</p>").text === "<p>a</p>", "html: as given");
@@ -88,12 +88,12 @@ throws(() => signals({ n: NaN }), '"n" is NaN; a signal is a boolean', "signals:
 throws(() => signals({ n: Infinity }), "Infinity", "signals: Infinity");
 throws(() => signals({ n: null } as any), '"n" is null', "signals: null");
 throws(() => signals({ n: {} } as any), '"n" is an object', "signals: an object");
-throws(() => signals([] as any), "page.set(values): values is an array", "signals: an array");
+throws(() => signals([] as any), "page.sig(values): values is an array", "signals: an array");
 
 // --- the page: one list, in the order written, sealed when the render
 // returns
 const ordered = pageMake();
-ordered.set({ a: 1 });
+ordered.sig({ a: 1 });
 ordered.html("<p id=x>x</p>");
 ordered.run("y()");
 ordered.html("<p id=z>z</p>");
@@ -103,7 +103,7 @@ check(list.map((each) => each.kind).join(",") === "signals,html,js,html", "in th
 check(Object.isFrozen(list), "the list is sealed");
 throws(() => ordered.html("<p>"), "page.html(markup): called after the render returned",
   "a call after the seal");
-throws(() => ordered.set({ a: 2 }), "page.set(values): called after the render returned",
+throws(() => ordered.sig({ a: 2 }), "page.sig(values): called after the render returned",
   "set after the seal");
 throws(() => ordered.run("x()"), "page.run(code, values): called after the render returned",
   "run after the seal");
@@ -113,7 +113,7 @@ check(Object.isFrozen(pageMake()), "a page's methods cannot be replaced");
 // The limit on pieces, at the call that passes it.
 const full = pageMake();
 for (let i = 0; i < items_max; i++) full.html("a");
-throws(() => full.set({ a: 1 }), `page.set(values): piece ${items_max + 1} of the page; a ` +
+throws(() => full.sig({ a: 1 }), `page.sig(values): piece ${items_max + 1} of the page; a ` +
   `render writes at most ${items_max} pieces`, "one piece more, at its call");
 // Caught by the render, the page stays refused.
 throws(() => pageSeal(full), `piece ${items_max + 1} of the page`, "refused at the seal");
@@ -134,7 +134,7 @@ check(pageSeal(exact).length === 2, "markup of page_max bytes");
 const documented = pageMake();
 documented.html("<!DOCTYPE html><p>");
 documented.run("x()");
-documented.set({});
+documented.sig({});
 check(pageSeal(documented).length === 3, "a document beside run and set");
 throws(() => { const p = pageMake(); p.html("<p>"); p.html("  <HTML lang=en>"); },
   "a whole document", "a document after markup");
@@ -187,7 +187,7 @@ const placedOrder = (() => {
   const page = pageMake();
   page.html("<b id=\"a\">a</b>");
   page.html("<i>n</i>", { append: "#a" });
-  page.set({ n: 1 });
+  page.sig({ n: 1 });
   page.remove("#old");
   page.html("<hr>", { before: ".x" });
   return pageSeal(page).map((item) => item.kind);

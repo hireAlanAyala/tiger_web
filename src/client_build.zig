@@ -383,7 +383,7 @@ const Project = struct {
             }
             if (!render.read) continue;
             for (file.calls) |call| {
-                if (call.name != .set) continue;
+                if (call.name != .sig) continue;
                 if (call.open < render.body.start or call.open >= render.body.end) continue;
                 const keys = switch (call.object) {
                     .keys => |keys| keys,

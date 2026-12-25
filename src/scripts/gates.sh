@@ -26,13 +26,17 @@
 #   build unit-test, build bench, build test, build test-sidecar,
 #   build fuzz -- smoke, build test-adapter: the rest of CI's test job
 #   build test-integration
+#   example               CI's clients job's example script
+#                         (src/scripts/ci.zig): the CLI built, the
+#                         TypeScript example's production build
+#                         (`npm run build`), and the freshness of its
+#                         committed tigerweb/ (example_gate, below)
 #   build test-project    CI's clients job
 #   build test-client     the end of CI's clients job: the browser
 #                         engine's model and its tests in a headless
 #                         Chromium (fails where no browser is found)
-# What CI runs and the gates do not: the clients job's example script
-# (src/scripts/ci.zig: npm ci, the example's build and the
-# freshness of its tigerweb/, the native addon for every platform, a
+# What CI runs and the gates do not: the rest of the clients job's
+# example script (its npm ci, the native addon for every platform, a
 # new project scaffolded with npm ci), the test job's npm ci at the
 # root (the gates use the root's node_modules as installed; the
 # adapter tests refuse to fetch a tsx), the fuzz job's seeded run,
@@ -96,6 +100,7 @@ else
     gates=(
         "build ci -- smoke"
         "build ci -- scan"
+        "example"
         "build unit-test"
         "build bench"
         "build test"
@@ -219,15 +224,81 @@ gates_slot_take() {
 }
 [ $mode = docs ] || gates_slot_take
 
+# The TypeScript example built as CI's clients job builds it
+# (src/scripts/ci.zig, "integration"), and its committed tigerweb/
+# compared with what the build wrote. A change to packages/client or to
+# the SDK changes the example's generated files; the gates did not
+# build the example, so such a commit passed here and failed in CI with
+# "ecommerce-ts: generated files are stale" (PRs #66 and #73). A gate
+# of its own, not a `./zig/zig` command: it runs npm and the CLI.
+#
+# The example's node_modules is the developer's to install (npm ci
+# fetches from the network, and the gates fetch nothing): missing, or
+# not what its lockfile pins, the gate fails and says what to run. The
+# build is CI's: the CLI as the tree builds it (it carries the SDK it
+# writes into the example's node_modules), the repository's compiler,
+# and a cache under .zig-cache/, as ci.zig gives them. It runs under the
+# gates' index, so `git status` shows what the build changed in the tree
+# as the gates took it; what it wrote is left in place, to be read and
+# added.
+example=examples/ecommerce-ts
+example_gate() {
+    local root installed changed
+    root=$(pwd)
+    installed=$example/node_modules/.package-lock.json
+    if [ ! -f "$installed" ] || ! node -e '
+        const [lock, installed] = process.argv.slice(1).map((path) => require(path));
+        const wrong = Object.entries(lock.packages).filter(([name, entry]) =>
+            name !== "" && !entry.optional &&
+            installed.packages[name]?.version !== entry.version);
+        for (const [name, entry] of wrong) {
+            console.log(`${name}: the lockfile pins ${entry.version}, installed is ` +
+                `${installed.packages[name]?.version ?? "none"}`);
+        }
+        process.exit(wrong.length === 0 ? 0 : 1);
+    ' "$root/$example/package-lock.json" "$root/$installed"; then
+        echo "$example: its node_modules is missing or is not what its package-lock.json pins."
+        echo "Install it as CI does, then run the gates again:"
+        echo ""
+        echo "    cd $example && npm ci"
+        return 1
+    fi
+    ./zig/zig build cli || return 1
+    # The example's build script calls ../../tiger-web (ci.zig links it).
+    [ -e tiger-web ] || ln -s zig-out/dist/tiger-web tiger-web || return 1
+    mkdir -p .zig-cache/tmp/tigerweb-cache
+    (
+        cd "$example" &&
+            TIGERWEB_ZIG=$root/zig/zig TIGERWEB_CACHE=$root/.zig-cache/tmp/tigerweb-cache \
+                npm run build
+    ) || return 1
+    test -x "$example/tigerweb/bin/tiger-web" || return 1
+    changed=$(git status --porcelain -- "$example/tigerweb")
+    if [ -n "$changed" ]; then
+        echo "$example: generated files are stale. The build rewrote them:"
+        echo "$changed"
+        git diff -- "$example/tigerweb"
+        echo "CI fails on this. The files the build wrote are in the tree: read them, add"
+        echo "them to the commit, and run the gates again."
+        return 1
+    fi
+}
+
 failed=0
 for gate in "${gates[@]}"; do
     name=$(echo "$gate" | tr ' /=-' '____')
     log="$state/logs/$name.log"
     start=$(date +%s)
-    # shellcheck disable=SC2086
-    GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1 8>&- 9>&-
+    if [ "$gate" = example ]; then
+        GIT_INDEX_FILE=$gates_index example_gate >"$log" 2>&1 8>&- 9>&-
+    else
+        # shellcheck disable=SC2086
+        GIT_INDEX_FILE=$gates_index ./zig/zig $gate >"$log" 2>&1 8>&- 9>&-
+    fi
     rc=$?
     echo "$gate: rc=$rc ($(($(date +%s) - start)) s)"
+    # The example's refusals say what to do: shown here, not only kept.
+    if [ $rc -ne 0 ] && [ "$gate" = example ]; then tail -n 30 "$log" | sed 's/^/  /'; fi
     if [ $rc -ne 0 ]; then
         failed=1
         kept="$state/failures/$(date +%Y%m%d-%H%M%S)-$name.log"

@@ -1,5 +1,4 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { esc } from "tigerweb-node";
 
 // [route] .get_collection
 // match GET /collections/:id
@@ -23,7 +22,7 @@ export function handle(ctx: HandleContext): string {
 // [render] .get_collection
 export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": page.html(`<div>Collection: ${esc(ctx.prefetched.collection.name)}</div>`); return;
+    case "ok": page.html(`<div>Collection: ${ctx.prefetched.collection.name}</div>`); return;
     case "not_found": page.html('<div class="error">Collection not found</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);

@@ -187,19 +187,23 @@ pieces in the order you wrote them:
 // [render] .complete_order
 export function render(ctx, page) {
   page.html(`<div id="order-status">Completed</div>`);
-  page.set({ draft: "", count: 0 });
+  page.sig({ draft: "", count: 0 });
   page.run("document.getElementById(id).scrollIntoView()", { id: "order-status" });
 }
 ```
 
 - `page.html(markup)` is markup, put in place by its elements' ids.
-- `page.set(values)` sets signals by name, each to a boolean, a finite
+  **The alpha escapes nothing.** A value you put in markup with `${x}`
+  reaches the page exactly as written, so a `<` in a visitor's text is
+  the start of a tag to the browser. Escaping by default is planned;
+  when it comes, your `${x}` stays as it is.
+- `page.sig(values)` sets signals by name, each to a boolean, a finite
   number or a string.
 - `page.run(code, values)` is code the browser runs when its turn
   comes. Keep `code` fixed text in your source; anything from the
   server goes in `values`, and the code reads it by name.
 
-The order is kept: a `page.run` written after a `page.set` sees the
+The order is kept: a `page.run` written after a `page.sig` sees the
 page those values draw, and markup written after a `page.run` is not
 there yet when its code runs. A piece that fails in the browser (its
 code throws, say) stops the answer there: the pieces after it are not
@@ -215,9 +219,9 @@ as `document.querySelector` takes:
 ```ts
 // [render] .post_message
 export function render(ctx, page) {
-  page.html(`<li id="message-${ctx.id}">${esc(ctx.data.text)}</li>`, { append: "#messages" });
+  page.html(`<li id="message-${ctx.id}">${ctx.data.text}</li>`, { append: "#messages" });
   page.remove("#messages-empty");
-  page.set({ draft: "" });
+  page.sig({ draft: "" });
 }
 ```
 
@@ -253,11 +257,11 @@ a render that writes nothing, one that returns a value (the build
 refuses the ones it can see), and a call on `page` after the render
 has returned.
 
-**Only the page's script delivers set, run, placements and
-removals.** A `page.set`, a `page.run`, a placement or a removal
+**Only the page's script delivers sig, run, placements and
+removals.** A `page.sig`, a `page.run`, a placement or a removal
 reaches the browser only when the page's script (the
 engine) sent the request: a call of `action.<name>(...)`, or the first
-load of a page that has the script, where set and run are applied
+load of a page that has the script, where sig and run are applied
 once the page is read, after all of its markup (a placement or a
 removal never is, above). A request that came without it
 (a form or a link while the page's script is off, another program such
