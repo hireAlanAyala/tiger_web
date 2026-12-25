@@ -238,9 +238,8 @@ gates_slot_take() {
 # build is CI's: the CLI as the tree builds it (it carries the SDK it
 # writes into the example's node_modules), the repository's compiler,
 # and a cache under .zig-cache/, as ci.zig gives them. It runs under the
-# gates' index, so `git status` shows what the build changed in the tree
-# as the gates took it; what it wrote is left in place, to be read and
-# added.
+# gates' index, so what the build changed is told against the tree as the
+# gates took it; what it wrote is left in place, to be read and added.
 example=examples/ecommerce-ts
 example_gate() {
     local root installed changed
@@ -273,7 +272,16 @@ example_gate() {
                 npm run build
     ) || return 1
     test -x "$example/tigerweb/bin/tiger-web" || return 1
-    changed=$(git status --porcelain -- "$example/tigerweb")
+    # What the build wrote against the gates' index, both ways a file
+    # can differ from it: changed or deleted, and new. Not `git status`:
+    # it also lists what differs between the index and HEAD, and the
+    # index holds the whole working tree, so it called every intended
+    # change to these files stale. A git command that fails is a failed
+    # gate, not "nothing changed".
+    local rewritten added
+    rewritten=$(git diff --name-only -- "$example/tigerweb") || return 1
+    added=$(git ls-files --others --exclude-standard -- "$example/tigerweb") || return 1
+    changed=$rewritten${rewritten:+${added:+$'\n'}}$added
     if [ -n "$changed" ]; then
         echo "$example: generated files are stale. The build rewrote them:"
         echo "$changed"
