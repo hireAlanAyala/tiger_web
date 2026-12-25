@@ -472,16 +472,14 @@ fn regex_skip(content: []const u8, pos: usize, end: usize) usize {
     return end;
 }
 
-/// `db.execute`, `ctx.write` or `worker.<name>` for the word `db`,
-/// `ctx` or `worker` at `start`, when a call follows: what records a
-/// write (the SDK's two ways, `dispatch.ts`) or a dispatch.
+/// `db.execute` or `worker.<name>` for the word `db` or `worker` at
+/// `start`, when a call follows: what records a write (`dispatch.ts`)
+/// or a dispatch.
 fn write_call(content: []const u8, start: usize, word_end: usize, end: usize) ?Span {
     assert(start < word_end);
     const text = content[start..word_end];
     const method: ?[]const u8 = if (std.mem.eql(u8, text, "db"))
         "execute"
-    else if (std.mem.eql(u8, text, "ctx"))
-        "write"
     else if (std.mem.eql(u8, text, body_checks.primitive_worker))
         null
     else
@@ -1006,10 +1004,9 @@ pub fn return_missing_check(
 // a REPLACE for what it deletes (`write_replace`), not here.
 // =====================================================================
 
-/// Each `db.execute` or `ctx.write` whose SQL can miss and that does not
-/// say its rows, refused at the call, naming the statement's form; and
-/// each `.expectRows` whose count is not written out, refused at the
-/// count.
+/// Each `db.execute` whose SQL can miss and that does not say its rows,
+/// refused at the call, naming the statement's form; and each
+/// `.expectRows` whose count is not written out, refused at the count.
 pub fn write_rows_check(
     diagnostics: *Diagnostics,
     handle: Annotation,
@@ -1037,8 +1034,8 @@ pub fn write_rows_check(
 }
 
 /// A write call as the check reads it: its SQL, when one literal is its
-/// first argument (inside `[` for `ctx.write`), and the count of
-/// `.expectRows(...)` after its closing parenthesis.
+/// first argument, and the count of `.expectRows(...)` after its
+/// closing parenthesis.
 const WriteCall = struct { sql: []const u8, rows: ?Span };
 
 fn write_call_read(
@@ -1051,16 +1048,11 @@ fn write_call_read(
     assert(call.end <= end);
     const text = call.text(content);
     // A dispatch (`worker.<name>`) writes no SQL.
-    const ctx_write = std.mem.eql(u8, text, "ctx.write");
-    if (!ctx_write and !std.mem.eql(u8, text, "db.execute")) return null;
+    if (!std.mem.eql(u8, text, "db.execute")) return null;
     var pos = sql.space_skip(content, call.end, end, line_comment);
     if (pos == end or content[pos] != '(') return null;
     const open = pos;
     pos = sql.space_skip(content, pos + 1, end, line_comment);
-    if (ctx_write) {
-        if (pos == end or content[pos] != '[') return null;
-        pos = sql.space_skip(content, pos + 1, end, line_comment);
-    }
     // SQL that is not one literal is refused as that (`sql_not_literal`).
     const literal = sql.literal_read(content, pos, end, buffer) catch return null;
     const close = skip_balanced(content[0..end], open, '(', ')') orelse return null;

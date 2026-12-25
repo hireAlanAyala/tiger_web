@@ -139,7 +139,6 @@ test "get_writes: a GET's handle refused where it writes, its match beside" {
             .line = 6,
             .column = 3,
         },
-        .{ .body = "  ctx.write([\"X\"]);\n  return \"ok\";\n", .line = 6, .column = 3 },
         .{ .body = "  worker.charge(ctx.id, {});\n  return \"ok\";\n", .line = 6, .column = 3 },
         // Any change of the session, also in one branch.
         .{
