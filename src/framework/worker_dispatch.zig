@@ -78,32 +78,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         // IoUring dependency. Same extern struct sizes.
         // =============================================================
 
-        /// NOTE: No slot_state field — unlike shm_bus.zig's SlotHeader which
-        /// has an explicit SlotState enum. Worker dispatch uses Entry.State for
-        /// lifecycle tracking (free, in_flight, completed, stopping), not a
-        /// shared-memory field. Different SHM region, different protocol. The shared leading
-        /// 24 bytes are pair-asserted against shm_layout — drift there would
-        /// silently break the TS sidecar reader.
-        pub const SlotHeader = extern struct {
-            server_seq: u32 = 0,
-            sidecar_seq: u32 = 0,
-            request_len: u32 = 0,
-            response_len: u32 = 0,
-            request_crc: u32 = 0,
-            response_crc: u32 = 0,
-            /// Where the request region keeps its state byte.
-            _reserved: [8]u8 = [_]u8{0} ** 8,
-            /// The sidecar process the CALL in this slot is for: the id
-            /// it gave in READY. 0: there is no CALL to run here.
-            /// Written by the server only, with the CALL and before
-            /// `server_seq`; taken away when the worker's run is over.
-            owner: u64 = 0,
-            _pad: [24]u8 = [_]u8{0} ** 24,
-
-            comptime {
-                shm_layout.assert_slot_header_layout(SlotHeader);
-            }
-        };
+        /// The worker region's slot header, declared in `shm_layout.zig`
+        /// (`SequenceSlotHeader`), where packages/vectors/shm_layout.json
+        /// is generated from it. No slot_state byte: worker dispatch
+        /// tracks a run's lifecycle in `Entry.State`, not in shared memory.
+        pub const SlotHeader = shm_layout.SequenceSlotHeader;
 
         const slot_data_size = constants.frame_max;
         /// The largest CALL: tag, request id, name length, name, args.
