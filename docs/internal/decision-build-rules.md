@@ -105,6 +105,36 @@ The rules' groups in `Kind` map so:
 | the project's tables | database |
 | a page's pieces, attributes, `{{ }}`, signals script and calls; a project's files; the engine's file | browser |
 
+## Who writes the rules: the framework expects, an adapter answers
+
+The owner's direction, 2026-12-25, for the future: **an adapter writes
+the rules of its group, and the framework gives clear guidelines for
+what it expects of them.** Not built; today the framework's own files
+hold every rule.
+
+| The framework owns | An adapter owns |
+|---|---|
+| The expectations: each guarantee an application may rely on, in words that name no language and no database | The rules that keep it for its language or its database, and how they find out |
+| The universal rules, which no adapter changes | What its own tools can prove, and asking them |
+| The form of an error: place, what, why, what to do | The words that are true of its language or its SQL |
+
+This page is the framework's, and so are the expectations: an adapter
+is written to them and does not amend them. How they are to be written,
+proposed here and to be settled with the adapter contract:
+
+- An expectation says what must be refused, and when (at the build, at
+  the start, at run time). "A handler's query that names a column the
+  tables do not have is refused at the build" is one. How SQLite is
+  asked is not part of it.
+- Each has mistakes planted for it, and correct code beside them that
+  must pass. An adapter is accepted when it refuses every mistake and
+  passes all the correct code: guidelines alone would drift from what
+  adapters do.
+- An adapter that cannot meet one is refused, not listed with an
+  exception.
+- An adapter may refuse more than is expected, when its language or
+  database has a hazard of its own.
+
 ## What may change under us
 
 **Another language.** The seam is there: `LanguageAdapter`, and one
