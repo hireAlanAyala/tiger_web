@@ -1749,6 +1749,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         fn poll_shm(server: *Server) void {
             if (!server.sidecar_bus_wired) return;
             server.shm_bus.poll_responses();
+            if (!server.supervised.enabled) Processes.slots_finished_after_gone(server);
             const storage = server.state_machine.storage;
             server.worker_dispatch.poll_completions(storage, server.tick_count);
             // At once: the end of a run that answered frees its process
@@ -1766,37 +1767,82 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// slot.sidecar.* via the migrated parsers, transitions the
         /// stage, and re-enters commit_dispatch to drive the next
         /// stage helper.
-        fn shm_on_frame(ctx: *anyopaque, _: u8, frame: []const u8) void {
+        fn shm_on_frame(ctx: *anyopaque, bus_index: u8, frame: []const u8) void {
             const server: *Server = @ptrCast(@alignCast(ctx));
             // Reachability: callback fired by `shm_bus.poll_responses`,
             // which only runs after `wire_sidecar` set the flag.
             assert(server.sidecar_bus_wired);
-            assert(frame.len > 0);
-            if (frame.len < 5) {
-                log.warn("dispatch: frame too short ({d} bytes)", .{frame.len});
-                return;
-            }
+            server.answer_frame(frame, bus_index);
+        }
 
+        /// Shared memory's other callback: the process of the bus slot
+        /// `bus_index` finished its assignment (`done == g`) with no
+        /// whole answer to the CALL (none, a CRC that does not match,
+        /// another request's id). Nothing more can arrive after `done`,
+        /// so waiting would gain nothing: the CALL fails now, as a
+        /// violation of the protocol (its process is given up on, and
+        /// the slot held for it until its reap: `cancel_slot`). The
+        /// pipeline slot is the bus slot's own index, and waits on it.
+        fn shm_on_broken(ctx: *anyopaque, bus_index: u8) void {
+            const server: *Server = @ptrCast(@alignCast(ctx));
+            assert(server.sidecar_bus_wired);
+            server.answer_broken(bus_index);
+        }
+
+        fn answer_broken(server: *Server, bus_index: u8) void {
+            assert(bus_index < pipeline_slots_max);
+            const slot = &server.pipeline_slots[bus_index];
+            // Pair: a bus slot whose answer the server waits for is its
+            // pipeline slot's CALL, published from one of these stages.
+            assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+            assert(slot.sidecar.request_id == server.shm_bus.sent_request_ids[bus_index]);
+            log.warn("ref={x:0>32}: sidecar: slot {d}: its process finished with no whole " ++
+                "answer, .{s}", .{ slot.reference, bus_index, @tagName(slot.sidecar.operation) });
+            Failures.call_answered(server, slot);
+            server.cancel_slot(slot, .out_of_dispatch, .violation, .{
+                .cause = .answer_violation,
+            });
+        }
+
+        /// A RESULT to route, from shared memory: the bus slot
+        /// `bus_index`, whose CALL it answers (checked by the bus). It
+        /// is the only way an answer comes; a frame on a process's
+        /// socket after READY is a violation (`sidecar_on_frame`). One
+        /// that is not a RESULT fails its CALL now (`answer_broken`):
+        /// the slot was given back with it, and nothing else will come.
+        fn answer_frame(server: *Server, frame: []const u8, bus_index: u8) void {
+            assert(frame.len > 0);
             const proto = @import("protocol.zig");
-            const parsed = proto.parse_sidecar_frame(frame) orelse {
-                log.warn("dispatch: invalid frame", .{});
+            const parsed: ?proto.SidecarFrame =
+                if (frame.len < 5) null else proto.parse_sidecar_frame(frame);
+            const result = result: {
+                const frame_parsed = parsed orelse {
+                    log.warn("dispatch: invalid frame ({d} bytes)", .{frame.len});
+                    break :result null;
+                };
+                if (frame_parsed.tag != .result) {
+                    log.warn("dispatch: unexpected tag {s}", .{@tagName(frame_parsed.tag)});
+                    break :result null;
+                }
+                break :result proto.parse_result_payload(frame_parsed.payload) orelse {
+                    log.warn("dispatch: invalid RESULT payload", .{});
+                    break :result null;
+                };
+            } orelse {
+                server.answer_broken(bus_index);
                 return;
             };
-            if (parsed.tag != .result) {
-                log.warn("dispatch: unexpected tag {s}", .{@tagName(parsed.tag)});
-                return;
-            }
-            const result = proto.parse_result_payload(parsed.payload) orelse {
-                log.warn("dispatch: invalid RESULT payload", .{});
-                return;
-            };
-            const slot = server.find_slot_by_request_id(parsed.request_id) orelse {
-                log.mark.warn(
-                    "dispatch: no slot for request_id {d}",
-                    .{parsed.request_id},
-                );
-                return;
-            };
+            const request_id = parsed.?.request_id;
+            // The slot is known: the bus hands on an answer only to a
+            // CALL it still waits on, and checked its request id against
+            // the one it sent; a pipeline slot that ends gives its CALL
+            // up first (`pipeline_reset`). So its slot is there, waiting,
+            // with that id.
+            assert(bus_index < pipeline_slots_max);
+            const slot = &server.pipeline_slots[bus_index];
+            assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+            assert(slot.sidecar.request_id == request_id);
+            if (constants.verify) assert(server.find_slot_by_request_id(request_id) == slot);
             Failures.call_answered(server, slot);
 
             switch (result.flag) {
@@ -1855,7 +1901,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     } });
                     server.shm_route_result(slot, data);
                 },
-                else => unreachable, // find_slot_by_request_id only returns those two
+                else => unreachable, // answer_frame asserts one of those two
             }
         }
 
@@ -1900,7 +1946,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // The sidecar was asked for a route result; the plain
                 // success flag carries it. This is not that.
                 .route_prefetch_pending => false,
-                else => unreachable, // find_slot_by_request_id only returns those two
+                else => unreachable, // answer_frame asserts one of those two
             };
             if (!route_requested) {
                 log.warn(
@@ -1952,7 +1998,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // A submitted operation's first CALL carries no route.
                 .route_prefetch_pending => slot.kind != .submitted,
                 .handle_pending => slot.sidecar.route_requested,
-                else => unreachable, // find_slot_by_request_id only returns those two
+                else => unreachable, // answer_frame asserts one of those two
             };
             if (!route_requested) {
                 log.warn(
@@ -2214,7 +2260,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var shm_name_buf: [64]u8 = undefined;
             const shm_name = std.fmt.bufPrint(&shm_name_buf, "tiger-{d}", .{port}) catch
                 unreachable;
-            try server.shm_bus.create(shm_name, shm_on_frame, @ptrCast(server));
+            try server.shm_bus.create(shm_name, shm_on_frame, shm_on_broken, @ptrCast(server));
             server.shm_bus.set_ready();
             log.info("shm transport: {s}", .{shm_name});
             // Worker SHM — separate region for background dispatch.
@@ -2236,7 +2282,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Used by sim_sidecar_harness.zig to avoid filesystem dependencies.
         pub fn wire_sidecar_test(server: *Server, allocator: std.mem.Allocator) !void {
             comptime assert(App.sidecar_count > 0);
-            server.shm_bus.create_test(shm_on_frame, @ptrCast(server));
+            server.shm_bus.create_test(shm_on_frame, shm_on_broken, @ptrCast(server));
             server.shm_bus.set_ready();
             server.worker_dispatch = WorkerDispatch.init_test();
             try server.sidecar_bus.init_pool(
@@ -2291,6 +2337,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // give a connection's index to another process.
             for (server.sidecar_kills) |kill| assert(kill == null);
             server.tick_count +%= 1;
+            // A CALL's limit runs per bus slot, from its publish
+            // (`ShmBus.overdue`).
+            server.shm_bus.ticks_set(server.tick_count);
             server.time.tick();
             defer if (constants.verify) server.invariants();
 
@@ -2460,10 +2509,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// non-idle. Caller transitions the slot out of `.idle` by
         /// setting `slot.stage` before releasing the dispatch lock.
         ///
-        /// A slot is passed over while its shared-memory slot is held
-        /// for a process that is gone and not reaped (`ShmBus.release`):
-        /// the two are one index, and that process may still read and
-        /// write it.
+        /// A slot is passed over while its shared-memory slot is not
+        /// free: held by a process that has not finished a CALL given
+        /// up (abandoned, rule H), or for a process that is gone and not
+        /// reaped (`ShmBus.release`): the two are one index, and that
+        /// process may still read and write it.
         pub fn acquire_idle_slot(server: *Server) ?*PipelineSlot {
             comptime assert(pipeline_slots_max > 0);
             for (server.pipeline_slots, 0..) |*slot, index| {
@@ -2476,11 +2526,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// The channel a new sidecar request goes to: of those whose
         /// Unix-socket connection has completed the READY handshake,
-        /// the one with the fewest requests, the first of them on a
-        /// tie. Null when no sidecar is paired. How many sidecar
-        /// processes there are decides how many handlers run at once,
-        /// and nothing else: a request is given to exactly one
-        /// (`SlotHeader.owner`).
+        /// the one with the least load (`Processes.channel_load`), the
+        /// first on a tie. One whose kill was asked is not ready. Null
+        /// when no sidecar is paired. How many sidecar processes there
+        /// are decides how many handlers run at once, and nothing else:
+        /// a request is given to exactly one (`SlotHeader.owner`).
         ///
         /// Not an acquire: any number of slots may name the same
         /// channel (see `SidecarChannel`). The binding ends when
@@ -2494,10 +2544,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 // A worker process runs a worker's run and nothing else.
                 if (channel.role != .requests) continue;
                 assert(channel.process != 0);
-                var count: u32 = 0;
-                for (server.pipeline_slots) |*slot| {
-                    if (slot.channel == channel) count += 1;
-                }
+                assert(!channel.kill_asked);
+                const count: u32 = Processes.channel_load(server, channel);
                 if (count < best_count) {
                     best = channel;
                     best_count = count;
@@ -3464,9 +3512,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         // =============================================================
 
         /// Find a pipeline slot whose sidecar request_id matches.
-        /// Used by shm_on_frame (post-flip) to route a RESULT to its
-        /// slot. Returns null if no slot is in a callback-pending stage
-        /// with the given request_id.
+        /// Used by `answer_frame`, under `constants.verify`, to check
+        /// that the bus slot's pipeline slot is the only one waiting on
+        /// that id. Returns null if no slot is in a callback-pending
+        /// stage with the given request_id.
         fn find_slot_by_request_id(server: *Server, request_id: u64) ?*PipelineSlot {
             for (server.pipeline_slots) |*slot| {
                 switch (slot.stage) {
@@ -4280,8 +4329,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // slot, or be refused and its slot held while the CALL is
             // out. The connection is ended instead, and the kill asked:
             // what the process held ends as at any process's end, at
-            // its close (`sidecar_on_close`), its slots held until it
-            // is reaped.
+            // its close (`sidecar_on_close`): its requests fail, nothing
+            // applied, and under rule H a slot whose CALL it has not
+            // finished (`done`) stays held for it, until its reap or,
+            // for a server that supervises nothing, until it finishes
+            // that CALL (`ShmBus.process_gone`, `gone_finished`).
             log.mark.warn("sidecar: {s} process 0x{x} on slot {d} sent a frame of " ++
                 "{d} bytes on its socket after READY: a violation. Its connection is " ++
                 "ended", .{ @tagName(channel.role), channel.process, connection_index, frame.len });
@@ -4581,31 +4633,40 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             return null;
         }
 
-        /// Sidecar response timeout — give up on the process if the SHM
-        /// dispatch has been pending for too long. A stuck handler
-        /// (infinite loop, deadlocked await, long GC) blocks the
-        /// pipeline. Its process is killed and its connection closed
-        /// (`terminate_sidecar_connection`); on_close gives the failure
-        /// page, nothing applied.
+        /// Sidecar response timeout — give up on the process if a CALL
+        /// of the shared memory has been out to it for too long: from
+        /// its publish, per bus slot (`ShmBus.overdue`), whether the
+        /// request still waits for it or gave it up. A stuck handler
+        /// (infinite loop, deadlocked await, long GC) holds the slot
+        /// under rule H until its process stores `done` or is reaped:
+        /// at the limit its process is killed and its connection closed
+        /// (`terminate_sidecar_connection`), and its slots stay out of
+        /// use until the reap. A request that still waits gets its
+        /// failure page from on_close, nothing applied.
         /// The connection closed is the one of the process the CALL was
         /// given to: a process that answers is not cut off for one that
         /// does not.
         fn timeout_sidecar_response(server: *Server) void {
-            if (!server.sidecar_any_ready()) return;
+            if (!server.sidecar_bus_wired) return;
             comptime assert(sidecar_response_timeout_ticks > 0);
-
-            for (server.pipeline_slots) |*slot| {
-                const pending = slot.stage == .handle_pending or
-                    slot.stage == .route_prefetch_pending;
-                if (!pending) continue;
-
-                const elapsed = server.tick_count -% slot.pending_since;
-                if (elapsed >= sidecar_response_timeout_ticks) {
+            const bus = &server.shm_bus;
+            for (0..pipeline_slots_max) |index| {
+                const bus_index: u8 = @intCast(index);
+                if (!bus.overdue(bus_index, sidecar_response_timeout_ticks)) continue;
+                const process = bus.owners[bus_index];
+                const connection_index = server.channel_of_process(process) orelse continue;
+                // One whose connection is already being ended: its close,
+                // read later, makes the slot gone.
+                if (!server.sidecar_channels[connection_index].ready) continue;
+                if (bus.call_outstanding[bus_index]) {
+                    const slot = &server.pipeline_slots[bus_index];
+                    assert(slot.stage == .handle_pending or slot.stage == .route_prefetch_pending);
+                    assert(slot.channel == &server.sidecar_channels[connection_index]);
                     const fmt = "ref={x:0>32}: sidecar: response timeout " ++
                         "({d} ticks, stage={s}, op={s}), terminating";
                     log.warn(fmt, .{
                         slot.reference,
-                        elapsed,
+                        sidecar_response_timeout_ticks,
                         @tagName(slot.stage),
                         @tagName(slot.sidecar.operation),
                     });
@@ -4614,13 +4675,23 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // render of it (`Streams.render_time_limit`).
                     if (slot.stream) |stream| StreamRenders.stream_time_limit(server, stream);
                     Failures.time_limit_pass(server, slot);
-                    Processes.terminate_sidecar_connection(
-                        server,
-                        server.channel_index(slot.channel.?),
-                    );
-                    return;
+                } else {
+                    log.mark.warn("sidecar: slot {d}: process 0x{x} has not finished a CALL " ++
+                        "given up {d} ticks ago: its process is killed, and the slot held " ++
+                        "until its reap", .{ bus_index, process, sidecar_response_timeout_ticks });
                 }
+                Processes.terminate_sidecar_connection(server, connection_index);
+                return;
             }
+        }
+
+        /// The connection whose paired process is `process`, if any.
+        fn channel_of_process(server: *const Server, process: u64) ?u8 {
+            assert(process != 0);
+            for (&server.sidecar_channels, 0..) |*channel, index| {
+                if (channel.process == process) return @intCast(index);
+            }
+            return null;
         }
 
         /// Answer every request that has waited past its deadline

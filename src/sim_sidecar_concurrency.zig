@@ -128,6 +128,44 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
     try std.testing.expect(h.server.mutation_turn == null);
 }
 
+test "ready_channel: a request between its round trips counts on its process" {
+    // A two-trip request whose route was answered and whose handle is
+    // not sent yet (waiting for the mutation turn: `.execute_route_prefetch`)
+    // holds no bus slot, and its next CALL goes to its channel. Counted
+    // by bus slots alone its process looks idle, and gets the next
+    // request too. The state is set by hand: this build has two slots,
+    // and the turn's holder takes the other, so no third request could
+    // be dispatched while one waits between its trips (the CALL given
+    // up, the other half of the count, is the streams test "a slow
+    // process whose clients go away does not collect the slots").
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    const first = h.server.ready_channel().?;
+    const second = &h.server.sidecar_channels[h.standby_connection.?];
+    try std.testing.expect(first != second);
+    try std.testing.expect(second.ready);
+    try std.testing.expect(h.request_slots_unowned());
+
+    const slot = &h.server.pipeline_slots[0];
+    try std.testing.expect(slot.stage == .idle);
+    try std.testing.expect(h.server.shm_bus.slot_available(0));
+    slot.stage = .execute_route_prefetch;
+    slot.channel = first;
+    defer {
+        slot.stage = .idle;
+        slot.channel = null;
+    }
+
+    try std.testing.expect(h.server.ready_channel() == second);
+    // Bound to the second instead: the first is the idler again.
+    slot.channel = second;
+    try std.testing.expect(h.server.ready_channel() == first);
+}
+
 test "mutation turn: the sidecar closing answers the mutation in flight and the one waiting" {
     var h: TestHarness = undefined;
     try h.init();
@@ -174,15 +212,17 @@ fn two_trip_mutation_waits_in_its_slot(h: *TestHarness, first_slot: u8) !void {
     // second slot's first, it is made to pass over the first's.
     const region = h.server.shm_bus.region.?;
     const other_slot = 1 - first_slot;
-    const other_seq = @atomicLoad(u32, &region.slots[other_slot].header.server_seq, .acquire);
-    h.sidecar.last_seen_server_seq[other_slot] = other_seq;
+    const other_header = &region.slots[other_slot].header;
+    const other_assignment = @atomicLoad(u64, &other_header.assignment, .seq_cst);
+    h.sidecar.holders[other_slot].seen = other_assignment;
     h.sidecar.tick();
     h.run_server_until(one_slot_handle_pending);
     try std.testing.expectEqual(@as(?u8, first_slot), h.server.mutation_turn);
 
-    const first_seq = @atomicLoad(u32, &region.slots[first_slot].header.server_seq, .acquire);
-    h.sidecar.last_seen_server_seq[first_slot] = first_seq;
-    h.sidecar.last_seen_server_seq[other_slot] = other_seq -% 1;
+    const first_header = &region.slots[first_slot].header;
+    const first_assignment = @atomicLoad(u64, &first_header.assignment, .seq_cst);
+    h.sidecar.holders[first_slot].seen = first_assignment;
+    h.sidecar.holders[other_slot].seen = 0;
     h.sidecar.tick();
     h.sidecar.enabled = false;
     h.run_server_until(one_slot_waits_for_the_turn);
