@@ -673,6 +673,16 @@ niceties like this" was said of it):
   prefix: the engine places markup by id.
 - `raw` refuses the engine's own markers (`data-k-`, `<!--k:`).
 
+This is a security fix as well as a nicety. With nothing escaped, a
+user's text can become markup. The page's policy stops injected
+scripts and inline handlers, but the engine runs a compiled handler
+for any element that carries the build's marker for it
+(`data-k-h-click="N"`), with that element as `this`: injected markup
+cannot write code, but it can run a real handler, and so a real
+`action` call, with data the attacker chose. So the engine must refuse
+its own markers in markup the build did not write, wherever that
+markup comes from, not only in `raw`.
+
 Owner, same day: "When we get there we can borrow ideas from other
 frameworks." So start then from how JSX, Go's html/template, Jinja's
 Markup and Python's t-strings do it, not from this list alone.
