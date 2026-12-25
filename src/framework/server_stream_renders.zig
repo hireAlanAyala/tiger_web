@@ -363,7 +363,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             server.tracer.stop(.{ .pipeline_stage = .{
                 .stage = .render,
                 .slot = server.slot_index(slot),
-                .op = @intFromEnum(slot.msg.?.operation),
+                .op = @intFromEnum(slot.msg().operation),
             } });
             return .{ .page = .{
                 .reads = slot.reads,

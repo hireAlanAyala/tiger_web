@@ -27,6 +27,12 @@ const status_shown_max = 64;
 /// every slot.
 const refusal_text_max = 512;
 
+/// The most bytes one field of a slot takes (`Slot`), which is written
+/// whole for every request. The refusal's own text: the one array a slot
+/// keeps, because it is small and most of a buffer's pointer, length and
+/// place in `Slot.Buffers` would be spent to save writing it.
+const slot_field_size_max = refusal_text_max;
+
 comptime {
     const protocol = @import("protocol.zig");
     assert(refusal_text_max <= protocol.failure_text_max);
@@ -55,10 +61,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// answer refused whole when one is over; the SDK checks them
         /// at the call as well (`packages/ts/src/answer.ts`).
         ///
-        /// What it costs: these bytes in every pipeline slot (the
-        /// slot's `handle_buf`), 1,048,536 at the default 4 slots and
+        /// What it costs: these bytes for every pipeline slot
+        /// (`Slot.Buffers`), 1,048,536 at the default 4 slots and
         /// 8,388,288 (8 MiB) at the most a build allows, 32. On the
-        /// heap, allocated once at startup (`pipeline_slots` in `server.zig`).
+        /// heap, allocated once at startup (`pipeline_slot_memory` in
+        /// `server.zig`).
         pub const handle_answer_max: u32 = proto_limits.frame_max - proto_limits.result_prefix_size;
         const proto_limits = @import("protocol.zig");
 
@@ -76,12 +83,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// imply the sidecar fields are populated; pair assertions at use
         /// sites verify.
         ///
-        /// Buffers (`declarations_buf`, `handle_buf`) live at stable addresses
-        /// inside the slot, which lives in the fixed `pipeline_slots`
-        /// array. Slices are NOT stored — offset+length integer pairs
-        /// + accessor methods compute slices on demand against the
-        /// stable buffer (avoids slice invalidation that would break a
-        /// tagged-union storage model).
+        /// The buffers live apart from it (`Buffers`), and the slot holds
+        /// their addresses, the same for the server's life. What lies in
+        /// them is kept as offset and length integers, never as slices:
+        /// the accessors below compute a slice on demand, and assert
+        /// that it lies in what this answer wrote.
         pub const Slot = struct {
             request_id: u64 = 0,
             sequence: u32 = 0,
@@ -132,8 +138,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// RESULT was read (`declarations_check`), kept here while
             /// the request may wait for the mutation turn, and run from
             /// here (`commit_execute_route_prefetch`). Of
-            /// `protocol.declarations_max` bytes, which says why.
-            declarations_buf: [@import("protocol.zig").declarations_max]u8 = undefined,
+            /// `protocol.declarations_max` bytes, which says why. The
+            /// slot's own, for life, in `Buffers`: set once
+            /// (`PipelineSlot.init`), and never written whole, only
+            /// `declarations_len` bytes from its start.
+            declarations_buf: *[@import("protocol.zig").declarations_max]u8,
             declarations_len: u32 = 0,
             /// The handle answer, as its RESULT carried it: copied
             /// whole (`handle_len` bytes) and parsed in place, so the
@@ -141,8 +150,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// (the offsets below). Of `handle_answer_max` bytes: every
             /// RESULT a bus delivers fits, and nothing is cut. The
             /// four parts share it with no fixed shares: one answer
-            /// may be nearly all page, another nearly all writes.
-            handle_buf: [handle_answer_max]u8 = undefined,
+            /// may be nearly all page, another nearly all writes. The
+            /// slot's own, for life, in `Buffers`: set once
+            /// (`PipelineSlot.init`), and never written whole.
+            handle_buf: *[handle_answer_max]u8,
             handle_len: u32 = 0,
 
             /// The operation answers a GET: a request's, or a live
@@ -230,8 +241,22 @@ pub fn SidecarAnswerType(comptime App: type) type {
             html_offset: u32 = 0,
             html_len: u32 = 0,
 
+            /// The slot's two buffers, apart from it: a slot is reset
+            /// whole for every request, and these are not written then.
+            /// One for each slot, on the heap for the server's life
+            /// (`PipelineSlot.Memory`).
+            pub const Buffers = struct {
+                declarations: [@import("protocol.zig").declarations_max]u8,
+                handle: [handle_answer_max]u8,
+            };
+
             comptime {
                 assert(handle_answer_max <= std.math.maxInt(u32));
+                // A slot is written whole when it is let go. A buffer
+                // belongs in `Buffers`.
+                for (@typeInfo(Slot).@"struct".fields) |field| {
+                    assert(@sizeOf(field.type) <= slot_field_size_max);
+                }
             }
 
             pub fn refusal_text(self: *const Slot) []const u8 {
@@ -491,8 +516,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // (`handle_answer_max` asserts it at comptime).
             assert(data.len <= handle_answer_max);
 
-            // Copied whole, once, then read only from the copy: the
-            // shared memory it came from is the sidecar's to write.
+            // Copied whole, once, then read only from the copy, which
+            // is rewritten in place (`items_read` joins the html items
+            // over the list). `data` is the bus's own copy and is kept as
+            // delivered: the failure record reads it (`shm_bus.frames`).
             stdx.copy_disjoint(.exact, u8, slot.handle_buf[0..data.len], data);
             slot.handle_len = @intCast(data.len);
             const answer = slot.handle_buf[0..data.len];
@@ -1356,7 +1383,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// and the slot its operation, body_len, is_mutation,
         /// declarations_buf and declarations_len. Otherwise, why it is
         /// refused, with the slot left for the server to cancel: a
-        /// violation but for a body over `body_max` (below).
+        /// violation but for a body over `body_max` (below). `message`
+        /// is written in place, and holds nothing to be read when the
+        /// result is refused.
         pub fn parse_route_result(
             slot: *Slot,
             data: []const u8,
@@ -1398,9 +1427,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
 
             slot.operation = op;
-            var msg = std.mem.zeroes(App.Message);
-            msg.operation = op;
-            msg.id = std.mem.readInt(u128, data[pos..][0..16], .little);
+            const id = std.mem.readInt(u128, data[pos..][0..16], .little);
             pos += 16;
             assert(pos == 18);
 
@@ -1423,17 +1450,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 );
                 return .failed;
             }
-            if (body_len > 0) {
-                stdx.copy_disjoint(
-                    .exact,
-                    u8,
-                    msg.body[0..body_len],
-                    data[pos..][0..body_len],
-                );
-                slot.body_len = @intCast(body_len);
-            }
+            message.set_bytes(op, id, data[pos..][0..body_len]);
+            if (body_len > 0) slot.body_len = body_len;
             pos += body_len;
-            message.* = msg;
 
             if (!declarations_take(slot, op, data[pos..], reference, "route_prefetch")) {
                 return .violation;
@@ -1472,7 +1491,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
         ) bool {
             assert(op != .root);
             if (!declarations_check(op, declarations, reference, call_name)) return false;
-            const declarations_buf = &slot.declarations_buf;
+            const declarations_buf = slot.declarations_buf;
             assert(declarations.len <= declarations_buf.len);
             stdx.copy_disjoint(
                 .exact,

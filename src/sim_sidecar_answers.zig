@@ -1438,3 +1438,83 @@ test "handle answer: rows of a kind past the kinds, or a count beside one that t
     // Cut short in the rows: a write counted, its rows not there.
     try expect_answer_refused(&h, &.{ 0, 0, 0, 0, 1, 1, 0 }, "are cut short", .violation);
 }
+
+// =====================================================================
+// A slot's buffers (`PipelineSlot.Memory`) are its own for the server's
+// life: what one request leaves in them is not the next one's.
+// =====================================================================
+
+/// The byte `undefined` is written as, in a build that checks.
+const pattern_byte = 0xAA;
+
+/// Every slot is idle and its memory holds nothing of any request: the
+/// pattern, every byte.
+fn expect_slots_empty(h: *TestHarness) !void {
+    comptime assert(constants.verify);
+    for (h.server.pipeline_slots) |*slot| {
+        try std.testing.expect(slot.stage == .idle);
+        try std.testing.expect(!slot.msg_set);
+        try std.testing.expectEqual(@as(u32, 0), slot.sidecar.handle_len);
+        try std.testing.expectEqual(@as(u32, 0), slot.sidecar.declarations_len);
+    }
+    const bytes = std.mem.sliceAsBytes(h.server.pipeline_slot_memory);
+    assert(bytes.len > Server.handle_answer_max * h.server.pipeline_slots.len);
+    try std.testing.expect(std.mem.allEqual(u8, bytes, pattern_byte));
+}
+
+test "slot buffers: a slot let go holds nothing of its request" {
+    // A body, declarations and a page, on one trip and on two: the
+    // three things a slot's memory holds.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try expect_slots_empty(&h);
+
+    h.sidecar.page = "<div>marker</div>";
+    h.io.inject_post(TestHarness.http_slot, "/products", "{\"name\":\"marker\"}");
+    const one_trip = h.wait_response() orelse return error.TestUnexpectedResult;
+    try one_trip.expect_ok();
+    try std.testing.expectEqualStrings("<div>marker</div>", one_trip.body);
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try expect_slots_empty(&h);
+
+    h.prepare_next_request();
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes WHERE email = ?1";
+    h.sidecar.route_query_param = "marker";
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"marker\"}");
+    const two_trips = h.wait_response() orelse return error.TestUnexpectedResult;
+    try two_trips.expect_ok();
+    try std.testing.expectEqualStrings("<div>marker</div>", two_trips.body);
+    try std.testing.expectEqual(@as(u32, 3), h.sidecar.calls_processed);
+    try expect_slots_empty(&h);
+}
+
+test "slot buffers: a page holds nothing of the page before it on its slot" {
+    // Requests one after another take the first idle slot, and its
+    // buffer: a short page is written over the start of a long one.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+
+    const page_long = "<p>" ++ "marker" ** 2_000 ++ "</p>";
+    const page_short = "<p>ok</p>";
+    for ([_][]const u8{ page_long, page_short }) |page| {
+        h.sidecar.page = page;
+        h.inject_post();
+        const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+        try resp.expect_ok();
+        try std.testing.expectEqualStrings(page, resp.body);
+        // The one slot both used: the server took the first each time.
+        try std.testing.expectEqual(
+            @as(u8, 0),
+            h.sidecar.call_times[h.sidecar.call_times_count - 1].slot,
+        );
+        h.prepare_next_request();
+    }
+}
