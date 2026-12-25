@@ -14,8 +14,8 @@
 // and a run the server gave up on (its timeout passed) is told so by
 // the one clock that decided it, the server's.
 
-import { crcFrame } from "./shm_layout.ts";
-import { SlotHeader } from "./protocol_generated.ts";
+import { crcFrame } from "./shm_layout.js";
+import { SlotHeader } from "./protocol_generated.js";
 
 /** Slot header: the fields the worker poll reads, by offset. */
 const REQUEST_LEN = 8;

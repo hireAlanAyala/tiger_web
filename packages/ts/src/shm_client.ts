@@ -3,7 +3,7 @@
 // response writing happens in C (pollRequests, rule H). JS only runs handlers.
 
 import { createRequire } from "node:module";
-import { RequestRegion } from "./protocol_generated.ts";
+import { RequestRegion } from "./protocol_generated.js";
 
 // Native addon must use require — Node.js doesn't support import for .node files.
 // Platform detection follows TigerBeetle's index.ts pattern:

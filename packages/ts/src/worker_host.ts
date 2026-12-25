@@ -40,19 +40,19 @@
 
 import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
-} from "./protocol_generated.ts";
-import { readRowSet, writeParams } from "./serde.ts";
-import { statementRefusal } from "./answer.ts";
-import { crcFrame, sequenceNext } from "./shm_layout.ts";
-import { shmAddon, idle_after_ms } from "./shm_client.ts";
+} from "./protocol_generated.js";
+import { readRowSet, writeParams } from "./serde.js";
+import { statementRefusal } from "./answer.js";
+import { crcFrame, sequenceNext } from "./shm_layout.js";
+import { shmAddon, idle_after_ms } from "./shm_client.js";
 import {
   workerCallOwned, workerSlotAnswered, workerSlotHolds, workerSlotOwner, workerSlotStopped,
   type WorkerCall,
-} from "./worker_slot.ts";
-import { runWorker, RunScope } from "./action.ts";
-import { controlConnect, readyPayload } from "./sidecar.ts";
-import type { SidecarRegistry } from "./dispatch.ts";
-import { assert } from "./types.ts";
+} from "./worker_slot.js";
+import { runWorker, RunScope } from "./action.js";
+import { controlConnect, readyPayload } from "./sidecar.js";
+import type { SidecarRegistry } from "./dispatch.js";
+import { assert } from "./types.js";
 
 /** What a run did, as its RESULT says it. */
 export type WorkerResult =

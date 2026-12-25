@@ -27,7 +27,7 @@ import {
   sumOf, digest, itemsCheck, eventOf, documentOf, targets, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
   streamHead, streamEndChunk, chunkOf, streamRefusalOf,
 } from './wire.js'
-import { pageMake, pageSeal } from '../../../ts/src/items.ts'
+import { pageMake, pageSeal } from '../sdk.js'
 import { engineElementSet } from './pages/head.js'
 import * as board from './pages/board.js'
 import * as shop from './pages/shop.js'

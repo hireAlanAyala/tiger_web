@@ -4,7 +4,7 @@
 // Usage: tigerweb-codegen <manifest.json> <output.ts> [operations.json] [operations.ts]
 // Called by the .tigerweb build hook.
 
-import { codegenFailureSay, runCodegen } from "../codegen.ts";
+import { codegenFailureSay, runCodegen } from "../codegen.js";
 
 const manifestPath = process.argv[2];
 const outputPath = process.argv[3];

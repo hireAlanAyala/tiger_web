@@ -82,6 +82,15 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
   is another connected sidecar's. It names this id in the worker slots
   whose CALL is for this process (see [Worker Dispatch](#worker-dispatch),
   "Whose CALL").
+- A process that cannot start sends no READY: it exits. Why, it writes
+  as text (UTF-8, at most 8 KiB) in the file `TIGERWEB_START_FAILURE`
+  names in its environment, when the server gave one, and prints nothing
+  of it. The server reads the file as it reaps the process, and says one
+  reason once however many starts fail for it. The server made the file,
+  empty: a process that does not find it there prints the reason instead,
+  and never makes it. The server shows the first line, and the first that
+  begins with `-->` (`--> path:line:column`), when it says the reason
+  again in short.
 - `registry_checksum` identifies the operation registry
   (`tigerweb/operations.json`) the sidecar was built from. Operations
   cross the wire as bare `u16` values, so a sidecar built from a different

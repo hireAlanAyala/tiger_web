@@ -22,7 +22,7 @@
 // nothing else.
 
 import { createHmac } from "node:crypto";
-import type { Random } from "./types.ts";
+import type { Random } from "./types.js";
 
 /** The bytes of an operation's seed. */
 export const random_seed_size = 32;

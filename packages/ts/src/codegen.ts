@@ -32,7 +32,7 @@ import { dirname, relative, resolve, sep } from "node:path";
 // ones each kind of operation has: the ones the sidecar reads it by.
 import {
   assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
-} from "./types.ts";
+} from "./types.js";
 
 export interface CodegenArgs {
   manifestPath: string;

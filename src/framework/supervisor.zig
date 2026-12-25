@@ -46,7 +46,10 @@
 //! that exits before it ever paired with the server, unasked, failed to
 //! start (a start hook that does not run, handlers that do not load): it
 //! is started again after a backoff that doubles, up to 5 s, so that a
-//! start that fails at once does not spin.
+//! start that fails at once does not spin. Why it failed is said once,
+//! not once for each start: when it changes, and once a minute in a line
+//! (`Supervisor.failure_say`; `start_failure.zig`, how the process tells
+//! it).
 //!
 //! The limits: a process that leaves its group (`setsid`, a start hook
 //! that daemonizes) after it paired is not reached by a kill of the
@@ -83,6 +86,7 @@ const stdx = @import("stdx");
 
 const protocol = @import("protocol.zig");
 const constants = @import("constants.zig");
+const start_failure = @import("start_failure.zig");
 const ProcessRole = protocol.ProcessRole;
 
 const log = std.log.scoped(.supervisor);
@@ -870,6 +874,23 @@ pub fn SupervisorType(comptime OSType: type) type {
         env_requests: *std.process.EnvMap,
         env_workers: *std.process.EnvMap,
         allocator: std.mem.Allocator,
+        /// The sidecar's socket, beside which each process that starts is
+        /// given a file to say in why it could not (`start_failure.zig`).
+        /// Null: no file, and the process prints it. Set by main.zig; a
+        /// test whose processes are a table makes no files.
+        socket_path: ?[]const u8,
+        /// When a failure that goes on is said again, in one line.
+        failure_remind_at: u64,
+
+        /// How often a failure that goes on is said again: a minute, in
+        /// ticks. Seldom enough that a mistake being fixed does not fill
+        /// the screen; often enough that the end of a log, opened hours
+        /// after the start, says why nothing is answered.
+        const failure_remind_ticks: u64 = 60_000 / constants.tick_ms;
+
+        comptime {
+            assert(failure_remind_ticks * constants.tick_ms == 60_000);
+        }
 
         /// How many ids are drawn, at most, for one start: a draw that is
         /// 0 or another process's is drawn again. From a random u64 a
@@ -904,6 +925,8 @@ pub fn SupervisorType(comptime OSType: type) type {
                 .env_requests = env_requests,
                 .env_workers = env_workers,
                 .allocator = allocator,
+                .socket_path = null,
+                .failure_remind_at = 0,
             };
         }
 
@@ -931,39 +954,150 @@ pub fn SupervisorType(comptime OSType: type) type {
                         p.restart_at = tick_count + p.backoff_ticks();
                     },
                 }
-                if (exit) |how| self.exit_log(p, how, tick_count);
+                if (exit) |how| {
+                    self.exit_log(p, how, tick_count);
+                    self.start_failure_remove(p);
+                }
             }
             self.invariants();
         }
 
         /// Say how a process reaped this tick ended. A start that failed
-        /// (it exited before it paired, and no one killed it) is named
-        /// with its command and how it ended, its exec's errno when it
-        /// could not be executed: what an operator must fix.
+        /// (it exited before it paired, and no one killed it) is said with
+        /// the reason the process left (`start_failure.zig`), or, when it
+        /// left none, with its command and how it ended, its exec's errno
+        /// when it could not be executed: what an operator must fix. Once
+        /// for each reason, however many starts fail for it (`failure_say`).
         fn exit_log(
-            self: *const Supervisor,
-            process: *const Process,
+            self: *Supervisor,
+            process: *Process,
             exit: Exit,
             tick_count: u64,
         ) void {
             assert(process.state == .exited);
             assert(process.restart_at >= tick_count);
             const wait_ms = (process.restart_at - tick_count) * constants.tick_ms;
+            const role = @tagName(process.role);
             if (process.paired or process.kill_sent) {
-                log.info("sidecar (role={s}) {}: started again in {d} ms", .{
-                    @tagName(process.role),
-                    exit,
-                    wait_ms,
-                });
-            } else {
-                log.warn("sidecar (role={s}) exited before it paired with the server: " ++
-                    "its command '{}' {}: started again in {d} ms", .{
-                    @tagName(process.role),
-                    Command{ .argv = self.argv },
+                return log.info("sidecar (role={s}) {}: started again in {d} ms", .{
+                    role,
                     exit,
                     wait_ms,
                 });
             }
+            const wait_max_ms = Process.max_backoff_ticks * constants.tick_ms;
+            var reason_buffer: [start_failure.size_max]u8 = undefined;
+            const reason = if (self.socket_path) |path|
+                start_failure.read(&reason_buffer, path, self.place_of(process))
+            else
+                null;
+            const command = Command{ .argv = self.argv };
+            const failure = failure_hash(process.role, exit, reason);
+            switch (self.failure_say(process, failure, tick_count)) {
+                .whole => if (reason) |text| {
+                    log.warn("sidecar (role={s}) did not start, for the reason below: started " ++
+                        "again in {d} ms, then at longer waits up to {d} ms\n{s}", .{
+                        role,
+                        wait_ms,
+                        wait_max_ms,
+                        text,
+                    });
+                } else {
+                    log.warn("sidecar (role={s}) exited before it paired with the server: " ++
+                        "its command '{}' {}: started again in {d} ms, then at longer waits " ++
+                        "up to {d} ms", .{ role, command, exit, wait_ms, wait_max_ms });
+                },
+                .line => if (reason) |text| {
+                    log.warn("sidecar (role={s}) still does not start ({d} starts failed): {}", .{
+                        role,
+                        process.restart_count,
+                        start_failure.Summary{ .text = text },
+                    });
+                } else {
+                    log.warn("sidecar (role={s}) still does not start ({d} starts failed): " ++
+                        "its command '{}' {}", .{ role, process.restart_count, command, exit });
+                },
+                .nothing => {},
+            }
+        }
+
+        /// Which failure a start's is: two starts failed for one reason
+        /// when what they said is the same, or, when they said nothing,
+        /// when processes of one role ended the same way. Never 0, which
+        /// is none.
+        fn failure_hash(role: ProcessRole, exit: Exit, reason: ?[]const u8) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            if (reason) |text| {
+                assert(text.len > 0);
+                hasher.update(text);
+            } else {
+                hasher.update(@tagName(role));
+                hasher.update(@tagName(exit));
+                switch (exit) {
+                    .exec_failed => |errno| hasher.update(std.mem.asBytes(&errno)),
+                    .exited, .signalled => |value| hasher.update(&.{value}),
+                    .unreported => {},
+                }
+            }
+            return @max(hasher.final(), 1);
+        }
+
+        const FailureSay = enum { whole, line, nothing };
+
+        /// What to say of a start of `process` that failed with `failure`
+        /// (`failure_hash`): the whole of one that is not the process's
+        /// last, unless it is another process's last, which said it (each
+        /// process loads the same handlers, so one mistake fails them
+        /// all); of one that goes on, a line once a minute. A process that
+        /// pairs, or a restart asked for (`tiger-web dev`, after a save),
+        /// forgets: the same failure after it is a new one.
+        fn failure_say(
+            self: *Supervisor,
+            process: *Process,
+            failure: u64,
+            tick_count: u64,
+        ) FailureSay {
+            assert(failure != 0);
+            const said = for (self.processes) |*p| {
+                if (p.failure_last == failure) break true;
+            } else false;
+            process.failure_last = failure;
+            if (said and tick_count < self.failure_remind_at) return .nothing;
+            self.failure_remind_at = tick_count + failure_remind_ticks;
+            return if (said) .line else .whole;
+        }
+
+        /// Where `process` is among the supervisor's.
+        fn place_of(self: *const Supervisor, process: *const Process) u8 {
+            const place = for (self.processes, 0..) |*p, index| {
+                if (p == process) break index;
+            } else unreachable;
+            return @intCast(place);
+        }
+
+        /// The file for the process about to start to say in why it could
+        /// not, named in `env`. Without one it prints it.
+        fn start_failure_create(
+            self: *const Supervisor,
+            process: *const Process,
+            env: *std.process.EnvMap,
+        ) !void {
+            env.remove(start_failure.env_name);
+            const socket_path = self.socket_path orelse return;
+            var buffer: start_failure.PathBuffer = undefined;
+            const place = self.place_of(process);
+            const path = start_failure.create(&buffer, socket_path, place) catch |err| {
+                return log.debug("no file beside {s} for a start's failure: {}", .{
+                    socket_path,
+                    err,
+                });
+            };
+            try env.put(start_failure.env_name, path);
+        }
+
+        fn start_failure_remove(self: *const Supervisor, process: *const Process) void {
+            const socket_path = self.socket_path orelse return;
+            start_failure.remove(socket_path, self.place_of(process));
         }
 
         /// A command as one line: its arguments, a space between each.
@@ -1006,7 +1140,10 @@ pub fn SupervisorType(comptime OSType: type) type {
             assert(id != 0);
             const process = self.process_of_id(id) orelse return;
             switch (process.state) {
-                .running, .exited => process.paired_notify(),
+                .running, .exited => {
+                    process.paired_notify();
+                    self.start_failure_remove(process);
+                },
                 .stopped => {},
                 .idle => unreachable,
             }
@@ -1049,7 +1186,10 @@ pub fn SupervisorType(comptime OSType: type) type {
         /// the first tick after its reap, with no backoff: what failed
         /// to start may start now.
         pub fn restart(self: *Supervisor, tick_count: u64) void {
-            for (self.processes) |*p| p.restart(self.os, tick_count);
+            for (self.processes) |*p| {
+                p.restart(self.os, tick_count);
+                p.failure_last = 0;
+            }
         }
 
         /// Whether a process of `role` failed to start and none has
@@ -1065,7 +1205,10 @@ pub fn SupervisorType(comptime OSType: type) type {
         /// Stop every process, and wait for each: the server is
         /// stopping (main.zig, at SIGTERM or SIGINT).
         pub fn shutdown(self: *Supervisor) void {
-            for (self.processes) |*p| p.shutdown(self.os);
+            for (self.processes) |*p| {
+                p.shutdown(self.os);
+                self.start_failure_remove(p);
+            }
         }
 
         /// The process this supervisor started last with id `id`: the
@@ -1089,6 +1232,7 @@ pub fn SupervisorType(comptime OSType: type) type {
             const id = self.process_id_draw();
             const env = self.env_of(process);
             try env_process_put(env, id);
+            try self.start_failure_create(process, env);
             // The command itself, in a process group of its own:
             // kill(-pgid) kills the entire tree (the command, what it
             // started, its watcher), and the watcher kills it when the
@@ -1160,6 +1304,10 @@ pub fn SupervisorType(comptime OSType: type) type {
             // pairing that no one asked for).
             restart_at: u64,
             restart_count: u32,
+            /// Why its last start failed (`failure_hash`), so that the
+            /// same is not said again; 0 when it paired since, or a
+            /// restart was asked for.
+            failure_last: u64,
 
             pub const State = enum {
                 idle,
@@ -1189,6 +1337,7 @@ pub fn SupervisorType(comptime OSType: type) type {
                     .kill_sent = false,
                     .restart_at = 0,
                     .restart_count = 0,
+                    .failure_last = 0,
                 };
             }
 
@@ -1272,6 +1421,7 @@ pub fn SupervisorType(comptime OSType: type) type {
                 assert(self.state == .running or self.state == .exited);
                 self.paired = true;
                 self.restart_count = 0;
+                self.failure_last = 0;
             }
 
             /// Why a group is killed: the server gave up on its process,
@@ -1468,6 +1618,71 @@ test "paired_notify resets backoff" {
     try std.testing.expect(p.paired);
 }
 
+test "failure_say: once for a reason, a line once a minute, whole when it changes" {
+    var env_requests = std.process.EnvMap.init(std.testing.allocator);
+    defer env_requests.deinit();
+
+    var env_workers = std.process.EnvMap.init(std.testing.allocator);
+    defer env_workers.deinit();
+
+    var os: OSTest = .{};
+    var supervisor = try supervisor_test_init(&os, &env_requests, &env_workers);
+    defer supervisor.deinit();
+
+    const minute = @TypeOf(supervisor).failure_remind_ticks;
+    const request = &supervisor.processes[0];
+    const worker = &supervisor.processes[1];
+
+    // One mistake fails every process: said by the first of them.
+    try std.testing.expectEqual(.whole, supervisor.failure_say(request, 7, 10));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(worker, 7, 10));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(request, 7, 11));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(worker, 7, 10 + minute - 1));
+
+    // It goes on: a line a minute, whichever process it is.
+    try std.testing.expectEqual(.line, supervisor.failure_say(worker, 7, 10 + minute));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(request, 7, 11 + minute));
+
+    // Another, inside the minute; and then the first again, once no
+    // process has it as its last.
+    try std.testing.expectEqual(.whole, supervisor.failure_say(request, 8, 12 + minute));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(worker, 8, 13 + minute));
+    try std.testing.expectEqual(.whole, supervisor.failure_say(request, 7, 14 + minute));
+
+    // Two that go on side by side are each said once.
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(worker, 8, 15 + minute));
+    try std.testing.expectEqual(.nothing, supervisor.failure_say(request, 7, 16 + minute));
+
+    // Paired since, or a restart asked for: a new failure.
+    supervisor.notify_paired(request.id);
+    try std.testing.expectEqual(.whole, supervisor.failure_say(request, 7, 17 + minute));
+    supervisor.restart(18 + minute);
+    try std.testing.expectEqual(.whole, supervisor.failure_say(request, 7, 19 + minute));
+    try std.testing.expectEqual(.whole, supervisor.failure_say(worker, 8, 19 + minute));
+}
+
+test "failure_hash: by what was said, or by role and exit" {
+    const hash = SupervisorOS.failure_hash;
+    // What the process said: whoever says it, however it ended.
+    try std.testing.expectEqual(
+        hash(.requests, .{ .exited = 1 }, "a"),
+        hash(.worker, .{ .exited = 2 }, "a"),
+    );
+    try std.testing.expect(hash(.worker, .{ .exited = 1 }, "a") !=
+        hash(.worker, .{ .exited = 1 }, "b"));
+    // Nothing said.
+    try std.testing.expectEqual(
+        hash(.worker, .{ .exited = 1 }, null),
+        hash(.worker, .{ .exited = 1 }, null),
+    );
+    try std.testing.expect(hash(.worker, .{ .exited = 1 }, null) !=
+        hash(.requests, .{ .exited = 1 }, null));
+    try std.testing.expect(hash(.worker, .{ .exited = 9 }, null) !=
+        hash(.worker, .{ .signalled = 9 }, null));
+    try std.testing.expect(hash(.worker, .{ .exec_failed = 2 }, null) !=
+        hash(.worker, .{ .exec_failed = 13 }, null));
+}
+
 test "step: child exited → state .exited, schedule restart" {
     var p = SupervisorOS.Process.init_running();
     const action = p.step(1000, true);
@@ -1582,6 +1797,8 @@ test "process_of_id: the process last started with the id, running or reaped, an
         .env_requests = undefined,
         .env_workers = undefined,
         .allocator = std.testing.allocator,
+        .socket_path = null,
+        .failure_remind_at = 0,
     };
     try std.testing.expectEqual(&processes[0], supervisor.process_of_id(0x41).?);
     try std.testing.expectEqual(&processes[1], supervisor.process_of_id(0x42).?);

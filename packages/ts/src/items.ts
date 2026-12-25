@@ -49,7 +49,7 @@
 
 import {
   ItemKind, items_max, json_depth_max, page_max, selector_max,
-} from "./protocol_generated.ts";
+} from "./protocol_generated.js";
 
 export type RenderItemKind = keyof typeof ItemKind;
 

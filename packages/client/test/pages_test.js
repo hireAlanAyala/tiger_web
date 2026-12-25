@@ -51,7 +51,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse } from 'parse5'
-import { value } from '../../ts/src/items.ts'
+import { value } from './sdk.js'
 
 // What the fuzzer writes with each seed, and the fewest pages with a
 // visitor's value the build must have accepted for the run to count.
