@@ -25,6 +25,9 @@
 //! dispatch, no large buffer held) or applied exactly (every write it
 //! carried in the database and in the log, the page sent byte for
 //! byte). Nothing is applied in part and nothing in it is cut.
+//! Now and then a request's RESULT is sent as a frame on the process's
+//! control socket and not in its slot: whatever it holds, the server
+//! ends the connection, and the request ends with nothing applied.
 //!
 //! The oracle. The generator knows what it built: for every answer but
 //! random bytes it says, from the construction, whether the server must
@@ -620,6 +623,9 @@ const Weights = struct {
     stream: PRNG.Ratio,
     build: PRNG.EnumWeightsType(BuildMode),
     flag: PRNG.EnumWeightsType(FlagMode),
+    /// How often a request's RESULT is sent on the process's control
+    /// socket and not in its slot (`result_write_socket`).
+    socket: PRNG.Ratio,
     answer: PRNG.EnumWeightsType(AnswerMode),
     route: PRNG.EnumWeightsType(RouteMode),
     handle_limit: PRNG.EnumWeightsType(HandleLimit),
@@ -638,6 +644,9 @@ const Weights = struct {
             .stream = PRNG.ratio(prng.int_inclusive(u64, 4), 4),
             .build = fuzz.random_enum_weights(prng, BuildMode),
             .flag = fuzz.random_enum_weights(prng, FlagMode),
+            // Kept rare: each one is an answer whose reading goes
+            // unchecked, and a process started again.
+            .socket = PRNG.ratio(prng.int_inclusive(u64, 2), 100),
             .answer = fuzz.random_enum_weights(prng, AnswerMode),
             .route = fuzz.random_enum_weights(prng, RouteMode),
             .handle_limit = fuzz.random_enum_weights(prng, HandleLimit),
@@ -1151,6 +1160,8 @@ const Stats = struct {
     pipelined_engine: u64 = 0,
     pipelines_cut: u64 = 0,
     timeouts: u64 = 0,
+    /// RESULTs sent on the control socket (`result_write_socket`).
+    socket_answers: u64 = 0,
     violations: u64 = 0,
     kills: u64 = 0,
     /// A request process gone, not reaped, wrote a RESULT into a slot
@@ -1469,11 +1480,12 @@ fn stats_log(env: *const Env, ticks_requests: u32) void {
         env.stats.deploys,
     });
     log.info("sidecar answer fuzz: clients: order_zero={d} stream_events={d} " ++
-        "stream_retries={d} stream_rerenders={d}", .{
+        "stream_retries={d} stream_rerenders={d} socket_answers={d}", .{
         env.stats.order_zero,
         env.stats.stream_events,
         env.stats.stream_retries,
         env.stats.stream_rerenders,
+        env.stats.socket_answers,
     });
     log.info("sidecar answer fuzz: kept: rerenders_sent={d} rerenders_unchanged={d} " ++
         "rerenders_failed={d} streams_kept={d} streams_room_refused={d} " ++
@@ -3072,6 +3084,28 @@ pub fn result_write(env: *Env, call: Call, flag: u8, data: []const u8) void {
     shm_process.call_answer(slot, @intCast(protocol.result_prefix_size + data.len));
 }
 
+/// A RESULT as `result_write` makes it, sent as a frame on the request
+/// process's control socket, its CALL left unanswered in its slot: a
+/// violation whatever it holds (`Server.sidecar_on_frame`). Its data is
+/// cut to what one frame of the socket holds; at the server's next read
+/// of the socket the connection is ended and the process's kill asked,
+/// and the request it answered ends with nothing applied.
+fn result_write_socket(env: *Env, call: Call, flag: u8, data: []const u8) void {
+    var frame: [protocol.result_prefix_size + socket_data_max]u8 = undefined;
+    const data_len = @min(data.len, socket_data_max);
+    frame[0] = @intFromEnum(protocol.CallTag.result);
+    std.mem.writeInt(u64, frame[1..9], call.request_id, .big);
+    frame[9] = flag;
+    const payload = frame[0 .. protocol.result_prefix_size + data_len];
+    stdx.copy_disjoint(.exact, u8, payload[protocol.result_prefix_size..], data[0..data_len]);
+    var wire: [8 + frame.len]u8 = undefined;
+    env.io.inject_bytes(sidecar_client, sim_io.build_wire_frame(&wire, payload));
+}
+
+/// The most of a RESULT's data `result_write_socket` sends: any frame
+/// there is a violation, so its length is not what is tested.
+const socket_data_max = 1024;
+
 /// A frame the server reads and cannot use: it is not waited for again,
 /// and the request waits out the response timeout.
 fn result_write_unreadable(env: *Env, call: Call) void {
@@ -3822,7 +3856,6 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
         request_expect(env, .nothing_applied);
         return;
     }
-    const before = snapshot(env);
     const flag_value: protocol.ResultFlag = switch (flag) {
         .success => .success,
         .failure => .failure,
@@ -3830,6 +3863,17 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
         .rerouted => .rerouted,
         .unreadable => unreachable,
     };
+    // The request's, not a submitted operation's or a cron's: those
+    // keep to answers in their slots, as a process gone would take the
+    // request in flight down with it.
+    const request = answered.completes == null and !answered.cron;
+    if (request and !env.request.valid_only and env.prng.chance(env.weights.socket)) {
+        result_write_socket(env, call, @intFromEnum(flag_value), data);
+        env.stats.socket_answers += 1;
+        request_expect(env, .nothing_applied);
+        return;
+    }
+    const before = snapshot(env);
     // The server's clock, which only its tick moves: a poll reads it
     // and does not change it.
     const server_now_ms = env.server.state_machine.now_ms;
