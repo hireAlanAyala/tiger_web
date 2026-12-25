@@ -12,6 +12,10 @@
 //! are no warnings. `./zig/zig build tidy` runs it (so `ci -- smoke` and
 //! the gates do), from the repository's root.
 //!
+//! And on the pages whose code a reader copies (`code_pages`), each block
+//! of code is one a test runs: its text, whole, is in one of the files
+//! that test builds.
+//!
 //! What is checked is only that the thing exists, not that the sentence
 //! around it is true: `5 seconds` passes wherever it is written. What
 //! is not checked at all: a count with no unit ("up to 16"), a
@@ -100,6 +104,27 @@ const excused = [_]Excused{
         .why = "the website's picture of an error, drawn before the build's errors had names",
     },
 };
+
+/// Files `zig build test-project` builds and runs in a browser
+/// (`project_tests_first_app.zig`): the scaffold and the guide's app.
+const code_files = [_][]const u8{
+    "templates/ts/src/list_items.ts",
+    "templates/ts/src/create_item.ts",
+    "examples/first-app/schema.sql",
+    "examples/first-app/migrations/0002_add_votes.sql",
+    "examples/first-app/migrations/0003_add_items_by_age.sql",
+    "examples/first-app/src/list_items.ts",
+    "examples/first-app/src/add_vote.ts",
+    "examples/first-app/src/browse_items.ts",
+};
+
+/// Pages whose blocks of `code_languages` are taken from `code_files`.
+/// A block of no language is a command or what one prints.
+const code_pages = [_][]const u8{
+    "docs/guide/your-first-app.md",
+    "docs/guide/pagination.md",
+};
+const code_languages = [_][]const u8{ "ts", "js", "html", "sql" };
 
 /// How many times each entry of the lists above was met.
 var flags_foreign_met = [_]u32{0} ** flags_foreign.len;
@@ -300,6 +325,43 @@ fn page_check(path: []const u8, text: []const u8) void {
     }
 }
 
+/// Each block of code of a page of `code_pages` is in one of `files`, as
+/// it is written.
+fn code_check(path: []const u8, text: []const u8, files: []const []const u8) void {
+    assert(files.len > 0);
+    const fence = "```";
+    var blocks: u32 = 0;
+    var line_number: u32 = 1;
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, "\n" ++ fence)) |at| {
+        const language_start = at + 1 + fence.len;
+        const language_end = std.mem.indexOfScalarPos(u8, rest, language_start, '\n') orelse break;
+        const code_start = language_end + 1;
+        const code_end = std.mem.indexOfPos(u8, rest, language_end, "\n" ++ fence) orelse {
+            return fail(path, line_number, "a block of code is not closed", .{});
+        };
+        line_number += @intCast(std.mem.count(u8, rest[0..code_start], "\n"));
+        const language = rest[language_start..language_end];
+        // With the line end before the fence: whole lines.
+        const code = rest[@min(code_start, code_end + 1) .. code_end + 1];
+        const read = for (code_languages) |known| {
+            if (std.mem.eql(u8, known, language)) break true;
+        } else false;
+        if (read) {
+            blocks += 1;
+            const found = for (files) |file| {
+                if (std.mem.indexOf(u8, file, code) != null) break true;
+            } else false;
+            if (!found) fail(path, line_number, "this code is in no file that a test runs " ++
+                "(`code_files`, src/docs_check.zig): take it from one", .{});
+        }
+        line_number += @intCast(std.mem.count(u8, rest[code_start .. code_end + 1], "\n"));
+        const fence_end = code_end + 1 + fence.len;
+        rest = rest[fence_end..];
+    }
+    if (blocks == 0) fail(path, line_number, "no block of code was read", .{});
+}
+
 fn generated_page(path: []const u8) bool {
     for (generated) |other| {
         if (std.mem.eql(u8, other, path)) return true;
@@ -341,6 +403,14 @@ pub fn main() !void {
         page_check(path, text);
     }
 
+    var files: [code_files.len][]const u8 = undefined;
+    for (code_files, &files) |path, *file| {
+        file.* = try std.fs.cwd().readFileAlloc(arena, path, 1024 * 1024);
+    }
+    for (code_pages) |path| {
+        code_check(path, try std.fs.cwd().readFileAlloc(arena, path, 1024 * 1024), &files);
+    }
+
     const stderr = std.io.getStdErr().writer();
     for (flags_foreign, flags_foreign_met) |foreign, met| {
         if (met > 0) continue;
@@ -375,6 +445,14 @@ test "docs_check: the numbers with a unit in a line" {
     // A directive's value, a version, an identifier, a count.
     try mentions_expect("// timeout 30s, every 5m; v1.2, sha256, ?1, 16 queries", &.{});
     try mentions_expect("64 characters' worth of UTF-8 bytes", &.{});
+}
+
+test "docs_check: a block of code is in a file, or is said not to be" {
+    const files = [_][]const u8{"first\nsecond\n"};
+    // Passes with nothing said: a failure would be printed and counted.
+    const before = errors_count;
+    code_check("page.md", "Text.\n\n```\na command\n```\n\n```ts\nsecond\n```\n", &files);
+    try std.testing.expectEqual(before, errors_count);
 }
 
 test "docs_check: a mention is a limit's value or it is not" {

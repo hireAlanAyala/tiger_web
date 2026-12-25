@@ -121,7 +121,8 @@ pub fn MessageType(
         /// is a multiple of 16; a body that ended short of one would leave
         /// padding after it, which an extern struct copied whole must not
         /// have. A body is never longer than `body_max`; the bytes past it
-        /// are zero (`init` zeroes the message, and nothing writes there).
+        /// are zero for a message `init` built (it zeroes the message, and
+        /// nothing writes there), and are not written by `set_bytes`.
         pub const body_size = std.mem.alignForward(usize, body_max, 16);
 
         /// Byte offset where the body begins.
@@ -167,6 +168,25 @@ pub fn MessageType(
                 stdx.copy_disjoint(.exact, u8, msg.body[0..@sizeOf(T)], std.mem.asBytes(&event));
             }
             return msg;
+        }
+
+        /// Write a message whose body is bytes (an operation a sidecar
+        /// handles) in place: the id, the operation and `body.len` bytes
+        /// of body. The bytes of `body` past that are not written, and are
+        /// whatever the memory held: such a message is read up to its
+        /// length only (`SidecarAnswer.Slot.body_len`). `init` is for a
+        /// typed body, and zeroes.
+        pub fn set_bytes(
+            message: *Message,
+            operation: Operation,
+            id: u128,
+            body: []const u8,
+        ) void {
+            assert(body.len <= body_max);
+            message.id = id;
+            message.operation = operation;
+            message.reserved = @splat(0);
+            stdx.copy_disjoint(.exact, u8, message.body[0..body.len], body);
         }
 
         /// Typed read access to the body region. Returns a pointer into the

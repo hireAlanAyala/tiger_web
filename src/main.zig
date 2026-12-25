@@ -1451,6 +1451,9 @@ fn admin_command_run(state: *RunState, received: admin.Received) void {
             }
         },
         .sidecars_restart => sidecars_restart(state, client),
+        .sidecars_status => switch (sidecars_status(state)) {
+            inline else => |status| state.admin.respond(client, @tagName(status) ++ "\n"),
+        },
         .unknown => state.admin.respond(client, "error: unknown command\n"),
     }
 }
@@ -1478,6 +1481,16 @@ fn runtime_trace_start(state: *RunState, client: admin.Client, max_bytes: u64) v
         .{@as([]const u8, &path)},
     ) catch "started\n";
     state.admin.respond(client, resp);
+}
+
+/// `sidecars-status`: whether a page can be served now. After
+/// `sidecars-restart` it is not `ready` until a new process has paired:
+/// the restart gave up on every connection before it was answered.
+fn sidecars_status(state: *const RunState) admin.SidecarsStatus {
+    if (state.server.sidecar_any_ready()) return .ready;
+    const supervision = if (state.supervision) |*supervision| supervision else return .starting;
+    if (supervision.supervisor.start_failed(.requests)) return .failed;
+    return .starting;
 }
 
 /// `sidecars-restart`: every sidecar process this server started is

@@ -320,6 +320,12 @@ pub const SimSidecar = struct {
     /// hold a status. No correct sidecar does this.
     handle_result_cut_short: bool,
 
+    /// When set, a request's RESULT (route_prefetch or handle_render)
+    /// is sent as a frame on the process's control socket, and its
+    /// CALL is left unanswered in shared memory. A request process says
+    /// one thing on its socket, its READY: no correct sidecar does this.
+    answer_on_socket: bool,
+
     /// When set, a handle_render RESULT (for a request, not a submitted
     /// operation) carries exactly these bytes as its data, in place
     /// of the answer this sidecar builds: a test's own answer, correct
@@ -606,6 +612,7 @@ pub const SimSidecar = struct {
             .row_sets_seen = null,
             .rows_seen = null,
             .handle_result_cut_short = false,
+            .answer_on_socket = false,
             .handle_result_data = null,
             .handle_fails = false,
             .submitted_fails = false,
@@ -1018,9 +1025,24 @@ pub const SimSidecar = struct {
         const response_len: u32 = @intCast(pos);
         self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
         self.answer_last_len = response_len;
-        shm_process.call_answer(shm_slot, response_len);
+        if (self.answer_on_socket) {
+            // Its slot's answer area holds the bytes, unannounced: the
+            // server reads the area only once the process says so.
+            self.socket_frame_send(shm_slot.response[0..response_len]);
+        } else {
+            shm_process.call_answer(shm_slot, response_len);
+        }
 
         self.calls_processed += 1;
+    }
+
+    /// Send `payload` as a frame on the process's control socket.
+    fn socket_frame_send(self: *SimSidecar, payload: []const u8) void {
+        assert(payload.len > 0);
+        assert(self.io.clients[self.slot].connected);
+        var wire_buf: [8 + 1024]u8 = undefined;
+        assert(8 + payload.len <= wire_buf.len);
+        self.io.inject_bytes(self.slot, build_wire_frame(&wire_buf, payload));
     }
 
     /// A cron's run: recorded, and answered as `cron_answer` says.

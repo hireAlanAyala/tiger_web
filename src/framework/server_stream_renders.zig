@@ -363,7 +363,7 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             server.tracer.stop(.{ .pipeline_stage = .{
                 .stage = .render,
                 .slot = server.slot_index(slot),
-                .op = @intFromEnum(slot.msg.?.operation),
+                .op = @intFromEnum(slot.msg().operation),
             } });
             return .{ .page = .{
                 .reads = slot.reads,
@@ -511,7 +511,8 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 .sent => stream_render_start(server, slot, conn),
                 .mutation_turn_taken => unreachable,
                 // A CALL is not sent only when the shared memory is not
-                // ready (`send_combined_for_slot`, `send_call`), and
+                // ready (`send_combined_for_slot`,
+                // `send_route_prefetch_for_slot`), and
                 // `sidecar_any_ready` above found it ready: it is set
                 // once, after its region, and neither is taken back
                 // while the server runs (`shm_bus.zig`).

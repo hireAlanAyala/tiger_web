@@ -1692,7 +1692,7 @@ fn submitted_begin(env: *Env, slot_index: usize) void {
         .lost = pending.lost,
         .fingerprint = env.h.sidecar.handlers_fingerprint,
     };
-    const body = slot.msg.?.body[0..sidecar.body_len];
+    const body = slot.msg().body[0..sidecar.body_len];
     var data_buf: [64]u8 = undefined;
     const data = named_data(&data_buf, id);
     if (sidecar.worker_failure) {
@@ -1706,7 +1706,7 @@ fn submitted_begin(env: *Env, slot_index: usize) void {
         assert(dispatch.answer == .named);
         assert(pending.end == .named);
         assert(sidecar.operation == dispatch.named);
-        assert(slot.msg.?.id == named_id);
+        assert(slot.msg().id == named_id);
         assert(std.mem.eql(u8, body, data));
         dispatch.submitted_named += 1;
         env.stats.submitted_named += 1;

@@ -679,6 +679,28 @@ The owner has parked live ("ignore live for now"; live may be switched
 off). When it is picked up, settle these four on a real page before
 adding any rule.
 
+## Memory written for every request: what the slot buffers leave (2026-12-25)
+
+A build with safety writes a pattern over every `undefined` it stores,
+so whatever is large and written whole for every request costs its size
+each time. The slot's own buffers and the message are out of the slot
+(`PipelineSlot.Memory`). Left, none on the path of a project with no
+Zig handlers but the second:
+
+- [ ] The native prefetch cache (`PipelineSlot.cache`, 14,288 bytes for
+  the Zig shop, 4 for a project with no Zig handlers) is in the slot and
+  written by its reset, and is passed by value to a native `handle` and
+  `render`, as the message is. Moving it needs the native handler
+  interface changed (cache and message by pointer). The slot's size
+  bound names it (`slot_size_max` in `server.zig`).
+- [ ] `param_buf` and `value_buffer` (`server_prefetch.zig`,
+  `prefetch_params.zig`): 4 KiB locals for every query of a prefetch.
+  Measure before changing them.
+- [ ] The server's own scratch buffers (`wal_scratch`,
+  `wal_record_scratch`, `native_dispatches_buf`, `render_scratch_buf`)
+  are written only for what is used, and nothing asserts that one user
+  holds them at a time.
+
 ## Escaping in a render: after the alpha (owner, 2026-12-24)
 
 Owner: "the escaping just seems too confusing. I want it to feel like

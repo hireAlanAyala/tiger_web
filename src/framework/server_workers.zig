@@ -8,7 +8,6 @@
 //! paths.
 
 const std = @import("std");
-const stdx = @import("stdx");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cron = @import("cron.zig");
@@ -1008,40 +1007,29 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(slot.channel == null);
             assert(channel.role == .requests);
 
-            var msg = std.mem.zeroes(App.Message);
-            const body_len = submitted_message(dispatch, &msg);
-            submitted_slot_take(server, slot, channel, dispatch, msg, body_len);
+            assert(!slot.msg_set);
+            const body_len = submitted_message(dispatch, slot.msg_memory);
+            submitted_slot_take(server, slot, channel, dispatch, body_len);
+            const msg = slot.msg();
             assert(dispatch.in_slot);
 
             const sd = @import("sidecar_dispatch.zig");
-            const args_max = comptime sd.submitted_prefetch_args_max(App.body_max);
-            // The largest CALL fits the bus's frame: tag, request id,
-            // name length, name and args (`protocol.build_call`).
-            comptime assert(1 + 8 + 2 + sd.submitted_prefetch_name.len + args_max <=
-                protocol.frame_max - @TypeOf(bus.*).frame_header_size);
-            var args_buf: [args_max]u8 = undefined;
-            const args_len = sd.build_submitted_prefetch_args(&args_buf, &.{
+            // The largest CALL fits the bus's frame.
+            comptime assert(sd.call_header_size(sd.submitted_prefetch_name) +
+                sd.submitted_prefetch_args_max(App.body_max) <= protocol.frame_max);
+            const request_id = server.sidecar_next_request_id;
+            server.sidecar_next_request_id +%= 1;
+            const slot_index = server.slot_index(slot);
+            // The bus was ready and had room (above, and nothing has
+            // sent since), so its slot has a request area.
+            const slot_buf = bus.get_slot_request_buf(slot_index).?;
+            const frame_len = sd.build_submitted_prefetch_frame(slot_buf, request_id, &.{
                 .context = Server.operation_context(slot),
                 .operation = @intFromEnum(msg.operation),
                 .id = msg.id,
                 .body = msg.body[0..body_len],
             });
-            const request_id = server.sidecar_next_request_id;
-            server.sidecar_next_request_id +%= 1;
-            const slot_index = server.slot_index(slot);
-            // The bus was ready and had room (above, and nothing has
-            // sent since), and the CALL fits (the comptime assertion):
-            // `send_call` has no reason left to refuse it.
-            const sent = sd.send_call(
-                @TypeOf(bus.*),
-                bus,
-                slot_index,
-                channel.process,
-                sd.submitted_prefetch_name,
-                args_buf[0..args_len],
-                request_id,
-            );
-            assert(sent);
+            bus.finalize_slot_send(slot_index, @intCast(frame_len), channel.process);
             slot.sidecar.request_id = request_id;
             Server.Failures.call_sent(slot, .route_prefetch_pending);
             slot.stage = .route_prefetch_pending;
@@ -1069,16 +1057,18 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             const worker: App.Operation = @enumFromInt(dispatch.operation);
             assert(worker.is_worker());
             var failure_body: [protocol.worker_failure_body_max]u8 = undefined;
+            var operation: App.Operation = .root;
+            var id: u128 = 0;
             const body: []const u8 = switch (dispatch.end) {
                 .none => unreachable,
                 .named => |named| body: {
-                    msg.operation = @enumFromInt(named.operation);
-                    msg.id = named.id;
+                    operation = @enumFromInt(named.operation);
+                    id = named.id;
                     break :body dispatch.end_data_slice();
                 },
                 .failed => |failed| body: {
-                    msg.operation = App.worker_failure(worker);
-                    msg.id = dispatch.entity_id();
+                    operation = App.worker_failure(worker);
+                    id = dispatch.entity_id();
                     const named: ?pd.FailureNamed = if (failed.named) |call| .{
                         .operation = @tagName(@as(App.Operation, @enumFromInt(call.operation))),
                         .id = call.id,
@@ -1095,20 +1085,21 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 },
             };
             // I5: what may be submitted. I11: the body fits.
-            assert(App.is_submitted(msg.operation));
-            assert(msg.operation.is_mutation());
-            assert(!msg.operation.is_worker());
-            assert(!App.is_cron(msg.operation));
+            assert(App.is_submitted(operation));
+            assert(operation.is_mutation());
+            assert(!operation.is_worker());
+            assert(!App.is_cron(operation));
             // I11: the body fits: the framework sizes a project's message
             // for the largest failure body (`app.zig`).
             comptime assert(App.body_max >= protocol.worker_failure_body_max);
             assert(body.len <= App.body_max);
-            stdx.copy_disjoint(.exact, u8, msg.body[0..body.len], body);
+            msg.set_bytes(operation, id, body);
             return body.len;
         }
 
-        /// Take `slot` for the operation submitted for `dispatch`: no
-        /// connection, no identity, no route (I5); its own time,
+        /// Take `slot`, whose memory holds the message
+        /// (`submitted_message`), for the operation submitted for
+        /// `dispatch`: no connection, no identity, no route (I5); its own time,
         /// reference and seed, as a cron's run takes them; the dispatch
         /// it resolves, which no other slot serves (I4).
         fn submitted_slot_take(
@@ -1116,7 +1107,6 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             slot: *PipelineSlot,
             channel: *SidecarChannel,
             dispatch: *pd.PendingDispatch,
-            msg: App.Message,
             body_len: usize,
         ) void {
             assert(slot.stage == .idle);
@@ -1129,7 +1119,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(slot.now_ms == 0);
             slot.now_ms = server.state_machine.now_ms;
             Server.Failures.slot_reference_take(server, slot);
-            slot.msg = msg;
+            assert(!slot.msg_set);
+            slot.msg_set = true;
+            const msg = slot.msg();
             slot.sidecar.operation = msg.operation;
             slot.sidecar.is_mutation = true;
             slot.sidecar.body_len = @intCast(body_len);
@@ -1168,7 +1160,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(slot.stage == .route_prefetch_pending);
             assert(slot.sidecar.is_mutation);
             assert(slot.sidecar.worker_completes_op != 0);
-            assert(slot.msg.?.operation == slot.sidecar.operation);
+            assert(slot.msg().operation == slot.sidecar.operation);
             if (SidecarAnswer.parse_submitted_prefetch(
                 &slot.sidecar,
                 data,
@@ -1437,33 +1429,35 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             assert(slot.kind == .cron);
             assert(slot.stage == .idle);
             const spec = &App.prefetch_specs[@intFromEnum(operation)].?;
-            var msg = std.mem.zeroes(App.Message);
-            msg.operation = operation;
+            assert(!slot.msg_set);
+            const msg = slot.msg_memory;
+            msg.set_bytes(operation, 0, "");
 
             const sd = @import("sidecar_dispatch.zig");
-            var rows_buf: [HandleRender.rows_max]u8 = undefined;
+            const rows = server.call_rows.acquire(u8, HandleRender.rows_max);
+            defer server.call_rows.release(u8, rows);
+
             var params_buf: [sd.handle_render_params_max]u8 = undefined;
             const no_path_params: @import("parse.zig").RouteParams = .{};
             var failure: Server.Prefetch.Failure = .{};
             const prefetched = Server.Prefetch.execute_prefetch_queries(
                 server.state_machine.storage,
                 spec,
-                &msg,
+                msg,
                 &Server.operation_context(slot),
                 &no_path_params,
                 "",
                 "",
-                &rows_buf,
+                rows[0..HandleRender.rows_max],
                 &params_buf,
                 slot.reference,
                 &failure,
             );
-            const sent = if (prefetched) |rows| server.send_combined_for_slot(
+            const sent = if (prefetched) |result| server.send_combined_for_slot(
                 slot,
-                msg,
                 null,
-                rows_buf[0..rows.rows_len],
-                rows.row_set_count,
+                rows[0..result.rows_len],
+                result.row_set_count,
             ) else false;
             if (!sent) {
                 Server.Failures.cron_unsent(

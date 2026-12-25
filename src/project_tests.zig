@@ -31,6 +31,7 @@ const stdx = @import("stdx");
 
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
+const project_tests_items = @import("project_tests_items.zig");
 const failure_page = @import("framework/failure_page.zig");
 const failure_record = @import("framework/failure_record.zig");
 
@@ -788,6 +789,7 @@ comptime {
     _ = @import("project_tests_dev_refusal.zig");
     _ = @import("project_tests_accounts.zig");
     _ = @import("project_tests_handle_answers.zig");
+    _ = @import("project_tests_first_app.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -4182,22 +4184,23 @@ fn process_role_is(shell: *Shell, pid: std.posix.pid_t, role: []const u8) !bool 
     return false;
 }
 
-/// Scaffold a project in a fresh directory and install its
-/// dependencies. Returns the absolute path.
+/// A scaffolded project with the tests' own handlers in it
+/// (`project_new`, `project_tests_items.zig`). Returns the absolute path.
 pub fn project_scaffold(shell: *Shell) ![]const u8 {
-    var random_bytes: [4]u8 = undefined;
-    std.crypto.random.bytes(&random_bytes);
-    const random_suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
-
-    try std.fs.cwd().makePath("./.zig-cache/tmp");
-    const tmp = try std.fs.cwd().realpathAlloc(shell.arena.allocator(), "./.zig-cache/tmp");
-    const project = try shell.fmt("{s}/project-{s}", .{ tmp, &random_suffix });
-
-    try shell.exec("{cli} new --ts {project}", .{ .cli = cli_exe, .project = project });
+    const project = try project_new(shell);
+    errdefer std.fs.cwd().deleteTree(project) catch {};
 
     var dir = try std.fs.openDirAbsolute(project, .{});
     defer dir.close();
 
+    for ([_][]const u8{ "schema.sql", "migrations/0001_initial.sql" }) |path| {
+        try dir.writeFile(.{ .sub_path = path, .data = project_tests_items.schema });
+    }
+    try dir.writeFile(.{
+        .sub_path = "src/create_item.ts",
+        .data = project_tests_items.create_item,
+    });
+    try dir.writeFile(.{ .sub_path = "src/list_items.ts", .data = project_tests_items.list_items });
     try dir.writeFile(.{ .sub_path = "src/archive_item.ts", .data = archive_item_source });
     try dir.writeFile(.{ .sub_path = "src/find_item.ts", .data = find_item_source });
     try dir.writeFile(.{ .sub_path = "src/count_items.ts", .data = count_items_source });
@@ -4212,6 +4215,21 @@ pub fn project_scaffold(shell: *Shell) ![]const u8 {
     try dir.writeFile(.{ .sub_path = "src/clock_item.ts", .data = clock_item_source });
     try dir.writeFile(.{ .sub_path = "src/clock_back.ts", .data = clock_back_source });
     try body_max_append(shell, dir);
+    return project;
+}
+
+/// Scaffold a project in a fresh directory, as `tiger-web new` writes
+/// it, and install its dependencies. Returns the absolute path.
+pub fn project_new(shell: *Shell) ![]const u8 {
+    var random_bytes: [4]u8 = undefined;
+    std.crypto.random.bytes(&random_bytes);
+    const random_suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
+
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const tmp = try std.fs.cwd().realpathAlloc(shell.arena.allocator(), "./.zig-cache/tmp");
+    const project = try shell.fmt("{s}/project-{s}", .{ tmp, &random_suffix });
+
+    try shell.exec("{cli} new --ts {project}", .{ .cli = cli_exe, .project = project });
 
     try shell.pushd(project);
     defer shell.popd();

@@ -1361,13 +1361,15 @@ pub fn build_result(buf: []u8, request_id: u64, flag: ResultFlag, data: []const 
     return pos;
 }
 
-/// Build a QUERY_RESULT frame in buf. Returns the payload length.
-/// Layout: [tag: u8][request_id: u64 BE][query_id: u16 BE][row_set...]
-pub fn build_query_result(buf: []u8, request_id: u64, query_id: u16, row_set: []const u8) ?usize {
-    const total = 1 + 8 + 2 + row_set.len;
-    if (total > buf.len) return null;
-    if (total > frame_max) return null;
+/// The bytes of a QUERY_RESULT before its row set: tag, request id and
+/// query id.
+pub const query_result_header_size = 1 + 8 + 2;
 
+/// Write a QUERY_RESULT's header into buf. Returns the offset after it,
+/// where the row set lies: a caller that writes the rows there first
+/// (`worker_dispatch.zig`) copies nothing.
+pub fn query_result_header_write(buf: []u8, request_id: u64, query_id: u16) usize {
+    assert(buf.len >= query_result_header_size);
     var pos: usize = 0;
     buf[pos] = @intFromEnum(CallTag.query_result);
     pos += 1;
@@ -1375,6 +1377,18 @@ pub fn build_query_result(buf: []u8, request_id: u64, query_id: u16, row_set: []
     pos += 8;
     std.mem.writeInt(u16, buf[pos..][0..2], query_id, .big);
     pos += 2;
+    assert(pos == query_result_header_size);
+    return pos;
+}
+
+/// Build a QUERY_RESULT frame in buf. Returns the payload length.
+/// Layout: [tag: u8][request_id: u64 BE][query_id: u16 BE][row_set...]
+pub fn build_query_result(buf: []u8, request_id: u64, query_id: u16, row_set: []const u8) ?usize {
+    const total = query_result_header_size + row_set.len;
+    if (total > buf.len) return null;
+    if (total > frame_max) return null;
+
+    var pos = query_result_header_write(buf, request_id, query_id);
     if (row_set.len > 0) {
         stdx.copy_disjoint(.exact, u8, buf[pos..][0..row_set.len], row_set);
         pos += row_set.len;

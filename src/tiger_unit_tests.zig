@@ -122,9 +122,11 @@ comptime {
     _ = @import("framework/read_only_storage.zig");
     _ = @import("framework/response_pool.zig");
     _ = @import("framework/revocations.zig");
+    _ = @import("framework/scratch_memory.zig");
     _ = @import("framework/shm_bus.zig");
     _ = @import("framework/shm_layout.zig");
     _ = @import("framework/shm_process.zig");
+    _ = @import("framework/sidecar_dispatch.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
     _ = @import("framework/files.zig");
@@ -289,6 +291,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_handle_answers.zig",
     "src/project_tests_migrations.zig",
     "src/project_tests_dev_refusal.zig",
+    "src/project_tests_first_app.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").
