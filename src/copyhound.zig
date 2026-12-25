@@ -28,20 +28,38 @@
 //!
 //! This will print every function name (first column), number of times it was monomorphized (second
 //! column) and the total size of all monorphisations (third column).
+//!
+//! ## Large writes
+//!
+//! Ours, not TigerBeetle's:
+//!
+//!     $ copyhound writes --bytes=4096 < tiger-web.ll
+//!
+//! Prints `bytes kind function` for every fill (memset), copy (memcpy) and move (memmove) of a
+//! compile-time-known size over `--bytes`. The fills are the ones that cost a server 45% of its
+//! requests: a `var buffer: [N]u8 = undefined` is filled with a pattern in ReleaseSafe, and a
+//! struct written whole is filled with zeroes, whatever a request used of either. So the IR must be
+//! of a ReleaseSafe build. `zig build ledger` runs this on the server and compares the lines with
+//! src/write_ledger.txt (src/write_ledger.zig).
 
 const std = @import("std");
 const stdx = @import("stdx");
 
+const assert = std.debug.assert;
 const MiB = stdx.MiB;
 
 const log = std.log;
-pub const std_options = .{
+// Ours: typed. TigerBeetle's `main` does not compile as it is (only the tests below are built): std
+// asks for a `std.Options`, and `stdx.cut` gives a tuple, not a struct with a `suffix`.
+pub const std_options: std.Options = .{
     .log_level = .info,
 };
 
 const CLIArgs = union(enum) {
     memcpy: struct { bytes: u32 },
     funcsize,
+    // Ours: fills and moves too (`extract_write`).
+    writes: struct { bytes: u32 },
 };
 
 pub fn main() !void {
@@ -89,8 +107,13 @@ pub fn main() !void {
                 continue;
             }
             current_function_size += 1;
+            // Ours.
+            if (cli_args == .writes) {
+                try print_write(out_stream, function, line, cli_args.writes.bytes);
+                continue;
+            }
             if (stdx.cut(line, "@llvm.memcpy")) |cut| {
-                const size = extract_memcpy_size(cut.suffix) orelse {
+                const size = extract_memcpy_size(cut[1]) orelse {
                     log.err("can't parse memcpy call line={s}", .{line});
                     return error.BadMemcpy;
                 };
@@ -102,6 +125,82 @@ pub fn main() !void {
             }
         }
     }
+}
+
+/// Ours: `bytes kind function` when `line` is a fill, a copy or a move of a compile-time-known size
+/// over `bytes_min`.
+fn print_write(out_stream: anytype, function: []const u8, line: []const u8, bytes_min: u32) !void {
+    const kind, const call_suffix = extract_write(line) orelse return;
+    const size = extract_memcpy_size(call_suffix) orelse {
+        log.err("can't parse {s} call line={s}", .{ @tagName(kind), line });
+        return error.BadWrite;
+    };
+    if (size <= bytes_min) return;
+    var name_buf: [4096]u8 = undefined;
+    const name = strip_instance_numbers(function, &name_buf);
+    try out_stream.print("{} {s} {s}\n", .{ size, @tagName(kind), name });
+}
+
+const WriteKind = enum { memset, memcpy, memmove };
+
+/// Ours: which of LLVM's three writes the line calls, and what follows its name. All three have the
+/// size as their third argument.
+fn extract_write(line: []const u8) ?struct { WriteKind, []const u8 } {
+    inline for (comptime std.enums.values(WriteKind)) |kind| {
+        if (stdx.cut(line, "@llvm." ++ @tagName(kind))) |cut| return .{ kind, cut[1] };
+    }
+    return null;
+}
+
+test "extract_write" {
+    // A local declared `undefined`, in ReleaseSafe: filled with 0xAA.
+    const fill =
+        "  call void @llvm.memset.p0.i64(ptr noundef nonnull align 1 dereferenceable(262120) %5," ++
+        " i8 -86, i64 262120, i1 false), !dbg !7996";
+    const kind_fill, const suffix_fill = extract_write(fill).?;
+    try std.testing.expectEqual(WriteKind.memset, kind_fill);
+    try std.testing.expectEqual(262120, extract_memcpy_size(suffix_fill));
+
+    const move =
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %1, ptr align 8 %2, i64 %3, i1 false)";
+    const kind_move, const suffix_move = extract_write(move).?;
+    try std.testing.expectEqual(WriteKind.memmove, kind_move);
+    // A runtime size.
+    try std.testing.expectEqual(0, extract_memcpy_size(suffix_move));
+
+    try std.testing.expectEqual(null, extract_write("  call void @llvm.dbg.value(metadata i64 0)"));
+}
+
+/// Ours: the compiler numbers a generic function's instances (`__anon_102740`) in the order it
+/// meets them, so an edit anywhere renumbers them. Without the numbers a line of the ledger changes
+/// only with its write.
+fn strip_instance_numbers(name: []const u8, buf: []u8) []const u8 {
+    assert(name.len <= buf.len);
+    var name_len: usize = 0;
+    var rest = name;
+    while (stdx.cut(rest, "__anon_")) |cut| {
+        const before, const after = cut;
+        stdx.copy_disjoint(.inexact, u8, buf[name_len..], before);
+        name_len += before.len;
+        rest = std.mem.trimLeft(u8, after, "0123456789");
+        assert(rest.len < name.len);
+    }
+    stdx.copy_disjoint(.inexact, u8, buf[name_len..], rest);
+    name_len += rest.len;
+    assert(name_len <= name.len);
+    return buf[0..name_len];
+}
+
+test "strip_instance_numbers" {
+    const T = struct {
+        fn check(name: []const u8, want: []const u8) !void {
+            var buf: [128]u8 = undefined;
+            try std.testing.expectEqualStrings(want, strip_instance_numbers(name, &buf));
+        }
+    };
+    try T.check("sort.block.block__anon_50748", "sort.block.block");
+    try T.check("a.fType__anon_1.g__anon_22", "a.fType.g");
+    try T.check("main.server_run", "main.server_run");
 }
 
 /// Demangles function name by removing all comptime arguments (which are always inside `()`).

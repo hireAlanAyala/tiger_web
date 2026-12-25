@@ -290,6 +290,14 @@ pub fn build(b: *std.Build) void {
         .release_client_min = "0.0.0",
     });
 
+    // TigerBeetle's option (`build.zig:124`): the server's LLVM IR beside
+    // it, for `src/copyhound.zig` and for a person.
+    const emit_llvm_ir = b.option(
+        bool,
+        "emit-llvm-ir",
+        "Install the server's LLVM IR as zig-out/bin/tiger-web.ll",
+    ) orelse false;
+
     // --- Top-level steps declared up-front ---
     //
     // Mirrors TB's `tigerbeetle/build.zig:67-98` `build_steps` pattern: every
@@ -371,6 +379,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .stdx_module = stdx_module,
         .build_options = main_options,
+        .emit_llvm_ir = emit_llvm_ir,
     });
     build_check(b, .{ .check = steps.check }, .{
         .target = target,
@@ -582,6 +591,7 @@ fn build_tiger_web(
         optimize: std.builtin.OptimizeMode,
         stdx_module: *std.Build.Module,
         build_options: *std.Build.Step.Options,
+        emit_llvm_ir: bool,
     },
 ) *std.Build.Step.Compile {
     const exe = build_project.server_add(b, .{
@@ -593,6 +603,12 @@ fn build_tiger_web(
         .project_root = b.path(project_root(b)),
     });
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    if (options.emit_llvm_ir) {
+        steps.install.dependOn(&b.addInstallBinFile(
+            exe.getEmittedLlvmIr(),
+            "tiger-web.ll",
+        ).step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(steps.install);
