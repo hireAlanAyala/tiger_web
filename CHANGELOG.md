@@ -6,6 +6,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#95](https://github.com/hireAlanAyala/tiger_web/pull/95)
+
+  The build refuses a handler's SQL that does not fit the project's tables. Before, a misspelt
+  column passed the build and failed every request that ran it.
+
+  - Each statement is prepared by SQLite on the tables `schema.sql` makes, with the refusals the
+    server has (`src/framework/authorizer.zig`). New errors: `sql_column_unknown`,
+    `sql_table_unknown`, `sql_not_prepared`, and `sql_values_count` for a call that gives another
+    number of values than its SQL has parameters.
+  - Breaking for a project whose SQL never worked: SQL that always fails is an error of the build,
+    also where the handler catches it.
+  - `schema_object_differs` and `schema_rows_differ` show the first difference from both sides.
+
 - [#91](https://github.com/hireAlanAyala/tiger_web/pull/91)
 
   A new project type-checks, says once why its handlers do not load, and installs with no

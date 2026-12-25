@@ -384,7 +384,8 @@ const stamp_item_source =
     \\  if (ctx.data.mode === "types") {
     \\    let threw = "no-error";
     \\    try {
-    \\      await db.query("SELECT name FROM no_such_table WHERE id = ?1", ctx.id);
+    \\      // An integer overflow: the build finds nothing wrong with it.
+    \\      await db.query("SELECT abs(-9223372036854775808) AS n WHERE ?1 != ''", ctx.id);
     \\    } catch {
     \\      threw = "query-threw";
     \\    }

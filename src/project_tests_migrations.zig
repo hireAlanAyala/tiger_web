@@ -80,6 +80,15 @@ test "scaffolded project: under dev, a column is added as the guide says, and a 
         "SELECT id, name || ':' || weight AS name FROM items",
     );
     try dev.wait_until_body(.GET, "/", "anvil:0");
+    // Misspelt, it is an error at its place, and the server goes on.
+    const right = "SELECT id, name || ':' || weight AS name FROM items";
+    const wrong = "SELECT id, name || ':' || wieght AS name FROM items";
+    try project_tests.handler_edit(shell, dir, "src/list_items.ts", right, wrong);
+    try dev.wait_until_log_count("no column `wieght`; there is `items.weight`", 1);
+    try dev.wait_until_log_count("last changed by 0002_add_items_weight.sql, has: ", 1);
+    try dev.wait_until_log_count("build failed — still running the previous build", 2);
+    try dev.wait_until_body(.GET, "/", "anvil:0");
+    try project_tests.handler_edit(shell, dir, "src/list_items.ts", wrong, right);
 
     // 4. A migration that was applied is edited: the build cannot know,
     // the server refuses to start, and `dev` waits for the next save.

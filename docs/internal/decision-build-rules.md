@@ -87,7 +87,7 @@ change.
 |---|---|---|
 | **Universal** | the lifecycle: actions, phases, routes, statuses, workers, crons, live pages | `annotation_scanner.zig`, `annotation_statuses.zig`, `annotation_get_writes.zig` |
 | **Language** | how a sidecar's language is written: a function, a literal, a `return`, an import, the clock | `LanguageAdapter` in `annotation_scanner.zig`; `annotation_binding.zig`, `annotation_body_checks.zig`, `annotation_handle_checks.zig`, `annotation_handle_end.zig`, `client_literals.zig` |
-| **Database** | the SQL dialect, and what the database can prove | `annotation_sql.zig`, `annotation_migrations.zig`, `framework/migrations.zig` |
+| **Database** | the SQL dialect, and what the database can prove | `annotation_sql.zig`, `annotation_queries.zig`, `annotation_migrations.zig`, `framework/authorizer.zig`, `framework/migrations.zig` |
 | **Browser** | HTML, JavaScript in a page, assets, the engine | `client_*.zig`, `annotation_client.zig`, `annotation_files.zig` |
 
 Everywhere: a check returns a `Diagnostic` and prints nothing; its
@@ -175,5 +175,5 @@ group so that it can change without touching the others.
 - `annotation_scanner.zig` holds universal rules, the adapters and some
   SQL reading in one file, near the size limit. A rule that is added
   goes in its group's file and not there.
-- Handler SQL is not yet checked against the tables. Being built,
-  2026-12-25.
+- SQL that a Zig handler names by a constant is not checked against the
+  tables (`decision-database.md`, "Not done").

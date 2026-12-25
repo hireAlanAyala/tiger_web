@@ -81,6 +81,8 @@ comptime {
     _ = @import("build_diagnostic.zig");
     _ = @import("annotation_migrations.zig");
     _ = @import("annotation_migrations_test.zig");
+    _ = @import("annotation_queries.zig");
+    _ = @import("annotation_queries_test.zig");
     _ = @import("build_diagnostic_schema.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("reference.zig");

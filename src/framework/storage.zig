@@ -29,6 +29,7 @@ const wal = @import("wal.zig");
 const revocations = @import("revocations.zig");
 const marks = @import("marks.zig");
 const migrations = @import("migrations.zig");
+const authorizer = @import("authorizer.zig");
 const sqlite = @import("sqlite.zig");
 const log = marks.wrap_log(std.log.scoped(.storage));
 
@@ -110,34 +111,12 @@ fn framework_statement_end() void {
 }
 
 /// SQLite's authorizer (`sqlite3_set_authorizer`), called for every
-/// action of a statement while it is prepared. For a statement that is
-/// not the framework's own (`framework_statement`) it denies, so the
-/// prepare fails with `SQLITE_AUTH`:
-///
-/// - any action on a table, index, trigger or view whose name begins
-///   with `reserved_prefix`: reading or writing it, creating, dropping
-///   or altering it, a trigger on it, an index of it, a PRAGMA that
-///   names it (`table_info`). A trigger or view of the project's that
-///   reads or writes it is denied too: SQLite asks about the actions
-///   of the trigger and view bodies a statement runs, when it prepares
-///   that statement;
-/// - ATTACH and DETACH: another connection's file, or this one's under
-///   another name, would reach the table as a table of another schema;
-/// - `PRAGMA writable_schema`: with it, a write to `sqlite_master` could
-///   redefine the table. Without it SQLite refuses such writes itself;
-/// - a table, index, trigger or view made, changed or dropped: tables
-///   change in a migration only, which the record knows of
-///   (`migrations.zig`). A server whose tables a handler had changed
-///   would not start again;
-/// - the PRAGMAs that turn a check of the rows off, for every statement
-///   after them on the server's one connection: `foreign_keys`,
-///   `defer_foreign_keys` (a violation would then fail the COMMIT, which
-///   stops the server, and not its statement), `ignore_check_constraints`.
-///
-/// Everything else is allowed, as it was before: the authorizer adds
-/// refusals, it gives no statement anything SQLite would not. What it
-/// allows it also records: the tables the statement reads and writes
-/// (`capture_action`).
+/// action of a statement while it is prepared. A statement that is not
+/// the framework's own (`framework_statement`) is held to
+/// `authorizer.denied`, which says what a handler's SQL may not do and
+/// why, and which the build asks too; a denied action fails the prepare
+/// with `SQLITE_AUTH`. What it allows it also records: the tables the
+/// statement reads and writes (`capture_action`).
 pub fn authorize(
     user_data: ?*anyopaque,
     action: c_int,
@@ -154,69 +133,10 @@ pub fn authorize(
         assert(capture == null);
         return c.SQLITE_OK;
     }
-    const denied = switch (action) {
-        c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
-        c.SQLITE_PRAGMA => pragma_denied(argument_first) or name_reserved(argument_second),
-        // An object's name, and for an index or a trigger its table's.
-        c.SQLITE_CREATE_INDEX,
-        c.SQLITE_CREATE_TABLE,
-        c.SQLITE_CREATE_TEMP_INDEX,
-        c.SQLITE_CREATE_TEMP_TABLE,
-        c.SQLITE_CREATE_TEMP_TRIGGER,
-        c.SQLITE_CREATE_TEMP_VIEW,
-        c.SQLITE_CREATE_TRIGGER,
-        c.SQLITE_CREATE_VIEW,
-        c.SQLITE_DROP_INDEX,
-        c.SQLITE_DROP_TABLE,
-        c.SQLITE_DROP_TEMP_INDEX,
-        c.SQLITE_DROP_TEMP_TABLE,
-        c.SQLITE_DROP_TEMP_TRIGGER,
-        c.SQLITE_DROP_TEMP_VIEW,
-        c.SQLITE_DROP_TRIGGER,
-        c.SQLITE_DROP_VIEW,
-        => !script_statement or name_reserved(argument_first) or
-            name_reserved(argument_second),
-        // The table (or index) first; for READ and UPDATE a column next.
-        c.SQLITE_INSERT,
-        c.SQLITE_DELETE,
-        c.SQLITE_READ,
-        c.SQLITE_UPDATE,
-        c.SQLITE_ANALYZE,
-        c.SQLITE_REINDEX,
-        => name_reserved(argument_first),
-        c.SQLITE_CREATE_VTABLE,
-        c.SQLITE_DROP_VTABLE,
-        => !script_statement or name_reserved(argument_first),
-        // The database's name first, the table's next.
-        c.SQLITE_ALTER_TABLE => !script_statement or name_reserved(argument_second),
-        else => false,
-    };
-    if (denied) return c.SQLITE_DENY;
+    const by: authorizer.By = if (script_statement) .script else .handler;
+    if (authorizer.denied(by, action, argument_first, argument_second)) return c.SQLITE_DENY;
     capture_action(action, argument_first, argument_second);
     return c.SQLITE_OK;
-}
-
-/// The name begins with `reserved_prefix`, in any case. Null (an
-/// argument the action does not have) is no name.
-fn name_reserved(name: [*c]const u8) bool {
-    if (name == null) return false;
-    const text = std.mem.span(name);
-    if (text.len < reserved_prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(text[0..reserved_prefix.len], reserved_prefix);
-}
-
-fn pragma_denied(name: [*c]const u8) bool {
-    if (name == null) return true;
-    const denied = [_][]const u8{
-        "writable_schema",
-        "foreign_keys",
-        "defer_foreign_keys",
-        "ignore_check_constraints",
-    };
-    for (denied) |pragma| {
-        if (std.ascii.eqlIgnoreCase(std.mem.span(name), pragma)) return true;
-    }
-    return false;
 }
 
 /// Prepare one of the framework's statements that the connection keeps
