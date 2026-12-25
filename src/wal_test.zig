@@ -1205,6 +1205,51 @@ test "WAL: a log in another format version is refused, not misread" {
     try testing.expectEqual(size_before, (try std.fs.cwd().statFile(test_path())).size);
 }
 
+test "WAL: an entry says the migration of its tables, from format version 6 on" {
+    cleanup();
+    defer cleanup();
+
+    const writes = sample_writes();
+    var scratch: [4096]u8 = undefined;
+    var offsets: [2]u64 = undefined;
+    {
+        var wal = try Wal.init(test_path(), null, marker.identity());
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u32, 0), wal.migration);
+        wal.migration = 3;
+        for (&offsets) |*offset| {
+            offset.* = @intCast((try std.posix.fstat(wal.fd)).size);
+            const written = writes.data[0..writes.len];
+            wt.append_writes(&wal, &marker, .create_product, 9200, written, 1, "", 0, &scratch);
+        }
+    }
+    const file = try std.fs.cwd().openFileZ(test_path(), .{});
+    defer file.close();
+
+    // The root is written before the migrations are applied.
+    for ([_]u64{ 0, offsets[0], offsets[1] }, [_]u32{ 0, 3, 3 }) |offset, migration| {
+        var hdr: wal_mod.EntryHeader = undefined;
+        const size = try file.preadAll(std.mem.asBytes(&hdr), offset);
+        try testing.expectEqual(@as(usize, @sizeOf(wal_mod.EntryHeader)), size);
+        try testing.expectEqual(migration, hdr.migration);
+    }
+    {
+        var wal = try Wal.init(test_path(), null, marker.identity());
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(u64, 3), wal.op);
+    }
+
+    // No server of version 5 wrote these bytes: they were zero.
+    const version_offset = @offsetOf(wal_mod.EntryHeader, "version");
+    try entry_rewrite(offsets[1], version_offset, wal_mod.format_version_migration - 1);
+    var wal = try Wal.init(test_path(), null, marker.identity());
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u64, 2), wal.op);
+}
+
 test "skip_writes_section: a parameter that runs past the body is refused" {
     // One write: [sql_len: u16 BE][sql][param_count][params]. Each
     // parameter cut short used to give back a position past the body.

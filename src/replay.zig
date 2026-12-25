@@ -23,6 +23,9 @@ const message = @import("project").message;
 const protocol = @import("framework/protocol.zig");
 const revocations = @import("framework/revocations.zig");
 const Storage = @import("app.zig").Storage;
+const schema = @import("app.zig").schema;
+const migrations = @import("framework/migrations.zig");
+const wal_testing = @import("wal_testing.zig");
 
 const EntryHeader = wal_mod.EntryHeader;
 const Wal = wal_mod.WalType(message.Operation);
@@ -275,7 +278,7 @@ fn inspect(args: InspectArgs) void {
         // Summary line — always show flags/dispatch info when present.
         if (entry_resolves(&hdr)) |resolves| {
             stdout.print("op={d} {s} [{s} completes_op={d} index={d}] " ++
-                "writes={d} dispatches={d} ts={d} len={d}\n", .{
+                "writes={d} dispatches={d} ts={d} len={d} migration={d}\n", .{
                 hdr.op,
                 op_name,
                 resolves,
@@ -285,14 +288,16 @@ fn inspect(args: InspectArgs) void {
                 hdr.dispatch_count,
                 hdr.timestamp,
                 hdr.entry_len,
+                hdr.migration,
             }) catch {};
         } else if (hdr.dispatch_count > 0) {
-            stdout.print("op={d} {s} writes={d} dispatches={d} ts={d} len={d}\n", .{
-                hdr.op, op_name, hdr.write_count, hdr.dispatch_count, hdr.timestamp, hdr.entry_len,
+            stdout.print("op={d} {s} writes={d} dispatches={d} ts={d} len={d} migration={d}\n", .{
+                hdr.op,        op_name,       hdr.write_count, hdr.dispatch_count, hdr.timestamp,
+                hdr.entry_len, hdr.migration,
             }) catch {};
         } else {
-            stdout.print("op={d} {s} writes={d} ts={d} len={d}\n", .{
-                hdr.op, op_name, hdr.write_count, hdr.timestamp, hdr.entry_len,
+            stdout.print("op={d} {s} writes={d} ts={d} len={d} migration={d}\n", .{
+                hdr.op, op_name, hdr.write_count, hdr.timestamp, hdr.entry_len, hdr.migration,
             }) catch {};
         }
 
@@ -373,54 +378,115 @@ fn replay(args: ReplayArgs) void {
     const fd = open_wal(args.path);
     defer std.posix.close(fd);
 
-    const file_size = get_file_size(fd);
+    var number: u16 = 0;
+    var storage = database_open(to_sentinel(args.db), &number);
+    defer storage.deinit();
+
     const stdout = std.io.getStdOut().writer();
+    const replayed = entries_replay(fd, &storage, number, args.@"stop-at", stdout.any());
+    const how = if (replayed.migration_other == null) "complete" else "stopped";
+    stdout.print("replay {s}: {d} entries applied\n", .{ how, replayed.applied }) catch {};
+    if (replayed.migration_other) |*hdr| {
+        migration_other_write(std.io.getStdErr().writer(), hdr, number) catch {};
+        // A script must not take what was replayed for the whole log.
+        std.process.exit(1);
+    }
+}
+
+/// The database to replay into, and the number of its last migration.
+/// One that has tables stays at its number, whatever this tool was built
+/// with: the log's SQL is for the tables as they were then. A new one is
+/// given this tool's.
+fn database_open(path: [:0]const u8, number: *u16) Storage {
+    var storage = Storage.open(path) catch fatal("failed to open database");
+    number.* = migrations.number_read(storage.db) catch
+        fatal("the database's record of its migrations cannot be read");
+    if (number.* > 0) {
+        storage.journal_begin();
+        storage.ready();
+        return storage;
+    }
+    storage.deinit();
+    storage = Storage.init(path) catch fatal("failed to open database");
+    number.* = @intCast(schema.migrations.len);
+    return storage;
+}
+
+const Replayed = struct {
+    applied: u64 = 0,
+    /// The entry it stopped before: its SQL was written for the tables
+    /// of another migration than the database's.
+    migration_other: ?EntryHeader = null,
+};
+
+/// Replay the log's entries from the first, up to `op_last` when it is
+/// given, onto a database whose last migration is `number`. It stops
+/// before the first entry of another one: run on other tables, its SQL
+/// would fail, or write a row no server would have.
+fn entries_replay(
+    fd: std.posix.fd_t,
+    storage: *Storage,
+    number: u16,
+    op_last: ?u64,
+    writer: std.io.AnyWriter,
+) Replayed {
+    const file_size = get_file_size(fd);
     var buf = alloc_entry_buf();
     defer free_entry_buf(buf);
 
-    // Open target database.
-    var storage = Storage.init(to_sentinel(args.db)) catch {
-        fatal("failed to open database");
-    };
-    defer storage.deinit();
-
-    var offset: u64 = 0;
-    var entries_replayed: u64 = 0;
-
-    // Skip root.
-    {
-        const root = read_header(fd, 0) orelse fatal_ret("cannot read root");
-        offset = root.entry_len;
-    }
-
+    var result: Replayed = .{};
+    const root = read_header(fd, 0) orelse fatal_ret("cannot read root");
+    var offset: u64 = root.entry_len;
     while (offset < file_size) {
         const hdr = read_header(fd, offset) orelse break;
         if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > wal_mod.entry_max) break;
         if (offset + hdr.entry_len > file_size) break;
-
-        if (args.@"stop-at") |stop| {
-            if (hdr.op > stop) break;
-        }
+        if (op_last) |last| if (hdr.op > last) break;
 
         if (entry_replays(&hdr)) {
-            // Read full entry.
+            if (hdr.migration != number) {
+                result.migration_other = hdr;
+                break;
+            }
             const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
             if (n != hdr.entry_len) break;
-
-            if (replay_entry(&storage, buf[0..hdr.entry_len])) {
-                entries_replayed += 1;
-                log.debug("op={d} {s} writes={d} revoke={d} — applied", .{
+            if (replay_entry(storage, buf[0..hdr.entry_len])) {
+                result.applied += 1;
+                log.debug("op={d} {s} writes={d} revoke={d}, applied", .{
                     hdr.op, op_name_or_unknown(hdr.operation), hdr.write_count, hdr.revoke,
                 });
             } else {
-                stdout.print("warning: op={d} write failed, rolled back\n", .{hdr.op}) catch {};
+                writer.print("warning: op={d} write failed, rolled back\n", .{hdr.op}) catch {};
             }
         }
-
         offset += hdr.entry_len;
     }
+    return result;
+}
 
-    stdout.print("replay complete: {d} entries applied\n", .{entries_replayed}) catch {};
+/// Why the replay stopped before `hdr`, and what to do.
+fn migration_other_write(w: anytype, hdr: *const EntryHeader, number: u16) !void {
+    assert(hdr.migration != number);
+    try w.print("stopped before op {d}: ", .{hdr.op});
+    if (hdr.migration == 0) {
+        try w.writeAll("the server that wrote it did not record its migration");
+    } else {
+        try w.print("it was written under migration {d}", .{hdr.migration});
+    }
+    try w.print(", and the database is at migration {d}: its SQL is for other tables. ", .{
+        number,
+    });
+    if (hdr.migration > 0 and hdr.migration < number) {
+        try w.print("Give a copy of the database made before migration {d} was applied\n", .{
+            hdr.migration + 1,
+        });
+    } else {
+        // The log is replayed from its first entry, so no database takes
+        // both sides of a migration.
+        try w.print("`tiger-replay inspect --verbose --after={d}` shows it and what follows\n", .{
+            hdr.op - 1,
+        });
+    }
 }
 
 /// How an entry resolves a worker's dispatch, by the name of its kind
@@ -509,36 +575,14 @@ fn query(args: QueryArgs) void {
     const fd = open_wal(args.path);
     defer std.posix.close(fd);
 
-    const file_size = get_file_size(fd);
-    var buf = alloc_entry_buf();
-    defer free_entry_buf(buf);
-
-    var storage = Storage.init(to_sentinel(args.db)) catch {
-        fatal("failed to open database");
-    };
+    var number: u16 = 0;
+    var storage = database_open(to_sentinel(args.db), &number);
     defer storage.deinit();
 
-    // Replay entries (optionally up to --stop-at).
-    var offset: u64 = 0;
-    {
-        const root = read_header(fd, 0) orelse fatal_ret("cannot read root");
-        offset = root.entry_len;
-    }
-    while (offset < file_size) {
-        const hdr = read_header(fd, offset) orelse break;
-        if (hdr.entry_len < @sizeOf(EntryHeader) or hdr.entry_len > wal_mod.entry_max) break;
-        if (offset + hdr.entry_len > file_size) break;
-        if (args.@"stop-at") |stop| {
-            if (hdr.op > stop) break;
-        }
-
-        if (entry_replays(&hdr)) {
-            const n = std.posix.pread(fd, buf[0..hdr.entry_len], offset) catch break;
-            if (n != hdr.entry_len) break;
-            _ = replay_entry(&storage, buf[0..hdr.entry_len]);
-        }
-        offset += hdr.entry_len;
-    }
+    const stderr = std.io.getStdErr().writer();
+    const replayed = entries_replay(fd, &storage, number, args.@"stop-at", stderr.any());
+    // The query is answered from what was replayed, as with --stop-at.
+    if (replayed.migration_other) |*hdr| migration_other_write(stderr, hdr, number) catch {};
 
     // Execute the user's query, which `Storage.prepare_raw` takes
     // only of a length a statement can be.
@@ -648,7 +692,7 @@ fn free_entry_buf(buf: []align(@alignOf(EntryHeader)) u8) void {
 /// The flags parser returns []const u8 but the underlying argv is [:0].
 fn to_sentinel(path: []const u8) [:0]const u8 {
     assert(path.ptr[path.len] == 0); // argv is null-terminated
-    return path[0..path.len :0];
+    return path.ptr[0..path.len :0];
 }
 
 fn open_wal(path: []const u8) std.posix.fd_t {
@@ -713,4 +757,64 @@ test "execute_entry_writes round trip" {
     try std.testing.expect(row != null);
     try std.testing.expectEqual(@as(i64, 42), row.?.id);
     try std.testing.expectEqualStrings("Hello", std.mem.sliceTo(&row.?.name, 0));
+}
+
+test "replay stops where the log's migration changes, and says why" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buffer);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buffer, "{s}/log.wal", .{dir});
+
+    const sql = "INSERT INTO t VALUES (1)";
+    var writes: [2 + sql.len + 1]u8 = undefined;
+    std.mem.writeInt(u16, writes[0..2], sql.len, .big);
+    stdx.copy_disjoint(.exact, u8, writes[2..][0..sql.len], sql);
+    writes[2 + sql.len] = 0; // No parameters.
+    var marker = wal_testing.Marker{};
+    {
+        var wal = try Wal.init(path, null, marker.identity());
+        defer wal.deinit();
+
+        var scratch: [1024]u8 = undefined;
+        for ([_]u32{ 1, 1, 2, 2, 2 }) |migration| {
+            wal.migration = migration;
+            const operation: message.Operation = .create_product;
+            wal_testing.append_writes(&wal, &marker, operation, 9000, &writes, 1, "", 0, &scratch);
+        }
+    }
+    const fd = open_wal(path);
+    defer std.posix.close(fd);
+
+    // A copy at migration 1 has the first two entries, and one at 2 has
+    // none: the log is replayed from its first.
+    for ([_]struct { u16, i64, u64, []const u8 }{
+        .{ 1, 2, 3, "stopped before op 3: it was written under migration 2, and the database is " ++
+            "at migration 1: its SQL is for other tables. `tiger-replay inspect --verbose " ++
+            "--after=2` shows it and what follows\n" },
+        .{ 2, 0, 1, "stopped before op 1: it was written under migration 1, and the database is " ++
+            "at migration 2: its SQL is for other tables. Give a copy of the database made " ++
+            "before migration 2 was applied\n" },
+    }) |case| {
+        const number, const rows, const stopped, const words = case;
+        var storage = try Storage.init(":memory:");
+        defer storage.deinit();
+
+        storage.script_execute("CREATE TABLE t (id INTEGER);");
+        const replayed =
+            entries_replay(fd, &storage, number, null, std.io.null_writer.any());
+        try std.testing.expectEqual(@as(u64, @intCast(rows)), replayed.applied);
+        const Row = struct { count: i64 };
+        const row = storage.query(Row, "SELECT count(*) AS count FROM t;", .{}).?;
+        try std.testing.expectEqual(rows, row.count);
+        const hdr = replayed.migration_other.?;
+        try std.testing.expectEqual(stopped, hdr.op);
+        var said = std.ArrayList(u8).init(std.testing.allocator);
+        defer said.deinit();
+
+        try migration_other_write(said.writer(), &hdr, number);
+        try std.testing.expectEqualStrings(words, said.items);
+    }
 }

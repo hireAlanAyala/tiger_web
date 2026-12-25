@@ -239,6 +239,8 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     });
     if (refusal_migrate) |refusal| return database_refused(&refusal, opts.db);
     storage.ready();
+    assert(wal.migration == 0);
+    wal.migration = @intCast(App.schema.migrations.len);
 
     var sm = StateMachine.init(
         &storage,

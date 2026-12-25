@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
 const paths = @import("framework/testing/paths.zig");
 const Shell = @import("shell.zig");
+const EntryHeader = @import("framework/wal.zig").EntryHeader;
 
 const ProjectServer = project_tests.ProjectServer;
 const cli_exe = @import("test_options").cli_exe;
@@ -344,6 +345,21 @@ test "scaffolded project: a worker pending across a migration ends on the new ta
 
     try next.wait_until_log_count("built.db: applying migration 2", 1);
     try next.wait_until_body(.GET, "/", "<p>late:no_answer:7</p>");
+
+    // Each entry of the log says which tables its SQL was written for.
+    const log = try built.dir.readFileAlloc(shell.arena.allocator(), "built.db.wal", 1 << 24);
+    var entries: [2]u32 = .{ 0, 0 };
+    var migration_last: u32 = 0;
+    var offset: usize = 0;
+    while (offset + @sizeOf(EntryHeader) <= log.len) {
+        const hdr = std.mem.bytesToValue(EntryHeader, log[offset..][0..@sizeOf(EntryHeader)]);
+        try std.testing.expect(hdr.migration >= migration_last);
+        migration_last = hdr.migration;
+        if (hdr.op > 0) entries[hdr.migration - 1] += 1;
+        offset += hdr.entry_len;
+    }
+    try std.testing.expect(entries[0] >= 2);
+    try std.testing.expect(entries[1] >= 1);
 }
 
 test "scaffolded project: the Dockerfile's command makes the tables and serves" {

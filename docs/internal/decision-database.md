@@ -50,6 +50,10 @@ reads it but the comparison.
 
 `PRAGMA user_version` is not used.
 
+Each entry of the write-ahead log names the last migration too. Its SQL
+is for the tables of that migration, so `tiger-replay` stops before the
+first entry of another one than the database's.
+
 ## A start
 
 The order in `server_run` (`src/main.zig`), and what a crash at each

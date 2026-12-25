@@ -1809,7 +1809,6 @@ Reported by the same checks and not yet looked at again:
   the items of 2026-12-09.
 - The build plans a query assigned inside an `if` or a `while` for
   one trip, and the server then runs it on every request.
-- `tiger-replay` panics on any file path (`src/replay.zig:623`).
 - The scanner (taking stock, 2026-12-07): a status returned through a
   variable was not seen (refused since 2026-12-22,
   `status_not_literal`); more than 16 statuses in one handle fail

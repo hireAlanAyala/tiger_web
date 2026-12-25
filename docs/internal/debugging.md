@@ -77,6 +77,8 @@ tiger-replay replay tiger_web.db.wal empty_snapshot.db
 tiger-replay replay --stop-at=47 --trace tiger_web.db.wal empty_snapshot.db
 ```
 
+Each entry says the last migration of the tables its SQL was written for. The replay runs only entries of the database's own migration: before the first of another one it stops, says which, and exits with 1. A new database gets the tables of the project the tool was built with.
+
 After replay, the work database (`<wal>.replay.db`) has the full schema with typed columns and indexes. Query it with `sqlite3` directly.
 
 ## When to use what

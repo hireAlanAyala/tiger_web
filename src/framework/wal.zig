@@ -54,7 +54,10 @@
 //!   [u8 completes_index]  with completes_op: which of that entry's dispatches
 //!   [u8 version]          the format version the entry was written in
 //!   [u8 revoke]           1: the body ends with a revocation; else 0
-//!   [12 bytes reserved]   zero
+//!   [u32 migration]       the last migration of the tables its SQL was
+//!                         written for (`migrations.zig`); 0 in the root
+//!                         and in an entry of a version before 6
+//!   [8 bytes reserved]    zero
 //!
 //! Body: variable-size, sections in order.
 //!   [writes...]           write_count × { u16 sql_len, sql, u8 param_count, params }
@@ -331,7 +334,10 @@ pub const RunEnded = struct {
 /// it does not take for an entry, and sets it and all after it aside
 /// (`kind_unknown` refuses a whole entry of a kind its version lacks;
 /// an entry of a version it does not read is not whole to it): a
-/// downgrade is not supported.
+/// downgrade is not supported. Version 6: the `migration` field, of
+/// bytes that were zero until then. A start reads it and does nothing
+/// with it: `tiger-replay` stops where it changes (`replay.zig`),
+/// because the SQL after it was written for other tables.
 ///
 /// Entries are written in this version. A log is read when its root
 /// and each of its entries are of a version from
@@ -347,13 +353,16 @@ pub const RunEnded = struct {
 /// first entry of version 4, which it does not take for an entry, and
 /// sets that entry and all after it aside: a downgrade on such a log
 /// is not supported.
-pub const format_version: u8 = 5;
+pub const format_version: u8 = 6;
 
 /// The oldest version a log is read in: 3, the version of the logs
 /// written before the entry kinds of 4 (`format_version`), which a
 /// start reads as it reads its own. Their dispatches that no entry
 /// resolves are ended at the start as any others.
 pub const format_version_oldest_read: u8 = 3;
+
+/// The first version whose entries say the migration of their tables.
+pub const format_version_migration: u8 = 6;
 
 /// A log, or an entry, of `version` is read.
 pub fn version_read(version: u8) bool {
@@ -368,7 +377,7 @@ pub fn entry_kind_known(version: u8, flags: u8) bool {
     const last: EntryFlags = switch (version) {
         3 => .dead_dispatch,
         4 => .completion_failure,
-        5 => .run_ended,
+        5, 6 => .run_ended,
         else => unreachable,
     };
     return flags <= @intFromEnum(last);
@@ -499,17 +508,23 @@ pub const EntryHeader = extern struct {
     /// normal entry, or one in an operation's transaction, has one. Read
     /// from disk as a number.
     revoke: u8 = 0, // 1 byte, @67
+    /// The last migration of the tables the entry's SQL was written
+    /// for (`Wal.migration`). Zero in the root, which is written before
+    /// the migrations are applied, and in an entry of a version before
+    /// `format_version_migration`.
+    migration: u32 = 0, // 4 bytes, @68
     /// Zero. Room for the header to grow without moving a field.
-    reserved: [12]u8 = [_]u8{0} ** 12, // 12 bytes, @68
+    reserved: [8]u8 = [_]u8{0} ** 8, // 8 bytes, @72
 
     comptime {
-        // Fields: 16+16+8+8+8+4+2+1+1+1+1+1+1+12 = 80 bytes, no tail padding.
+        // Fields: 16+16+8+8+8+4+2+1+1+1+1+1+1+4+8 = 80 bytes, no tail padding.
         assert(@sizeOf(EntryHeader) == 80);
         assert(@offsetOf(EntryHeader, "operation") == 60);
         assert(@offsetOf(EntryHeader, "completes_index") == 65);
         assert(@offsetOf(EntryHeader, "version") == 66);
         assert(@offsetOf(EntryHeader, "revoke") == 67);
-        assert(@offsetOf(EntryHeader, "reserved") == 68);
+        assert(@offsetOf(EntryHeader, "migration") == 68);
+        assert(@offsetOf(EntryHeader, "reserved") == 72);
         assert(stdx.no_padding(EntryHeader));
     }
 
@@ -623,6 +638,11 @@ pub fn WalType(comptime Operation: type) type {
 
         /// What this start found in the file (`Recovery`).
         recovery: Recovery,
+        /// The number of the last migration of the database's tables,
+        /// put in every entry: set once, when a start has applied its
+        /// migrations and before it appends anything. 0 in a test that
+        /// has none.
+        migration: u32,
         /// An entry assembled and not yet written: between
         /// `prepare_*` and `commit_prepared`.
         prepared: ?Prepared,
@@ -879,6 +899,7 @@ pub fn WalType(comptime Operation: type) type {
                 .recovery = result.recovery,
                 .prepared = null,
                 .op_uncommitted = 0,
+                .migration = 0,
             };
             wal.invariants();
             return wal;
@@ -1287,6 +1308,7 @@ pub fn WalType(comptime Operation: type) type {
             // Written as zero by every version that writes this
             // header; anything else was not written by one.
             if (!stdx.zeroed(&hdr.reserved)) return null;
+            if (hdr.version < format_version_migration and hdr.migration != 0) return null;
             return hdr;
         }
 
@@ -1856,6 +1878,8 @@ pub fn WalType(comptime Operation: type) type {
             assert(hdr.op == wal.op);
             assert(wal.prepared == null);
             assert(hdr.revoke == 0);
+            assert(hdr.migration == 0);
+            hdr.migration = wal.migration;
             if (revoke) |cutoff| {
                 assert(hdr.entry_flags == .normal or hdr.entry_flags.in_transaction());
                 assert(cutoff.user != 0);
