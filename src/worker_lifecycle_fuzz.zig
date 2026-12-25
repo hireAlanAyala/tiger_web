@@ -112,6 +112,7 @@ const constants = @import("framework/constants.zig");
 const wal = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const protocol = @import("framework/protocol.zig");
+const shm_process = @import("framework/shm_process.zig");
 const App = @import("app.zig");
 const harness = @import("sim_sidecar_harness.zig");
 
@@ -1008,17 +1009,14 @@ fn workers_act(env: *Env) void {
 /// The server waits for the process: it has written nothing since the
 /// server's last frame in the slot.
 fn worker_turn(h: *TestHarness, slot: u8) bool {
-    const dispatch = &h.server.worker_dispatch;
-    const header = &dispatch.region.?.slots[slot].header;
-    return @atomicLoad(u32, &header.sidecar_seq, .acquire) != dispatch.server_seqs[slot];
+    return shm_process.worker_turn(&h.server.worker_dispatch.region.?.slots[slot]);
 }
 
 /// The slot names the process: its run is not over. A stopped run's
 /// slot no longer does (`WorkerDispatch.stop`), and that is how its
 /// process learns of the stop.
 fn worker_owns(h: *TestHarness, slot: u8, process: u64) bool {
-    const header = &h.server.worker_dispatch.region.?.slots[slot].header;
-    return @atomicLoad(u64, &header.owner, .acquire) == process;
+    return shm_process.owned(&h.server.worker_dispatch.region.?.slots[slot], process);
 }
 
 fn run_act(env: *Env, index: usize) void {

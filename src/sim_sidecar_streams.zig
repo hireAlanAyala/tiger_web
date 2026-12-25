@@ -23,7 +23,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
-const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
@@ -146,11 +146,8 @@ fn refusal_retry(h: *TestHarness, client: usize) !u32 {
 /// The simulated sidecar takes the CALL in flight on `slot` for one it
 /// has run, and does not answer it until `call_release`.
 fn call_hold(h: *TestHarness, slot: usize) u32 {
-    const header = &h.server.shm_bus.region.?.slots[slot].header;
-    const server_seq = @atomicLoad(u32, &header.server_seq, .acquire);
-    assert(shm_layout.sequence_new(server_seq, h.sidecar.last_seen_server_seq[slot]));
-    h.sidecar.last_seen_server_seq[slot] = server_seq;
-    return server_seq;
+    const shm_slot = &h.server.shm_bus.region.?.slots[slot];
+    return shm_process.observe(shm_slot, &h.sidecar.last_seen_server_seq[slot]).?;
 }
 
 fn call_release(h: *TestHarness, slot: usize, server_seq: u32) void {

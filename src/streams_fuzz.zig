@@ -76,7 +76,7 @@ const PRNG = stdx.PRNG;
 const fuzz = @import("fuzz_lib.zig");
 const protocol = @import("framework/protocol.zig");
 const constants = @import("framework/constants.zig");
-const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const sse = @import("framework/sse.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
@@ -2192,13 +2192,14 @@ fn calls_take(env: *Env) void {
     if (!env.server.sidecar_any_ready()) return;
     const region = env.server.shm_bus.region orelse return;
     for (&region.slots, &env.seen, 0..) |*slot, *seen, index| {
-        const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-        if (!shm_layout.sequence_new(server_seq, seen.*)) continue;
-        seen.* = server_seq;
-        if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) continue;
-        if (slot.header.request_crc == 0) continue;
+        const taken = switch (shm_process.call_take(slot, seen, env.process)) {
+            .call => |taken| taken,
+            .none, .other, .empty => continue,
+            .unreadable => unreachable,
+        };
+        const server_seq = taken.sequence;
         pending_clear(env, index);
-        const call = call_read(env, @intCast(index));
+        const call = call_read(@intCast(index), taken);
         const watcher_index = call_watcher(env, call);
         if (watcher_index) |watcher| {
             env.watchers[watcher].calls += 1;
@@ -2242,23 +2243,16 @@ const Call = struct {
     const Function = enum { handle_render, route_prefetch, submitted_prefetch };
 };
 
-fn call_read(env: *Env, slot_index: u8) Call {
-    const slot = &env.server.shm_bus.region.?.slots[slot_index];
-    const request_len = slot.header.request_len;
-    assert(request_len <= protocol.frame_max);
-    assert(shm_layout.crc_frame(request_len, &slot.request) == slot.header.request_crc);
-    // [tag][request_id: u64 BE][name_len: u16 BE][name][context][args]
-    const payload = slot.request[0..request_len];
-    assert(payload[0] == @intFromEnum(protocol.CallTag.call));
-    const name_len = std.mem.readInt(u16, payload[9..11], .big);
-    const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
+fn call_read(slot_index: u8, taken: shm_process.Call) Call {
+    // [context][args]
+    const context = protocol.operation_context_read(taken.args).?;
     return .{
         .slot = slot_index,
-        .request_id = std.mem.readInt(u64, payload[1..9], .big),
-        .function = std.meta.stringToEnum(Call.Function, payload[11..][0..name_len]).?,
+        .request_id = taken.request_id,
+        .function = std.meta.stringToEnum(Call.Function, taken.name).?,
         .visitor = context.visitor,
         .user = context.user,
-        .args = payload[11 + name_len + protocol.operation_context_size ..],
+        .args = taken.args[protocol.operation_context_size..],
     };
 }
 
@@ -2311,9 +2305,12 @@ fn call_answer(env: *Env, slot_index: usize, server_seq: u32) void {
     if (!env.server.sidecar_any_ready()) return;
     const slot = &env.server.shm_bus.region.?.slots[slot_index];
     // Withdrawn since, or another CALL in its place (taken this step).
-    if (@atomicLoad(u32, &slot.header.server_seq, .acquire) != server_seq) return;
-    if (slot.header.request_crc == 0) return;
-    const call = call_read(env, @intCast(slot_index));
+    const taken = switch (shm_process.call_holds(slot, server_seq)) {
+        .call => |taken| taken,
+        .none, .empty => return,
+        .other, .unreadable => unreachable,
+    };
+    const call = call_read(@intCast(slot_index), taken);
     switch (call.function) {
         .handle_render => handle_render_answer(env, call),
         // A transfer and a stream's page both run their queries on one
@@ -2529,10 +2526,5 @@ fn answer_tail_encode(encoder: *Encoder, page: ?[]const u8) void {
 fn result_write(env: *Env, call: Call, flag: protocol.ResultFlag, data: []const u8) void {
     const slot = &env.server.shm_bus.region.?.slots[call.slot];
     const len = protocol.build_result(&slot.response, call.request_id, flag, data).?;
-    const response_len: u32 = @intCast(len);
-    slot.header.response_len = response_len;
-    slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
-    slot.header.slot_state = .result_written;
-    const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
+    shm_process.call_answer(slot, @intCast(len));
 }

@@ -6,7 +6,6 @@ const std = @import("std");
 const paths = @import("framework/testing/paths.zig");
 const stdx = @import("stdx");
 const assert = std.debug.assert;
-const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("framework/protocol.zig");
 const App = @import("app.zig");
 const Storage = App.Storage;
@@ -24,7 +23,7 @@ pub const Supervision = @import("framework/supervision.zig").SupervisionType(Ser
 /// the tests assert it from the response (`SimIO.HttpResponse.failure`).
 pub const FailureOutcome = @import("framework/failure_page.zig").Outcome;
 const build_wire_frame = @import("sim_io.zig").build_wire_frame;
-const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 const sse = @import("framework/sse.zig");
@@ -736,32 +735,22 @@ pub const SimSidecar = struct {
         const region = self.shm_bus.region orelse return;
 
         for (&region.slots, &self.last_seen_server_seq, 0..) |*shm_slot, *last_seq, slot_idx| {
-            const server_seq = @atomicLoad(u32, &shm_slot.header.server_seq, .acquire);
-            if (!shm_layout.sequence_new(server_seq, last_seq.*)) continue;
-            last_seq.* = server_seq;
-
-            // A CALL is run by the process its slot names, as the
-            // real sidecar does (shm.c, pollDispatch).
-            if (@atomicLoad(u64, &shm_slot.header.owner, .acquire) != self.process) continue;
-
-            // A CRC of zero is the server saying "no CALL here": one
-            // not written yet, or one withdrawn. Skipped, likewise.
-            if (shm_slot.header.request_crc == 0) continue;
-
-            // Validate CRC.
-            const request_len = shm_slot.header.request_len;
-            assert(request_len <= protocol.frame_max);
-            var crc = Crc32.init();
-            crc.update(std.mem.asBytes(&request_len));
-            crc.update(shm_slot.request[0..request_len]);
-            assert(crc.final() == shm_slot.header.request_crc);
+            // A CALL is run by the process its slot names, as the real
+            // sidecar does (shm.c, pollDispatch); a CRC of zero is the
+            // server saying "no CALL here": one not written yet, or one
+            // withdrawn. Skipped, likewise. The server writes CALLs whole.
+            const call = switch (shm_process.call_take(shm_slot, last_seq, self.process)) {
+                .call => |call| call,
+                .none, .other, .empty => continue,
+                .unreadable => unreachable,
+            };
+            const request_len: u32 = @intCast(call.frame.len);
 
             // Parse and respond.
-            const payload = shm_slot.request[0..request_len];
-            self.call_last_checksum = checksum(payload);
+            self.call_last_checksum = checksum(call.frame);
             self.call_last_len = request_len;
             const answers = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-            self.process_call(payload, shm_slot, @intCast(slot_idx));
+            self.process_call(call, shm_slot, @intCast(slot_idx));
             const answered = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic) != answers;
             const answer_len: u32 = if (answered) shm_slot.header.response_len else 0;
             if (self.frames_seen_count < frames_seen_max) {
@@ -787,27 +776,21 @@ pub const SimSidecar = struct {
 
     fn process_call(
         self: *SimSidecar,
-        payload: []const u8,
+        call: shm_process.Call,
         shm_slot: *ShmBus.SlotPair,
         slot_idx: u8,
     ) void {
-        // CALL format: [tag=0x10][request_id: u64 BE][name_len: u16 BE][name][args...]
-        assert(payload.len >= 11);
-        assert(payload[0] == @intFromEnum(protocol.CallTag.call));
-        const request_id = std.mem.readInt(u64, payload[1..9], .big);
-        const name_len = std.mem.readInt(u16, payload[9..11], .big);
-        assert(11 + name_len <= payload.len);
-        const name = payload[11..][0..name_len];
-        const function = std.meta.stringToEnum(Function, name) orelse
+        const request_id = call.request_id;
+        const function = std.meta.stringToEnum(Function, call.name) orelse
             @panic("sim sidecar: a CALL for a function no sidecar has");
         // Every CALL the sidecar runs is an operation's, and starts with
         // its context: its time, and who is asking.
-        const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
+        const context = protocol.operation_context_read(call.args).?;
         const now_ms = context.now_ms;
         // Pair: the server takes a seed with every operation's slot;
         // the reader refuses a seed of zeros.
         assert(!std.mem.allEqual(u8, &context.seed, 0));
-        const call_args = payload[11 + name_len + protocol.operation_context_size ..];
+        const call_args = call.args[protocol.operation_context_size..];
         const cron = if (function == .handle_render) cron: {
             const operation: App.Operation =
                 @enumFromInt(std.mem.readInt(protocol.OperationValue, call_args[0..2], .big));
@@ -1033,27 +1016,10 @@ pub const SimSidecar = struct {
             data,
         ) orelse return;
 
-        // Set response metadata + CRC + state.
         const response_len: u32 = @intCast(pos);
-        shm_slot.header.response_len = response_len;
         self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
         self.answer_last_len = response_len;
-
-        var crc = Crc32.init();
-        crc.update(std.mem.asBytes(&response_len));
-        crc.update(shm_slot.response[0..response_len]);
-        shm_slot.header.response_crc = crc.final();
-        shm_slot.header.slot_state = .result_written;
-
-        // Bump sidecar_seq — release store so server's acquire load
-        // sees all response writes.
-        const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-        @atomicStore(
-            u32,
-            &shm_slot.header.sidecar_seq,
-            shm_layout.sequence_next(current_seq),
-            .release,
-        );
+        shm_process.call_answer(shm_slot, response_len);
 
         self.calls_processed += 1;
     }
@@ -1122,20 +1088,7 @@ pub const SimSidecar = struct {
         data: []const u8,
     ) void {
         const pos = protocol.build_result(&shm_slot.response, request_id, flag, data).?;
-        const response_len: u32 = @intCast(pos);
-        shm_slot.header.response_len = response_len;
-        var crc = Crc32.init();
-        crc.update(std.mem.asBytes(&response_len));
-        crc.update(shm_slot.response[0..response_len]);
-        shm_slot.header.response_crc = crc.final();
-        shm_slot.header.slot_state = .result_written;
-        const current_seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-        @atomicStore(
-            u32,
-            &shm_slot.header.sidecar_seq,
-            shm_layout.sequence_next(current_seq),
-            .release,
-        );
+        shm_process.call_answer(shm_slot, @intCast(pos));
     }
 
     /// The CALLs of an operation a worker's end submitted: its first
@@ -2824,9 +2777,7 @@ pub const TestHarness = struct {
         const dispatch = &h.server.worker_dispatch;
         for (&dispatch.entries, 0..) |*entry, index| {
             if (entry.state != .in_flight) continue;
-            const header = &dispatch.region.?.slots[index].header;
-            const answered = @atomicLoad(u32, &header.sidecar_seq, .acquire);
-            if (answered != dispatch.server_seqs[index]) return @intCast(index);
+            if (shm_process.worker_turn(&dispatch.region.?.slots[index])) return @intCast(index);
         }
         return null;
     }
@@ -2852,19 +2803,16 @@ pub const TestHarness = struct {
         const shm_slot = &dispatch.region.?.slots[index];
 
         // The request area holds the CALL, unless a QUERY was answered
-        // since: [tag][request_id: u64 BE][name_len: u16 BE][name][args].
-        const call = shm_slot.request[0..shm_slot.header.request_len];
-        if (call[0] == @intFromEnum(protocol.CallTag.call)) {
-            assert(std.mem.readInt(u64, call[1..9], .big) == request_id);
-            const call_name_len = std.mem.readInt(u16, call[9..11], .big);
-            const call_name = call[11..][0..call_name_len];
-            assert(App.Operation.from_string(call_name).?.is_worker());
+        // since.
+        if (shm_process.call_parse(shm_slot.request[0..shm_slot.header.request_len])) |call| {
+            assert(call.request_id == request_id);
+            assert(App.Operation.from_string(call.name).?.is_worker());
             // The worker is given what the handler dispatched: id and body.
             const entry = &dispatch.entries[index];
             // (A stopped run's dispatch may be resolved already.)
             if (entry.state != .free and entry.request_id == request_id) {
                 if (h.server.pending_index.find(entry.dispatch_id())) |pending| {
-                    assert(std.mem.eql(u8, call[11 + call_name_len ..], pending.args_slice()));
+                    assert(std.mem.eql(u8, call.args, pending.args_slice()));
                 }
             }
         }
@@ -2885,24 +2833,9 @@ pub const TestHarness = struct {
             )],
             .raw => |bytes| bytes,
         };
-        worker_frame_write(shm_slot, request_id, payload, dispatch.server_seqs[index]);
-    }
-
-    /// RESULT: [tag][request_id: u64 BE][payload: flag and after].
-    fn worker_frame_write(
-        shm_slot: anytype,
-        request_id: u64,
-        payload: []const u8,
-        server_seq: u32,
-    ) void {
-        assert(1 + 8 + payload.len <= shm_slot.response.len);
-        shm_slot.response[0] = @intFromEnum(protocol.CallTag.result);
-        std.mem.writeInt(u64, shm_slot.response[1..9], request_id, .big);
-        stdx.copy_disjoint(.exact, u8, shm_slot.response[9..][0..payload.len], payload);
-        const response_len: u32 = @intCast(1 + 8 + payload.len);
-        shm_slot.header.response_len = response_len;
-        shm_slot.header.response_crc = shm_layout.crc_frame(response_len, &shm_slot.response);
-        @atomicStore(u32, &shm_slot.header.sidecar_seq, server_seq, .release);
+        // RESULT: [tag][request_id: u64 BE][payload: flag and after].
+        const result = @intFromEnum(protocol.CallTag.result);
+        _ = shm_process.worker_frame_write(shm_slot, result, request_id, payload);
     }
 
     /// Play a worker process whose run was stopped (its slot no longer
@@ -2910,11 +2843,7 @@ pub const TestHarness = struct {
     /// the empty answer (`workerSlotAnswered`, `worker_slot.ts`): no bytes,
     /// the checksum of none, at the server's sequence number.
     pub fn worker_stopped_answer(h: *TestHarness, index: u8) void {
-        const dispatch = &h.server.worker_dispatch;
-        const shm_slot = &dispatch.region.?.slots[index];
-        shm_slot.header.response_len = 0;
-        shm_slot.header.response_crc = shm_layout.crc_frame(0, &shm_slot.response);
-        @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+        _ = shm_process.worker_stopped(&h.server.worker_dispatch.region.?.slots[index]);
     }
 
     /// The dispatch is resolved and nothing of it is left behind: no
@@ -3259,18 +3188,14 @@ pub fn one_slot_handle_pending(h: *TestHarness) bool {
 /// return whether the answer holds a row set (a query that ran).
 pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const index = h.worker_unanswered_index().?;
-    const dispatch = &h.server.worker_dispatch;
-    const shm_slot = &dispatch.region.?.slots[index];
-    const server_seq = dispatch.server_seqs[index];
-    worker_query_write(h, index, query_id, sql);
-
-    for (0..TestHarness.max_wait_ticks) |_| {
-        h.tick_all();
-        if (dispatch.server_seqs[index] != server_seq) break;
-    } else @panic("worker_query: the server did not answer");
+    const shm_slot = &h.server.worker_dispatch.region.?.slots[index];
+    const answered = worker_query_frame(h, index, query_id, sql);
 
     // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
-    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    const answer = for (0..TestHarness.max_wait_ticks) |_| {
+        h.tick_all();
+        if (shm_process.worker_query_answer(shm_slot, answered)) |answer| break answer;
+    } else @panic("worker_query: the server did not answer");
     assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
     assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
     return answer.len > 1 + 8 + 2;
@@ -3282,6 +3207,12 @@ pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
 /// look at. A stopped run's process may write one it began before it
 /// saw the stop.
 pub fn worker_query_write(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) void {
+    _ = worker_query_frame(h, index, query_id, sql);
+}
+
+/// `worker_query_write`, returning the number its answer is under
+/// (`shm_process.worker_answer`).
+fn worker_query_frame(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) u32 {
     const dispatch = &h.server.worker_dispatch;
     assert(dispatch.entries[index].state != .free);
     const shm_slot = &dispatch.region.?.slots[index];
@@ -3296,10 +3227,7 @@ pub fn worker_query_write(h: *TestHarness, index: u8, query_id: u16, sql: []cons
     stdx.copy_disjoint(.exact, u8, frame[13..][0..sql.len], sql);
     frame[13 + sql.len] = 0x01; // mode = query_all
     frame[14 + sql.len] = 0; // param_count
-    const response_len: u32 = @intCast(15 + sql.len);
-    shm_slot.header.response_len = response_len;
-    shm_slot.header.response_crc = shm_layout.crc_frame(response_len, frame);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+    return shm_process.worker_answer(shm_slot, @intCast(15 + sql.len));
 }
 
 /// Tick the server alone: the sidecar answers nothing meanwhile.

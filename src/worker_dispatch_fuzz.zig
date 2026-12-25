@@ -40,6 +40,7 @@ const constants = @import("framework/constants.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const protocol = @import("framework/protocol.zig");
 const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const FuzzArgs = @import("fuzz_lib.zig").FuzzArgs;
 const DummyStorage = @import("fuzz_lib.zig").DummyStorage;
 const PRNG = @import("stdx").PRNG;
@@ -47,7 +48,6 @@ const PRNG = @import("stdx").PRNG;
 const slot_count = 8;
 const WorkerDispatch = wd_mod.WorkerDispatchType(slot_count);
 const Entry = WorkerDispatch.Entry;
-const Crc32 = std.hash.crc.Crc32;
 const log = std.log.scoped(.fuzz);
 
 /// The worker processes runs are given to: fewer than the slots, so
@@ -948,34 +948,18 @@ fn write_frame(
     payload: []const u8,
 ) void {
     assert(slot < slot_count);
-    const pair = &wd.region.?.slots[slot];
-    assert(1 + 8 + payload.len <= pair.response.len);
-    pair.response[0] = tag;
-    std.mem.writeInt(u64, pair.response[1..9], request_id, .big);
-    if (payload.len > 0) {
-        stdx.copy_disjoint(.exact, u8, pair.response[9..][0..payload.len], payload);
-    }
-    finalize_response(pair, @intCast(1 + 8 + payload.len), wd.server_seqs[slot]);
+    _ = shm_process.worker_frame_write(&wd.region.?.slots[slot], tag, request_id, payload);
 }
 
 fn write_raw_frame(wd: *WorkerDispatch, slot: u8, frame: []const u8) void {
     assert(slot < slot_count);
     const pair = &wd.region.?.slots[slot];
     stdx.copy_disjoint(.exact, u8, pair.response[0..frame.len], frame);
-    finalize_response(pair, @intCast(frame.len), wd.server_seqs[slot]);
+    _ = shm_process.worker_answer(pair, @intCast(frame.len));
 }
 
 /// The empty answer a stopped run's process gives when it is free: no
 /// bytes, the checksum of none, at the server's sequence number.
 fn write_empty(wd: *WorkerDispatch, slot: u8) void {
-    finalize_response(&wd.region.?.slots[slot], 0, wd.server_seqs[slot]);
-}
-
-fn finalize_response(pair: *WorkerDispatch.SlotPair, length: u32, server_seq: u32) void {
-    pair.header.response_len = length;
-    var crc = Crc32.init();
-    crc.update(std.mem.asBytes(&length));
-    crc.update(pair.response[0..length]);
-    pair.header.response_crc = crc.final();
-    @atomicStore(u32, &pair.header.sidecar_seq, server_seq, .release);
+    _ = shm_process.worker_stopped(&wd.region.?.slots[slot]);
 }

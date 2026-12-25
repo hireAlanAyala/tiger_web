@@ -18,6 +18,7 @@ const wt = @import("wal_testing.zig");
 const wd_mod = @import("framework/worker_dispatch.zig");
 const constants = @import("framework/constants.zig");
 const protocol = @import("framework/protocol.zig");
+const shm_process = @import("framework/shm_process.zig");
 
 const Wal = wal_mod.WalType(Operation);
 
@@ -356,23 +357,11 @@ fn simulate_worker_result(
     request_id: u64,
     payload: []const u8,
 ) void {
-    const region = dispatch.region.?;
-    var s = &region.slots[slot_idx];
-
-    var response_len: u32 = 0;
-    if (payload.len > 0) {
-        assert(1 + 8 + payload.len <= s.response.len);
-        s.response[0] = @intFromEnum(protocol.CallTag.result);
-        std.mem.writeInt(u64, s.response[1..9], request_id, .big);
-        stdx.copy_disjoint(.exact, u8, s.response[9..][0..payload.len], payload);
-        response_len = @intCast(1 + 8 + payload.len);
+    const slot = &dispatch.region.?.slots[slot_idx];
+    if (payload.len == 0) {
+        _ = shm_process.worker_stopped(slot);
+    } else {
+        const tag = @intFromEnum(protocol.CallTag.result);
+        _ = shm_process.worker_frame_write(slot, tag, request_id, payload);
     }
-    s.header.response_len = response_len;
-
-    var crc = std.hash.crc.Crc32.init();
-    crc.update(std.mem.asBytes(&response_len));
-    crc.update(s.response[0..response_len]);
-    s.header.response_crc = crc.final();
-
-    @atomicStore(u32, &s.header.sidecar_seq, dispatch.server_seqs[slot_idx], .release);
 }
