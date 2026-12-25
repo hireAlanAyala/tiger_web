@@ -32,6 +32,7 @@ const stdx = @import("stdx");
 const Shell = @import("shell.zig");
 const EntryHeader = @import("framework/wal.zig").EntryHeader;
 const project_tests_items = @import("project_tests_items.zig");
+const project_tests_types = @import("project_tests_types.zig");
 const failure_page = @import("framework/failure_page.zig");
 const failure_record = @import("framework/failure_record.zig");
 
@@ -2542,6 +2543,8 @@ test "example shop: an order is checked before it is placed" {
     defer dev.stop();
 
     try dev.wait_until_serving();
+    // The shop's handlers, under a new project's settings.
+    try project_tests_types.check(shell, project);
 
     const product_id = "000000000000000000000000000000a1";
     const created = try dev.request_with_cookie(

@@ -20,24 +20,24 @@ import {
   methodNames, routedBodyJson, routedId, runRoute,
   type RequestContext, type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
-} from "./route_request.ts";
-import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.ts";
+} from "./route_request.js";
+import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.js";
 import {
   isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
-} from "./synchronous.ts";
+} from "./synchronous.js";
 import {
   declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
   routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, statusRead, status_unknown_max,
   writeRecord,
   type SessionAnswer, Write,
-} from "./answer.ts";
-import { HandlerRandom } from "./random.ts";
-import { pageMake, pageSeal, type RenderItem } from "./items.ts";
+} from "./answer.js";
+import { HandlerRandom } from "./random.js";
+import { pageMake, pageSeal, type RenderItem } from "./items.js";
 import {
   ResultFlag, failure_text_max, frame_max, body_max_default, operation_context_size,
-} from "./protocol_generated.ts";
-import { DispatchScope, runHandle } from "./worker.ts";
-import { ambientInstall, phaseRun } from "./ambient.ts";
+} from "./protocol_generated.js";
+import { DispatchScope, runHandle } from "./worker.js";
+import { ambientInstall, phaseRun } from "./ambient.js";
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -45,7 +45,7 @@ import { pathToFileURL } from "node:url";
 // codegen.ts can share them without loading the sidecar's runtime.
 import {
   assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
-} from "./types.ts";
+} from "./types.js";
 export { phaseNames, type PhaseName };
 
 /** One operation's functions, by phase, as the generated phases table

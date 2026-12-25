@@ -9,6 +9,7 @@
     "dev": "../../tiger-web dev handlers/"
   },
   "devDependencies": {
+    "@types/node": "22.19.17",
     "tsx": "4.22.5",
     "typescript": "5.9.3"
   }

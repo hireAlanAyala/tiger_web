@@ -21,11 +21,11 @@
 // TIGERWEB_PROCESS, the id the server started the process with.
 
 import { resolve } from "path";
-import { createSidecar, processIdDraw, processIdFromEnvironment } from "../sidecar.ts";
-import { createWorkerHost } from "../worker_host.ts";
-import { generatedLoad } from "../dispatch.ts";
-import { ambientInstall } from "../ambient.ts";
-import { handlersFingerprint } from "../fingerprint.ts";
+import { createSidecar, processIdDraw, processIdFromEnvironment } from "../sidecar.js";
+import { createWorkerHost } from "../worker_host.js";
+import { generatedLoad } from "../dispatch.js";
+import { ambientInstall } from "../ambient.js";
+import { handlersFingerprint } from "../fingerprint.js";
 
 const shmName = process.argv[2];
 const sockPath = process.argv[3];

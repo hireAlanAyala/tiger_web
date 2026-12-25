@@ -48,6 +48,7 @@ const flags_foreign = [_]struct { flag: []const u8, whose: []const u8 }{
     .{ .flag = "--inspect-brk", .whose = "node" },
     .{ .flag = "--import", .whose = "node" },
     .{ .flag = "--image", .whose = "CSS: a custom property" },
+    .{ .flag = "--no", .whose = "tsc: --noEmit, read up to its capital" },
 };
 
 /// What a mention is, when it is not the framework's.

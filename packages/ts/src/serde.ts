@@ -6,8 +6,8 @@
 
 // --- Constants and type tags: protocol.zig's, generated from the vectors ---
 
-export { frame_max, columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
-import { columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
+export { frame_max, columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.js";
+import { columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.js";
 
 // --- Row set reader (framework → sidecar) ---
 
