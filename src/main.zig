@@ -326,7 +326,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
         var env_workers = try sidecar_env_init(allocator, &server, sidecar_path.?, .worker);
         defer env_workers.deinit();
 
-        const sup = try Supervisor.init(
+        var sup = try Supervisor.init(
             allocator,
             &os,
             argv,
@@ -335,6 +335,8 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
             App.sidecar_count,
             worker_processes_count(opts),
         );
+        // A process that cannot start says why beside the socket.
+        sup.socket_path = sidecar_path.?;
         var state = RunState{
             .server = &server,
             .io = &io,

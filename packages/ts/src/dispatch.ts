@@ -20,32 +20,33 @@ import {
   methodNames, routedBodyJson, routedId, runRoute,
   type RequestContext, type RouteEntry, type RouteOutcome,
   prefetchParamsMatch, type PrefetchQuerySpec,
-} from "./route_request.ts";
-import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.ts";
+} from "./route_request.js";
+import { capturePrefetch, type PrefetchCapture } from "./prefetch_capture.js";
 import {
   isAsyncFunction, notAsync, settleIgnored, synchronousPhases, thenable,
-} from "./synchronous.ts";
+} from "./synchronous.js";
 import {
   declarationsEncode, handleAnswerEncode, keepRead, operationContextRead, prefetchedRead,
   routeAnswerEncode, routeBodyCheck, route_body_max, sessionRead, statusRead, status_unknown_max,
   writeRecord,
   type SessionAnswer, Write,
-} from "./answer.ts";
-import { HandlerRandom } from "./random.ts";
-import { pageMake, pageSeal, type RenderItem } from "./items.ts";
+} from "./answer.js";
+import { HandlerRandom } from "./random.js";
+import { pageMake, pageSeal, type RenderItem } from "./items.js";
 import {
   ResultFlag, failure_text_max, frame_max, body_max_default, operation_context_size,
-} from "./protocol_generated.ts";
-import { DispatchScope, runHandle } from "./worker.ts";
-import { ambientInstall, phaseRun } from "./ambient.ts";
-import { existsSync } from "node:fs";
+} from "./protocol_generated.js";
+import { DispatchScope, runHandle } from "./worker.js";
+import { ambientInstall, phaseRun } from "./ambient.js";
+import { loadFailureText } from "./load_failure.js";
+import { existsSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // The phase names live in types.ts, which imports nothing, so the build's
 // codegen.ts can share them without loading the sidecar's runtime.
 import {
   assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
-} from "./types.ts";
+} from "./types.js";
 export { phaseNames, type PhaseName };
 
 /** One operation's functions, by phase, as the generated phases table
@@ -383,8 +384,9 @@ export function registryFrom(generated: any): SidecarRegistry {
  *  registry. Throws, with the line to print, when it is not there, when
  *  a file it imports is not there or no longer exports the function it
  *  names (a handler moved, renamed or deleted since the last build),
- *  or when it cannot be loaded or its registry is refused: the original
- *  error is the thrown one's `cause`. */
+ *  or when a handler file cannot be loaded (which file and line, and why:
+ *  `loadFailureText`) or the registry is refused: the original error is
+ *  the thrown one's `cause`. */
 export async function generatedLoad(genPath: string): Promise<SidecarRegistry> {
   if (!existsSync(genPath)) {
     throw new Error(`error: ${genPath} not found. Run 'tiger-web build' first`);
@@ -394,16 +396,22 @@ export async function generatedLoad(genPath: string): Promise<SidecarRegistry> {
     generated = await import(pathToFileURL(genPath).href);
   } catch (e: any) {
     const message = String(e?.message ?? e);
-    if (e?.code === "ERR_MODULE_NOT_FOUND") {
+    // As the loader names it: the module's path with its links followed.
+    const generatedPath = realpathSync(genPath);
+    // What the generated module itself imports is what the build bound;
+    // what a handler file imports is the developer's (`loadFailureText`).
+    if (e?.code === "ERR_MODULE_NOT_FOUND" &&
+      message.endsWith(` imported from ${generatedPath}`)) {
       throw new Error(`error: ${genPath} imports a module that was not found (${message}). A ` +
         "handler file was moved or deleted since the last build: run 'tiger-web build'",
       { cause: e });
     }
-    if (e instanceof SyntaxError && /does not provide an export named/.test(message)) {
+    if (e instanceof SyntaxError && /does not provide an export named/.test(message) &&
+      String(e.stack).startsWith(`${generatedPath}:`)) {
       throw new Error(`error: ${genPath} names a function its file no longer exports ` +
         `(${message}). Run 'tiger-web build'`, { cause: e });
     }
-    throw new Error(`error: failed to load handlers: ${message}`, { cause: e });
+    throw new Error(await loadFailureText(e, generatedPath), { cause: e });
   }
   try {
     return registryFrom(generated);

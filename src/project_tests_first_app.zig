@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
+const project_tests_types = @import("project_tests_types.zig");
 const Shell = @import("shell.zig");
 
 const ProjectServer = project_tests.ProjectServer;
@@ -55,6 +56,8 @@ test "scaffolded project: the starter's page, then the guide's app, in a browser
         try first.expect_ok();
         try std.testing.expect(std.mem.indexOf(u8, first.body, "No items yet.") != null);
         try browse(shell, dev.port, "starter");
+        try project_tests_types.check(shell, project);
+        try project_tests_types.mistake_check(shell, project);
     }
 
     var dir = try std.fs.openDirAbsolute(project, .{});
@@ -86,6 +89,7 @@ test "scaffolded project: the starter's page, then the guide's app, in a browser
     try dev.wait_until_log_count("tiger_web.db: applying migration 2 (0002_add_votes.sql)", 1);
     try dev.wait_until_log_count("tiger_web.db: migration 3 applied in ", 1);
     try browse(shell, dev.port, "first-app");
+    try project_tests_types.check(shell, project);
 }
 
 fn browse(shell: *Shell, port: u16, page: []const u8) !void {

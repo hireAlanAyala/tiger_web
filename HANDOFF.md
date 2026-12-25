@@ -200,6 +200,21 @@ machine." The order the owner set, with where each is written down:
   keep their place in the order above, before someone else runs it. A
   suggestion to move them after the first person was not taken.
 - Linux only. The macOS code stays as it is and gets no new work.
+  A person on Windows uses WSL 2, and one on a Mac a Linux virtual
+  machine (OrbStack, Lima). Expected to work from the code and not
+  tried. Approved for the alpha, none done:
+  - [ ] The guide says so, with the five rules: keep the project in
+    Linux's own file system (`~/myapp`), not in a folder shared with
+    Windows or macOS, where a saved file may not be noticed (inotify)
+    and SQLite may misbehave; WSL 2 and not 1; not in Docker with its
+    defaults, which often block io_uring; open `localhost` and not the
+    machine's address, where the `Secure` cookie is not kept; Ubuntu or
+    Debian and not Alpine (no glibc).
+  - [ ] `tiger-web dev` stops with a clear message when the project is
+    in a shared folder, or when io_uring is not there or is blocked.
+  - [ ] Tried from `tiger-web new` to a saved change on a page, on a
+    Windows machine with WSL 2.
+  - [ ] The same on a Mac with Apple Silicon.
 - No license for now.
 - Deferred, not dropped: the first release and its install, a rewrite
   of the README, and running the fuzzers around the clock again (the

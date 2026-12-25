@@ -49,9 +49,9 @@
 
 import {
   ItemKind, items_max, json_depth_max, page_max, selector_max,
-} from "./protocol_generated.ts";
-import { checkedIs } from "./rows.ts";
-import { jsonLoss } from "./worker.ts";
+} from "./protocol_generated.js";
+import { checkedIs } from "./rows.js";
+import { jsonLoss } from "./worker.js";
 
 export type RenderItemKind = keyof typeof ItemKind;
 

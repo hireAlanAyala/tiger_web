@@ -19,14 +19,14 @@ import {
   frame_max, sql_max, writes_max, dispatches_per_handle_max, worker_name_max, worker_args_max,
   queries_max, declarations_max, cell_value_max, page_max, operation_context_size,
   items_max, ItemKind,
-} from "./protocol_generated.ts";
-import type { RenderItem } from "./items.ts";
-import { checkedMake, checkedPrototype } from "./rows.ts";
-import { readRowSet, valueRefusal, writeParams, writeText16 } from "./serde.ts";
-import { assert, type DispatchOrder } from "./types.ts";
-import { random_seed_size } from "./random.ts";
-import type { Dispatch } from "./worker.ts";
-import type { CapturedQuery } from "./prefetch_capture.ts";
+} from "./protocol_generated.js";
+import type { RenderItem } from "./items.js";
+import { checkedMake, checkedPrototype } from "./rows.js";
+import { readRowSet, valueRefusal, writeParams, writeText16 } from "./serde.js";
+import { assert, type DispatchOrder } from "./types.js";
+import { random_seed_size } from "./random.js";
+import type { Dispatch } from "./worker.js";
+import type { CapturedQuery } from "./prefetch_capture.js";
 
 const encoder = new TextEncoder();
 

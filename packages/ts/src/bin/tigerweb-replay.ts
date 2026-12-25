@@ -11,10 +11,10 @@
 // and no other.
 
 import { resolve } from "node:path";
-import { ambientInstall } from "../ambient.ts";
-import { generatedLoad, sidecarDispatch, type SidecarRegistry } from "../dispatch.ts";
-import { replayHello, replayReport, replayServe, replay_fd_variable } from "../replay.ts";
-import { handlersFingerprint } from "../fingerprint.ts";
+import { ambientInstall } from "../ambient.js";
+import { generatedLoad, sidecarDispatch, type SidecarRegistry } from "../dispatch.js";
+import { replayHello, replayReport, replayServe, replay_fd_variable } from "../replay.js";
+import { handlersFingerprint } from "../fingerprint.js";
 
 const fdText = process.env[replay_fd_variable] ?? "";
 const fd = Number(fdText);

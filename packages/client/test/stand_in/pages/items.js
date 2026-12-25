@@ -1,6 +1,6 @@
 // The order within an answer, in a document and in an event: page.html(A),
 // page.run(B), page.html(C), page.sig(D), and the edges of the wire.
-import { pagePushUnchecked } from '../../../../ts/src/items.ts'
+import { pagePushUnchecked } from '../../sdk.js'
 import { engineElement } from './head.js'
 
 const orderCode = 'window.__order = (window.__order || []).concat([[document.getElementById("c") ? document.getElementById("c").textContent : null, kissly.debug.value("d")]])'

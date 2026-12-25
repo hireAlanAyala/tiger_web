@@ -35,9 +35,9 @@
 // nothing.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { worker_result_max } from "./protocol_generated.ts";
-import { bodyJson, idBytes, idPattern } from "./worker.ts";
-import { assert, type Actions } from "./types.ts";
+import { worker_result_max } from "./protocol_generated.js";
+import { bodyJson, idBytes, idPattern } from "./worker.js";
+import { assert, type Actions } from "./types.js";
 
 /** One `action.<name>(id, data)` call, in wire form. */
 export interface OperationCall {

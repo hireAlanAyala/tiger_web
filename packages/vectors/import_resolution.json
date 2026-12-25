@@ -1,5 +1,5 @@
 {
- "loader": "tsx 4.21.0",
+ "loader": "tsx 4.22.5",
  "files": [
   "src/a.ts",
   "src/b.js",

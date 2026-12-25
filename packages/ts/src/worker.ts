@@ -26,8 +26,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   dispatches_per_handle_max, submitted_dispatches_max, worker_name_max, worker_args_max,
-} from "./protocol_generated.ts";
-import type { Workers } from "./types.ts";
+} from "./protocol_generated.js";
+import type { Workers } from "./types.js";
 
 /** One `worker.<name>(id, data)` call, in wire form. */
 export interface Dispatch {
