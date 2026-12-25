@@ -2626,13 +2626,20 @@ error[migration_not_in_schema]: a migration makes what schema.sql does not have
   = help: write it in `schema.sql` too; or, if it is not wanted any more, write a new migration that drops it
 
 error[schema_object_differs]: schema.sql and the migrations make two different things of one name
- --> schema.sql:1:14
+ --> schema.sql:3:22
   |
-1 | CREATE TABLE items (
-  |              ^^^^^ `items` is not as the migrations leave it
+2 |   id TEXT PRIMARY KEY,
+3 |   name TEXT NOT NULL CHECK (name != '')
+  |                      ^^^^^ `CHECK` here, `)` after the migrations
   |
   = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ. They are compared word by word: the order of the columns, every default and every constraint; not the comments, the white space or the case of a word
   = help: write the change as the next migration, or copy the words from one to the other if they mean the same. A constraint on a table that exists needs the table made again: `docs/guide/where-a-rule-goes.md`, "Changing the tables"
+          `items` as the migrations leave it, last changed by 0001_initial.sql:
+          CREATE TABLE items (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+          )
+          ^
 
 error[schema_rows_differ]: schema.sql and the migrations put different rows in a table
  --> schema.sql:1:14
@@ -2642,6 +2649,8 @@ error[schema_rows_differ]: schema.sql and the migrations put different rows in a
   |
   = why: `schema.sql` makes a new database, and a database that exists is changed by the migrations only: after all of them it must be what `schema.sql` makes, or a new database and an old one would differ, rows included
   = help: write the same INSERT, value for value, in `schema.sql` and in a migration; a value that is random is written as a literal
+          schema.sql makes:     name = 'free', seats = 3
+          the migrations make: name = 'free', seats = 2
 
 error[schema_row_from_clock]: a row takes a value from the clock
  --> schema.sql:1:14

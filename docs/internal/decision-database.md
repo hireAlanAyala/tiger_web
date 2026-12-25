@@ -164,3 +164,9 @@ And on the tools for migrations:
   migration to a real database is the start's, because only the server
   has that database. A wish for a new command is first answered with a
   better build error.
+- **An error gives what is needed to write the fix, and not the fix**:
+  what differs, where, both sides, and the table as it is, for a reader
+  who is often an AI. SQL is offered only where it is one small
+  statement that was proved right: the `ADD COLUMN` of a forgotten
+  column, run first, and its default given to a row
+  (`migration_written`). Never a guess, never a query rewritten.

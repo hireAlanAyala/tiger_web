@@ -770,7 +770,7 @@ fn objects_compare(checker: *Checker, made: Database, migrated: Database) !bool 
             continue;
         };
         if (try objects_same(checker, object, other)) continue;
-        try object_differs(checker, made, migrated, object);
+        try object_differs(checker, made, migrated, object, other);
     }
     for (migrated_objects) |object| {
         if (object_find(made_objects, object.name) != null) continue;
@@ -782,11 +782,16 @@ fn objects_compare(checker: *Checker, made: Database, migrated: Database) !bool 
 
 /// One object in both and not the same: a table's columns one by one,
 /// and when they are the same, or it is no table, the object.
-fn object_differs(checker: *Checker, made: Database, migrated: Database, object: Object) !void {
+fn object_differs(
+    checker: *Checker,
+    made: Database,
+    migrated: Database,
+    object: Object,
+    other: Object,
+) !void {
     const arena = checker.arena;
     var said = false;
     if (std.mem.eql(u8, object.type, "table")) {
-        const columns_sql = "SELECT name FROM pragma_table_xinfo(?1) ORDER BY cid;";
         const made_columns = try query(arena, made, columns_sql, &.{object.name});
         const migrated_columns = try query(arena, migrated, columns_sql, &.{object.name});
         var missing: u32 = 0;
@@ -818,9 +823,160 @@ fn object_differs(checker: *Checker, made: Database, migrated: Database, object:
             checker.say(.migration_not_in_schema, at.file, at.span, name);
         }
     }
-    if (said) return;
-    const span = schema_span(checker, object.name, null);
-    checker.say(.schema_object_differs, checker.schema_file, span, object.name);
+    if (!said) try words_differ(checker, object, other);
+}
+
+/// The first word in which the two differ: under it in `schema.sql`, what
+/// each has there, and the object as the migrations leave it.
+fn words_differ(checker: *Checker, object: Object, other: Object) !void {
+    const arena = checker.arena;
+    const tokens = try tokens_of(arena, object.sql);
+    const other_tokens = try tokens_of(arena, other.sql);
+    const both = @min(tokens.len, other_tokens.len);
+    const index = for (tokens[0..both], other_tokens[0..both], 0..) |token, other_token, index| {
+        if (!token.same(object.sql, other_token, other.sql)) break index;
+    } else both;
+    assert(index < tokens.len or index < other_tokens.len);
+
+    const word = if (index < tokens.len) tokens[index].slice(object.sql) else null;
+    const other_word =
+        if (index < other_tokens.len) other_tokens[index].slice(other.sql) else null;
+    const name = try std.fmt.allocPrint(arena, "{s} here, {s} after the migrations", .{
+        try word_shown(arena, word, other_word),
+        try word_shown(arena, other_word, word),
+    });
+    var said = diagnostic.make(
+        .schema_object_differs,
+        checker.schema_file,
+        try schema_word_span(checker, object, tokens, index),
+        .{ .annotation = null, .name = name },
+    );
+    const at: Span = if (index < other_tokens.len) other_tokens[index].span else .{
+        .start = @intCast(other.sql.len),
+        .end = @intCast(other.sql.len),
+    };
+    // Null for a migration that runs under one clock and not the other.
+    const changed = try last_changed(arena, checker.sources, object.name);
+    said.help_code = try std.fmt.allocPrint(
+        arena,
+        "`{s}` as the migrations leave it{s}{s}:\n{s}",
+        .{
+            object.name,
+            if (changed != null) ", last changed by " else "",
+            if (changed) |index_changed| checker.sources[index_changed].name else "",
+            try sql_shown(arena, other.sql, at),
+        },
+    );
+    checker.diagnostics.add(said);
+}
+
+/// The most bytes of a word, or of a row's value, that are shown: enough
+/// to know it by. More is cut, with `...`.
+const shown_size_max = 40;
+/// The lines shown of an object's SQL, the word that differs among them,
+/// and the columns of a row.
+const shown_lines_max = 12;
+const shown_columns_max = 6;
+
+/// `text` on one line, or the part of a long one in which it differs
+/// from `other`.
+fn cut(arena: std.mem.Allocator, text: []const u8, other: []const u8) ![]const u8 {
+    const part = try cut_part(arena, text, other);
+    return std.mem.replaceOwned(u8, arena, part, "\n", "\\n");
+}
+
+fn cut_part(arena: std.mem.Allocator, text: []const u8, other: []const u8) ![]const u8 {
+    if (text.len <= shown_size_max) return text;
+    const common = std.mem.indexOfDiff(u8, text, other) orelse 0;
+    // A few words before the difference, to know the place by.
+    const start = character_start(text, if (common < shown_size_max / 2)
+        0
+    else
+        @min(common - shown_size_max / 4, text.len - shown_size_max));
+    const end = character_start(text, start + shown_size_max);
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{
+        if (start > 0) "..." else "",
+        text[start..end],
+        if (end < text.len) "..." else "",
+    });
+}
+
+/// Not within a character: where the one at `at` starts.
+fn character_start(text: []const u8, at: usize) usize {
+    var start = @min(at, text.len);
+    while (start > 0 and start < text.len and text[start] & 0xC0 == 0x80) start -= 1;
+    return start;
+}
+
+fn word_shown(arena: std.mem.Allocator, word: ?[]const u8, other: ?[]const u8) ![]const u8 {
+    const text = word orelse return "the end";
+    return std.fmt.allocPrint(arena, "`{s}`", .{try cut(arena, text, other orelse "")});
+}
+
+/// Where `schema.sql` has the word at `index` of the object's SQL as
+/// SQLite keeps it, which is the statement from the name on: the last
+/// word when the SQL ends before `index`, and the name when the word is
+/// before it (`UNIQUE`), or is not found there (an ALTER TABLE follows).
+fn schema_word_span(
+    checker: *Checker,
+    object: Object,
+    kept: []const Token,
+    index: usize,
+) !Span {
+    const sql = checker.schema;
+    const tokens = try tokens_of(checker.arena, sql);
+    const place = object_place(tokens, sql, object.name) orelse
+        return .{ .start = 0, .end = 1 };
+    const name = for (tokens, 0..) |token, position| {
+        if (token.span.start == place.name.span.start) break position;
+    } else unreachable;
+    const kept_name = for (kept, 0..) |token, position| {
+        if (position > 0 and token.is(object.sql, object.name)) break position;
+    } else return place.name.span;
+    const word = @min(index, kept.len - 1);
+    if (word <= kept_name) return place.name.span;
+    const at = name + (word - kept_name);
+    if (at >= tokens.len) return place.name.span;
+    if (!tokens[at].same(sql, kept[word], object.sql)) return place.name.span;
+    return tokens[at].span;
+}
+
+/// The lines around `at`, with a caret under it.
+fn sql_shown(arena: std.mem.Allocator, sql: []const u8, at: Span) ![]const u8 {
+    assert(at.end <= sql.len);
+    const line_at = std.mem.count(u8, sql[0..at.start], "\n");
+    const lines_count = std.mem.count(u8, sql, "\n") + 1;
+    const last_first = lines_count -| shown_lines_max;
+    const first = @min(line_at -| shown_lines_max / 2, last_first);
+    var out = std.ArrayList(u8).init(arena);
+    if (first > 0) try out.appendSlice("...\n");
+    var start: usize = 0;
+    var lines = std.mem.splitScalar(u8, sql, '\n');
+    var number: usize = 0;
+    while (lines.next()) |line| : (number += 1) {
+        defer start += line.len + 1;
+
+        if (number < first) continue;
+        if (number == first + shown_lines_max) {
+            try out.appendSlice("...\n");
+            break;
+        }
+        try out.writer().print("{s}\n", .{std.mem.trimRight(u8, line, "\r")});
+        if (number != line_at) continue;
+        const before = characters(line[0 .. at.start - start]);
+        // Past the end of what is shown of a line.
+        if (before >= diagnostic.line_columns_max) continue;
+        const end = @min(at.end - start, line.len);
+        const under = @max(1, characters(line[at.start - start .. end]));
+        try out.appendNTimes(' ', before);
+        try out.appendNTimes('^', @min(under, diagnostic.line_columns_max - before));
+        try out.append('\n');
+    }
+    return std.mem.trimRight(u8, out.items, "\n");
+}
+
+fn characters(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
 fn column_in(columns: []const []const []const u8, name: []const u8) bool {
@@ -873,7 +1029,8 @@ fn migration_place(
 /// Null unless it ran, SQLite would run it on a table with rows, and the
 /// table is then what `schema.sql` makes: the words are `schema.sql`'s
 /// own, so a column written in the middle, or a default SQLite does not
-/// take, is not offered.
+/// take, is not offered. Nor is one whose CHECK names another column:
+/// whether the rows pass it is not known here.
 fn migration_written(
     checker: *Checker,
     made: Database,
@@ -893,6 +1050,11 @@ fn migration_written(
     migrated.exec("BEGIN;");
     defer migrated.exec("ROLLBACK;");
 
+    // A row that is there gets the default, which has to pass the column's
+    // own CHECK: SQLite looks only at the rows there are, and here are none.
+    const probe = try std.fmt.allocPrint(arena, "CREATE TABLE kissly_probe ({s}); " ++
+        "INSERT INTO kissly_probe DEFAULT VALUES;", .{text});
+    if (migrations.script_apply(migrated.db, probe, .build) != null) return null;
     if (migrations.script_apply(migrated.db, statement, .build) != null) return null;
     const wanted = object_find(try objects_read(arena, made), table).?;
     const got = object_find(try objects_read(arena, migrated), table).?;
@@ -938,21 +1100,124 @@ fn rows_compare(checker: *Checker, made: Database, migrated: Database) !void {
         else
             .schema_rows_differ;
         const span = schema_span(checker, object.name, null);
-        checker.say(kind, checker.schema_file, span, object.name);
+        var said = diagnostic.make(
+            kind,
+            checker.schema_file,
+            span,
+            .{ .annotation = null, .name = object.name },
+        );
+        if (kind == .schema_rows_differ) {
+            const columns = try query(arena, made, columns_sql, &.{object.name});
+            said.help_code = try rows_shown(arena, columns, made_rows, migrated_rows);
+        }
+        checker.diagnostics.add(said);
     }
 }
+
+/// The first row that differs, from both sides: the two that share the
+/// value of the first column, the key most often; or the first that only
+/// one side has. The rows are sorted.
+fn rows_shown(
+    arena: std.mem.Allocator,
+    columns: []const []const []const u8,
+    made: []const []const []const u8,
+    migrated: []const []const []const u8,
+) ![]const u8 {
+    const made_only = try rows_only(arena, made, migrated);
+    const migrated_only = try rows_only(arena, migrated, made);
+    assert(made_only.len + migrated_only.len > 0);
+
+    var pair: [2]?[]const []const u8 = .{
+        if (made_only.len > 0) made_only[0] else null,
+        if (migrated_only.len > 0) migrated_only[0] else null,
+    };
+    var made_index: usize = 0;
+    var migrated_index: usize = 0;
+    while (made_index < made_only.len and migrated_index < migrated_only.len) {
+        const row = made_only[made_index];
+        const other = migrated_only[migrated_index];
+        switch (std.mem.order(u8, row[0], other[0])) {
+            .lt => made_index += 1,
+            .gt => migrated_index += 1,
+            .eq => {
+                pair = .{ row, other };
+                break;
+            },
+        }
+    } else if (made_only.len > 0) {
+        // No two of one key: the row of one side, and that the other
+        // has none of it.
+        pair[1] = null;
+    }
+    var out = std.ArrayList(u8).init(arena);
+    try out.appendSlice("schema.sql makes:     ");
+    try row_write(arena, &out, columns, pair[0], pair[1]);
+    try out.appendSlice("\nthe migrations make: ");
+    try row_write(arena, &out, columns, pair[1], pair[0]);
+    if (@max(made_only.len, migrated_only.len) > 1 or pair[0] == null or pair[1] == null) {
+        try out.writer().print("\nrows only schema.sql makes: {d}; only the migrations: {d}", .{
+            made_only.len, migrated_only.len,
+        });
+    }
+    return out.items;
+}
+
+/// The rows of `rows` that `others` does not have, or has fewer times.
+fn rows_only(
+    arena: std.mem.Allocator,
+    rows: []const []const []const u8,
+    others: []const []const []const u8,
+) ![]const []const []const u8 {
+    var only = std.ArrayList([]const []const u8).init(arena);
+    var index: usize = 0;
+    for (rows) |row| {
+        while (index < others.len and row_less({}, others[index], row)) index += 1;
+        if (index < others.len and !row_less({}, row, others[index])) {
+            index += 1;
+        } else {
+            try only.append(row);
+        }
+    }
+    return only.items;
+}
+
+/// `name = 'free', seats = 3`: the first column, and those in which the
+/// row differs from `other`; every column when there is no other.
+fn row_write(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    columns: []const []const []const u8,
+    row_shown: ?[]const []const u8,
+    other: ?[]const []const u8,
+) !void {
+    const row = row_shown orelse return out.appendSlice("no such row");
+    assert(row.len == columns.len);
+    var written: u32 = 0;
+    var left: u32 = 0;
+    for (row, columns, 0..) |cell, column, index| {
+        const other_cell = if (other) |cells| cells[index] else "";
+        if (index > 0 and std.mem.eql(u8, cell, other_cell)) continue;
+        if (written == shown_columns_max) {
+            left += 1;
+            continue;
+        }
+        if (written > 0) try out.appendSlice(", ");
+        try out.writer().print("{s} = {s}", .{
+            try cut(arena, column[0], ""), try cut(arena, cell, other_cell),
+        });
+        written += 1;
+    }
+    if (left > 0) try out.writer().print(", and {d} more columns", .{left});
+}
+
+const columns_sql = "SELECT name FROM pragma_table_xinfo(?1) ORDER BY cid;";
 
 fn rows_read(
     arena: std.mem.Allocator,
     database: Database,
     table: []const u8,
 ) ![]const []const []const u8 {
-    const columns = try query(
-        arena,
-        database,
-        "SELECT name FROM pragma_table_xinfo(?1) ORDER BY cid;",
-        &.{table},
-    );
+    const columns = try query(arena, database, columns_sql, &.{table});
     var sql = std.ArrayList(u8).init(arena);
     try sql.appendSlice("SELECT ");
     for (columns, 0..) |column, index| {

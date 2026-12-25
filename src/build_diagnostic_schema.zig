@@ -38,7 +38,7 @@ pub const texts = .{
     ),
     .schema_object_differs = error_text(
         "schema.sql and the migrations make two different things of one name",
-        "`{name}` is not as the migrations leave it",
+        "{name}",
         agreement_why ++ ". They are compared word by word: the order of the columns, " ++
             "every default and every constraint; not the comments, the white space or the " ++
             "case of a word",

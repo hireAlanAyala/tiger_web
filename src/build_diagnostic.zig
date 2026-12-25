@@ -132,7 +132,7 @@ pub const Diagnostic = struct {
     /// Lines the build wrote for this project, shown after the help: code
     /// to add, as it is to be added, only when the build has run it and
     /// found it right (`annotation_migrations.migration_written`); or the
-    /// names its tables have (`annotation_queries.listed`).
+    /// project's tables as they are, for the developer to write it.
     help_code: ?[]const u8 = null,
 };
 
