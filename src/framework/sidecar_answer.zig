@@ -90,7 +90,6 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// that it lies in what this answer wrote.
         pub const Slot = struct {
             request_id: u64 = 0,
-            sequence: u32 = 0,
             operation: App.Operation = .root,
             is_mutation: bool = false,
 

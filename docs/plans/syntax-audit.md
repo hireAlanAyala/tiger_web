@@ -1205,7 +1205,9 @@ db.queryAll("... WHERE expires_at <= ?1 LIMIT 100", msg.now)   // one round trip
 `now` is the wall clock in milliseconds, read by the server every tick
 (10 ms) and taken by an operation when it takes its slot: every phase
 of the operation gets the same value (`req.now`, `msg.now`, `ctx.now`).
-It is not clamped and not an ordering: two operations may share one,
+It is not clamped and not an ordering (until ruling 2 below was built,
+2026-12-25: a mutation's now only goes forward): two operations may
+share one,
 and a clock set back gives a later operation an earlier time
 (`decision-operation-time.md`, decision 4). The log entry is stamped
 with it in seconds. A native Zig handler has `ctx.fw.now` in seconds.
@@ -1304,10 +1306,9 @@ goes forward, nor the development key.
   application-defined function of the same name takes the built-in's
   place) and fail on `'now'`, `'subsec'` and no argument. Not decided
   here.
-- **The last mutation's `now` after a restart.** The log stamps
-  seconds, and ruling 2 needs the last mutation's time in
-  milliseconds. Either the log keeps milliseconds or the server
-  starts from the last second it logged plus one. Not decided here.
+- **The last mutation's `now` after a restart.** Settled when ruling 2
+  was built (2026-12-25): the server starts from the last second it
+  logged plus one. The log is unchanged.
 - **Ruling 3 needs state in a phase.** Today `random` keeps none. An
   error on a second draw needs the names drawn so far in the phase,
   and a stated limit on how many (with its reason and what an excess
@@ -1315,13 +1316,14 @@ goes forward, nor the development key.
 
 ### Owed
 
-- Rulings 1 to 5; none is built.
+- Rulings 1, 3, 4 and 5. Ruling 2 is built (2026-12-25,
+  `decision-operation-time.md`, "How a mutation's time is taken").
 - No production mode exists for the development key's refusal to hang
   on: `start` serves both. What marks production (a flag, the release
   build, the absence of `--failures-on-page`) is to be named when it is
   built.
-- `decision-operation-time.md` and `decision-handler-random.md` say
-  what ruling 2 and ruling 3 change; they are not yet rewritten.
+- `decision-handler-random.md` says what ruling 3 changes; it is not yet
+  rewritten.
 - The guide does not say that a recorded CALL is as sensitive as the
   database.
 

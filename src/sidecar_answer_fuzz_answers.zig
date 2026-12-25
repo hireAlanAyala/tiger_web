@@ -1355,6 +1355,14 @@ pub fn route_shape_valid(env: *Env) RouteShape {
     else
         route_operations;
     var operation = operations[prng.index(operations)];
+    // For a read's request, mostly a read: a write is refused
+    // (`route_answer_make`).
+    if (env.request.kind == .one_trip_read or env.request.kind == .live_read) {
+        for (0..4) |_| {
+            if (!operation.is_mutation()) break;
+            operation = operations[prng.index(operations)];
+        }
+    }
     // A collection's GET, mostly to the live operation its route names,
     // so that a stream's request keeps its place; now and then to
     // another, live or not, and it lets it go.

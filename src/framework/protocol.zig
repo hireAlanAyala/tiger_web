@@ -1151,16 +1151,17 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 ///
 /// `now_ms`, the operation's time: what the handler's phases are given
 /// as `now`, milliseconds since the Unix epoch, as `Date.now()` returns
-/// them, taken from the server's clock when the operation took its
-/// pipeline slot (`PipelineSlot.now_ms` in `server.zig`). Eight bytes,
+/// them, taken when the operation took its pipeline slot
+/// (`PipelineSlot.now_ms` in `server.zig`). Eight bytes,
 /// unsigned: the wall clock of a running server is past the epoch, and
 /// a u64 of milliseconds says any time it can. The SDK reads it as a
 /// number, exact to 2^53 ms (the year 287,396), and refuses a CALL
-/// whose time is past that, or zero. It is not an ordering. The wall
-/// clock may step back between two operations (an administrator, NTP),
-/// and the time is what the clock said, not clamped to the last one: a
-/// clamped clock is still wrong after a bad jump is corrected. Only
-/// what is true is asserted: it is positive, and fits the wire type.
+/// whose time is past that, or zero. A mutation's is after every
+/// mutation's that committed before it, by the server
+/// (`StateMachine.mutation_now_ms`). A read's is what the clock said,
+/// and the wall clock may step back between two (an administrator,
+/// NTP). What is asserted here is true of both: it is positive, and
+/// fits the wire type.
 ///
 /// `visitor` and `user`, who is asking: the ids the request's cookie
 /// holds, resolved by the server once per request

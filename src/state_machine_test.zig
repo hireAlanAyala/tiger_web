@@ -973,6 +973,49 @@ fn session_revoke(sm: *TestStateMachine, user: u128, now_ms: i64) revocations.Cu
     return cutoff;
 }
 
+test "mutation time: the clock's, or a millisecond after the last committed one's" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(1_000_500);
+    // None has committed: the clock's, and the same however often asked.
+    try std.testing.expectEqual(@as(i64, 1_000_500), sm.mutation_now_ms());
+    try std.testing.expectEqual(@as(i64, 1_000_500), sm.mutation_now_ms());
+    sm.mutation_committed(1_000_500);
+
+    // Two in one millisecond of the clock; then the clock set back.
+    try std.testing.expectEqual(@as(i64, 1_000_501), sm.mutation_now_ms());
+    sm.mutation_committed(1_000_501);
+    sm.set_time(1_000);
+    try std.testing.expectEqual(@as(i64, 1_000_502), sm.mutation_now_ms());
+    // The clock past it, by one and by more.
+    sm.set_time(1_000_502);
+    try std.testing.expectEqual(@as(i64, 1_000_502), sm.mutation_now_ms());
+    sm.set_time(2_000_000);
+    try std.testing.expectEqual(@as(i64, 2_000_000), sm.mutation_now_ms());
+}
+
+test "mutation time: a start takes the end of the last second the log holds" {
+    var storage = try App.Storage.init(":memory:");
+    defer storage.deinit();
+
+    var sm = TestStateMachine.init(&storage, 0, sm_test_key);
+    sm.set_time(1_000_500);
+    // A log with no mutation: the clock's.
+    sm.mutations_resume(0);
+    try std.testing.expectEqual(@as(i64, 1_000_500), sm.mutation_now_ms());
+    // The last was in this second, at a millisecond the log does not
+    // keep: the next second's first.
+    sm.mutations_resume(1_000);
+    try std.testing.expectEqual(@as(i64, 1_001_000), sm.mutation_now_ms());
+    // Before this second: the clock's.
+    var later = TestStateMachine.init(&storage, 0, sm_test_key);
+    later.set_time(1_001_000);
+    later.mutations_resume(1_000);
+    try std.testing.expectEqual(@as(i64, 1_001_000), later.mutation_now_ms());
+}
+
 test "sessions: a cookie is valid exactly 30 days after its stamp, ended a millisecond later" {
     var storage = try App.Storage.init(":memory:");
     defer storage.deinit();

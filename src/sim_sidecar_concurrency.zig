@@ -8,13 +8,13 @@ const App = @import("app.zig");
 const marks = @import("framework/marks.zig");
 const constants = @import("framework/constants.zig");
 const SimIO = @import("sim_io.zig").SimIO;
+const CommitStage = @import("framework/server.zig").CommitStage;
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
 const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
 const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
 const run_server_ticks = sidecar_harness.run_server_ticks;
-const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
 
 test "mutation turn: a second mutation's rows are not read while the first is in flight" {
     // A handler computes its writes from the rows prefetched for it.
@@ -85,14 +85,14 @@ test "mutation turn: a read does not wait for a mutation in flight" {
     try std.testing.expect(h.server.mutation_turn == null);
 }
 
-fn two_slots_route_prefetch_pending(h: *TestHarness) bool {
-    return slots_in_stage(h, .route_prefetch_pending) == 2;
+fn one_slot_route_prefetch_pending(h: *TestHarness) bool {
+    return slots_in_stage(h, .route_prefetch_pending) == 1;
 }
 
-test "mutation turn: on two round trips the second mutation waits in its slot" {
-    // The operation is only known once the sidecar has run `route`, so
-    // both requests hold a slot by then. The one that finds the turn
-    // taken keeps its slot and runs its queries when the turn is free.
+test "mutation turn: on two round trips the second mutation waits without a slot" {
+    // The turn is taken before the first CALL, with the operation's
+    // time: the second request's route and prefetch have not run, and
+    // it holds no slot, for both of the first one's trips.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -100,25 +100,21 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
     h.connect_sidecar();
     h.connect_http();
     h.connect_http_b();
-    const mark = marks.check("mutation turn: slot waits");
+    const mark = marks.check("mutation turn: connection waits");
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_server_until(two_slots_route_prefetch_pending);
-    try std.testing.expect(h.server.mutation_turn == null);
-
-    // The sidecar answers both route CALLs, then nothing more.
-    h.sidecar.tick();
-    try std.testing.expectEqual(@as(u32, 2), h.sidecar.calls_processed);
-    h.run_server_until(one_slot_waits_for_the_turn);
+    h.run_server_until(one_slot_route_prefetch_pending);
     run_server_ticks(&h, 20);
     try mark.expect_hit();
-    try std.testing.expect(one_slot_waits_for_the_turn(&h));
-
-    // The request that reached the sidecar first has the turn.
-    const holder = &h.server.pipeline_slots[h.server.mutation_turn.?];
-    try std.testing.expect(holder.stage == .handle_pending);
-    for (h.server.pipeline_slots) |*slot| {
-        if (slot != holder) try std.testing.expect(holder.sidecar.sequence < slot.sidecar.sequence);
+    const holder = h.server.mutation_turn.?;
+    const reference = h.server.pipeline_slots[holder].reference;
+    for ([_]CommitStage{ .route_prefetch_pending, .handle_pending }) |stage| {
+        try std.testing.expectEqual(@as(?u8, holder), h.server.mutation_turn);
+        try std.testing.expectEqual(stage, h.server.pipeline_slots[holder].stage);
+        try std.testing.expectEqual(reference, h.server.pipeline_slots[holder].reference);
+        try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+        h.sidecar.tick();
+        h.tick_server();
     }
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
@@ -130,12 +126,11 @@ test "mutation turn: on two round trips the second mutation waits in its slot" {
 
 test "ready_channel: a request between its round trips counts on its process" {
     // A two-trip request whose route was answered and whose handle is
-    // not sent yet (waiting for the mutation turn: `.execute_route_prefetch`)
-    // holds no bus slot, and its next CALL goes to its channel. Counted
-    // by bus slots alone its process looks idle, and gets the next
-    // request too. The state is set by hand: this build has two slots,
-    // and the turn's holder takes the other, so no third request could
-    // be dispatched while one waits between its trips (the CALL given
+    // not sent yet (`.execute_route_prefetch`) holds no bus slot, and
+    // its next CALL goes to its channel. Counted by bus slots alone its
+    // process looks idle, and gets the next request too. The state is
+    // set by hand: it ends in the dispatch that began it, and nothing
+    // else is dispatched meanwhile (the CALL given
     // up, the other half of the count, is the streams test "a slow
     // process whose clients go away does not collect the slots").
     var h: TestHarness = undefined;
@@ -195,83 +190,27 @@ test "mutation turn: the sidecar closing answers the mutation in flight and the 
     try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
 }
 
-/// Two mutations on two round trips, both routed by the sidecar: the
-/// one in `first_slot` has the turn and waits for its handle RESULT,
-/// the other waits in its slot for the turn. The sidecar then answers
-/// nothing more.
-fn two_trip_mutation_waits_in_its_slot(h: *TestHarness, first_slot: u8) !void {
-    assert(first_slot < 2);
+test "mutation turn: the sidecar closing answers a two-trip mutation at its first CALL" {
+    // The turn is held from the first CALL: given back when it is
+    // cancelled, to a request that finds no sidecar.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
     h.connect_sidecar();
     h.connect_http();
     h.connect_http_b();
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_server_until(two_slots_route_prefetch_pending);
-
-    // The sidecar answers the route CALLs in slot order. To answer the
-    // second slot's first, it is made to pass over the first's.
-    const region = h.server.shm_bus.region.?;
-    const other_slot = 1 - first_slot;
-    const other_header = &region.slots[other_slot].header;
-    const other_assignment = @atomicLoad(u64, &other_header.assignment, .seq_cst);
-    h.sidecar.holders[other_slot].seen = other_assignment;
-    h.sidecar.tick();
-    h.run_server_until(one_slot_handle_pending);
-    try std.testing.expectEqual(@as(?u8, first_slot), h.server.mutation_turn);
-
-    const first_header = &region.slots[first_slot].header;
-    const first_assignment = @atomicLoad(u64, &first_header.assignment, .seq_cst);
-    h.sidecar.holders[first_slot].seen = first_assignment;
-    h.sidecar.holders[other_slot].seen = 0;
-    h.sidecar.tick();
-    h.sidecar.enabled = false;
-    h.run_server_until(one_slot_waits_for_the_turn);
-    run_server_ticks(h, 2);
-    try std.testing.expect(one_slot_waits_for_the_turn(h));
-    try std.testing.expect(h.server.pipeline_slots[other_slot].stage == .execute_route_prefetch);
-}
-
-fn expect_both_nothing_applied(h: *TestHarness) !void {
+    h.run_server_until(one_slot_route_prefetch_pending);
+    run_server_ticks(&h, 2);
+    try std.testing.expect(h.server.mutation_turn != null);
+    h.sidecar.disconnect();
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
     try resps.a.expect_failure(.nothing_applied);
     try resps.b.expect_failure(.nothing_applied);
     try std.testing.expect(h.server.mutation_turn == null);
-    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(h, .idle));
-}
-
-test "mutation turn: the sidecar closing answers a two-trip mutation waiting in its slot" {
-    // Cancelling the mutation in flight gives the turn back. Woken
-    // then, the slot waiting for it would send its CALL to the
-    // process that ended.
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    try two_trip_mutation_waits_in_its_slot(&h, 0);
-    h.sidecar.disconnect();
-    try expect_both_nothing_applied(&h);
-}
-
-test "mutation turn: the sidecar closing answers a two-trip mutation waiting in a lower slot" {
-    // The slot waiting for the turn is found before the mutation in
-    // flight.
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    try two_trip_mutation_waits_in_its_slot(&h, 1);
-    h.sidecar.disconnect();
-    try expect_both_nothing_applied(&h);
-}
-
-test "mutation turn: the response timeout answers a two-trip mutation waiting in its slot" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    try two_trip_mutation_waits_in_its_slot(&h, 0);
-    h.run_server_until(TestHarness.sidecar_disconnected);
-    try expect_both_nothing_applied(&h);
+    try std.testing.expectEqual(@as(u32, 2), slots_in_stage(&h, .idle));
 }
 
 test "concurrent: the sidecar closing cancels every request in flight to it" {
@@ -574,45 +513,6 @@ test "operation time: the clock moves while a slot is held; a later request gets
     }
     try std.testing.expect(seen_first);
     try std.testing.expect(seen_second);
-}
-
-test "request deadline: a two-trip mutation waiting in its slot for the turn is answered at it" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    h.connect_http_b();
-    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
-    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_server_until(two_slots_route_prefetch_pending);
-    h.sidecar.tick();
-    h.run_server_until(one_slot_waits_for_the_turn);
-    const waiting = for (h.server.pipeline_slots) |*slot| {
-        if (slot.stage == .execute_route_prefetch) break slot;
-    } else unreachable;
-    // Its wait began a deadline ago: a sidecar's CALL is given up on
-    // sooner (5 s), so the turn's holder is answered or cut before a
-    // wait this long can be reached here by ticks alone. Earlier waits
-    // (for a slot, a handshake) are what make it reachable.
-    const conn = waiting.connection.?;
-    conn.dispatched_tick -%= constants.request_deadline_ticks;
-    const late_a = h.io.clients[TestHarness.http_slot].fd == conn.fd;
-    const holder = h.server.mutation_turn.?;
-    const mark = marks.check("request deadline: waited");
-    run_server_ticks(&h, 1);
-    try mark.expect_hit();
-    try std.testing.expectEqual(.idle, waiting.stage);
-    try std.testing.expectEqual(@as(?u8, holder), h.server.mutation_turn);
-    try std.testing.expectEqual(.handle_pending, h.server.pipeline_slots[holder].stage);
-    // The holder is answered as before; the late request, nothing applied.
-    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    const late = if (late_a) resps.a else resps.b;
-    const first = if (late_a) resps.b else resps.a;
-    try late.expect_failure(.nothing_applied);
-    try first.expect_ok();
-    try std.testing.expect(h.server.mutation_turn == null);
 }
 
 test "request deadline: a mutation waiting for the turn without a slot is answered at it" {

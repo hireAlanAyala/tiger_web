@@ -16,7 +16,6 @@ const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
 const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
-const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
 
 const Seed = handler_random.Seed;
 
@@ -219,51 +218,12 @@ test "random: a request that waits for the mutation turn before its slot takes a
     try std.testing.expect(seeds_equal(second_seed, call_seed(&h, 1)));
 }
 
-test "random: a two-trip mutation that waits for the turn in its slot keeps its seed" {
-    // Two trips: the second mutation's route and prefetch have run
-    // (its first CALL) when it finds the turn taken. It waits holding
-    // its slot, its reference and its seed, and its second CALL carries
-    // the seed its first did.
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    h.connect_http_b();
-    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
-    h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_server_until(two_slots_route_prefetch_pending);
-    h.sidecar.tick();
-    h.run_server_until(one_slot_waits_for_the_turn);
-    const waiting = slot_in(&h, .execute_route_prefetch);
-    const waiting_seed = waiting.random.seed;
-    try std.testing.expect(seeds_equal(seed_of(waiting.reference), waiting_seed));
-
-    const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
-    try resps.a.expect_ok();
-    try resps.b.expect_ok();
-    // Four CALLs, two of each seed: the waiting request's route_prefetch
-    // and handle_render among them.
-    try std.testing.expectEqual(@as(u32, 4), h.sidecar.call_times_count);
-    var waiting_calls: u32 = 0;
-    for (h.sidecar.call_times[0..4]) |call| {
-        if (seeds_equal(call.seed, waiting_seed)) waiting_calls += 1;
-    }
-    try std.testing.expectEqual(@as(u32, 2), waiting_calls);
-    try std.testing.expect(!seeds_equal(call_seed(&h, 0), call_seed(&h, 1)));
-}
-
 fn one_connection_waits(h: *TestHarness) bool {
     return h.server.mutation_waiting_head != null;
 }
 
 fn second_dispatched(h: *TestHarness) bool {
     return h.server.mutation_waiting_head == null and one_slot_handle_pending(h);
-}
-
-fn two_slots_route_prefetch_pending(h: *TestHarness) bool {
-    return slots_in_stage(h, .route_prefetch_pending) == 2;
 }
 
 comptime {

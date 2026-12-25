@@ -20,9 +20,7 @@ const native_script = sidecar_harness.native_script;
 const native_path = sidecar_harness.native_path;
 const two_trips_path = sidecar_harness.two_trips_path;
 const TestHarness = sidecar_harness.TestHarness;
-const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
-const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
 
 const default_identity: auth.CookieIdentity = .{
     .visitor = 1,
@@ -55,7 +53,9 @@ fn call_last(h: *TestHarness) Who {
 }
 
 /// The cookie a response sets: it names `expected`, and is stamped at
-/// a time the server's clock has been at, not before the tests' start.
+/// a time the server's clock has been at, not before the tests' start:
+/// or, with a revoke, a millisecond after its cutoff, which is that time
+/// (`Revocations.stamp`).
 fn cookie_naming(
     h: *const TestHarness,
     resp: sim_io.SimIO.HttpResponse,
@@ -64,7 +64,7 @@ fn cookie_naming(
     const cookie = (try resp.cookie()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(expected, who(cookie));
     try std.testing.expect(cookie.issued_ms >= sim_io.cookie_issued_ms);
-    try std.testing.expect(cookie.issued_ms <= h.server.state_machine.now_ms);
+    try std.testing.expect(cookie.issued_ms <= h.server.state_machine.now_ms + 1);
     return cookie;
 }
 
@@ -441,14 +441,10 @@ test "sessions: a request keeps its identity while it waits for the mutation tur
     h.io.cookie = .none;
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{\"name\":\"A\"}");
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_server_until(two_slots_route_prefetch_pending);
-    h.sidecar.tick();
-    h.run_server_until(one_slot_waits_for_the_turn);
-    const waiting_slot = for (h.server.pipeline_slots) |*slot| {
-        if (slot.stage == .execute_route_prefetch) break slot;
-    } else unreachable;
-    const waiting = waiting_slot.identity.?;
-    const waiting_client: usize = if (waiting_slot.connection.?.fd ==
+    h.run_server_until(one_connection_waits);
+    const waiting_conn = h.server.mutation_waiting_head.?;
+    const waiting = waiting_conn.identity.?;
+    const waiting_client: usize = if (waiting_conn.fd ==
         h.io.clients[TestHarness.http_slot].fd) TestHarness.http_slot else TestHarness.http_slot_b;
 
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;
@@ -464,10 +460,6 @@ test "sessions: a request keeps its identity while it waits for the mutation tur
     try std.testing.expectEqual(@as(u32, 2), waiting_calls);
     const resp_waiting = if (waiting_client == TestHarness.http_slot) resps.a else resps.b;
     _ = try cookie_naming(&h, resp_waiting, .{ .visitor = waiting.visitor, .user = 0 });
-}
-
-fn two_slots_route_prefetch_pending(h: *TestHarness) bool {
-    return slots_in_stage(h, .route_prefetch_pending) == 2;
 }
 
 test "sessions: a native handle is told the identity it waited with, and signs in" {

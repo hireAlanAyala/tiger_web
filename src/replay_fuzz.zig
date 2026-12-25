@@ -146,18 +146,29 @@ const Revokes = struct {
     const step_s: i64 = 6 * std.time.s_per_hour;
 
     count: u64 = 0,
+    /// The time of the last entry, in seconds: an ordinary entry's is
+    /// the same, as a log's mutations' never go back.
+    timestamp_s: i64 = 0,
     cutoff_newest_ms: i64 = 0,
     table: [users.len]i64 = @splat(0),
 
     fn next(revokes: *Revokes, prng: *PRNG) struct { cutoff: revocations.Cutoff, timestamp: i64 } {
         revokes.count += 1;
-        const timestamp: i64 = @intCast(revokes.count * step_s);
+        revokes.timestamp_s += step_s;
+        const timestamp = revokes.timestamp_s;
         const user_index = prng.index(&users);
-        // Monotone, as the server's are (`Revocations.cutoff`).
-        const before_ms = @max(timestamp * std.time.ms_per_s, revokes.cutoff_newest_ms) +
+        // Monotone, as the server's are (`Revocations.cutoff`). Taken
+        // from the clock, which the entry's time may be ahead of
+        // (`StateMachine.mutation_now_ms`): by up to two days here.
+        const ahead_s: i64 = if (prng.boolean())
+            0
+        else
+            @intCast(prng.int_inclusive(u64, 8 * step_s));
+        const clock_s = @max(timestamp - ahead_s, 1);
+        const before_ms = @max(clock_s * std.time.ms_per_s, revokes.cutoff_newest_ms) +
             @as(i64, @intCast(prng.int_inclusive(u64, 999)));
         revokes.cutoff_newest_ms = before_ms;
-        const prune_ms = revocations.prune_below_ms(timestamp);
+        const prune_ms = revocations.prune_below_ms(timestamp, before_ms);
         for (&revokes.table) |*row| {
             if (row.* != 0 and row.* < prune_ms) row.* = 0;
         }
@@ -258,7 +269,7 @@ fn phase_1_write_entries(
 
         var write_buf: [256]u8 = undefined;
         const writes = write_buf[0..build_write_payload(&write_buf, i)];
-        const timestamp: i64 = @intCast(i);
+        const timestamp = revokes.timestamp_s;
 
         const roll = prng.range_inclusive(u32, 0, 99);
         if (roll >= 60 and roll < 75 and model.room() > 0) {

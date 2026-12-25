@@ -12,8 +12,8 @@
 1607488 memset x1 framework.server.ServerType.init  # startup: the slots' large memory, allocated once
 1048576 memset x1 framework.server.ServerType.init  # startup: the large response buffers, allocated once
 1048576 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copies of the answers, allocated once
-904640 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
-904640 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
+904624 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
+904624 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
 524288 memset x2 main.failures_reference_run  # command: `failures`, a record's frames
 524288 memset x1 replay_command.records_read  # command: `replay`, a record's frames
 269328 memset x1 main.server_run  # startup: the index the log is read into
@@ -40,11 +40,11 @@
 8432 memset x1 framework.pending_dispatch.PendingDispatch.init  # request: once for each worker its handle dispatches; and at startup, for each in the log
 8416 memcpy x1 framework.pending_dispatch.PendingDispatch.init  # request: once for each worker its handle dispatches; and at startup, for each in the log
 8416 memcpy x1 framework.pending_dispatch.PendingIndexType.resolve  # worker: the last of the index moved into the place of the dispatch that is over
-8416 memcpy x1 framework.server.ServerType.commit_dispatch  # request: once for each worker its handle dispatches, into the index
+8416 memcpy x1 framework.server.ServerType.commit_execute_writes  # request: once for each worker its handle dispatches, into the index
 8416 memcpy x1 framework.wal.WalType.recover_entry_dispatches  # startup: a dispatch read from the log, into the index
 8416 memcpy x1 framework.wal.WalType.recover_resolve  # startup: a dispatch the log says is over, out of the index
+8304 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
 8296 memcpy x1 main.server_run  # startup: the storage, returned by `open`
-8288 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
 8272 memset x1 main.server_run  # startup: the storage, before it is opened
 8224 memcpy x2 state_machine.StateMachineType.init  # startup: the revoked sessions the server keeps
 8192 memset x1 framework.supervisor.SupervisorType.exit_log  # failure: why a sidecar process did not start, read from the file it left; for each that ended before it paired

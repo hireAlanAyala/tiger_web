@@ -309,10 +309,29 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 Use it instead of `Date.now()`. A handler that reads the system clock
 gets a different time in each function, and a test cannot set it.
 
-It is the clock as it is, not an ordering: two actions can have the
-same `now`, and when the machine's clock is set back a later action
-can have an earlier one. Do not use it as a unique key or to order
-writes.
+An action that writes gets a `now` that only goes forward: it is the
+clock's time, or one millisecond after the last action that wrote,
+whichever is later. So times your writes record are in the order the
+writes happened, even when the machine's clock is set back, and
+`ORDER BY created_at` is the order the rows were made in. Rows one
+action writes share its `now`; for a key, use `ctx.random.id`.
+
+An action that only reads gets the clock as it is. It can be earlier
+than a time a row holds:
+
+- by a few milliseconds, right after a burst of writes;
+- by more, when the machine's clock was ahead and has been set back, or
+  when more than 1,000 writes a second keep on. The times of writes then
+  move on by one millisecond each until the clock catches up. Past a
+  minute the server logs it, once: `mutation time: ... ms ahead of the
+  clock`.
+
+So a page that shows how long ago something happened, from
+`ctx.now - row.created_at`, should take a negative answer as "just now".
+
+After a restart the server goes on from the last time its log holds. If
+the log was lost with the machine, or removed, it goes on from the
+clock.
 
 A `prefetch` may pass `ctx.now` to a query as it is, and the query still
 runs in one round trip:

@@ -118,7 +118,7 @@ pub fn ConnectionType(
         /// What the connection's request, admitted, waits for before it
         /// is dispatched: nothing, a pipeline slot (or a sidecar's
         /// handshake), or the mutation turn. The server's
-        /// (`Server.suspend_connection`, `mutation_wait`): a connection
+        /// (`Server.suspend_connection`, `Mutations.wait`): a connection
         /// is in the queue of what it waits for exactly while this says
         /// so, in `.ready`, and nothing closes it meanwhile (it has no
         /// receive and no send in flight).

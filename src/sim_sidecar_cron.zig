@@ -295,7 +295,7 @@ test "cron: a run waits for a free slot, and takes none while it waits" {
     _ = try cron_run_next(&h, purge);
 }
 
-test "cron: the turn given back: a submitted operation starts, then a cron, then waiting slots" {
+test "cron: the turn given back: a submitted operation, then a cron, then requests" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -308,8 +308,8 @@ test "cron: the turn given back: a submitted operation starts, then a cron, then
     h.prepare_next_request();
 
     // A mutation holds the turn, unanswered. Meanwhile the worker's
-    // run ends naming an operation, whose prefetch takes the other
-    // slot; another mutation arrives, and the cron comes due: they wait.
+    // run ends naming an operation, another mutation arrives, and the
+    // cron comes due: all three wait, and none has a slot.
     h.inject_post();
     h.run_server_until(one_slot_handle_pending);
     h.worker_answer(.{ .named = .{
@@ -320,7 +320,8 @@ test "cron: the turn given back: a submitted operation starts, then a cron, then
     h.inject_post_b();
     h.run_server_until(purge_due);
     run_server_ticks(&h, 10);
-    try std.testing.expect(h.submitted_in_slot());
+    try std.testing.expect(!h.submitted_in_slot());
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
     try std.testing.expect(purge_due(&h));
 
     const calls_before = h.sidecar.calls_order_count;
@@ -328,24 +329,14 @@ test "cron: the turn given back: a submitted operation starts, then a cron, then
     try both.a.expect_ok();
     try both.b.expect_ok();
     try std.testing.expect(h.worker_lifecycle_settles());
-    // The first request's CALL; the submitted operation's prefetch
-    // (it takes a slot without the turn); the cron's, which is given
-    // the turn ahead of every slot that waits for it
-    // (`decision-mutation-turn.md`, "Who goes next"); then the
-    // submitted operation's handle and the second request's.
-    try std.testing.expect(h.sidecar.calls_order_count >= calls_before + 5);
-    const order = h.sidecar.calls_order[calls_before..][0..5];
-    try std.testing.expect(order[0] == .request);
-    const cron_at = std.mem.indexOfScalar(CallFor, order, .cron).?;
-    const request_last = std.mem.lastIndexOfScalar(CallFor, order, .request).?;
-    const submitted_last = std.mem.lastIndexOfScalar(CallFor, order, .submitted).?;
-    const submitted_first = std.mem.indexOfScalar(CallFor, order, .submitted).?;
-    try std.testing.expect(submitted_first < cron_at);
-    try std.testing.expect(cron_at < submitted_last);
-    try std.testing.expect(cron_at < request_last);
-    try std.testing.expectEqual(
-        @as(usize, 2),
-        std.mem.count(CallFor, order, &.{.submitted}),
+    // The first request's CALL; both of the submitted operation's; the
+    // cron's; the second request's (`decision-mutation-turn.md`, "Who
+    // goes next").
+    const order = h.sidecar.calls_order[calls_before..h.sidecar.calls_order_count];
+    try std.testing.expectEqualSlices(
+        CallFor,
+        &.{ .request, .submitted, .submitted, .cron, .request },
+        order,
     );
 }
 

@@ -509,7 +509,6 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
             Server.Failures.slot_reference_take(server, slot);
             switch (server.dispatch_sidecar_slot(slot, &route, request)) {
                 .sent => stream_render_start(server, slot, conn),
-                .mutation_turn_taken => unreachable,
                 // A CALL is not sent only when the shared memory is not
                 // ready (`send_combined_for_slot`,
                 // `send_route_prefetch_for_slot`), and

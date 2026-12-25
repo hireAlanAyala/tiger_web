@@ -51,14 +51,22 @@ pub const Check = enum {
 };
 
 /// The cutoffs a revoke deletes with its own: those older than every
-/// cookie's lifetime, from the time its log entry carries
-/// (`EntryHeader.timestamp`, whole seconds), so that a replay of the
-/// log deletes exactly what the server did. A whole second is at most
-/// the operation's time: a row is kept up to a second longer, never
-/// deleted early.
-pub fn prune_below_ms(timestamp_s: i64) i64 {
+/// cookie's lifetime, from what its log entry carries, so that a replay
+/// of the log deletes exactly what the server did: the entry's time
+/// (`EntryHeader.timestamp`, whole seconds) or the cutoff it records
+/// (`before_ms`), whichever is earlier. Neither is before the clock's
+/// whole second, and each can be ahead of it on its own: the time when
+/// mutations have outrun the clock (`StateMachine.mutation_now_ms`), the
+/// cutoff when an earlier one or a stamp was. A cookie lives by the
+/// clock, so the earlier is taken. A whole second: a row is kept up to a
+/// second longer, not deleted early for it.
+pub fn prune_below_ms(timestamp_s: i64, before_ms: i64) i64 {
     assert(timestamp_s >= 0);
-    return timestamp_s * std.time.ms_per_s - constants.session_lifetime_ms;
+    assert(before_ms > 0);
+    const second_s = @min(timestamp_s, @divFloor(before_ms, std.time.ms_per_s));
+    const prune_ms = second_s * std.time.ms_per_s - constants.session_lifetime_ms;
+    assert(prune_ms < before_ms);
+    return prune_ms;
 }
 
 /// The revoke a log entry records after its dispatches (`wal.zig`,
@@ -369,5 +377,9 @@ test "revocations: a log record round trip, a forged one refused" {
     try testing.expectEqual(cutoff, record_read(&buf).?);
     @memset(buf[0..16], 0);
     try testing.expect(record_read(&buf) == null);
-    try testing.expectEqual(@as(i64, 1_000 - constants.session_lifetime_ms), prune_below_ms(1));
+    const lifetime_ms = constants.session_lifetime_ms;
+    try testing.expectEqual(1_000 - lifetime_ms, prune_below_ms(1, 1_000));
+    try testing.expectEqual(1_000 - lifetime_ms, prune_below_ms(1, 90_000));
+    // The mutations' time is ahead of the clock: the cutoff's second.
+    try testing.expectEqual(1_000 - lifetime_ms, prune_below_ms(90, 1_999));
 }

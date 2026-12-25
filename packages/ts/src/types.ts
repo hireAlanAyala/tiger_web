@@ -19,10 +19,12 @@
  *  An action a worker submits is an action of its own and has its
  *  own `now`, not its dispatch's.
  *
- *  It is the wall clock, as it is: not an ordering. Two actions may
- *  have the same `now`, and if the machine's clock is set back, a later
- *  action may have an earlier one. Do not use it to order writes or
- *  as a unique key.
+ *  An action that writes has a `now` after that of every write before
+ *  it, by a millisecond at least, even if the machine's clock is set
+ *  back: the times writes record are in the order they happened. An
+ *  action that only reads has the clock's, which may be earlier than a
+ *  time a row holds. Rows one action writes share its `now`: for a key,
+ *  use `random.id`.
  *
  *  A prefetch may pass it as a query parameter, `ctx.now` as it is
  *  (`db.query("... WHERE send_at <= ?1", ctx.now)`), and the server

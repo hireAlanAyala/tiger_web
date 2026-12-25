@@ -27,7 +27,9 @@ lands on (`decision-application-rules.md`).
 ## The rule
 
 At most one mutation is between reading its rows and committing its
-writes. `Server.mutation_turn` names the slot that is. Reads take no
+writes. `Server.mutation_turn` names the slot that is. It takes its
+operation's time with the turn, so that the times mutations record are
+in the order they commit in (`decision-operation-time.md`). Reads take no
 turn and use every free slot; a read that runs beside a mutation sees
 the rows either before or after it, which is a valid order for two
 requests that overlapped.
@@ -38,28 +40,40 @@ recorded the order but nothing waited on them; they are gone.
 
 ## Where the turn is taken and given back
 
+In one function, `Mutations.turn_take` (`server_mutations.zig`), before
+any phase of the operation is given its time:
+
 | Path | Taken | If taken by another |
 |---|---|---|
-| Sidecar, one trip | before the server runs the predicted queries (`try_dispatch_1rt_slot`, set in `send_combined_for_slot`) | the slot is given back, the connection joins `mutation_waiting` |
-| Sidecar, two trips or rerouted | before the declared queries run (`commit_execute_route_prefetch`) | the slot stays in `.execute_route_prefetch` |
-| Zig handler | before the handler's prefetch (`commit_prefetch`) | the slot is given back, the connection joins `mutation_waiting` |
-| An operation a worker submitted (named or failure) | before its declared queries run (`commit_execute_route_prefetch`), as a request of two trips | the slot stays in `.execute_route_prefetch` |
-| Cron that writes | when its CALL goes out (`cron_try_start`, set in `send_combined_for_slot`) | stays due, nothing taken |
+| Sidecar, one trip | before the server runs the predicted queries | the slot is given back, the connection joins `mutation_waiting` |
+| Sidecar, two trips | before the first CALL (`route_prefetch`) | the same |
+| Zig handler | before the handler's prefetch (`commit_prefetch`); its `route` is given no time | the same |
+| An operation a worker submitted (named or failure) | before its first CALL (`submitted_prefetch`) | stays owed, nothing taken |
+| Cron that writes | when it starts (`cron_try_start`) | stays due, nothing taken |
+
+Nothing waits in a slot. Until 2026-12-25 the second and fourth rows
+took the turn between their two trips, and a slot that found it taken
+stayed in `.execute_route_prefetch`; that a time is taken with the turn,
+and that every CALL of an operation carries one time, moved it before
+the first.
+
+A request takes the turn when its path and method name any operation
+that writes (`request_may_write`). A guess that is rerouted keeps the
+turn and the time while the handlers say which operation it is, and a
+read gives the turn back there.
 
 Given back in `pipeline_reset` (written, cancelled, or the connection
-closed), and in `shm_on_rerouted` when the guessed operation is dropped.
+closed), and when a route result names a read.
 
 ## Who goes next
 
-`resume_mutation_waiter`, run after every dispatch that finishes a
+`Mutations.resume_waiter`, run after every dispatch that finishes a
 request and on every tick:
 
-1. an operation for a worker's end, if one is ready (`submitted_start`):
-   it is started, and takes the turn later, before its queries, as
-   above;
+1. an operation for a worker's end, if one is ready (`submitted_start`),
+   the oldest dispatch's first;
 2. a cron that is due (`cron_try_start`; since the crons, 4111954);
-3. the waiting slot that reached the sidecar first;
-4. the head of `mutation_waiting`.
+3. the head of `mutation_waiting`.
 
 A poll (`poll_sidecar`) tries the same first two, in the same order:
 a worker's end, then a due cron.
@@ -89,6 +103,14 @@ which ends within the sidecar response timeout.
 | `get_product` | 68k | 70k |
 | 32 readers beside 32 writers | — | 43k reads, 23k transfers |
 
+Since 2026-12-25 a mutation of two trips, and an operation submitted for
+a worker, hold the turn for both: their first trips no longer run
+beside another mutation. The numbers above are of one trip and Zig
+handlers, whose turn did not move. What two trips lose under many
+writers at once has not been measured; at worst the turn is held about
+twice as long. The way out is the build's: a prefetch it can read takes
+one trip.
+
 A mutation costs one sidecar round trip with nothing else writing,
 about 33 µs. Batching several mutations into one round trip is the way
 to get that back, and is not done.
@@ -96,13 +118,12 @@ to get that back, and is not done.
 ## Tests
 
 `sim_sidecar_concurrency.zig` (a submitted operation's in
-`sim_sidecar_workers.zig`), "mutation turn: ...": the second mutation waits
-without a slot (one trip) or in its slot (two trips); a read does not
-wait; a closing sidecar answers both, on one trip or two, and so does
-the response timeout (the slot waiting is answered whichever slot is
-found first: no slot is woken until every slot on the closing sidecar
-is reset); a worker's submitted operation waits, then goes first. Each was run against the server with the corresponding part
-of the fix removed.
+`sim_sidecar_workers.zig`), "mutation turn: ...": the second mutation
+waits without a slot, on one trip and on two; a read does not wait; a
+closing sidecar answers both the one in flight and the one waiting, and
+so does the response timeout; a worker's submitted operation waits, then
+goes first. Each was run against the server with the corresponding part
+of the fix removed. `sim_sidecar_mutation_time.zig` has the time's.
 
 ## How it is held
 
@@ -119,7 +140,9 @@ model, asserts the entry's writes are the ones the model computes from
 the state before it, and compares the database with the model. A
 request told it applied committed exactly once; one told nothing
 changed never did; the sum of the accounts never changes; a read shows
-some state the model passed through while it was in flight. With the
+some state the model passed through while it was in flight. The clock
+steps back and ahead meanwhile, and each commit's time is after the
+last's (`decision-operation-time.md`). With the
 turn's exclusion removed on any one path (and the server's own
 assertions on the turn silenced), it fails within about a hundred
 requests on most seeds.

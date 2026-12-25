@@ -414,12 +414,13 @@ pub fn ServerProcessesType(comptime Server: type) type {
         /// slot not idle, whether or not a CALL is out now), or a bus
         /// slot its process holds (`ShmBus.owners`). Both, counted once:
         /// a request between its round trips (its prefetch answered, its
-        /// handle not yet sent) holds no bus slot and will send its next
-        /// CALL on its channel; a CALL given up (its client gone) has
-        /// left its pipeline slot and holds its bus slot until the
-        /// process finishes it (rule H). Counting either alone would make
-        /// a process look idler than it is, and a slow one whose clients
-        /// left would end up holding every slot.
+        /// handle not yet sent, for the length of one dispatch) holds no
+        /// bus slot and will send its next CALL on its channel; a CALL
+        /// given up (its client gone) has left its pipeline slot and
+        /// holds its bus slot until the process finishes it (rule H).
+        /// Counting either alone would make a process look idler than it
+        /// is, and a slow one whose clients left would end up holding
+        /// every slot.
         pub fn channel_load(server: *const Server, channel: *const SidecarChannel) u32 {
             assert(channel.process != 0);
             comptime assert(Server.pipeline_slots_max ==

@@ -399,6 +399,7 @@ const not_met = [_][]const u8{
     "multiversion_poll_interval_ms",
     "multiversion_binary_size_max",
     "metrics_interval_ms",
+    "mutation_ahead_log_ms",
     "live_rerender_wait_factor",
     "live_rerender_failures_max",
     "live_pause_min_ms",

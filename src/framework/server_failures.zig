@@ -420,12 +420,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// are recorded now.
         ///
         /// Not when the answer is taken: past that the operation can
-        /// still fail (its writes, its queries, the mutation turn's
-        /// wait), and its failure record holds the same CALL. A commit is
-        /// the last step that can fail, and the next CALL the last moment
-        /// the frames are there: recorded at either, a CALL has one
-        /// record, and the last one knows the log entry its writes went
-        /// into.
+        /// still fail (its writes, its queries), and its failure record
+        /// holds the same CALL. A commit is the last step that can fail,
+        /// and the next CALL the last moment the frames are there:
+        /// recorded at either, a CALL has one record, and the last one
+        /// knows the log entry its writes went into.
         pub fn call_done(server: *Server, slot: *const PipelineSlot, wal_op_before: ?u64) void {
             assert(slot.channel != null);
             assert(slot.reference != 0);
@@ -450,17 +449,6 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 }
             }
             _ = record_write(server, &record);
-        }
-
-        /// A slot let go because its client went (`on_connection_close`):
-        /// a CALL whose answer the server took and had not gone on from
-        /// (a two-trip request's route trip, its queries waiting for the
-        /// mutation turn) is a CALL answered; one still unanswered, or
-        /// one already recorded, is not recorded.
-        pub fn call_abandoned(server: *Server, slot: *const PipelineSlot) void {
-            assert(slot.stage != .idle);
-            if (slot.stage != .execute_route_prefetch) return;
-            call_done(server, slot, null);
         }
 
         fn call_record(server: *const Server, slot: *const PipelineSlot) failure_record.Record {

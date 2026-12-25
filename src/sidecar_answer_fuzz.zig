@@ -862,6 +862,9 @@ pub const RouteRecord = struct {
     query_count: u8,
     /// A query of it, for one row, finds two (`RouteLimit.rows_two`).
     rows_two: bool = false,
+    /// It names a write, and no route of the request does
+    /// (`route_answer_make`).
+    write_unrouted: bool = false,
     /// Each declaration's mode byte, and each key's length byte.
     query_at: [queries_built_max]u32 = undefined,
     key_count_at: u32,
@@ -1050,6 +1053,8 @@ pub const Request = struct {
     /// The newest cutoff committed when its answer was taken: a
     /// sign-in's cookie is stamped after it.
     stamp_floor_ms: i64 = 0,
+    /// The server's clock when its answer was taken.
+    answered_ms: i64 = 0,
     /// What `.either_handle` changed when it was taken.
     either_entry_len: u32 = 0,
     either_rows_delta: i64 = 0,
@@ -1069,6 +1074,8 @@ const Stats = struct {
     unmapped: u64 = 0,
     either_accepted: u64 = 0,
     routes_accepted: u64 = 0,
+    /// Route results that named a write no route of the request does.
+    writes_unrouted: u64 = 0,
     submitted: u64 = 0,
     submitted_accepted: u64 = 0,
     /// What the worker process answered its runs with, the stopped runs
@@ -1481,12 +1488,14 @@ fn stats_log(env: *const Env, ticks_requests: u32) void {
         env.stats.deploys,
     });
     log.info("sidecar answer fuzz: clients: order_zero={d} stream_events={d} " ++
-        "stream_retries={d} stream_rerenders={d} socket_answers={d}", .{
+        "stream_retries={d} stream_rerenders={d} socket_answers={d} " ++
+        "writes_unrouted={d}", .{
         env.stats.order_zero,
         env.stats.stream_events,
         env.stats.stream_retries,
         env.stats.stream_rerenders,
         env.stats.socket_answers,
+        env.stats.writes_unrouted,
     });
     log.info("sidecar answer fuzz: kept: rerenders_sent={d} rerenders_unchanged={d} " ++
         "rerenders_failed={d} streams_kept={d} streams_room_refused={d} " ++
@@ -2632,17 +2641,19 @@ fn pool_index(user: u128) ?usize {
 }
 
 /// The log entry a RESULT appended, if it records a revoke: the cutoff
-/// is at least the operation's time and every cutoff before it, and
+/// is at least the server's clock and every cutoff before it, and
 /// the table holds it. The model takes it. Then, whatever the entry,
 /// the table holds the model for every user of the pool.
-fn revoke_observe(env: *Env, call: Call, entry: ?[]const u8) void {
+fn revoke_observe(env: *Env, entry: ?[]const u8) void {
     if (entry) |bytes| {
         const header = entry_header(bytes);
         assert(header.revoke <= 1);
         if (header.revoke == 1) {
             assert(header.entry_flags != .run_ended);
             const cutoff = header.revocation(bytes).?;
-            assert(cutoff.before_ms >= call.context.now_ms);
+            // The clock's, which has not moved since the commit
+            // (`result_check`), and not the operation's time.
+            assert(cutoff.before_ms >= env.server.state_machine.now_ms);
             assert(cutoff.before_ms >= env.cutoff_newest_ms);
             assert(env.storage.revoked_read(cutoff.user).? == cutoff.before_ms);
             env.cutoff_newest_ms = cutoff.before_ms;
@@ -3466,7 +3477,7 @@ fn handle_render_answer(env: *Env, call: Call) void {
             data = noise_make(env);
         },
         .rerouted => if (seen.routed) {
-            const record = route_make(env);
+            const record = route_answer_make(env);
             answered.verdict = record.verdict;
             answered.route = record;
             data = env.answer[0..record.len];
@@ -3475,6 +3486,41 @@ fn handle_render_answer(env: *Env, call: Call) void {
         },
     }
     result_check(env, call, flag, data, answered);
+}
+
+/// A route result for the request in flight. One that names a write for
+/// a request no route of which names one (a GET: no write's route has
+/// that method) is a violation, however well it reads: the turn and the
+/// time a write takes are taken before the first CALL
+/// (`ServerMutationsType.request_may_write`).
+fn route_answer_make(env: *Env) RouteRecord {
+    var record = route_make(env);
+    switch (env.request.kind) {
+        .one_trip_mutation, .two_trip => return record,
+        .one_trip_read, .live_read => {},
+    }
+    if (record.len < @sizeOf(u16)) return record;
+    const value = std.mem.readInt(u16, env.answer[0..2], .big);
+    const operation = std.meta.intToEnum(App.Operation, value) catch return record;
+    if (operation == .root or operation.is_worker()) return record;
+    if (!operation.is_mutation()) return record;
+    switch (record.verdict) {
+        .accept => {
+            record.verdict = .refuse;
+            record.write_unrouted = true;
+        },
+        // It reads, and its query for one row, which finds two, is not
+        // run.
+        .refuse_kept => if (record.rows_two) {
+            record.verdict = .refuse;
+            record.write_unrouted = true;
+        },
+        // Read or not, it is not taken.
+        .either => record.verdict = .refuse_any,
+        .refuse => {},
+        .refuse_any, .nothing_applied, .fail, .unmapped => unreachable,
+    }
+    return record;
 }
 
 fn route_prefetch_answer(env: *Env, call: Call) void {
@@ -3486,7 +3532,10 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
     var data: []const u8 = &.{};
     switch (flag) {
         .success => {
-            const record = if (env.request.valid_only) route_valid_only(env) else route_make(env);
+            const record = if (env.request.valid_only)
+                route_valid_only(env)
+            else
+                route_answer_make(env);
             answered.verdict = record.verdict;
             answered.route = record;
             data = env.answer[0..record.len];
@@ -3945,7 +3994,7 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
         assert(header.entry_flags != .run_ended);
         assert(header.timestamp == @divFloor(call.context.now_ms, std.time.ms_per_s));
     }
-    revoke_observe(env, call, entry);
+    revoke_observe(env, entry);
     if (answered.route != null) {
         route_checked(env, answered, before, after, entry);
     } else if (answered.completes != null) {
@@ -4034,11 +4083,19 @@ fn route_checked(
             env.request.saved_len = record.len;
         },
         .refuse, .refuse_kept => {
-            // Read whole before its query failed: a stream's request
-            // routed to an operation that is not live has let go.
-            if (record.rows_two and !App.is_live(@enumFromInt(record.operation))) {
+            // Read whole before its query failed, or before its write
+            // was refused: a stream's request routed to an operation
+            // that is not live has let go.
+            const whole = record.rows_two or record.write_unrouted;
+            if (whole and !App.is_live(@enumFromInt(record.operation))) {
                 env.request.stream_held = false;
             }
+            if (record.write_unrouted) env.stats.writes_unrouted += 1;
+            request_expect(env, .refused);
+        },
+        .refuse_any => {
+            // Read whole, or refused before: a write is not live.
+            if (env.request.stream_held) env.request.stream_ambiguous = true;
             request_expect(env, .refused);
         },
         .either => {
@@ -4052,7 +4109,7 @@ fn route_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
             env.request.saved_len = record.len;
         },
-        .refuse_any, .nothing_applied, .fail, .unmapped => unreachable,
+        .nothing_applied, .fail, .unmapped => unreachable,
     }
 }
 
@@ -4101,6 +4158,7 @@ fn handle_checked(
             env.request.saved_len = @intCast(list.len);
             env.request.session = record.session;
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
+            env.request.answered_ms = env.server.state_machine.now_ms;
             // A session change committed: its visitor's streams end
             // (`ServerStreams.visitor_end`).
             if (record.session.changes_browser()) {
@@ -4132,6 +4190,7 @@ fn handle_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..data.len], data);
             env.request.saved_len = @intCast(data.len);
             env.request.stamp_floor_ms = env.cutoff_newest_ms;
+            env.request.answered_ms = env.server.state_machine.now_ms;
             env.request.either_entry_len = 0;
             if (entry) |bytes| {
                 // Kept past the next RESULT: the entry buffer is reused.
@@ -4505,9 +4564,9 @@ pub fn cookie_check(env: *Env, response: SimIO.HttpResponse, session: App.Sessio
         assert(identity.user == session.user_after());
         if (identity.user != 0) {
             // A sign-in is stamped after every cutoff committed before
-            // it, and not before its operation's time.
+            // it, and not before the clock when its answer was taken.
             assert(identity.issued_ms > request.stamp_floor_ms);
-            if (request.context) |context| assert(identity.issued_ms >= context.now_ms);
+            assert(identity.issued_ms >= request.answered_ms);
         }
         env.stats.sessions += 1;
     } else {

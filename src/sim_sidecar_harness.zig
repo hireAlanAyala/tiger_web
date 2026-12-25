@@ -1756,8 +1756,9 @@ pub const TestHarness = struct {
     failure_development: failure_page.Development,
 
     /// A worker process is killed after each run that did not end
-    /// cleanly (`kills_take`): a test of several has several.
-    const killed_max = 32;
+    /// cleanly (`kills_take`), and a request process after each answer
+    /// refused: a test of several has several.
+    const killed_max = 64;
     const worker_calls_max = 64;
     const worker_slots = @import("framework/constants.zig").in_flight_workers_max;
 
@@ -3445,11 +3446,6 @@ fn worker_query_frame(h: *TestHarness, index: u8, query_id: u16, sql: []const u8
 /// Tick the server alone: the sidecar answers nothing meanwhile.
 pub fn run_server_ticks(h: *TestHarness, ticks: u32) void {
     for (0..ticks) |_| h.tick_server();
-}
-
-pub fn one_slot_waits_for_the_turn(h: *TestHarness) bool {
-    return slots_in_stage(h, .handle_pending) == 1 and
-        slots_in_stage(h, .execute_route_prefetch) == 1;
 }
 
 /// A two-trip prefetch's declarations, as a test writes them for the
