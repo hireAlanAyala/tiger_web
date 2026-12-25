@@ -1,5 +1,9 @@
 # Plan: Framework-provided fuzzer — `tiger-web fuzz`
 
+**2026-12-25: input to a new design, not the design.** The owner made
+testing an application the next big gap;
+`docs/plans/developer-primitives.md`, phase 4, holds it.
+
 **Status (2026-04-30):** unshipped. Distinct from the framework-internal
 boundary fuzzers landed this session (`codec_fuzz`, `render_fuzz`,
 `replay_fuzz`, `message_bus_fuzz`, `worker_dispatch_fuzz`,

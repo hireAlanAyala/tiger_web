@@ -239,6 +239,25 @@ reproduces. Neither replaces the other.
 
 ### 4. Simulating the application
 
+**The next big gap (owner, 2026-12-25), under the principle in
+`docs/internal/decision-correctness-tools.md`.** To be designed first,
+by a fresh Fable session after 2026-12-30 13:00, then both advisers,
+then the owner, who rules on any command. The questions for it:
+
+- Where sensible inputs come from. The build knows an operation, its
+  route and its statuses, and not the shape of its body; types are
+  parked. Random bodies would mostly be refused, and a run of refusals
+  proves nothing, so how is that seen and said?
+- How a developer states a rule of their data, and how few rules the
+  tool is worth running with. With none it can still find a handler
+  that throws, a constraint broken, an answer that replays differently.
+- How much of the server is simulated. The simulation's time and faults
+  are Zig's and run in one process; an application's handlers run in
+  another. What must one seed repeat exactly?
+- How a failing sequence is made short, and kept as a test.
+- What it is called and what it replaces: `framework-fuzzer.md`
+  (`tiger-web fuzz`, 2026-04-30) is an earlier design of part of this.
+
 - [ ] The framework's seeded simulation runs the application's own
   handlers: random requests, worker completions, timeouts and crashes,
   checked against invariants the developer states, reproducible by seed.

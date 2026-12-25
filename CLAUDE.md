@@ -205,6 +205,11 @@ line between two languages, a language's own tools own the rest, and
 each rule goes in the file of its group (universal, language, database,
 browser).
 
+**Correctness tools are built for the framework, then given to its
+users** (owner, 2026-12-25). When a tool of ours finds bugs, say in
+`docs/internal/decision-correctness-tools.md` how an application gets
+it, or why it does not.
+
 ## Architecture
 
 Single-threaded event loop on TigerBeetle's IO (io_uring on Linux, kqueue on macOS). No allocations after startup. Request pipeline with prefetch/execute split:
