@@ -75,16 +75,22 @@ So how many worker processes there are decides how much runs at once,
 and nothing about what runs or how often.
 
 The slot header is memory a sidecar can write, so the server asserts
-nothing of it; what it gave out is its own (`Entry.owner`). And a
-process answers a frame by setting `sidecar_seq` to that frame's
-`server_seq`, not by adding one: a process that died between a frame
-and its answer would otherwise leave the next one a count behind for
-good (found by `test-project`'s restart test, 2026-12-05).
+nothing of it; what it gave out is its own (`Entry.owner`,
+`assignments`). Since protocol 25 the worker region follows rule H, the
+hand-off, as the request region does since 24 (`shm_layout.zig`,
+`docs/guide/sidecar-protocol.md`): a run is published under a number
+never used twice (`assignment = g`), its queries take turns under
+`turn = g + k` and `reply = g + k`, and its process gives the slot back
+with `done = g`, its last store. Every word is compared for equality
+alone, so a value left by an earlier run, or an earlier process,
+matches nothing. (Before it, a process answered a frame by setting
+`sidecar_seq` to that frame's `server_seq`; a stopped run's process
+said it was free in three stores, and with a query standing the
+server could settle on the first: design rev 4's M1.)
 
-The request region follows the same rule, at the same place in its
-slot header (`shm_layout.slot_owner_offset`): a request's CALLs name
-the process of the channel its slot is bound to, and name none once
-the server is done with them. A request goes to the ready process with
+The request region follows the same rule (`owner` and `assignment` in
+the same header): a request's CALLs are assigned to the process of
+the channel its slot is bound to. A request goes to the ready process with
 the fewest requests (`ready_channel`). When its process ends the
 request is given up (the client is told), not run again: only the
 client knows whether to ask again.
@@ -98,13 +104,14 @@ supervisor (`TIGERWEB_ROLE=worker` in their environment, beside `SHM` and
 `worker_processes_max`, 16), 2 under `dev`, none for a project with no
 worker. No request handler runs in a worker process, and a worker
 process runs one run at a time. At a run's deadline the server ends
-the run `no_answer` and moves its slot to `stopping`: the slot's owner
-is withdrawn and a stop deadline is set `worker_stop_grace_ticks`
-later (the grace is `sidecar_response_timeout_ms`, the patience the
-server has for any answer from handler code, not a second knob). The
-process sees that the slot it runs no longer names it and aborts the
-run's `AbortSignal`. When the function settles it writes an empty
-answer, which the server reads only as "this process is free". If the
+the run `no_answer` and moves its slot to `stopping`: it stores
+`cancel = g`, one store that takes nothing away, and sets a stop
+deadline `worker_stop_grace_ticks` later (the grace is
+`sidecar_response_timeout_ms`, the patience the server has for any
+answer from handler code, not a second knob). The process sees
+`cancel` and aborts the run's `AbortSignal`. When the function settles
+it finishes with nothing (`done = g`), which the server reads only as
+"this process is done with its slot". If the
 stop deadline passes first, the server asks the process's kill, by the
 id its supervisor started it with, and the supervisor kills its group
 while it has not reaped it, and starts another. A worker process is
@@ -150,8 +157,8 @@ same binary protocol, independent lifecycles.
 
 **WorkerDispatch doesn't reuse ShmBus.** ShmBus carries one request per
 slot through the HTTP pipeline's callback model. WorkerDispatch has the
-same slot layout and CRC convention over its own region, with its own
-entry states, and both sides busy-poll the slots' sequence numbers.
+same slot layout, CRC convention and rule over its own region, with
+its own entry states, and both sides busy-poll the slots' words.
 
 **A run's end is submitted as an ordinary operation, in two trips.**
 When a run has ended (`runs_take`), the server takes a pipeline slot

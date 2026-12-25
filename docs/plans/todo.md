@@ -2407,9 +2407,6 @@ Generalize when a second auth strategy is needed.
 - Vendored node-api-headers unversioned: copied from /usr/include/node/
   without version tracking. TB uses node-api-headers npm package (^0.0.2).
   N-API is ABI-stable so functionally equivalent, but no audit trail.
-- worker_dispatch.zig SlotHeader lacks slot_state field (shm_bus.zig has
-  it). Different SHM regions, different protocols — correct but needs a
-  comment explaining why the layouts differ.
 
 ## Backlog
 

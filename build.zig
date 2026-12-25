@@ -1381,7 +1381,7 @@ fn build_unit_tests(
         });
     }
 
-    // Rule H, the request region's hand-off, on threads under
+    // Rule H, the hand-off of both regions, on threads under
     // ThreadSanitizer (`src/handoff_tsan_test.zig`): the real server
     // and process sides, with a report failing the step. Linux, where
     // CI runs it on x86-64 and aarch64 (an aarch64 kernel with more than
@@ -1396,6 +1396,7 @@ fn build_unit_tests(
             .filters = &.{"rule H on threads"},
         });
         handoff.root_module.addImport("stdx", options.stdx_module);
+        handoff.root_module.addOptions("build_options", options.build_options);
         handoff.root_module.sanitize_thread = true;
         handoff.linkLibC();
         steps.unit_test.dependOn(&b.addRunArtifact(handoff).step);
@@ -1654,8 +1655,6 @@ fn build_adapter_tests(
         "packages/ts/test/items_test.ts",
         "packages/ts/test/prefetch_capture_test.ts",
         "packages/ts/test/worker_test.ts",
-        "packages/ts/test/worker_slot_test.ts",
-        "packages/ts/test/worker_host_test.ts",
         "packages/ts/test/worker_result_vectors_test.ts",
         "packages/ts/test/action_test.ts",
         "packages/ts/test/serde_params_test.ts",
@@ -1672,13 +1671,19 @@ fn build_adapter_tests(
         steps.test_adapter.dependOn(&cmd.step);
     }
 
-    // The native poll, built from its source by this build: a prebuilt
-    // one would be testing whatever was compiled last.
-    const poll = b.addSystemCommand(&.{
-        "npx", "--no", "--", "tsx", "packages/ts/test/shm_poll_test.ts",
-    });
-    poll.step.dependOn(steps.native_addon);
-    steps.test_adapter.dependOn(&poll.step);
+    // The native code, built from its source by this build: a prebuilt
+    // one would be testing whatever was compiled last. The request
+    // region's poll, and the worker region's calls with the worker host
+    // over them (both regions are read through it alone, rule H).
+    for ([_][]const u8{
+        "packages/ts/test/shm_poll_test.ts",
+        "packages/ts/test/worker_slot_test.ts",
+        "packages/ts/test/worker_host_test.ts",
+    }) |test_file| {
+        const native = b.addSystemCommand(&.{ "npx", "--no", "--", "tsx", test_file });
+        native.step.dependOn(steps.native_addon);
+        steps.test_adapter.dependOn(&native.step);
+    }
 
     // The sidecar itself, on a region this test makes: the limits a
     // handler can meet. It loads the same native poll.

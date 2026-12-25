@@ -1,25 +1,31 @@
-// worker_host.ts: a worker process runs the CALL of a slot that names
-// it, one run at a time, and answers it with a RESULT that says what the
-// run did. A run whose slot stops naming it is stopped.
+// worker_host.ts: a worker process runs the CALL of a slot assigned to
+// it, one run at a time, and finishes it with a RESULT that says what the
+// run did. A run the server stops is told so, and finishes with nothing.
 //
-// The region here is a buffer the test writes the way the server writes
-// the worker region (worker_dispatch.zig): a CALL, its length, its CRC,
-// the owner, then server_seq. The test plays the server's side of a
-// run's queries too. What the server makes of a RESULT, and when it
-// withdraws a slot, is tested in the simulation; this is the process's
-// half, up to the point where it is spent and its loop exits. It needs
-// no native addon: the host is given the region.
+// The region here is one the test makes in /dev/shm as the server makes
+// the worker region (worker_dispatch.zig), and the test plays the
+// server under rule H, the hand-off: a CALL, its length, its CRC, the
+// owner, then `assignment = g`; the answer read when `done = g`, then the
+// slot reclaimed (`assignment = 0`); each QUERY answered on the server's
+// turn (`turn = g + k`) with its QUERY_RESULT and `reply = g + k`; a stop
+// as `cancel = g`. The host reaches the region only through the native
+// code (worker_slot.ts, native/shm_handoff.h): this is the process's
+// half, up to the point where it is spent and its loop exits. What the
+// server makes of a RESULT is tested in the simulation.
 //
-// Run: npx tsx packages/ts/test/worker_host_test.ts
+// Run: npx tsx packages/ts/test/worker_host_test.ts (Linux: /dev/shm)
 
 import { AsyncResource } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WorkerHost } from "../src/worker_host.ts";
+import { workerSlotsOpen, type WorkerSlots } from "../src/worker_slot.ts";
 import { action } from "../src/action.ts";
-import { crcFrame, sequenceNext } from "../src/shm_layout.ts";
+import { crcFrame } from "../src/shm_layout.ts";
+import { shmAddon } from "../src/shm_client.ts";
 import {
-  buildCallFrame, ResultFlag, SlotHeader, worker_queries_max, worker_result_max,
+  buildCallFrame, HandoffRegion, ResultFlag, worker_queries_max, worker_result_max,
 } from "../src/protocol_generated.ts";
 
 let failed = 0;
@@ -32,20 +38,11 @@ function check(name: string, ok: boolean, detail = ""): void {
   }
 }
 
-/** A slot's area: room for the largest RESULT, and no more than a test
- *  needs. */
-const frameMax = 2 * worker_result_max;
+/** A slot's area: one block, room for the largest RESULT. */
+const frameMax = HandoffRegion.blockSize;
 const slotCount = 2;
-const regionHeader = 64;
-const slotHeader = 64;
-const slotPair = slotHeader + frameMax * 2;
-/** Slot header offsets: the counts, the frames' lengths and checksums. */
-const serverSeqAt = 0;
-const sidecarSeqAt = 4;
-const requestLenAt = 8;
-const responseLenAt = 12;
-const requestCrcAt = 16;
-const responseCrcAt = 20;
+const slotSize = HandoffRegion.blockSize + frameMax * 2;
+const regionSize = HandoffRegion.regionHeaderSize + slotCount * slotSize;
 
 const mine = 0x1111_2222_3333_4444n;
 const other = 0x5555_6666_7777_8888n;
@@ -160,56 +157,104 @@ const OperationValues = Object.freeze(Object.assign(Object.create(null), {
 
 const reported: string[] = [];
 
-/** A region with its slots empty, and a host of process `mine` over it. */
-function regionWithHost(): { buf: Buffer; host: WorkerHost } {
-  const buf = Buffer.alloc(regionHeader + slotCount * slotPair);
-  const host = new WorkerHost({ buf, slotCount, frameMax }, mine,
-    { workerFunctions, OperationValues }, (line) => reported.push(line));
-  return { buf, host };
+/** The server's view of a region: its bytes, and its own record of each
+ *  slot's standing assignment and of the queries it answered. */
+interface Region {
+  name: string;
+  buf: Buffer;
+  next: bigint;
+  assignments: bigint[];
+  answered: number[];
 }
 
-const headerOf = (slot: number) => regionHeader + slot * slotPair;
+let regions = 0;
+const made: string[] = [];
 
-/** The server moves server_seq to its next number last: the frame is
- *  whole before it. The number wraps past 2^32 - 1 to 1. */
-function serverSeqRaise(buf: Buffer, slot: number): void {
-  const at = headerOf(slot) + serverSeqAt;
-  buf.writeUInt32LE(sequenceNext(buf.readUInt32LE(at)), at);
+/** A fresh region, as the server makes it, and a host of process `mine`
+ *  over it. */
+function regionWithHost(): { region: Region; host: WorkerHost } {
+  regions += 1;
+  const name = `tiger-worker-host-test-${process.pid}-${regions}`;
+  const bytes = Buffer.alloc(regionSize);
+  bytes.writeUInt16LE(slotCount, 0);
+  bytes.writeUInt32LE(frameMax, 4);
+  writeFileSync(`/dev/shm/${name}`, bytes);
+  made.push(name);
+  const buf: Buffer = shmAddon().mmapShm(`/${name}`, regionSize);
+  const region: Region = {
+    name, buf, next: HandoffRegion.assignmentFirst, assignments: [0n, 0n], answered: [0, 0],
+  };
+  const host = new WorkerHost(workerSlotsOpen(name, mine), { workerFunctions, OperationValues },
+    (line) => reported.push(line));
+  return { region, host };
 }
+
+const headerOf = (slot: number) => HandoffRegion.regionHeaderSize + slot * slotSize;
+const word = (region: Region, slot: number, offset: number) =>
+  region.buf.readBigUInt64LE(headerOf(slot) + offset);
+const wordSet = (region: Region, slot: number, offset: number, value: bigint) =>
+  region.buf.writeBigUInt64LE(value, headerOf(slot) + offset);
 
 /** The server's frame in a slot's request area: its length, its CRC. */
-function requestWrite(buf: Buffer, slot: number, frame: Uint8Array): void {
+function requestWrite(region: Region, slot: number, frame: Uint8Array): void {
   const header = headerOf(slot);
-  buf.set(frame, header + slotHeader);
-  buf.writeUInt32LE(frame.length, header + requestLenAt);
-  buf.writeUInt32LE(crcFrame(frame.length, frame), header + requestCrcAt);
+  region.buf.set(frame, header + HandoffRegion.requestAreaOffset);
+  region.buf.writeUInt32LE(frame.length, header + HandoffRegion.requestLen);
+  region.buf.writeUInt32LE(crcFrame(frame.length, frame), header + HandoffRegion.requestCrc);
 }
 
-/** Dispatch the worker `name` to `owner` in `slot`, as the server does. */
+/** Publish the worker `name` to `owner` in `slot`, as the server does:
+ *  the slot reclaimed first if its last run finished; the frame, its
+ *  length and CRC, `owner`, then `assignment = g`. */
 function dispatch(
-  buf: Buffer, slot: number, owner: bigint, requestId: bigint, name: string, data: string,
-): void {
+  region: Region, slot: number, owner: bigint, requestId: bigint, name: string, data: string,
+): bigint {
+  if (region.assignments[slot] !== 0n) reclaim(region, slot);
   const dataBytes = encoder.encode(data);
   const args = new Uint8Array(16 + dataBytes.length);
   args.set(idLittleEndian, 0);
   args.set(dataBytes, 16);
   const frame = new Uint8Array(frameMax);
   const length = buildCallFrame(frame, requestId, name, args);
-  requestWrite(buf, slot, frame.subarray(0, length));
-  buf.writeBigUInt64LE(owner, headerOf(slot) + SlotHeader.owner.offset);
-  serverSeqRaise(buf, slot);
+  requestWrite(region, slot, frame.subarray(0, length));
+  wordSet(region, slot, HandoffRegion.owner, owner);
+  const assignment = region.next;
+  region.next += HandoffRegion.assignmentStep;
+  region.assignments[slot] = assignment;
+  region.answered[slot] = 0;
+  wordSet(region, slot, HandoffRegion.assignment, assignment);
+  return assignment;
 }
 
-/** The process's answer in a slot: its frame, if its count says one is there. */
-function answerOf(buf: Buffer, slot: number): Buffer | null {
+/** The slot is the server's again: `assignment = 0`, once its process
+ *  has finished. */
+function reclaim(region: Region, slot: number): void {
+  const g = region.assignments[slot];
+  if (g === 0n) return;
+  if (word(region, slot, HandoffRegion.done) !== g) {
+    throw new Error(`the test reclaims slot ${slot} before its process finished`);
+  }
+  region.assignments[slot] = 0n;
+  wordSet(region, slot, HandoffRegion.assignment, 0n);
+}
+
+/** The server stops the run in `slot`: `cancel = g`, one store. */
+function stop(region: Region, slot: number): void {
+  wordSet(region, slot, HandoffRegion.cancel, region.assignments[slot]);
+}
+
+/** The process finished the slot's run (`done = g`): its answer, as the
+ *  server reads it then (empty: finished with nothing), or null. */
+function answerOf(region: Region, slot: number): Buffer | null {
+  const g = region.assignments[slot];
+  if (g === 0n || word(region, slot, HandoffRegion.done) !== g) return null;
   const header = headerOf(slot);
-  if (buf.readUInt32LE(header + sidecarSeqAt) !== buf.readUInt32LE(header + serverSeqAt)) {
+  const length = region.buf.readUInt32LE(header + HandoffRegion.responseLen);
+  const at = header + HandoffRegion.requestAreaOffset + frameMax;
+  const frame = region.buf.subarray(at, at + length);
+  if (crcFrame(length, frame) !== region.buf.readUInt32LE(header + HandoffRegion.responseCrc)) {
     return null;
   }
-  const length = buf.readUInt32LE(header + responseLenAt);
-  const at = header + slotHeader + frameMax;
-  const frame = buf.subarray(at, at + length);
-  if (crcFrame(length, frame) !== buf.readUInt32LE(header + responseCrcAt)) return null;
   return frame;
 }
 
@@ -227,12 +272,20 @@ function rowSet(values: number[]): Buffer {
   return set;
 }
 
-/** Play the server for a slot: answer each QUERY in it, with a row set
- *  of the query's one integer parameter (or none), or with no row set
- *  for SQL with a `WHERE x`, and add its SQL to `queries`. */
-function serverAnswer(buf: Buffer, slot: number, queries: string[]): void {
-  const frame = answerOf(buf, slot);
-  if (frame === null || frame.length === 0 || frame[0] !== 0x12) return;
+/** Play the server for a slot, on its turn (`turn = g + k`, the next k):
+ *  answer the QUERY with a row set of the query's one integer parameter
+ *  (or none), or with no row set for SQL with a `WHERE x`; add its SQL
+ *  to `queries`; then `reply = g + k`. */
+function serverAnswer(region: Region, slot: number, queries: string[]): void {
+  const g = region.assignments[slot];
+  if (g === 0n) return;
+  const k = BigInt(region.answered[slot] + 1);
+  if (word(region, slot, HandoffRegion.turn) !== g + k) return;
+  const header = headerOf(slot);
+  const length = region.buf.readUInt32LE(header + HandoffRegion.responseLen);
+  const at = header + HandoffRegion.requestAreaOffset + frameMax;
+  const frame = Buffer.from(region.buf.subarray(at, at + length));
+  if (frame[0] !== 0x12) throw new Error("a turn handed over with no QUERY");
   const requestId = frame.readBigUInt64BE(1);
   const queryId = frame.readUInt16BE(9);
   const sqlLength = frame.readUInt16BE(11);
@@ -240,21 +293,22 @@ function serverAnswer(buf: Buffer, slot: number, queries: string[]): void {
   const paramCount = frame[13 + sqlLength + 1];
   const param = paramCount === 1 ? Number(frame.readBigInt64LE(13 + sqlLength + 3)) : 1;
   queries.push(sql);
-  const header = Buffer.alloc(1 + 8 + 2);
-  header[0] = 0x13;
-  header.writeBigUInt64BE(requestId, 1);
-  header.writeUInt16BE(queryId, 9);
+  const resultHeader = Buffer.alloc(1 + 8 + 2);
+  resultHeader[0] = 0x13;
+  resultHeader.writeBigUInt64BE(requestId, 1);
+  resultHeader.writeUInt16BE(queryId, 9);
   const rows = sql.includes("WHERE x") ? Buffer.alloc(0) : rowSet([param, param + 1]);
-  requestWrite(buf, slot, Buffer.concat([header, rows]));
-  serverSeqRaise(buf, slot);
+  requestWrite(region, slot, Buffer.concat([resultHeader, rows]));
+  region.answered[slot] += 1;
+  wordSet(region, slot, HandoffRegion.reply, g + k);
 }
 
 /** Poll, as the host's loop does, and let the run go on, until `done`
  *  says so; playing the server's side of a slot's queries. */
-async function pump(host: WorkerHost, done: () => boolean, serve?: { buf: Buffer; slot: number;
-  queries: string[]; }): Promise<boolean> {
+async function pump(host: WorkerHost, done: () => boolean, serve?: { region: Region;
+  slot: number; queries: string[]; }): Promise<boolean> {
   for (let i = 0; i < 10_000; i++) {
-    if (serve !== undefined) serverAnswer(serve.buf, serve.slot, serve.queries);
+    if (serve !== undefined) serverAnswer(serve.region, serve.slot, serve.queries);
     host.poll();
     if (done()) return true;
     await new Promise((resolve) => setImmediate(resolve));
@@ -263,8 +317,8 @@ async function pump(host: WorkerHost, done: () => boolean, serve?: { buf: Buffer
 }
 
 /** The RESULT payload after [tag][request_id]: from the flag on. */
-function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
-  const frame = answerOf(buf, slot);
+function resultOf(region: Region, slot: number, requestId: bigint): Buffer | null {
+  const frame = answerOf(region, slot);
   if (frame === null || frame.length < 9 || frame[0] !== 0x11) return null;
   if (frame.readBigUInt64BE(1) !== requestId) return null;
   return frame.subarray(9);
@@ -274,11 +328,11 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
 // id and the data, and the run's ctx is the CALL's id and data.
 {
   console.log("a run that names an operation:");
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 1, mine, 41n, "send_note", "{\"at\":7}");
-  const answered = await pump(host, () => !host.running && answerOf(buf, 1) !== null);
-  const result = resultOf(buf, 1, 41n);
-  check("answered, in its own slot", answered && result !== null && answerOf(buf, 0) === null);
+  const { region, host } = regionWithHost();
+  dispatch(region, 1, mine, 41n, "send_note", "{\"at\":7}");
+  const answered = await pump(host, () => !host.running && answerOf(region, 1) !== null);
+  const result = resultOf(region, 1, 41n);
+  check("answered, in its own slot", answered && result !== null && answerOf(region, 0) === null);
   check("its ctx: the id as hex, the data, a signal not aborted",
     JSON.stringify(seen.ctx) === JSON.stringify({ id: idHex, data: { at: 7 }, aborted: false }),
     JSON.stringify(seen.ctx));
@@ -288,6 +342,9 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     Buffer.from(result.subarray(3, 19)).equals(Buffer.from(idLittleEndian)));
   check("then the data", result !== null && decoder.decode(result.subarray(19)) === "{\"at\":7}",
     result === null ? "" : decoder.decode(result.subarray(19)));
+  check("done = g, and nothing more: no turn, the slot's assignment still the server's",
+    word(region, 1, HandoffRegion.turn) === 0n &&
+    word(region, 1, HandoffRegion.assignment) === region.assignments[1]);
 }
 
 // --- What else a run can end as: nothing named, a throw, a value
@@ -295,17 +352,17 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
 // each failure is on a process of its own, which runs nothing after it.
 {
   console.log("other ends of a run:");
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, mine, 42n, "quiet", "{}");
-  await pump(host, () => !host.running && answerOf(buf, 0) !== null);
-  const none = resultOf(buf, 0, 42n);
+  const { region, host } = regionWithHost();
+  dispatch(region, 0, mine, 42n, "quiet", "{}");
+  await pump(host, () => !host.running && answerOf(region, 0) !== null);
+  const none = resultOf(region, 0, 42n);
   check("named nothing: success, operation 0, nothing after",
     none !== null && none.length === 3 && none[0] === ResultFlag.success &&
     none.readUInt16BE(1) === 0, String(none?.toString("hex")));
   check("named nothing: the process runs the next run", !host.spent);
-  dispatch(buf, 0, mine, 47n, "send_note", "{\"at\":8}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 47n) !== null);
-  const named = resultOf(buf, 0, 47n);
+  dispatch(region, 0, mine, 47n, "send_note", "{\"at\":8}");
+  await pump(host, () => !host.running && resultOf(region, 0, 47n) !== null);
+  const named = resultOf(region, 0, 47n);
   check("and it does", named !== null && named[0] === ResultFlag.success &&
     named.readUInt16BE(1) === 3 && !host.spent);
 
@@ -327,17 +384,17 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
         "call lost its run")],
   ];
   for (const [what, requestId, name, data, textOk] of failures) {
-    const { buf, host } = regionWithHost();
-    dispatch(buf, 0, mine, requestId, name, data);
-    await pump(host, () => !host.running && resultOf(buf, 0, requestId) !== null);
-    const result = resultOf(buf, 0, requestId);
+    const { region, host } = regionWithHost();
+    dispatch(region, 0, mine, requestId, name, data);
+    await pump(host, () => !host.running && resultOf(region, 0, requestId) !== null);
+    const result = resultOf(region, 0, requestId);
     const text = result === null ? "" : decoder.decode(result.subarray(1));
     check(what, result !== null && result[0] === ResultFlag.failure && textOk(text), text);
   }
   {
-    const { buf, host } = regionWithHost();
-    dispatch(buf, 0, mine, 51n, "misspelt_line", "{}");
-    await pump(host, () => !host.running && answerOf(buf, 0) !== null);
+    const { region, host } = regionWithHost();
+    dispatch(region, 0, mine, 51n, "misspelt_line", "{}");
+    await pump(host, () => !host.running && answerOf(region, 0) !== null);
     check("a refused query's stack starts at the worker's line",
       String(seen.line).includes("worker_host_test.ts"), String(seen.line));
   }
@@ -347,58 +404,61 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
 
 // --- A run that failed: its process runs nothing more, and is spent
 // (its loop exits) once the server has taken the RESULT, which it shows
-// by withdrawing the slot.
+// by reclaiming the slot.
 {
   console.log("a process after a run that failed:");
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, mine, 80n, "boom", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 80n) !== null);
+  const { region, host } = regionWithHost();
+  dispatch(region, 0, mine, 80n, "boom", "{}");
+  await pump(host, () => !host.running && resultOf(region, 0, 80n) !== null);
   check("not spent while the server has not taken the RESULT", !host.spent);
-  dispatch(buf, 1, mine, 81n, "quiet", "{}");
+  dispatch(region, 1, mine, 81n, "quiet", "{}");
   check("a CALL meanwhile is not run", !host.poll() && !host.running &&
-    answerOf(buf, 1) === null);
-  buf.writeBigUInt64LE(0n, headerOf(0) + SlotHeader.owner.offset);
-  check("spent once the slot is withdrawn", host.spent);
+    answerOf(region, 1) === null && word(region, 1, HandoffRegion.done) === 0n);
+  reclaim(region, 0);
+  check("spent once the slot is reclaimed", host.spent);
 
   // The server gave the slot to this process again, for another run,
   // before it saw the process go: the RESULT was taken all the same.
   const again = regionWithHost();
-  dispatch(again.buf, 0, mine, 82n, "boom", "{}");
-  await pump(again.host, () => !again.host.running && resultOf(again.buf, 0, 82n) !== null);
-  dispatch(again.buf, 0, mine, 83n, "quiet", "{}");
-  check("spent once the slot holds another exchange", again.host.spent &&
+  dispatch(again.region, 0, mine, 82n, "boom", "{}");
+  await pump(again.host, () => !again.host.running && resultOf(again.region, 0, 82n) !== null);
+  dispatch(again.region, 0, mine, 83n, "quiet", "{}");
+  check("spent once the slot holds another assignment", again.host.spent &&
     !again.host.poll() && !again.host.running);
 }
 
 // --- A failure's text is cut to what a RESULT carries.
 {
-  const { buf, host } = regionWithHost();
+  const { region, host } = regionWithHost();
   workerFunctions.long = {
     fn: async () => { throw new Error("x".repeat(worker_result_max * 2)); },
     timeout_ms: 30_000, failed: "note_failed", operations: [],
   };
-  dispatch(buf, 0, mine, 46n, "long", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 46n) !== null);
-  const cut = resultOf(buf, 0, 46n);
+  dispatch(region, 0, mine, 46n, "long", "{}");
+  await pump(host, () => !host.running && resultOf(region, 0, 46n) !== null);
+  const cut = resultOf(region, 0, 46n);
   check("a long failure is cut to worker_result_max bytes",
     cut !== null && cut.length === 1 + worker_result_max, String(cut?.length));
 }
 
-// --- A run's queries go over its slot: a QUERY, the server's
-// QUERY_RESULT, a row or rows; a query the server could not run rejects.
+// --- A run's queries go over its slot, in turns: a QUERY under
+// turn = g + k, the server's QUERY_RESULT under reply = g + k, a row or
+// rows; a query the server could not run rejects.
 {
   console.log("a run's queries:");
-  const { buf, host } = regionWithHost();
+  const { region, host } = regionWithHost();
   const queries: string[] = [];
-  dispatch(buf, 1, mine, 50n, "reads", "{}");
-  const ended = await pump(host, () => !host.running && resultOf(buf, 1, 50n) !== null,
-    { buf, slot: 1, queries });
-  const result = resultOf(buf, 1, 50n);
+  const g = dispatch(region, 1, mine, 50n, "reads", "{}");
+  const ended = await pump(host, () => !host.running && resultOf(region, 1, 50n) !== null,
+    { region, slot: 1, queries });
+  const result = resultOf(region, 1, 50n);
   check("the run ended, named nothing", ended && result !== null &&
     result[0] === ResultFlag.success && result.readUInt16BE(1) === 0,
     String(result && decoder.decode(result)));
   check("three QUERYs, in order", queries.join("|") ===
     "SELECT n FROM t WHERE id = ?1|SELECT n FROM t|SELECT n FROM t WHERE x", queries.join("|"));
+  check("each on its own turn: the last g + 3", word(region, 1, HandoffRegion.turn) === g + 3n &&
+    word(region, 1, HandoffRegion.reply) === g + 3n);
   check("query: the first row, with its parameter", JSON.stringify(seen.row) === "{\"n\":5}",
     JSON.stringify(seen.row));
   check("queryAll: every row", JSON.stringify(seen.rows) === "[{\"n\":1},{\"n\":2}]",
@@ -409,41 +469,115 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
 
 // --- A column the query did not return: the run fails, as it threw.
 {
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 1, mine, 52n, "misspelt_column", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 1, 52n) !== null,
-    { buf, slot: 1, queries: [] });
-  const result = resultOf(buf, 1, 52n);
+  const { region, host } = regionWithHost();
+  dispatch(region, 1, mine, 52n, "misspelt_column", "{}");
+  await pump(host, () => !host.running && resultOf(region, 1, 52n) !== null,
+    { region, slot: 1, queries: [] });
+  const result = resultOf(region, 1, 52n);
   const text = result === null ? "" : decoder.decode(result.subarray(1));
   check("a column the query did not return fails the run, naming the query",
     result !== null && result[0] === ResultFlag.failure &&
       text === 'a row of `SELECT n FROM t` has no column "nn"; it has n', text);
 }
 
-// --- A run's queries are answered across the sequence number's wrap:
-// the CALL takes 2^32 - 1, the first QUERY_RESULT 1, skipping 0.
+// --- Queries asked at once (`Promise.all`) are handed over one at a
+// time, each once the one before has its answer: a run has one QUERY
+// standing, in the order it asked them. One refused before it is sent
+// takes no turn.
 {
-  console.log("queries across the wrap:");
-  const { buf, host } = regionWithHost();
+  console.log("queries asked at once:");
+  const { region, host } = regionWithHost();
   const queries: string[] = [];
-  buf.writeUInt32LE(0xffff_fffe, headerOf(1) + serverSeqAt);
-  dispatch(buf, 1, mine, 55n, "reads", "{}");
-  const ended = await pump(host, () => !host.running && resultOf(buf, 1, 55n) !== null,
-    { buf, slot: 1, queries });
-  check("the run ended, its three queries answered", ended && queries.length === 3,
-    queries.join("|"));
-  check("the slot's number wrapped", buf.readUInt32LE(headerOf(1) + serverSeqAt) === 3,
-    String(buf.readUInt32LE(headerOf(1) + serverSeqAt)));
+  workerFunctions.at_once = {
+    fn: async (_ctx: any, db: any) => {
+      const refused = db.query("", 1).then(
+        () => "answered", (e: any) => e.message);
+      seen.atOnce = await Promise.all([
+        db.query("SELECT n FROM t WHERE id = ?1", 7),
+        db.queryAll("SELECT n FROM t WHERE id = ?1", 8),
+        refused,
+        db.query("SELECT n FROM t WHERE id = ?1", 9),
+      ]);
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  };
+  // The server, checked at each of its turns: the k-th QUERY's id is
+  // k - 1, and no QUERY is handed over before the last one's answer was
+  // taken (the native code refuses it: the run would throw).
+  const g = dispatch(region, 0, mine, 52n, "at_once", "{}");
+  const ended = await pump(host, () => !host.running && resultOf(region, 0, 52n) !== null,
+    { region, slot: 0, queries });
+  const result = resultOf(region, 0, 52n);
+  check("the run ended, named nothing", ended && result !== null &&
+    result[0] === ResultFlag.success, String(result && decoder.decode(result)));
+  check("three QUERYs handed over, in the order asked", queries.length === 3 &&
+    queries.every((sql) => sql === "SELECT n FROM t WHERE id = ?1"), queries.join("|"));
+  check("each on its own turn, the last g + 3", word(region, 0, HandoffRegion.turn) === g + 3n &&
+    word(region, 0, HandoffRegion.reply) === g + 3n);
+  const answers = seen.atOnce as unknown[];
+  check("each answered with its own rows", JSON.stringify(answers?.[0]) === "{\"n\":7}" &&
+    JSON.stringify(answers?.[1]) === "[{\"n\":8},{\"n\":9}]" &&
+    JSON.stringify(answers?.[3]) === "{\"n\":9}", JSON.stringify(answers));
+  check("the one refused before it was sent took no turn", typeof answers?.[2] === "string" &&
+    String(answers?.[2]).startsWith("db.query:"), String(answers?.[2]));
+}
+
+// --- Queries the run did not wait for: the one handed over before its
+// function returned is answered before the finish (the answer area is
+// the server's until its reply), one queued behind it is refused, and
+// nothing of the slot is looked at after `done`.
+{
+  const { region, host } = regionWithHost();
+  const queries: string[] = [];
+  workerFunctions.forgets = {
+    fn: async (_ctx: any, db: any) => {
+      seen.forgotten = [
+        db.queryAll("SELECT 1").then(() => "answered", (e: any) => e.message),
+        db.queryAll("SELECT 2").then(() => "answered", (e: any) => e.message),
+      ];
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  };
+  let after = 0;
+  const g = dispatch(region, 1, mine, 53n, "forgets", "{}");
+  // Count every look at the slot made after `done`.
+  const slots = (host as any).slots;
+  const reply = slots.reply;
+  slots.reply = (call: any, k: number, queryId: number) => {
+    if (word(region, 1, HandoffRegion.done) === call.assignment) after += 1;
+    return reply(call, k, queryId);
+  };
+  await pump(host, () => word(region, 1, HandoffRegion.turn) === g + 1n);
+  for (let i = 0; i < 50; i++) {
+    host.poll();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  check("its function returned, its QUERY standing: not finished", host.running &&
+    word(region, 1, HandoffRegion.done) === 0n);
+  const ended = await pump(host, () => !host.running && answerOf(region, 1) !== null,
+    { region, slot: 1, queries });
+  const finished = resultOf(region, 1, 53n);
+  reclaim(region, 1);
+  for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+  slots.reply = reply;
+  check("finished once answered, after the one QUERY", ended &&
+    word(region, 1, HandoffRegion.done) === g && queries.join("|") === "SELECT 1" &&
+    finished !== null && finished[0] === ResultFlag.success, queries.join("|"));
+  check("no look at the slot after done", after === 0, String(after));
+  const [first, second] = await Promise.all(seen.forgotten as Promise<string>[]);
+  check("the one handed over is answered", first === "answered", first);
+  check("the one queued behind it is refused", second ===
+    "db.queryAll: the worker .forgets has already ended", second);
 }
 
 // --- A run makes at most worker_queries_max queries; the next is
 // refused here, before it is sent.
 {
-  const { buf, host } = regionWithHost();
+  const { region, host } = regionWithHost();
   const queries: string[] = [];
-  dispatch(buf, 0, mine, 51n, "many", "{}");
-  await pump(host, () => !host.running && resultOf(buf, 0, 51n) !== null,
-    { buf, slot: 0, queries });
+  dispatch(region, 0, mine, 51n, "many", "{}");
+  await pump(host, () => !host.running && resultOf(region, 0, 51n) !== null,
+    { region, slot: 0, queries });
   check(`${worker_queries_max} queries sent, and no more`, queries.length === worker_queries_max,
     String(queries.length));
   check("the one past them is refused", String(seen.past) ===
@@ -451,56 +585,93 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     String(seen.past));
 }
 
-// --- The stop: the server withdraws the run's slot (it names no process).
-// The run's signal is aborted, its queries are refused, and once its
-// function settles the slot is given the empty answer of a stopped run.
+// --- The stop: the server stores cancel = g. The run's signal is
+// aborted, its queries are refused, and once its function settles the
+// slot is finished with nothing.
 {
   console.log("a run the server stops:");
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, mine, 60n, "waits", "{}");
+  const { region, host } = regionWithHost();
+  dispatch(region, 0, mine, 60n, "waits", "{}");
   await pump(host, () => host.running);
-  buf.writeBigUInt64LE(0n, headerOf(0) + SlotHeader.owner.offset);
+  stop(region, 0);
   host.poll();
   release();
   const settled = await pump(host, () => !host.running);
   const ended = "the run of .waits has ended: its timeout passed, or it made too many queries";
   check("its signal is aborted, saying why", settled && seen.aborted === true &&
     seen.reason === ended, `${seen.aborted} ${seen.reason}`);
-  check("a query after the stop is refused",
-    seen.afterStop === `db.query: ${ended}`, String(seen.afterStop));
-  const answer = answerOf(buf, 0);
-  check("the slot's answer: zero bytes, its checksum, the count",
+  check("a query after the stop is refused, and hands nothing over",
+    seen.afterStop === `db.query: ${ended}` && word(region, 0, HandoffRegion.turn) === 0n,
+    String(seen.afterStop));
+  const answer = answerOf(region, 0);
+  check("finished with nothing: zero bytes, their checksum, done = g",
     answer !== null && answer.length === 0, String(answer?.length));
   check("and it is reported", reported.at(-1)?.startsWith(
     "[worker] .waits ended after the server stopped its run") === true, String(reported.at(-1)));
-  check("the process is spent at once: the server decided the run's end", host.spent);
-  dispatch(buf, 1, mine, 62n, "quiet", "{}");
-  check("and runs nothing more", !host.poll() && !host.running && answerOf(buf, 1) === null);
+  check("not spent until the server takes the slot back", !host.spent);
+  reclaim(region, 0);
+  check("then spent", host.spent);
+  dispatch(region, 1, mine, 62n, "quiet", "{}");
+  check("and runs nothing more", !host.poll() && !host.running && answerOf(region, 1) === null);
 }
 
-// --- A slot that names another process by the time the run ends is not
-// this one's: nothing is written to it.
+// --- A run stopped while its QUERY waits: the wait ends on cancel, the
+// query rejects, and the run finishes with nothing.
 {
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, mine, 61n, "waits", "{}");
-  await pump(host, () => host.running);
-  const sidecarSeq = buf.readUInt32LE(headerOf(0) + sidecarSeqAt);
-  buf.writeBigUInt64LE(other, headerOf(0) + SlotHeader.owner.offset);
-  host.poll();
-  release();
-  await pump(host, () => !host.running);
-  check("a slot given to another process: the run is stopped, and nothing written",
-    seen.aborted === true && buf.readUInt32LE(headerOf(0) + sidecarSeqAt) === sidecarSeq &&
-    buf.readUInt32LE(headerOf(0) + responseLenAt) === 0 && host.spent);
+  const { region, host } = regionWithHost();
+  workerFunctions.asks_once = {
+    fn: async (_ctx: any, db: any) => {
+      try {
+        await db.query("SELECT n FROM t WHERE id = ?1", 1);
+      } catch (e: any) {
+        seen.waited = e.message;
+      }
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  };
+  const g = dispatch(region, 0, mine, 63n, "asks_once", "{}");
+  await pump(host, () => word(region, 0, HandoffRegion.turn) === g + 1n);
+  stop(region, 0);
+  await pump(host, () => !host.running && answerOf(region, 0) !== null);
+  check("its QUERY's wait ends stopped", String(seen.waited).endsWith(
+    "the run of .asks_once has ended: its timeout passed, or it made too many queries"),
+    String(seen.waited));
+  check("and the run finishes with nothing", answerOf(region, 0)?.length === 0);
 }
 
-// --- A region whose slots cannot hold the largest RESULT is refused.
+// --- The native code refuses a QUERY_RESULT that is not the query's.
+{
+  const { region, host } = regionWithHost();
+  workerFunctions.asks_broken = {
+    fn: async (_ctx: any, db: any) => {
+      try {
+        await db.query("SELECT n FROM t");
+      } catch (e: any) {
+        seen.broken = e.message;
+      }
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  };
+  const g = dispatch(region, 0, mine, 64n, "asks_broken", "{}");
+  await pump(host, () => word(region, 0, HandoffRegion.turn) === g + 1n);
+  // Another query's id.
+  const frame = Buffer.alloc(1 + 8 + 2);
+  frame[0] = 0x13;
+  frame.writeBigUInt64BE(64n, 1);
+  frame.writeUInt16BE(7, 9);
+  requestWrite(region, 0, frame);
+  wordSet(region, 0, HandoffRegion.reply, g + 1n);
+  await pump(host, () => !host.running && answerOf(region, 0) !== null);
+  check("a QUERY_RESULT of another query rejects the query",
+    seen.broken === "db.query: the server's answer is not this query's", String(seen.broken));
+}
+
+// --- A slot whose area cannot hold the largest RESULT is refused.
 {
   let thrown = "";
   try {
-    new WorkerHost({ buf: Buffer.alloc(regionHeader + slotHeader + worker_result_max * 2),
-      slotCount: 1, frameMax: worker_result_max }, mine, { workerFunctions, OperationValues },
-    () => {});
+    const slots = { slotCount: 1, frameMax: worker_result_max } as unknown as WorkerSlots;
+    new WorkerHost(slots, { workerFunctions, OperationValues }, () => {});
   } catch (e: any) {
     thrown = String(e?.message ?? e);
   }
@@ -508,22 +679,30 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     thrown.includes("a slot's area holds the largest RESULT"), thrown);
 }
 
-// --- Only the CALLs that name this process are run.
+// --- Only the CALLs assigned to this process are run.
 {
   console.log("which CALLs are this process's:");
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, other, 70n, "quiet", "{}");
+  const { region, host } = regionWithHost();
+  dispatch(region, 0, other, 70n, "quiet", "{}");
   host.poll();
-  check("a CALL for another process is not run", !host.running && answerOf(buf, 0) === null);
+  check("a CALL for another process is not run, nor finished",
+    !host.running && word(region, 0, HandoffRegion.done) === 0n);
+  // One cancelled before this process took it: finished with nothing as
+  // it is taken, not run.
+  const g = dispatch(region, 1, mine, 73n, "quiet", "{}");
+  stop(region, 1);
+  host.poll();
+  check("a CALL cancelled before it is taken is finished with nothing, not run",
+    !host.running && word(region, 1, HandoffRegion.done) === g && answerOf(region, 1)?.length === 0);
 }
 
-// --- One run at a time: a second CALL that names this process while a
-// run is on breaks the rule the server keeps, and the process ends.
+// --- One run at a time: a second CALL for this process while a run is
+// on breaks the rule the server keeps, and the process ends.
 {
-  const { buf, host } = regionWithHost();
-  dispatch(buf, 0, mine, 71n, "waits", "{}");
+  const { region, host } = regionWithHost();
+  dispatch(region, 0, mine, 71n, "waits", "{}");
   await pump(host, () => host.running);
-  dispatch(buf, 1, mine, 72n, "quiet", "{}");
+  dispatch(region, 1, mine, 72n, "quiet", "{}");
   let thrown = "";
   try {
     host.poll();
@@ -533,8 +712,8 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
   check("a second run while one is on throws", thrown.startsWith(
     "[worker] the server gave this process a second run (slot 1, request 72) while slot 0 " +
     "runs one"), thrown);
-  // The server ends both runs: the first one's slot names no process.
-  buf.writeBigUInt64LE(0n, headerOf(0) + SlotHeader.owner.offset);
+  // The server ends both runs: the first one is stopped.
+  stop(region, 0);
   host.poll();
   release();
   await pump(host, () => !host.running);
@@ -573,6 +752,8 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
       `${noId.status} ${noId.stderr}`);
   }
 }
+
+for (const name of made) unlinkSync(`/dev/shm/${name}`);
 
 if (failed > 0) {
   console.error(`worker_host_test: ${failed} failed`);

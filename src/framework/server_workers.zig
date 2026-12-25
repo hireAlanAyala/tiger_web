@@ -410,13 +410,17 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// and its kill was asked, by the server as it ended the
         /// connection (`terminate_sidecar_connection`) or at the close,
         /// whoever made it (`sidecar_process_closed`: a worker process is
-        /// paired only with a pid to kill, `sidecar_ready_refused`). So
-        /// no function of its runs on once the kill is taken, which is
-        /// before the slot is given to another run
-        /// (`dispatch_pending_workers`), and its entry can be freed. A run
-        /// that was out to it ends `no_answer` (cause
-        /// `worker_process_ended`), and is never run again: it may have
-        /// done some or all of its work. A run being stopped
+        /// paired only with a pid to kill, `sidecar_ready_refused`). Its
+        /// entry is held until its reap (`WorkerDispatch.end_lost`, rule
+        /// H's gone), or freed now if it had finished with its slot
+        /// (`done = g`) or was reaped already: no slot is given to
+        /// another run while its process may still store into it. A run
+        /// that was out to it and had finished (`done = g`, the close
+        /// read before the poll that would have seen it) is taken as the
+        /// poll takes it: its RESULT stands whole (`lost_answer_take`),
+        /// and it ends as it answered. One that had not ends `no_answer`
+        /// (cause `worker_process_ended`), and is never run again: it
+        /// may have done some or all of its work. A run being stopped
         /// (`stopping`) was ended by the server already: its entry is
         /// only freed. There is no entry of a run that answered, was
         /// cut short, or settled: each is taken in the poll that read it
@@ -431,16 +435,25 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 ended += 1;
                 assert(entry.owner == process);
                 switch (entry.state) {
-                    .in_flight => run_end(
-                        server,
-                        entry.dispatch_id(),
-                        .{ .failed = .{ .ended = .no_answer } },
-                        "",
-                        .worker_process_ended,
-                        "",
-                        // Cut off now, as the server learns its process ended.
-                        server.tick_count -% entry.dispatched_tick,
-                    ),
+                    .in_flight => {
+                        if (server.worker_dispatch.lost_answer_take(entry, server.tick_count)) {
+                            // Its process is gone already: nothing to
+                            // replace if the run failed.
+                            _ = run_answered(server, entry);
+                            server.worker_dispatch.release(entry);
+                            continue;
+                        }
+                        run_end(
+                            server,
+                            entry.dispatch_id(),
+                            .{ .failed = .{ .ended = .no_answer } },
+                            "",
+                            .worker_process_ended,
+                            "",
+                            // Cut off now, as the server learns its process ended.
+                            server.tick_count -% entry.dispatched_tick,
+                        );
+                    },
                     .stopping => {},
                     .free, .completed, .gone => unreachable,
                 }
@@ -459,6 +472,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 if (!channel.ready) continue;
                 if (channel.role != .worker) continue;
                 assert(channel.process != 0);
+                // Reaped, its close not yet read: it runs nothing, and a
+                // run given it would wait for that close to end it.
+                if (channel.reaped) continue;
                 if (server.worker_dispatch.idle(channel.process)) return channel;
             }
             return null;
@@ -476,12 +492,12 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         /// is sent.
         ///
         /// None is sent while a kill waits to be taken
-        /// (`Server.sidecar_kill_waits`): a close frees the entry of the
-        /// run out to its process as it asks the kill
-        /// (`workers_of_ended_process`), and the slot is given to
-        /// another run only once that process is killed, so that none
-        /// of the old run reads or writes it (I7, I8). Whoever runs the
-        /// server takes every kill before it calls it again (main.zig).
+        /// (`Server.sidecar_kill_waits`). A slot whose process went
+        /// before it finished with it is held until its reap
+        /// (`workers_of_ended_process`), so that none of the old run
+        /// reads or writes what the next is given (I7, I8). Whoever runs
+        /// the server takes every kill before it calls it again
+        /// (main.zig).
         pub fn dispatch_pending_workers(server: *Server) void {
             // Reachability: gated by `sidecar_bus_wired` in tick.
             assert(server.sidecar_bus_wired);
@@ -551,8 +567,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
         /// Take what the worker slots hold for the server since
         /// `poll_completions`: the runs that answered, the runs it cut
-        /// short, and the stopped runs whose processes said they have
-        /// settled. Called after `poll_completions`, in the same poll,
+        /// short, and the stopped runs whose processes have finished
+        /// with their slots. Called after `poll_completions`, in the same poll,
         /// so that none of these is left at a close
         /// (`WorkerDispatch.entry_of`), and the entry of a process that
         /// answered is free by the next dispatch.
@@ -571,78 +587,91 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         fn runs_answered_take(server: *Server) void {
             // Bounded: each pass releases one entry.
             while (server.worker_dispatch.take_completed()) |entry| {
-                assert(entry.state == .completed);
-                const id = entry.dispatch_id();
-                // Pair: a run is sent from its pending dispatch, which
-                // stays until an entry resolves it.
-                const dispatch = server.pending_index.find(id).?;
-                assert(dispatch.state == .running);
-                assert(dispatch.reference == entry.reference);
-                const call_ticks = entry.answered_tick -% entry.dispatched_tick;
-                switch (entry.run_failure) {
-                    .none => switch (entry.result_kind) {
-                        .none => run_end(server, id, .none, "", null, "", call_ticks),
-                        .named => named_take(server, entry, call_ticks),
-                        .threw => unreachable,
-                    },
-                    .threw => {
-                        assert(entry.result_kind == .threw);
-                        const text = entry.result_data_slice();
-                        run_end(
-                            server,
-                            id,
-                            .{ .failed = .{ .ended = .threw } },
-                            "",
-                            .worker_failed,
-                            text[0..@min(text.len, protocol.failure_text_max)],
-                            call_ticks,
-                        );
-                    },
-                    // Not an answer: cut short (`runs_cut_short_take`).
-                    .queries_too_many => unreachable,
-                    .answer_malformed => run_end(
-                        server,
-                        id,
-                        .{ .failed = .{ .ended = .threw } },
-                        "",
-                        .answer_violation,
-                        "",
-                        call_ticks,
-                    ),
-                }
-                // Ended, and in the index until what it submits resolves
-                // it (`submitted_start`, later in this poll).
-                const failed = server.pending_index.find(id).?.end == .failed;
+                const failed = run_answered(server, entry);
                 const process = entry.owner;
                 server.worker_dispatch.release(entry);
                 if (failed) Server.Processes.worker_process_replace(server, process);
             }
         }
 
-        /// The runs cut short (a query past the most): ended as a run
-        /// past its deadline is, on the server's word and not its
-        /// process's (`run_stop`). Its process, still in the function,
-        /// is not idle until it settles, closes or is killed (I7, I8).
+        /// A run that answered (`completed`): its end into its pending
+        /// dispatch, its failure, if it failed, into the record. Whether
+        /// it failed. The entry is the caller's to release.
+        fn run_answered(server: *Server, entry: *const WorkerDispatch.Entry) bool {
+            assert(entry.state == .completed);
+            const id = entry.dispatch_id();
+            // Pair: a run is sent from its pending dispatch, which
+            // stays until an entry resolves it.
+            const dispatch = server.pending_index.find(id).?;
+            assert(dispatch.state == .running);
+            assert(dispatch.reference == entry.reference);
+            const call_ticks = entry.answered_tick -% entry.dispatched_tick;
+            switch (entry.run_failure) {
+                .none => switch (entry.result_kind) {
+                    .none => run_end(server, id, .none, "", null, "", call_ticks),
+                    .named => named_take(server, entry, call_ticks),
+                    .threw => unreachable,
+                },
+                .threw => {
+                    assert(entry.result_kind == .threw);
+                    const text = entry.result_data_slice();
+                    run_end(
+                        server,
+                        id,
+                        .{ .failed = .{ .ended = .threw } },
+                        "",
+                        .worker_failed,
+                        text[0..@min(text.len, protocol.failure_text_max)],
+                        call_ticks,
+                    );
+                },
+                // Not an answer: cut short (`runs_cut_short_take`).
+                .queries_too_many, .query_malformed => unreachable,
+                .answer_malformed => run_end(
+                    server,
+                    id,
+                    .{ .failed = .{ .ended = .threw } },
+                    "",
+                    .answer_violation,
+                    "",
+                    call_ticks,
+                ),
+            }
+            // Ended, and in the index until what it submits resolves
+            // it (`submitted_start`, later in this poll).
+            return server.pending_index.find(id).?.end == .failed;
+        }
+
+        /// The runs cut short (a query past the most, or a turn handed
+        /// over with no QUERY of the run): ended as a run past its
+        /// deadline is, on the server's word and not its process's
+        /// (`run_stop`). Its process, still in the function, is not
+        /// idle until it finishes, closes or is killed (I7, I8).
         fn runs_cut_short_take(server: *Server) void {
             // Bounded: each pass moves one entry out of `in_flight`.
             while (server.worker_dispatch.take_cut_short()) |entry| {
                 assert(entry.state == .in_flight);
-                assert(entry.run_failure == .queries_too_many);
+                assert(entry.cut_short());
+                const cause: failure_record.Cause = switch (entry.run_failure) {
+                    .queries_too_many => .worker_queries_too_many,
+                    .query_malformed => .answer_violation,
+                    .none, .threw, .answer_malformed => unreachable,
+                };
                 run_stop(
                     server,
                     entry,
                     .threw,
-                    .worker_queries_too_many,
+                    cause,
                     entry.answered_tick -% entry.dispatched_tick,
                 );
             }
         }
 
-        /// The stopped runs whose processes said they have settled
-        /// (`WorkerDispatch.stop_answered`): the entry is released, and
-        /// the process replaced before it runs again: a run the server
-        /// ended may have left timers and promises behind it that would
-        /// reach into the next.
+        /// The stopped runs whose processes have finished with their
+        /// slots (`done = g`, `WorkerDispatch.Entry.settled`): the entry
+        /// is released, and the process replaced before it runs again: a
+        /// run the server ended may have left timers and promises behind
+        /// it that would reach into the next.
         fn stops_settled_take(server: *Server) void {
             // Bounded: each pass releases one entry.
             while (server.worker_dispatch.take_settled()) |entry| {
@@ -853,8 +882,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
         /// Deadlines. A run past its timeout ends `no_answer` now (its
         /// failure operation can be submitted at once) and its process
-        /// is told to stop (`run_stop`). A process that has not settled
-        /// within the grace (`constants.worker_stop_grace_ticks`) is
+        /// is told to stop (`run_stop`). A process that has not finished
+        /// with its slot within the grace (`constants.worker_stop_grace_ticks`) is
         /// killed: asked for once (I9), and its connection's close frees
         /// the entry (`workers_of_ended_process`).
         pub fn check_worker_deadlines(server: *Server) void {
@@ -874,8 +903,8 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             while (server.worker_dispatch.stop_overdue(server.tick_count)) |entry| {
                 assert(entry.state == .stopping);
                 assert(entry.kill_asked);
-                // The run's end is its deadline, or a query past its
-                // most; the words are the deadline's, which
+                // The run's end is its deadline, or a query cut short;
+                // the words are the deadline's, which
                 // `project_tests.zig` waits for.
                 log.mark.warn("ref={x:0>32}: worker process {d}: did not stop within {d} ms " ++
                     "of its run's deadline: it is killed", .{
@@ -888,12 +917,12 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         }
 
         /// The server ends a run without its process's word: its
-        /// deadline passed, or it asked a query past its most. One way,
-        /// whatever the reason: the run's end (failed, `ended`, with
-        /// `cause` in its record), then its stop
-        /// (`WorkerDispatch.stop`): the slot no longer names the
-        /// process, and the entry waits, `stopping`, for the process to
-        /// settle, close or be killed. Never released here: the process
+        /// deadline passed, or it asked a query past its most, or handed
+        /// the turn over with no QUERY. One way, whatever the reason: the
+        /// run's end (failed, `ended`, with `cause` in its record), then
+        /// its stop (`WorkerDispatch.stop`, `cancel = g`), and the entry
+        /// waits, `stopping`, for the process to finish with its slot
+        /// (`done = g`), close or be killed. Never released here: the process
         /// may still be in the run's function (I7, I8).
         fn run_stop(
             server: *Server,

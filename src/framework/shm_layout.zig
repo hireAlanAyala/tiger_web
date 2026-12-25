@@ -2,12 +2,11 @@
 //! SHM transport (shm_bus for sidecar CALL/RESULT, worker_dispatch for
 //! background workers).
 //!
-//! **Two slot layouts, for now.** The request region (shm_bus) follows
-//! rule H, the hand-off: `HandoffSlotHeader`, a 64 KiB block of words
-//! before each slot's two areas (docs/guide/sidecar-protocol.md). The
-//! worker region (worker_dispatch) still speaks the sequence numbers of
-//! the protocol before it (`assert_slot_header_layout`, `sequence_next`)
-//! until it moves to rule H too.
+//! **One slot layout, both regions.** The request region (shm_bus) and
+//! the worker region (worker_dispatch) follow rule H, the hand-off:
+//! `HandoffSlotHeader`, a 64 KiB block of words before each slot's two
+//! areas (docs/guide/sidecar-protocol.md). In the worker region two of
+//! the words, `turn` and `reply`, carry a run's queries.
 //!
 //! **One source of truth, referenced by name.** The offsets, the RegionHeader,
 //! the CRC convention and the assignment numbers live here, and the
@@ -57,65 +56,6 @@ pub const RegionHeader = extern struct {
     }
 };
 
-/// Assert that the worker region's SlotHeader (the sequence-number
-/// protocol, before rule H) places its fields at the canonical
-/// offsets (`SequenceSlotHeader`). Called in a comptime block: if the
-/// layout drifts, the build fails.
-///
-/// Offsets are frozen by the cross-language contract in
-/// packages/vectors/shm_layout.json. The TS sidecar reads these offsets
-/// directly; drifting them silently breaks dispatch.
-pub fn assert_slot_header_layout(comptime T: type) void {
-    comptime {
-        assert(@sizeOf(T) == 64);
-        assert(@offsetOf(T, "server_seq") == 0);
-        assert(@offsetOf(T, "sidecar_seq") == 4);
-        assert(@offsetOf(T, "request_len") == 8);
-        assert(@offsetOf(T, "response_len") == 12);
-        assert(@offsetOf(T, "request_crc") == 16);
-        assert(@offsetOf(T, "response_crc") == 20);
-        assert(@offsetOf(T, "owner") == slot_owner_offset);
-        assert(@FieldType(T, "owner") == u64);
-    }
-}
-
-/// Where a slot's header names the sidecar process its CALL is for
-/// (u64, little-endian, as the header's other fields): 0 for none. The
-/// worker region's (the request region's is `HandoffSlotHeader.owner`).
-/// Written by the server only, with the CALL and before
-/// `server_seq`, and set back to 0 when the server is done with the
-/// CALL. A process runs the CALL of a slot that names it, and no
-/// other: so each CALL is run by one process however many there are,
-/// and a process that starts later runs nothing that was not given to
-/// it.
-pub const slot_owner_offset = 32;
-
-/// The worker region's slot header (`worker_dispatch.zig`). No
-/// slot_state field, unlike the request region's: worker dispatch uses
-/// Entry.State for lifecycle tracking (free, in_flight, completed,
-/// stopping), not a shared-memory field. Different SHM region,
-/// different protocol.
-pub const SequenceSlotHeader = extern struct {
-    server_seq: u32 = 0,
-    sidecar_seq: u32 = 0,
-    request_len: u32 = 0,
-    response_len: u32 = 0,
-    request_crc: u32 = 0,
-    response_crc: u32 = 0,
-    /// Where the request region keeps its state byte.
-    _reserved: [8]u8 = [_]u8{0} ** 8,
-    /// The sidecar process the CALL in this slot is for: the id
-    /// it gave in READY. 0: there is no CALL to run here.
-    /// Written by the server only, with the CALL and before
-    /// `server_seq`; taken away when the worker's run is over.
-    owner: u64 = 0,
-    _pad: [24]u8 = [_]u8{0} ** 24,
-
-    comptime {
-        assert_slot_header_layout(SequenceSlotHeader);
-    }
-};
-
 /// Compute the CRC32 of a frame: CRC(u32 LE payload_len ++ payload).
 ///
 /// The length-prefix then payload convention is part of the
@@ -139,7 +79,7 @@ pub inline fn crc_frame(len: u32, payload: []const u8) u32 {
 }
 
 // =====================================================================
-// Rule H: the hand-off (the request region)
+// Rule H: the hand-off (both regions)
 // =====================================================================
 //
 // A slot, with both of its areas, is held either by the server or by a
@@ -277,16 +217,15 @@ pub const assignment_limit: u64 = 1 << 63;
 comptime {
     assert(assignment_first % assignment_step == 0);
     assert(assignment_first > 0);
-    // One run's exchanges, its 64 queries and the one past them, fit
-    // between two assignments.
-    assert(64 + 1 < assignment_step);
+    // One run's exchanges, its queries and the one past them, fit
+    // between two assignments (`exchanges_max`).
     assert(assignment_limit % assignment_step == 0);
 }
 
 /// The assignment after `assignment`, which the server takes next, or
 /// null when it would reach `assignment_limit`: the server then stops
-/// (`ShmBus.assignment_take`) rather than wrap, so no number is ever
-/// used twice in a region.
+/// (`Assignments.take`) rather than wrap, so no number is ever used
+/// twice in a region.
 pub fn assignment_next(assignment: u64) ?u64 {
     assert(assignment >= assignment_first);
     assert(assignment % assignment_step == 0);
@@ -298,32 +237,46 @@ pub fn assignment_next(assignment: u64) ?u64 {
     return next;
 }
 
-// =====================================================================
-// The worker region's sequence numbers (until it moves to rule H)
-// =====================================================================
+/// A region's assignment counter, in the server's own memory: the number
+/// the next publish takes, or null once the last number below the limit
+/// has been taken. Each region's server keeps one (`shm_bus.zig`,
+/// `worker_dispatch.zig`).
+pub const Assignments = struct {
+    next: ?u64 = assignment_first,
 
-/// The number a slot's sequence takes next: one more, wrapping, and 0
-/// skipped. 0 is the number of a slot that has never held a frame
-/// (the region is zeroed), so a reader that starts at 0 takes nothing
-/// from it. Every writer of `server_seq` and `sidecar_seq`, in every
-/// language, moves it this way (packages/vectors/shm_layout.json:
-/// sequence), and every reader asks only whether it is a number it has
-/// not taken (`sequence_new`), never whether it is greater: a slot
-/// sees 2^32 frames in about 50 days at 1,000 a second, and an order
-/// compare stops it there for good.
-pub fn sequence_next(sequence: u32) u32 {
-    const next = sequence +% 1;
-    const result = if (next == 0) 1 else next;
-    assert(result != 0);
-    assert(result != sequence);
-    return result;
+    /// The next assignment number, and the counter moved past it. Every
+    /// number below the limit is used, the last one too
+    /// (`assignment_next` gives null after it); the publish after it
+    /// stops the server rather than use a number twice.
+    pub fn take(assignments: *Assignments) u64 {
+        const assignment = assignments.next orelse
+            @panic("shm: the region's assignment numbers are exhausted (2^63): " ++
+                "the server stops rather than use one twice");
+        assert(assignment >= assignment_first);
+        assert(assignment % assignment_step == 0);
+        assert(assignment < assignment_limit);
+        assignments.next = assignment_next(assignment);
+        return assignment;
+    }
+};
+
+/// The words of a run's k-th exchange (worker region): `turn = g + k`
+/// stands for its k-th QUERY, `reply = g + k` for the answer to it. `k`
+/// counts from 1, and the one past the most is the run's last
+/// (`worker_queries_max + 1`), answered and then stopped.
+pub fn exchange(assignment: u64, k: u64) u64 {
+    assert(assignment >= assignment_first);
+    assert(assignment % assignment_step == 0);
+    assert(k >= 1);
+    assert(k <= exchanges_max);
+    return assignment + k;
 }
 
-/// Whether a reader that last took `seen` has a frame to look at:
-/// a number that is not 0 and not the one it took. Equality only
-/// (`sequence_next`).
-pub fn sequence_new(sequence: u32, seen: u32) bool {
-    return sequence != 0 and sequence != seen;
+/// The exchanges one run can have: its queries, and the one past them.
+pub const exchanges_max = @import("protocol.zig").worker_queries_max + 1;
+
+comptime {
+    assert(exchanges_max < assignment_step);
 }
 
 // =====================================================================
@@ -353,41 +306,6 @@ test "crc_frame is a deterministic LE-len ++ payload CRC" {
     const c1 = crc_frame(1, &two);
     const c2 = crc_frame(2, &two);
     try std.testing.expect(c1 != c2);
-}
-
-test "assert_slot_header_layout accepts a SlotHeader with no state byte" {
-    // worker_dispatch shape: 6 u32s, 8 bytes unused, the owner, padding.
-    const PadOnly = extern struct {
-        server_seq: u32,
-        sidecar_seq: u32,
-        request_len: u32,
-        response_len: u32,
-        request_crc: u32,
-        response_crc: u32,
-        _reserved: [8]u8,
-        owner: u64,
-        _pad: [24]u8,
-    };
-    comptime assert_slot_header_layout(PadOnly);
-}
-
-test "sequence_next wraps past the most and skips 0" {
-    try std.testing.expectEqual(@as(u32, 1), sequence_next(0));
-    try std.testing.expectEqual(@as(u32, 2), sequence_next(1));
-    const most = std.math.maxInt(u32);
-    try std.testing.expectEqual(most, sequence_next(most - 1));
-    try std.testing.expectEqual(@as(u32, 1), sequence_next(most));
-}
-
-test "sequence_new is equality, not order" {
-    // A slot never written: nothing to take.
-    try std.testing.expect(!sequence_new(0, 0));
-    // The number taken last: nothing new.
-    try std.testing.expect(!sequence_new(7, 7));
-    try std.testing.expect(sequence_new(8, 7));
-    // Across the wrap: smaller, and new.
-    const most = std.math.maxInt(u32);
-    try std.testing.expect(sequence_new(sequence_next(most), most));
 }
 
 test "assignment_next: multiples of the step, from the first, and none at the limit" {
@@ -467,9 +385,10 @@ fn layout_json(writer: anytype) !void {
     }, "      ");
     try writer.writeAll("    }\n  },\n");
 
-    // The request region: rule H.
-    try writer.writeAll("  \"request_region\": {\n");
-    try writer.writeAll("    \"description\": \"Rule H, the hand-off. Either the server or " ++
+    // Both regions: rule H.
+    try writer.writeAll("  \"handoff_region\": {\n");
+    try writer.writeAll("    \"description\": \"Rule H, the hand-off, the layout of the " ++
+        "request region and the worker region alike. Either the server or " ++
         "one process holds a slot, and holding moves by a single store: the server stores " ++
         "owner while assignment is 0, then assignment = g; the process stores done = g as " ++
         "its final store; cancel = g is a request only. The six u64 words are " ++
@@ -504,8 +423,8 @@ fn layout_json(writer: anytype) !void {
             "reply",
             "u64 LE atomic",
             "server",
-            "Worker region only: g + k once the request area holds the reply to QUERY k. " ++
-                "0 in the request region.",
+            "Worker region only: g + k once the request area holds the QUERY_RESULT of " ++
+                "QUERY k; the turn is the process's again. 0 in the request region.",
         },
         .{
             "done",
@@ -518,8 +437,8 @@ fn layout_json(writer: anytype) !void {
             "turn",
             "u64 LE atomic",
             "process",
-            "Worker region only: g + k once the answer area holds QUERY k. " ++
-                "0 in the request region.",
+            "Worker region only: g + k once the answer area holds QUERY k; the turn is " ++
+                "the server's. 0 in the request region.",
         },
         .{
             "request_len",
@@ -568,50 +487,25 @@ fn layout_json(writer: anytype) !void {
         "\"region_header_size + n * (block_size + frame_max * 2)\",\n");
     try writer.print("    \"assignment\": {{ \"first\": {d}, \"step\": {d}, \"limit\": {d}, " ++
         "\"description\": \"The server takes the next multiple of step, from first, and stops " ++
-        "rather than reach limit. No value of a word means two things in one region, and " ++
-        "words are compared only for equality.\" }}\n", .{
+        "rather than reach limit. A worker's run names its exchanges g + 1 to g + 65 (its " ++
+        "queries, and the one past them). No value of a word means two things in one region, " ++
+        "and words are compared only for equality.\" }},\n", .{
         assignment_first,
         assignment_step,
         assignment_limit,
     });
+    try writer.writeAll("    \"worker_query\": \"Worker region. The process holds the slot " ++
+        "from its take; for its k-th QUERY (k from 1) it loads cancel (g: stopped, nothing " ++
+        "stored), writes the QUERY in the answer area, its length and CRC, then turn = g + k: " ++
+        "the turn is the server's. The server reads the QUERY when turn = g + k, writes the " ++
+        "QUERY_RESULT in the request area, its length and CRC, then reply = g + k: the turn " ++
+        "is the process's again. The process waits on cancel and reply. A stop is cancel = g " ++
+        "alone; the server then reads done only.\"\n");
     try writer.writeAll("  },\n");
 
-    // The worker region: the sequence numbers.
-    try writer.writeAll("  \"slot_header\": {\n");
-    try writer.writeAll("    \"description\": \"The worker region's slot header (sequence " ++
-        "numbers, until it moves to rule H). slot_pair: 64 + frame_max + frame_max; region: " ++
-        "64 + slot_count * (64 + frame_max * 2).\",\n");
-    try writer.print("    \"size\": {d},\n    \"fields\": {{\n", .{@sizeOf(SequenceSlotHeader)});
-    try layout_fields(writer, SequenceSlotHeader, .{
-        .server_seq = "Server moves it to its next number (see sequence) after writing a " ++
-            "frame to the request area.",
-        .sidecar_seq = "The process writes the server_seq of the frame it answers.",
-        .request_len = "Byte length of the frame in the request area.",
-        .response_len = "Byte length of the frame in the response area.",
-        .request_crc = "CRC32 of (request_len as LE bytes ++ request payload).",
-        .response_crc = "CRC32 of (response_len as LE bytes ++ response payload).",
-        .owner = "The worker process the run is for: the id it sent in READY. 0 for none. " ++
-            "Written by the server only, before server_seq.",
-    }, "      ");
-    try writer.writeAll("    }\n  },\n");
     try writer.writeAll("  \"crc_convention\": {\n    \"description\": \"CRC32 is computed " ++
         "over: u32 LE payload_len bytes ++ payload bytes\",\n    \"example\": \"For a " ++
-        "11-byte payload: crc32([0x0B, 0x00, 0x00, 0x00] ++ payload[0..11])\"\n  },\n");
-    try writer.writeAll("  \"sequence\": {\n    \"next\": \"Worker region. One more, " ++
-        "wrapping past 2^32 - 1, and 0 skipped: 0xFFFFFFFF -> 1. 0 is a slot that has never " ++
-        "held a frame.\",\n    \"new\": \"A reader takes a frame when the number is not 0 " ++
-        "and differs from the one it took last. Equality only: an order compare stops a slot " ++
-        "at the wrap.\",\n");
-    const most = std.math.maxInt(u32);
-    try writer.print("    \"examples\": " ++
-        "[[0, {d}], [1, {d}], [{d}, {d}], [{d}, {d}]]\n  }}\n}}\n", .{
-        sequence_next(0),
-        sequence_next(1),
-        most - 1,
-        sequence_next(most - 1),
-        most,
-        sequence_next(most),
-    });
+        "11-byte payload: crc32([0x0B, 0x00, 0x00, 0x00] ++ payload[0..11])\"\n  }\n}\n");
 }
 
 test "shm_layout.json is generated from these declarations" {

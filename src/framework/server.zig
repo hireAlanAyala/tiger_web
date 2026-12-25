@@ -1758,8 +1758,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         }
 
         /// Shared memory frame callback — slot-based RESULT routing.
-        /// Called by ShmBus.check_response when a new sidecar_seq is
-        /// detected, and by nothing else: a frame on a process's
+        /// Called by ShmBus.check_response when a slot's process has
+        /// stored `done = g` with a whole answer, and by nothing else: a frame on a process's
         /// control socket after its READY is a violation
         /// (`sidecar_on_frame`), never a RESULT.
         ///
