@@ -1,0 +1,35 @@
+C handoff_turn
+(* Rule H, a worker's turn. The process writes its QUERY in the answer
+   area (plain) and stores turn 129 (g + 1); the server, once it loads
+   turn 129, reads the QUERY (plain), writes the QUERY_RESULT in the
+   request area (plain) and stores reply 129; the process, once it
+   loads reply 129, reads the result (plain). No data race, and each
+   side reads what the other wrote. *)
+{
+request = 0;
+response = 0;
+turn = 0;
+reply = 0;
+}
+
+P0(int *request, int *response, atomic_int *turn, atomic_int *reply) {
+  int r0 = atomic_load_explicit(turn, memory_order_seq_cst);
+  int r1 = 5;
+  if (r0 == 129) {
+    r1 = *response;
+    *request = r1 + 100;
+    atomic_store_explicit(reply, 129, memory_order_seq_cst);
+  }
+}
+
+P1(int *request, int *response, atomic_int *turn, atomic_int *reply) {
+  *response = 5;
+  atomic_store_explicit(turn, 129, memory_order_seq_cst);
+  int r2 = atomic_load_explicit(reply, memory_order_seq_cst);
+  int r3 = 105;
+  if (r2 == 129) {
+    r3 = *request;
+  }
+}
+
+exists (0:r1<>5 \/ 1:r3<>105)

@@ -1,0 +1,24 @@
+C handoff_take
+(* Rule H, the take: a process loads assignment, owner, assignment.
+   The server, meanwhile, reclaims assignment 128 (published for process
+   1), stores owner 2 while assignment is 0, and publishes 256. The
+   process must never put the old number together with the new owner:
+   both loads of assignment 128 and owner 2 is forbidden. *)
+{
+assignment = 128;
+owner = 1;
+}
+
+P0(atomic_int *assignment, atomic_int *owner) {
+  atomic_store_explicit(assignment, 0, memory_order_seq_cst);
+  atomic_store_explicit(owner, 2, memory_order_seq_cst);
+  atomic_store_explicit(assignment, 256, memory_order_seq_cst);
+}
+
+P1(atomic_int *assignment, atomic_int *owner) {
+  int r0 = atomic_load_explicit(assignment, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(owner, memory_order_seq_cst);
+  int r2 = atomic_load_explicit(assignment, memory_order_seq_cst);
+}
+
+exists (1:r0=128 /\ 1:r2=128 /\ 1:r1=2)

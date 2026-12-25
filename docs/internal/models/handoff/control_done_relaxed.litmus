@@ -1,0 +1,34 @@
+C control_done_relaxed
+(* A control: handoff_area with done stored and loaded relaxed. The
+   server's rewrite of the request area is then not ordered after the
+   process's read of it: a data race, which rc11 must flag. The outcome
+   asked about cannot happen with done relaxed either (the process's
+   read is ordered after the server's first write by assignment, and a
+   read of the later write would be a cycle of program order and
+   reads-from), so the race flag is the only way this control can fail
+   the check: it shows that the check for a race can fail. *)
+{
+request = 0;
+assignment = 0;
+done = 0;
+}
+
+P0(int *request, atomic_int *assignment, atomic_int *done) {
+  *request = 1;
+  atomic_store_explicit(assignment, 128, memory_order_seq_cst);
+  int r2 = atomic_load_explicit(done, memory_order_relaxed);
+  if (r2 == 128) {
+    *request = 2;
+  }
+}
+
+P1(int *request, atomic_int *assignment, atomic_int *done) {
+  int r0 = atomic_load_explicit(assignment, memory_order_seq_cst);
+  int r1 = 1;
+  if (r0 == 128) {
+    r1 = *request;
+    atomic_store_explicit(done, 128, memory_order_relaxed);
+  }
+}
+
+exists (1:r1<>1)
