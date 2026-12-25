@@ -24,6 +24,7 @@ const log = marks.wrap_log(std.log.scoped(.app));
 const project = @import("project");
 const project_shapes = @import("framework/project.zig");
 const framework_files = @import("framework/files.zig");
+const migrations = @import("framework/migrations.zig");
 const fw_message = @import("framework/message.zig");
 const SqliteStorageType = @import("framework/storage.zig").SqliteStorageType;
 const HandlerDispatchType = @import("framework/handler_dispatch.zig").HandlerDispatchType;
@@ -735,12 +736,15 @@ fn validateHandlersInterface(comptime H: type) void {
 //
 // This is the composition root pattern — one place binds types,
 // everyone else consumes. Same as TigerBeetle's vsr.zig.
-/// A project's schema, if it gives one, is applied when a fresh
-/// database is opened; otherwise it is applied from outside
-/// (`tiger-web schema apply`).
-pub const Storage = SqliteStorageType(
-    if (@hasDecl(project, "schema")) project.schema else null,
-);
+/// The project's tables, `schema.sql` and `migrations/` as the build
+/// read them; none when the project has neither, and its server then
+/// refuses a database that has tables (`framework/migrations.zig`).
+pub const schema: migrations.Schema = if (@hasDecl(project, "schema"))
+    project.schema(migrations.Schema, migrations.Migration)
+else
+    migrations.Schema.empty;
+
+pub const Storage = SqliteStorageType(schema);
 
 /// Pre-computed SM type for native-only consumers (tests, fuzz,
 /// benchmarks). SM is handler-agnostic — pure framework services.

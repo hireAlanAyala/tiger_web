@@ -9,7 +9,7 @@
 //! is, in a browser, by `project_tests_first_app.zig`.
 
 pub const schema =
-    \\CREATE TABLE IF NOT EXISTS items (
+    \\CREATE TABLE items (
     \\  id TEXT PRIMARY KEY,
     \\  name TEXT NOT NULL
     \\);

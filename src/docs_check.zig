@@ -96,6 +96,8 @@ const excused = [_]Excused{
     .{ .path = "docs/guide/scaling.md", .text = "50MB", .why = example },
     .{ .path = "docs/guide/scaling.md", .text = "5KB", .why = example },
     .{ .path = "docs/guide/where-a-rule-goes.md", .text = "10 ms", .why = tick },
+    .{ .path = "docs/guide/where-a-rule-goes.md", .text = "1.4 seconds", .why = measurement },
+    .{ .path = "docs/guide/where-a-rule-goes.md", .text = "1 ms", .why = example },
     .{ .path = "docs/guide/workers.md", .text = "4,080 bytes", .why = derived },
     .{
         .path = "site/docs/13-dev-tools-and-the-cli.md",
@@ -110,6 +112,8 @@ const code_files = [_][]const u8{
     "templates/ts/src/list_items.ts",
     "templates/ts/src/create_item.ts",
     "examples/first-app/schema.sql",
+    "examples/first-app/migrations/0002_add_votes.sql",
+    "examples/first-app/migrations/0003_add_items_by_age.sql",
     "examples/first-app/src/list_items.ts",
     "examples/first-app/src/add_vote.ts",
     "examples/first-app/src/browse_items.ts",

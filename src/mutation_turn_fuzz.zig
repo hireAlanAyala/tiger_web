@@ -110,10 +110,6 @@ const EntryHeader = wal_mod.EntryHeader;
 
 const log = std.log.scoped(.fuzz);
 
-/// The example's tables: a project without Zig code gives the server no
-/// schema, so the database is made from the example's file.
-const project_schema: [:0]const u8 = @embedFile("project_schema");
-
 /// Comptime: the checksum walks the operations' names.
 const registry_checksum = protocol.registry_checksum(App.Operation);
 
@@ -805,7 +801,6 @@ fn server_init(env: *Env, seed: u64) !void {
     const wal_path = try std.fmt.bufPrintZ(&env.wal_path_buf, "{s}/app.db.wal", .{dir});
 
     env.storage = try Storage.init(":memory:");
-    env.storage.script_execute(project_schema);
     accounts_init(env);
 
     env.io.init_in_place(env.prng.int(u64));

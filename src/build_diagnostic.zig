@@ -39,6 +39,7 @@ const assert = std.debug.assert;
 const protocol = @import("framework/protocol.zig");
 const client = @import("build_diagnostic_client.zig");
 const assets = @import("build_diagnostic_assets.zig");
+const schema = @import("build_diagnostic_schema.zig");
 
 /// The most errors a list keeps. Past it the build counts the rest and
 /// says how many it did not show: a developer fixes the first ones and
@@ -128,6 +129,10 @@ pub const Diagnostic = struct {
     annotation: ?Span,
     name: Name,
     related: ?Related,
+    /// Lines of code the build wrote for this project, shown after the
+    /// help: what to add, as it is to be added. Only what the build has
+    /// run and found right (`annotation_migrations.migration_written`).
+    help_code: ?[]const u8 = null,
 };
 
 /// What a kind says. `{name}` in the label or the help is the
@@ -386,6 +391,19 @@ pub fn diagnostic_write(writer: anytype, files: []const File, diagnostic: *const
     try gutter_note(writer, gutter, "help");
     try filled_write(writer, text.help, diagnostic.name);
     try writer.writeAll("\n");
+    if (diagnostic.help_code) |code| try help_code_write(writer, gutter, code);
+}
+
+/// The lines, each under the help's first word, with what is not
+/// printable written as in a source line.
+fn help_code_write(writer: anytype, gutter: u32, code: []const u8) !void {
+    assert(code.len > 0);
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    while (lines.next()) |line| {
+        try writer.writeByteNTimes(' ', gutter + 1 + "= help: ".len);
+        try source_text_write(writer, line);
+        try writer.writeAll("\n");
+    }
 }
 
 fn line_number_width(line: u32) u32 {
@@ -552,7 +570,7 @@ fn filled_write(writer: anytype, words: []const u8, name: Name) !void {
 /// One kind per rule, named for what is wrong in the developer's terms.
 /// A developer or an agent searches `docs/guide/build-errors.md` for
 /// the name, and tests assert on it.
-pub const Kind = enum(u8) {
+pub const Kind = enum(u16) {
     // An annotation, and the function under it.
     annotation_without_function,
     annotation_inside_function,
@@ -817,6 +835,28 @@ pub const Kind = enum(u8) {
     asset_directory_too_deep,
     assets_too_many_directories,
     assets_too_many_entries,
+    // The project's tables (`annotation_migrations.zig`).
+    schema_not_migrated,
+    migration_not_in_schema,
+    schema_object_differs,
+    schema_rows_differ,
+    schema_row_from_clock,
+    schema_missing,
+    migrations_missing,
+    migration_name,
+    migration_number_twice,
+    migration_number_missing,
+    migration_empty,
+    migration_refused_sql,
+    migration_needs_empty_table,
+    migration_failed,
+    foreign_key_no_parent,
+    foreign_key_deferred,
+    schema_file_too_large,
+    migrations_too_large,
+    migrations_too_many,
+    migrations_not_directory,
+    schema_file_unreadable,
     // The engine's file, as joined (`client_engine_check.zig`).
     engine_file_refused,
 };
@@ -836,7 +876,7 @@ const texts: [kinds_count]Text = texts: {
         texts_worker,       texts_cron,          texts_status,         texts_names,
         texts_sdk,          texts_worker_reads,  texts_phase_code,     texts_sql,
         client.texts_place, client.texts_pieces, client.texts_scripts, client.texts_code,
-        assets.texts,
+        assets.texts,       schema.texts,
     };
     var found: [kinds_count]?Text = .{null} ** kinds_count;
     for (groups) |group| {

@@ -721,10 +721,9 @@ fn build_sidecar_sim(
 }
 
 /// Give a binary the sidecar simulation's project
-/// (`src/sim_sidecar_project.zig`, the TypeScript example's) and that
-/// example's schema, which the binary applies to its own databases.
-/// For the sidecar simulation and for the fuzz binary whose fuzzers
-/// drive a server that sends its requests to a sidecar.
+/// (`src/sim_sidecar_project.zig`, the TypeScript example's). For the
+/// sidecar simulation and for the fuzz binary whose fuzzers drive a
+/// server that sends its requests to a sidecar.
 fn sidecar_sim_project_add(
     b: *std.Build,
     compile: *std.Build.Step.Compile,
@@ -742,9 +741,6 @@ fn sidecar_sim_project_add(
         .root_source_file = b.path("examples/ecommerce-ts/tigerweb/project.generated.zig"),
     });
     compile.root_module.addImport("project", project);
-    compile.root_module.addAnonymousImport("project_schema", .{
-        .root_source_file = b.path("examples/ecommerce-ts/schema.sql"),
-    });
 }
 
 /// The fuzz binaries + populates `fuzz`, `fuzz:build` and
@@ -966,6 +962,9 @@ fn build_cli(
     // For shm_unlink: the CLI removes the shared memory of a server
     // it stopped.
     cli_exe.linkLibC();
+    // `tiger-web build` runs the project's schema.sql and migrations in
+    // memory (`annotation_migrations.zig`).
+    link_sqlite(cli_exe);
     // `tiger-web build` reads the page's JavaScript (`client_js.zig`).
     tree_sitter_link(b, cli_exe);
     client_engine_add(b, cli_exe);
@@ -1061,6 +1060,7 @@ fn build_scanner(
         .optimize = options.optimize,
     });
     exe.root_module.addImport("stdx", options.stdx_module);
+    link_sqlite(exe);
     tree_sitter_link(b, exe);
     client_engine_add(b, exe);
     steps.install.dependOn(&b.addInstallArtifact(exe, .{}).step);
@@ -1331,6 +1331,7 @@ fn add_module_tests(
             .libc => t.linkLibC(),
             .sqlite => link_sqlite(t),
             .tree_sitter => {
+                link_sqlite(t);
                 tree_sitter_link(b, t);
                 client_engine_add(b, t);
             },
@@ -1716,6 +1717,7 @@ fn build_ci(
             "--project-zig=examples/ecommerce-zig/generated/project.generated.zig",
             "--manifest=examples/ecommerce-zig/generated/manifest.json",
             "--registry=examples/ecommerce-zig/generated/operations.json",
+            "--schema=examples/ecommerce-zig/storage",
             "--registry-check",
         });
         scan.setName("scan examples/ecommerce-zig/handlers/");
@@ -1734,6 +1736,7 @@ fn build_ci(
             "examples/ecommerce-zig/generated/project.generated.zig",
             "examples/ecommerce-zig/generated/manifest.json",
             "examples/ecommerce-zig/generated/operations.json",
+            "examples/ecommerce-zig/generated/schema",
         });
         freshness.setName("freshness check: generated/");
         // The scan writes the files the diff reads: in order, not side

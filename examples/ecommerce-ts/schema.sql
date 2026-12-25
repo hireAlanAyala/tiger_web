@@ -5,9 +5,8 @@
 -- rows and answers its own status for what a user can cause; these are
 -- the backstop for a handler that is wrong.
 --
--- A database made from an earlier schema.sql is brought up to this one
--- by migrations/2026-12-13-constraints.sql, then
--- migrations/2026-12-17-workers.sql.
+-- This file makes a new database. One that exists is brought to it by
+-- migrations/, whose sum the build holds to be the same tables.
 
 CREATE TABLE products (
     id BLOB(16) PRIMARY KEY,
@@ -41,8 +40,8 @@ CREATE TABLE collections (
 );
 
 CREATE TABLE collection_members (
-    collection_id BLOB(16) NOT NULL,
-    product_id BLOB(16) NOT NULL,
+    collection_id BLOB(16) NOT NULL REFERENCES collections (id),
+    product_id BLOB(16) NOT NULL REFERENCES products (id),
     removed INTEGER NOT NULL DEFAULT 0
         CONSTRAINT member_removed_boolean CHECK (removed IN (0, 1)),
     PRIMARY KEY (collection_id, product_id)
@@ -92,7 +91,9 @@ CREATE TABLE orders (
 CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '';
 
 CREATE TABLE order_items (
-    order_id BLOB(16) NOT NULL,
+    order_id BLOB(16) NOT NULL REFERENCES orders (id),
+    -- The product as it was ordered: no REFERENCES, so an order outlives
+    -- what it sold.
     product_id BLOB(16) NOT NULL,
     name TEXT NOT NULL,
     quantity INTEGER NOT NULL

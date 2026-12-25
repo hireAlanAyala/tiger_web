@@ -27,6 +27,7 @@ pub const Status = generated.Status;
 pub const registry_checksum = generated.registry_checksum;
 pub const build_digest = generated.build_digest;
 pub const routes = generated.routes;
+pub const schema = generated.schema;
 pub const worker_timeouts_ms = generated.worker_timeouts_ms;
 /// The second cron has no handler, and the simulated sidecar answers it.
 pub const operation_statuses = statuses: {

@@ -33,11 +33,12 @@ running goes on running.
 
 ## The parts
 
-Three files make this app:
+Four files make this app:
 
 | File | What it is |
 |---|---|
-| `schema.sql` | The tables |
+| `schema.sql` | The tables, as they are now |
+| `migrations/0001_initial.sql` | How a database gets to them, a step in each file. There is one so far |
 | `src/list_items.ts` | The page: shows the form and the items |
 | `src/create_item.ts` | What the form does: adds an item |
 
@@ -234,22 +235,39 @@ about rows, so the database holds it. Add this to the end of
 
 ```sql
 -- One browser votes for an item once.
-CREATE TABLE IF NOT EXISTS votes (
-  item_id TEXT NOT NULL,
+CREATE TABLE votes (
+  item_id TEXT NOT NULL REFERENCES items (id),
   visitor TEXT NOT NULL,
   PRIMARY KEY (item_id, visitor)
 );
 ```
 
 The primary key is the rule: a second row for the same item and visitor
-is refused, whoever writes it.
+is refused, whoever writes it. `REFERENCES items (id)` is another: a
+vote is for an item there is.
 
-`dev` applies `schema.sql` when it starts, and says so when you save
-it. Stop `dev` with Ctrl-C and start it again:
+Save it, and `dev` refuses: `schema.sql` has a table that the
+migrations do not make. `schema.sql` says what a new database is. Yours
+is there already, with your items in it, and a **migration** says how to
+bring it along. Write the same lines in a new file,
+`migrations/0002_add_votes.sql`, and save it:
 
+```sql
+-- One browser votes for an item once.
+CREATE TABLE votes (
+  item_id TEXT NOT NULL REFERENCES items (id),
+  visitor TEXT NOT NULL,
+  PRIMARY KEY (item_id, visitor)
+);
 ```
-tiger-web dev src/
-```
+
+`dev` builds the server again and starts it, and the server says that it
+is applying migration 2. Your items are still there. A server you deploy
+does the same to its database when it starts
+([how a database changes](where-a-rule-goes.md#changing-the-tables)).
+
+A migration that was applied is not changed again. For the next change,
+write the next number.
 
 ## Add an action
 

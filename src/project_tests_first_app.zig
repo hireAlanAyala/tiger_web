@@ -24,6 +24,8 @@ const example = "examples/first-app";
 /// scaffold's.
 const example_files = [_][]const u8{
     "schema.sql",
+    "migrations/0002_add_votes.sql",
+    "migrations/0003_add_items_by_age.sql",
     "src/list_items.ts",
     "src/create_item.ts",
     "src/add_vote.ts",
@@ -65,17 +67,27 @@ test "scaffolded project: the starter's page, then the guide's app, in a browser
     defer app.close();
 
     for (example_files) |path| try app.copyFile(path, dir, path, .{});
-    // The guide leaves the form's action as the scaffold wrote it.
-    const form_action = "src/create_item.ts";
+    // The guide leaves the form's action as the scaffold wrote it, and the
+    // first migration, which a migration that was applied has to be.
     const arena = shell.arena.allocator();
-    try std.testing.expectEqualStrings(
-        try std.fs.cwd().readFileAlloc(arena, "templates/ts/" ++ form_action, 64 * 1024),
-        try app.readFileAlloc(arena, form_action, 64 * 1024),
+    for ([_][2][]const u8{
+        .{ "src/create_item.ts", "src/create_item.ts" },
+        .{ "schema.sql", "migrations/0001_initial.sql" },
+    }) |pair| try std.testing.expectEqualStrings(
+        try std.fs.cwd().readFileAlloc(
+            arena,
+            try shell.fmt("templates/ts/{s}", .{pair[0]}),
+            64 * 1024,
+        ),
+        try app.readFileAlloc(arena, pair[1], 64 * 1024),
     );
 
     var dev = try ProjectServer.start(shell, project);
     defer dev.stop();
 
+    // The database the scaffold made is brought to the guide's schema.
+    try dev.wait_until_log_count("tiger_web.db: applying migration 2 (0002_add_votes.sql)", 1);
+    try dev.wait_until_log_count("tiger_web.db: migration 3 applied in ", 1);
     try browse(shell, dev.port, "first-app");
     try project_tests_types.check(shell, project);
 }

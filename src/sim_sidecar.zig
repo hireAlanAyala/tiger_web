@@ -10,8 +10,8 @@
 //! wrote it (`examples/ecommerce-ts/tigerweb/project.generated.zig`): the
 //! server under test is the one a TypeScript user gets. The project
 //! has no native handlers, so the server's ordinary per-operation fork
-//! sends every request to the sidecar. Its tables come from the
-//! example's `schema.sql`, applied to each test's database.
+//! sends every request to the sidecar. Its tables are the
+//! example's too, made by its project file in each test's database.
 
 const std = @import("std");
 

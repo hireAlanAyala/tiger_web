@@ -77,6 +77,9 @@ comptime {
     _ = @import("client_assets_test.zig");
     _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
+    _ = @import("annotation_migrations.zig");
+    _ = @import("annotation_migrations_test.zig");
+    _ = @import("build_diagnostic_schema.zig");
     _ = @import("build_diagnostic_examples.zig");
     _ = @import("reference.zig");
     _ = @import("framework/limits.zig");
@@ -86,6 +89,10 @@ comptime {
 
     // SQLite-backed modules.
     _ = @import("framework/storage.zig");
+    _ = @import("framework/migrations.zig");
+    _ = @import("framework/migrations_test.zig");
+    _ = @import("framework/database_lock.zig");
+    _ = @import("schema_command.zig");
     _ = @import("replay.zig");
     _ = @import("state_machine_test.zig");
 
@@ -282,6 +289,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_assets.zig",
     "src/project_tests_accounts.zig",
     "src/project_tests_handle_answers.zig",
+    "src/project_tests_migrations.zig",
     "src/project_tests_dev_refusal.zig",
     "src/project_tests_first_app.zig",
     // Build-script entry points.

@@ -97,6 +97,7 @@ const Binding = annotation_binding.Binding;
 const diagnostic = @import("build_diagnostic.zig");
 const annotation_client = @import("annotation_client.zig");
 const annotation_files = @import("annotation_files.zig");
+const annotation_migrations = @import("annotation_migrations.zig");
 pub const Diagnostics = diagnostic.List;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Kind = diagnostic.Kind;
@@ -1881,6 +1882,12 @@ pub const ScanOptions = struct {
     /// (`annotation_client.zig`): `tiger-web build` and `dev` give it.
     /// Null: neither, as for the repository's own scans.
     client: ?annotation_client.Options = null,
+    /// The directory that holds the project's `schema.sql` and
+    /// `migrations/` (`annotation_migrations.zig`): `.` for a project,
+    /// another for the repository's Zig shop. Null: its tables are not
+    /// read, and the project file says nothing of them, which is a
+    /// project with no tables.
+    schema_dir: ?[]const u8 = null,
 };
 
 /// After a scan given `client`, once the project's build hook has
@@ -1914,6 +1921,8 @@ pub fn main() !u8 {
             opts.project_zig_path = arg["--project-zig=".len..];
         } else if (std.mem.startsWith(u8, arg, "--registry=")) {
             opts.registry_path = arg[11..];
+        } else if (std.mem.startsWith(u8, arg, "--schema=")) {
+            opts.schema_dir = arg["--schema=".len..];
         } else if (std.mem.eql(u8, arg, "--registry-check")) {
             opts.registry_check = true;
         }
@@ -2480,6 +2489,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
         try annotation_files.assets_report(allocator, &diagnostics, &files, assets);
     }
 
+    var schema: annotation_migrations.Input = .none;
+    if (opts.schema_dir) |schema_dir| {
+        schema = try schema_read(allocator, &diagnostics, &files, schema_dir, stderr);
+    }
+
     // Summary: every diagnostic, once, sorted.
     const stdout = std.io.getStdOut().writer();
     try diagnostics_report(stderr, files.items, &diagnostics, errors);
@@ -2567,6 +2581,13 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 served,
             );
         }
+        // So are its tables (`annotation_migrations.zig`).
+        const out_dir = std.fs.path.dirname(out_path) orelse ".";
+        try annotation_migrations.write(allocator, out_dir, schema);
+        const embedded_text = try std.mem.concat(allocator, u8, &.{
+            served_text,
+            try annotation_migrations.project_text(allocator, schema),
+        });
         try generated_write(
             allocator,
             out_path,
@@ -2578,11 +2599,35 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
             op_statuses.items,
             opts.body_max,
             run_dir,
-            served_text,
+            embedded_text,
         );
         try stdout.print("Project: {s}\n", .{out_path});
         try stdout.print("Manifest: {s}\n", .{manifest_path.?});
     }
+}
+
+/// The project's tables, read from `schema_dir` and checked. What is
+/// wrong with them joins the diagnostics, and stops the build there.
+fn schema_read(
+    allocator: std.mem.Allocator,
+    diagnostics: *Diagnostics,
+    files: *std.ArrayList(FileRecord),
+    schema_dir: []const u8,
+    stderr: anytype,
+) !annotation_migrations.Input {
+    var dir = std.fs.cwd().openDir(schema_dir, .{}) catch |err| {
+        try stderr.print("error: cannot open directory '{s}': {}\n", .{ schema_dir, err });
+        return error.BuildRefused;
+    };
+    defer dir.close();
+
+    const prefix = if (std.mem.eql(u8, schema_dir, ".")) "" else schema_dir;
+    const errors_before = diagnostics.errors_total;
+    const input = try annotation_migrations.read(allocator, diagnostics, files, dir, prefix);
+    if (diagnostics.errors_total == errors_before) {
+        try annotation_migrations.check(allocator, diagnostics, files, input, prefix);
+    }
+    return input;
 }
 
 /// Writes the build's diagnostics, once, and stops the build when there
@@ -5055,9 +5100,10 @@ fn generated_write(
     op_statuses: []const OperationStatuses,
     body_max: ?u32,
     run_dir: ?[]const u8,
-    /// The project file's text for the files the server serves
-    /// (`annotation_files.project_text`); empty when there is none.
-    served_text: []const u8,
+    /// The project file's text for the files it embeds: those the server
+    /// serves (`annotation_files.project_text`) and the project's tables
+    /// (`annotation_migrations.project_text`); empty when there is none.
+    embedded_text: []const u8,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -5075,7 +5121,7 @@ fn generated_write(
             out_dir,
         ),
         try annotation_statuses.project_text(arena, op_statuses, registry),
-        served_text,
+        embedded_text,
     });
     const manifest = try annotation_client.manifest_run_add(
         arena,

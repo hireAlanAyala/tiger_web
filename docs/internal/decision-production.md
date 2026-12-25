@@ -10,8 +10,8 @@ system answers that question locally:
 - **Real data.** Pull the prod database or WAL, test against it.
 - **Same execution model.** Single-threaded, deterministic, same
   binary, same SQLite — local and prod are identical.
-- **Migration testing.** Run the migration against a prod database
-  copy locally. 13ms to verify.
+- **Migration testing.** Start the new build on a copy of the prod
+  database: it applies the migrations and says how long each took.
 - **Fault injection.** Sim tests with PRNG-driven faults are more
   thorough than staging traffic.
 
@@ -21,29 +21,37 @@ local testing.
 
 ## Deploy
 
-Merge to main triggers deploy to a single VPS. One migration slot,
-one deploy at a time. Sequential by construction — git merge order
-is deploy order.
+Merge to main triggers deploy to a single VPS, one deploy at a time.
+Sequential by construction — git merge order is deploy order, and the
+migrations' numbers are the order they are applied in.
 
 ### Deployment steps
 
-1. Stop the old binary.
-2. Start the new binary.
-3. `ensure_schema` runs the migration (if any) on startup.
-4. Prepared statements validate the schema.
-5. Server starts serving.
+1. Stop the old binary. A new one started beside it is refused: one
+   server holds a database.
+2. When there is a migration, copy the database and its log
+   (`docs/guide/build-dev-deploy.md`, "Backups").
+3. Start the new binary. It applies the migrations it has and the
+   database lacks (`decision-database.md`, "A start").
+4. Server starts serving.
 
-Downtime is the restart — milliseconds.
+Downtime is the restart — milliseconds, and the migrations' time.
 
 ### Rollback
 
-Start the old binary. Additive-only migrations mean the old code
-works against the new schema — it doesn't know about new columns
-and doesn't reference them.
+Without a migration between the two: start the old binary.
+
+With one: the old binary refuses the database, which is newer than it.
+Put back the copy made before the migration, database and log together,
+and start the old binary; what was written since is lost. When that is
+too much to lose, go forward instead: a new build, with a migration that
+undoes the change. A migration may drop and rebuild tables (owner,
+2026-12-17), so an old binary on new tables is no longer safe, and the
+server does not try to tell when it would be.
 
 ### Schema migrations
 
-See [database.md](database.md).
+See [decision-database.md](decision-database.md).
 
 ## Single VPS, Single Writer
 
