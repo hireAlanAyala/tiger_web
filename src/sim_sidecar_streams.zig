@@ -23,7 +23,6 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const constants = @import("framework/constants.zig");
-const shm_process = @import("framework/shm_process.zig");
 const http = @import("framework/http.zig");
 const http_response = @import("framework/http_response.zig");
 const sse = @import("framework/sse.zig");
@@ -162,15 +161,20 @@ fn refusal_retry(h: *TestHarness, client: usize) !u32 {
 }
 
 /// The simulated sidecar takes the CALL in flight on `slot` for one it
-/// has run, and does not answer it until `call_release`.
-fn call_hold(h: *TestHarness, slot: usize) u32 {
+/// has judged, and does not take it until `call_release`: a process
+/// that holds a slot and has not finished it (rule H).
+fn call_hold(h: *TestHarness, slot: usize) u64 {
     const shm_slot = &h.server.shm_bus.region.?.slots[slot];
-    return shm_process.observe(shm_slot, &h.sidecar.last_seen_server_seq[slot]).?;
+    const assignment = @atomicLoad(u64, &shm_slot.header.assignment, .seq_cst);
+    assert(assignment != 0);
+    assert(h.sidecar.holders[slot].seen != assignment);
+    h.sidecar.holders[slot].seen = assignment;
+    return assignment;
 }
 
-fn call_release(h: *TestHarness, slot: usize, server_seq: u32) void {
-    assert(h.sidecar.last_seen_server_seq[slot] == server_seq);
-    h.sidecar.last_seen_server_seq[slot] = server_seq -% 1;
+fn call_release(h: *TestHarness, slot: usize, assignment: u64) void {
+    assert(h.sidecar.holders[slot].seen == assignment);
+    h.sidecar.holders[slot].seen = 0;
 }
 
 /// The slot that runs a stream's first render.
@@ -1224,7 +1228,7 @@ fn rerender_waits(due_ticks: u32) !Taken {
     try stream_open(&h, client_first, order_path);
     // Within the gap: the stream is due when it ends.
     table_write(&h, "DELETE FROM orders");
-    var held: [2]u32 = undefined;
+    var held: [2]u64 = undefined;
     for (0..2) |index| {
         try client_connect(&h, client_first + 1 + index);
         h.io.inject_get(client_first + 1 + index, "/collections");
@@ -1643,4 +1647,168 @@ test "streams: a stream request with the cookie a sign-out replaced is refused f
     h.io.cookie = cookie_of(1);
     try stream_open(&h, client_first + 2, order_path);
     try std.testing.expectEqual(@as(u32, 2), streams_open(&h));
+}
+
+// =====================================================================
+// Rule H, the hand-off (shm_layout.zig): a CALL given up stays its
+// process's until it finishes or is reaped. A stream's client that goes
+// away is a CALL given up while its process runs: the stream's
+// connection is read while it streams, and its end ends the render.
+// =====================================================================
+
+/// The client of the stream whose render runs in `slot`.
+fn rerender_client(h: *TestHarness, slot: usize) usize {
+    const stream = h.server.pipeline_slots[slot].stream.?;
+    const conn = h.server.live.stream_connection(h.server.connections, stream);
+    for (&h.io.clients, 0..) |*client, index| {
+        if (client.connected and client.fd == conn.fd) return index;
+    }
+    unreachable;
+}
+
+fn rerender_held(h: *TestHarness) !struct { slot: usize, assignment: u64, client: usize } {
+    h.sidecar.page = "<div>two</div>";
+    table_write(h, "DELETE FROM orders");
+    h.run_server_until(rerender_running);
+    const slot = rerender_slot(h).?;
+    const assignment = call_hold(h, slot);
+    return .{ .slot = slot, .assignment = assignment, .client = rerender_client(h, slot) };
+}
+
+test "rule H: a client that goes away mid-CALL leaves its slot to the process until done" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try stream_open(&h, client_first, order_path);
+    const held = try rerender_held(&h);
+    const slot = &h.server.shm_bus.region.?.slots[held.slot];
+
+    // The client goes away: the render ends, its pipeline slot is idle;
+    // its CALL is given up (cancel = g), and its bus slot stays the
+    // process's, not given out to another CALL.
+    h.io.disconnect_client(held.client);
+    for (0..ticks_max) |_| {
+        h.tick_all();
+        if (connection_of(&h, held.client) == null) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.idle, h.server.pipeline_slots[held.slot].stage);
+    try std.testing.expectEqual(held.assignment, slot.header.cancel);
+    try std.testing.expect(h.server.shm_bus.slot_abandoned(@intCast(held.slot)));
+    try std.testing.expect(!h.server.shm_bus.slot_available(@intCast(held.slot)));
+    h.inject_post();
+    const resp = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp.expect_ok();
+    try std.testing.expect(h.server.shm_bus.slot_abandoned(@intCast(held.slot)));
+    const calls = h.sidecar.calls_processed;
+
+    // The process takes it at last: given up, it is not run, and is
+    // finished with nothing. The server reclaims the slot, reads nothing
+    // of it, and kills no one.
+    call_release(&h, held.slot, held.assignment);
+    h.sidecar.tick();
+    try std.testing.expectEqual(held.assignment, slot.header.done);
+    try std.testing.expectEqual(@as(u32, 0), slot.header.response_len);
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+    h.tick_server();
+    try std.testing.expect(h.server.shm_bus.assignments[held.slot] != held.assignment);
+    // What else runs (a cron) is answered, and every slot comes back.
+    for (0..ticks_max) |_| {
+        if (h.request_slots_unowned()) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+    try std.testing.expectEqual(@as(u64, 0), metric(&h, .stream_rerenders_sent));
+}
+
+test "rule H: a process that does not finish a CALL given up is killed at the CALL's limit" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    try stream_open(&h, client_first, order_path);
+    const process = h.sidecar.process;
+    const held = try rerender_held(&h);
+    const published_tick = h.server.shm_bus.published_ticks[held.slot];
+    h.io.disconnect_client(held.client);
+
+    // The limit runs from the publish, per bus slot, through the
+    // give-up: at it the process is killed, and its slot held for it
+    // until its reap.
+    h.os.kills_held = true;
+    const mark = marks.check("has not finished a CALL given up");
+    for (0..constants.sidecar_response_timeout_ticks + 10) |_| {
+        h.tick_server();
+        if (h.kills().len > 0) break;
+    }
+    try mark.expect_hit();
+    try std.testing.expectEqualSlices(u64, &.{process}, h.kills());
+    try std.testing.expect(h.server.tick_count -% published_tick >=
+        constants.sidecar_response_timeout_ticks);
+    try std.testing.expect(!h.server.shm_bus.slot_available(@intCast(held.slot)));
+
+    // Its kill lands and its supervisor reaps it: the slot is free.
+    h.os.kills_deliver();
+    for (0..10) |_| h.tick_server();
+    try std.testing.expect(h.server.shm_bus.slot_available(@intCast(held.slot)));
+    try std.testing.expect(h.request_slots_unowned());
+}
+
+test "rule H: a slow process whose clients go away does not collect the slots" {
+    // Two request processes: the first stops answering (a slow handler),
+    // the second answers. Each stream's re-render given to the first is
+    // given up when its client goes away: its pipeline slot is idle at
+    // once, and its bus slot stays the slow process's. New CALLs go by
+    // how many bus slots each process holds: the slow one holds one, and
+    // every render after goes to the other. Counted by pipeline slots
+    // (as before rule H), the slow process looked idle after each give-up
+    // and took every render in turn, until it held every slot.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_standby();
+    h.connect_http();
+    const streams = 2 * Server.pipeline_slots_max;
+    for (0..streams) |index| try stream_open(&h, client_first + index, order_path);
+    const slow = h.sidecar.process;
+
+    // The write that makes every stream due, then the first process
+    // stops answering.
+    h.sidecar.page = "<div>two</div>";
+    h.sidecar_b.page = "<div>two</div>";
+    table_write(&h, "DELETE FROM orders");
+    h.sidecar.enabled = false;
+    var given_up: u32 = 0;
+    for (0..streams) |_| {
+        for (0..ticks_max) |_| {
+            if (rerender_running(&h)) break;
+            h.tick_all();
+        } else break;
+        const slot = rerender_slot(&h).?;
+        if (h.server.shm_bus.owners[slot] != slow) {
+            for (0..ticks_max) |_| {
+                h.tick_all();
+                if (rerender_slot(&h) != slot) break;
+            } else return error.TestUnexpectedResult;
+            continue;
+        }
+        const client = rerender_client(&h, slot);
+        h.io.disconnect_client(client);
+        given_up += 1;
+        for (0..ticks_max) |_| {
+            h.tick_all();
+            if (connection_of(&h, client) == null) break;
+        } else return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 1), given_up);
+    try std.testing.expectEqual(@as(u8, 1), h.server.shm_bus.slots_held_by(slow));
+    try std.testing.expectEqual(@as(u64, streams - 1), metric(&h, .stream_rerenders_sent));
+    try std.testing.expectEqual(@as(u32, streams - 1), streams_open(&h));
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 }

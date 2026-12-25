@@ -51,8 +51,9 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (22: `process` is the id the server
-  started the process with).
+- `version` is `protocol_version` (24: the request region's hand-off,
+  rule H; since 22, `process` is the id the server started the process
+  with).
 - `process` is this sidecar process's id, never 0: the one the server
   started it with, given in its environment as `TIGERWEB_PROCESS`
   (decimal; another each time the server starts a process). A server
@@ -135,33 +136,50 @@ names.
 
 ## SHM Region Layout
 
+The two regions have the same region header. The request region
+follows rule H, the hand-off (below); the worker region still uses
+the sequence numbers of protocol 23 (see Worker Dispatch).
+`packages/vectors/shm_layout.json` is the contract, written from
+`src/framework/shm_layout.zig`.
+
 ```
-RegionHeader (64 bytes)
-  slot_count: u16 LE @ 0    — number of slot pairs in this region.
-  _reserved:  u16 LE @ 2    — alignment padding.
-  frame_max:  u32 LE @ 4    — maximum frame payload size (bytes).
-  _pad:       56 bytes       — zero padding to 64 bytes.
+Request region (protocol 24: rule H)
 
-SlotPair[slot_count] — one per concurrent dispatch slot:
-  SlotHeader (64 bytes)
-    server_seq:   u32 LE @ 0   — server bumps after writing a request.
-    sidecar_seq:  u32 LE @ 4   — sidecar bumps after writing a response.
-    request_len:  u32 LE @ 8   — payload length in request area.
-    response_len: u32 LE @ 12  — payload length in response area.
-    request_crc:  u32 LE @ 16  — CRC32 of (le_u32(request_len) ++ request[0..request_len]).
-    response_crc: u32 LE @ 20  — CRC32 of (le_u32(response_len) ++ response[0..response_len]).
-    slot_state:   u8     @ 24  — lifecycle: 0=free, 1=call_written, 2=result_written.
-                                  (Request region only; the worker region leaves it 0.)
-    _reserved:    7 bytes       — zero.
-    owner:        u64 LE @ 32  — the sidecar process the CALL is for (its id
-                                  from READY), or 0. Written by the server only.
-    _pad:         24 bytes      — zero.
+RegionHeader (a block of 64 KiB)
+  slot_count: u16 LE @ 0    — number of slots in this region (1 to 32).
+  _reserved:  u16 LE @ 2    — zero.
+  frame_max:  u32 LE @ 4    — maximum frame payload size (bytes), a multiple of 64 KiB.
+  zero to the end of the block.
 
-  request[frame_max]   — server writes CALL frames here.
-  response[frame_max]  — sidecar writes RESULT/QUERY frames here.
+Slot[slot_count]:
+  SlotHeader (a block of 64 KiB)
+    assignment:   u64 LE @ 0   — 0: free. g: assignment g stands. Server.
+    owner:        u64 LE @ 8   — the process g is for (its id from READY).
+                                  Server, only while assignment is 0.
+    cancel:       u64 LE @ 16  — g: assignment g is cancelled. Server.
+    reply:        u64 LE @ 24  — worker region's word; 0 here.
+    done:         u64 LE @ 32  — g: the process has finished with g. Process.
+    turn:         u64 LE @ 40  — worker region's word; 0 here.
+    request_len:  u32 LE @ 48  — the CALL's length. Server, while it holds the slot.
+    request_crc:  u32 LE @ 52  — CRC32 of (le_u32(request_len) ++ request[0..request_len]).
+    response_len: u32 LE @ 56  — the answer's length; 0: finished with nothing.
+                                  Process, while it holds the slot.
+    response_crc: u32 LE @ 60  — CRC32 of (le_u32(response_len) ++ response[0..response_len]).
+    zero to the end of the block.
 
-Total region size: 64 + slot_count * (64 + frame_max * 2)
+  request[frame_max]   — the server writes CALL frames here.
+  response[frame_max]  — the process writes RESULT frames here.
+
+Total region size: 65536 + slot_count * (65536 + frame_max * 2)
 ```
+
+Blocks are 64 KiB aligned, so with 4, 16 or 64 KiB pages each area of
+a slot gets pages of its own. A process opens the object twice, once
+read-write and once read-only, and checks that both descriptors have
+the same inode. It maps everything from the read-write one, then maps
+the region header and every request area again in place from the
+read-only one. Writing into a request area then crashes the process,
+and `mprotect` cannot make it writable again.
 
 ## CRC Convention
 
@@ -173,54 +191,108 @@ The 4-byte length prefix is included in the CRC to detect corrupted
 length fields (a corrupted length produces a CRC mismatch rather
 than a garbage read).
 
-## Seq Protocol
+## Rule H, the hand-off (request region)
 
-**Server writes a CALL:**
-1. Write payload to `slot.request[0..len]`.
-2. Set `request_len`, `request_crc`, `slot_state = call_written`, and
-   `owner` to the id of the sidecar process the CALL is for.
-3. Increment `server_seq` with release-store.
-Sidecar busy-polls `server_seq` (setImmediate when active, setTimeout 1ms when idle).
+Each slot, both areas included, is held by the server or by one
+process, never by both. Holding passes from one side to the other
+only through a store of a single word:
 
-**Sidecar detects a CALL:**
-1. Acquire-load `server_seq`.
-2. If `server_seq > last_seen_server_seq[slot]`: the slot changed.
-   Record the new value as seen.
-3. If `owner` is not your process id: the CALL is not yours. Skip it.
-   Every sidecar process polls every slot, and the server gives each
-   CALL to one of them. This is the whole rule that keeps two
-   processes from running one request, and a process that has just
-   started from running requests that were answered long ago.
-4. If `request_crc` is 0: there is no CALL in the slot. Skip it. The
-   server zeroes the CRC of every CALL it is done with (see below).
-5. Validate `request_crc`.
-6. Parse frame from `slot.request[0..request_len]`.
+- **Publish.** The server hands a free slot to a process by storing an
+  **assignment** number `g` for the CALL in it. Numbers go up by 128
+  from 128 and none repeats within a region.
+- **Done.** The process hands the slot back by storing **`done = g`**,
+  whether it answered, skipped the CALL or could not read it. That
+  store comes after everything else it writes for `g`; from then on
+  it neither writes to the slot nor reads from it (the answer's
+  length included) until a later assignment there is its own.
+- **Reap.** A process that dies without storing `done` keeps the slot
+  until the server has reaped it. The process mapping the region is
+  the server's child (see READY above), so once it is reaped it can
+  run no further instruction.
+- **Cancel.** To give a CALL up the server stores `cancel = g`. This
+  is a request, not a takeback: the slot remains the process's until
+  `done = g` arrives.
 
-**Sidecar writes a RESULT:**
-1. Write payload to `slot.response[0..len]`.
-2. Set `response_len`, `response_crc`, `slot_state = result_written`.
-3. Release fence (ARM: stores above visible before seq bump).
-4. Increment `sidecar_seq` with release-store.
-Server busy-polls `sidecar_seq` via `run_for_ns(0)` when slots are in-flight.
+Every load and store of the six words is an atomic with sequentially
+consistent ordering (C `__ATOMIC_SEQ_CST`, Zig `.seq_cst`, Rust
+`Ordering::SeqCst`). The host's 8-byte atomics have to be lock-free;
+an adapter should fail to build where they are not. The lengths, the
+CRCs and the two areas are ordinary memory. Only the side holding the
+slot writes them, and the word stores order those writes for the
+other side, so no compare-and-swap or fence is needed. Words are only
+ever compared for equality, so an old value never matches a new one.
 
-**Server detects a RESULT:**
-1. Only on a slot it has a CALL outstanding on. The server keeps that
-   in its own memory: `slot_state` is written by both sides and is not
-   what the server trusts.
-2. Acquire-load `sidecar_seq`. If it has moved since the CALL was
-   written and `slot_state == result_written`: a response is there.
-3. Validate `response_crc`.
-4. Parse frame from `slot.response[0..response_len]`. A RESULT whose
-   `request_id` is not the CALL's is skipped, and the server goes on
-   waiting for the right one.
+**Server publishes** (only into a free slot, `assignment` 0):
+1. Write the frame into `request`, then set `request_len` and
+   `request_crc`.
+2. Store `owner = P`.
+3. Store `assignment = g`; this is the publish itself.
 
-**Server is done with a CALL** (answered, or given up on: its sidecar
-closed, or the response timed out):
-1. Set `owner = 0`, `request_crc = 0` and `slot_state = free`. A
-   RESULT that still arrives for it is ignored.
+**Process takes** (for each slot it remembers `seen`, the assignment
+it looked at last, and `ran`, the request id it last ran there):
+1. Read `assignment` as `a`. If `a` is 0 or is `seen`, leave the slot.
+2. Read `owner` as `o`.
+3. Read `assignment` a second time. If it is no longer `a`, leave the
+   slot and try it on the next poll, with `seen` unchanged. The
+   server's two stores (`owner`, then `assignment`) are separate, so
+   `o` is known to belong to `a` only when both reads of `assignment`
+   agree.
+4. Set `seen = a`. If `o` is some other process's id, leave the slot.
+   If it is yours, the slot is yours until you store `done = a`.
+5. Read `request_len` and `request_crc`, copy that many request bytes
+   into memory of your own, and check the length, CRC and tag on that
+   copy. If any check fails, finish with nothing. Handlers only ever
+   see the copy, not the shared area.
+6. If the copy's request id is `ran`, finish with nothing; otherwise
+   set `ran` to it.
+7. Read `cancel`. If it is `a`, finish with nothing and do not run.
+8. Run the CALL.
 
-Memory ordering: the release-store on seq guarantees all prior
-payload writes are visible to the other side's acquire-load.
+**Process finishes**: first confirm that `assignment` is still `a`
+and `owner` is still your id; if either changed the server is broken,
+so abort without storing anything. To answer, write the RESULT into
+`response`, set `response_len` and `response_crc`, read both back, and
+store `done = a`. To finish with nothing, set `response_len` to 0 and
+its CRC, and store `done = a`.
+
+**Server reads** once it sees `done == g`. If the CALL is still
+waiting, it copies `response_len` bytes into its own buffer and checks
+the length, the CRC and the request id on that copy. A whole answer
+goes on to the request, and the server **reclaims** the slot with the
+single store `assignment = 0`, writing nothing else there before the
+next publish. A zero length or any failed check fails the CALL
+immediately as a protocol violation (after `done` no answer can still
+come): the server gives up on the process (its connection is ended,
+and a process the server started is killed) and holds the slot,
+giving it no CALL, until that process is reaped. If the CALL
+was given up, the server reads nothing and reclaims the slot.
+
+**Server gives a CALL up** (its client left, or its stream ended): it
+stores `cancel = g` and the slot remains the process's. The CALL's
+time limit (`sidecar_response_timeout_ms`) is counted per slot from
+the publish and keeps counting after the give-up. When it runs out
+the process is killed, and its slots return to the server when it is
+reaped. A server started with `--sidecar` and no command kills nothing
+and sees no reap: such a slot is quarantined, and comes back only if
+its process stores `done = g` after all. Each new CALL goes to the
+process with the least in hand: the slots it holds, given-up ones
+included, and the requests between their two round trips, whose next
+CALL goes to it.
+
+**The region is fresh**: each start creates it exclusively and fills
+it with zeros, and the server checks that all words of all slots are
+0 right after zeroing, before any process is given the region's name.
+From then on the words are memory a process can write, and the server
+decides by its own record of each slot, never by reading one back.
+Assignment numbers restart at 128; the server uses every multiple of
+128 below 2^63, and stops at the publish after the last.
+
+The models and checks behind this rule (every interleaving of one
+slot, the rule as C11 threads under ThreadSanitizer, litmus tests under
+RC11, the aarch64 instructions) are in `docs/internal/models/handoff/`
+and run by `src/scripts/handoff_checks.sh`; the server's and the
+process's own Zig code runs on threads under ThreadSanitizer in
+`src/handoff_tsan_test.zig`.
 
 ## Frame Types
 
@@ -739,8 +811,29 @@ promise or anything that is not one of its queries, and answers
 
 ## Worker Dispatch
 
-The worker SHM uses the same slot layout and frame format as the
-request SHM. Only worker processes (READY `role` 2) poll it. Differences:
+The worker SHM uses the frame format of the request SHM, and the
+slot layout and sequence numbers of protocol 23 (below). Only worker
+processes (READY `role` 2) poll it. Differences:
+
+- **Slot layout**: a 64-byte header after a 64-byte region header:
+
+  ```
+  SlotHeader (64 bytes)
+    server_seq:   u32 LE @ 0   — the server moves it to its next number after writing a frame.
+    sidecar_seq:  u32 LE @ 4   — the process writes the server_seq of the frame it answers.
+    request_len:  u32 LE @ 8
+    response_len: u32 LE @ 12
+    request_crc:  u32 LE @ 16
+    response_crc: u32 LE @ 20
+    _reserved:    8 bytes      — zero.
+    owner:        u64 LE @ 32  — the worker process the run is for, or 0. Server only.
+    _pad:         24 bytes     — zero.
+  request[frame_max], response[frame_max]
+  Total: 64 + slot_count * (64 + frame_max * 2)
+  ```
+
+  A number moves to the next one, wrapping past 2^32 - 1 to 1 (0 is
+  skipped); a reader asks only whether it differs from the one it took.
 
 - **Slot count**: `max_in_flight_workers` (default 16), read from region header.
 - **CALL**: server sends worker function name + args (the id and the
@@ -921,7 +1014,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 22 | Sent in READY; the server refuses any other |
+| `protocol_version` | 24 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 92 | The operation's time, visitor, user, seed and order of dispatch that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
@@ -959,11 +1052,13 @@ not from this table.
 An adapter must:
 
 1. **Open SHM regions**: POSIX `shm_open` of the name given (`SHM`,
-   `/tiger-{port}`) + `mmap`.
+   `/tiger-{port}`) + `mmap`; the request region twice, its request
+   areas read-only from a read-only descriptor (SHM Region Layout).
    Read `slot_count` and `frame_max` from the region header.
-2. **Poll request slots**: scan for `server_seq > last_seen`, skip a
-   slot whose `request_crc` is 0, validate CRC, parse CALL, dispatch to
-   handler, write RESULT, bump `sidecar_seq`.
+2. **Poll request slots** under rule H: take each assignment as the
+   steps above say, run the CALL from your own copy, write the RESULT
+   and store `done = g` as the very last step. An assignment you do
+   not run still gets `done`, with no answer.
 3. **Handle three CALL types**:
    - `handle_render` (name = "handle_render") — run `handle` and
      `render`; first run `route` when the CALL carries a route section.

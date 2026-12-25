@@ -5,7 +5,7 @@
 // 2-RT: server sends route_prefetch CALL, sidecar declares
 // SQL, server executes, then sends handle_render CALL.
 //
-// Uses mmap + setImmediate polling. C addon (pollDispatch) handles
+// Uses mmap + setImmediate polling. C addon (pollRequests) handles
 // SHM I/O, CRC, frame header parsing. JS only runs handler logic.
 //
 // Library function — called by bin/tigerweb-sidecar.ts with injected registry.

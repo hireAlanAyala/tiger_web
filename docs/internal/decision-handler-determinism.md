@@ -53,7 +53,7 @@ sidecar's own work, its timing included, runs outside it. A worker is
 never run inside it: workers are async and reach the outside by
 design. JavaScript runs one function to the end before any callback,
 timer or promise continuation runs, and the sidecar calls a phase
-synchronously from the native poll (`pollDispatch` in
+synchronously from the native poll (`pollRequests` in
 `packages/ts/native/shm.c` calls back into JavaScript with
 `napi_call_function`, from a JavaScript turn of `ShmClient.startPolling`).
 So no worker code can run while the flag is set.

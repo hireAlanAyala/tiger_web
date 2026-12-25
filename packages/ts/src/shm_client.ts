@@ -1,8 +1,9 @@
 // Shared memory sidecar client — reads CALL frames from shared memory,
 // writes RESULT frames back. All SHM I/O, CRC, frame parsing, and
-// response writing happens in C (pollDispatch). JS only runs handlers.
+// response writing happens in C (pollRequests, rule H). JS only runs handlers.
 
 import { createRequire } from "node:module";
+import { RequestRegion } from "./protocol_generated.ts";
 
 // Native addon must use require — Node.js doesn't support import for .node files.
 // Platform detection follows TigerBeetle's index.ts pattern:
@@ -35,17 +36,6 @@ export function shmAddon(): any {
   return shmAddonLoaded;
 }
 
-export interface ShmClientOptions {
-  shmName: string;
-  slotCount: number;
-  slotDataSize: number;
-  /** This process, as it tells the server in READY. Never 0. */
-  processId: bigint;
-}
-
-const REGION_HEADER_SIZE = 64;
-const SLOT_HEADER_SIZE = 64;
-
 /** How long without work before a poll loop backs off to a 1 ms timer.
  * Shared by the request loop (here) and the worker host (worker_host.ts). */
 export const idle_after_ms = 10;
@@ -54,8 +44,8 @@ export const idle_after_ms = 10;
  * An answer, checked before the native poll writes it to a slot of
  * `slotDataSize` bytes. The sidecar builds every answer in a buffer of
  * the slot's size, so a longer one is a bug of this SDK: thrown, and
- * the poll stops with it (the native poll would refuse it too, and
- * write nothing).
+ * the poll stops with it (the native poll would refuse it too, write
+ * nothing of it, and finish the slot with nothing).
  */
 export function answerChecked(answer: Uint8Array, slotDataSize: number): Uint8Array {
   if (answer.length > slotDataSize) {
@@ -65,14 +55,18 @@ export function answerChecked(answer: Uint8Array, slotDataSize: number): Uint8Ar
   return answer;
 }
 
+/**
+ * The request region, as this process holds it under rule H, the
+ * hand-off (packages/vectors/shm_layout.json, request_region): the
+ * native addon maps it, request areas read-only from a read-only
+ * descriptor, and polls it (native/shm_handoff.h). JS only runs the
+ * handler; what it is given is a copy, never shared memory.
+ */
 export class ShmClient {
-  private buf: Buffer;
-  private slotCount: number;
+  private readonly handle: { slotCount: number; frameMax: number; size: number };
   /** The bytes a slot holds for a CALL, and for its answer. */
   readonly slotDataSize: number;
-  private slotPairSize: number;
-  private lastSeenSeqs: Uint32Array;
-  private processId: bigint;
+  readonly slotCount: number;
   /** The native poll, loaded when the first client is made. */
   private readonly addon: any = shmAddon();
   // Handler receives pre-parsed fields: (slotIndex, funcIndex, requestId, argsBuffer)
@@ -80,33 +74,20 @@ export class ShmClient {
   // Must return Uint8Array with the RESULT frame payload.
   private onDispatch: ((slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) | null = null;
 
-  constructor(opts: ShmClientOptions) {
-    if (opts.processId === 0n) throw new Error("ShmClient: a process id is never 0");
-    this.processId = opts.processId;
-    this.slotCount = opts.slotCount;
-    this.slotDataSize = opts.slotDataSize;
-    this.slotPairSize = SLOT_HEADER_SIZE + this.slotDataSize * 2;
-
-    const regionSize = REGION_HEADER_SIZE + this.slotCount * this.slotPairSize;
-    const shmPath = opts.shmName.startsWith("/") ? opts.shmName : "/" + opts.shmName;
-    this.buf = shmAddon().mmapShm(shmPath, regionSize);
-    this.lastSeenSeqs = new Uint32Array(this.slotCount);
-
-    console.log(`[shm] mapped ${opts.shmName}: ${regionSize} bytes, ${this.slotCount} slots`);
+  private constructor(shmName: string, processId: bigint) {
+    if (processId === 0n) throw new Error("ShmClient: a process id is never 0");
+    const shmPath = shmName.startsWith("/") ? shmName : "/" + shmName;
+    this.handle = this.addon.openRequests(shmPath, processId, RequestRegion);
+    this.slotCount = this.handle.slotCount;
+    this.slotDataSize = this.handle.frameMax;
+    console.log(`[shm] mapped ${shmName}: ${this.handle.size} bytes, ${this.slotCount} slots`);
   }
 
-  /// Open an SHM region and read slot_count + frame_max from the header.
-  /// No hardcoded constants needed — the server writes these at init.
+  /// Open the request region: the server wrote slot_count and frame_max
+  /// in its header at init, and the native addon reads and checks them
+  /// (slot_count 1 to 32, frame_max a multiple of the block).
   static open(shmName: string, processId: bigint): ShmClient {
-    // First map just the header to read slot_count and frame_max.
-    const shmPath = shmName.startsWith("/") ? shmName : "/" + shmName;
-    const headerBuf: Buffer = shmAddon().mmapShm(shmPath, REGION_HEADER_SIZE);
-    const slotCount = headerBuf.readUInt16LE(0);   // RegionHeader.slot_count @ offset 0.
-    const frameMax = headerBuf.readUInt32LE(4);     // RegionHeader.frame_max @ offset 4.
-    // Boundary assertion: external data (mmap'd header) must be sane.
-    if (slotCount === 0 || slotCount > 32) throw new Error(`invalid slot_count from SHM header: ${slotCount}`);
-    if (frameMax === 0 || frameMax > 32 * 1024 * 1024) throw new Error(`invalid frame_max from SHM header: ${frameMax}`);
-    return new ShmClient({ shmName, slotCount, slotDataSize: frameMax, processId });
+    return new ShmClient(shmName, processId);
   }
 
   setDispatchHandler(handler: (slotIndex: number, funcIndex: number, requestId: bigint, args: Buffer) => Uint8Array) {
@@ -118,16 +99,7 @@ export class ShmClient {
   // Native poll+dispatch+respond — all in C. JS only runs the handler.
   poll(): number {
     if (!this.onDispatch) return 0;
-    return this.addon.pollDispatch(
-      this.buf,
-      this.slotCount,
-      this.slotPairSize,
-      REGION_HEADER_SIZE,
-      this.slotDataSize,
-      this.lastSeenSeqs,
-      this.onDispatch,
-      this.processId,
-    );
+    return this.addon.pollRequests(this.handle, this.onDispatch);
   }
 
   startPolling(): void {

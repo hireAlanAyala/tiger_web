@@ -23,9 +23,6 @@ const protocol = @import("framework/protocol.zig");
 const message = @import("project").message;
 
 const shm_process = @import("framework/shm_process.zig");
-const SlotPair = @import("framework/shm_bus.zig").SharedMemoryBusType(.{}).SlotPair;
-
-const REGION_HEADER_SIZE = 64;
 
 /// This process, as it tells the server in READY.
 var process_id: u64 = 0;
@@ -51,57 +48,19 @@ pub fn main() !void {
     const stdout = std.io.getStdOut().writer();
 
     // --- Map SHM region ---
-    var shm_path_buf: [128]u8 = undefined;
-    const shm_path_len = std.fmt.count("/{s}", .{shm_name});
-    _ = std.fmt.bufPrintZ(&shm_path_buf, "/{s}", .{shm_name}) catch unreachable;
-    const shm_path_z: [:0]const u8 = shm_path_buf[0..shm_path_len :0];
-
-    const shm_fd = std.c.shm_open(shm_path_z, @as(c_int, 2), 0o600); // O_RDWR = 2
-    if (shm_fd < 0) {
-        try stdout.print("error: shm_open({s}) failed\n", .{shm_name});
-        std.process.exit(1);
-    }
-
-    // Read header to get slot_count and frame_max.
-    const header_map = posix.mmap(
-        null,
-        REGION_HEADER_SIZE,
-        posix.PROT.READ | posix.PROT.WRITE,
-        .{ .TYPE = .SHARED },
-        shm_fd,
-        0,
-    ) catch {
-        try stdout.print("error: mmap header failed\n", .{});
-        std.process.exit(1);
-    };
-    const header_bytes: [*]const u8 = @ptrCast(header_map);
-    const slot_count = std.mem.readInt(u16, header_bytes[0..2], .little);
-    const frame_max = std.mem.readInt(u32, header_bytes[4..8], .little);
-    // Boundary assertion: external data (mmap'd header) must be sane.
+    // Request areas read-only, from a read-only descriptor (rule H).
     // The server is built with this binary, from the same constants: its
-    // slots are this binary's `SlotPair`.
-    assert(slot_count > 0 and slot_count <= 32);
-    assert(frame_max == protocol.frame_max);
-    const region_size = REGION_HEADER_SIZE + @as(usize, slot_count) * @sizeOf(SlotPair);
-
-    // Remap full region.
-    _ = posix.munmap(header_map);
-    const region_map = posix.mmap(
-        null,
-        region_size,
-        posix.PROT.READ | posix.PROT.WRITE,
-        .{ .TYPE = .SHARED },
-        shm_fd,
-        0,
-    ) catch {
-        try stdout.print("error: mmap region failed\n", .{});
+    // slots are this binary's `SlotPair`, and its frame_max this one's.
+    const map = shm_process.RequestsMap.open(shm_name, 32) catch |err| {
+        try stdout.print("error: mapping {s}: {s}\n", .{ shm_name, @errorName(err) });
         std.process.exit(1);
     };
-    const slots: [*]SlotPair = @ptrCast(@alignCast(region_map.ptr + REGION_HEADER_SIZE));
+    const slots = map.slots;
+    const slot_count = slots.len;
 
     try stdout.print(
         "[zig-sidecar] mapped {s}: {d} bytes, {d} slots\n",
-        .{ shm_name, region_size, slot_count },
+        .{ shm_name, map.memory.len, slot_count },
     );
 
     // --- Connect Unix socket + send READY ---
@@ -109,7 +68,10 @@ pub fn main() !void {
     try stdout.print("[zig-sidecar] READY sent to {s}\n", .{socket_path});
 
     // --- Poll loop ---
-    var last_seqs: [32]u32 = .{0} ** 32;
+    var holders: [32]shm_process.Holder = @splat(.{});
+    // The process's own copy of a CALL: handler code never reads shared
+    // memory.
+    const call_buf = try std.heap.page_allocator.alloc(u8, protocol.frame_max);
     var calls_processed: u64 = 0;
 
     try stdout.print("[zig-sidecar] polling...\n", .{});
@@ -121,10 +83,10 @@ pub fn main() !void {
         polls +%= 1;
         if (polls % server_gone_check_interval == 0 and server_gone(sock_fd)) return;
 
-        for (slots[0..slot_count], last_seqs[0..slot_count]) |*slot, *seen| {
-            const call = switch (shm_process.call_take(slot, seen, process_id)) {
+        for (slots, holders[0..slot_count]) |*slot, *holder| {
+            const call = switch (shm_process.call_take(slot, holder, process_id, call_buf)) {
                 .call => |call| call,
-                .none, .other, .empty, .unreadable => continue,
+                .none, .other, .finished => continue,
             };
 
             // Build RESULT.
@@ -138,8 +100,11 @@ pub fn main() !void {
                 call.request_id,
                 .success,
                 result.data[0..result.len],
-            ) orelse continue;
-            shm_process.call_answer(slot, @intCast(response_len));
+            ) orelse {
+                shm_process.call_finish_nothing(slot, call.assignment, process_id);
+                continue;
+            };
+            shm_process.call_answer(slot, call.assignment, process_id, @intCast(response_len));
 
             calls_processed += 1;
         }

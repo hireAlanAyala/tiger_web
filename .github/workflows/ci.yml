@@ -85,6 +85,10 @@ jobs:
       # The adapter tests run on the tsx this lockfile pins; they never
       # fetch one (build_adapter_tests in build.zig).
       - run: npm ci
+      # unit-test runs rule H's hand-off under ThreadSanitizer
+      # (src/handoff_tsan_test.zig); harmless where not needed (see
+      # test-arm64).
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - run: ./zig/zig build ci -- test
 
   # The same suite on 64-bit ARM Linux. Shared memory between the
@@ -104,20 +108,24 @@ jobs:
       - uses: actions/setup-node@v5
         with: { node-version: '22' }
       - run: npm ci
+      # ThreadSanitizer (unit-test's src/handoff_tsan_test.zig, and the
+      # checks below) cannot map its shadow memory with more than 28
+      # bits of mmap randomness, which arm64 runners may have.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - run: ./zig/zig build ci -- test
       # Rule H on aarch64 (src/scripts/handoff_checks.sh): the hand-off
-      # as threads, natively and under ThreadSanitizer. ThreadSanitizer
-      # cannot map its shadow memory with more than 28 bits of mmap
-      # randomness, which arm64 runners may have.
-      - run: sudo sysctl -w vm.mmap_rnd_bits=28
-      - run: bash src/scripts/handoff_checks.sh ruleh
+      # as threads, natively and under ThreadSanitizer, the native poll's
+      # own, its read-only map, and every sequentially consistent load
+      # and store of its words compiled to ldar and stlr, counted exactly.
+      - run: bash src/scripts/handoff_checks.sh ruleh native disasm
 
   # Rule H, the shared-memory hand-off: what is not a Zig test
   # (src/scripts/handoff_checks.sh). The two models' output compared
   # with the committed one, the rule's rows safe and every control
-  # failing; ruleh.c natively and under ThreadSanitizer, with its
-  # controls required to be reported as races; and the three litmus
-  # tests under herd7's RC11 model, with their controls. herd7 is built
+  # failing; ruleh.c and the native poll's hand-off natively and under
+  # ThreadSanitizer, with their controls required to fail each in its
+  # own way; the read-only map's fault; and the three litmus tests under
+  # herd7's RC11 model, with their controls. herd7 is built
   # from its source at a pinned commit: it has no Ubuntu package, and
   # opam's repository is not needed for it (Ubuntu ships its OCaml,
   # dune, menhir and zarith).
@@ -140,7 +148,7 @@ jobs:
           echo "HERD7_LIBDIR=$RUNNER_TEMP/herdtools7/herd/libdir" >> "$GITHUB_ENV"
       # Harmless where not needed (see test-arm64).
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
-      - run: bash src/scripts/handoff_checks.sh models ruleh litmus
+      - run: bash src/scripts/handoff_checks.sh models ruleh native litmus
 
   clients:
     needs: changes

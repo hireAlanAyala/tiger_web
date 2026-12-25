@@ -57,12 +57,6 @@ export const ItemKind = {
   remove: 8,
 } as const;
 
-export const SlotState = {
-  free: 0,
-  call_written: 1,
-  result_written: 2,
-} as const;
-
 // === Protocol Constants ===
 export const frame_max = 262144;
 export const columns_max = 32;
@@ -70,7 +64,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 23;
+export const protocol_version = 24;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const submitted_dispatches_max = 1;
@@ -98,7 +92,7 @@ export const RegionHeader = {
   frame_max: { offset: 4, size: 4 },
 } as const;
 
-// === SHM Slot Header (64 bytes) ===
+// === SHM Slot Header, the worker region (64 bytes) ===
 export const SlotHeader = {
   size: 64,
   server_seq: { offset: 0, size: 4 },
@@ -107,8 +101,27 @@ export const SlotHeader = {
   response_len: { offset: 12, size: 4 },
   request_crc: { offset: 16, size: 4 },
   response_crc: { offset: 20, size: 4 },
-  slot_state: { offset: 24, size: 1 },
   owner: { offset: 32, size: 8 },
+} as const;
+
+// === SHM Request Region (rule H: 65536-byte blocks) ===
+export const RequestRegion = {
+  blockSize: 65536,
+  regionHeaderSize: 65536,
+  slotHeaderSize: 65536,
+  requestAreaOffset: 65536,
+  assignment: 0,
+  owner: 8,
+  cancel: 16,
+  reply: 24,
+  done: 32,
+  turn: 40,
+  requestLen: 48,
+  requestCrc: 52,
+  responseLen: 56,
+  responseCrc: 60,
+  assignmentFirst: 128n,
+  assignmentStep: 128n,
 } as const;
 
 // === Frame Builders ===
