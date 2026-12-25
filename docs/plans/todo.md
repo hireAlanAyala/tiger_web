@@ -635,6 +635,43 @@ signals it").
 
 ---
 
+## Two places built ahead of need (2026-12-24)
+
+Noted with the owner the day escaping was caught running ahead of what
+was wanted ("Document the two more awkwardness"). Both work and are
+tested; neither is to be torn out. They are written down so that the
+next change to either starts from "what should this feel like?" and a
+real page, not from more rules.
+
+**The build's selector check.** `src/client_selector.zig` (about 400
+lines) and `packages/vectors/selector_vectors.json` refuse, at build
+time, a literal selector in `page.html(markup, { append: selector })`
+or `page.remove(selector)` that no browser reads. The browser refuses
+the same selector at run time, at the piece's turn, with a clear
+message, and the build check is conservative besides (it passes
+`:is(a]`, which only Firefox refuses). Candidate for removal in the
+later cleanup of the `page` calls: keep the run-time refusal, drop the
+build's copy of the browser's grammar.
+
+**Live pages.** The rules are detailed and built (places per visitor,
+fair turns, the gap between renders, backoff, what an action may draw
+on a live page), and the first real page moved onto the framework's
+own client (`get_order.ts`, `retry_payment.ts`) still came out
+awkward:
+
+- An action's markup is ignored on a live page, because the stream
+  draws the whole body. So the answer had to be a signal, and each
+  status message is written twice: once as markup, once as a signal
+  (the `answer(ctx, page, message, markup)` helper).
+- A second decline looks like nothing happened: the re-render is the
+  same as the last, and an unchanged page is not sent.
+- The engine's own line, "This page is not receiving live updates.",
+  is fixed text the page cannot word or place.
+
+The owner has parked live ("ignore live for now"; live may be switched
+off). When it is picked up, settle these three on a real page before
+adding any rule.
+
 ## Escaping in a render: after the alpha (owner, 2026-12-24)
 
 Owner: "the escaping just seems too confusing. I want it to feel like
