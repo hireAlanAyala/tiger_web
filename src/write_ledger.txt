@@ -1,0 +1,63 @@
+# Every write of a fixed size over 4096 bytes in the example's server,
+# built for production: bytes, kind, how many times, function, reason.
+# Written by `./zig/zig build ledger -Dledger-update`; the reasons are
+# written by hand, and begin with when the write runs: startup, command,
+# failure, crash, worker or request. src/write_ledger.zig says more.
+
+13631904 memset x2 framework.server.ServerType.wire_sidecar  # startup: the messages of the control socket, allocated once
+10596352 memset x1 framework.server.ServerType.init  # startup: the connections, allocated once
+8389694 memset x1 framework.server.ServerType.wire_sidecar  # startup: the workers' shared memory, zeroed once
+2424832 memset x1 framework.server.ServerType.wire_sidecar  # startup: the requests' shared memory, zeroed once
+2097152 memset x5 replay_command.run_all  # command: `replay --all`, its processes' frames
+1607488 memset x1 framework.server.ServerType.init  # startup: the slots' large memory, allocated once
+1048576 memset x1 framework.server.ServerType.init  # startup: the large response buffers, allocated once
+1048576 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copies of the answers, allocated once
+904944 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
+904944 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
+524288 memset x2 main.failures_reference_run  # command: `failures`, a record's frames
+524288 memset x1 replay_command.records_read  # command: `replay`, a record's frames
+269328 memset x1 main.server_run  # startup: the index the log is read into
+269328 memcpy x1 framework.server.ServerType.init  # startup: the index of dispatches read from the log, given to the server
+262144 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copy of a worker's answer, allocated once
+262144 memset x1 main.failures_reference_run  # command: `failures --export` of a CALL as text
+262144 memset x1 main.replay_run  # command: `replay` of a CALL as text
+262144 memset x1 replay_command.HandlersProcess.start  # command: `replay`, the frame the handlers answer into
+244170 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
+244170 memset x1 framework.server.ServerType.init  # startup: the rows of the CALL being built, allocated once
+82784 memset x8 framework.server.ServerType.init  # startup: a connection, for each
+81921 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
+76304 memcpy x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
+67552 memcpy x1 framework.server.ServerType.init  # startup: the crons' schedule
+65552 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
+44622 memset x1 framework.failure_page.engine_event_write  # failure: the engine's notice, for a call refused, failed or of an old page
+44183 memset x1 framework.server.ServerType.failure_respond  # failure: the record on a failure page, with --failures-on-page only
+16512 memset x1 replay_command.run_all  # command: `replay --all`, its processes
+16481 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
+13699 memset x1 framework.server.ServerType.init  # startup: the live streams' places, all free
+10720 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
+8728 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
+8616 memset x1 framework.server_workers.ServerWorkersType.submitted_start  # worker: the body its failure operation is given, once for a run that ended
+8432 memset x1 framework.pending_dispatch.PendingDispatch.init  # request: once for each worker its handle dispatches; and at startup, for each in the log
+8416 memcpy x1 framework.pending_dispatch.PendingDispatch.init  # request: once for each worker its handle dispatches; and at startup, for each in the log
+8416 memcpy x1 framework.pending_dispatch.PendingIndexType.resolve  # worker: the last of the index moved into the place of the dispatch that is over
+8416 memcpy x1 framework.server.ServerType.commit_dispatch  # request: once for each worker its handle dispatches, into the index
+8416 memcpy x1 framework.wal.WalType.recover_entry_dispatches  # startup: a dispatch read from the log, into the index
+8416 memcpy x1 framework.wal.WalType.recover_resolve  # startup: a dispatch the log says is over, out of the index
+8296 memcpy x1 main.server_run  # startup: the storage, returned by `open`
+8288 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
+8272 memset x1 main.server_run  # startup: the storage, before it is opened
+8224 memcpy x2 state_machine.StateMachineType.init  # startup: the revoked sessions the server keeps
+8192 memset x1 framework.supervisor.SupervisorType.exit_log  # failure: why a sidecar process did not start, read from the file it left; for each that ended before it paired
+8192 memset x2 sort.block.block  # command: `failures` and `replay` sort the records they found
+8192 memset x2 state_machine.StateMachineType.init  # startup: the revoked sessions, read from the database and kept
+7480 memcpy x1 main.server_run  # startup: the storage, returned by `open`
+7456 memset x1 main.server_run  # startup: the storage, before it is opened
+5616 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
+5396 memset x1 framework.server.ServerType.request_take  # failure: a cross-site write refused, with --failures-on-page only
+4368 memset x1 trace.init  # startup: the tracer
+4192 memset x1 framework.server.ServerType.poll_shm  # worker: its place let go, once for a run that ended
+4192 memset x1 framework.worker_dispatch.WorkerDispatchType.free  # worker: its place let go, once for a run that ended
+4134 memset x1 framework.server_workers.ServerWorkersType.run_ended_append  # worker: how it ended, for the log, once for a run that ended
+4112 memset x6 framework.failure_record.file_header_read  # command: `failures` and `replay`, the header of the record they read
+4111 memset x43 debug.panicExtra  # crash: the words of a panic
+4097 memset x1 framework.pending_dispatch.PendingDispatch.init  # request: once for each worker its handle dispatches; and at startup, for each in the log

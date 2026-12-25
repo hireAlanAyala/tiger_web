@@ -164,13 +164,27 @@ python3 site/build.py        # the whole of site/out (kissly.dev) from its sourc
 # scan + freshness of generated/, of the build errors' page and of the reference pages),
 # example (the TypeScript example's production build and the freshness of
 # its tigerweb/, as CI's clients job; needs `npm ci` in examples/ecommerce-ts
-# and says so), unit-test, bench, test, test-sidecar, fuzz -- smoke,
+# and says so), unit-test, bench, ledger, test, test-sidecar, fuzz -- smoke,
 # test-adapter, test-integration, test-project, test-client. What CI runs
 # beyond them (npm ci, the native addon, the seeded fuzz run): the top of
 # gates.sh.
 bash src/scripts/gates.sh
 bash src/scripts/gates.sh --keep-going
 bash src/scripts/gates.sh --docs
+#
+# ledger — every write of a fixed size over 4096 bytes in the example's
+# production server, against src/write_ledger.txt, where each has a
+# reason. -Dledger-update writes the list again and keeps the reasons of
+# the lines that did not change (docs/internal/decision-bounded-work.md)
+./zig/zig build ledger
+./zig/zig build ledger -Dledger-update
+#
+# compare — the throughput of the working tree against the last commit
+# measured (docs/internal/throughput-log.md), on a quiet machine: under
+# 0.93 fails, and no verdict when the base differs from itself by over
+# 3%. Before pushing a change to a request's path
+./zig/zig build scripts -- compare
+./zig/zig build scripts -- compare --base=main
 #
 # bench — measure how fast the internals are (per-operation ns/µs, budget assertions)
 ./zig/zig build bench           # all tiers: primitive (5 files) + pipeline (state_machine)
@@ -652,6 +666,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/sim_sidecar_cron.zig` | Sidecar sim tests: crons — when a run starts and what it is given, what it commits, the mutation turn and slots, the order after submitted operations, failures and backoff, refusals for room |
 | `src/sim_sidecar_sessions.zig` | Sidecar sim tests: sessions — the visitor and user each CALL names, new visitors and forged cookies, sign-in and sign-out set after the commit and not on failure, refusals (user zero, a submitted operation's or cron's), the identity kept across a wait for the mutation turn |
 | `src/sim_sidecar_native.zig` | Sidecar sim tests: the one operation with a Zig handle — its worker dispatches and writes, held to a sidecar's rules |
+| `src/memory_snapshot_test.zig` | What a slot, a connection and the example's production server hold in memory, in bytes, each with the limits it follows from, and the total at 4, 8 and 32 slots. A test binary of its own under `test-sidecar`; `SNAP_UPDATE=1 ./zig/zig build test-sidecar` writes it again; `docs/internal/decision-bounded-work.md` |
 | `src/sim_sidecar_sql_values.zig` | Sidecar sim tests: SQL a sidecar sends that cannot be run as given, values over the row format's limits |
 | `src/sim_sidecar_random.zig` | Sidecar sim tests: the handlers' randomness — every CALL of an operation (one trip, two, a reroute) carries one seed and two operations two; the seed is the HMAC of the failure page's reference under the key; a native handle and render draw from it; a completion and a cron's run have their own; a request that waits for the mutation turn before its slot takes a new seed, one that waits in its slot keeps it |
 | `src/sim_sidecar_failures.zig` | Sidecar sim tests: the failure record — the reference on the page, in the log lines and in the record; a record per failed request with its cause, stage and outcome, and its frames with inputs kept; a success, and a failure answered before a slot is taken, leave none; a worker's run that threw, returned too much, asked too many queries, passed its deadline or lost its process (one record per run), and an operation a worker's run submitted that does not commit |
@@ -738,6 +753,8 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/source_archive.zig` | Build-time tool: packs the files the server imports into the archive the CLI carries. No list to maintain |
 | `src/reference.zig` | `zig build reference`: writes `docs/guide/reference-cli.md` (every command and flag, from the argument structs and the help as printed) and `docs/guide/reference-limits.md` (`framework/limits.zig`). When compiled it checks every flag is named in its program's help and the help names no flag that is not parsed. `ci -- scan` fails when a page is stale; `site/build.py` includes both in the website |
 | `src/docs_check.zig` | `zig build docs-check`, run by `tidy`: every `--flag`, `error[name]` and number with a unit in `docs/guide` and `site/docs` exists in the code (flags, `build_diagnostic.Kind`, the limits' table), or an error names the file and line. What is not the framework's (another program's flag, a measurement) is listed there with what it is, and a list entry no page meets is an error too |
+| `src/copyhound.zig` | TigerBeetle's reader of LLVM IR: large copies, and the size of functions. Ours: `writes`, the fills (`memset`) and moves too. `zig build -Demit-llvm-ir` installs a server's IR |
+| `src/write_ledger.zig` | The write ledger's gate (`zig build ledger`): what `copyhound writes` found in the example's production server against `src/write_ledger.txt`, each line with a reason that begins with when it runs (`startup`, `command`, `failure`, `crash`, `worker`, `request`); `docs/internal/decision-bounded-work.md` |
 | `src/scripts.zig` | Automation scripts dispatcher root — invoked via `zig build scripts` |
 | `src/tidy.zig` | Sole mechanical-discipline checker — banned patterns, line length, dead code, defer newlines, benchmark discipline. Wired to `zig build tidy`, run from `ci -- smoke` |
 
@@ -749,6 +766,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 | `src/scripts/devhub.zig` | Per-commit metrics + coverage uploader to `tiger-web-devhubdb` Pages site; iterates over `src/fuzzers.zig` for kcov coverage |
 | `src/scripts/ci.zig` | CI driver — orchestrates `zig build ci -- {smoke,test,fuzz,clients}` modes |
 | `src/scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
+| `src/scripts/compare.zig` | `zig build scripts -- compare`: the example's server at the last commit measured and in the working tree, run in turn through the real sidecar on pinned cores, medians of five; the verdict and the line in `docs/internal/throughput-log.md` |
 | `src/scripts/perf.zig` | `perf record` driver for hot-path profiling |
 
 ### Source-level discipline files (`src/`) — TB-style mechanical lints

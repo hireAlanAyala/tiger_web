@@ -75,6 +75,8 @@ comptime {
     _ = @import("client_engine_check.zig");
     _ = @import("client_assets_css.zig");
     _ = @import("client_assets_test.zig");
+    _ = @import("copyhound.zig");
+    _ = @import("write_ledger.zig");
     _ = @import("css_tokenizer.zig");
     _ = @import("build_diagnostic.zig");
     _ = @import("annotation_migrations.zig");
@@ -164,6 +166,7 @@ comptime {
     _ = @import("scripts.zig");
     _ = @import("scripts/cfo.zig");
     _ = @import("scripts/changelog.zig");
+    _ = @import("scripts/compare.zig");
 
     // What the CLI builds a user's server with.
     _ = @import("source_archive.zig");
@@ -243,6 +246,9 @@ const excluded_files = [_][]const u8{
     "src/message_bus_fuzz.zig",
     "src/row_format_fuzz.zig",
     "src/worker_dispatch_fuzz.zig",
+    // A binary of its own (`build_memory_snapshot` in build.zig), run by
+    // `test-sidecar`: its numbers are of the example's production server.
+    "src/memory_snapshot_test.zig",
     // Simulation entry (sim.zig imports its own deps).
     "src/sim.zig",
     "src/sim_sidecar.zig",

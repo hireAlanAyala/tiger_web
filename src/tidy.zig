@@ -557,7 +557,9 @@ fn tidy_process_exit(file: SourceFile, errors: *Errors) void {
         "src/fuzz_tests.zig",
         "src/source_archive.zig",
         "src/docs_check.zig",
+        "src/write_ledger.zig",
         "src/scripts/cfo.zig",
+        "src/scripts/compare.zig",
         "src/scripts/perf.zig",
         // cp of TigerBeetle's: `fatal` while a program reads its
         // arguments, a child after `fork`, and a re-exec that failed.
@@ -1886,6 +1888,7 @@ const DeadFilesDetector = struct {
             "main.zig",
             "sim.zig",
             "sim_sidecar.zig",
+            "memory_snapshot_test.zig",
             // The root of the sidecar simulation's project module.
             "sim_sidecar_project.zig",
             // The root of the module that holds the browser engine's

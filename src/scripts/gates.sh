@@ -25,6 +25,9 @@
 #                         freshness of examples/ecommerce-zig/generated/
 #   build unit-test, build bench, build test, build test-sidecar,
 #   build fuzz -- smoke, build test-adapter: the rest of CI's test job
+#   build ledger          after bench, and not in CI: the large writes of
+#                         a fixed size in the production server, against
+#                         src/write_ledger.txt (src/write_ledger.zig)
 #   build test-integration
 #   example               CI's clients job's example script
 #                         (src/scripts/ci.zig): the CLI built, the
@@ -103,6 +106,7 @@ else
         "example"
         "build unit-test"
         "build bench"
+        "build ledger"
         "build test"
         "build test-sidecar"
         "build fuzz -- smoke"
@@ -339,3 +343,21 @@ if [ $failed -ne 0 ]; then
 fi
 echo "$mode $tree_after" >"$state/passed"
 echo "passed ($mode): tree $tree_after recorded"
+
+# How long since the throughput was measured (src/scripts/compare.zig).
+# Said, not refused: the comparison needs a quiet machine, which no gate
+# can ask for. 50 commits are three to four days of this repository.
+compare_age_max=50
+compare_head=$(tail -n 1 docs/internal/throughput-log.md | cut -d'|' -f4 | tr -d ' ')
+compare_when=
+if ! [[ $compare_head =~ ^[0-9a-f]{12}$ ]]; then
+    compare_when="never"
+elif ! git merge-base --is-ancestor "$compare_head" HEAD 2>/dev/null; then
+    compare_when="at $compare_head, which is not in this history"
+else
+    compare_age=$(git rev-list --count "$compare_head..HEAD")
+    [ "$compare_age" -le $compare_age_max ] || compare_when="$compare_age commits ago"
+fi
+if [ -n "$compare_when" ]; then
+    echo "throughput last measured: $compare_when; ./zig/zig build scripts -- compare"
+fi

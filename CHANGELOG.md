@@ -154,6 +154,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Internals
 
+- [#96](https://github.com/hireAlanAyala/tiger_web/pull/96)
+
+  Three guards on what a request costs. Before, a request wrote about 400 KB whatever it used,
+  for three weeks, at half the server's throughput, and no test said so.
+
+  - `zig build ledger`, a gate: every write of a fixed size over 4096 bytes in the example's
+    production server, read from the compiler's output by TigerBeetle's `copyhound.zig`, against
+    `src/write_ledger.txt`, where each has a reason.
+  - A snapshot, under `test-sidecar`, of the bytes a slot, a connection and the server hold.
+  - `zig build scripts -- compare`: the throughput against the last commit measured. It fails
+    under 0.93, and gives no verdict on a busy machine.
+
 - [5c600e4](https://github.com/hireAlanAyala/tiger_web/commit/5c600e4)
 
   Remove unused `is_sse` flag from the framework's `FwCtx` handler context.
