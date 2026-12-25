@@ -129,9 +129,10 @@ pub const Diagnostic = struct {
     annotation: ?Span,
     name: Name,
     related: ?Related,
-    /// Lines of code the build wrote for this project, shown after the
-    /// help: what to add, as it is to be added. Only what the build has
-    /// run and found right (`annotation_migrations.migration_written`).
+    /// Lines the build wrote for this project, shown after the help: code
+    /// to add, as it is to be added, only when the build has run it and
+    /// found it right (`annotation_migrations.migration_written`); or the
+    /// names its tables have (`annotation_queries.listed`).
     help_code: ?[]const u8 = null,
 };
 
@@ -715,6 +716,11 @@ pub const Kind = enum(u16) {
     sql_not_literal,
     sql_too_long,
     write_replace,
+    // SQL against the project's tables (`annotation_queries.zig`).
+    sql_column_unknown,
+    sql_table_unknown,
+    sql_not_prepared,
+    sql_values_count,
     // A page's client pieces: where a literal is and what it holds.
     client_tagged_template,
     client_literal_starts_in_tag,
@@ -876,7 +882,7 @@ const texts: [kinds_count]Text = texts: {
         texts_worker,       texts_cron,          texts_status,         texts_names,
         texts_sdk,          texts_worker_reads,  texts_phase_code,     texts_sql,
         client.texts_place, client.texts_pieces, client.texts_scripts, client.texts_code,
-        assets.texts,       schema.texts,
+        assets.texts,       schema.texts,        texts_queries,
     };
     var found: [kinds_count]?Text = .{null} ** kinds_count;
     for (groups) |group| {
@@ -1961,6 +1967,44 @@ const texts_sql = .{
         "write an upsert, which changes the one row it names, and say its row: " ++
             "`db.execute(\"INSERT INTO stock (id, n) VALUES (?1, ?2) ON CONFLICT (id) " ++
             "DO UPDATE SET n = excluded.n\", ctx.id, n).expectRows(1);`",
+    ),
+};
+
+const queries_why = "the server runs this SQL on the tables `schema.sql` makes, where SQLite " ++
+    "refuses it: whatever runs it would fail, each time";
+const queries_removed = "the newest migration took it away";
+
+const texts_queries = .{
+    .sql_column_unknown = Text{
+        .title = "SQL names a column that is not there",
+        .label = "{name}",
+        .why = queries_why,
+        .help = "name a column the table has. A new column is made in `schema.sql` and in a " ++
+            "migration: `docs/guide/where-a-rule-goes.md`, \"Changing the tables\"",
+        .related = queries_removed,
+    },
+    .sql_table_unknown = Text{
+        .title = "SQL names a table that is not there",
+        .label = "{name}",
+        .why = queries_why,
+        .help = "name a table the project has. A new table is made in `schema.sql` and in " ++
+            "a migration: `docs/guide/where-a-rule-goes.md`, \"Changing the tables\"",
+        .related = queries_removed,
+    },
+    .sql_not_prepared = error_text(
+        "SQL that SQLite cannot run on the project's tables",
+        "SQLite's words: {name}",
+        queries_why,
+        "correct the statement; or, when SQLite's words are about a view or a trigger the " ++
+            "statement uses, correct that in `schema.sql` and in a migration",
+    ),
+    .sql_values_count = error_text(
+        "a call gives its SQL more or fewer values than the SQL has parameters",
+        "{name}",
+        "the server binds one value to each parameter, `?1` to the first value after the SQL, " ++
+            "and refuses a statement that is given another number",
+        "a statement has as many parameters as the highest number in it: `?3` alone makes " ++
+            "three. Give a value for each, and none more",
     ),
 };
 

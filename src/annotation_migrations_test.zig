@@ -44,13 +44,15 @@ fn build(arena: std.mem.Allocator, project: std.fs.Dir) !Built {
         project,
         "",
     );
-    if (built.diagnostics.errors_total == 0) try annotation_migrations.check(
+    if (built.diagnostics.errors_total > 0) return built;
+    const tables = try annotation_migrations.check(
         arena,
         &built.diagnostics,
         &built.files,
         built.input,
         "",
     );
+    if (tables) |made| made.made.close();
     return built;
 }
 

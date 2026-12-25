@@ -222,16 +222,29 @@ const Checker = struct {
     }
 };
 
+/// The tables `schema.sql` makes, for what is checked against them
+/// (`annotation_queries.zig`). The caller closes the database.
+pub const Tables = struct {
+    made: Database,
+    input: Input,
+    /// The newest migration's place among the scan's files; null in a
+    /// project that has none.
+    migration_newest: ?u16,
+};
+
 /// Hold the project's tables to everything the module comment says.
-/// Every file joins `files`, so that a diagnostic can show it. Nothing is
-/// returned: what is wrong is in `diagnostics`.
+/// Every file joins `files`, so that a diagnostic can show it. What is
+/// wrong is in `diagnostics`. Returned are the tables `schema.sql` makes,
+/// also when the migrations do not make the same; a project with neither
+/// has none, as its server refuses a database that has any. Null when
+/// `schema.sql` does not make tables a statement can be held to.
 pub fn check(
     arena: std.mem.Allocator,
     diagnostics: *diagnostic.List,
     files: *std.ArrayList(diagnostic.File),
     input: Input,
     prefix: []const u8,
-) !void {
+) !?Tables {
     const errors_before = diagnostics.errors_total;
     var reader: Reader = .{
         .arena = arena,
@@ -239,10 +252,18 @@ pub fn check(
         .files = files,
         .prefix = prefix,
     };
-    if (input.schema == null and input.migrations == null) return;
-    if (input.schema == null) return reader.refuse(.schema_missing, schema_name, "");
+    if (input.schema == null and input.migrations == null) {
+        return .{ .made = try Database.open(.early), .input = input, .migration_newest = null };
+    }
+    if (input.schema == null) {
+        try reader.refuse(.schema_missing, schema_name, "");
+        return null;
+    }
     const sources = input.migrations orelse &.{};
-    if (sources.len == 0) return reader.refuse(.migrations_missing, migrations_dir, "");
+    if (sources.len == 0) {
+        try reader.refuse(.migrations_missing, migrations_dir, "");
+        return null;
+    }
 
     const schema = input.schema.?;
     try files.append(.{ .path = try reader.path_of(schema_name), .content = schema });
@@ -268,8 +289,12 @@ pub fn check(
     };
     try numbers_check(&reader, sources);
     try sizes_check(&reader, schema, sources);
-    if (diagnostics.errors_total > errors_before) return;
-    try databases_check(&checker);
+    if (diagnostics.errors_total > errors_before) return null;
+    return .{
+        .made = try databases_check(&checker) orelse return null,
+        .input = input,
+        .migration_newest = sources_file[sources_file.len - 1],
+    };
 }
 
 /// 1 to n, none missing and none twice.
@@ -308,17 +333,30 @@ fn sizes_check(reader: *Reader, schema: []const u8, sources: []const Source) !vo
     }
 }
 
-fn databases_check(checker: *Checker) !void {
+/// The database `schema.sql` made, or null when it could not be run, or
+/// a foreign key of it is wrong (every write to its table would be
+/// refused for the one mistake).
+fn databases_check(checker: *Checker) !?Database {
     const made = try Database.open(.early);
-    defer made.close();
+    errdefer made.close();
 
+    const errors_before = checker.diagnostics.errors_total;
     const failure_schema = made.script_run(checker.schema);
     if (failure_schema) |*reason| {
         failure_say(checker, checker.schema_file, reason);
     } else {
         try references_check(checker, made);
     }
+    const whole = checker.diagnostics.errors_total == errors_before;
+    try migrations_check(checker, made, failure_schema == null);
+    if (whole) return made;
+    made.close();
+    return null;
+}
 
+/// The migrations, one after the other, and what they made against
+/// `made`, unless `schema.sql` was not run to its end.
+fn migrations_check(checker: *Checker, made: Database, made_whole: bool) !void {
     const migrated = try Database.open(.late);
     defer migrated.close();
 
@@ -327,7 +365,7 @@ fn databases_check(checker: *Checker) !void {
         // The next ones were written for the tables this one makes.
         return failure_say(checker, file, &reason);
     }
-    if (failure_schema != null) return;
+    if (!made_whole) return;
 
     const compared = try objects_compare(checker, made, migrated);
     // Rows of tables that differ are not worth a word.
@@ -368,7 +406,7 @@ fn failure_say(checker: *Checker, file: u16, reason: *const migrations.Refusal.R
 // =====================================================================
 
 /// Which of the two clocks a database is given.
-const Clock = enum { early, late };
+pub const Clock = enum { early, late };
 
 /// Milliseconds since the Julian epoch, as SQLite asks for them:
 /// 2001-02-03 04:05:06 and 2002-03-04 05:06:07, which share no field.
@@ -410,10 +448,10 @@ fn ClockType(comptime clock: Clock) type {
     };
 }
 
-const Database = struct {
+pub const Database = struct {
     db: *c.sqlite3,
 
-    fn open(clock: Clock) !Database {
+    pub fn open(clock: Clock) !Database {
         const name: [*:0]const u8 = switch (clock) {
             inline else => |which| blk: {
                 ClockType(which).register();
@@ -430,19 +468,19 @@ const Database = struct {
         return .{ .db = db.? };
     }
 
-    fn close(database: Database) void {
+    pub fn close(database: Database) void {
         const code = c.sqlite3_close(database.db);
         assert(code == c.SQLITE_OK);
     }
 
-    fn exec(database: Database, sql: [*:0]const u8) void {
+    pub fn exec(database: Database, sql: [*:0]const u8) void {
         const code = c.sqlite3_exec(database.db, sql, null, null, null);
         assert(code == c.SQLITE_OK);
     }
 
     /// The script in a transaction of its own, as at a start. Null when
     /// it was committed.
-    fn script_run(database: Database, sql: []const u8) ?migrations.Refusal.Reason {
+    pub fn script_run(database: Database, sql: []const u8) ?migrations.Refusal.Reason {
         database.exec("BEGIN;");
         const reason = migrations.script_apply(database.db, sql, .build) orelse {
             database.exec("COMMIT;");
@@ -455,7 +493,7 @@ const Database = struct {
 };
 
 /// The rows of a query, each a list of texts kept in the arena.
-fn query(
+pub fn query(
     arena: std.mem.Allocator,
     database: Database,
     sql: []const u8,
@@ -495,11 +533,34 @@ fn query(
     }
 }
 
+/// The last migration that changed the object of this name, by the SQL
+/// SQLite keeps for it: its place among `sources`. Null when none makes
+/// it, and when one of them does not run.
+pub fn last_changed(
+    arena: std.mem.Allocator,
+    sources: []const Source,
+    name: []const u8,
+) !?usize {
+    const database = try Database.open(.early);
+    defer database.close();
+
+    var changed: ?usize = null;
+    var before: []const []const []const u8 = &.{};
+    for (sources, 0..) |source, index| {
+        if (database.script_run(source.bytes) != null) return null;
+        const now = try query(arena, database, "SELECT sql FROM sqlite_master " ++
+            "WHERE name = ?1 COLLATE NOCASE;", &.{name});
+        if (!rows_same(before, now)) changed = index;
+        before = now;
+    }
+    return changed;
+}
+
 // =====================================================================
 // SQL, by its tokens
 // =====================================================================
 
-const Token = struct {
+pub const Token = struct {
     kind: enum {
         /// A keyword, a name or a number, not in quotes.
         word,
@@ -511,21 +572,22 @@ const Token = struct {
     },
     span: Span,
 
-    fn slice(token: Token, sql: []const u8) []const u8 {
+    pub fn slice(token: Token, sql: []const u8) []const u8 {
         return token.span.text(sql);
     }
 
     /// The name it is, without its quotes; empty when it is none.
-    fn named(token: Token, sql: []const u8) []const u8 {
+    pub fn named(token: Token, sql: []const u8) []const u8 {
         const bytes = token.slice(sql);
         return switch (token.kind) {
             .word => bytes,
-            .name => bytes[1 .. bytes.len - 1],
+            // A quote alone, at the end: nothing closes it.
+            .name => if (bytes.len < 2) "" else bytes[1 .. bytes.len - 1],
             .text, .symbol => "",
         };
     }
 
-    fn is(token: Token, sql: []const u8, word: []const u8) bool {
+    pub fn is(token: Token, sql: []const u8, word: []const u8) bool {
         return std.ascii.eqlIgnoreCase(token.named(sql), word);
     }
 
@@ -551,9 +613,9 @@ fn word_has_meaning(word: []const u8) bool {
     return c.sqlite3_keyword_check(word.ptr, @intCast(word.len)) != 0;
 }
 
-/// The tokens of SQL that SQLite has parsed, so that every quote is
-/// closed. White space and comments are none.
-fn tokens_of(arena: std.mem.Allocator, sql: []const u8) ![]const Token {
+/// The tokens of SQL. White space and comments are none; a quote that
+/// nothing closes runs to the end.
+pub fn tokens_of(arena: std.mem.Allocator, sql: []const u8) ![]const Token {
     var tokens = std.ArrayList(Token).init(arena);
     var position: usize = 0;
     while (true) {
@@ -903,7 +965,7 @@ fn rows_read(
     return rows;
 }
 
-fn identifier(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+pub fn identifier(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
     const doubled = try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"");
     return std.fmt.allocPrint(arena, "\"{s}\"", .{doubled});
 }
