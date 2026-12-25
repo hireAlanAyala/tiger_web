@@ -2104,6 +2104,40 @@ test "env_process_put: the id in decimal, written over the last" {
     try std.testing.expectEqualStrings("18446744073709551615", env.get(env_process_name).?);
 }
 
+/// The most polls, one each millisecond, that an OS test makes for an
+/// event it caused in its children: an exit, an exec, a group emptied.
+/// A bound on a hang, never a check of how soon: each event comes in
+/// milliseconds when nothing stands between the test and its children.
+/// A tracer can. A traced child's exit is told to the tracer, and to
+/// the parent only once the tracer has waited for it (until then the
+/// kernel shows the zombie to the tracer alone), and each stop of a
+/// traced child (its fork, its exec) lasts until the tracer resumes it:
+/// a tracer busy elsewhere holds them all. These tests run traced for
+/// coverage (`devhub` runs them under kcov, which follows every fork),
+/// and kcov 38, CI's, serves no stop while it writes its report: 6 to
+/// 12 s, every 5 s of the run, and 25 to 43 s with three busy loops on
+/// its processor (measured on the unit tests, 2026-12-25), longer as the
+/// code it reports on grows; strace blocked on its output, or gdb at a
+/// breakpoint, holds them the same way. The bound that was 5 s failed
+/// there (PR #69's first CI run). A wait spans at most one such pause
+/// (the next comes after 5 s more of the tracer's work, and a test's
+/// children need milliseconds of it): 60 s holds through the longest,
+/// and a test that hangs still fails inside the 10 minutes `devhub`
+/// gives the run. Each poll takes at least its millisecond: the bound
+/// is at least that long, whatever the load.
+const os_test_wait_ms: u32 = 60_000;
+
+/// What an OS test started and has not reaped, killed with its group
+/// and reaped as the test ends: a test that fails before its own reap
+/// leaves no child behind, which the tests after it would count
+/// (`children_of_self`), and no command running unwatched (its watcher
+/// may be the one killed). Null once the test reaped it.
+fn os_test_reap_left(os: *OS, left: ?OS.Started) void {
+    const started = left orelse return;
+    os.signal_group(started.pid, posix.SIG.KILL) catch {};
+    _ = os.reap(started.pid, started.link);
+}
+
 test "OS: a child's exit looked at without reaping it, then reaped; its group killed before" {
     // On each system a server runs on: waitid with `WNOWAIT`, the
     // siginfo it fills, and a group with only a zombie in it, as they
@@ -2118,8 +2152,11 @@ test "OS: a child's exit looked at without reaping it, then reaped; its group ki
     defer env.deinit();
 
     const started = try os.spawn(&.{ "sh", "-c", "exit 0" }, &env, std.testing.allocator);
+    var left: ?OS.Started = started;
+    defer os_test_reap_left(&os, left);
+
     const pid = started.pid;
-    for (0..1_000) |_| {
+    for (0..os_test_wait_ms) |_| {
         if (os.exit_peek(pid)) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
@@ -2130,7 +2167,9 @@ test "OS: a child's exit looked at without reaping it, then reaped; its group ki
     os.signal_group(pid, posix.SIG.KILL) catch |err| {
         try std.testing.expectEqual(error.ProcessNotFound, err);
     };
-    try std.testing.expectEqual(Exit{ .exited = 0 }, os.reap(pid, started.link));
+    const exit = os.reap(pid, started.link);
+    left = null;
+    try std.testing.expectEqual(Exit{ .exited = 0 }, exit);
 }
 
 test "OS: how a command ended, from its status: an exec's errno, a status, a signal" {
@@ -2157,12 +2196,17 @@ test "OS: how a command ended, from its status: an exec's errno, a status, a sig
     };
     for (cases) |case| {
         const started = try os.spawn(case.argv, &env, std.testing.allocator);
-        for (0..5_000) |_| {
+        var left: ?OS.Started = started;
+        defer os_test_reap_left(&os, left);
+
+        for (0..os_test_wait_ms) |_| {
             if (os.exit_peek(started.pid)) break;
             std.Thread.sleep(std.time.ns_per_ms);
         } else return error.TestUnexpectedResult;
         os.signal_group(started.pid, posix.SIG.KILL) catch {};
-        try std.testing.expectEqual(case.exit, os.reap(started.pid, started.link));
+        const exit = os.reap(started.pid, started.link);
+        left = null;
+        try std.testing.expectEqual(case.exit, exit);
     }
     var text_buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -2183,13 +2227,18 @@ test "OS: the child the server waits for is the command itself, not a process ar
 
     const argv: []const []const u8 = &.{ "sh", "-c", "exit $(($$ % 256))" };
     const started = try os.spawn(argv, &env, std.testing.allocator);
-    for (0..5_000) |_| {
+    var left: ?OS.Started = started;
+    defer os_test_reap_left(&os, left);
+
+    for (0..os_test_wait_ms) |_| {
         if (os.exit_peek(started.pid)) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
     os.signal_group(started.pid, posix.SIG.KILL) catch {};
+    const exit = os.reap(started.pid, started.link);
+    left = null;
     const status: u8 = @intCast(@mod(started.pid, 256));
-    try std.testing.expectEqual(Exit{ .exited = status }, os.reap(started.pid, started.link));
+    try std.testing.expectEqual(Exit{ .exited = status }, exit);
 }
 
 test "OS: what the command started dies with its group when the server's end closes" {
@@ -2209,27 +2258,45 @@ test "OS: what the command started dies with its group when the server's end clo
         std.testing.allocator,
     );
     const group = started.pid;
+    var left: ?OS.Started = started;
+    defer os_test_reap_left(&os, left);
     // The command runs until the link closes, with what it started.
-    for (0..5_000) |_| {
+    for (0..os_test_wait_ms) |_| {
         if (try group_members(group) >= 2) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
     try std.testing.expect(!os.exit_peek(started.pid));
     try std.testing.expect(!os.watcher_exit_peek(started.pid, started.link));
+    // From the close the test reaps the two itself (`reap` would close
+    // the link again), and kills the group first if it ends before.
+    left = null;
     posix.close(started.link.socket);
-    for (0..5_000) |_| {
+    var watcher_reaped = false;
+    var command_reaped = false;
+    defer if (!command_reaped) {
+        os.signal_group(group, posix.SIG.KILL) catch {};
+        if (!watcher_reaped) {
+            posix.kill(started.link.watcher, posix.SIG.KILL) catch {};
+            _ = posix.waitpid(started.link.watcher, 0);
+        }
+        _ = posix.waitpid(started.pid, 0);
+    };
+
+    for (0..os_test_wait_ms) |_| {
         if (os.exit_peek(started.pid)) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
     // The watcher killed itself with its group.
-    for (0..5_000) |_| {
+    for (0..os_test_wait_ms) |_| {
         if (os.watcher_exit_peek(started.pid, started.link)) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
     const watcher = posix.waitpid(started.link.watcher, 0);
+    watcher_reaped = true;
     try std.testing.expect(posix.W.IFSIGNALED(watcher.status));
     try std.testing.expectEqual(posix.SIG.KILL, posix.W.TERMSIG(watcher.status));
     const result = posix.waitpid(started.pid, 0);
+    command_reaped = true;
     try std.testing.expectEqual(started.pid, result.pid);
     try std.testing.expect(posix.W.IFSIGNALED(result.status));
     try std.testing.expectEqual(posix.SIG.KILL, posix.W.TERMSIG(result.status));
@@ -2237,8 +2304,8 @@ test "OS: what the command started dies with its group when the server's end clo
     // command's child, and is reaped by the namespace's reaper (init,
     // or a container's PID 1, which may never reap it): a zombie left
     // in the group is dead, so only a member that is not one counts.
-    // Five seconds for the kill to land.
-    for (0..5_000) |_| {
+    // The bound of every wait here for the kill to land.
+    for (0..os_test_wait_ms) |_| {
         if (try group_members(group) == 0) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
@@ -2290,7 +2357,7 @@ fn reaper_run() bool {
         if (std.mem.indexOfScalar(posix.pid_t, children, started.link.watcher) == null) {
             return false;
         }
-        for (0..5_000) |_| {
+        for (0..os_test_wait_ms) |_| {
             if (os.exit_peek(started.pid)) break;
             std.Thread.sleep(std.time.ns_per_ms);
         } else return false;
@@ -2379,6 +2446,11 @@ test "OS: a watcher killed alone: its command's group is killed, and both are re
     defer supervisor.deinit();
 
     try supervisor.spawn_all();
+    // Killed and reaped however the test ends: one that fails leaves no
+    // `sleep 600` running unwatched (its watcher is killed below), nor
+    // a child for the tests after it to count.
+    defer supervisor.shutdown();
+
     const process = &supervisor.processes[0];
     const command = process.child.?;
     // Once the command executes (a watcher killed before it tells the
@@ -2386,14 +2458,14 @@ test "OS: a watcher killed alone: its command's group is killed, and both are re
     // failed).
     var path_buffer: [64]u8 = undefined;
     const comm_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/comm", .{command});
-    for (0..5_000) |_| {
+    for (0..os_test_wait_ms) |_| {
         var comm_buffer: [64]u8 = undefined;
         const comm = try std.fs.cwd().readFile(comm_path, &comm_buffer);
         if (std.mem.eql(u8, comm, "sleep\n")) break;
         std.Thread.sleep(std.time.ns_per_ms);
     } else return error.TestUnexpectedResult;
     try posix.kill(process.link.watcher, posix.SIG.KILL);
-    for (0..5_000) |tick| {
+    for (0..os_test_wait_ms) |tick| {
         supervisor.tick(tick);
         if (process.state == .exited) break;
         std.Thread.sleep(std.time.ns_per_ms);
@@ -2403,7 +2475,6 @@ test "OS: a watcher killed alone: its command's group is killed, and both are re
     try std.testing.expectEqual(@as(u32, 0), try group_members(command));
     var children_buffer: [8]posix.pid_t = undefined;
     try std.testing.expectEqual(@as(usize, 0), (try children_of_self(&children_buffer)).len);
-    supervisor.shutdown();
 }
 
 test "exit_of: a failed exec's report, whatever ended its process; a status otherwise" {
