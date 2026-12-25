@@ -1,5 +1,9 @@
 # The lifecycles, and why each has its shape
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** A live page's stream is opened by the
+engine.
+
 One page for what the decision records hold one piece at a time: what
 a request, a worker, a cron and a live page are, the rules that shape
 all four, and the reason for each. Where this page and an older record

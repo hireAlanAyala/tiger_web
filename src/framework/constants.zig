@@ -473,7 +473,7 @@ pub const live_rerender_wait_factor: u64 = 3;
 
 /// The re-renders of one stream in a row that may fail (not by the time
 /// limit, which `live_pause_min_ms` answers) before the server ends the
-/// stream, without the terminating chunk: the browser asks again, and
+/// stream, as it ends any: the browser asks again, and
 /// that request's first render decides (a failure there is told to ask
 /// again later, holding no place). What it bounds: the sidecar's time
 /// spent on a page whose handler keeps failing, and how long a place
@@ -541,8 +541,9 @@ pub const live_session_changes_max: u8 = 128;
 /// The retry told a stream request refused for a session change it
 /// crossed. Why 1 s: the browser has the new cookie as soon as the
 /// answer that changed the session reaches it, a round trip; 1 s is
-/// Datastar's own first retry, so the page is live again as soon as it
-/// would be after any end.
+/// the engine's own first wait (`streamRetryMinMs` in
+/// `packages/client/src/engine.js`), so the page is live again as soon
+/// as it would be after any end.
 pub const live_session_retry_ms: u32 = 1_000;
 
 /// The wait after a re-render that failed: the least, doubled per
@@ -601,24 +602,19 @@ pub const live_retry_max_ms: u32 = 60_000;
 /// less than its own spread does, for 11 counters of two bytes.
 pub const live_refusal_bucket_ms: u32 = 500;
 
-/// How long a refused stream request's connection is held open after
-/// its `retry: N` chunk, before it is ended without the terminating
-/// chunk (`live_refusal_hold_ticks`, `ServerStreams.periodic`). Ours,
-/// not TigerBeetle's. Why held at all: a browser that sees the
-/// connection's end in the same moment as the chunk reports a network
-/// error before its reader gets the chunk, so Datastar never reads the
-/// retry and asks again after its own 1 s. Measured (headless
-/// Chromium, Datastar 1.0.0-RC.7, a test server, 25 attempts each):
-/// closed at once, 0 of 25 retries applied; closed 1, 2, 5, 10, 20,
-/// 50, 100, 200 or 500 ms later, 25 of 25. Why 200 ms: two hundred
-/// times the measured edge, room for a browser whose network thread is
-/// busy for that long. The cost: each refusal holds one connection for
-/// it. With 64 connections beyond the streams' (`live_streams_max`),
-/// refusals alone use them up past 320 a second; beyond that, accepts
-/// wait, as for any full server, and the browsers' attempts wait with
-/// them. A refusal's retry is at least 4 s, so 320 a second is over
-/// 1,280 browsers refused at once. Who checks: `ServerStreams.periodic`.
-pub const live_refusal_hold_ms: u32 = 200;
+/// How long a connection the server is ending (a stream it ended, or a
+/// stream request it refused) has to send its last bytes, the
+/// terminating chunk last, before it is cut (`live_ending_hold_ticks`,
+/// `ServerStreams.periodic`). Ours, not TigerBeetle's. What it bounds:
+/// a client that reads nothing more would hold its connection for as
+/// long as the kernel keeps the send. Why 200 ms: the bytes are a few
+/// hundred at most, or the rest of one event, and are sent within the
+/// call for any client whose socket has room for them; an ending
+/// connection holds no stream's place, but it is one of
+/// `connections_max`. What an excess gets: its socket shut down, which
+/// the engine takes as a stream that broke and opens again. Who checks:
+/// `ServerStreams.periodic`.
+pub const live_ending_hold_ms: u32 = 200;
 
 /// How far the lifetime and the retry are moved at random, either
 /// way, in percent of their value.
@@ -631,7 +627,7 @@ pub const live_overdue_ticks: u32 = live_overdue_ms / tick_ms;
 pub const live_lifetime_ticks: u32 = live_lifetime_ms / tick_ms;
 pub const live_heartbeat_ticks: u32 = live_heartbeat_ms / tick_ms;
 pub const live_refusal_bucket_ticks: u32 = live_refusal_bucket_ms / tick_ms;
-pub const live_refusal_hold_ticks: u32 = live_refusal_hold_ms / tick_ms;
+pub const live_ending_hold_ticks: u32 = live_ending_hold_ms / tick_ms;
 pub const live_pause_min_ticks: u32 = live_pause_min_ms / tick_ms;
 pub const live_pause_max_ticks: u32 = live_pause_max_ms / tick_ms;
 pub const live_send_max_ticks: u32 = live_send_max_ms / tick_ms;
@@ -654,8 +650,8 @@ comptime {
     assert(live_send_max_ms >= live_heartbeat_ms);
     assert(live_session_changes_max >= 1);
     assert(live_session_window_ticks >= 1);
-    // A session refusal is held, as any refusal, for less than it tells.
-    assert(live_refusal_hold_ms * 5 <= live_session_retry_ms);
+    // A session refusal's hold ends before the retry it tells.
+    assert(live_ending_hold_ms * 5 <= live_session_retry_ms);
     assert(live_session_retry_ms <= live_retry_min_ms);
 }
 
@@ -675,11 +671,11 @@ comptime {
     assert(live_lifetime_ticks * tick_ms == live_lifetime_ms);
     assert(live_heartbeat_ticks * tick_ms == live_heartbeat_ms);
     assert(live_refusal_bucket_ticks * tick_ms == live_refusal_bucket_ms);
-    assert(live_refusal_hold_ticks * tick_ms == live_refusal_hold_ms);
+    assert(live_ending_hold_ticks * tick_ms == live_ending_hold_ms);
     assert(live_render_gap_ticks >= 1);
-    assert(live_refusal_hold_ticks >= 1);
-    // A refusal is held for far less than the least retry it tells.
-    assert(live_refusal_hold_ms * 10 <= live_retry_min_ms);
+    assert(live_ending_hold_ticks >= 1);
+    // A refusal's hold ends long before the least retry it tells.
+    assert(live_ending_hold_ms * 10 <= live_retry_min_ms);
     // Its connection's index is a list link of one byte
     // (`ServerStreams.holds`).
     assert(connections_max <= std.math.maxInt(u8));

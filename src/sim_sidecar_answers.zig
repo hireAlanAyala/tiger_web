@@ -22,7 +22,7 @@ const rows_holding = sidecar_harness.rows_holding;
 const rows_count = sidecar_harness.rows_count;
 const answer_with_inserts = sidecar_harness.answer_with_inserts;
 const expect_rows_inserted = sidecar_harness.expect_rows_inserted;
-const expect_datastar_page = sidecar_harness.expect_datastar_page;
+const expect_call_page = sidecar_harness.expect_call_page;
 const failures_counted = sidecar_harness.failures_counted;
 const expect_failures_counted = sidecar_harness.expect_failures_counted;
 
@@ -368,12 +368,12 @@ test "handle answer: a write with no SQL is refused" {
 }
 
 /// The most bytes of page a response carries, worked out here and not
-/// taken from `App.response_body_max`, so these tests check it: the
-/// send buffer (65,536) less the full page's header reserve (512), or
-/// less the event stream's headers with room for a cookie (352) and
-/// one patch event's framing (48).
+/// taken from the server's constants, so these tests check it: the send
+/// buffer (65,536) less the full page's header reserve (512), or less
+/// the event stream's headers with room for a cookie (352) and the
+/// framing of an event of one line (102).
 const page_max_full = 65_536 - 512;
-const page_max_datastar = 65_536 - 352 - 48;
+const page_max_call = 65_536 - 352 - 102;
 
 /// A POST whose answer inserts the row of `email` and renders a page of
 /// `page_len`.
@@ -429,23 +429,15 @@ test "handle answer: a page at the response's limit is delivered whole" {
     try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
     h.prepare_next_request();
 
-    // Datastar: the page, in one patch event, every byte.
-    const datastar_max = page_max_datastar;
-    var datastar = try answer_with_page("b", datastar_max);
-    defer datastar.deinit();
+    // The engine's call: the page, in one event, every byte.
+    var call = try answer_with_page("b", page_max_call);
+    defer call.deinit();
 
-    h.sidecar.handle_result_data = datastar.data();
-    h.inject_post_datastar();
-    const resp_datastar = h.wait_response() orelse return error.TestUnexpectedResult;
-    try resp_datastar.expect_ok();
-    const event_head = "event: datastar-patch-elements\ndata: elements ";
-    try std.testing.expectEqual(event_head.len + datastar_max + 2, resp_datastar.body.len);
-    try std.testing.expectEqualStrings(event_head, resp_datastar.body[0..event_head.len]);
-    try std.testing.expectEqualSlices(
-        u8,
-        datastar.data()[datastar.len - datastar_max ..],
-        resp_datastar.body[event_head.len..][0..datastar_max],
-    );
+    h.sidecar.handle_result_data = call.data();
+    h.inject_post_call();
+    const resp_call = h.wait_response() orelse return error.TestUnexpectedResult;
+    try resp_call.expect_ok();
+    try expect_call_page(resp_call.body, call.data()[call.len - page_max_call ..]);
     try std.testing.expectEqual(@as(i64, 2), rows_count(&h));
 }
 
@@ -458,7 +450,7 @@ fn answer_with_page_bytes(email: []const u8, page: []const u8) !Answer {
     return answer;
 }
 
-test "Datastar: a page of many lines arrives with every line" {
+test "call: a page of many lines arrives with every line" {
     // Each line of the page is a data line of its own: the browser
     // keeps only data lines, so a page behind one prefix would arrive
     // cut to its first line. Line breaks of every kind, an empty line,
@@ -471,23 +463,23 @@ test "Datastar: a page of many lines arrives with every line" {
     h.connect_http();
 
     const page = "<ul id=\"list\">\n  <li>one</li>\r\n  <li>two</li>\r" ++
-        "data: selector #elsewhere\n\n</ul>\n";
+        "data: at 0\n\n</ul>\n";
     var answer = try answer_with_page_bytes("a", page);
     defer answer.deinit();
 
     h.sidecar.handle_result_data = answer.data();
-    h.inject_post_datastar();
+    h.inject_post_call();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
-    try expect_datastar_page(resp.body, page);
-    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "data: elements "));
+    try expect_call_page(resp.body, page);
+    try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, resp.body, "\ndata: ") - 1);
     try std.testing.expectEqual(@as(i64, 1), rows_count(&h));
 }
 
-test "Datastar: a page of only line breaks fits by its size once encoded" {
-    // The worst case: each byte a line, 16 bytes in the event
-    // (`http_response.page_fits`). 4,071 fit a connection's buffer;
-    // one more borrows a large buffer; 8,167 fit that; one more is
+test "call: a page of only line breaks fits by its size once encoded" {
+    // The worst case: each byte a line, 8 bytes in the event
+    // (`kissly.event_size`). 8,135 fit a connection's buffer; one more
+    // borrows a large buffer; 16,327 fit that; one more is
     // refused whole, nothing applied, though it is far under the
     // budget of a page of one line.
     var h: TestHarness = undefined;
@@ -497,22 +489,22 @@ test "Datastar: a page of only line breaks fits by its size once encoded" {
     h.connect_sidecar();
     h.connect_http();
 
-    const breaks = try std.testing.allocator.alloc(u8, 8_168);
+    const breaks = try std.testing.allocator.alloc(u8, 16_328);
     defer std.testing.allocator.free(breaks);
 
     @memset(breaks, '\n');
 
     const emails = [_][]const u8{ "a", "b", "c" };
-    for ([_]usize{ 4_071, 4_072, 8_167 }, emails) |page_len, email| {
+    for ([_]usize{ 8_135, 8_136, 16_327 }, emails) |page_len, email| {
         var answer = try answer_with_page_bytes(email, breaks[0..page_len]);
         defer answer.deinit();
 
         h.sidecar.handle_result_data = answer.data();
-        h.inject_post_datastar();
+        h.inject_post_call();
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
         h.sidecar.handle_result_data = null;
         try resp.expect_ok();
-        try expect_datastar_page(resp.body, breaks[0..page_len]);
+        try expect_call_page(resp.body, breaks[0..page_len]);
         try std.testing.expectEqual(@as(i64, 1), rows_holding(&h, email, "code"));
         h.prepare_next_request();
         try std.testing.expectEqual(pool_count, pool_free(&h));
@@ -522,11 +514,11 @@ test "Datastar: a page of only line breaks fits by its size once encoded" {
     defer over.deinit();
 
     h.sidecar.handle_result_data = over.data();
-    const mark = marks.check("the page of .{s} is {d} bytes, the limit");
-    h.inject_post_datastar();
+    const mark = marks.check("of .{s} is {d} bytes, the limit is {d}{s}");
+    h.inject_post_call();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try resp.expect_failure_datastar(.failed);
+    try resp.expect_failure_notice(.failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(&h, "d", "code"));
     try std.testing.expectEqual(pool_count, pool_free(&h));
 }
@@ -541,9 +533,9 @@ test "Datastar: a page of only line breaks fits by its size once encoded" {
 
 /// The most page a response from a large buffer (131,072) carries,
 /// worked out here as `page_max_full` is: less the header reserve, or
-/// less the event stream's headers and one patch event's framing.
+/// less the event stream's headers and the framing of one event.
 const page_large_max_full = 131_072 - 512;
-const page_large_max_datastar = 131_072 - 352 - 48;
+const page_large_max_call = 131_072 - 352 - 102;
 /// The SDK's `page_max`: the least of every form's budget, the engine's
 /// live document's (131,072 less the header reserve and the document's
 /// wrapping with its answer script, 240). Over it, a sidecar broke the
@@ -553,9 +545,8 @@ const page_sdk_max = 131_072 - 512 - 240;
 comptime {
     assert(page_sdk_max == http_response.answer_page_max);
     assert(page_sdk_max < page_large_max_full);
-    assert(page_sdk_max < page_large_max_datastar);
+    assert(page_sdk_max < page_large_max_call);
 }
-const datastar_event_head = "event: datastar-patch-elements\ndata: elements ";
 
 /// The sidecar-sim build's count (`build.zig`): small, so that a test
 /// holds every buffer with that many clients.
@@ -576,22 +567,19 @@ fn expect_page_delivered(
     h: *TestHarness,
     email: []const u8,
     page_len: usize,
-    datastar: bool,
+    call: bool,
 ) !void {
     var answer = try answer_with_page(email, page_len);
     defer answer.deinit();
 
     h.sidecar.handle_result_data = answer.data();
-    if (datastar) h.inject_post_datastar() else h.inject_post();
+    if (call) h.inject_post_call() else h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
     try resp.expect_ok();
     const page = answer.data()[answer.len - page_len ..];
-    if (datastar) {
-        const head = datastar_event_head;
-        try std.testing.expectEqual(head.len + page_len + 2, resp.body.len);
-        try std.testing.expectEqualStrings(head, resp.body[0..head.len]);
-        try std.testing.expectEqualSlices(u8, page, resp.body[head.len..][0..page_len]);
+    if (call) {
+        try expect_call_page(resp.body, page);
     } else {
         try std.testing.expectEqualSlices(u8, page, resp.body);
     }
@@ -605,7 +593,7 @@ fn sends_partial(h: *TestHarness) void {
     h.io.send_now_fault_probability = PRNG.ratio(1, 1);
 }
 
-test "large page: a page of 100 KB is delivered byte for byte, full page and Datastar" {
+test "large page: a page of 100 KB is delivered byte for byte, to a navigation and a call" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -620,8 +608,8 @@ test "large page: a page of 100 KB is delivered byte for byte, full page and Dat
     try expect_page_delivered(&h, "d", 100_000, true);
 }
 
-/// A page at the SDK's limit is delivered whole, full page and
-/// Datastar; one byte over broke the protocol, its row not written.
+/// A page at the SDK's limit is delivered whole, to a navigation
+/// and a call; one byte over broke the protocol, its row not written.
 fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     try expect_page_delivered(h, emails[0], page_sdk_max, false);
     try expect_page_delivered(h, emails[1], page_sdk_max, true);
@@ -637,17 +625,17 @@ fn expect_large_budgets(h: *TestHarness, emails: *const [4][]const u8) !void {
     );
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[2], "code"));
 
-    var datastar_over = try answer_with_page(emails[3], page_sdk_max + 1);
-    defer datastar_over.deinit();
+    var call_over = try answer_with_page(emails[3], page_sdk_max + 1);
+    defer call_over.deinit();
 
-    h.sidecar.handle_result_data = datastar_over.data();
+    h.sidecar.handle_result_data = call_over.data();
     const mark = marks.check("the page of .{s} is {d} bytes, the limit");
-    h.inject_post_datastar();
+    h.inject_post_call();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     h.sidecar.handle_result_data = null;
     try mark.expect_hit();
     // Over the SDK's `page_max`: the sidecar broke the protocol.
-    try resp.expect_failure_datastar(.failed);
+    try resp.expect_failure_notice(.failed);
     try std.testing.expectEqual(@as(i64, 0), rows_holding(h, emails[3], "code"));
     try std.testing.expect(!h.server.sidecar_any_ready());
     h.sidecar_replace_closed();
@@ -869,7 +857,7 @@ test "large page: a request that fails after its buffer is reserved frees it" {
 /// after its buffer is reserved.
 const random_page_lens = [_]usize{
     10,
-    page_max_datastar,
+    page_max_call,
     page_max_full + 1,
     100_000,
     page_sdk_max,
@@ -899,7 +887,7 @@ fn client_connection_state(h: *TestHarness, client: usize) ?@TypeOf(h.server.con
     return null;
 }
 
-/// One random step of one client: connect, send a request (Datastar
+/// One random step of one client: connect, send a request (the engine's
 /// or not, read or not), stop or start reading, or go away.
 fn random_client_step(h: *TestHarness, prng: *PRNG, client: usize, answers: []const Answer) void {
     const sim_client = &h.io.clients[client];
@@ -918,7 +906,7 @@ fn random_client_step(h: *TestHarness, prng: *PRNG, client: usize, answers: []co
         var body_buf: [128]u8 = undefined;
         const body = h.post_body(&body_buf);
         if (prng.boolean()) {
-            h.io.inject_post_datastar(client, "/products", body);
+            h.io.inject_post_call(client, "/products", body, App.engine_build);
         } else {
             h.io.inject_post(client, "/products", body);
         }
@@ -941,12 +929,12 @@ fn connections_not_sending(h: *TestHarness, _: void) bool {
 }
 
 /// The page `hold_every_buffer` asks for: one that borrows a large
-/// buffer, for a navigation or a Datastar request.
+/// buffer, for a navigation or the engine's call.
 const random_page_held = 3;
 
 comptime {
     assert(random_page_lens[random_page_held] > page_max_full);
-    assert(random_page_lens[random_page_held] <= page_large_max_datastar);
+    assert(random_page_lens[random_page_held] <= page_large_max_call);
 }
 
 /// Whether the client's connection holds a large buffer.

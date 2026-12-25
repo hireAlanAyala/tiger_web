@@ -137,8 +137,8 @@ pub const send_buf_max = 64 * 1024;
 /// What it bounds: the bytes of one HTTP response, headers and page,
 /// of a sidecar's handler. The most page each kind of response carries
 /// is `http_response.page_max`: 130,560 for a full page (its header
-/// reserve holds the engine's policy), 130,672 for a Datastar request's
-/// page of one line (less with line breaks: `http_response.page_fits`).
+/// reserve holds the engine's policy); the engine's event carries less
+/// with line breaks (`http_response.engine_event_size`).
 /// A sidecar's page is held to the smallest of every form's,
 /// `http_response.answer_page_max` (130,320).
 ///
@@ -194,8 +194,6 @@ pub const ParseResult = union(enum) {
         /// once (`cookie_pairs_scan`). Points into buf — valid only
         /// while buf is live.
         identity_cookie: ?[]const u8,
-        /// Whether the client sent Datastar-Request: true.
-        is_datastar_request: bool,
         /// The order of dispatch its `Kissly-Request` header states, or
         /// `Dispatch.none` without one (`dispatch_parse`).
         dispatch: Dispatch,
@@ -219,8 +217,6 @@ pub const Client = union(enum) {
     /// A browser's navigation, or anything that names no client: a
     /// whole document.
     navigation,
-    /// `Datastar-Request: true`: a Datastar event, or a stream of them.
-    datastar,
     /// The engine's call (`Kissly-Request`, no `Kissly-Stream`): one
     /// `kissly` event.
     engine_call: EngineRequest,
@@ -230,10 +226,8 @@ pub const Client = union(enum) {
     engine_stream: EngineRequest,
 
     /// With an engine, a request that carries `Kissly-Request` is the
-    /// engine's, and a `Datastar-Request` beside it is ignored; without
-    /// one, `Kissly-Request` gives only the order of dispatch
-    /// (`Request.dispatch`), and the request is Datastar's or a
-    /// navigation as its other headers say.
+    /// engine's; without one, `Kissly-Request` gives only the order of
+    /// dispatch (`Request.dispatch`), and every request is a navigation.
     pub fn of(parsed: *const Parsed, comptime engine_built: bool) Client {
         if (engine_built) {
             if (parsed.engine) |request| {
@@ -243,14 +237,14 @@ pub const Client = union(enum) {
                     .{ .engine_call = request };
             }
         }
-        return if (parsed.is_datastar_request) .datastar else .navigation;
+        return .navigation;
     }
 
     /// The engine's request, or null for a client that is not the
     /// engine.
     pub fn engine(client: Client) ?EngineRequest {
         return switch (client) {
-            .navigation, .datastar => null,
+            .navigation => null,
             .engine_call, .engine_stream => |request| request,
         };
     }
@@ -501,18 +495,16 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     const is_http10 = std.mem.eql(u8, version_str, "HTTP/1.0");
     if (!is_http10 and !std.mem.eql(u8, version_str, "HTTP/1.1")) return .invalid;
 
-    // Single-pass header walk. Earlier shape ran four full
-    // `find_header_value` scans (Connection, Content-Length, Cookie,
-    // Datastar-Request), each restarting from the top of the headers
-    // and per-line indexOf("\r\n") + indexOf(":") + ascii compare.
-    // Profile attributed ~26% of native tick time to parse_request,
-    // ~17% specifically to find_header_value. Walk once, dispatch per
-    // line by length-then-name, capture all four interesting values
-    // in the same pass.
+    // Single-pass header walk. Earlier shape ran a full
+    // `find_header_value` scan per header read, each restarting from
+    // the top of the headers and per-line indexOf("\r\n") +
+    // indexOf(":") + ascii compare. Profile attributed ~26% of native
+    // tick time to parse_request, ~17% specifically to
+    // find_header_value. Walk once, dispatch per line by
+    // length-then-name, capture every value read in the same pass.
     var connection: ConnectionOptions = .{ .close = false, .keep_alive = false };
     var content_length_value: ?[]const u8 = null;
     var identity_cookie_found: HeaderValue = .absent;
-    var datastar_value: ?[]const u8 = null;
     var dispatch_value: HeaderValue = .absent;
     var build_value: HeaderValue = .absent;
     var stream_value: HeaderValue = .absent;
@@ -599,10 +591,6 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
                     // and this server never disagree on where it ends.
                     if (ascii_eql_ignore_case(hdr_name, "Transfer-Encoding")) return .invalid;
                 },
-                16 => {
-                    if (ascii_eql_ignore_case(hdr_name, "Datastar-Request"))
-                        datastar_value = val;
-                },
                 else => {},
             }
         }
@@ -677,12 +665,6 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .one => |value| if (value.len > 0) value else null,
     };
 
-    // Detect Datastar-Request: true header.
-    const is_datastar_request = if (datastar_value) |val|
-        ascii_eql_ignore_case(val, "true")
-    else
-        false;
-
     return .{ .complete = .{
         .method = method,
         .head = head,
@@ -692,7 +674,6 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .keep_alive = keep_alive,
         .http_1_0 = is_http10,
         .identity_cookie = identity_cookie,
-        .is_datastar_request = is_datastar_request,
         .dispatch = dispatch,
         .engine = engine,
         .cross_site = cross_site,
@@ -1231,20 +1212,6 @@ test "an engine's request: its page, order, build and stream" {
     try std.testing.expectEqual(@as(?EngineRequest, null), plain_parsed.complete.engine);
 }
 
-test "Datastar-Request header parsed" {
-    const req = "GET / HTTP/1.1\r\nDatastar-Request: true\r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expect(result.complete.is_datastar_request == true);
-}
-
-test "Datastar-Request absent defaults to false" {
-    const req = "GET / HTTP/1.1\r\n\r\n";
-    const result = parse_request(req, body_max);
-    try std.testing.expect(result == .complete);
-    try std.testing.expect(result.complete.is_datastar_request == false);
-}
-
 test "identity_cookie parsed from Cookie header" {
     const req = "GET / HTTP/1.1\r\nCookie: __Host-tiger_id=abc123\r\n\r\n";
     const result = parse_request(req, body_max);
@@ -1605,24 +1572,9 @@ test "Request.of: which client a request is, with an engine and without" {
     const cases = [_]Case{
         .{ .request = head ++ "\r\n", .built = .navigation, .plain = .navigation, .order = 0 },
         .{
-            .request = head ++ "Datastar-Request: true\r\n\r\n",
-            .built = .datastar,
-            .plain = .datastar,
-            .order = 0,
-        },
-        .{
             .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n\r\n",
             .built = .{ .engine_call = undefined },
             .plain = .navigation,
-            .order = 3,
-        },
-        // The engine's wins over a Datastar header beside it; without
-        // an engine the Datastar header is all that names a client.
-        .{
-            .request = head ++ dispatch_header_name ++ ": " ++ page ++ " 3\r\n" ++
-                "Datastar-Request: true\r\n\r\n",
-            .built = .{ .engine_call = undefined },
-            .plain = .datastar,
             .order = 3,
         },
         .{

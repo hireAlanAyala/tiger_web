@@ -27,9 +27,9 @@ binary and most documents still say Tiger Web.
 
 ## The browser client and render: 2026-12-24, end of day
 
-The project's own client engine (replacing Datastar) is on `main` and
-the example shop runs on it. Design and its history, with every adviser
-round and the owner's rulings: `docs/plans/client-light-state.md` and
+The project's own client engine is on `main` and the example shop runs
+on it; Datastar, which it replaced, was deleted 2026-12-25. Design and
+its history, with every adviser round and the owner's rulings: `docs/plans/client-light-state.md` and
 `docs/plans/client-light-state-history.md`.
 
 ### On `main` (newest first)
@@ -92,12 +92,10 @@ the door, the engine refuses its own markers, nothing else):
 
 ### Next
 
-1. **Delete Datastar** from the framework, the scaffold and the guides
-   (step 6). Nothing in the example uses it now.
-2. **Live pages**, when the owner picks them up ("ignore live for
+1. **Live pages**, when the owner picks them up ("ignore live for
    now"; they may be switched off): the three problems the shop's move
    found are in `docs/plans/todo.md`, "Two places built ahead of need".
-3. Then the order under "Left for the MVP". Suggested to the owner and
+2. Then the order under "Left for the MVP". Suggested to the owner and
    not ruled: let an agent build a small project in isolation before
    most of the audit's owed refusals, and let what it trips over pick
    which get built.
@@ -257,7 +255,7 @@ and why, and an "Owed" list of what the code does not yet do.
 | 3 Prefetch | Declared, named reads the server runs. A list's limit is written in the SQL and required. SQL is a literal. `db.query` finding a second row fails. `msg` becomes `ctx`. |
 | 4 Handle | The surface stays. A write's SQL is a literal. A write may state how many rows it expects. Write ownership (`// writes:`) is owed as its own work. |
 | 5 Statuses | The returns are the declaration and must be literals; no declaration line. A missing return and an unknown status are errors. Render is checked both ways. |
-| 6 Render | A plain function returning a string. **It reads nothing, in any language.** Escaping belongs to each language's adapter. Datastar is to be replaced by the project's own client engine, so its specifics are not polished. |
+| 6 Render | A plain function returning a string. **It reads nothing, in any language.** Escaping belongs to each language's adapter. The browser's side is the project's own client engine. |
 | 7 Sessions | The server refuses cross-site writes. The build refuses a GET that writes. The cookie is always `Secure`. Authorization stays in the handler. |
 | 10 Workers | Settled ahead of its turn; see below. |
 

@@ -1,5 +1,9 @@
 # Decision: a render writes its answer on `page`, in order
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** A request without the engine is now always
+a navigation.
+
 ## The owner's rulings (2026-12-24)
 
 In the owner's words:

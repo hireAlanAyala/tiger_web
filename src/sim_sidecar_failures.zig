@@ -122,7 +122,7 @@ test "failures: a handler that threw: the page, the line and the record name one
     try std.testing.expectEqual(@as(u32, 0), header.answer_len);
 }
 
-test "failures: a Datastar request's failure event carries the reference too" {
+test "failures: an engine's call's failure notice carries the reference too" {
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -132,9 +132,9 @@ test "failures: a Datastar request's failure event carries the reference too" {
     h.connect_sidecar();
     h.connect_http();
     h.sidecar.handle_fails = true;
-    h.inject_post_datastar();
+    h.inject_post_call();
     const response = h.wait_response() orelse return error.TestUnexpectedResult;
-    try response.expect_failure_datastar(.failed);
+    try response.expect_failure_notice(.failed);
     const reference = try page_reference(response);
     try std.testing.expect(h.failure_find(reference) != null);
 }
@@ -811,16 +811,16 @@ test "failures: a CALL answered after N ticks records N, failure or call record"
 }
 
 /// A handler's error text that tries to leave its place on the page:
-/// HTML, quotes, and a Datastar event's end followed by an event of its
+/// HTML, quotes, and an event's end followed by an event of its
 /// own.
 const hostile_text = "[handle] .create_product: </pre></section></div>" ++
-    "<script>alert('x')</script>\"&\n\nevent: datastar-patch-elements\n" ++
-    "data: selector body\ndata: mode inner\r\ndata: elements <p>owned</p>\n\n";
+    "<script>alert('x')</script>\"&\n\nevent: kissly\n" ++
+    "data: at 0\r\ndata: html <p>owned</p>\n\n";
 
 const hostile_escaped = "[handle] .create_product: &lt;/pre&gt;&lt;/section&gt;&lt;/div&gt;" ++
     "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&quot;&amp;&#10;&#10;event: " ++
-    "datastar-patch-elements&#10;data: selector body&#10;data: mode inner&#13;&#10;" ++
-    "data: elements &lt;p&gt;owned&lt;/p&gt;&#10;&#10;";
+    "kissly&#10;data: at 0&#13;&#10;" ++
+    "data: html &lt;p&gt;owned&lt;/p&gt;&#10;&#10;";
 
 fn expect_contains(body: []const u8, part: []const u8) !void {
     if (std.mem.indexOf(u8, body, part) == null) {
@@ -830,7 +830,7 @@ fn expect_contains(body: []const u8, part: []const u8) !void {
 }
 
 test "failures: the development page shows the record, both forms, its error text escaped" {
-    for ([_]bool{ false, true }) |is_datastar_request| {
+    for ([_]bool{ false, true }) |is_call| {
         var h: TestHarness = undefined;
         try h.init();
         defer h.deinit();
@@ -842,10 +842,10 @@ test "failures: the development page shows the record, both forms, its error tex
         h.connect_http();
         h.sidecar.handle_fails = true;
         h.sidecar.fail_text = hostile_text;
-        if (is_datastar_request) h.inject_post_datastar() else h.inject_post();
+        if (is_call) h.inject_post_call() else h.inject_post();
         const response = h.wait_response() orelse return error.TestUnexpectedResult;
-        if (is_datastar_request) {
-            try response.expect_failure_datastar(.failed);
+        if (is_call) {
+            try response.expect_failure_notice(.failed);
         } else {
             try response.expect_failure(.failed);
         }
@@ -879,11 +879,11 @@ test "failures: the development page shows the record, both forms, its error tex
         // Nothing of the text is markup, or a line of the event stream.
         try std.testing.expect(std.mem.indexOf(u8, body, "<script") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "<p>owned") == null);
-        if (is_datastar_request) {
-            const event_head = "event: datastar-patch-elements\n";
+        if (is_call) {
+            const event_head = "event: kissly\ndata: at ";
             try std.testing.expect(std.mem.startsWith(u8, body, event_head));
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "\nevent:"));
-            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "\ndata:"));
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\ndata:"));
             try std.testing.expect(std.mem.indexOfScalar(u8, body, '\r') == null);
             try std.testing.expect(std.mem.endsWith(u8, body, "</section></div>\n\n"));
         } else {
@@ -893,7 +893,7 @@ test "failures: the development page shows the record, both forms, its error tex
 }
 
 test "failures: the development page of a request with no slot says it has no record" {
-    for ([_]bool{ false, true }) |is_datastar_request| {
+    for ([_]bool{ false, true }) |is_call| {
         var h: TestHarness = undefined;
         try h.init();
         defer h.deinit();
@@ -903,7 +903,7 @@ test "failures: the development page of a request with no slot says it has no re
 
         // No sidecar: answered at once, with no slot.
         h.connect_http();
-        if (is_datastar_request) h.inject_post_datastar() else h.inject_post();
+        if (is_call) h.inject_post_call() else h.inject_post();
         const response = h.wait_response() orelse return error.TestUnexpectedResult;
         const outcome: ?failure_page.Outcome = .nothing_applied;
         try std.testing.expectEqual(outcome, response.failure());
@@ -915,13 +915,13 @@ test "failures: the development page of a request with no slot says it has no re
     }
 }
 
-test "failures: without --failures-on-page the page is the production page, byte for byte" {
-    const Case = struct { datastar: bool, sidecar: bool };
+test "failures: without --failures-on-page an answer is the production one, byte for byte" {
+    const Case = struct { call: bool, sidecar: bool };
     const cases = [_]Case{
-        .{ .datastar = false, .sidecar = true },
-        .{ .datastar = true, .sidecar = true },
-        .{ .datastar = false, .sidecar = false },
-        .{ .datastar = true, .sidecar = false },
+        .{ .call = false, .sidecar = true },
+        .{ .call = true, .sidecar = true },
+        .{ .call = false, .sidecar = false },
+        .{ .call = true, .sidecar = false },
     };
     for (cases) |case| {
         var h: TestHarness = undefined;
@@ -935,21 +935,22 @@ test "failures: without --failures-on-page the page is the production page, byte
         h.connect_http();
         h.sidecar.handle_fails = true;
         h.sidecar.fail_text = hostile_text;
-        if (case.datastar) h.inject_post_datastar() else h.inject_post();
+        if (case.call) h.inject_post_call() else h.inject_post();
         const response = h.wait_response() orelse return error.TestUnexpectedResult;
         const outcome: failure_page.Outcome = if (case.sidecar) .failed else .nothing_applied;
         try std.testing.expectEqual(@as(?failure_page.Outcome, outcome), response.failure());
 
-        var expected: [failure_page.response_size_max]u8 = undefined;
+        var expected: [failure_page.engine_response_size_max]u8 = undefined;
         const reference = response.reference();
-        const len = failure_page.write(
+        const len = if (case.call) failure_page.write_engine(
             &expected,
-            outcome,
-            .outcome,
-            case.datastar,
+            .of(outcome),
+            App.engine_build,
+            null,
             null,
             reference,
-        );
+            null,
+        ) else failure_page.write(&expected, outcome, .outcome, null, reference);
         const head_end = std.mem.indexOf(u8, expected[0..len], "\r\n\r\n").? + 4;
         const expected_body = expected[head_end..len];
         try std.testing.expectEqualStrings(expected_body, response.body);

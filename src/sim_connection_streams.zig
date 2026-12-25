@@ -1,10 +1,11 @@
 //! The connection's side of a stream of live updates
 //! (`docs/internal/decision-live-updates.md`): `.streaming`, its chunked events and
-//! heartbeats, the receive it keeps armed, its end from either side,
-//! and a refusal. Driven directly with `SimIO`, with no server: the
-//! server calls the functions these tests call (`stream_open`,
-//! `stream_event`, `stream_heartbeat`, `stream_end`, `stream_refuse`)
-//! and is told by the callbacks they count.
+//! heartbeats, the receive it keeps armed, its end from either side
+//! (`.ending`: with the terminating chunk), and a refusal. Driven
+//! directly with `SimIO`, with no server: the server calls the functions
+//! these tests call (`stream_open_written`, `stream_event_written`,
+//! `stream_heartbeat`, `stream_finish`, `stream_end`, `stream_refuse`,
+//! `ending_cut`) and is told by the callbacks they count.
 //!
 //! After every stream: the connection is free, told closed once, and
 //! the kernel holds none of its completions (`SimIO.pending_on`); a
@@ -16,14 +17,20 @@ const assert = std.debug.assert;
 const PRNG = @import("stdx").PRNG;
 const App = @import("app.zig");
 const SimIO = @import("sim_io.zig").SimIO;
+const page_event = @import("sim_io.zig").page_event;
 const ConnectionType = @import("framework/connection.zig").ConnectionType;
 const ResponsePool = @import("framework/response_pool.zig").ResponsePool;
 const http_response = @import("framework/http_response.zig");
+const kissly = @import("framework/kissly.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
 
-const Connection = ConnectionType(SimIO, App.request_body_max, false);
+const Connection = ConnectionType(SimIO, App.request_body_max, true);
 
+/// The browser engine's build these tests' requests state and their
+/// events are stamped with. The connection reads it, and compares it
+/// with nothing.
+const build: u128 = 0xb11d;
 const client = 0;
 const listen_fd: SimIO.fd_t = 1;
 const ticks_max = 1_000;
@@ -85,11 +92,8 @@ const Harness = struct {
     fn on_stream_sent(context: *anyopaque, conn: *Connection) void {
         const h: *Harness = @ptrCast(@alignCast(context));
         assert(conn == &h.conn);
-        switch (conn.state) {
-            .streaming => assert(!conn.stream_sending()),
-            .refusing => assert(conn.send_len == 0),
-            else => unreachable,
-        }
+        assert(conn.state == .streaming);
+        assert(!conn.stream_sending());
         h.sent += 1;
     }
 
@@ -105,14 +109,14 @@ const Harness = struct {
     }
 
     /// A client connects, its connection is accepted, and it sends a
-    /// Datastar GET, read until it is whole and resolved, as the server
+    /// page's stream request, read until it is whole and resolved, as the server
     /// resolves it (`Server.try_dispatch`) before it answers.
     fn request(h: *Harness) !void {
         assert(h.conn.state == .free);
         h.io.connect_client(client, listen_fd);
         h.fd = h.io.try_accept(listen_fd).?;
         h.conn.on_accept(h.fd);
-        h.io.inject_get_datastar(client, "/live");
+        h.io.inject_get_stream(client, "/live", build);
         const ready_before = h.ready;
         for (0..ticks_max) |_| {
             h.tick();
@@ -120,7 +124,7 @@ const Harness = struct {
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqual(.ready, h.conn.state);
         // Which client it is the connection read from the request.
-        try std.testing.expect(h.conn.client() == .datastar);
+        try std.testing.expect(h.conn.client() == .engine_stream);
         h.conn.identity = .{ .visitor = 7, .user = 0, .is_new_visitor = false };
     }
 
@@ -128,8 +132,18 @@ const Harness = struct {
         try h.request();
         h.sent = 0;
         h.closed = 0;
-        h.told(h.conn.stream_open(page, null));
+        h.told(h.conn.stream_open_written(h.event_write(page), null));
         try std.testing.expectEqual(.streaming, h.conn.state);
+    }
+
+    /// Write `page`'s event where the server writes a stream's
+    /// (`server_answers.zig`, `stream_event_write`): its length.
+    fn event_write(h: *Harness, page: []const u8) usize {
+        return event_of(h.conn.send_buf[sse.stream_event_offset..], page).len;
+    }
+
+    fn event_send(h: *Harness, page: []const u8) void {
+        h.told(h.conn.stream_event_written(h.event_write(page)));
     }
 
     fn tick_until_sent(h: *Harness, sent: u32) !void {
@@ -182,6 +196,16 @@ fn page_lines(buf: []u8, event: u32, lines: u32) []const u8 {
     return stream.getWritten();
 }
 
+/// `page`'s event, an answer of one html item, written into `buf`.
+fn event_of(buf: []u8, page: []const u8) []const u8 {
+    return page_event(buf, build, page);
+}
+
+/// Whether a stream's event holds `page`.
+fn page_fits(page: []const u8) bool {
+    return http_response.stream_event_fits(&.{.{ .kind = .html, .bytes = page }});
+}
+
 /// `bytes` is exactly one chunk, holding `data`.
 fn expect_one_chunk(bytes: []const u8, data: []const u8) !void {
     var head_buf: [16]u8 = undefined;
@@ -192,23 +216,20 @@ fn expect_one_chunk(bytes: []const u8, data: []const u8) !void {
     try std.testing.expectEqualStrings("\r\n", bytes[head.len + data.len ..]);
 }
 
-/// `bytes` is exactly one chunk holding the patch event of `page`, which
-/// the browser reads back as `page`.
+/// `bytes` is exactly one chunk holding the event of `page`.
 fn expect_event_chunk(bytes: []const u8, page: []const u8) !void {
     var event_buf: [64 * 1024]u8 = undefined;
-    const event = event_buf[0..sse.encode_patch_event(&event_buf, page)];
-    try expect_one_chunk(bytes, event);
-    var read_buf: [64 * 1024]u8 = undefined;
-    const read = sse.read_event_value(event, "datastar-patch-elements", "elements", &read_buf);
-    try std.testing.expectEqualStrings(page, read.?);
+    try expect_one_chunk(bytes, event_of(&event_buf, page));
 }
 
-/// No byte of the stream is the terminating chunk: what the client got
-/// is whole chunks after the headers, with none of size zero.
+/// The stream was cut: what the client got is whole chunks after the
+/// headers, with no terminating one.
 fn expect_no_terminating_chunk(received: []const u8) !void {
     const header_end = std.mem.indexOf(u8, received, "\r\n\r\n").? + 4;
     var body_buf: [256 * 1024]u8 = undefined;
-    try std.testing.expect(sse.read_stream_chunks(received[header_end..], &body_buf) != null);
+    const chunks = sse.read_stream_chunks(received[header_end..], &body_buf) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(!chunks.ended);
 }
 
 test "stream: opened, then three events, each one chunk of one event, sent in order" {
@@ -228,7 +249,7 @@ test "stream: opened, then three events, each one chunk of one event, sent in or
     for (1..4) |event| {
         const page = page_lines(&page_buf[event], @intCast(event), @intCast(event * 5));
         const before = h.received().len;
-        h.told(h.conn.stream_event(page));
+        h.event_send(page);
         try h.tick_until_sent(@intCast(event + 1));
         try expect_event_chunk(h.received()[before..], page);
     }
@@ -236,7 +257,7 @@ test "stream: opened, then three events, each one chunk of one event, sent in or
     const request = h.conn.recv_buf[0..h.conn.recv_pos];
     try std.testing.expect(std.mem.startsWith(u8, request, "GET /live "));
     try std.testing.expectEqual(h.conn.request_consumed, h.conn.recv_pos);
-    try std.testing.expect(h.conn.client() == .datastar);
+    try std.testing.expect(h.conn.client() == .engine_stream);
     try std.testing.expect(h.conn.identity != null);
     try std.testing.expect(!h.io.clients[client].server_closed);
 
@@ -251,7 +272,7 @@ test "stream: the headers, with a cookie, and no length or close" {
 
     try h.request();
     const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/; HttpOnly\r\n";
-    h.told(h.conn.stream_open("<p>a</p>", cookie));
+    h.told(h.conn.stream_open_written(h.event_write("<p>a</p>"), cookie));
     try h.tick_until_sent(1);
     const received = h.received();
     const header_end = std.mem.indexOf(u8, received, "\r\n\r\n").? + 4;
@@ -273,12 +294,14 @@ test "stream: a page fits a stream up to the connection's buffer, never a large 
     var page_buf: [http_response.stream_page_max + 1]u8 = undefined;
     @memset(&page_buf, 'a');
     const page_max = http_response.stream_page_max;
-    try std.testing.expect(http_response.stream_page_fits(page_buf[0..page_max]));
-    try std.testing.expect(!http_response.stream_page_fits(&page_buf));
-    // The worst case: only line breaks, 16 bytes each in the event.
+    try std.testing.expect(page_fits(page_buf[0..page_max]));
+    try std.testing.expect(!page_fits(&page_buf));
+    // The worst case: only line breaks, 8 bytes each in the event
+    // ("data: +" and its line feed), after a first line of 11.
     @memset(&page_buf, '\n');
-    try std.testing.expect(http_response.stream_page_fits(page_buf[0..4_068]));
-    try std.testing.expect(!http_response.stream_page_fits(page_buf[0..4_069]));
+    const breaks_max = (http_response.stream_event_max - kissly.event_empty_size - 11) / 8;
+    try std.testing.expect(page_fits(page_buf[0..breaks_max]));
+    try std.testing.expect(!page_fits(page_buf[0 .. breaks_max + 1]));
 
     // The largest page is sent whole, as one chunk.
     @memset(&page_buf, 'a');
@@ -305,14 +328,6 @@ test "stream: a heartbeat is one chunk holding an SSE comment" {
     try h.tick_until_sent(2);
     const heartbeat = h.received()[before..];
     try expect_one_chunk(heartbeat, ":\n\n");
-    // Not an event the browser acts on.
-    var read_buf: [64]u8 = undefined;
-    try std.testing.expect(sse.read_event_value(
-        ":\n\n",
-        "datastar-patch-elements",
-        "elements",
-        &read_buf,
-    ) == null);
     h.io.disconnect_client(client);
     try h.tick_until_free();
 }
@@ -327,12 +342,12 @@ test "stream: an event sent in many parts arrives whole, and is told sent once" 
 
     var page_buf: [http_response.stream_page_max]u8 = undefined;
     const page = page_lines(&page_buf, 1, 1_000);
-    try std.testing.expect(http_response.stream_page_fits(page));
+    try std.testing.expect(page_fits(page));
     try h.open("<p>a</p>");
     try h.tick_until_sent(1);
     for (0..3) |round| {
         const before = h.received().len;
-        h.told(h.conn.stream_event(page));
+        h.event_send(page);
         var ticks: u32 = 0;
         while (h.sent == round + 1) : (ticks += 1) {
             try std.testing.expect(h.conn.stream_sending());
@@ -371,7 +386,7 @@ test "stream: the client closes while a send and the receive are in flight" {
     try h.tick_until_sent(1);
     // The client stops reading: the next event waits in the kernel.
     h.io.stall_client(client, true);
-    h.told(h.conn.stream_event("<p>b</p>"));
+    h.event_send("<p>b</p>");
     for (0..5) |_| h.tick();
     try std.testing.expect(h.conn.stream_sending());
     try std.testing.expectEqual(@as(u32, 2), h.io.pending_on(h.fd));
@@ -391,7 +406,7 @@ test "stream: the server ends a stream while a send and the receive are in fligh
     try h.open("<p>a</p>");
     try h.tick_until_sent(1);
     h.io.stall_client(client, true);
-    h.told(h.conn.stream_event("<p>b</p>"));
+    h.event_send("<p>b</p>");
     h.tick();
     try std.testing.expect(h.conn.stream_sending());
 
@@ -430,7 +445,7 @@ test "stream: a request with bytes after it is closed unanswered, and the caller
     h.io.connect_client(client, listen_fd);
     h.fd = h.io.try_accept(listen_fd).?;
     h.conn.on_accept(h.fd);
-    h.io.inject_get_datastar(client, "/live");
+    h.io.inject_get_stream(client, "/live", build);
     h.io.inject_bytes(client, "G");
     h.tick();
     try std.testing.expectEqual(.ready, h.conn.state);
@@ -446,62 +461,106 @@ test "stream: a request with bytes after it is closed unanswered, and the caller
     try std.testing.expectEqual(@as(usize, 0), h.received().len);
 }
 
-/// Refuse the request with a retry of `retry_ms`, and tick until the
-/// refusal is sent: held, its receive armed, nothing more to send.
-fn refuse_sent(h: *Harness, retry_ms: u32, cookie: ?[]const u8) !void {
+/// What `client` was sent after `headers`: chunks, then the terminating
+/// chunk, which this takes off.
+fn received_ended(h: *const Harness, headers: []const u8) ![]const u8 {
+    const received = h.received();
+    try std.testing.expect(std.mem.startsWith(u8, received, headers));
+    try std.testing.expect(std.mem.endsWith(u8, received, "\r\n" ++ sse.stream_end_chunk));
+    return received[headers.len .. received.len - sse.stream_end_chunk.len];
+}
+
+test "stream: one the server finishes ends with the terminating chunk, after a send in flight" {
+    const h = try Harness.create(seed_testing());
+    defer h.destroy();
+
+    for ([_]bool{ false, true }) |in_flight| {
+        try h.open("<p>a</p>");
+        try h.tick_until_sent(1);
+        const before = h.received().len;
+        if (in_flight) {
+            h.io.stall_client(client, true);
+            h.event_send("<p>b</p>");
+            for (0..5) |_| h.tick();
+            try std.testing.expect(h.conn.stream_sending());
+        }
+        h.conn.stream_finish();
+        if (in_flight) {
+            try std.testing.expectEqual(.ending, h.conn.state);
+            h.io.stall_client(client, false);
+        }
+        try h.tick_until_free();
+        const received = h.received();
+        const ended = received.len - sse.stream_end_chunk.len;
+        try std.testing.expectEqualStrings(sse.stream_end_chunk, received[ended..]);
+        if (in_flight) {
+            try expect_event_chunk(received[before..ended], "<p>b</p>");
+        } else {
+            try std.testing.expectEqual(before, ended);
+        }
+    }
+}
+
+/// Refuse the request with a retry of `retry_ms`: `.ending`, or, when it
+/// was all sent within the call, already shut down.
+fn refuse(h: *Harness, retry_ms: u32, cookie: ?[]const u8) !void {
     try h.request();
     h.sent = 0;
     h.closed = 0;
-    h.told(h.conn.stream_refuse(retry_ms, cookie));
-    try std.testing.expectEqual(.refusing, h.conn.state);
-    for (0..ticks_max) |_| {
-        if (h.sent == 1) break;
-        h.tick();
-    } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(.refusing, h.conn.state);
+    h.conn.stream_refuse(retry_ms, cookie);
+    try std.testing.expect(h.conn.state == .ending or h.conn.state == .closing);
     try std.testing.expectEqual(.recv, h.conn.recv_completion.operation);
-    try std.testing.expectEqual(.none, h.conn.send_completion.operation);
 }
 
-test "stream: a refusal is the headers and a retry, held until ended, without the last chunk" {
+test "stream: a refusal is the headers, a retry and the terminating chunk, and it is over" {
     const h = try Harness.create(seed_testing());
     defer h.destroy();
 
     const cookie = "Set-Cookie: __Host-tiger_id=abc; Path=/; HttpOnly\r\n";
-    try refuse_sent(h, 5_250, cookie);
-    // Held: ticks pass, and it is neither ended nor sent anything more.
-    const sent_len = h.received().len;
-    for (0..100) |_| h.tick();
-    try std.testing.expectEqual(.refusing, h.conn.state);
-    try std.testing.expect(!h.io.clients[client].server_closed);
-    try std.testing.expectEqual(sent_len, h.received().len);
-    try std.testing.expectEqual(@as(u32, 1), h.sent);
-
-    h.conn.refusal_end();
+    try refuse(h, 5_250, cookie);
     try h.tick_until_free();
-    const received = h.received();
+    // Its end is the connection's own: the server is told it is closed,
+    // never that a send of a stream ended.
+    try std.testing.expectEqual(@as(u32, 0), h.sent);
     const headers = sse.stream_status_and_headers ++ cookie ++ "\r\n";
-    try std.testing.expect(std.mem.startsWith(u8, received, headers));
-    try expect_one_chunk(received[headers.len..], "retry: 5250\n\n");
+    try expect_one_chunk(try received_ended(h, headers), "retry: 5250\n\n");
 }
 
-test "stream: a refusal held is ended at once by a client that leaves or sends a byte" {
-    var prng = PRNG.from_seed_testing();
-    const h = try Harness.create(prng.int(u64));
+test "stream: a refusal its client does not read is cut, or ended by a client that leaves" {
+    const h = try Harness.create(seed_testing());
     defer h.destroy();
 
-    for (0..2) |round| {
-        try refuse_sent(h, 5_000, null);
-        const mark = marks.check("refusal: ended by the client");
-        switch (round) {
-            0 => h.io.disconnect_client(client),
-            1 => h.io.inject_bytes(client, "G"),
-            else => unreachable,
+    // Every send goes to the kernel, which a stalled client leaves there.
+    h.io.send_now_fault_probability = PRNG.ratio(1, 1);
+    const End = enum { cut_by_server, client_leaves, client_byte };
+    for (std.enums.values(End)) |end| {
+        try refuse_stalled(h);
+        // It waits: ticks pass, and nothing is sent.
+        for (0..100) |_| h.tick();
+        try std.testing.expectEqual(.ending, h.conn.state);
+        try std.testing.expectEqual(@as(u32, 2), h.io.pending_on(h.fd));
+        const mark = marks.check(switch (end) {
+            .cut_by_server => "stream: its terminating chunk not sent in its hold",
+            .client_leaves, .client_byte => "stream: ended by the client while ending",
+        });
+        switch (end) {
+            .cut_by_server => h.conn.ending_cut(),
+            .client_leaves => h.io.disconnect_client(client),
+            .client_byte => h.io.inject_bytes(client, "G"),
         }
         try h.tick_until_free();
         try mark.expect_hit();
-        try expect_one_chunk(h.received()[stream_headers.len..], "retry: 5000\n\n");
+        try std.testing.expectEqual(@as(usize, 0), h.received().len);
     }
+}
+
+fn refuse_stalled(h: *Harness) !void {
+    try h.request();
+    h.sent = 0;
+    h.closed = 0;
+    h.io.stall_client(client, true);
+    h.conn.stream_refuse(5_000, null);
+    try std.testing.expectEqual(.ending, h.conn.state);
 }
 
 test "stream: a connection is used again after a stream, and no completion of it comes back" {
@@ -538,7 +597,17 @@ test "stream: a connection is used again after a stream, and no completion of it
 }
 
 /// What a random stream does next.
-const Action = enum { event, heartbeat, stall, unstall, tick, client_close, client_byte, end };
+const Action = enum {
+    event,
+    heartbeat,
+    stall,
+    unstall,
+    tick,
+    client_close,
+    client_byte,
+    finish,
+    end,
+};
 
 test "stream: random events, stalls and ends keep every completion accounted for" {
     // Streams opened, sent pages and heartbeats with random sends,
@@ -569,6 +638,8 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
     // The bytes of the sends told ended: all of them.
     var sent_len: usize = 0;
     var sends: u32 = 1;
+    var finished = false;
+    var client_ended = false;
     for (0..200) |step| {
         if (h.sent == sends) sent_len = expected_len;
         if (h.conn.state != .streaming) break;
@@ -579,7 +650,7 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
                 if (action == .event) {
                     page = page_lines(&page_buf, @intCast(step), prng.range_inclusive(u32, 1, 200));
                     expected_len = append_event(expected, expected_len, page);
-                    h.told(h.conn.stream_event(page));
+                    h.event_send(page);
                 } else {
                     expected_len = append_stream_bytes(expected, expected_len, "3\r\n:\n\n\r\n");
                     h.told(h.conn.stream_heartbeat());
@@ -588,6 +659,14 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
             },
             .tick => h.tick(),
             .end => if (prng.chance(PRNG.ratio(1, 10))) h.conn.stream_end(),
+            .finish => if (prng.chance(PRNG.ratio(1, 10))) {
+                h.conn.stream_finish();
+                // Its reader reads: the chunk behind a send in progress
+                // is sent too, unless the client is gone.
+                if (h.io.clients[client].connected) h.io.stall_client(client, false);
+                expected_len = append_stream_bytes(expected, expected_len, sse.stream_end_chunk);
+                finished = true;
+            },
             .stall, .unstall, .client_close, .client_byte => |action| {
                 // A client that went away does nothing more.
                 if (!h.io.clients[client].connected) continue;
@@ -596,9 +675,11 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
                     .unstall => h.io.stall_client(client, false),
                     .client_close => if (prng.chance(PRNG.ratio(1, 10))) {
                         h.io.disconnect_client(client);
+                        client_ended = true;
                     },
                     .client_byte => if (prng.chance(PRNG.ratio(1, 10))) {
                         h.io.inject_bytes(client, "G");
+                        client_ended = true;
                     },
                     else => unreachable,
                 }
@@ -607,7 +688,9 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
     }
     if (h.conn.state == .streaming) h.conn.stream_end();
     try h.tick_until_free();
-    if (h.sent == sends) sent_len = expected_len;
+    if (h.sent == sends and !finished) sent_len = expected_len;
+    // Finished with a reader that reads on: all of it, its end included.
+    if (finished and !client_ended) sent_len = expected_len;
     const received = h.received();
     try std.testing.expect(received.len >= sent_len);
     try std.testing.expectEqualSlices(u8, expected[0..received.len], received);
@@ -622,7 +705,7 @@ fn append_stream_bytes(expected: []u8, len: usize, bytes: []const u8) usize {
 /// the event, CR LF.
 fn append_event(expected: []u8, len: usize, page: []const u8) usize {
     var event_buf: [64 * 1024]u8 = undefined;
-    const event = event_buf[0..sse.encode_patch_event(&event_buf, page)];
+    const event = event_of(&event_buf, page);
     var head_buf: [16]u8 = undefined;
     const head = std.fmt.bufPrint(&head_buf, "{x}\r\n", .{event.len}) catch unreachable;
     var position = append_stream_bytes(expected, len, head);

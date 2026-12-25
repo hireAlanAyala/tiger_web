@@ -1,5 +1,9 @@
 # Design 002: Always 200
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The rule stands: every answer is 200. A
+call's failure is the engine's notice, not a Datastar event.
+
 ## Problem
 
 Tiger_web returned HTTP 4xx/5xx status codes for application errors:

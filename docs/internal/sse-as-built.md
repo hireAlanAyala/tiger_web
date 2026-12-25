@@ -1,5 +1,9 @@
 # SSE and live updates: what exists (2026-12-05)
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Its events and its request header no
+longer exist.
+
 Written before any design for delivering a worker's completion to a
 browser, at the owner's request: the existing architecture first, no
 new primitive. This file describes; it proposes nothing.

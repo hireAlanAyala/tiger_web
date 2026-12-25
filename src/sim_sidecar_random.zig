@@ -9,7 +9,6 @@ const assert = std.debug.assert;
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const handler_random = @import("framework/handler_random.zig");
-const http_response = @import("framework/http_response.zig");
 const sim_io = @import("sim_io.zig");
 const native_script = sidecar_harness.native_script;
 const native_path = sidecar_harness.native_path;
@@ -118,13 +117,13 @@ test "random: a native handle and render draw from the operation's seed, the sam
     h.connect_sidecar();
     h.connect_http();
     native_script.dispatch_count = 0;
-    // A page one byte over what a Datastar event holds: the writes are
+    // A page one byte over what the engine's event holds: the writes are
     // saved, the page is not shown, and the failure page names the
     // operation's reference.
-    native_script.render_len = http_response.page_max(.connection, true) + 1;
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    native_script.render_len = sidecar_harness.Server.Answers.native_page_max + 1;
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const response = h.wait_response() orelse return error.TestUnexpectedResult;
-    try response.expect_failure_datastar(.saved_not_shown);
+    try response.expect_failure_notice(.saved_not_shown);
     const reference = response.reference() orelse return error.TestUnexpectedResult;
 
     const seed = native_script.random_seed_seen orelse return error.TestUnexpectedResult;

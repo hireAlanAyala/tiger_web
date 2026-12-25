@@ -42,7 +42,7 @@
 //
 // Only the engine's answers carry a sig, run, placement or removal
 // piece: to a request the page's script did not send (a navigation of a
-// page without the engine, a Datastar request) an answer with one fails,
+// page without the engine) an answer with one fails,
 // nothing of it applied (`items_undeliverable`). A navigation's answer
 // is the page whole: one that places or removes fails too
 // (`items_unplaceable`).

@@ -1,5 +1,9 @@
 # Decision: "It's a teapot"
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The philosophy stands; where a Datastar
+request is named below, read a call of the engine.
+
 The owner's philosophy, inherited from Datastar's founder: when you
 control both sides, a traditional HTTP status is not how anyone learns
 what happened. It governs two relationships, and the idea is the same

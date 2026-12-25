@@ -557,6 +557,8 @@ const Watcher = struct {
     events: u64,
     page: [page_max]u8,
     page_len: u32,
+    /// The terminating chunk of the stream now open was read.
+    ended_whole: bool,
 };
 
 fn watcher_visitor(index: u8) u128 {
@@ -767,6 +769,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
         .events = 0,
         .page = undefined,
         .page_len = 0,
+        .ended_whole = false,
     };
 
     env.answer = try allocator.alloc(u8, answer_max);
@@ -1373,7 +1376,7 @@ fn watchers_poll(env: *Env) void {
     }
 }
 
-/// A Datastar GET of the watcher's account, with its own visitor.
+/// The watcher's stream request, on its account's page, with its own visitor.
 fn watcher_ask(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     assert(watcher.state == .connecting);
@@ -1388,18 +1391,20 @@ fn watcher_ask(env: *Env, index: u8) void {
         .user = 0,
         .issued_ms = sim_io.cookie_issued_ms,
     } };
-    env.io.inject_get_datastar(watcher_client_first + index, path);
+    env.io.inject_get_stream(watcher_client_first + index, path, App.engine_build);
     env.io.cookie = cookie;
     watcher.state = .opening;
     watcher.floor = env.model.commits;
     watcher.events = 0;
     watcher.page_len = 0;
+    watcher.ended_whole = false;
 }
 
 /// The answer to the watcher's GET: a stream's headers and its first
 /// event, or, when its first page was not given (its first render
 /// failed, or its stream was ended first), the headers, one `retry`
-/// chunk and the connection's end. Never the failure page.
+/// chunk, the terminating chunk and the connection's end. Never the
+/// failure page.
 fn watcher_open_read(env: *Env, index: u8) void {
     const watcher = &env.watchers[index];
     assert(watcher.state == .opening);
@@ -1436,7 +1441,7 @@ fn watcher_open_read(env: *Env, index: u8) void {
     if (std.mem.startsWith(u8, rest[line_end + 2 ..], "retry: ")) {
         // The connection ends after it: nothing more is sent.
         if (!io_client.server_closed) return;
-        assert(rest.len == line_end + 2 + size + 2);
+        assert(std.mem.eql(u8, rest[line_end + 2 + size + 2 ..], sse.stream_end_chunk));
         env.stats.streams_retried += 1;
         watcher_reconnect(env, index);
         return;
@@ -1457,17 +1462,25 @@ fn watcher_events_take(env: *Env, index: u8) void {
         const data = io_client.recv_buf[0..io_client.recv_len];
         const line_end = std.mem.indexOf(u8, data, "\r\n") orelse break;
         const size = std.fmt.parseInt(u32, data[0..line_end], 16) catch unreachable;
-        // A stream never sends the terminating chunk.
-        assert(size > 0);
         const chunk_end = line_end + 2 + size + 2;
         if (data.len < chunk_end) break;
         assert(std.mem.eql(u8, data[chunk_end - 2 .. chunk_end], "\r\n"));
+        if (size == 0) {
+            // The terminating chunk: the server ended the stream, and
+            // closes it next.
+            assert(data.len == chunk_end);
+            watcher_consume(env, index, chunk_end);
+            assert(!watcher.ended_whole);
+            watcher.ended_whole = true;
+            break;
+        }
         watcher_event_check(env, index, data[line_end + 2 ..][0..size]);
         watcher_consume(env, index, chunk_end);
     }
     if (!io_client.server_closed) return;
-    // The server ends a stream between sends.
+    // Ended whole: a watcher reads all along, so none is cut.
     assert(io_client.recv_len == 0);
+    assert(watcher.ended_whole);
     env.stats.streams_ended += 1;
     watcher_reconnect(env, index);
 }
@@ -1487,7 +1500,7 @@ fn watcher_event_check(env: *Env, index: u8, event: []const u8) void {
     var event_buffer: [2 * page_max]u8 = undefined;
     for (floor..env.model.commits + 1) |commit| {
         const page = watcher_page(env, index, commit, &page_buffer);
-        const expected = event_buffer[0..sse.encode_patch_event(&event_buffer, page)];
+        const expected = sim_io.page_event(&event_buffer, App.engine_build, page);
         if (!std.mem.eql(u8, expected, event)) continue;
         // A page equal to the last one sent is not sent again.
         if (watcher.events > 0 and std.mem.eql(u8, page, watcher.page[0..watcher.page_len])) {

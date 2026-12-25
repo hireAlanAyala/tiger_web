@@ -75,7 +75,6 @@ pub fn render(ctx: Context) []const u8 {
         \\<head>
         \\<meta charset="utf-8">
         \\<title>Tiger Web</title>
-        \\<script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"></script>
         \\<style>
         \\* { box-sizing: border-box; margin: 0; padding: 0; }
         \\body { font-family: system-ui, sans-serif; background: #f5f5f5; color: #333; padding: 20px; }

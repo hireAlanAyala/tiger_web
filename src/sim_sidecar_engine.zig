@@ -6,7 +6,7 @@
 //!
 //! - A call (`Kissly-Request` and the server's `Kissly-Build`): one
 //!   `kissly` event, its items apart in the list's order, js and signals
-//!   delivered; the same list to a Datastar request is still refused.
+//!   delivered; the same list to a navigation of a write is refused.
 //! - A navigation of a page of the engine: its document, the answer
 //!   script appended, with the policy; `live` for a live page. Any other
 //!   navigation as before.
@@ -147,23 +147,6 @@ test "engine: a call is answered with one kissly event, its items apart, in the 
     try std.testing.expectEqual(rows_before + 1, sidecar_harness.rows_count(&h));
 }
 
-test "engine: the same list to a Datastar request is refused, nothing applied, as before" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    var list_buf: [512]u8 = undefined;
-    h.sidecar.items = list_encode(&list_buf, &items_ordered);
-    h.sidecar.write_sql = row_insert;
-    const rows_before = sidecar_harness.rows_count(&h);
-    h.inject_post_datastar();
-    const response = h.wait_response() orelse return error.TestUnexpectedResult;
-    try response.expect_failure_datastar(.failed);
-    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
-}
-
 test "engine: the same list to a navigation of a write: nothing saved, and its page says why" {
     // A form or a link with no script, or another program such as
     // curl, to a write that is no engine's page: its answer cannot carry
@@ -218,16 +201,6 @@ test "engine: the same list to a navigation of a write: nothing saved, and its p
             return error.TestUnexpectedResult;
         }
     }
-    h.prepare_next_request();
-
-    // A Datastar request ran its page's script: its notice says only
-    // that this could not be done, and the help is the same.
-    h.inject_post_datastar();
-    const datastar = h.wait_response() orelse return error.TestUnexpectedResult;
-    try datastar.expect_failure_datastar(.failed);
-    try std.testing.expect(std.mem.indexOf(u8, datastar.body, "needs its script") == null);
-    try std.testing.expect(std.mem.indexOf(u8, datastar.body, "ctx.dispatch") != null);
-    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
 }
 
 test "engine: a navigation of an engine's page: its document, the script appended, the policy" {
@@ -533,28 +506,10 @@ fn engine_stream_open(h: *TestHarness, client: usize, comptime page: []const u8)
     return error.TestUnexpectedResult;
 }
 
-/// The chunks of a stream after its headers, joined, and whether the
-/// terminating chunk ended them.
-const Chunks = struct { data: []const u8, ended: bool };
-
-fn chunks_of(bytes: []const u8, buf: []u8) !Chunks {
+fn chunks_of(bytes: []const u8, buf: []u8) !sse.StreamChunks {
     try std.testing.expect(std.mem.startsWith(u8, bytes, sse.stream_status_and_headers));
-    var rest = bytes[std.mem.indexOf(u8, bytes, "\r\n\r\n").? + 4 ..];
-    var len: usize = 0;
-    while (rest.len > 0) {
-        const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse return error.TestUnexpectedResult;
-        const size = try std.fmt.parseInt(usize, rest[0..line_end], 16);
-        rest = rest[line_end + 2 ..];
-        if (size == 0) {
-            try std.testing.expectEqualStrings("\r\n", rest);
-            return .{ .data = buf[0..len], .ended = true };
-        }
-        stdx.copy_disjoint(.exact, u8, buf[len..][0..size], rest[0..size]);
-        len += size;
-        try std.testing.expectEqualStrings("\r\n", rest[size..][0..2]);
-        rest = rest[size + 2 ..];
-    }
-    return .{ .data = buf[0..len], .ended = false };
+    const rest = bytes[std.mem.indexOf(u8, bytes, "\r\n\r\n").? + 4 ..];
+    return sse.read_stream_chunks(rest, buf) orelse error.TestUnexpectedResult;
 }
 
 fn events_of(pages: []const []const u8, buf: []u8) []const u8 {
@@ -700,69 +655,6 @@ test "engine stream: another visitor's request of the same page does not replace
     try engine_stream_open(&h, client_first + 1, page_hex);
     try std.testing.expectEqual(@as(u32, 2), h.server.live.open_count());
     try std.testing.expect(connection_of(&h, client_first) != null);
-}
-
-// =====================================================================
-// Both clients' headers on one request: the engine's answer.
-// =====================================================================
-
-/// An engine's call that also says `Datastar-Request`: the engine's
-/// headers win (`server_answers.client_of`), the Datastar header is
-/// ignored.
-const both_headers = call_headers ++ "Datastar-Request: true\r\n";
-
-test "engine: a call with Datastar's header too is the engine's, for a sidecar's operation" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    var list_buf: [512]u8 = undefined;
-    h.sidecar.items = list_encode(&list_buf, &items_ordered);
-    var body_buf: [128]u8 = undefined;
-    const body = h.post_body(&body_buf);
-    h.io.inject_post_with_headers(TestHarness.http_slot, "/products", body, both_headers);
-    const response = h.wait_response() orelse return error.TestUnexpectedResult;
-    try response.expect_ok();
-    var event_buf: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings(event_of(&event_buf, &items_ordered), response.body);
-}
-
-test "engine: a call with Datastar's header too is the engine's, for a Zig handler's" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    const path = sidecar_harness.native_path;
-    h.io.inject_post_with_headers(TestHarness.http_slot, path, "{}", both_headers);
-    const response = h.wait_response() orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
-}
-
-test "engine stream: a stream's request with Datastar's header too is the engine's stream" {
-    var h: TestHarness = undefined;
-    try h.init();
-    defer h.deinit();
-
-    h.connect_sidecar();
-    h.connect_http();
-    try client_connect(&h, client_first);
-    h.sidecar.route_operation = project.live_operation_two_trips;
-    h.sidecar.route_query_sql = "SELECT id, name FROM collections";
-    const headers = comptime stream_headers(page_hex) ++ "Datastar-Request: true\r\n";
-    h.io.inject_get_with_headers(client_first, collection_path, headers);
-    for (0..ticks_max) |_| {
-        h.tick_all();
-        if (stream_settled(&h, client_first)) break;
-    } else return error.TestUnexpectedResult;
-    try std.testing.expect(connection_of(&h, client_first).?.client() == .engine_stream);
-    var buf: [8 * 1024]u8 = undefined;
-    const chunks = try chunks_of(received(&h, client_first), &buf);
-    var expected_buf: [4 * 1024]u8 = undefined;
-    try std.testing.expectEqualStrings(events_of(&.{"<div>sim</div>"}, &expected_buf), chunks.data);
 }
 
 // =====================================================================
@@ -1279,7 +1171,7 @@ test "engine ending: a client that reads nothing is cut when the hold ends" {
         try std.testing.expectEqual(@as(u32, 1), h.server.live.holds_count);
         const mark = marks.check("stream: its terminating chunk not sent in its hold");
         // Not before the hold's end.
-        for (0..constants.live_refusal_hold_ticks - 1) |_| h.tick_all();
+        for (0..constants.live_ending_hold_ticks - 1) |_| h.tick_all();
         try std.testing.expectEqual(.ending, connection_of(&h, client_first).?.state);
         try wait_closed(&h, client_first);
         try mark.expect_hit();
@@ -1328,7 +1220,7 @@ test "engine ending: the client leaves while ending: freed once, its hold releas
         try std.testing.expectEqual(@as(u32, 0), h.server.live.holds_count);
         try std.testing.expectEqual(@as(u32, 0), h.io.pending_on(fd));
         // Past the hold's end: nothing is cut or freed again.
-        for (0..constants.live_refusal_hold_ticks + 2) |_| h.tick_all();
+        for (0..constants.live_ending_hold_ticks + 2) |_| h.tick_all();
         try std.testing.expectEqual(used - 1, h.server.connections_used);
         try std.testing.expectEqual(@as(u32, 0), h.server.live.open_count());
     }
@@ -1392,9 +1284,7 @@ test "engine native: a Zig handler's page over the engine's limit: saved, not sh
     h.connect_sidecar();
     h.connect_http();
     native_script.dispatch_count = 0;
-    // One byte over the engine's limit, well within a Datastar page's and
-    // a full page's: the warning names the engine's.
-    comptime assert(native_page_max + 1 < http_response.page_max(.connection, true));
+    // One byte over the engine's limit: the warning names it.
     native_script.render_len = native_page_max + 1;
     const op_before = h.wal.?.op;
     const mark = marks.check("render: the page of");
@@ -1510,17 +1400,18 @@ test "request deadline: a stream's request holding its place while it waits is t
 
     h.connect_sidecar();
     slots_hold(&h);
-    // The engine's page stream and a Datastar stream: each takes its
-    // place before the dispatch, and waits for a slot holding it.
+    // Two pages' streams: each takes its place before the dispatch, and
+    // waits for a slot holding it.
     try client_connect_server(&h, client_first);
     h.sidecar.route_operation = project.live_operation_two_trips;
     h.io.inject_get_with_headers(client_first, collection_path, stream_headers(page_hex));
-    const engine_conn = try suspended_wait(&h, client_first, 1);
+    const conn_first = try suspended_wait(&h, client_first, 1);
     try client_connect_server(&h, client_first + 1);
-    h.io.inject_get_datastar(client_first + 1, streams_tests.order_path);
-    const datastar_conn = try suspended_wait(&h, client_first + 1, 2);
+    const headers_other = comptime stream_headers(page_other_hex);
+    h.io.inject_get_with_headers(client_first + 1, streams_tests.order_path, headers_other);
+    const conn_second = try suspended_wait(&h, client_first + 1, 2);
     try std.testing.expectEqual(@as(u32, 2), h.server.live.open_count());
-    for ([_]*Connection{ engine_conn, datastar_conn }) |conn| {
+    for ([_]*Connection{ conn_first, conn_second }) |conn| {
         switch (h.server.live.place_of(h.server.connections, conn)) {
             .held => {},
             .none, .ended => return error.TestUnexpectedResult,
@@ -1535,20 +1426,18 @@ test "request deadline: a stream's request holding its place while it waits is t
     // Both places let go at once; neither request reached a sidecar.
     try std.testing.expectEqual(@as(u32, 0), h.server.live.open_count());
     try std.testing.expectEqual(calls, h.sidecar.calls_processed);
-    // The engine's: the retry, then the terminating chunk.
-    for (0..ticks_max) |_| {
-        if (h.io.clients[client_first].server_closed) break;
-        h.tick_server();
-    } else return error.TestUnexpectedResult;
-    var buf: [1024]u8 = undefined;
-    const engine_chunks = try chunks_of(received(&h, client_first), &buf);
-    try std.testing.expect(engine_chunks.ended);
-    try std.testing.expect(std.mem.startsWith(u8, engine_chunks.data, "retry: "));
-    try std.testing.expect(failure_page.notice_of(engine_chunks.data) == null);
-    // Datastar's: the retry, held, never the terminating chunk.
-    const datastar_chunks = try chunks_of(received(&h, client_first + 1), &buf);
-    try std.testing.expect(!datastar_chunks.ended);
-    try std.testing.expect(std.mem.startsWith(u8, datastar_chunks.data, "retry: "));
+    // Each is told the retry, then the terminating chunk, and no notice.
+    for ([_]usize{ client_first, client_first + 1 }) |client| {
+        for (0..ticks_max) |_| {
+            if (h.io.clients[client].server_closed) break;
+            h.tick_server();
+        } else return error.TestUnexpectedResult;
+        var buf: [1024]u8 = undefined;
+        const chunks = try chunks_of(received(&h, client), &buf);
+        try std.testing.expect(chunks.ended);
+        try std.testing.expect(std.mem.startsWith(u8, chunks.data, "retry: "));
+        try std.testing.expect(failure_page.notice_of(chunks.data) == null);
+    }
     for (0..ticks_max) |_| {
         if (h.server.live.holds_count == 0) break;
         h.tick_server();

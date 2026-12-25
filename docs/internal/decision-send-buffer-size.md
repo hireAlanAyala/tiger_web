@@ -1,5 +1,9 @@
 # Decision: send_buf_max = 64KB
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** The Zig shop's lists link to their next
+page instead of loading it on scroll.
+
 ## Context
 
 Each connection embeds a send buffer for the HTTP response. The

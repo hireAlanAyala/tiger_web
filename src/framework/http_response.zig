@@ -124,48 +124,34 @@ pub const ResponseBuffer = enum {
     }
 };
 
-/// The most bytes of page one response can carry: what is left of the
-/// buffer it is encoded into once the response's own bytes are in it.
+/// The most bytes of page a navigation's answer can carry, in a page
+/// that does not use the engine: what the header reserve before the
+/// body (512, which holds the longest headers with a cookie and the
+/// engine's policy) leaves of the buffer the answer is encoded into.
 ///
-/// - A full page: the header reserve before the body (512, which holds
-///   the longest headers with a cookie and the engine's policy).
-/// - A Datastar request: the event stream's headers with room for the
-///   longest cookie (`sse.headers_max`, 352), then one patch event's
-///   framing around the page (`sse.patch_event_overhead`, 48). That is
-///   for a page of one line: every line break in it adds a data line's
-///   prefix (`sse.patch_event_line_overhead`, 15 bytes; 14 for a CR LF),
-///   so a Datastar page's room depends on what it holds, and
-///   `page_fits` is the check. This bound is the necessary half of it.
+/// | buffer                 | the page             |
+/// |------------------------|----------------------|
+/// | connection's, 65,536   | 65,536-512 = 65,024  |
+/// | large, 131,072         | 131,072-512 = 130,560|
 ///
-/// The largest page, in bytes, for each (for Datastar, of one line):
-///
-/// | buffer                 | full page            | Datastar                  |
-/// |------------------------|----------------------|---------------------------|
-/// | connection's, 65,536   | 65,536-512 = 65,024  | 65,536-352-48 = 65,136    |
-/// | large, 131,072         | 131,072-512 = 130,560| 131,072-352-48 = 130,672  |
-///
-/// A sidecar's page is held to the smallest of every form's,
+/// The engine's own answers are measured below, on their items. A
+/// sidecar's page is held to the smallest of every form's,
 /// `answer_page_max` (130,320), by the SDK.
 ///
 /// No length on the way is narrower than 32 bits: the response's offset
 /// and length (`Response`), the connection's send positions, and
-/// Content-Length, formatted from a u32 (6 digits here). The event
-/// stream carries no length.
+/// Content-Length, formatted from a u32 (6 digits here).
 ///
 /// Why these buffers: `http.send_buf_max` (64 KiB per connection, a
 /// benchmarked decision) and `http.response_large_max` (128 KiB,
 /// borrowed by a sidecar's page over 64 KiB) say why.
 ///
-/// What a page over it gets, and who checks (`page_fits` for each): a
-/// sidecar's page that does not fit a large buffer is refused with its
-/// whole handle answer when the server reads the RESULT, before any of
-/// its writes are applied (`server.zig`, `page_refused`); one that fits
-/// a large buffer and not the connection's borrows one, or is refused
-/// the same way when all are held. The SDK refuses at the render a
-/// page over the large full-page budget (`answer.ts`, `page_max` in the
-/// vectors): the CALL does not say whether the request is Datastar's,
-/// so a Datastar page within that budget that does not fit once
-/// encoded is the server's to refuse alone.
+/// What a page over it gets, and who checks: the SDK refuses at the
+/// render a page over `answer_page_max` (`answer.ts`, `page_max` in the
+/// vectors), and the server where it reads the answer, before any of
+/// its writes are applied; one that fits a large buffer and not the
+/// connection's borrows one, or is refused the same way when all are
+/// held (`server.zig`, `page_buffer_reserve`).
 ///
 /// Native handlers have the connection's budget only, and borrow
 /// nothing: a native page is rendered straight into the connection's
@@ -173,12 +159,8 @@ pub const ResponseBuffer = enum {
 /// is bounded by the project at compile time (`list_max` in the shop's
 /// `message.zig`); one over it still stops the server, in the HTML
 /// writer or in `encode_response`.
-pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
-    const datastar_reserve: u32 = sse.headers_max + sse.patch_event_overhead;
-    return if (is_datastar_request)
-        buffer.size() - datastar_reserve
-    else
-        buffer.size() - header_reserve;
+pub fn page_max(buffer: ResponseBuffer) u32 {
+    return buffer.size() - header_reserve;
 }
 
 /// The most bytes of page a handle answer can carry: the page of one
@@ -191,24 +173,19 @@ pub fn page_max(buffer: ResponseBuffer, is_datastar_request: bool) u32 {
 /// | form                    | budget in a large buffer, one line       |
 /// |-------------------------|------------------------------------------|
 /// | a full page             | 131,072-512 = 130,560                    |
-/// | Datastar's event        | 131,072-352-48 = 130,672                 |
 /// | the engine's event      | 131,072-352-102 = 130,618                |
 /// | the engine's document   | 131,072-512-240 = 130,320 (live; 130,325)|
 ///
 /// What the SDK cannot see stays the server's to refuse, as the
 /// render's failure (nothing applied, the sidecar kept): a page of many
-/// lines whose lines' framing does not fit (Datastar's and the engine's
-/// events give each line a data line of its own), and a live page's
-/// document or event over a stream's event (`engine_stream_event_max`).
+/// lines whose lines' framing does not fit (the engine's events give
+/// each line a data line of its own), and a live page's document or
+/// event over a stream's event (`stream_event_max`).
 /// A page over this one number broke the protocol: the SDK refuses it at
 /// the render, the server where it reads the answer
-/// (`sidecar_answer.zig`, `items_read`), whatever the form. Before the
-/// engine this was 130,672, Datastar's budget, and a full page between
-/// 130,561 and 130,672 passed the SDK and failed at the server.
-pub const answer_page_max: u32 = @min(
-    @min(page_max(.large, false), page_max(.large, true)),
-    @min(engine_event_page_max, engine_document_page_max),
-);
+/// (`sidecar_answer.zig`, `items_read`), whatever the form.
+pub const answer_page_max: u32 =
+    @min(page_max(.large), engine_event_page_max, engine_document_page_max);
 
 /// The html of one item of one line that the engine's call event holds
 /// in a large buffer: the event's headers, its head and stamp, the
@@ -226,32 +203,8 @@ comptime {
     assert(answer_page_max == engine_document_page_max);
     assert(engine_event_page_max == 130_618);
     // At the limit, a page of one line fits every form.
-    assert(answer_page_max <= page_max(.large, false));
-    assert(answer_page_max <= page_max(.large, true));
-}
-
-/// Whether `page` fits the response it is for, in `buffer`, once
-/// encoded: a full page within `page_max`; a Datastar page as its
-/// patch event (`sse.patch_event_size`, one data line per line of the
-/// page) within what the event stream's headers leave of the buffer.
-///
-/// The worst case is a Datastar page of only line breaks (LF or CR),
-/// each byte a line of its own, 16 bytes in the event: such a page fits
-/// up to 4,071 bytes in a connection's buffer and 8,167 in a large one,
-/// where a page of one line fits up to 65,136 and 130,672. A page that
-/// does not fit is refused whole, as any page over its budget is (the
-/// callers: `server.zig`, `commit_render` for a native page,
-/// `page_refused` and `page_buffer_reserve` for a sidecar's), never cut:
-/// `encode_response` (`src/app.zig`) stops the server on one.
-///
-/// What it costs: a Datastar page is read once to count its line
-/// breaks, at most 128 KiB, per check. A full page is not read.
-pub fn page_fits(buffer: ResponseBuffer, is_datastar_request: bool, page: []const u8) bool {
-    if (!is_datastar_request) return page.len <= page_max(buffer, false);
-    // A page longer than the one-line bound cannot fit: no need to read it.
-    if (page.len > page_max(buffer, true)) return false;
-    const event_max = buffer.size() - sse.headers_max;
-    return sse.patch_event_size(page) <= event_max;
+    assert(answer_page_max <= page_max(.large));
+    assert(answer_page_max <= engine_event_page_max);
 }
 
 comptime {
@@ -259,22 +212,10 @@ comptime {
     // rather than underflowing at runtime (TB's `message_buffer.zig`
     // shape: comptime asserts guard a specific unsafe operation).
     assert(http.send_buf_max > header_reserve);
-    assert(http.send_buf_max > sse.headers_max + sse.patch_event_overhead);
-    assert(page_max(.connection, false) == 65_024);
-    assert(page_max(.connection, true) == 65_136);
-    assert(page_max(.large, false) == 130_560);
-    assert(page_max(.large, true) == 130_672);
+    assert(page_max(.connection) == 65_024);
+    assert(page_max(.large) == 130_560);
     // A large page is one a connection's buffer cannot hold.
-    assert(page_max(.large, false) > page_max(.connection, true));
-    // The worst case of `page_fits`: a Datastar page of only line
-    // breaks, 16 bytes each in the event. The largest such page that
-    // fits, and one byte more that does not.
-    const line_break_event_bytes = sse.patch_event_line_overhead + 1;
-    for ([_]ResponseBuffer{ .connection, .large }, [_]u32{ 4_071, 8_167 }) |buffer, breaks_max| {
-        const event_max = buffer.size() - sse.headers_max;
-        assert(sse.patch_event_overhead + line_break_event_bytes * breaks_max <= event_max);
-        assert(sse.patch_event_overhead + line_break_event_bytes * (breaks_max + 1) > event_max);
-    }
+    assert(page_max(.large) > page_max(.connection));
     // The event stream's headers keep 256 bytes for a cookie
     // (`sse.headers_max`): the longest the server writes fits.
     const sse_headers_without_cookie = sse.headers_max - 256;
@@ -287,58 +228,31 @@ comptime {
         sse.headers_max);
 }
 
-/// The most bytes of page a stream's event carries, for a page of one
-/// line: what a connection's own buffer (`http.send_buf_max`) leaves
-/// once the answer that opens a stream is in it, the longest of its
-/// parts (`sse.encode_stream_open`): the headers with room for the
-/// longest cookie and the chunk's size line (`sse.stream_event_offset`,
-/// 391), the event's framing (`sse.patch_event_overhead`, 48) and the
-/// chunk's CR LF. 65,536 - 391 - 48 - 2 = 65,095.
+/// The most bytes of a stream's event, its first or a later one: what a
+/// connection's own buffer (`http.send_buf_max`) leaves once the answer
+/// that opens a stream is in it, the longest of its parts
+/// (`sse.stream_open_frame`): the headers with room for the longest
+/// cookie and the chunk's size line (`sse.stream_event_offset`, 391),
+/// and the chunk's CR LF. 65,536 - 391 - 2 = 65,143.
 ///
-/// One bound for every event of a stream, its first or a later one: a
-/// page fits a stream or does not, whenever it is rendered. A stream
-/// never borrows a large buffer (`response_pool.zig`): one per stream
-/// would be held for the stream's whole life.
-pub const stream_page_max: u32 = http.send_buf_max - sse.stream_event_offset -
-    sse.patch_event_overhead - sse.stream_chunk_tail.len;
+/// One bound for every event of a stream: a page fits a stream or does
+/// not, whenever it is rendered. A stream never borrows a large buffer
+/// (`response_pool.zig`): one per stream would be held for the stream's
+/// whole life.
+pub const stream_event_max = http.send_buf_max - sse.stream_event_offset -
+    sse.stream_chunk_tail.len;
 
-/// Whether `page` fits an event of a stream once encoded, beside
-/// `page_fits` for an answer that is not a stream: its patch event
-/// (one data line per line of the page) and the chunk around it, after
-/// a stream's headers, within a connection's own buffer. The caller is
-/// the server, before it sends a stream's page: one that does not fit
-/// is a render that failed (`docs/internal/decision-live-updates.md`, "Failure").
-/// `connection.zig` stops the server on one that reaches it.
-///
-/// The worst case is a page of only line breaks, 16 bytes each in the
-/// event: such a page fits up to 4,068 bytes, where a page of one line
-/// fits up to 65,095.
-///
-/// What it costs: a page within `stream_page_max` is read once to
-/// count its line breaks, at most 64 KiB.
-pub fn stream_page_fits(page: []const u8) bool {
-    // A page longer than the one-line bound cannot fit: no need to read it.
-    if (page.len > stream_page_max) return false;
-    return sse.patch_event_size(page) <= stream_event_max;
-}
-
-/// The most bytes of a stream's event: what a connection's buffer
-/// leaves after the headers, the chunk's size line and its CR LF.
-const stream_event_max = http.send_buf_max - sse.stream_event_offset - sse.stream_chunk_tail.len;
+/// The most bytes of a live page that is one html item of one line: a
+/// stream's event less its head and stamp and the item's data line.
+/// Each line break takes a data line of its own, and each further item
+/// its framing: `stream_event_fits` is the check.
+pub const stream_page_max: u32 = stream_event_max -
+    (kissly.event_empty_size + kissly.html_line_overhead);
 
 comptime {
     assert(sse.stream_event_offset == 391);
-    assert(stream_page_max == 65_095);
-    assert(stream_page_max == stream_event_max - sse.patch_event_overhead);
-    // The worst case of `stream_page_fits`: a page of only line breaks,
-    // 16 bytes each in the event. The largest such page that fits, and
-    // one byte more that does not.
-    const line_break_event_bytes = sse.patch_event_line_overhead + 1;
-    assert(sse.patch_event_overhead + line_break_event_bytes * 4_068 <= stream_event_max);
-    assert(sse.patch_event_overhead + line_break_event_bytes * 4_069 > stream_event_max);
-    // A stream's page is one a connection's buffer holds as a Datastar
-    // answer that is not a stream, too: a stream's framing is the larger.
-    assert(stream_page_max < page_max(.connection, true));
+    assert(stream_event_max == 65_143);
+    assert(stream_page_max == 65_041);
     // The stream's headers keep 256 bytes for a cookie, as an SSE
     // answer's (`sse.stream_headers_max`): the longest the server
     // writes fits.
@@ -375,12 +289,9 @@ pub fn engine_document_size(items: []const kissly.Item, live: bool) usize {
 /// `stream_event_max` for a live operation's every answer: its events,
 /// and its document at the navigation too, so that a page that loads is
 /// a page whose updates fit (section 3).
-pub fn engine_stream_event_fits(items: []const kissly.Item) bool {
+pub fn stream_event_fits(items: []const kissly.Item) bool {
     return kissly.event_size(items) <= stream_event_max;
 }
-
-/// The most bytes of a live event: `stream_event_max`, for messages.
-pub const engine_stream_event_max = stream_event_max;
 
 /// Write HTTP headers right-aligned into the reserved space before the body.
 /// Always 200 OK — see decisions/always-200.md. `policy`: a document of

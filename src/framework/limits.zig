@@ -136,7 +136,7 @@ pub const met = [_]Limit{
     .{
         .group = .pages,
         .name = "http_response.page_max",
-        .value = http_response.page_max(.large, false),
+        .value = http_response.page_max(.large),
         .unit = .bytes,
         .what = "A page a handler renders",
         .why = "A page over a connection's own 64 KiB borrows a 128 KiB buffer; a larger page " ++
@@ -415,7 +415,7 @@ const not_met = [_][]const u8{
     "live_retry_min_ms",
     "live_retry_max_ms",
     "live_refusal_bucket_ms",
-    "live_refusal_hold_ms",
+    "live_ending_hold_ms",
     "live_spread_percent",
     // http.zig
     "request_size_min",

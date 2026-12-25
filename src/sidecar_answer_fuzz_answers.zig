@@ -36,7 +36,6 @@ const Row = answer_fuzz.Row;
 const SessionShape = answer_fuzz.SessionShape;
 const Verdict = answer_fuzz.Verdict;
 const answer_form_engine = answer_fuzz.answer_form_engine;
-const answer_form_stream = answer_fuzz.answer_form_stream;
 const answer_max = answer_fuzz.answer_max;
 const buffer_size = answer_fuzz.buffer_size;
 const declaration_sql = answer_fuzz.declaration_sql;
@@ -58,7 +57,6 @@ const route_body_at = answer_fuzz.route_body_at;
 const route_operation = answer_fuzz.route_operation;
 const route_operations = answer_fuzz.route_operations;
 const sdk_page_max = answer_fuzz.sdk_page_max;
-const stream_datastar_page_max = answer_fuzz.stream_datastar_page_max;
 const taken_email = answer_fuzz.taken_email;
 const users_pool = answer_fuzz.users_pool;
 const worker_operations = answer_fuzz.worker_operations;
@@ -141,8 +139,8 @@ pub fn handle_shape_valid(env: *Env, context: HandleContext) HandleShape {
         shape.status_unknown = true;
         if (shape.writes > 0 or shape.dispatches > 0 or prng.boolean()) shape.keep = 1;
     }
-    // A short page now and then of many lines: a data line each in an
-    // event, Datastar's or the engine's.
+    // A short page now and then of many lines: a data line each in
+    // the engine's event.
     if (shape.page_len <= 300 and prng.chance(PRNG.ratio(1, 3))) shape.line_breaks = true;
     items_settle(prng, &shape, context.form != null);
     return shape;
@@ -169,7 +167,7 @@ pub fn handle_shape_fails(env: *Env, context: HandleContext) HandleShape {
     // Now and then with a page in a large buffer, which the failure
     // must give back.
     if (context.form) |form| {
-        if (env.prng.boolean() and !answer_form_stream(form)) {
+        if (env.prng.boolean() and form != .stream_event) {
             shape.line_breaks = false;
             shape.page_len = env.prng.range_inclusive(
                 u32,
@@ -192,7 +190,7 @@ pub fn page_len_random(env: *Env, context: HandleContext) u32 {
     const connection_max = page_budget(form, .connection, context.live);
     const large_max = page_budget(form, .large, context.live);
     // A stream's first event has one budget, a connection's buffer's.
-    assert((connection_max == large_max) == answer_form_stream(form));
+    assert((connection_max == large_max) == (form == .stream_event));
     if (connection_max == large_max) {
         return switch (prng.int_inclusive(u8, 7)) {
             0 => 0,
@@ -222,7 +220,7 @@ pub fn handle_shape_limit(env: *Env, context: HandleContext) HandleShape {
         .page_len = if (context.form == null) 0 else prng.int_inclusive(u32, 64),
     };
     // With no browser, a budget of either form of a page.
-    const form = context.form orelse if (prng.boolean()) AnswerForm.datastar else .page;
+    const form = context.form orelse if (prng.boolean()) AnswerForm.engine_event else .page;
     switch (limit) {
         .writes_at => shape.writes = protocol.writes_max,
         .writes_over => shape.writes = protocol.writes_max + 1,
@@ -381,7 +379,7 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
         assert(shape.items_fault == .script_valid);
         return .refuse_kept;
     }
-    const stream = if (context.form) |form| answer_form_stream(form) else false;
+    const stream = if (context.form) |form| form == .stream_event else false;
     // A live operation's answer that opens a stream changes no session:
     // a violation (`stream_page_refused`). A revoke from a read is
     // refused above.
@@ -394,13 +392,9 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
         if (engine) {
             if (!list.engine_fits) return .refuse_kept;
         } else {
-            // Letters: one line, its event's size its page's and the
-            // framing.
-            const fits = if (form == .stream_datastar)
-                page_len <= stream_datastar_page_max
-            else
-                page_len <= page_max(.large, form == .datastar);
-            if (!fits) return .refuse_kept;
+            // The document's budget is over the SDK's.
+            assert(form == .page);
+            assert(page_len <= page_max(.large));
         }
     } else if (list.count > 0) {
         // A submitted operation's or a cron's: no browser, no render,
@@ -411,11 +405,10 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
     // Over a connection's own buffer: a large one, or none free. A
     // stream's event is sent from the connection's own.
     if (context.form != null and !stream) {
-        const form = context.form.?;
         const large = if (engine)
             list.engine_size > buffer_size(.connection)
         else
-            page_len > page_max(.connection, form == .datastar);
+            page_len > page_max(.connection);
         if (large and context.pool_free == 0) return .nothing_applied;
     }
     if (shape.fails_index != null) return .fail;
@@ -484,7 +477,7 @@ pub fn engine_measure(list: *List, bytes: []const u8, form: AnswerForm, live: bo
         return;
     };
     const sizes = engine_sizes(form, live, items);
-    if (form == .stream_engine) {
+    if (form == .stream_event) {
         // A stream's first event, in the connection's own buffer.
         list.engine_size = sizes.event;
         list.engine_fits = sizes.event <= engine_stream_event_max;

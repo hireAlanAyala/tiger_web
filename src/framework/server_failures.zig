@@ -248,8 +248,8 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             if (retry_ms != null) assert(client == .engine_stream);
             // Only a navigation's page says more than its outcome.
             if (words != .outcome) assert(client == .navigation);
-            const is_datastar_request = switch (client) {
-                // The engine's call: its notice, the record in it in
+            switch (client) {
+                // The engine's: its notice, the record in it in
                 // development (`failure_page.write_engine`).
                 .engine_call, .engine_stream => return failure_page.write_engine(
                     buffer,
@@ -260,23 +260,14 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                     reference,
                     server.failure_development,
                 ),
-                .navigation => false,
-                .datastar => true,
-            };
+                .navigation => {},
+            }
             const development = server.failure_development orelse
-                return failure_page.write(
-                    buffer,
-                    outcome,
-                    words,
-                    is_datastar_request,
-                    set_cookie,
-                    reference,
-                );
+                return failure_page.write(buffer, outcome, words, set_cookie, reference);
             return failure_page.write_development(
                 buffer,
                 outcome,
                 words,
-                is_datastar_request,
                 set_cookie,
                 reference,
                 development,
@@ -310,7 +301,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, 1);
             comptime assert(failure_page.development_response_size_max <= http.send_buf_max);
             // The engine's call: its notice, the page's outcome, and in
-            // development the same section the other clients are shown.
+            // development the same section a navigation is shown.
             const client = conn.client();
             const retry_ms = Server.StreamRenders.poll_retry(server, conn);
             const len = switch (client) {
@@ -332,22 +323,14 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                         null,
                         null,
                     ),
-                .navigation, .datastar => if (server.failure_development != null)
+                .navigation => if (server.failure_development != null)
                     failure_page.write_refused_development(
                         &conn.send_buf,
-                        client == .datastar,
                         @tagName(decision),
                         headers,
                     )
                 else
-                    failure_page.write(
-                        &conn.send_buf,
-                        .failed,
-                        .outcome,
-                        client == .datastar,
-                        null,
-                        null,
-                    ),
+                    failure_page.write(&conn.send_buf, .failed, .outcome, null, null),
             };
             assert(len > 0);
             server.respond(conn, 0, len, .close);

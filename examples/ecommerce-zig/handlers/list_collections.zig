@@ -87,10 +87,10 @@ pub fn render(ctx: Context) []const u8 {
         const last_id = items[items.len - 1].id;
         pos += t.html.raw(
             ctx.render_buf[pos..],
-            "<div data-on-intersect=\"@get('/collections?cursor=",
+            "<a href=\"/collections?cursor=",
         );
         pos += t.html.uuid(ctx.render_buf[pos..], last_id);
-        pos += t.html.raw(ctx.render_buf[pos..], "')\"></div>");
+        pos += t.html.raw(ctx.render_buf[pos..], "\">More collections</a>");
     }
 
     return ctx.render_buf[0..pos];

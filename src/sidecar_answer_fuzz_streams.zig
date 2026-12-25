@@ -27,12 +27,10 @@ const HandleRenderSeen = answer_fuzz.HandleRenderSeen;
 const Headers = answer_fuzz.Headers;
 const ModelItem = answer_fuzz.ModelItem;
 const ModelOut = answer_fuzz.ModelOut;
-const RequestForm = answer_fuzz.RequestForm;
 const StreamClient = answer_fuzz.StreamClient;
 const StreamPlan = answer_fuzz.StreamPlan;
 const answer_check = answer_fuzz.answer_check;
 const answer_form_of = answer_fuzz.answer_form_of;
-const answer_form_stream = answer_fuzz.answer_form_stream;
 const calls_answer = answer_fuzz.calls_answer;
 const client_close_wait = answer_fuzz.client_close_wait;
 const client_connect = answer_fuzz.client_connect;
@@ -45,7 +43,6 @@ const engine_event_model = answer_fuzz.engine_event_model;
 const entry_appended = answer_fuzz.entry_appended;
 const http_client = answer_fuzz.http_client;
 const issued_choose = answer_fuzz.issued_choose;
-const items_page = answer_fuzz.items_page;
 const items_parse = answer_fuzz.items_parse;
 const kills_take = answer_fuzz.kills_take;
 const live_route_operation = answer_fuzz.live_route_operation;
@@ -94,26 +91,20 @@ pub fn cookie_planned(env: *Env, visitor: u128) void {
     env.io.cookie = .{ .raw = auth.sign_cookie(&request.cookie_buf, identity, test_key) };
 }
 
-/// The headers of a planned stream request: Datastar's, or the
-/// engine's stream (`Kissly-Stream`, its build) of its page, a call when
-/// its order is not 0.
+/// The headers of a planned stream request: `Kissly-Stream` and the
+/// server's build, of its page; a call when its order is not 0.
 pub fn headers_planned(plan: StreamPlan) Headers {
-    return switch (plan.form) {
-        .datastar => .{ .datastar = true, .kissly = null, .build = .absent, .stream = false },
-        .engine => .{
-            .datastar = false,
-            .kissly = .{ .page = plan.page, .order = plan.order },
-            .build = .right,
-            .stream = true,
-        },
-        .page => unreachable,
+    return .{
+        .kissly = .{ .page = plan.page, .order = plan.order },
+        .build = .right,
+        .stream = true,
     };
 }
 
 /// A stream request to keep: mostly by the visitor that holds most
-/// kept streams, so that it fills its places; the engine's or
-/// Datastar's; for the engine, now and then the key of a stream the
-/// visitor holds, and now and then a call (an order not 0). On a stream
+/// kept streams, so that it fills its places; as often as not
+/// the key of a stream the visitor holds, and now and then a call (an
+/// order not 0). On a stream
 /// client that holds no stream, one ended by its client when none is.
 pub fn stream_plan_make(env: *Env) StreamPlan {
     const prng = &env.prng;
@@ -127,25 +118,22 @@ pub fn stream_plan_make(env: *Env) StreamPlan {
     const visitor = visitors_pool[
         if (prng.chance(PRNG.ratio(3, 4))) fullest else prng.index(&visitors_pool)
     ];
-    const form: RequestForm = if (prng.boolean()) .engine else .datastar;
     var page = pages_pool[prng.index(&pages_pool)];
-    if (form == .engine and prng.boolean()) {
+    if (prng.boolean()) {
         for (&env.streams) |*stream| {
-            if (stream.state != .open or stream.form != .engine) continue;
-            if (stream.visitor != visitor) continue;
+            if (stream.state != .open or stream.visitor != visitor) continue;
             page = stream.page;
             break;
         }
     }
-    const order: u32 = if (form == .engine and prng.chance(PRNG.ratio(1, 4)))
+    const order: u32 = if (prng.chance(PRNG.ratio(1, 4)))
         prng.range_inclusive(u32, 1, std.math.maxInt(u32))
     else
         0;
     return .{
         .client = stream_client_free(env, visitor),
         .visitor = visitor,
-        .form = form,
-        .page = if (form == .engine) page else 0,
+        .page = page,
         .order = order,
     };
 }
@@ -188,9 +176,7 @@ pub fn stream_room_refused(env: *const Env, plan: StreamPlan) bool {
     var certain: u32 = 0;
     for (&env.streams) |*stream| {
         if (stream.state != .open or stream.visitor != plan.visitor) continue;
-        if (plan.form == .engine and stream.form == .engine and stream.page == plan.page) {
-            return false;
-        }
+        if (stream.page == plan.page) return false;
         if (!stream.end_may and !stream.end_must) certain += 1;
     }
     assert(certain <= constants.live_streams_per_visitor_max);
@@ -209,10 +195,9 @@ pub fn stream_client_close(env: *Env) void {
 }
 
 /// A stream's response, once its first chunk is whole: the first event,
-/// a retry, or for the engine's call its failure's notice (for the
-/// engine, either of these with the terminating chunk after it). Its
-/// body is that chunk's bytes. A stream stays open; a Datastar refusal
-/// is held: neither waits for the server to close.
+/// a retry, or for a call its failure's notice (either of these with the
+/// terminating chunk after it). Its body is that chunk's bytes. A stream
+/// stays open: it does not wait for the server to close.
 pub fn stream_response_read(env: *Env) ?SimIO.HttpResponse {
     const client = &env.io.clients[env.request.client];
     const bytes = client.recv_buf[0..client.recv_len];
@@ -230,18 +215,13 @@ pub fn stream_response_read(env: *Env) ?SimIO.HttpResponse {
     const data = chunk.data;
     const after = rest[chunk.len..];
     const retry = std.mem.startsWith(u8, data, "retry: ");
-    const notice = !retry and env.request.form == .engine and
-        failure_page.notice_of(data) != null;
+    const notice = !retry and failure_page.notice_of(data) != null;
     var consumed: usize = header_end + 4 + chunk.len;
-    if ((retry or notice) and env.request.form == .engine) {
+    if (retry or notice) {
         // Ended cleanly: the terminating chunk, and nothing after it.
         if (after.len < sse.stream_end_chunk.len) return null;
         assert(std.mem.eql(u8, after, sse.stream_end_chunk));
         consumed += sse.stream_end_chunk.len;
-    }
-    if (retry and env.request.form == .datastar) {
-        // A Datastar stream is never ended with the terminating chunk.
-        assert(!std.mem.startsWith(u8, after, "0\r\n"));
     }
     env.request.stream_response = if (retry) .retry else if (notice) .notice else .event;
     env.request.stream_consumed = @intCast(consumed);
@@ -299,9 +279,9 @@ pub fn stream_place_check(env: *Env) void {
 /// What the server must end a kept stream within, once it has a reason
 /// to: at the commit of a session change or a revoke, at the re-render
 /// that failed last, at the first event of a request of its key, at its
-/// lifetime's end (`ServerStreams.periodic`, every tick); then the
-/// engine's terminating chunk is sent within its hold.
-pub const stream_end_ticks_max = constants.live_refusal_hold_ticks + 100;
+/// lifetime's end (`ServerStreams.periodic`, every tick); then its
+/// terminating chunk is sent within its hold.
+pub const stream_end_ticks_max = constants.live_ending_hold_ticks + 100;
 
 /// A kept stream's lifetime, counted from when it was kept: it opened at
 /// most a request's ticks before, and lives its lifetime spread by
@@ -545,10 +525,7 @@ pub fn stream_read(env: *Env, index: usize) void {
     if (stream.end_must) {
         if (now -% stream.end_must_tick > stream_end_ticks_max) {
             std.debug.panic("sidecar answer fuzz: a kept stream the server must have ended " ++
-                "is open (reason={s} form={s})", .{
-                @tagName(stream.end_reason),
-                @tagName(stream.form),
-            });
+                "is open (reason={s})", .{@tagName(stream.end_reason)});
         }
         return;
     }
@@ -572,13 +549,13 @@ pub fn client_consume(client: *SimIO.SimClient, len: usize) void {
     client.recv_len = @intCast(remaining);
 }
 
-/// A kept stream's event: the page of the re-render taken last, in the
-/// stream's form, every byte, from this file's models.
+/// A kept stream's event: the page of the re-render taken last, every
+/// byte, from this file's models.
 pub fn stream_event_check(env: *Env, stream: *StreamClient, data: []const u8) void {
     const len = stream.pending_len orelse
         @panic("sidecar answer fuzz: a kept stream was sent an event no page was taken for");
     const list = stream.pending[0..len];
-    const expected = stream_event_model(env, stream.form, list);
+    const expected = stream_event_model(env, list);
     assert(std.mem.eql(u8, data, expected));
     stdx.copy_disjoint(.exact, u8, stream.last[0..len], list);
     stream.last_len = len;
@@ -586,49 +563,20 @@ pub fn stream_event_check(env: *Env, stream: *StreamClient, data: []const u8) vo
     env.stats.rerenders_sent += 1;
 }
 
-/// The event a stream of `form` is sent for a page of `list`: Datastar's
-/// patch event of its html joined, or the engine's `kissly` event of its
-/// items under the list's sum. Written into `env.expected_buf`.
-pub fn stream_event_model(env: *Env, form: RequestForm, list: []const u8) []const u8 {
+/// The event a stream is sent for a page of `list`: the `kissly` event
+/// of its items under the list's sum. Written into `env.expected_buf`.
+pub fn stream_event_model(env: *Env, list: []const u8) []const u8 {
     var out: ModelOut = .{ .buf = env.expected_buf };
-    switch (form) {
-        .datastar => {
-            const page_len = items_page(list, env.page_buf).?;
-            datastar_event_model(&out, env.page_buf[0..page_len]);
-        },
-        .engine => {
-            var items_buf: [protocol.items_max]ModelItem = undefined;
-            const items = items_parse(list, &items_buf).?;
-            engine_event_model(&out, checksum(list), items);
-        },
-        .page => unreachable,
-    }
+    var items_buf: [protocol.items_max]ModelItem = undefined;
+    const items = items_parse(list, &items_buf).?;
+    engine_event_model(&out, checksum(list), items);
     return env.expected_buf[0..out.len];
 }
 
-/// Datastar's patch event of `page`: a data line of `elements` for each
-/// of its lines (cut at CR LF, CR or LF; an empty page one empty line),
-/// then the blank line.
-pub fn datastar_event_model(out: *ModelOut, page: []const u8) void {
-    out.raw("event: datastar-patch-elements\n");
-    var start: usize = 0;
-    // Bounded: a line for each line break, and the last.
-    for (0..page.len + 1) |_| {
-        const end = std.mem.indexOfAnyPos(u8, page, start, "\r\n");
-        out.raw("data: elements ");
-        out.raw(page[start .. end orelse page.len]);
-        out.raw("\n");
-        const at = end orelse break;
-        const crlf = page[at] == '\r' and at + 1 < page.len and page[at + 1] == '\n';
-        start = at + @as(usize, if (crlf) 2 else 1);
-    } else unreachable;
-    out.raw("\n");
-}
-
 /// A kept stream's end, seen by its client: the server had a reason to
-/// end it, or a request of its key is being given its first event. The
-/// engine's ends with the terminating chunk; Datastar's is cut, with at
-/// most part of the chunk being sent.
+/// end it, or a request of its key is being given its first event. It
+/// ends with the terminating chunk: its client reads all along, so none
+/// is cut at its hold.
 pub fn stream_ended(env: *Env, index: usize, clean: bool) void {
     const stream = &env.streams[index];
     const client_index = stream_client_first + index;
@@ -636,18 +584,14 @@ pub fn stream_ended(env: *Env, index: usize, clean: bool) void {
     if (!stream.end_may and !stream.end_must) {
         if (!replace_pending(env, stream)) {
             std.debug.panic("sidecar answer fuzz: a kept stream ended with no reason the " ++
-                "server has to end it (form={s} clean={}): a request of its key not yet " ++
-                "given its first event ends it?", .{ @tagName(stream.form), clean });
+                "server has to end it (clean={}): a request of its key not yet given " ++
+                "its first event ends it?", .{clean});
         }
         env.request.replaced_early = true;
         stream.end_reason = .replaced;
     }
-    if (stream.form == .engine) {
-        assert(clean);
-    } else {
-        assert(!clean);
-        if (client.recv_len > 0) stream_cut_check(env, stream, client.recv_buf[0..client.recv_len]);
-    }
+    assert(clean);
+    assert(client.recv_len == 0);
     env.stats.streams_server_ended += 1;
     switch (stream.end_reason) {
         .none => unreachable,
@@ -661,27 +605,6 @@ pub fn stream_ended(env: *Env, index: usize, clean: bool) void {
     if (client.connected) env.io.disconnect_client(client_index);
 }
 
-/// What a cut stream's client holds past its last whole chunk: part of
-/// the chunk of a heartbeat or of the page taken last.
-pub fn stream_cut_check(env: *Env, stream: *StreamClient, bytes: []const u8) void {
-    const line_end = std.mem.indexOf(u8, bytes, "\r\n") orelse {
-        assert(bytes.len < sse.stream_chunk_head_max);
-        return;
-    };
-    const size = std.fmt.parseInt(u32, bytes[0..line_end], 16) catch unreachable;
-    const data = bytes[line_end + 2 ..];
-    if (size == stream_heartbeat.len and std.mem.startsWith(u8, stream_heartbeat, data)) return;
-    const len = stream.pending_len.?;
-    const expected = stream_event_model(env, stream.form, stream.pending[0..len]);
-    assert(size == expected.len);
-    if (data.len <= expected.len) {
-        assert(std.mem.startsWith(u8, expected, data));
-    } else {
-        assert(std.mem.eql(u8, data[0..expected.len], expected));
-        assert(std.mem.startsWith(u8, "\r\n", data[expected.len..]));
-    }
-}
-
 /// A planned request of `stream`'s key is in flight, and the server has
 /// opened its stream with its first event: rule 2 ends the stream it
 /// replaces then, and not before.
@@ -689,7 +612,6 @@ pub fn replace_pending(env: *Env, stream: *const StreamClient) bool {
     const request = &env.request;
     if (!request.active) return false;
     const plan = request.plan orelse return false;
-    if (plan.form != .engine or stream.form != .engine) return false;
     if (plan.visitor != stream.visitor or plan.page != stream.page) return false;
     const client = &env.io.clients[request.client];
     const received = client.recv_buf[0..client.recv_len];
@@ -722,7 +644,6 @@ pub fn stream_adopt(env: *Env) void {
     const last_len = request.stream_list_len;
     stream_reset(stream);
     stream.state = .open;
-    stream.form = plan.form;
     stream.visitor = plan.visitor;
     stream.user = context.user;
     stream.page = plan.page;
@@ -731,11 +652,9 @@ pub fn stream_adopt(env: *Env) void {
     stream.active_tick = now;
     stream.doomed = env.prng.chance(PRNG.ratio(1, 6));
     env.stats.streams_kept += 1;
-    if (plan.form != .engine) return;
     for (&env.streams, 0..) |*other, other_index| {
         if (other_index == index or other.state != .open) continue;
-        if (other.form != .engine or other.visitor != plan.visitor) continue;
-        if (other.page != plan.page) continue;
+        if (other.visitor != plan.visitor or other.page != plan.page) continue;
         stream_end_expect(env, other, .replaced, true);
     }
 }
@@ -851,7 +770,7 @@ pub fn park_answer(env: *Env, call: Call, index: usize) void {
     env.stats.results += 1;
     const free = env.server.response_pool.free_count();
     assert(free == constants.response_large_buffers_max - parks_large(env));
-    const page_len = prng.range_inclusive(u32, page_max(.connection, false) + 1, sdk_page_max());
+    const page_len = prng.range_inclusive(u32, page_max(.connection) + 1, sdk_page_max());
     var encoder: Encoder = .{ .buf = env.answer };
     answer_head_write(&encoder);
     encoder.int(u8, 1);
@@ -1092,7 +1011,6 @@ pub fn pipeline_response_check(
     }
     switch (request.form) {
         .page => env.stats.pipelined_page += 1,
-        .datastar => env.stats.pipelined_datastar += 1,
         .engine => env.stats.pipelined_engine += 1,
     }
     return request.close_expected;
@@ -1123,9 +1041,10 @@ pub fn stream_response_check(env: *Env, response: SimIO.HttpResponse) void {
     assert(request.stream);
     assert(response.status_code == 200);
     cookie_check(env, response, .none);
-    // The engine's stream request that is a call: its handler's failure
+    // A stream request that is a call: its handler's failure
     // is told with the notice, not a retry (rule 3).
-    const call = request.form == .engine and request.dispatch.order != 0;
+    assert(request.form == .engine);
+    const call = request.dispatch.order != 0;
     // Its place may have been ended while it rendered (a revoke of its
     // user): told to ask again, whatever its answer.
     const ended = request.stream_ended or request.user_ambiguous;
@@ -1135,7 +1054,7 @@ pub fn stream_response_check(env: *Env, response: SimIO.HttpResponse) void {
             assert(!request.stream_ended);
             assert(request.stream_held);
             assert(!request.stream_ambiguous);
-            assert(answer_form_stream(request.answer_form));
+            assert(request.answer_form == .stream_event);
             switch (request.expect) {
                 .page => {
                     assert(request.session == .none);

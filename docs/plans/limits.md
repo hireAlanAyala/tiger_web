@@ -1,5 +1,9 @@
 # Limits: a proposal for the owner
 
+**2026-12-25: Datastar was deleted from the framework; the project's own
+browser engine replaced it.** Its budgets below no longer exist; the
+limits in force are `docs/guide/reference-limits.md`.
+
 Status: **the limits are approved and in the code** (owner, 2026-12-07:
 "i like the limits"; put in on 2026-12-09 by the commits from "the
 pipeline slots are allocated at startup" (92f8e1e) to "an unknown key

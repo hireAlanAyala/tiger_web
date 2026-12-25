@@ -12,7 +12,6 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
 const marks = @import("framework/marks.zig");
-const http_response = @import("framework/http_response.zig");
 const constants = @import("framework/constants.zig");
 const sim_io = @import("sim_io.zig");
 const test_key = sim_io.test_key;
@@ -175,7 +174,7 @@ test "sessions: a cross-site write is refused before it is anyone's; from the si
     // handler, mints no visitor and sets no cookie (the browser keeps
     // its own), and leaves no record (no slot). The page names the cause
     // and the headers, escaped, with `--failures-on-page`.
-    for ([_]bool{ false, true }) |is_datastar_request| {
+    for ([_]bool{ false, true }) |is_call| {
         var h: TestHarness = undefined;
         try h.init();
         defer h.deinit();
@@ -187,7 +186,8 @@ test "sessions: a cross-site write is refused before it is anyone's; from the si
         h.io.cookie = .none;
         h.sidecar.write_sql = row_new;
         h.sidecar.session = .{ .sign_in = user_signed_in };
-        const datastar = "Datastar-Request: true\r\nConnection: close\r\n";
+        const call = "Kissly-Request: 0000000000000000000000000000a11e 1\r\n" ++
+            sidecar_harness.engine_build_header;
         const site_other = "Host: shop.example\r\nOrigin: https://<evil>.example\r\n";
         const site_own = "Host: shop.example\r\nOrigin: https://shop.example\r\n";
         const calls_before = h.sidecar.call_times_count;
@@ -196,11 +196,11 @@ test "sessions: a cross-site write is refused before it is anyone's; from the si
             TestHarness.http_slot,
             "/products",
             h.post_body(&body_buffer),
-            if (is_datastar_request) datastar ++ site_other else site_other,
+            if (is_call) call ++ site_other else site_other,
         );
         const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-        if (is_datastar_request) {
-            try resp.expect_failure_datastar(.failed);
+        if (is_call) {
+            try resp.expect_failure_notice(.failed);
         } else {
             try resp.expect_failure(.failed);
         }
@@ -224,7 +224,7 @@ test "sessions: a cross-site write is refused before it is anyone's; from the si
             TestHarness.http_slot,
             "/products",
             h.post_body(&body_buffer),
-            if (is_datastar_request) datastar ++ site_own else site_own,
+            if (is_call) call ++ site_own else site_own,
         );
         const resp_site = h.wait_response() orelse return error.TestUnexpectedResult;
         try resp_site.expect_ok();
@@ -511,10 +511,10 @@ test "sessions: the page of writes saved and not shown carries the session's coo
     h.connect_http();
     native_script.dispatch_count = 0;
     native_script.session = .{ .sign_in = user_signed_in };
-    native_script.render_len = http_response.page_max(.connection, true) + 1;
-    h.io.inject_post_datastar(TestHarness.http_slot, native_path, "");
+    native_script.render_len = sidecar_harness.Server.Answers.native_page_max + 1;
+    h.io.inject_post_call(TestHarness.http_slot, native_path, "", App.engine_build);
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
-    try resp.expect_failure_datastar(.saved_not_shown);
+    try resp.expect_failure_notice(.saved_not_shown);
     _ = try cookie_naming(&h, resp, .{
         .visitor = default_identity.visitor,
         .user = user_signed_in,
