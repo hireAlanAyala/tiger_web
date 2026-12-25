@@ -6,6 +6,56 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#95](https://github.com/hireAlanAyala/tiger_web/pull/95)
+
+  The build refuses a handler's SQL that does not fit the project's tables. Before, a misspelt
+  column passed the build and failed every request that ran it.
+
+  - Each statement is prepared by SQLite on the tables `schema.sql` makes, with the refusals the
+    server has (`src/framework/authorizer.zig`). New errors: `sql_column_unknown`,
+    `sql_table_unknown`, `sql_not_prepared`, and `sql_values_count` for a call that gives another
+    number of values than its SQL has parameters.
+  - Breaking for a project whose SQL never worked: SQL that always fails is an error of the build,
+    also where the handler catches it.
+  - `schema_object_differs` and `schema_rows_differ` show the first difference from both sides.
+
+- [#91](https://github.com/hireAlanAyala/tiger_web/pull/91)
+
+  A new project type-checks, says once why its handlers do not load, and installs with no
+  advisory. Before, `npx tsc --noEmit` gave 14 errors inside the SDK, and one mistake at load was
+  printed again at every start of every sidecar process.
+
+  - A project made before this needs Node's types to type-check:
+    `npm install -D @types/node@22.19.17`.
+  - A sidecar that cannot start writes why in the file `TIGERWEB_START_FAILURE` names. The server
+    says it whole once, and in one line a minute while it goes on. Without the file it is printed
+    at each start, as before.
+  - tsx is 4.22.5, with esbuild 0.28.1.
+
+- [#88](https://github.com/hireAlanAyala/tiger_web/pull/88)
+
+  Each request slot in shared memory is held by the server or by one process, never both (rule
+  H, the hand-off). Before, a slot whose CALL the server gave up (a stream's client gone) was
+  given to the next CALL at once, while the process that took the first could still be writing
+  its answer: the late answer stood where the next one was read, that answer was lost, and the
+  process it went to was killed at the time limit though it had done nothing wrong.
+
+  - Each CALL is published under a fresh number, and the slot returns to the server only once
+    the process writes that number to `done` as its final store, or once the process is reaped.
+    Giving a CALL up stores `cancel` and takes nothing away; the CALL's time limit runs on per
+    slot, and new CALLs go to the process with the least in hand: the slots it holds and the
+    requests between their round trips that will call it next.
+  - A server started with `--sidecar` and no command, which sees no reap, has a quarantined slot
+    back when its process finishes the CALL later.
+  - An answer the process finished with that is not whole (no answer, a wrong CRC, another
+    request's id) fails its request at once, instead of at the time limit.
+  - The TypeScript sidecar maps request areas through a read-only descriptor, so they cannot be
+    written, and handlers get their own copy of each CALL.
+  - Breaking: sidecar protocol 24. The request region's slot header is six 8-byte words and the
+    frames' lengths and checksums, in a block of 64 KiB, and the region's header is padded to
+    one. A sidecar of protocol 23 is refused at READY; rebuild against this server. Failure
+    records of protocol 23 are no longer replayed.
+
 - [#89](https://github.com/hireAlanAyala/tiger_web/pull/89)
 
   **Breaking.** A project's tables change in numbered migrations (`migrations/0001_name.sql`),

@@ -501,6 +501,17 @@ session, over every call `--failures-calls` kept.
   `--all` each handlers' process leads a process group of its own, and
   the group is sent SIGKILL when the process ends, whether it answered
   or not (an answered process that did not end would hold the wait).
+  The group is then waited for whole, not its leader alone: the leader
+  is `sh` (dash forks the command it is given `-c`, it does not exec
+  it), and `node` is its child. Killed together, `sh` ends at once and
+  `node`, its heap and threads torn down, after; replay waited for `sh`
+  alone and returned while `node` was still ending, in the project's
+  directory, where the test's `/proc` check found it now and then on a
+  loaded machine (3 runs in 12 with six busy loops beside it). Replay
+  is made the reaper of its handlers' orphans (`PR_SET_CHILD_SUBREAPER`)
+  and waits for every process of the group (`waitpid(-group)`) until it
+  has none left: when it returns, nothing it started is ending. Linux
+  only; elsewhere a command that execs `node` leaves none.
   The CALL is said as a difference (`no answer in 10 s: its process was
   killed`), counted with them, and the run goes on: the exit is 1. A
   READY not given in time refuses the run, as a process that ends
@@ -540,7 +551,10 @@ session, over every call `--failures-calls` kept.
   project's directory (`/proc`); without the limit the test fails at
   its own (checked by planting it). A handlers' process is node and the
   esbuild service tsx starts, both in its group; with the kill and the
-  wait planted away, the `/proc` check names both. esbuild ends by
+  wait planted away, the `/proc` check names both. That the group is
+  waited for whole is a unit test of `replay_command.zig` (a command
+  whose `sh` forks a child that does not end: after the end a signal 0
+  to the group finds none; without `group_reap` it fails every run). esbuild ends by
   itself when node's pipe closes, so a kill of node alone also leaves
   nothing today; the group is killed so that nothing a handler or a
   loader starts depends on that. An export replays the same way; a

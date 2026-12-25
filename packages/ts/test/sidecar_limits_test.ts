@@ -22,10 +22,10 @@ import { join } from "node:path";
 import { submittedOf } from "../src/dispatch.ts";
 import { status_unknown_max } from "../src/answer.ts";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
-import { crcFrame, HEADER_OFFSETS, REGION_OFFSETS } from "../src/shm_layout.ts";
+import { crcFrame, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
   buildCallFrame, cell_value_max, declarations_max, frame_max, operation_context_size, page_max,
-  ItemKind, items_max, ProcessRole, queries_max, ResultFlag, sql_max, writes_max,
+  ItemKind, items_max, ProcessRole, queries_max, RequestRegion, ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -419,9 +419,10 @@ const registry: SidecarRegistry = {
   buildDigest: 0xd16e57n << 64n | 0xb0b1dn,
 };
 
-// --- The region, as the server makes it: one slot of frame_max each way.
-const slotPair = HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max * 2;
-const regionSize = REGION_OFFSETS.REGION_HEADER_SIZE + slotPair;
+// --- The region, as the server makes it: one slot of frame_max each way,
+// under rule H (shm_layout.json, request_region).
+const slotPair = RequestRegion.blockSize + frame_max * 2;
+const regionSize = RequestRegion.regionHeaderSize + slotPair;
 const shmName = `tiger-sdk-limits-test-${process.pid}`;
 const shmFile = `/dev/shm/${shmName}`;
 {
@@ -433,7 +434,8 @@ const shmFile = `/dev/shm/${shmName}`;
 const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string>)[process.arch];
 const addon = createRequire(import.meta.url)(`../native/dist/${arch}-linux/shm.node`);
 const region: Buffer = addon.mmapShm(`/${shmName}`, regionSize);
-const slot = REGION_OFFSETS.REGION_HEADER_SIZE;
+const slot = RequestRegion.regionHeaderSize;
+let assignmentNext = RequestRegion.assignmentFirst;
 
 // The control socket: the sidecar names its process in READY, and runs
 // only the CALLs that name it.
@@ -513,26 +515,29 @@ async function call(
 /** Give the sidecar a CALL whose args are exactly these, time and all. */
 async function callRaw(name: string, args: Uint8Array): Promise<{ flag: number; data: Uint8Array }> {
   requestId += 1n;
-  const request = region.subarray(slot + HEADER_OFFSETS.SLOT_HEADER_SIZE);
+  // Publish, as the server does: the frame, its length and CRC, owner,
+  // then the assignment.
+  const request = region.subarray(slot + RequestRegion.requestAreaOffset);
   const length = buildCallFrame(request, requestId, name, args);
-  region.writeUInt32LE(length, slot + HEADER_OFFSETS.REQUEST_LEN);
-  region.writeUInt32LE(crcFrame(length, request), slot + HEADER_OFFSETS.REQUEST_CRC);
-  region[slot + HEADER_OFFSETS.SLOT_STATE] = 1;
-  region.writeBigUInt64LE(processId, slot + HEADER_OFFSETS.OWNER);
-  const answered = region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ);
-  const serverSeq = region.readUInt32LE(slot + HEADER_OFFSETS.SERVER_SEQ);
-  region.writeUInt32LE(serverSeq + 1, slot + HEADER_OFFSETS.SERVER_SEQ);
+  region.writeUInt32LE(length, slot + RequestRegion.requestLen);
+  region.writeUInt32LE(crcFrame(length, request), slot + RequestRegion.requestCrc);
+  region.writeBigUInt64LE(processId, slot + RequestRegion.owner);
+  const assignment = assignmentNext;
+  assignmentNext += RequestRegion.assignmentStep;
+  region.writeBigUInt64LE(assignment, slot + RequestRegion.assignment);
+  const finished = () => region.readBigUInt64LE(slot + RequestRegion.done) === assignment;
   for (let i = 0; i < 2000; i++) {
-    if (region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ) !== answered) break;
+    if (finished()) break;
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
-  if (region.readUInt32LE(slot + HEADER_OFFSETS.SIDECAR_SEQ) === answered) {
-    throw new Error(`no answer to ${name}`);
-  }
-  const responseLength = region.readUInt32LE(slot + HEADER_OFFSETS.RESPONSE_LEN);
-  const response = region.subarray(
-    slot + HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max,
-    slot + HEADER_OFFSETS.SLOT_HEADER_SIZE + frame_max + responseLength);
+  if (!finished()) throw new Error(`no answer to ${name}`);
+  const responseLength = region.readUInt32LE(slot + RequestRegion.responseLen);
+  const response = Buffer.from(region.subarray(
+    slot + RequestRegion.requestAreaOffset + frame_max,
+    slot + RequestRegion.requestAreaOffset + frame_max + responseLength));
+  // The slot is the server's again.
+  region.writeBigUInt64LE(0n, slot + RequestRegion.assignment);
+  if (responseLength === 0) throw new Error(`${name} was finished with nothing`);
   if (response.readBigUInt64BE(1) !== requestId) throw new Error(`answer to another request`);
   return { flag: response[9], data: Uint8Array.from(response.subarray(10)) };
 }

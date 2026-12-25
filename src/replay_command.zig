@@ -38,6 +38,7 @@
 //! answer.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const failure_record = @import("framework/failure_record.zig");
 const protocol = @import("framework/protocol.zig");
@@ -832,9 +833,9 @@ const HandlersProcess = struct {
     /// What the handlers print: the terminal's (one replay), or held
     /// back (`--all`: `run_all` says why). Held back, the process leads
     /// a process group of its own, killed whole when it ends
-    /// (`all_call_timeout_ms`), and its input does not block. Shown, it
-    /// stays in replay's group, the terminal's: a debugger reads the
-    /// terminal, and Ctrl-C reaches it.
+    /// (`all_call_timeout_ms`) and waited for whole (`group_reap`), and
+    /// its input does not block. Shown, it stays in replay's group, the
+    /// terminal's: a debugger reads the terminal, and Ctrl-C reaches it.
     const Output = enum { shown, held_back };
 
     /// A frame, or why there is none.
@@ -868,6 +869,8 @@ const HandlersProcess = struct {
         const frame = try allocator.create([protocol.frame_max]u8);
         errdefer allocator.destroy(frame);
 
+        if (output == .held_back) try reaper_become();
+
         var child = std.process.Child.init(&.{ "sh", "-c", handlers }, allocator);
         child.env_map = &environment;
         child.stdin_behavior = .Pipe;
@@ -880,6 +883,7 @@ const HandlersProcess = struct {
         errdefer {
             if (output == .held_back) group_kill(child.id);
             _ = child.wait() catch {};
+            if (output == .held_back) group_reap(child.id);
         }
 
         if (output == .held_back) {
@@ -899,16 +903,83 @@ const HandlersProcess = struct {
 
     /// Its input closed, it ends. Held back, its group is killed first:
     /// a process that answered and does not end, or never answered,
-    /// would hold the wait forever, and nothing it started is left.
+    /// would hold the wait forever, and nothing it started is left. The
+    /// group is waited for whole, not its leader alone (`group_reap`):
+    /// when this returns, none of its processes is still ending.
     fn end(process: *HandlersProcess) !std.process.Child.Term {
-        if (process.output == .held_back) group_kill(process.child.id);
+        const leader = process.child.id;
+        if (process.output == .held_back) group_kill(leader);
         process.allocator.destroy(process.frame);
         if (process.child.stdin) |stdin| {
             stdin.close();
             process.child.stdin = null;
         }
         process.answers.close();
-        return process.child.wait();
+        // After the leader's wait, which `Child` makes itself: the group
+        // reaped first would take the leader's exit from it.
+        const term = process.child.wait();
+        if (process.output == .held_back) group_reap(leader);
+        return term;
+    }
+
+    /// This process made the reaper of what a held-back process leaves
+    /// (`PR_SET_CHILD_SUBREAPER`, which needs no privilege): a process
+    /// of its group whose parent ends is then this process's child, not
+    /// the system's reaper's, and `group_reap` waits for it. The command
+    /// is `sh -c <handlers>`, and `sh` forks the handlers' `node` (dash
+    /// does not exec the command it is given): the group's leader is
+    /// `sh`, and `node` its child. Killed together, `sh` ends at once
+    /// and `node`, its heap and threads torn down, after: waited for by
+    /// nobody here, it went on ending after replay had returned, in the
+    /// project's directory (`test-project`'s "replay --all ... each
+    /// alone" counted it). Set at each start, so that no held-back
+    /// process runs without it; setting it again changes nothing.
+    ///
+    /// Linux only. Elsewhere there is no such reaper, and a process the
+    /// command started may still be ending when replay returns: a
+    /// command that execs `node` (as a project's start line does) leaves
+    /// none.
+    fn reaper_become() !void {
+        if (builtin.os.tag != .linux) return;
+        const linux = std.os.linux;
+        const option = @intFromEnum(linux.PR.SET_CHILD_SUBREAPER);
+        switch (linux.E.init(linux.prctl(option, 1, 0, 0, 0))) {
+            .SUCCESS => {},
+            // A kernel before 3.4, or a filter refusing the call.
+            else => return error.ReaperRefused,
+        }
+    }
+
+    /// Every process of the group `leader` led, waited for, after its
+    /// leader's own wait: each was killed (`group_kill`), and each is
+    /// this process's child, forked by it or, its parent ended, made
+    /// its child (`reaper_become`). Ends when this process has no child
+    /// left in the group. A process that left the group (`setsid`, a
+    /// daemon) was not killed and is not waited for: it left the
+    /// command's lifetime on purpose, as the supervisor's limits say.
+    ///
+    /// Bounded: the group gains no process after the kill (a fork under
+    /// way when it landed gives its child the same signal), and each
+    /// pass reaps one, so a group has no more passes than the kernel
+    /// has process ids (`PID_MAX_LIMIT`, 2^22). A wait a signal
+    /// interrupts reaps none and is made again.
+    fn group_reap(leader: std.posix.pid_t) void {
+        assert(leader > 0);
+        if (builtin.os.tag != .linux) return;
+        const linux = std.os.linux;
+        const passes_max = 1 << 22;
+        for (0..passes_max) |_| {
+            var status: u32 = 0;
+            const rc = linux.waitpid(-leader, &status, 0);
+            switch (linux.E.init(rc)) {
+                .SUCCESS => assert(@as(isize, @bitCast(rc)) > 0),
+                // None of its processes is left: ended and reaped.
+                .CHILD => return,
+                .INTR => {},
+                // A group number this process made, and a status it holds.
+                else => unreachable,
+            }
+        } else unreachable;
     }
 
     /// Every process of the group `leader` leads. One already ended
@@ -1453,4 +1524,49 @@ test "replay: a difference is said with whether the handlers were the recorded o
     try summary_write(output.writer(), &tally, "app.db");
     try testing.expect(std.mem.indexOf(u8, output.items, "(1 with the handlers recorded, " ++
         "2 with handlers changed since, 1 unknown)") != null);
+}
+
+test "replay: --all's handlers' process is waited for whole, what its command forked too" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // In a process of its own: it becomes a reaper for good
+    // (`reaper_become`), which this binary's other tests are not.
+    const helper = try std.posix.fork();
+    if (helper == 0) {
+        const code: u8 = if (held_back_reaped()) 0 else 1;
+        std.c._exit(code);
+    }
+    const result = std.posix.waitpid(helper, 0);
+    try testing.expect(std.posix.W.IFEXITED(result.status));
+    try testing.expectEqual(@as(u32, 0), std.posix.W.EXITSTATUS(result.status));
+}
+
+/// The helper of the test above: a held-back command whose `sh` forks
+/// a child that does not end by itself, as dash forks `node`, says the
+/// child is forked, and is ended. Then nothing of its group is left,
+/// not even a process still ending or a zombie: a signal 0 to the group
+/// finds none. Before `group_reap` the child, killed with `sh` and
+/// waited for by nobody here, was often still there. Several times, as
+/// it was a race.
+fn held_back_reaped() bool {
+    const command_forks = "sleep 600 & echo forked >&$" ++ fd_variable ++ "; wait";
+    for (0..8) |_| {
+        var process = HandlersProcess.start(
+            std.heap.page_allocator,
+            command_forks,
+            .held_back,
+        ) catch return false;
+        const leader = process.child.id;
+        var byte: [1]u8 = undefined;
+        const read = process.answers.read(&byte) catch 0;
+        const term = process.end() catch return false;
+        if (read != 1) return false;
+        if (term != .Signal) return false;
+        if (term.Signal != std.posix.SIG.KILL) return false;
+        std.posix.kill(-leader, 0) catch |err| switch (err) {
+            error.ProcessNotFound => continue,
+            else => return false,
+        };
+        return false;
+    }
+    return true;
 }

@@ -5,7 +5,7 @@
 // 2-RT: server sends route_prefetch CALL, sidecar declares
 // SQL, server executes, then sends handle_render CALL.
 //
-// Uses mmap + setImmediate polling. C addon (pollDispatch) handles
+// Uses mmap + setImmediate polling. C addon (pollRequests) handles
 // SHM I/O, CRC, frame header parsing. JS only runs handler logic.
 //
 // Library function — called by bin/tigerweb-sidecar.ts with injected registry.
@@ -26,14 +26,14 @@
 
 import net from "node:net";
 import { randomBytes } from "node:crypto";
-import { ShmClient } from "./shm_client.ts";
-import { crcFrame } from "./shm_layout.ts";
+import { ShmClient } from "./shm_client.js";
+import { crcFrame } from "./shm_layout.js";
 import {
   buildReadyFrame, ready_frame_size, registryChecksum, frame_max, ProcessRole,
-} from "./protocol_generated.ts";
-import { sidecarDispatch, type SidecarRegistry } from "./dispatch.ts";
+} from "./protocol_generated.js";
+import { sidecarDispatch, type SidecarRegistry } from "./dispatch.js";
 
-export { registryCheck, type SidecarRegistry } from "./dispatch.ts";
+export { registryCheck, type SidecarRegistry } from "./dispatch.js";
 
 /// A process, to the server: a number no other sidecar process has had,
 /// sent in READY. The server names it in the work it gives the process

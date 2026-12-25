@@ -239,10 +239,80 @@ reproduces. Neither replaces the other.
 
 ### 4. Simulating the application
 
+**The next big gap (owner, 2026-12-25), under the principle in
+`docs/internal/decision-correctness-tools.md`.** To be designed first,
+by a fresh Fable session after 2026-12-30 13:00, then both advisers,
+then the owner, who rules on any command. The questions for it:
+
+- Where sensible inputs come from. The build knows an operation, its
+  route and its statuses, and not the shape of its body; types are
+  parked. Random bodies would mostly be refused, and a run of refusals
+  proves nothing, so how is that seen and said?
+  An idea for it is below, "Where inputs come from".
+- How a developer states a rule of their data, and how few rules the
+  tool is worth running with. With none it can still find a handler
+  that throws, a constraint broken, an answer that replays differently.
+- How much of the server is simulated. The simulation's time and faults
+  are Zig's and run in one process; an application's handlers run in
+  another. What must one seed repeat exactly?
+- How a failing sequence is made short, and kept as a test.
+- What it is called and what it replaces: `framework-fuzzer.md`
+  (`tiger-web fuzz`, 2026-04-30) is an earlier design of part of this.
+
 - [ ] The framework's seeded simulation runs the application's own
   handlers: random requests, worker completions, timeouts and crashes,
   checked against invariants the developer states, reproducible by seed.
 - [ ] Load tests from the same scenarios.
+
+#### Where inputs come from: an idea (2026-12-25)
+
+Talked through with the owner, who likes inferring as the start and
+expects it to grow into declared inputs. Not designed and not ruled on;
+the syntax below only illustrates.
+
+**First, infer; the developer writes nothing.**
+
+| Source | Gives | Lacks |
+|---|---|---|
+| The page's own call, `action.create_item(genId(), { name })` | the names of the fields | which values make sense |
+| Calls recorded in `dev` (`--failures-calls`), then varied | realistic values | what nobody clicked |
+| The tables' constraints (1 to 100 characters) | the limits, and so the values at and just past them | a field that is no column |
+
+**The run says what it did not reach.** The build knows each
+operation's statuses, so a status never returned is reported
+("`create_item` never returned `ok`"), and a run of refusals does not
+read as a pass.
+
+**Then, declare where inferring falls short.** Some limits are only the
+developer's to know ("a quantity is 1 to 99"). An annotation on the
+route, so that every language has it and no language's validation
+library is needed:
+
+```ts
+// [route] .create_item
+// match POST /items/:id
+// input name: text 1..100
+```
+
+One declaration would serve four things: the values a test makes; a
+build error for a page that sends a field the action does not take; a
+body of the wrong shape refused before the handler runs; and, later,
+the types each adapter gives its language. The report above asks for
+one where it would help, and none is required.
+
+Cautions:
+
+- **A wrong shape is not a wrong value.** A missing field is a bug or
+  an attack, and the framework may refuse it. A name of 101 characters
+  is a person's mistake, and they are told so by the handler's own
+  status. So a limit guides the tests and refuses nothing at run time.
+- **A rule is not stated twice.** The table may hold the same limit: it
+  is taken from there, or the build refuses the two when they differ.
+- **It stays small**: text, number, yes or no, lists, plain limits. A
+  rule between two fields is the handler's.
+
+Open: types are parked (owner, 2026-12-12), and this takes up a part of
+them, what comes into an action. Whether it may is the owner's.
 
 ### 5. Types and checks at build time
 

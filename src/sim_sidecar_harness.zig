@@ -220,6 +220,13 @@ pub const CronAnswer = enum {
     silent,
 };
 
+/// Each simulated request process's own copies of its CALLs, one per
+/// slot, so that what a test keeps of a CALL's arguments (`rows_seen`,
+/// `route_seen`) lasts until that slot's next CALL, as the request
+/// area did. Test-only, and the simulator runs one harness at a time:
+/// one per place (`SimSidecar.init`'s `place`).
+var sim_call_bufs: [2][ShmBus.slot_count][protocol.frame_max]u8 = undefined;
+
 pub const SimSidecar = struct {
     io: *SimIO,
     /// The simulated OS its process runs in (`SimOS`).
@@ -228,8 +235,14 @@ pub const SimSidecar = struct {
     slot: usize,
     listen_fd: SimIO.fd_t,
 
-    /// Track server_seq per SHM slot to detect new CALLs.
-    last_seen_server_seq: [ShmBus.slot_count]u32,
+    /// What the process keeps of each SHM slot (rule H): the last
+    /// assignment it judged, and the last request it ran.
+    holders: [ShmBus.slot_count]shm_process.Holder,
+    /// The assignment of the CALL being answered (`tick`), and the
+    /// process's own copy of its frame: handler code reads no shared
+    /// memory.
+    answering: u64 = 0,
+    call_bufs: *[ShmBus.slot_count][protocol.frame_max]u8,
 
     /// Enabled — cleared on disconnect, set on connect.
     /// When disabled, tick is a no-op (simulates dead sidecar).
@@ -591,7 +604,8 @@ pub const SimSidecar = struct {
             .shm_bus = shm_bus,
             .slot = slot,
             .listen_fd = listen_fd,
-            .last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count,
+            .holders = @splat(.{}),
+            .call_bufs = &sim_call_bufs[place],
             .enabled = false,
             .calls_processed = 0,
             .dispatch_worker_name = null,
@@ -727,7 +741,7 @@ pub const SimSidecar = struct {
         assert(!self.io.clients[self.slot].connected);
         assert(process != 0);
         assert(process != self.process);
-        self.last_seen_server_seq = [_]u32{0} ** ShmBus.slot_count;
+        self.holders = @splat(.{});
         self.process = process;
         self.os_serial = os_serial;
     }
@@ -739,24 +753,30 @@ pub const SimSidecar = struct {
         if (!self.enabled) return;
         const region = self.shm_bus.region orelse return;
 
-        for (&region.slots, &self.last_seen_server_seq, 0..) |*shm_slot, *last_seq, slot_idx| {
+        for (&region.slots, &self.holders, 0..) |*shm_slot, *holder, slot_idx| {
             // A CALL is run by the process its slot names, as the real
-            // sidecar does (shm.c, pollDispatch); a CRC of zero is the
-            // server saying "no CALL here": one not written yet, or one
-            // withdrawn. Skipped, likewise. The server writes CALLs whole.
-            const call = switch (shm_process.call_take(shm_slot, last_seq, self.process)) {
+            // sidecar does (shm.c, pollDispatch); one given up before it
+            // ran is finished with nothing as it is taken. The server
+            // writes CALLs whole.
+            const call_buf = &self.call_bufs[slot_idx];
+            const taken = shm_process.call_take(shm_slot, holder, self.process, call_buf);
+            const call = switch (taken) {
                 .call => |call| call,
-                .none, .other, .empty => continue,
-                .unreadable => unreachable,
+                .none, .other => continue,
+                .finished => |why| {
+                    assert(why == .cancelled);
+                    continue;
+                },
             };
             const request_len: u32 = @intCast(call.frame.len);
 
             // Parse and respond.
             self.call_last_checksum = checksum(call.frame);
             self.call_last_len = request_len;
-            const answers = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
+            self.answering = call.assignment;
             self.process_call(call, shm_slot, @intCast(slot_idx));
-            const answered = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic) != answers;
+            const answered = @atomicLoad(u64, &shm_slot.header.done, .seq_cst) == call.assignment;
+            self.answering = 0;
             const answer_len: u32 = if (answered) shm_slot.header.response_len else 0;
             if (self.frames_seen_count < frames_seen_max) {
                 self.frames_seen[self.frames_seen_count] = .{
@@ -1027,10 +1047,12 @@ pub const SimSidecar = struct {
         self.answer_last_len = response_len;
         if (self.answer_on_socket) {
             // Its slot's answer area holds the bytes, unannounced: the
-            // server reads the area only once the process says so.
+            // server reads the area only once the process stores `done`
+            // for the CALL (rule H), which it does not do here. The
+            // slot stays the process's.
             self.socket_frame_send(shm_slot.response[0..response_len]);
         } else {
-            shm_process.call_answer(shm_slot, response_len);
+            shm_process.call_answer(shm_slot, self.answering, self.process, response_len);
         }
 
         self.calls_processed += 1;
@@ -1098,18 +1120,19 @@ pub const SimSidecar = struct {
         const page = if (scripted) self.cron_page else "";
         data_pos += items_unrendered_write(data_buf[data_pos..], page);
         if (answer == .violation) data_pos = 1;
-        result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
+        self.result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
     }
 
     /// Write a RESULT into the slot and tell the server.
     fn result_write(
+        self: *const SimSidecar,
         shm_slot: *ShmBus.SlotPair,
         request_id: u64,
         flag: protocol.ResultFlag,
         data: []const u8,
     ) void {
         const pos = protocol.build_result(&shm_slot.response, request_id, flag, data).?;
-        shm_process.call_answer(shm_slot, @intCast(pos));
+        shm_process.call_answer(shm_slot, self.answering, self.process, @intCast(pos));
     }
 
     /// The CALLs of an operation a worker's end submitted: its first
@@ -1184,7 +1207,7 @@ pub const SimSidecar = struct {
             self.fail_text.?
         else
             data_buf[0..data_pos];
-        result_write(shm_slot, request_id, flag, data);
+        self.result_write(shm_slot, request_id, flag, data);
         const response_len = shm_slot.header.response_len;
         self.answer_last_checksum = checksum(shm_slot.response[0..response_len]);
         self.answer_last_len = response_len;
@@ -2981,9 +3004,12 @@ pub const TestHarness = struct {
     }
 
     /// No request slot names any process: nothing for one to run.
+    /// No request slot is assigned: every one free, in shared memory
+    /// (`assignment` 0, rule H) and in the server's.
     pub fn request_slots_unowned(h: *TestHarness) bool {
-        for (&h.server.shm_bus.region.?.slots) |*slot| {
-            if (slot.header.owner != 0) return false;
+        for (&h.server.shm_bus.region.?.slots, 0..) |*slot, index| {
+            if (slot.header.assignment != 0) return false;
+            if (!h.server.shm_bus.slot_available(@intCast(index))) return false;
         }
         return true;
     }

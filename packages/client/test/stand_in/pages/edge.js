@@ -1,7 +1,7 @@
 // The pages and answers of the edges the tenth review found (the browser
 // test's sections L to P): markup whose names shadow the DOM's own, forms,
 // answers no SDK would write, and streams that fail.
-import { pagePushUnchecked } from '../../../../ts/src/items.ts'
+import { pagePushUnchecked } from '../../sdk.js'
 import { engineElement } from './head.js'
 
 // The shop's signals script, as the build leaves it in a page.

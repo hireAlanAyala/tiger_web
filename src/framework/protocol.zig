@@ -620,7 +620,15 @@ pub const CallTag = enum(u8) {
 /// the markup) and that remove one (remove; its bytes the selector), at
 /// most `selector_max` bytes of selector (`sidecar_answer.zig`,
 /// `item_check`).
-pub const protocol_version: u16 = 23;
+/// Version 24 is rule H, the hand-off, in the request region: a slot's
+/// header is six u64 words (`assignment`, `owner`, `cancel`, `reply`,
+/// `done`, `turn`) and the frames' lengths and CRCs in a block of
+/// 64 KiB of its own, and the region's header is padded to one, so that
+/// both areas start on a page boundary (`shm_layout.HandoffSlotHeader`);
+/// the server publishes `assignment = g`, a number never used twice,
+/// and the process gives the slot back with `done = g`, stored last.
+/// The worker region is 23's.
+pub const protocol_version: u16 = 24;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
