@@ -154,7 +154,7 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Internals
 
-- [#93](https://github.com/hireAlanAyala/tiger_web/pull/93)
+- [#96](https://github.com/hireAlanAyala/tiger_web/pull/96)
 
   Three guards on what a request costs. Before, a request wrote about 400 KB whatever it used,
   for three weeks, at half the server's throughput, and no test said so.
