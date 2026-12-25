@@ -6,6 +6,16 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
+
+  `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run
+  Kissly on Windows (WSL 2) and on a Mac (a Linux virtual machine). Before, a project in a folder
+  shared with the other system started and then did not see a saved file, and a machine without
+  io_uring stopped only after the first compile.
+
+  - `dev` refuses a project in a shared folder, WSL 1, a kernel with no io_uring, and io_uring
+    turned off or blocked (Docker's default profile). Each refusal says what to do.
+
 - [#97](https://github.com/hireAlanAyala/tiger_web/pull/97)
 
   Four mistakes that passed in silence stop, and say what they are.

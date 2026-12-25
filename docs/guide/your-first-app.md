@@ -3,7 +3,9 @@
 In this guide you start a project, read the small app it comes with,
 and make it into another one: a list people add to and vote on, with a
 rule the database holds. It takes about half an hour. You need Node.js
-22 or later, and `tiger-web` on your `PATH`.
+22 or later, and `tiger-web` on your `PATH`. Kissly runs on Linux: on
+Windows or a Mac, read
+[these five rules](build-dev-deploy.md#on-windows-or-a-mac) first.
 
 ## Start it
 
