@@ -17,6 +17,11 @@ In the owner's words:
   placement relative to html the html will be marked somehow before
   hand with ids classes and such"; the target is written in query
   selector syntax.
+- On the name of the signals call, first written `page.set`: "I think I
+  like page.sig better." It is the page script's own word for a signal
+  (`sig name = value`), so the call that gives a signal a new value and
+  the line that declares it read alike. `page.set` never shipped: it was
+  renamed with no alias and no refusal of the old name.
 
 ## What a render writes on
 
@@ -25,7 +30,7 @@ In the owner's words:
 export function render(ctx: RenderContext, page: Page) {
   page.html(`<ul id="messages">${rows(ctx)}</ul>`);
   page.run("document.getElementById(id).scrollIntoView()", { id: `message-${ctx.id}` });
-  page.set({ draft: "" });
+  page.sig({ draft: "" });
 }
 ```
 
@@ -34,7 +39,8 @@ export function render(ctx: RenderContext, page: Page) {
   new markup placed relative to the one element the selector names
   (see "Placement").
 - `page.remove(selector)`: that element removed.
-- `page.set(values)`: new values for signals (was `signals(values)`).
+- `page.sig(values)`: new values for signals (was `signals(values)`;
+  first named `page.set`, renamed the same day, above).
 - `page.run(code, values)`: code the browser runs in its turn (was
   `js(code, values)`).
 
@@ -70,7 +76,7 @@ The build refuses:
 
 - `render_page_not_named`: a sidecar render whose second parameter is
   not named `page`. The client build reads `page.run(...)` and
-  `page.set(...)` by that name; a page under another name would send
+  `page.sig(...)` by that name; a page under another name would send
   code it never compiled.
 - `render_list_renamed`: an import of `html`, `js` or `signals` from
   the SDK, saying which call each is now.
@@ -88,19 +94,19 @@ The build refuses:
   checks nothing, as CSS Syntax closes them at the end. Its cases are
   `packages/vectors/selector_vectors.json`, which the browser tests
   run in Chromium, Firefox and WebKit.
-- The existing rules, now on `page.run` and `page.set`: the code of
+- The existing rules, now on `page.run` and `page.sig`: the code of
   `page.run` is compiled and its `values` named literally; a read's
-  render may not `page.set` a signal the browser's code assigns.
+  render may not `page.sig` a signal the browser's code assigns.
 
 What it cannot see, and what catches it instead:
 
 - A call that returns a value (`return helper(ctx)`): the run time.
 - A helper given `page`: the build reads `page.run(...)` and
-  `page.set(...)` in every function of the file, by the receiver's
+  `page.sig(...)` in every function of the file, by the receiver's
   name `page`, so a helper whose parameter is `page` is read. A helper
   that names it otherwise sends code the build never compiled, and the
   engine refuses it ("js code the build never compiled"). The read
-  render's `page.set` rule looks at the render's own body only.
+  render's `page.sig` rule looks at the render's own body only.
 - A branch that writes nothing: the run time.
 - A selector that is not a literal, and whether a selector matches
   exactly one element: the engine, at the piece's turn.
@@ -113,7 +119,7 @@ them, in one pass and one synchronous task
 order are `arrival.js`'s). After each markup piece the page is read
 again from what it put in place (its handlers, its signals scripts, its
 bindings), and after each piece the page is redrawn. So a `run` written
-after a `set` sees the page those values draw, and markup written after
+after a `sig` sees the page those values draw, and markup written after
 a `run` is not there yet when its code runs. Before that pass the
 engine still refuses the answer whole when its signals scripts cannot
 stand together, now on the page as it is after each markup piece, not
@@ -124,7 +130,7 @@ What changed with it, on purpose:
 - A signals script that one piece brings and a later piece of the same
   answer replaces keeps the values the first gave: the page is read
   after the first, the signal is live from then on, and a live signal is
-  changed only by a `set`.
+  changed only by a `sig`.
 - An answer's markup was put in place before its signals and code
   (the old rule 5 of "When an answer arrives" in
   `docs/plans/client-light-state.md`); that rule is gone.
@@ -140,7 +146,7 @@ page) the same way for every kind of piece. Nothing that was applied is
 undone. It replaced "reported, and the rest still applies": a later
 piece was written assuming the earlier ones worked.
 
-A `set` that names a signal no script on the page declares is not set
+A `sig` that names a signal no script on the page declares is not set
 and is said; it does not stop the answer (the page that called is not
 the one whose signals the render named).
 
@@ -182,14 +188,14 @@ the owner's to change: the option object on `page.html`
   (chosen over moving placements into the answer script: a placement
   in a page's first load is markup the render can write in place).
   Datastar's and other pages without the engine fail it as for a
-  `set` or `run` (`items_undeliverable`).
+  `sig` or `run` (`items_undeliverable`).
 - A placement's markup counts toward `page_max` with the html pieces'.
   A selector is at most `selector_max` (256) bytes, no control byte.
 
 ## The first load
 
 A navigation's answer is the document: its markup is the page the
-browser loads and shows, as any server-rendered page. Its `set` and
+browser loads and shows, as any server-rendered page. Its `sig` and
 `run` pieces are carried in the document's inert answer script and
 applied by the engine once it has read the page, in their written order,
 each stopping the rest when it fails as in an answer. They come after
@@ -203,11 +209,11 @@ load is to send an empty document and apply every piece, markup too,
 in order after the engine loads. That gives up server-side rendering:
 nothing shows until the script runs, and a page without the engine
 shows nothing. So server-side rendering is kept, and the order holds
-among the `set` and `run` pieces and after all the markup. A render
+among the `sig` and `run` pieces and after all the markup. A render
 that needs code to run before some markup is shown writes that markup
 in a later answer, or writes it hidden and shows it from the code.
 
 A whole document is `page.html(document)`, the only markup of its
 page. A navigation to a page without the engine (a Datastar request,
-a page with no engine script) cannot carry a `set` or `run` piece: its
+a page with no engine script) cannot carry a `sig` or `run` piece: its
 answer fails, nothing applied (`items_undeliverable`).

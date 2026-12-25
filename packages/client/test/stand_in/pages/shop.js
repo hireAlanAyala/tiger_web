@@ -59,13 +59,13 @@ export function renderBuy(ctx, page) {
   const item = ctx.prefetched.item
   page.html(`<li id="item-${esc(item.id)}" data-drawn-by="buy"><span id="qty-${esc(item.id)}">${item.qty}</span> ${esc(item.name)} (bought)</li>`)
   page.html(`<p id="buy-note">Bought ${esc(item.name)}: ${item.qty} left</p>`)
-  page.set({ message: 'Bought ' + item.name })
+  page.sig({ message: 'Bought ' + item.name })
 }
 
 // Markup for the live part's own element.
 export function renderRestock(ctx, page) {
   page.html(inventoryMarkup(ctx.prefetched.inventory, '', 'restock'))
-  page.set({ message: 'Restocked' })
+  page.sig({ message: 'Restocked' })
 }
 
 // Markup for an element that holds the live part, with a place for it or
@@ -82,7 +82,7 @@ export function renderRestyle(ctx, page) {
 export function renderSearch(ctx, page) {
   const q = ctx.prefetched.q
   page.html(`<ul id="results" data-q="${esc(q)}">${ctx.prefetched.hits.map((hit) => `<li>${esc(hit)}</li>`).join('')}</ul>`)
-  page.set({ resultsFor: q })
+  page.sig({ resultsFor: q })
   page.run('window.__searchJs = (window.__searchJs || []).concat([q])', { q })
 }
 

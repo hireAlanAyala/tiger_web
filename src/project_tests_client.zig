@@ -267,7 +267,7 @@ const tally_source =
     \\  page.html(`<p id="last">Added ${esc(ctx.data.name)}.</p>`);
     \\  page.html(`<li>${esc(ctx.data.name)}</li>`, { append: "#log" });
     \\  if (total === 0) page.remove("#hint");
-    \\  page.set({ total: total + 1 });
+    \\  page.sig({ total: total + 1 });
     \\}
     \\
 ;

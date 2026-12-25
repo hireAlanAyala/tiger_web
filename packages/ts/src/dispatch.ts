@@ -961,7 +961,7 @@ function returnedRefusal(returned: unknown): string {
   }
   if (Array.isArray(returned)) {
     return `render returned a list; ${page}: html(...), signals(...) and js(...) in a list ` +
-      `are page.html(...), page.set(...) and page.run(...), called in the order the browser ` +
+      `are page.html(...), page.sig(...) and page.run(...), called in the order the browser ` +
       `applies them`;
   }
   return `render returned ${returned === null ? "null" : typeof returned}; ${page}`;

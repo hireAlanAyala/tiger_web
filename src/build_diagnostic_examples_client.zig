@@ -562,7 +562,7 @@ pub fn example_code(kind: Kind) ?Example {
                 "<input value=\"{{draft}}\" oninput=\"draft = this.value\">`;\n\n" ++
                 "// [render] .get_note\n" ++
                 "export function render(ctx: RenderContext, page: Page) {\n" ++
-                "  page.html(note);\n  page.set({ draft: ctx.prefetched.note.body });\n}\n",
+                "  page.html(note);\n  page.sig({ draft: ctx.prefetched.note.body });\n}\n",
             .at = "draft:",
             .name = "draft",
         },

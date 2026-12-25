@@ -32,5 +32,5 @@ export function render(ctx, page) {
 }
 
 export function renderAdd(ctx, page) {
-  page.set({ note: 'Added ' + ctx.prefetched.added })
+  page.sig({ note: 'Added ' + ctx.prefetched.added })
 }

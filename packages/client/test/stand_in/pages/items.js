@@ -1,5 +1,5 @@
 // The order within an answer, in a document and in an event: page.html(A),
-// page.run(B), page.html(C), page.set(D), and the edges of the wire.
+// page.run(B), page.html(C), page.sig(D), and the edges of the wire.
 import { pagePushUnchecked } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
@@ -12,7 +12,7 @@ export function render(ctx, page) {
     page.html(`<!DOCTYPE html><html><head>${engineElement}<meta charset="utf-8"><title>Items</title></head><body><div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
     page.run(orderCode, {})
     page.html(`<div id="c">C${n}</div></body></html>`)
-    page.set({ d: 'after' + n })
+    page.sig({ d: 'after' + n })
     return
   }
   if (shape === 'edges') {
@@ -25,7 +25,7 @@ export function render(ctx, page) {
     // Another SDK's JSON, with the two line separators written raw.
     pagePushUnchecked(page, 'js', JSON.stringify({ code: edgeCode, values: { s: 'raw\u2028and\u2029' } }))
     page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
-    page.set({ d: 'edge' + n })
+    page.sig({ d: 'edge' + n })
     return
   }
   // Answers whose signals scripts cannot stand with the page's: each brings
@@ -44,17 +44,17 @@ export function render(ctx, page) {
   if (shape === 'replaced-in-answer') {
     page.html(`<div id="c"><p id="inner"><script type=application/json data-k-s=5>["n1","x"]</script></p></div>`)
     page.html(`<p id="inner"><script type=application/json data-k-s=5>["n2","y"]</script>inner${n}</p>`)
-    page.set({ d: 'replaced' + n })
+    page.sig({ d: 'replaced' + n })
     return
   }
   if (Object.hasOwn(refused, shape)) {
     page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>CHANGED</span></div>`)
     page.html(refused[shape])
-    page.set({ d: 'no' })
+    page.sig({ d: 'no' })
     return
   }
   page.html(`<div id="a"><script type=application/json data-k-s=1>[]</script><span>A${n}</span></div>`)
   page.run(orderCode, {})
   page.html(`<div id="c">C${n}</div>`)
-  page.set({ d: 'after' + n })
+  page.sig({ d: 'after' + n })
 }

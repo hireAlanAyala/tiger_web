@@ -25,7 +25,7 @@ export function render(_ctx, page) {
 }
 
 export function renderSave(ctx, page) {
-  page.set({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })
+  page.sig({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })
 }
 
 // Handlers as the build compiles them: plain ones and one that awaits,

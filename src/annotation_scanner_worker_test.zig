@@ -547,7 +547,7 @@ test "render page: the second parameter named page, in a function, an arrow, wit
         \\// [render] .c
         \\export function c_render(ctx: { status: string /* , out */ }, page /* : Page */) {
         \\  const note = { html: "x", js: 1, signals: [] };
-        \\  page.set({ n: value(1), html: note.html });
+        \\  page.sig({ n: value(1), html: note.html });
         \\}
     , "src/a.ts", &.{});
 

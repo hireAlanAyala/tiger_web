@@ -500,7 +500,7 @@ Nothing follows the last item. The items are what `render` wrote on
 item, `page.html(markup, { append: selector })` and its kin
 `prepend`, `before` and `after` a placement of that kind,
 `page.remove(selector)` a remove item, `page.run` a js item,
-`page.set` a signals item; protocol 23). A `render`
+`page.sig` a signals item; protocol 23). A `render`
 that writes nothing, or that returns a value (a string, a list, an
 object, null, a number), fails its request, as a promise does: answer
 `failure`. Never make a page of it (`[object Object]`, an empty

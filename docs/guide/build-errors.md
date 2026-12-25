@@ -1733,7 +1733,7 @@ error[render_list_renamed]: `html`, `js` and `signals` are now methods of `page`
   |               ^^^^^^^ `signals` is no export now
   |
   = why: a render writes its answer on its second parameter, `page`, one piece per call, and the browser applies them in the order written; the SDK has no export `html`, `js` or `signals` now, and a render returns nothing
-  = help: remove the import, and write `page.html(markup)` for `html(markup)`, `page.set({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for `js(code, { ... })`, in the order the list had them
+  = help: remove the import, and write `page.html(markup)` for `html(markup)`, `page.sig({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for `js(code, { ... })`, in the order the list had them
 ```
 
 ## `worker_db_not_named`
@@ -3633,7 +3633,7 @@ error[client_signal_sent_by_read]: a read's render sets a signal the browser's c
  --> src/notes.ts:6:14
   |
 5 |   page.html(note);
-6 |   page.set({ draft: ctx.prefetched.note.body });
+6 |   page.sig({ draft: ctx.prefetched.note.body });
   |              ^^^^^^ `draft` is the browser's
   |
   = why: a read's answer arrives again on its own (a live page, a newer read), and it would write over what the visitor's code set
@@ -3653,7 +3653,7 @@ error[client_render_returns_value]: a [render] returns a value
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returned, never sent
   |
   = why: a render writes its answer on its second parameter, `page`, and returns nothing: the browser applies what it wrote, in the order written, and what it returns would be lost
-  = help: write it on the page: `page.html(markup)` for markup, `page.set({ ... })` for signals, `page.run(code, { ... })` for code; a list of `html(...)`, `signals(...)` and `js(...)` is those calls, in its order
+  = help: write it on the page: `page.html(markup)` for markup, `page.sig({ ... })` for signals, `page.run(code, { ... })` for code; a list of `html(...)`, `signals(...)` and `js(...)` is those calls, in its order
 ```
 
 ## `client_js_code_not_literal`

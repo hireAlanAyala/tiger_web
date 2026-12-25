@@ -739,7 +739,7 @@ pub const texts_code = .{
         "a render writes its answer on its second parameter, `page`, and returns " ++
             "nothing: the browser applies what it wrote, in the order written, and what " ++
             "it returns would be lost",
-        "write it on the page: `page.html(markup)` for markup, `page.set({ ... })` for " ++
+        "write it on the page: `page.html(markup)` for markup, `page.sig({ ... })` for " ++
             "signals, `page.run(code, { ... })` for code; a list of `html(...)`, " ++
             "`signals(...)` and `js(...)` is those calls, in its order",
     ),
