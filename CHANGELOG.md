@@ -6,6 +6,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#108](https://github.com/hireAlanAyala/tiger_web/pull/108)
+
+  The `now` of an action that writes only goes forward, even when the machine's clock is set back
+  and across a restart: the clock, or 1 ms after the last write's, whichever is later. Times that
+  writes record are in the order the writes happened.
+
+  - A read's `now` is still the clock's, so it can be earlier than a time a write recorded. More
+    than 1,000 writes a second, kept up, run ahead of the clock; past 60 s the log says so once.
+  - A write whose prefetch the build cannot read (two round trips) no longer overlaps another on
+    its first trip. With 64 clients at once the example's `create_order` went from 60,000 to 38,000
+    a second; with one client it did not change.
+
 - [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
 
   `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run

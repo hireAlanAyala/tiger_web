@@ -106,10 +106,16 @@ which ends within the sidecar response timeout.
 Since 2026-12-25 a mutation of two trips, and an operation submitted for
 a worker, hold the turn for both: their first trips no longer run
 beside another mutation. The numbers above are of one trip and Zig
-handlers, whose turn did not move. What two trips lose under many
-writers at once has not been measured; at worst the turn is held about
-twice as long. The way out is the build's: a prefetch it can read takes
-one trip.
+handlers, whose turn did not move. Two trips, measured with the
+example's `create_order` refused for want of stock (no write, no
+worker), real sidecar, server and sidecar on a core each, req/s:
+
+| | before | after |
+|---|---|---|
+| 64 connections | 60k | 38k |
+| 1 connection | 23k | 23k |
+
+The way out is the build's: a prefetch it can read takes one trip.
 
 A mutation costs one sidecar round trip with nothing else writing,
 about 33 µs. Batching several mutations into one round trip is the way
