@@ -160,8 +160,9 @@ page shows: nothing in your code would know it.
 ## 4. "Did it already exist?": read it first
 
 Do not write blind and ask afterwards. Read the fact in `prefetch` and
-decide in `handle`; the UNIQUE index stays as the backstop
-([where a rule goes](where-a-rule-goes.md)).
+decide in `handle`; the UNIQUE index on `name` stays as the backstop
+([where a rule goes](where-a-rule-goes.md)), and keeps the read to the
+one row `db.query` allows.
 
 ```ts
 // [prefetch] .create_collection

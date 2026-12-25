@@ -721,8 +721,11 @@ survey's sources were not opened by the session.
 - The build requires a limit on every `db.queryAll`; today nothing in
   the TypeScript path does, and the Zig path looks only for the text
   `LIMIT`.
-- `db.query` keeps the first row and ignores the rest
-  (`query_raw_rows`, `rows_max = 1`).
+- **Built 2026-12-25:** a `db.query` that finds a second row fails, on
+  one trip and on two, in a cron's prefetch and a live page's render,
+  cause `query_several_rows`, naming the query's key and its SQL
+  (`storage.zig` `query_raw_rows`, `server_prefetch.zig`). A one-trip
+  request that fails so does not fall back to two.
 - The build finds a query only by the text `db.query(`: a parameter of
   another name gives no queries and no error.
 - A route parameter named `id`, `body` or `operation` overwrites that
@@ -1162,7 +1165,10 @@ TigerBeetle review asked without a hint:
 
 ### Owed
 
-- The four rulings that change code (1 to 4); none is built.
+- **Rulings 1 and 3 built 2026-12-22** (`cross_site.zig`).
+- **Ruling 4 built 2026-12-25**: an account takes its own id
+  (`verify_login_code.ts`, `docs/guide/sessions.md`;
+  `src/project_tests_accounts.zig` signs two emails up on one browser).
 - Tests and scripts that post will need an `Origin` or a
   `Sec-Fetch-Site` that passes, or none at all.
 

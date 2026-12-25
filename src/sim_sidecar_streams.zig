@@ -1055,6 +1055,71 @@ test "streams: a re-render that fails sends nothing, and is tried again after a 
     try std.testing.expectEqual(@as(u64, 1), metric(&h, .stream_rerenders_failed));
 }
 
+/// Two rows under the id the tests' order page reads: a table made again
+/// with nothing unique, as a query by something not unique finds them.
+fn orders_double(h: *TestHarness) !void {
+    try std.testing.expect(h.storage.execute("ALTER TABLE orders RENAME TO orders_once;", .{}));
+    try std.testing.expect(h.storage.execute(
+        "CREATE TABLE orders AS SELECT * FROM orders_once;",
+        .{},
+    ));
+    const order = "INSERT INTO orders (id, total_cents, items_len, visitor, user_id) VALUES " ++
+        "('" ++ order_path["/orders/".len..] ++ "', 1, 1, '" ++ "0" ** 31 ++ "1', NULL);";
+    for (0..2) |_| try std.testing.expect(h.storage.execute(order, .{}));
+}
+
+fn expect_several_rows_recorded(h: *TestHarness, kind: failure_record.SlotKind) !void {
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const record = h.failure_newest().?;
+    const cause: failure_record.Cause = .query_several_rows;
+    try std.testing.expectEqual(@intFromEnum(cause), record.cause);
+    try std.testing.expectEqual(@intFromEnum(kind), record.slot_kind);
+    const named = "[prefetch] .get_order: \"order\", a query for one row, found a second";
+    try std.testing.expect(std.mem.startsWith(u8, record.text(), named));
+}
+
+test "streams: a first render whose query for one row finds two asks the client to come back" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    try orders_double(&h);
+    h.connect_sidecar();
+    const calls = h.sidecar.calls_processed;
+    try client_connect(&h, client_first);
+    h.io.inject_get_stream(client_first, order_path, App.engine_build);
+    try wait_closed(&h, client_first, true);
+    try expect_first_render_retry(&h, client_first);
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+    try expect_several_rows_recorded(&h, .request);
+}
+
+test "streams: a re-render whose query for one row finds two sends nothing, and is tried again" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    h.connect_sidecar();
+    h.connect_http();
+    try stream_open(&h, client_first, order_path);
+    const calls = h.sidecar.calls_processed;
+    try orders_double(&h);
+    h.sidecar.page = "<div>two</div>";
+    _ = try run_until_counted(&h, .stream_rerenders_failed, 1);
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+    try expect_several_rows_recorded(&h, .stream);
+    try expect_pages(&h, client_first, &.{sim_page});
+    try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
+
+    try std.testing.expect(h.storage.execute("DELETE FROM orders WHERE rowid = 2;", .{}));
+    const ticks = try run_until_counted(&h, .stream_rerenders_sent, 1);
+    try std.testing.expect(ticks + 2 >= constants.live_backoff_min_ticks);
+    run_server_and_sidecar(&h, 4);
+    try expect_pages(&h, client_first, &.{ sim_page, "<div>two</div>" });
+}
+
 const RerenderFault = enum { sidecar_killed, time_limit, page_too_long, session };
 
 fn rerender_fault(fault: RerenderFault) !void {

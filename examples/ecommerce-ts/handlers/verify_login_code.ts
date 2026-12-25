@@ -1,5 +1,4 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
-import { assert } from "tigerweb-node";
 
 // [route] .verify_login_code
 // match POST /login/verify
@@ -32,14 +31,14 @@ export function handle(
   // Consume the code.
   db.execute("DELETE FROM login_codes WHERE email = ?1", ctx.data.email).expectRows(1);
   // Sign in as the user with this email. The first time, the user is
-  // made, with the id of the browser it signs in on: the framework
-  // minted that id for this browser alone, and every later sign-in, on
-  // any browser, finds the user by its email.
+  // made, with an id of its own and not the browser's (`ctx.visitor`):
+  // one browser may sign up several emails, and each is an account.
+  // Every later sign-in, on any browser, finds the user by its email.
   const user = ctx.prefetched.user;
   if (user) return { status: "ok", session: { signIn: user.user_id } };
-  assert(ctx.visitor !== null, "a request has a visitor");
-  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.data.email);
-  return { status: "ok", session: { signIn: ctx.visitor } };
+  const user_id = ctx.random.id("user");
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", user_id, ctx.data.email);
+  return { status: "ok", session: { signIn: user_id } };
 }
 
 // [render] .verify_login_code

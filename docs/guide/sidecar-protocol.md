@@ -661,6 +661,11 @@ The RESULT, with the success flag, is the declarations part of a
 [keys: ...]                   — key_count × { key_len:1, key_bytes, mode:1 }
 ```
 
+A query of mode 0 (`db.query`) is for one row: when the server finds a
+second, the operation fails and its handle is not called, here and
+after a `route_prefetch` (cause `query_several_rows` in the failure
+record, naming the query by its key).
+
 With the failure flag, a text for the server's log: the operation did
 not commit. `route_declined` and `rerouted` break the protocol here.
 The server runs the queries and sends `handle_render` with no route

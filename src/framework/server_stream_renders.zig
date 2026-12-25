@@ -516,6 +516,9 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 // once, after its region, and neither is taken back
                 // while the server runs (`shm_bus.zig`).
                 .not_sent => unreachable,
+                // The re-render ended without a page: tried again after
+                // its backoff (`stream_release`).
+                .failed => assert(slot.stage == .idle),
             }
         }
 

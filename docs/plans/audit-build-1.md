@@ -138,7 +138,7 @@ is enforced; the build is first wherever the build can know.
 | A handle returns a status the build never collected | logged, relabelled `storage_error`, render already ran | the operation fails before its render; nothing commits; the failure record's cause is `status_unknown` |
 | A render names a status its handle never returns | passes | build error `render_status_unreturned`, pointing at the case |
 | A render "covers" a status by any `=== "x"` or a comment | passes | covering is a comparison with `ctx.status` (a `case` of a `switch (ctx.status)` or `ctx.status === "x"`), comments not read; `render_status_missing` points at the render and shows the return it does not cover as the second place |
-| `db.query` matches several rows | keeps the first | the server asks for two rows; a second fails the request, cause `query_several_rows`, the SQL in the record |
+| `db.query` matches several rows | keeps the first | the server asks for two rows; a second fails the request, cause `query_several_rows`, the SQL in the record (built 2026-12-25) |
 | `db.queryAll` without a limit | accepted | build error `list_without_limit`; the limit is a number written in the SQL |
 | SQL built at run time, in prefetch or handle | accepted | build error `sql_not_literal`: the first argument of `db.query`, `db.queryAll` and `db.execute` is a string literal, or a template with no `${}` |
 | A prefetch whose parameters have other names | finds no queries, no error | build error `prefetch_parameters` naming the two expected |
@@ -186,7 +186,11 @@ are the tests.
   the first row; it does not rewrite the SQL. A second row fails the
   request with the framework's page; the record names the query's key
   and its SQL. To check when built: that a one-trip query failing this
-  way does not fall back to two trips and run again.
+  way does not fall back to two trips and run again. (Built 2026-12-25:
+  it does not; `one_trip_failed` in `server.zig`. A cron's run fails and
+  backs off. A live page's re-render sends nothing, keeps the page it
+  showed and is tried again; its first render tells the client to ask
+  again.)
 - **The limit.** `LIMIT <integer>` at the end of the outer statement:
   outside every bracket, not in a comment or a string, followed only
   by `OFFSET` or the end. A limit in a subquery does not count. A
@@ -295,7 +299,8 @@ is kept as an alias: a project that still writes `msg` gets
   would be a new visitor with no word: the server warns once when a
   plain-HTTP request's `Host` is not localhost.
 - **The example gives an account its own id**
-  (`ctx.random.id("user")`), and the guide with it.
+  (`ctx.random.id("user")`), and the guide with it. (Built
+  2026-12-25.)
 
 Not in this part, and not to be built now: **escaping in render**
 (piece 6). The owner, 2026-12-22: "I think we should skip the

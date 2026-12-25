@@ -177,8 +177,8 @@ test "cron: a run is given the time, no request, and the rows its prefetch read 
     try std.testing.expectEqual(@as(u8, 1), seen.row_set_count);
     try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "expired@sim") != null);
     try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "kept@sim") == null);
-    // The second cron's prefetch has no queries.
-    try std.testing.expectEqual(@as(u8, 0), h.sidecar.cron_seen[0].row_set_count);
+    // The second cron's prefetch is one query, which found no row.
+    try std.testing.expectEqual(@as(u8, 1), h.sidecar.cron_seen[0].row_set_count);
 }
 
 test "cron: a run's writes are committed with a log entry stamped with its time" {
@@ -373,6 +373,51 @@ test "cron: a run does not disturb a request on another slot" {
     try resp.expect_ok();
     _ = try cron_run_ended(&h, purge_index);
     try std.testing.expectEqual(@as(u32, 1), entry(&h, purge_index).failures);
+}
+
+test "cron: a query for one row that finds two fails the run before any CALL, and backs off" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(8, false);
+    try std.testing.expect(h.storage.execute(
+        "INSERT INTO collections (id, name) VALUES ('a', 'A'), ('b', 'B');",
+        .{},
+    ));
+    h.connect_sidecar_unsettled();
+    const mark = marks.check("prefetch query failed");
+    for (0..TestHarness.max_wait_ticks) |_| {
+        if (entry(&h, second_index).failures > 0) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try std.testing.expectEqual(@as(u32, 1), entry(&h, second_index).failures);
+    try std.testing.expectEqual(second_interval_ticks, entry(&h, second_index).wait_ticks);
+    h.run_until(TestHarness.crons_settled);
+    // The sidecar was given the other cron's run only.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.cron_calls_processed);
+    try std.testing.expectEqual(purge, h.sidecar.cron_last.?.operation);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const record = h.failure_newest().?;
+    const cron_kind: u8 = @intFromEnum(failure_record.SlotKind.cron);
+    try std.testing.expectEqual(cron_kind, record.slot_kind);
+    try std.testing.expectEqual(@intFromEnum(second), record.operation);
+    const cause: failure_record.Cause = .query_several_rows;
+    try std.testing.expectEqual(@intFromEnum(cause), record.cause);
+    try std.testing.expectEqualStrings(
+        "[prefetch] .list_items: \"newest\", a query for one row, found a second " ++
+            "(read a list with queryAll): " ++ project.cron_second_sql,
+        record.text(),
+    );
+
+    // The rows are the data's: with one of them gone, the next run is made.
+    try std.testing.expect(h.storage.execute("DELETE FROM collections WHERE id = 'b';", .{}));
+    _ = try cron_run_next(&h, second);
+    _ = try cron_run_ended(&h, second_index);
+    try std.testing.expectEqual(@as(u32, 0), entry(&h, second_index).failures);
 }
 
 const Failure = enum { handler, violation, timeout, closed, write };

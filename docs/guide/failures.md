@@ -112,6 +112,10 @@ the database said, which write it was and its SQL:
 CHECK constraint failed: product_inventory_not_negative, in write 1: UPDATE products SET inventory = inventory - ?2 WHERE id = ?1
 ```
 
+A `db.query` that finds a second row is `query_several_rows`, the
+application's too: its record names the query and its SQL
+([Prefetch](prefetch.md)).
+
 Nothing of the request was saved. Which rules belong in your schema,
 and which in your handlers: [Where a rule goes](where-a-rule-goes.md).
 

@@ -275,6 +275,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_query_param.zig",
     "src/project_tests_client.zig",
     "src/project_tests_assets.zig",
+    "src/project_tests_accounts.zig",
     "src/project_tests_dev_refusal.zig",
     // Build-script entry points.
     "build.zig",

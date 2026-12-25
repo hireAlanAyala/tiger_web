@@ -39,6 +39,7 @@ const answer_form_engine = answer_fuzz.answer_form_engine;
 const answer_max = answer_fuzz.answer_max;
 const buffer_size = answer_fuzz.buffer_size;
 const declaration_sql = answer_fuzz.declaration_sql;
+const declaration_sql_two_rows = answer_fuzz.declaration_sql_two_rows;
 const engine_page_operations = answer_fuzz.engine_page_operations;
 const engine_sizes = answer_fuzz.engine_sizes;
 const engine_stream_event_max = answer_fuzz.engine_stream_event_max;
@@ -1351,6 +1352,7 @@ pub fn route_shape_limit(env: *Env) RouteShape {
         .key_mode => shape.key_mode_wrong_index = prng.int_inclusive(u8, shape.queries - 1),
         .trailing => shape.trailing = prng.range_inclusive(u8, 1, 8),
         .no_query_count => shape.no_query_count = true,
+        .rows_two => shape.rows_two_index = prng.int_inclusive(u8, shape.queries - 1),
     }
     return shape;
 }
@@ -1384,6 +1386,7 @@ pub fn route_verdict(shape: RouteShape, declarations_len: u32) Verdict {
     if (shape.keys_delta != 0) return .refuse;
     if (shape.key_mode_wrong_index != null) return .refuse;
     if (shape.trailing > 0) return .refuse;
+    if (shape.rows_two_index != null) return .refuse_kept;
     return .accept;
 }
 
@@ -1401,6 +1404,7 @@ pub fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord 
         .operation = shape.operation,
         .body_len = shape.body_len,
         .query_count = shape.queries,
+        .rows_two = shape.rows_two_index != null,
         .key_count_at = 0,
     };
     const declarations_at = encoder.len;
@@ -1410,6 +1414,7 @@ pub fn route_build(env: *Env, encoder: *Encoder, shape: RouteShape) RouteRecord 
         for (modes[0..shape.queries], 0..) |*mode, index| {
             record.query_at[index] = encoder.len;
             mode.* = if (prng.boolean()) .query else .query_all;
+            if (shape.rows_two_index == @as(u8, @intCast(index))) mode.* = .query;
             declaration_build(env, encoder, shape, @intCast(index), mode.*);
         }
         record.key_count_at = encoder.len;
@@ -1444,7 +1449,8 @@ pub fn declaration_build(
     encoder.int(u16, @intCast(sql_len));
     if (sql_len > 0) {
         assert(sql_len >= declaration_sql.len);
-        encoder.bytes(declaration_sql);
+        const rows_two = shape.rows_two_index == index;
+        encoder.bytes(if (rows_two) declaration_sql_two_rows else declaration_sql);
         @memset(encoder.buf[encoder.len..][0 .. sql_len - declaration_sql.len], ' ');
         encoder.len += sql_len - @as(u32, declaration_sql.len);
     }

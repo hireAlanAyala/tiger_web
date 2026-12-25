@@ -50,9 +50,10 @@ export function handle(ctx: HandleContext, db: WriteDb) {
   // ... the code checked ...
   const user = ctx.prefetched.user;
   if (user) return { status: "ok", session: { signIn: user.user_id } };
-  // The first sign-in makes the account, with this browser's id.
-  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", ctx.visitor, ctx.data.email);
-  return { status: "ok", session: { signIn: ctx.visitor } };
+  // The first sign-in makes the account, with an id of its own.
+  const user_id = ctx.random.id("user");
+  db.execute("INSERT INTO users (user_id, email) VALUES (?1, ?2)", user_id, ctx.data.email);
+  return { status: "ok", session: { signIn: user_id } };
 }
 
 // [handle] .logout
@@ -62,6 +63,10 @@ export function handle(_ctx: HandleContext) {
 ```
 
 - The id is 32 hex characters and not all zero.
+- Give an account an id of its own (`ctx.random.id("user")`), never
+  `ctx.visitor`. The visitor is the browser, and one browser may sign up
+  several accounts: with the visitor's id, the second one's `INSERT`
+  breaks the primary key, and that person can never sign up there.
 - The browser keeps its `visitor` when it signs out; `user` becomes
   `null` on its next request.
 - The sign-in or sign-out takes effect only if the handle's writes are

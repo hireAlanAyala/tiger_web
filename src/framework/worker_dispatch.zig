@@ -845,8 +845,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// A `query` (one row) that has a second row fails: a worker's
         /// reads are not one snapshot, and taking the first of several
         /// rows would hide a question that has more than one answer.
-        /// The storage's `query` takes the first row and stops, so the
-        /// read is run as `query_all` and its count looked at.
+        /// The storage's own `query` stops at the second; run here as
+        /// `query_all`, the warning says how many there are.
         fn query_run(
             query: protocol.QueryPayload,
             slot_index: u8,

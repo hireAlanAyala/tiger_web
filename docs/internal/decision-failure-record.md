@@ -57,7 +57,9 @@ index) and attempt: 1 for a run and for the named operation, 2 for the
 failure operation that followed a named one. The failure text follows, at most 1,024 bytes: the sidecar's
 (what a handler threw), or, for `write_failed`, the database's
 (`Storage.write_failure`: SQLite's message, which write, its SQL, never
-its parameters; added 2026-12-13, `decision-application-rules.md`). Two
+its parameters; added 2026-12-13, `decision-application-rules.md`),
+or, for `query_several_rows`, the server's (which query, its SQL;
+`server_prefetch.zig`). Two
 checksums: one of the header (which covers the second), one of the
 frames.
 
@@ -196,6 +198,7 @@ gives up names a cause; `kind_of` maps each to its kind.
 |---|---|---|
 | `sidecar_failed` | application | the sidecar answered with the failure flag (a handler threw) |
 | `query_failed` | application | a prefetch query failed |
+| `query_several_rows` | application | a prefetch's query for one row (`db.query`) found a second; its text names the query's key and its SQL (added 2026-12-25) |
 | `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
 | `worker_failed` | application | a worker's run threw |
 | `refusal_unkept` | application | a handle refused (a status not `ok`) with writes or dispatches and no `keep: true`; none applied (added 2026-12-22) |

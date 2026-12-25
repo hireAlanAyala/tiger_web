@@ -159,7 +159,9 @@ it keeps the visitor, which outlives any session.
 - **The framework owns identity; the project owns accounts.** The
   server can tell a browser from another and carry a signed claim; it
   cannot know what a user is. The example makes a user from an email
-  the first time it signs in, with the visitor's id, and finds it by
+  the first time it signs in, with an id of its own
+  (`ctx.random.id("user")`; until 2026-12-25 the visitor's id, so a
+  second email could never sign up on one browser), and finds it by
   email after (`examples/ecommerce-ts/handlers/verify_login_code.ts`).
   Before this, logging in re-signed the browser's own id, so a person's
   id was that of the first browser they used.

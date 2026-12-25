@@ -388,6 +388,11 @@ comptime {
 /// A prefetch query a two-trip declaration makes: rows of `login_codes`,
 /// one text parameter.
 pub const declaration_sql = "SELECT email FROM login_codes WHERE email = ?1";
+/// One that finds two rows whatever the database holds, as long.
+pub const declaration_sql_two_rows = sql: {
+    const sql = "SELECT ?1 AS email UNION ALL SELECT 'two'";
+    break :sql sql ++ " " ** (declaration_sql.len - sql.len);
+};
 
 /// The operations a sidecar's `route` may name: those of a route, but
 /// the one this project gives a native handler.
@@ -565,6 +570,9 @@ pub const RouteLimit = enum {
     key_mode,
     trailing,
     no_query_count,
+    /// A query for one row that finds two: read whole, and the request
+    /// fails with the sidecar kept.
+    rows_two,
 };
 
 pub const HandleField = enum {
@@ -837,6 +845,8 @@ pub const RouteRecord = struct {
     operation: u16,
     body_len: u32,
     query_count: u8,
+    /// A query of it, for one row, finds two (`RouteLimit.rows_two`).
+    rows_two: bool = false,
     /// Each declaration's mode byte, and each key's length byte.
     query_at: [queries_built_max]u32 = undefined,
     key_count_at: u32,
@@ -860,6 +870,8 @@ pub const RouteShape = struct {
     /// Keys written past (or short of) one per query.
     keys_delta: i8 = 0,
     key_mode_wrong_index: ?u8 = null,
+    /// The query that is for one row and finds two.
+    rows_two_index: ?u8 = null,
     trailing: u8 = 0,
     /// No declarations at all: the route result ends with its body.
     no_query_count: bool = false,
@@ -3918,7 +3930,14 @@ fn route_checked(
             stdx.copy_disjoint(.exact, u8, env.saved[0..record.len], env.answer[0..record.len]);
             env.request.saved_len = record.len;
         },
-        .refuse, .refuse_kept => request_expect(env, .refused),
+        .refuse, .refuse_kept => {
+            // Read whole before its query failed: a stream's request
+            // routed to an operation that is not live has let go.
+            if (record.rows_two and !App.is_live(@enumFromInt(record.operation))) {
+                env.request.stream_held = false;
+            }
+            request_expect(env, .refused);
+        },
         .either => {
             if (env.request.stream_held) {
                 const live = route_operation(record.operation) and

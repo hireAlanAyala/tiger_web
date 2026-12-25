@@ -110,6 +110,21 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 `db.query` declares a query for one row (or null). `db.queryAll`
 declares one for an array of rows. Neither returns rows.
 
+A `db.query` that finds a second row fails the request: your `handle`
+does not run, nothing is changed, and the failure's record says which
+query it was, by the name your prefetch gave it, and its SQL:
+
+```
+[prefetch] .create_collection: "existing", a query for one row, found a second (read a list with queryAll): SELECT id FROM collections WHERE name = ?1
+```
+
+One row where there are several is a wrong answer that looks right. Ask
+by something unique (the primary key, a `UNIQUE` column); when any one
+of several will do, say which: `ORDER BY created_at DESC LIMIT 1`. The
+same holds in a cron's prefetch, whose run fails and is tried again
+later, and on a live page, which keeps the page it showed and is tried
+again later.
+
 ## Rules
 
 - **Not `async`, no `await`.** There is nothing to wait for: the

@@ -770,6 +770,139 @@ test "failures: an operation a run named that does not commit is recorded with i
 }
 
 // =====================================================================
+// A query for one row (`db.query`) that finds a second.
+// =====================================================================
+
+const login_codes_two =
+    "INSERT INTO login_codes (email, code, expires_at) VALUES ('a', '1', 1), ('b', '2', 2);";
+
+test "failures: a two-trip query for one row that finds two fails the request, not its handle" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.connect_sidecar();
+    h.connect_http();
+    try std.testing.expect(h.storage.execute(login_codes_two, .{}));
+    h.sidecar.route_query_sql = "SELECT email FROM login_codes";
+    h.sidecar.route_query_one = true;
+    const mark = marks.check("given up:");
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    var line_buffer: [1024]u8 = undefined;
+    const line = line_copy(mark, &line_buffer);
+    try mark.expect_hit();
+    try response.expect_failure(.failed);
+    // route_prefetch, and no handle after it.
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    try std.testing.expect(h.server.sidecar_any_ready());
+    // create_order's first key, as the build has it.
+    const key = App.prefetch_keys[@intFromEnum(App.Operation.create_order)][0];
+    var text_buffer: [256]u8 = undefined;
+    _ = try expect_recorded(&h, try page_reference(response), line, .{
+        .operation = .create_order,
+        .cause = .query_several_rows,
+        .outcome = .failed,
+        .stage = .execute_route_prefetch,
+        .text = try std.fmt.bufPrint(&text_buffer, "[prefetch] .create_order: \"{s}\", a query " ++
+            "for one row, found a second (read a list with queryAll): " ++
+            "SELECT email FROM login_codes", .{key}),
+    });
+
+    // One row is what it is for.
+    try std.testing.expect(h.storage.execute("DELETE FROM login_codes WHERE email = 'b';", .{}));
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
+}
+
+test "failures: a one-trip query for one row that finds two is not run again in two trips" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.connect_sidecar();
+    h.connect_http();
+    // The shop's schema has no such query: every id is a primary key.
+    try std.testing.expect(h.storage.execute("DROP TABLE products;", .{}));
+    try std.testing.expect(h.storage.execute("CREATE TABLE products (id);", .{}));
+    const id = "aabbccdd11223344aabbccdd11223344";
+    const row = "INSERT INTO products (id) VALUES ('" ++ id ++ "');";
+    for (0..2) |_| try std.testing.expect(h.storage.execute(row, .{}));
+
+    const mark = marks.check("given up:");
+    h.io.inject_post(TestHarness.http_slot, "/products", "{\"id\":\"" ++ id ++ "\"}");
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    var line_buffer: [1024]u8 = undefined;
+    const line = line_copy(mark, &line_buffer);
+    try mark.expect_hit();
+    try response.expect_failure(.failed);
+    // No CALL at all: two trips would have asked the sidecar for its
+    // route, and run the same query again.
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.calls_processed);
+    try std.testing.expectEqual(@as(?u8, null), h.server.mutation_turn);
+    _ = try expect_recorded(&h, try page_reference(response), line, .{
+        .operation = .create_product,
+        .cause = .query_several_rows,
+        .outcome = .failed,
+        .stage = .prefetch,
+        .text = "[prefetch] .create_product: \"existing\", a query for one row, found a second " ++
+            "(read a list with queryAll): SELECT id FROM products WHERE id = ?1",
+    });
+
+    try std.testing.expect(h.storage.execute("DELETE FROM products WHERE rowid = 2;", .{}));
+    h.prepare_next_request();
+    h.io.inject_post(TestHarness.http_slot, "/products", "{\"id\":\"" ++ id ++ "\"}");
+    const next = h.wait_response() orelse return error.TestUnexpectedResult;
+    try next.expect_ok();
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.calls_processed);
+}
+
+test "failures: a submitted operation's query for one row that finds two fails it" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const dispatch_op = try h.dispatch_worker() - 1;
+    try std.testing.expect(h.storage.execute(login_codes_two, .{}));
+    const sql = "SELECT email FROM login_codes";
+    // One query of no parameters for one row, and its name.
+    h.sidecar.submitted_declarations = &([_]u8{ 1, 0, 0, sql.len } ++ sql.* ++
+        [_]u8{ 0, 1, 1, 'k', 0 });
+    h.worker_answer(answer_named);
+    for (0..TestHarness.max_wait_ticks) |_| {
+        // Answered: the failure operation's prefetch, next, asks nothing.
+        if (h.sidecar.submitted_prefetch_calls == 1) h.sidecar.submitted_declarations = null;
+        if (h.failures_count() == 1) break;
+        h.tick_all();
+    } else return error.TestUnexpectedResult;
+    // Its handle never ran; the dispatch's failure operation does.
+    try std.testing.expectEqual(@as(u32, 0), h.sidecar.submitted_handle_calls);
+    try std.testing.expect(h.worker_lifecycle_settles());
+    try std.testing.expectEqual(@as(u32, 1), h.sidecar.submitted_handle_calls);
+    try std.testing.expectEqual(
+        App.worker_failure(worker_operation),
+        h.sidecar.submitted_handle_last.?.operation,
+    );
+
+    try std.testing.expectEqual(@as(u32, 1), h.failures_count());
+    const header = h.failure_newest().?;
+    const slot_kind: u8 = @intFromEnum(failure_record.SlotKind.submitted);
+    try std.testing.expectEqual(slot_kind, header.slot_kind);
+    try std.testing.expectEqual(@intFromEnum(worker_named), header.operation);
+    const cause: failure_record.Cause = .query_several_rows;
+    try std.testing.expectEqual(@intFromEnum(cause), header.cause);
+    try std.testing.expectEqual(dispatch_op, header.dispatch_op);
+}
+
+// =====================================================================
 // How long a CALL took, and the development page.
 // =====================================================================
 
