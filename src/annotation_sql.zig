@@ -1,8 +1,7 @@
 //! SQL as a sidecar's handler writes it, read as the run time runs it.
 //!
 //! The SDK runs the first argument of `db.query`, `db.queryAll` and
-//! `db.execute`, and the first element of `ctx.write([...])`. The build
-//! reads that argument here, once, for every check that needs its SQL:
+//! `db.execute`. The build reads that argument here, once, for every check that needs its SQL:
 //! that it is written out (`sql_not_literal`), what each phase may run
 //! (`calls_check`), the rows a write says (`write_rows_check` in
 //! `annotation_handle_checks.zig`), a worker's reads
@@ -309,12 +308,11 @@ const Decoder = struct {
 // The calls that run SQL
 // =====================================================================
 
-/// One call of `db.query`, `db.queryAll`, `db.execute` or `ctx.write`
-/// in a body.
+/// One call of `db.query`, `db.queryAll` or `db.execute` in a body.
 pub const Call = struct {
-    /// `db.execute`, `ctx.write`, ...: the call's name.
+    /// `db.execute`, ...: the call's name.
     name: Span,
-    /// Its first argument (`ctx.write`: the first element of its array).
+    /// Its first argument.
     argument: Argument,
 };
 
@@ -368,10 +366,9 @@ pub const CallIterator = struct {
     }
 };
 
-/// For the word at `start`, `db` or `ctx`: where the name of the call
-/// it begins ends, and where its SQL starts, past `db.query(`,
-/// `db.queryAll(`, `db.execute(` or `ctx.write(` (and its `[`, when
-/// there is one). Null for any other word or member.
+/// For the word at `start`, `db`: where the name of the call it begins
+/// ends, and where its SQL starts, past `db.query(`, `db.queryAll(` or
+/// `db.execute(`. Null for any other word or member.
 fn call_open(
     content: []const u8,
     start: usize,
@@ -381,31 +378,18 @@ fn call_open(
     assert(start < word_end);
     assert(word_end <= end);
     const word = content[start..word_end];
-    const db = std.mem.eql(u8, word, "db");
-    if (!db and !std.mem.eql(u8, word, "ctx")) return null;
+    if (!std.mem.eql(u8, word, "db")) return null;
     if (word_end == end or content[word_end] != '.') return null;
     var name_end = word_end + 1;
     while (name_end < end and is_identifier_char(content[name_end])) name_end += 1;
     const name = content[word_end + 1 .. name_end];
-    const runs_sql = if (db)
-        std.mem.eql(u8, name, "query") or std.mem.eql(u8, name, "queryAll") or
-            std.mem.eql(u8, name, "execute")
-    else
-        std.mem.eql(u8, name, "write");
+    const runs_sql = std.mem.eql(u8, name, "query") or std.mem.eql(u8, name, "queryAll") or
+        std.mem.eql(u8, name, "execute");
     if (!runs_sql) return null;
     var after = name_end;
     while (after < end and (content[after] == ' ' or content[after] == '\t')) after += 1;
     if (after == end or content[after] != '(') return null;
-    after += 1;
-    if (db) return .{ .name_end = name_end, .argument = after };
-    // `ctx.write([sql, ...params])`; `ctx.write(declaration)` is read
-    // as its argument whole, which is not written out.
-    var bracket = after;
-    while (bracket < end and std.ascii.isWhitespace(content[bracket])) bracket += 1;
-    if (bracket < end and content[bracket] == '[') {
-        return .{ .name_end = name_end, .argument = bracket + 1 };
-    }
-    return .{ .name_end = name_end, .argument = after };
+    return .{ .name_end = name_end, .argument = after + 1 };
 }
 
 fn argument_read(content: []const u8, from: usize, end: usize, line_comment: []const u8) Argument {

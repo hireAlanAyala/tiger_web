@@ -187,7 +187,7 @@ help.
 
 Decide before you write. A status other than `"ok"` is a refusal, and a
 refusal saves nothing: the build refuses a handle that can return one
-after a `db.execute`, a `ctx.write` or a `worker.` call
+after a `db.execute` or a `worker.` call
 (`write_before_refusal`). When the writes are meant to stay (a failed
 sign-in that counts the attempt), say so on that return:
 `return { status: "invalid_password", keep: true };`.

@@ -497,12 +497,9 @@ const _hexTable: string[] = new Array(256);
 for (let i = 0; i < 256; i++) _hexTable[i] = i.toString(16).padStart(2, "0");
 
 // Pre-allocated objects for handle_render hot path — reduces GC pressure.
-// The writes of the handle that is running. Both ways of writing check
-// the limits at the call (answer.ts, writeRecord).
+// The writes of the handle that is running. A write checks the limits
+// at the call (answer.ts, writeRecord).
 const _writes: Write[] = [];
-function ctxWrite(decl: [string, ...unknown[]]): Write {
-  return writeRecord(_writes, "ctx.write", ctxWrite, decl[0], decl.slice(1));
-}
 function dbExecute(sql: string, ...params: unknown[]): Write {
   return writeRecord(_writes, "db.execute", dbExecute, sql, params);
 }
@@ -516,7 +513,6 @@ const _handleCtx: any = {
   data: {},
   params: _emptyParams,
   rows: _emptyRows, prefetched: {},
-  write: ctxWrite,
 };
 const _writeDb = { execute: dbExecute };
 

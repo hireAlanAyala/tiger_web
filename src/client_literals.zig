@@ -119,8 +119,8 @@ pub const Literal = struct {
     raw: bool = false,
     /// The first argument of `page.run(code, values)`.
     js_code: bool,
-    /// In a call of `db.query`, `db.queryAll`, `db.execute` or
-    /// `ctx.write` (`annotation_sql.zig`'s calls): SQL or the values
+    /// In a call of `db.query`, `db.queryAll` or `db.execute`
+    /// (`annotation_sql.zig`'s calls): SQL or the values
     /// bound to it, never markup. A literal in a hole of one is SQL
     /// too, which the markup pass follows from the parent.
     sql: bool = false,
@@ -926,12 +926,11 @@ fn member_is(
     return false;
 }
 
-/// `db.query`, `db.queryAll`, `db.execute` or `ctx.write`: a call whose
+/// `db.query`, `db.queryAll` or `db.execute`: a call whose
 /// arguments are SQL and the values bound to it (`annotation_sql.zig`'s
 /// `call_open`).
 fn sql_call(function: ts.Node, content: []const u8) bool {
-    return member_is(function, content, "db", &.{ "query", "queryAll", "execute" }) or
-        member_is(function, content, "ctx", &.{"write"});
+    return member_is(function, content, "db", &.{ "query", "queryAll", "execute" });
 }
 
 /// What stands before a template.
@@ -1167,7 +1166,7 @@ test "client_literals: the arguments of a call that runs SQL" {
     const literals = try read_test(arena.allocator(), content);
     const expected = [_]struct { []const u8, bool }{
         .{ "a <", true }, .{ "b __kh0__", true }, .{ "d", false }, .{ "e", false },
-        .{ "f", true },   .{ "g", true },         .{ "h", true },  .{ "i", false },
+        .{ "f", true },   .{ "g", false },        .{ "h", false }, .{ "i", false },
         .{ "j", true },   .{ "l", true },
     };
     try testing.expectEqual(expected.len, literals.items.len);
