@@ -46,58 +46,11 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         // Shared memory layout — extern struct, comptime-verified
         // =============================================================
 
-        /// Slot state — explicit lifecycle tracking for crash safety analysis.
-        /// The state is the source of truth for where the slot is in the
-        /// CALL/RESULT cycle. Sequence numbers are for ordering and wake
-        /// detection; state is for safety invariants.
-        pub const SlotState = enum(u8) {
-            /// No active request. Safe to write a new CALL.
-            free = 0,
-            /// Server wrote CALL + CRC, bumped server_seq. Sidecar can read.
-            call_written = 1,
-            /// Sidecar wrote RESULT + CRC, bumped sidecar_seq. Server can read.
-            result_written = 2,
-        };
-
-        pub const SlotHeader = extern struct {
-            server_seq: u32 = 0,
-            sidecar_seq: u32 = 0,
-            request_len: u32 = 0,
-            response_len: u32 = 0,
-            request_crc: u32 = 0,
-            response_crc: u32 = 0,
-            /// Explicit slot lifecycle state. Written by both sides:
-            ///   server: free → call_written (after CALL write)
-            ///   sidecar: call_written → result_written (after RESULT write)
-            ///   server: result_written → free (after RESULT read)
-            ///   server: call_written → free (CALL withdrawn)
-            /// Crash safety: if sidecar crashes in call_written, server
-            /// times out and withdraws the CALL. If server crashes in
-            /// result_written, sidecar's RESULT is lost (acceptable —
-            /// client retries).
-            ///
-            /// The sidecar writes this byte too, and the sidecar is the
-            /// user's code. The server reads it as input (is a RESULT
-            /// there to look at?) and never as an invariant: whether a
-            /// slot is the server's to use is `call_outstanding`, which
-            /// only the server can write.
-            slot_state: SlotState = .free,
-            _reserved: [7]u8 = [_]u8{0} ** 7,
-            /// The sidecar process the CALL in this slot is for: the id
-            /// it gave in READY. 0: there is no CALL to run here.
-            /// Written by the server only (`shm_layout.slot_owner_offset`).
-            /// Read by no one in the server: the header is memory a
-            /// sidecar can write.
-            owner: u64 = 0,
-            _pad: [24]u8 = [_]u8{0} ** 24,
-
-            // Freeze the leading-field offsets against the cross-language
-            // contract in packages/vectors/shm_layout.json. Drift here
-            // silently breaks the TS sidecar reader.
-            comptime {
-                shm_layout.assert_slot_header_layout(SlotHeader);
-            }
-        };
+        /// The request region's slot state and slot header, declared in
+        /// `shm_layout.zig` (`RequestSlotState`, `RequestSlotHeader`),
+        /// where packages/vectors/shm_layout.json is generated from them.
+        pub const SlotState = shm_layout.RequestSlotState;
+        pub const SlotHeader = shm_layout.RequestSlotHeader;
 
         const slot_data_size = protocol.frame_max;
 
