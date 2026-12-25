@@ -1,0 +1,51 @@
+rule H, request region
+  N answered, M at once, same process                H             states=     49 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  N answered, M at once, same process                H-novalidate  states=     49 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to the same process     H             states=    179 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to the same process     H-novalidate  states=    179 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to the same process     H-revoke      states=    533 twice=0 wrong_process=0 torn=102 late_store=155 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to another process      H             states=    876 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to another process      H-novalidate  states=   1494 twice=192 wrong_process=0 torn=0 late_store=358 refused=0 dead=0 deadlock=0
+  N abandoned at any step, M to another process      H-revoke      states=   5840 twice=0 wrong_process=0 torn=1484 late_store=2475 refused=202 dead=84 deadlock=21
+  the same, and Q may die or be killed at any step   H             states=  11924 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  the same, and Q may die or be killed at any step   H-novalidate  states=  20220 twice=2688 wrong_process=0 torn=0 late_store=4824 refused=0 dead=0 deadlock=0
+  the same, and Q may die or be killed at any step   H-revoke      states=  49816 twice=0 wrong_process=0 torn=11872 late_store=19800 refused=1616 dead=672 deadlock=84
+  three frames, Q R Q, each answered                 H             states=    367 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  three frames, Q R Q, each answered                 H-novalidate  states=   1233 twice=673 wrong_process=0 torn=0 late_store=437 refused=0 dead=0 deadlock=0
+  three frames, Q R Q, numbers wrap at 2             H-wrap        states=    355 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=50 deadlock=3
+  three frames, Q R Q, numbers wrap at 3             H-wrap        states=    367 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+rule H, request region, what the reaped process is (N abandoned at any step, M to another process, Q may die or be killed)
+  child=direct   states=  11924 twice=0 wrong_process=0 torn=0 late_store=0 refused=0 dead=0 deadlock=0
+  child=wrapper  states=  72616 twice=2112 wrong_process=5000 torn=17808 late_store=27940 refused=2424 dead=912 deadlock=156
+rule H, worker region, what the reaped process is (run 2 to W2, kill and reap)
+  child=direct   queries=0 states=   5552 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0
+  child=direct   queries=1 states=  11573 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0
+  child=direct   queries=2 states=  14117 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0
+  child=wrapper  queries=0 states=  23124 twice=552 late_store=5566 spoiled=412 dead=2396 deadlock=138
+  child=wrapper  queries=1 states=  45310 twice=552 late_store=14558 spoiled=3560 dead=5462 deadlock=319
+  child=wrapper  queries=2 states=  52320 twice=552 late_store=16924 spoiled=3650 dead=6084 deadlock=357
+rule H, worker region: run 1 for W (stopped at any moment, or not), then run 2 on the same slot
+  run 2 to W2      kill_and_reap=yes queries=0 H         states=   5552 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=yes queries=0 H-revoke  states=   8968 twice=0 late_store=1406 spoiled=104 dead=616 deadlock=19 (W never ran run 1: 236)
+  run 2 to W2      kill_and_reap=yes queries=1 H         states=  11573 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=yes queries=1 H-revoke  states=  19437 twice=0 late_store=4504 spoiled=838 dead=1792 deadlock=51 (W never ran run 1: 236)
+  run 2 to W2      kill_and_reap=yes queries=2 H         states=  14117 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=yes queries=2 H-revoke  states=  24721 twice=0 late_store=6368 spoiled=955 dead=2493 deadlock=66 (W never ran run 1: 236)
+  run 2 to W2      kill_and_reap=no  queries=0 H         states=    670 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=no  queries=0 H-revoke  states=   2345 twice=0 late_store=703 spoiled=52 dead=308 deadlock=19 (W never ran run 1: 118)
+  run 2 to W2      kill_and_reap=no  queries=1 H         states=   1241 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=no  queries=1 H-revoke  states=   5140 twice=0 late_store=2252 spoiled=419 dead=896 deadlock=51 (W never ran run 1: 118)
+  run 2 to W2      kill_and_reap=no  queries=2 H         states=   1430 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W2      kill_and_reap=no  queries=2 H-revoke  states=   6857 twice=0 late_store=3306 spoiled=482 dead=1276 deadlock=66 (W never ran run 1: 118)
+  run 2 to W again kill_and_reap=yes queries=0 H         states=   5944 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=yes queries=0 H-revoke  states=   7934 twice=0 late_store=884 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=yes queries=1 H         states=  12301 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=yes queries=1 H-revoke  states=  16931 twice=0 late_store=2684 spoiled=412 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=yes queries=2 H         states=  14929 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=yes queries=2 H-revoke  states=  21219 twice=0 late_store=3771 spoiled=412 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=0 H         states=    894 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=0 H-revoke  states=   1856 twice=0 late_store=442 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=1 H         states=   1633 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=1 H-revoke  states=   3915 twice=0 late_store=1342 spoiled=206 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=2 H         states=   1864 twice=0 late_store=0 spoiled=0 dead=0 deadlock=0 (W never ran run 1: 0)
+  run 2 to W again kill_and_reap=no  queries=2 H-revoke  states=   5087 twice=0 late_store=1983 spoiled=206 dead=0 deadlock=0 (W never ran run 1: 0)

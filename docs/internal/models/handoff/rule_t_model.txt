@@ -1,0 +1,32 @@
+request region: N for Q, then M on the same slot
+  answer_then_next    rev3         states=     55 twice=0 guard_fired=0 dead=0 deadlock=0
+  answer_then_next    rev4-nodefer states=     78 twice=0 guard_fired=0 dead=0 deadlock=0
+  answer_then_next    rev4         states=     78 twice=0 guard_fired=0 dead=0 deadlock=0
+  withdraw_then_next  rev3         states=    420 twice=0 guard_fired=0 dead=0 deadlock=0
+  withdraw_then_next  rev4-nodefer states=    479 twice=0 guard_fired=0 dead=0 deadlock=0
+  withdraw_then_next  rev4         states=    425 twice=0 guard_fired=0 dead=0 deadlock=0
+  reuse_other         rev3         states=   3744 twice=0 guard_fired=0 dead=693 deadlock=19
+  reuse_other         rev4-nodefer states=   4595 twice=0 guard_fired=0 dead=1306 deadlock=26
+  reuse_other         rev4         states=   2677 twice=0 guard_fired=0 dead=0 deadlock=0
+  reuse_other_crash   rev3         states=  12212 twice=0 guard_fired=0 dead=2079 deadlock=57
+  reuse_other_crash   rev4-nodefer states=  14865 twice=0 guard_fired=0 dead=3918 deadlock=120
+  reuse_other_crash   rev4         states=   9525 twice=0 guard_fired=0 dead=0 deadlock=0
+worker region: run 1 for W (stopped at any moment, or not), then run 2 for W2 on the same slot
+  kill_and_reap=yes queries=0 rev3         states=   6002 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=0 rev4-noclaim states=   5918 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=0 rev4         states=   5530 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=1 rev3         states=  28248 twice=0 late_store=7308 odd_seen_by_empty=0 dead=540 deadlock=4 (W ran: 540, W never took the CALL: 0)
+  kill_and_reap=yes queries=1 rev4-noclaim states=  20282 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=1 rev4         states=  19434 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=2 rev3         states=  46399 twice=0 late_store=19461 odd_seen_by_empty=0 dead=1248 deadlock=8 (W ran: 1248, W never took the CALL: 0)
+  kill_and_reap=yes queries=2 rev4-noclaim states=  27468 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=yes queries=2 rev4         states=  26750 twice=0 late_store=0 odd_seen_by_empty=0 dead=0 deadlock=0 (W ran: 0, W never took the CALL: 0)
+  kill_and_reap=no  queries=0 rev3         states=    737 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=0 rev4-noclaim states=    734 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=0 rev4         states=    668 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=1 rev3         states=   3684 twice=0 late_store=1218 odd_seen_by_empty=0 dead=111 deadlock=3 (W ran: 90, W never took the CALL: 21)
+  kill_and_reap=no  queries=1 rev4-noclaim states=   2479 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=1 rev4         states=   2349 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=2 rev3         states=   7177 twice=0 late_store=3786 odd_seen_by_empty=0 dead=257 deadlock=4 (W ran: 236, W never took the CALL: 21)
+  kill_and_reap=no  queries=2 rev4-noclaim states=   3677 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
+  kill_and_reap=no  queries=2 rev4         states=   3560 twice=0 late_store=0 odd_seen_by_empty=0 dead=21 deadlock=2 (W ran: 0, W never took the CALL: 21)
