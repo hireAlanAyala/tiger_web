@@ -5,7 +5,7 @@
 // a region the test makes, as the server would, and given CALLs; the
 // test reads what it answers. A handler past a limit fails its request
 // with a reason that names the limit and the number, and from its own
-// line where it can: a write at `db.execute` or `ctx.write`, a query
+// line where it can: a write at `db.execute`, a query
 // where a prefetch declares it. Nothing is cut and nothing wraps: a
 // page that does not fit fails the request, rows that cannot be read
 // fail it before the handler runs.
@@ -122,12 +122,6 @@ const submittedOperations = ["time_submitted", "session_submitted"];
 const cronOperations = ["cron_sweep"];
 
 const handlers: Record<string, any> = {
-  ctx_writes_over: {
-    handle: (ctx: any) => {
-      for (let i = 0; i <= writes_max; i++) ctx.write([insert, id, `item ${i}`]);
-      return "ok";
-    },
-  },
   db_writes_over: writesThen(writes_max + 1, 0),
   db_writes_at_limit: writesThen(writes_max, 10),
   sql_empty: { handle: (_ctx: any, db: any) => { db.execute(""); return "ok"; } },
@@ -136,12 +130,8 @@ const handlers: Record<string, any> = {
   sql_over_in_bytes: {
     handle: (_ctx: any, db: any) => { db.execute("é".repeat(sql_max / 2 + 1)); return "ok"; },
   },
-  ctx_sql_empty: { handle: (ctx: any) => { ctx.write([""]); return "ok"; } },
   params_over: {
     handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(256).fill(1)); return "ok"; },
-  },
-  ctx_params_over: {
-    handle: (ctx: any) => { ctx.write([insert, ...new Array(256).fill(1)]); return "ok"; },
   },
   value_over: {
     handle: (_ctx: any, db: any) => {
@@ -666,12 +656,8 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   return answer.flag === ResultFlag.success ? answer.data[2 + 2 + 2] : -1;
 }
 
-// --- Writes: at most writes_max, by either way of writing, counted at the call.
+// --- Writes: at most writes_max, counted at the call.
 {
-  const over = failure(await handle("ctx_writes_over"));
-  check("ctx.write: the 22nd write fails the request",
-    over.includes(`ctx.write: a handle makes at most ${writes_max} writes; this would be write 22`), over);
-  check("ctx.write: from the handler's own line", over.includes(thisFile), over);
   const overDb = failure(await handle("db_writes_over"));
   check("db.execute: the 22nd write fails the request",
     overDb.includes(`db.execute: a handle makes at most ${writes_max} writes; this would be write 22`),
@@ -687,9 +673,6 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const empty = failure(await handle("sql_empty"));
   check("empty SQL fails the request",
     empty.includes(`db.execute: the SQL is 0 bytes; it is 1 to ${sql_max}`), empty);
-  const ctxEmpty = failure(await handle("ctx_sql_empty"));
-  check("empty SQL by ctx.write too",
-    ctxEmpty.includes(`ctx.write: the SQL is 0 bytes; it is 1 to ${sql_max}`), ctxEmpty);
   const over = failure(await handle("sql_over"));
   check("SQL over the limit fails the request",
     over.includes(`db.execute: the SQL is ${sql_max + 1} bytes; it is 1 to ${sql_max}`), over);
@@ -704,9 +687,6 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const over = failure(await handle("params_over"));
   check("256 parameters fail the request",
     over.includes("db.execute: 256 parameters; the most is 255"), over);
-  const ctxOver = failure(await handle("ctx_params_over"));
-  check("256 parameters by ctx.write too",
-    ctxOver.includes("ctx.write: 256 parameters; the most is 255"), ctxOver);
   const atLimit = await handle("params_at_limit");
   // After the status (2 + "ok"), the session, keep and write count,
   // and the write's rows (kind and count, 5).

@@ -9,6 +9,10 @@
 //!   replaced by one started now, from the command as it is on the disk
 //!   (`tiger-web dev`, after a handler changed), answered `restarting:
 //!   <n> processes`. Refused by a server that started none.
+//! - `sidecars-status`: whether a page can be served now
+//!   (`SidecarsStatus`), answered at once with the status's name.
+//!   `tiger-web dev` asks until it is `ready`, and says it is running
+//!   only then.
 //!
 //! Anything else is answered `error: ...`. A command is one line, sent
 //! in one write; the answer is one line.
@@ -57,6 +61,21 @@ pub const sidecars_restart_line = "sidecars-restart\n";
 /// What a server that takes it answers first.
 pub const sidecars_restart_answer = "restarting: ";
 
+/// The command `tiger-web dev` sends to learn whether a page can be
+/// served; the answer is a `SidecarsStatus`, by name.
+pub const sidecars_status_line = "sidecars-status\n";
+
+pub const SidecarsStatus = enum {
+    /// A process that answers requests has paired: a page can be served.
+    ready,
+    /// None has paired, and none has failed to start: one is starting.
+    starting,
+    /// None has paired, and the last one started ended before it did
+    /// (its handlers do not load, its command does not run). Another is
+    /// started after a wait (`supervisor.zig`).
+    failed,
+};
+
 /// The most bytes of one command.
 pub const command_size_max = 48;
 
@@ -65,6 +84,7 @@ pub const Command = union(enum) {
     start_trace: u64,
     stop_trace,
     sidecars_restart,
+    sidecars_status,
     unknown,
 };
 
@@ -79,6 +99,7 @@ pub fn command_parse(bytes: []const u8) Command {
     }
     if (std.mem.eql(u8, line, "stop_trace")) return .stop_trace;
     if (std.mem.eql(u8, bytes, sidecars_restart_line)) return .sidecars_restart;
+    if (std.mem.eql(u8, bytes, sidecars_status_line)) return .sidecars_status;
     return .unknown;
 }
 
@@ -296,6 +317,8 @@ test "command_parse: each command, and what is none" {
     ));
     try std.testing.expectEqual(Command.stop_trace, command_parse("stop_trace\n"));
     try std.testing.expectEqual(Command.sidecars_restart, command_parse(sidecars_restart_line));
+    try std.testing.expectEqual(Command.sidecars_status, command_parse(sidecars_status_line));
+    try std.testing.expectEqual(Command.unknown, command_parse("sidecars-status"));
     // Only the whole line, with its end: a prefix or a longer word is
     // not the command.
     try std.testing.expectEqual(Command.unknown, command_parse("sidecars-restart"));

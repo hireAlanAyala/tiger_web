@@ -705,20 +705,6 @@ Zig handlers but the second:
   are written only for what is used, and nothing asserts that one user
   holds them at a time.
 
-## `ctx.write`: a second way to write that does not work (2026-12-25)
-
-A sidecar's handle can write with `ctx.write([sql, ...])` beside
-`db.execute(sql, ...)`. It is not in `HandleContext`, the example does
-not use it, and `docs/guide/where-a-rule-goes.md` names it once. A
-handle that writes only by it always fails: the build decides whether an
-action writes by looking for `db`, `worker` or a revoke
-(`handle_may_write`, `src/annotation_body_checks.zig`), finds none and
-marks it a read, and the server refuses its writes with "Rebuild the
-project", which does not help. Nothing is saved.
-
-Proposed to the owner, not ruled: remove `ctx.write`. The alternative is
-to count it in `handle_may_write` and give it a type.
-
 ## Escaping in a render: after the alpha (owner, 2026-12-24)
 
 Owner: "the escaping just seems too confusing. I want it to feel like

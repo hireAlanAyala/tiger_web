@@ -1,0 +1,20 @@
+C control_take_once
+(* A control: handoff_take without the second load of assignment (step
+   3). The old number and the new owner can then be put together. *)
+{
+assignment = 128;
+owner = 1;
+}
+
+P0(atomic_int *assignment, atomic_int *owner) {
+  atomic_store_explicit(assignment, 0, memory_order_seq_cst);
+  atomic_store_explicit(owner, 2, memory_order_seq_cst);
+  atomic_store_explicit(assignment, 256, memory_order_seq_cst);
+}
+
+P1(atomic_int *assignment, atomic_int *owner) {
+  int r0 = atomic_load_explicit(assignment, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(owner, memory_order_seq_cst);
+}
+
+exists (1:r0=128 /\ 1:r1=2)

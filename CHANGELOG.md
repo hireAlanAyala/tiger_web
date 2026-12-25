@@ -6,6 +6,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#83](https://github.com/hireAlanAyala/tiger_web/pull/83)
+
+  A request process that sends a frame on its socket after its READY is given up on. Before,
+  the server read such a frame as the answer to the CALL it names, while that CALL was still out
+  in its shared-memory slot to the process: an answer it refused crashed the server (an
+  assertion of the slot's hold), and a two-trip request's first answer went on to a second CALL
+  on a slot still taken (an assertion too). Any paired process could stop the server.
+
+  - Its connection is ended and its kill asked, as for a worker process that does the same:
+    its requests get the failure page, nothing applied, and their slots are held until it is
+    reaped. The TypeScript SDK and the Zig sidecars send only READY on the socket.
+
 - [#70](https://github.com/hireAlanAyala/tiger_web/pull/70)
 
   The shared memory a process held is given back only when that process is reaped. Before, a

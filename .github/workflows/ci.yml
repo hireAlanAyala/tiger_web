@@ -105,6 +105,42 @@ jobs:
         with: { node-version: '22' }
       - run: npm ci
       - run: ./zig/zig build ci -- test
+      # Rule H on aarch64 (src/scripts/handoff_checks.sh): the hand-off
+      # as threads, natively and under ThreadSanitizer. ThreadSanitizer
+      # cannot map its shadow memory with more than 28 bits of mmap
+      # randomness, which arm64 runners may have.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: bash src/scripts/handoff_checks.sh ruleh
+
+  # Rule H, the shared-memory hand-off: what is not a Zig test
+  # (src/scripts/handoff_checks.sh). The two models' output compared
+  # with the committed one, the rule's rows safe and every control
+  # failing; ruleh.c natively and under ThreadSanitizer, with its
+  # controls required to be reported as races; and the three litmus
+  # tests under herd7's RC11 model, with their controls. herd7 is built
+  # from its source at a pinned commit: it has no Ubuntu package, and
+  # opam's repository is not needed for it (Ubuntu ships its OCaml,
+  # dune, menhir and zarith).
+  handoff:
+    needs: changes
+    if: needs.changes.outputs.site_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y ocaml-dune menhir libmenhir-ocaml-dev libzarith-ocaml-dev
+      - name: herd7 (herdtools7 7.59+1)
+        run: |
+          mkdir -p "$RUNNER_TEMP/herdtools7" && cd "$RUNNER_TEMP/herdtools7"
+          git init --quiet
+          git fetch --quiet --depth 1 https://github.com/herd/herdtools7.git 42ebda15f16d7b63073e80cc168fd56c6271f63e
+          git checkout --quiet FETCH_HEAD
+          make Version.ml
+          dune build --root . herd/herd.exe
+          echo "HERD7=$RUNNER_TEMP/herdtools7/_build/default/herd/herd.exe" >> "$GITHUB_ENV"
+          echo "HERD7_LIBDIR=$RUNNER_TEMP/herdtools7/herd/libdir" >> "$GITHUB_ENV"
+      # Harmless where not needed (see test-arm64).
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: bash src/scripts/handoff_checks.sh models ruleh litmus
 
   clients:
     needs: changes
@@ -271,7 +307,7 @@ jobs:
   core-pipeline:
     if: always() && github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    needs: [changes, smoke, test, clients, devhub]
+    needs: [changes, smoke, test, handoff, clients, devhub]
     steps:
       - if: ${{ !(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
         run: exit 0

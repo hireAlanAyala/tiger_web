@@ -424,6 +424,10 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     defer gpa.free(hooks.dot_tigerweb.content);
 
     try project_generate(gpa, path, .{ .registry_check = false, .development = true });
+    // Watched from before the first compile, which takes the longest: a
+    // file saved during it is a change the loop below then finds.
+    var watcher = try FileWatcher.init(gpa, path);
+    const schema_mtime = get_file_mtime("schema.sql");
     try stdout.print("{s}[server]{s}  building...\n", .{ color("\x1b[36m"), color("\x1b[0m") });
     try server_compile(gpa, .Debug, .baseline);
 
@@ -445,20 +449,15 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         .port = args.port,
         .workers_run = try manifest_has_worker(gpa),
         .server = null,
+        .starting = null,
+        .running_said = false,
     };
     defer dev.stop();
 
     try dev.start();
+    dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = null };
 
-    try stdout.print(
-        \\
-        \\  {s}Tiger Web running on http://localhost:{d}{s}
-        \\  Watching {s} for changes...
-        \\
-        \\
-    , .{ color("\x1b[1m"), dev.port, color("\x1b[0m"), path });
-
-    try dev_watch_loop(gpa, path, deadline, &dev);
+    try dev_watch_loop(gpa, path, deadline, &dev, &watcher, schema_mtime);
 }
 
 /// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
@@ -514,6 +513,30 @@ comptime {
 /// server that is not running its loop takes longer.
 const admin_answer_timeout_s = 5;
 
+/// How long the handlers may take to be ready before `dev` says that
+/// they are not. They take a fifth of a second to a second; ten times
+/// that is a cold disk at worst, or a module that waits for something.
+const handlers_slow_s = 10;
+
+/// How often `dev` asks whether they are, while they are starting: a
+/// person does not notice it, and the server reads its admin socket
+/// once a tick (10 ms).
+const handlers_poll_ms = 50;
+
+/// Whether the server's handlers are ready. A server that does not
+/// answer has not said that they are; one that exited is
+/// `DevProcesses.server_check`'s to find.
+fn sidecars_status(port: u16) admin.SidecarsStatus {
+    var answer_buffer: [64]u8 = undefined;
+    const answer = admin.request(
+        port,
+        admin.sidecars_status_line,
+        &answer_buffer,
+        admin_answer_timeout_s,
+    ) catch return .starting;
+    return std.meta.stringToEnum(admin.SidecarsStatus, answer) orelse .starting;
+}
+
 /// The project's server, which `dev` runs as production runs one
 /// (`start ... -- <command>`): the server starts the sidecar and, for a
 /// project with a worker, its worker processes, each of which runs one
@@ -535,6 +558,22 @@ const DevProcesses = struct {
     /// fact from its build, `App.has_workers`).
     workers_run: bool,
     server: ?ServerChild,
+    /// The handlers are starting: their process has not told the server
+    /// that it is ready, so every page is the failure page. Null once it
+    /// has (`ready_check`).
+    starting: ?Starting,
+    /// The address was printed as one that serves pages.
+    running_said: bool,
+
+    const Starting = struct {
+        since_ns: i128,
+        /// What a saved file had restarted, said once it serves; null at
+        /// the start of `dev`.
+        reloaded: ?Reloaded,
+        /// Said once each, however long it lasts.
+        failed_said: bool = false,
+        slow_said: bool = false,
+    };
 
     fn start(dev: *DevProcesses) !void {
         assert(dev.server == null);
@@ -586,6 +625,70 @@ const DevProcesses = struct {
             }) catch {};
             return error.SidecarsRestartRefused;
         }
+    }
+
+    /// While the handlers are starting, ask the server whether they are
+    /// ready, and say so once: that `dev` is running, or what was
+    /// reloaded. Say as well when they failed to start or are slow:
+    /// nothing here waits, so a fix saved meanwhile is taken, and
+    /// handlers that start late are still told of.
+    fn ready_check(dev: *DevProcesses, path: []const u8) !void {
+        const starting = if (dev.starting) |*starting| starting else return;
+        const stdout = std.io.getStdOut().writer();
+        switch (sidecars_status(dev.server.?.port)) {
+            .ready => {
+                const reloaded = starting.reloaded;
+                dev.starting = null;
+                if (dev.running_said) return dev.reloaded_print(reloaded.?);
+                dev.running_said = true;
+                try stdout.print(
+                    \\
+                    \\  {s}Tiger Web running on http://localhost:{d}{s}
+                    \\  Watching {s} for changes...
+                    \\
+                    \\
+                , .{ color("\x1b[1m"), dev.port, color("\x1b[0m"), path });
+            },
+            .failed => {
+                if (starting.failed_said) return;
+                starting.failed_said = true;
+                try stdout.print(
+                    \\{s}[sidecar]{s} your handlers did not start: the process that runs them ended,
+                    \\          and what it said is above. Until they start, every page of
+                    \\          http://localhost:{d} is "Something went wrong". Save a fix in {s}.
+                    \\
+                , .{ color("\x1b[31m"), color("\x1b[0m"), dev.port, path });
+            },
+            .starting => {
+                const waited_ns = std.time.nanoTimestamp() - starting.since_ns;
+                if (waited_ns < handlers_slow_s * std.time.ns_per_s) return;
+                if (starting.slow_said) return;
+                starting.slow_said = true;
+                try stdout.print(
+                    \\{s}[sidecar]{s} your handlers are not ready after {d} s. Until they are, every page
+                    \\          of http://localhost:{d} is "Something went wrong". Code that runs as
+                    \\          a handler file loads (outside its functions) can hold them up.
+                    \\
+                , .{ color("\x1b[33m"), color("\x1b[0m"), handlers_slow_s, dev.port });
+            },
+        }
+    }
+
+    fn reloaded_print(dev: *const DevProcesses, reloaded: Reloaded) !void {
+        try std.io.getStdOut().writer().print("{s}[watch]{s}   {s}\n", .{
+            color("\x1b[33m"),
+            color("\x1b[0m"),
+            switch (reloaded) {
+                .sidecar => if (dev.workers_run)
+                    "sidecar and worker processes restarted"
+                else
+                    "sidecar restarted",
+                .server_and_sidecar => if (dev.workers_run)
+                    "server rebuilt, server, sidecar and worker processes restarted"
+                else
+                    "server rebuilt, server and sidecar restarted",
+            },
+        });
     }
 
     /// The server: as it stops it kills the processes it started.
@@ -807,10 +910,11 @@ fn dev_watch_loop(
     path: []const u8,
     deadline: ?i128,
     dev: *DevProcesses,
+    watcher: *FileWatcher,
+    schema_mtime_applied: i128,
 ) !void {
     const stdout = std.io.getStdOut().writer();
-    var watcher = try FileWatcher.init(gpa, path);
-    var schema_mtime: i128 = get_file_mtime("schema.sql");
+    var schema_mtime = schema_mtime_applied;
 
     while (true) {
         if (shutdown_requested.load(.acquire)) {
@@ -822,9 +926,12 @@ fn dev_watch_loop(
         }
 
         try dev.server_check();
+        try dev.ready_check(path);
 
         // Poll in 1s slices so we re-check signals, child liveness,
-        // and the optional deadline between waits.
+        // and the optional deadline between waits; in short ones while
+        // the handlers are starting.
+        const slice_ms: i32 = if (dev.starting == null) 1000 else handlers_poll_ms;
         const poll_ms: i32 = if (deadline) |dl| blk: {
             const remaining_ns = dl - std.time.nanoTimestamp();
             if (remaining_ns <= 0) {
@@ -835,10 +942,10 @@ fn dev_watch_loop(
                 return;
             }
             const remaining_ms_clamped =
-                @min(@divFloor(remaining_ns, std.time.ns_per_ms), 1000);
+                @min(@divFloor(remaining_ns, std.time.ns_per_ms), slice_ms);
             const remaining_ms: i32 = @intCast(remaining_ms_clamped);
             break :blk remaining_ms;
-        } else 1000;
+        } else slice_ms;
 
         if (!watcher.wait(poll_ms)) {
             // No source change — check schema separately. Schema edits
@@ -872,20 +979,9 @@ fn dev_watch_loop(
             },
             else => return err,
         };
-        try stdout.print("{s}[watch]{s}   {s}\n", .{
-            color("\x1b[33m"),
-            color("\x1b[0m"),
-            switch (reloaded) {
-                .sidecar => if (dev.workers_run)
-                    "sidecar and worker processes restarted"
-                else
-                    "sidecar restarted",
-                .server_and_sidecar => if (dev.workers_run)
-                    "server rebuilt, server, sidecar and worker processes restarted"
-                else
-                    "server rebuilt, server and sidecar restarted",
-            },
-        });
+        // Said once the new handlers are ready (`ready_check`): before
+        // that, a page opened to see the change is the failure page.
+        dev.starting = .{ .since_ns = std.time.nanoTimestamp(), .reloaded = reloaded };
     }
 }
 

@@ -320,10 +320,11 @@ test "refusal after a write: a refusal before the write, or in another branch, i
         \\  return "ok";
         \\
     ), &.{"empty"});
-    // Not a write: another object's `execute`, a member named `db`.
+    // Not a write: another object's `execute`, a member named `db`, a
+    // call of `ctx`.
     try test_statuses(test_wrap(
         \\  other.db.execute("x");
-        \\  ctx.writeLater("x");
+        \\  ctx.write(["x"]);
         \\  plan.execute("x");
         \\  return "later";
         \\
@@ -337,11 +338,11 @@ test "refusal after a write: a refusal a write or a dispatch reaches is refused,
         \\  return "ok";
         \\
     ), &.{.{ .kind = .write_before_refusal, .line = 4, .column = 30 }});
-    // A dispatch, `ctx.write`, a conditional's end, an object's status.
+    // A dispatch, a write, a conditional's end, an object's status.
     try test_refused(test_wrap(
         \\  worker.charge(ctx.id, {});
         \\  if (a) return b ? "ok" : "declined";
-        \\  ctx.write(["DELETE FROM carts WHERE id = ?1", ctx.id]);
+        \\  db.execute("DELETE FROM carts WHERE id = ?1", ctx.id);
         \\  return { status: "late" };
         \\
     ), &.{
@@ -511,7 +512,7 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
         \\  )
         \\    // Over lines, a comment between.
         \\    .expectRows("any");
-        \\  ctx.write(["UPDATE stock SET n = n - 1 WHERE id = ?1", ctx.id]).expectRows(0);
+        \\  db.execute("UPDATE stock SET n = n - 1 WHERE id = ?1", ctx.id).expectRows(0);
         \\  db.execute("insert into t (id) values (?1) on conflict (id) do nothing", ctx.id)
         \\    .expectRows(4294967295);
         \\  db.execute('INSERT OR IGNORE INTO t (id) VALUES (?1)', ctx.id).expectRows("any");
@@ -530,7 +531,7 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
         \\  db.execute(`INSERT INTO t
         \\    DEFAULT VALUES`);
         \\  db.execute("INSERT OR FAIL INTO t (id) VALUES (?1)", ctx.id);
-        \\  ctx.write(['INSERT OR ABORT INTO t (id) VALUES (\'a\')']);
+        \\  db.execute('INSERT OR ABORT INTO t (id) VALUES (\'a\')');
         \\  db.execute("INSERT OR ROLLBACK INTO t (id) VALUES ((SELECT max(id) FROM t))");
         \\  worker.update_all(ctx.id, {});
         \\  db.execute(sql, ctx.id);
@@ -543,7 +544,7 @@ test "rows: a write that can miss says its rows, a whole number or \"any\"" {
 test "rows: unsaid, refused at the call; a count not written out, at the count" {
     try test_rows_refused(test_wrap(
         \\  db.execute("UPDATE orders SET paid = 1 WHERE id = ?1", ctx.id);
-        \\  ctx.write([" delete from carts where id = ?1", ctx.id]);
+        \\  db.execute(" delete from carts where id = ?1", ctx.id);
         \\  db.execute("INSERT INTO t (id) VALUES (?1) ON CONFLICT(id) DO UPDATE SET n = 1", ctx.id);
         \\  db.execute("UPDATE a SET b = 1").expectRows(count);
         \\  db.execute("UPDATE a SET b = 2").expectRows(-1);
@@ -645,7 +646,7 @@ test "sql: written out where it is run, as a string or a template with no ${}" {
         \\// [handle] .t
         \\export function handle(ctx: HandleContext, db: WriteDb): string {
         \\  db.execute("INSERT INTO t (id) VALUES (?1)", ctx.id);
-        \\  ctx.write([ "INSERT INTO t (id) VALUES (?1)", ctx.id ]);
+        \\  db.execute( "INSERT INTO t (id) VALUES (?1)", ctx.id );
         \\  db.execute(`UPDATE t SET n = 1 WHERE id = ?1`, ctx.id).expectRows(1);
         \\  // db.execute(sql) in a comment, and in a string:
         \\  const note = "db.execute(sql)";
@@ -676,8 +677,8 @@ test "sql: a constant, a join, a template with ${}, a tag or a call is refused a
         \\export function handle(ctx: HandleContext, db: WriteDb): string {
         \\  db.execute(statements.paid, ctx.id);
         \\  db.execute(build("orders"), ctx.id);
-        \\  ctx.write(declaration);
-        \\  ctx.write([sql, ctx.id]);
+        \\  db.execute(declaration);
+        \\  db.execute(sql, ctx.id);
         \\  db.execute("UPDATE t SET a = 1 WHERE id = ?1"
         \\    + " AND b = 2", ctx.id).expectRows(1);
         \\  return "ok";
@@ -691,7 +692,7 @@ test "sql: a constant, a join, a template with ${}, a tag or a call is refused a
         .{ .kind = .sql_not_literal, .line = 8, .column = 16 },
         .{ .kind = .sql_not_literal, .line = 14, .column = 14 },
         .{ .kind = .sql_not_literal, .line = 15, .column = 14 },
-        .{ .kind = .sql_not_literal, .line = 16, .column = 13 },
+        .{ .kind = .sql_not_literal, .line = 16, .column = 14 },
         .{ .kind = .sql_not_literal, .line = 17, .column = 14 },
         .{ .kind = .sql_not_literal, .line = 18, .column = 14 },
     });
@@ -715,7 +716,7 @@ test "sql: read in any quote, escapes decoded, against what its phase may run" {
         \\  db.execute('SELECT 1');
         \\  db.execute(`REPLACE INTO t VALUES (1)`);
         \\  db.execute("INSERT OR REPLACE INTO t VALUES (1)");
-        \\  ctx.write(['UPDATE OR REPLACE t SET a = 1']).expectRows(1);
+        \\  db.execute('UPDATE OR REPLACE t SET a = 1').expectRows(1);
         \\  db.execute("WITH x AS (SELECT 1) DELETE FROM t").expectRows("any");
         \\  db.execute("PRAGMA journal_mode = OFF");
         \\  db.execute('\x52EPLACE INTO t VALUES (1)');

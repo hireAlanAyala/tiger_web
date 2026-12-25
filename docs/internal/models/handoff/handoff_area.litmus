@@ -1,0 +1,37 @@
+C handoff_area
+(* Rule H, the hand-over of an area. The server writes the request
+   (plain) and publishes assignment 128; the process, once it loads 128,
+   reads the request (plain), writes its answer (plain) and stores done
+   128; the server, once it loads done 128, reads the answer (plain) and
+   writes the request area again (the next CALL). Every plain access is
+   ordered by the words: no data race (rc11 flags one as undefined), the
+   process reads the request it was given, and the server the answer. *)
+{
+request = 0;
+response = 0;
+assignment = 0;
+done = 0;
+}
+
+P0(int *request, int *response, atomic_int *assignment, atomic_int *done) {
+  *request = 1;
+  atomic_store_explicit(assignment, 128, memory_order_seq_cst);
+  int r2 = atomic_load_explicit(done, memory_order_seq_cst);
+  int r3 = 0;
+  if (r2 == 128) {
+    r3 = *response;
+    *request = 2;
+  }
+}
+
+P1(int *request, int *response, atomic_int *assignment, atomic_int *done) {
+  int r0 = atomic_load_explicit(assignment, memory_order_seq_cst);
+  int r1 = 1;
+  if (r0 == 128) {
+    r1 = *request;
+    *response = r1 + 10;
+    atomic_store_explicit(done, 128, memory_order_seq_cst);
+  }
+}
+
+exists (1:r1<>1 \/ (0:r2=128 /\ 0:r3<>11))

@@ -1052,6 +1052,16 @@ pub fn SupervisorType(comptime OSType: type) type {
             for (self.processes) |*p| p.restart(self.os, tick_count);
         }
 
+        /// Whether a process of `role` failed to start and none has
+        /// started in its place since: it ended before it paired, and
+        /// no one had killed it.
+        pub fn start_failed(self: *const Supervisor, role: ProcessRole) bool {
+            for (self.processes) |*p| {
+                if (p.role == role and p.restart_count > 0) return true;
+            }
+            return false;
+        }
+
         /// Stop every process, and wait for each: the server is
         /// stopping (main.zig, at SIGTERM or SIGINT).
         pub fn shutdown(self: *Supervisor) void {
@@ -2051,6 +2061,8 @@ test "restart: each process replaced once, at once, whatever failed before" {
     supervisor.tick(10);
     try std.testing.expectEqual(Process.State.exited, failing.state);
     try std.testing.expectEqual(@as(u32, 1), failing.restart_count);
+    try std.testing.expect(supervisor.start_failed(.worker));
+    try std.testing.expect(!supervisor.start_failed(.requests));
     // The reap killed its group, and nothing was left in it.
     try std.testing.expectEqual(@as(u8, 0), os.signals_count);
     failing.restart_count = 8;
@@ -2069,6 +2081,7 @@ test "restart: each process replaced once, at once, whatever failed before" {
     for (supervisor.processes) |*process| {
         try std.testing.expectEqual(@as(u32, 0), process.restart_count);
     }
+    try std.testing.expect(!supervisor.start_failed(.worker));
     try std.testing.expectEqual(@as(u64, 20), failing.restart_at);
 
     // Reaped, then started again: the killed ones one tick after their

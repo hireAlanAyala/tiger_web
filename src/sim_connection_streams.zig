@@ -641,7 +641,10 @@ fn random_stream(h: *Harness, prng: *PRNG, expected: []u8) !void {
     var finished = false;
     var client_ended = false;
     for (0..200) |step| {
-        if (h.sent == sends) sent_len = expected_len;
+        // Once finished, `expected_len` holds the terminating chunk too,
+        // which nothing tells sent: a client that ended just before may
+        // not get it.
+        if (h.sent == sends and !finished) sent_len = expected_len;
         if (h.conn.state != .streaming) break;
         switch (prng.enum_uniform(Action)) {
             .event, .heartbeat => |action| {
