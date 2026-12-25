@@ -6,6 +6,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#91](https://github.com/hireAlanAyala/tiger_web/pull/91)
+
+  A new project type-checks, says once why its handlers do not load, and installs with no
+  advisory. Before, `npx tsc --noEmit` gave 14 errors inside the SDK, and one mistake at load was
+  printed again at every start of every sidecar process.
+
+  - A project made before this needs Node's types to type-check:
+    `npm install -D @types/node@22.19.17`.
+  - A sidecar that cannot start writes why in the file `TIGERWEB_START_FAILURE` names. The server
+    says it whole once, and in one line a minute while it goes on. Without the file it is printed
+    at each start, as before.
+  - tsx is 4.22.5, with esbuild 0.28.1.
+
 - [#89](https://github.com/hireAlanAyala/tiger_web/pull/89)
 
   **Breaking.** A project's tables change in numbered migrations (`migrations/0001_name.sql`),
