@@ -31,8 +31,8 @@
 import { readSync, writeSync } from "node:fs";
 import {
   buildReadyFrame, frame_max, ProcessRole, ready_frame_size, registryChecksum,
-} from "./protocol_generated.ts";
-import { callFunctions, type AnswerCall } from "./dispatch.ts";
+} from "./protocol_generated.js";
+import { callFunctions, type AnswerCall } from "./dispatch.js";
 
 /** The environment variable that names the descriptor answers go to. */
 export const replay_fd_variable = "TIGER_WEB_REPLAY_FD";

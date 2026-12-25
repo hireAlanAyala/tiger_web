@@ -27,7 +27,7 @@
 //!   `require()` of anything but one plain string
 //!   (`client_import_not_literal`).
 //!
-//! How a relative path resolves is what `tsx` 4.21.0 does under node
+//! How a relative path resolves is what `tsx` 4.22.5 does under node
 //! 22, measured (`packages/vectors/import_resolution.json`, written and
 //! checked by `packages/ts/test/import_resolution_test.ts` against the
 //! real loader; this file's test reads the same vectors). In the order

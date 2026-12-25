@@ -36,9 +36,9 @@ export { matchRoute } from "./routing.js";
 
 // What a render writes its answer on (its second parameter), and the
 // encoder of a signal's first value for a script.
-export { value, type Page } from "./items.ts";
+export { value, type Page } from "./items.js";
 
 // One specifier for each of these modules everywhere in the package: the
 // sidecar, the worker host and the handlers must load the same one.
-export { worker } from "./worker.ts";
-export { action } from "./action.ts";
+export { worker } from "./worker.js";
+export { action } from "./action.js";

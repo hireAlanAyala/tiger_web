@@ -349,7 +349,15 @@ echo "passed ($mode): tree $tree_after recorded"
 # can ask for. 50 commits are three to four days of this repository.
 compare_age_max=50
 compare_head=$(tail -n 1 docs/internal/throughput-log.md | cut -d'|' -f4 | tr -d ' ')
-compare_age=$(git rev-list --count "$compare_head..HEAD" 2>/dev/null) || compare_age=unknown
-if [ "$compare_age" = unknown ] || [ "$compare_age" -gt $compare_age_max ]; then
-    echo "throughput last measured: $compare_age commits ago; ./zig/zig build scripts -- compare"
+compare_when=
+if ! [[ $compare_head =~ ^[0-9a-f]{12}$ ]]; then
+    compare_when="never"
+elif ! git merge-base --is-ancestor "$compare_head" HEAD 2>/dev/null; then
+    compare_when="at $compare_head, which is not in this history"
+else
+    compare_age=$(git rev-list --count "$compare_head..HEAD")
+    [ "$compare_age" -le $compare_age_max ] || compare_when="$compare_age commits ago"
+fi
+if [ -n "$compare_when" ]; then
+    echo "throughput last measured: $compare_when; ./zig/zig build scripts -- compare"
 fi

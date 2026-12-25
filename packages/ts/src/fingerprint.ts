@@ -155,7 +155,7 @@ function fileRead(path: string): Buffer | null {
 
 // A relative module path after `from`, `import` or `import(`, in either
 // quote: the second group.
-const importPattern = /(?:\bfrom\s*|\bimport\s*\(?\s*)(["'])(\.\.?\/[^"'\n]*)\1/g;
+export const importPattern = /(?:\bfrom\s*|\bimport\s*\(?\s*)(["'])(\.\.?\/[^"'\n]*)\1/g;
 
 /** The registry and every file of the project a relative import
  *  reaches from it, once each. */
@@ -189,7 +189,7 @@ function projectSources(root: string, budget: { files: number; bytes: number }):
 /** The file a relative import names, as Node with tsx finds it: the path
  *  itself, a `.js` path's TypeScript source, the path with an extension,
  *  or its directory's index. Null when there is none. */
-function importResolve(directory: string, specifier: string): string | null {
+export function importResolve(directory: string, specifier: string): string | null {
   const base = resolve(directory, specifier.split("?")[0]);
   const candidates = [base];
   const javascript = base.match(/^(.*)\.(js|jsx|mjs|cjs)$/);

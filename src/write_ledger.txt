@@ -7,13 +7,13 @@
 13631904 memset x2 framework.server.ServerType.wire_sidecar  # startup: the messages of the control socket, allocated once
 10596352 memset x1 framework.server.ServerType.init  # startup: the connections, allocated once
 8389694 memset x1 framework.server.ServerType.wire_sidecar  # startup: the workers' shared memory, zeroed once
-2097470 memset x1 framework.server.ServerType.wire_sidecar  # startup: the requests' shared memory, zeroed once
+2424832 memset x1 framework.server.ServerType.wire_sidecar  # startup: the requests' shared memory, zeroed once
 2097152 memset x5 replay_command.run_all  # command: `replay --all`, its processes' frames
 1607488 memset x1 framework.server.ServerType.init  # startup: the slots' large memory, allocated once
 1048576 memset x1 framework.server.ServerType.init  # startup: the large response buffers, allocated once
 1048576 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copies of the answers, allocated once
-904960 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
-904960 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
+904944 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
+904944 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
 524288 memset x2 main.failures_reference_run  # command: `failures`, a record's frames
 524288 memset x1 replay_command.records_read  # command: `replay`, a record's frames
 269328 memset x1 main.server_run  # startup: the index the log is read into
@@ -47,6 +47,7 @@
 8288 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
 8272 memset x1 main.server_run  # startup: the storage, before it is opened
 8224 memcpy x2 state_machine.StateMachineType.init  # startup: the revoked sessions the server keeps
+8192 memset x1 framework.supervisor.SupervisorType.exit_log  # failure: why a sidecar process did not start, read from the file it left; for each that ended before it paired
 8192 memset x2 sort.block.block  # command: `failures` and `replay` sort the records they found
 8192 memset x2 state_machine.StateMachineType.init  # startup: the revoked sessions, read from the database and kept
 7480 memcpy x1 main.server_run  # startup: the storage, returned by `open`
@@ -54,7 +55,7 @@
 5616 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
 5396 memset x1 framework.server.ServerType.request_take  # failure: a cross-site write refused, with --failures-on-page only
 4368 memset x1 trace.init  # startup: the tracer
-4192 memset x1 framework.server.ServerType.poll_sidecar  # worker: its place let go, once for a run that ended
+4192 memset x1 framework.server.ServerType.poll_shm  # worker: its place let go, once for a run that ended
 4192 memset x1 framework.worker_dispatch.WorkerDispatchType.free  # worker: its place let go, once for a run that ended
 4134 memset x1 framework.server_workers.ServerWorkersType.run_ended_append  # worker: how it ended, for the log, once for a run that ended
 4112 memset x6 framework.failure_record.file_header_read  # command: `failures` and `replay`, the header of the record they read

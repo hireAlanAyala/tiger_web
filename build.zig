@@ -1369,6 +1369,26 @@ fn build_unit_tests(
         });
     }
 
+    // Rule H, the request region's hand-off, on threads under
+    // ThreadSanitizer (`src/handoff_tsan_test.zig`): the real server
+    // and process sides, with a report failing the step. Linux, where
+    // CI runs it on x86-64 and aarch64 (an aarch64 kernel with more than
+    // 28 bits of mmap randomness must be lowered first:
+    // .github/workflows/ci.yml). Its filter keeps the tests of the
+    // files it imports to their own roots.
+    if (options.target.result.os.tag == .linux) {
+        const handoff = b.addTest(.{
+            .root_source_file = b.path("src/handoff_tsan_test.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .filters = &.{"rule H on threads"},
+        });
+        handoff.root_module.addImport("stdx", options.stdx_module);
+        handoff.root_module.sanitize_thread = true;
+        handoff.linkLibC();
+        steps.unit_test.dependOn(&b.addRunArtifact(handoff).step);
+    }
+
     // The IO layer and TigerBeetle's tests of the per-OS implementation
     // under it (`io/test.zig`), on every platform we run on; and the
     // supervisor, whose process calls are libc's (`waitid`).
@@ -1631,6 +1651,7 @@ fn build_adapter_tests(
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",
         "packages/ts/test/fingerprint_test.ts",
+        "packages/ts/test/load_failure_test.ts",
         "packages/ts/test/import_resolution_test.ts",
         "packages/ts/test/binding_test.ts",
     }) |test_file| {

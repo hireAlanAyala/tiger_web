@@ -63,7 +63,7 @@ fn total_bytes(slots: u64) u64 {
     assert(slots >= 1);
     return @sizeOf(Server) + connections_bytes + workers_bytes + response_pool_bytes +
         sidecar_messages_bytes + HandleRender.rows_max +
-        @sizeOf(ShmBus.RegionHeader) + slots * slot_bytes;
+        @offsetOf(ShmBus.Region, "slots") + slots * slot_bytes;
 }
 
 test "memory snapshot" {
@@ -98,25 +98,25 @@ test "memory snapshot" {
         try stream.writer().writeByte('\n');
     }
     try snap(@src(),
-        \\   1189360 a slot
+        \\   1254832 a slot
         \\       992   its struct, written for every request (slot_size_max)
         \\      8656   its message (body_max)
         \\    131072   its declarations (declarations_max)
         \\    262134   its handle answer (frame_max)
-        \\    524352   its shared memory, both ways (frame_max)
+        \\    589824   its shared memory, both ways (frame_max)
         \\    262144   the copy of its answer (frame_max)
         \\     82784 a connection (request_body_max, send_buf_max)
         \\    131072 a large response buffer (response_large_max)
         \\    262152 a message of the control socket (frame_max)
-        \\    904960 the server's struct (wal entry_max, pending_dispatches_max)
+        \\    904944 the server's struct (wal entry_max, pending_dispatches_max)
         \\  10596352 the connections (connections_max)
         \\   1048576 the large response buffers (response_large_buffers_max)
         \\  13631904 the control socket (sidecar_count, worker_processes_max)
         \\   8651840 the workers' shared memory (in_flight_workers_max, frame_max)
         \\    244170 the rows of the CALL being built (frame_max)
-        \\  39835306 in all, 4 slots (pipeline_slots_max)
-        \\  44592746 in all, 8 slots (pipeline_slots_max)
-        \\  73137386 in all, 32 slots (pipeline_slots_max)
+        \\  40162650 in all, 4 slots (pipeline_slots_max)
+        \\  45181978 in all, 8 slots (pipeline_slots_max)
+        \\  75297946 in all, 32 slots (pipeline_slots_max)
         \\
     ).diff(stream.getWritten());
 }

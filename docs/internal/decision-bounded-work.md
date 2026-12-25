@@ -102,9 +102,15 @@ The base is not the parent commit, so that five losses of 3% do not pass
 one by one.
 
 Run it before pushing a change to a request's path, and when the gates
-say the last line is over 50 commits old. A commit measured on a branch
-that was squashed is not in main's history: name the base then,
-`--base=<commit>`.
+say the last line is over 50 commits old, or that there is none.
+
+A line is committed only when its head is a commit of main. A branch is
+squashed when it is merged, so its commits are not in main's history, and
+a line that names one is no base for the next comparison. So:
+
+- on main, after a merge: compare, and commit the line;
+- on a branch, before the merge: `--base=<commit of main>`, and the line
+  it adds is not committed.
 
 ## Where this follows TigerBeetle, and where not
 

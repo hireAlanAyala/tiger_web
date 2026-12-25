@@ -1899,6 +1899,12 @@ const DeadFilesDetector = struct {
             "project_tests.zig",
             "scripts.zig",
             "zig_sidecar.zig",
+            // Built alone by src/scripts/handoff_checks.sh, for aarch64, to read
+            // the instructions its loads and stores compile to.
+            "handoff_disasm.zig",
+            // Rule H on threads under ThreadSanitizer: a test root of its own
+            // (build.zig, unit-test), built with the sanitizer.
+            "handoff_tsan_test.zig",
             // Benchmark binaries — each is its own build.addExecutable root.
             "aegis_checksum_benchmark.zig",
             "crc_frame_benchmark.zig",

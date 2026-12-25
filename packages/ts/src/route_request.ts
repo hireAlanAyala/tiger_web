@@ -7,13 +7,13 @@
 // the pattern. Both go through this file, so a request produces the
 // same handler input whichever way it arrived.
 
-import { matchRoute } from "./routing.ts";
-import { writeTypedParam } from "./serde.ts";
-import { params_max } from "./answer.ts";
-import { cell_value_max } from "./protocol_generated.ts";
-import { notAsync, settleIgnored, thenable } from "./synchronous.ts";
-import { phaseRun } from "./ambient.ts";
-import { assert, type DispatchOrder, type Random } from "./types.ts";
+import { matchRoute } from "./routing.js";
+import { writeTypedParam } from "./serde.js";
+import { params_max } from "./answer.js";
+import { cell_value_max } from "./protocol_generated.js";
+import { notAsync, settleIgnored, thenable } from "./synchronous.js";
+import { phaseRun } from "./ambient.js";
+import { assert, type DispatchOrder, type Random } from "./types.js";
 
 export interface RouteEntry {
   method: string;

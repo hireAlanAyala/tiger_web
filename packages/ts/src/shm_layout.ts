@@ -29,9 +29,11 @@ export function crcFrame(len: number, payload: Uint8Array): number {
   return crc32(Buffer.concat([lenBuf, payload.subarray(0, len)])) >>> 0;
 }
 
-/// Canonical field offsets inside a slot header. Mirrors the contract
-/// in `packages/vectors/shm_layout.json` and the pair-assertion in
-/// `framework/shm_layout.zig:assert_slot_header_layout`.
+/// Canonical field offsets inside a slot header of the worker region
+/// (the sequence numbers; the request region is rule H's,
+/// `RequestRegion` in protocol_generated.ts). Mirrors the contract in
+/// `packages/vectors/shm_layout.json` (slot_header) and the
+/// pair-assertion in `framework/shm_layout.zig:assert_slot_header_layout`.
 /**
  * The number a slot's sequence takes next: one more, wrapping past
  * 2^32, and 0 skipped (shm_layout.zig, sequence_next). A reader asks
@@ -53,13 +55,13 @@ export const HEADER_OFFSETS = Object.freeze({
   RESPONSE_LEN: 12,
   REQUEST_CRC: 16,
   RESPONSE_CRC: 20,
-  SLOT_STATE: 24, // shm_bus only; worker_dispatch reserves this byte.
-  OWNER: 32, // u64 LE: the process the slot's CALL is for, 0 for none.
+  OWNER: 32, // u64 LE: the process the slot's run is for, 0 for none.
   SLOT_HEADER_SIZE: 64,
 });
 
 /// Region header offsets. 64 bytes of capacity metadata at offset 0
-/// of every SHM region.
+/// of every SHM region (in the request region, padded to a 64 KiB
+/// block: `RequestRegion.regionHeaderSize`).
 export const REGION_OFFSETS = Object.freeze({
   SLOT_COUNT: 0,      // u16 LE
   FRAME_MAX: 4,       // u32 LE

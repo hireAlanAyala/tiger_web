@@ -19,7 +19,8 @@
 //! 4. A pass of a clean tree appends a line to
 //!    docs/internal/throughput-log.md, whose last line names the next
 //!    base. The base is the last commit measured and not the parent, so
-//!    that five losses of 3% do not pass one by one.
+//!    that five losses of 3% do not pass one by one. Committed on main
+//!    only: a branch's commits are not in main's history once squashed.
 //!
 //! A run is a server of its own with a database of its own, one product,
 //! and its page asked for by 64 connections through the real sidecar.
@@ -185,7 +186,7 @@ fn conclude(shell: *Shell, entry: Entry, head_clean: bool) !Verdict {
             entry.base,        entry.head,                                  entry.base_median,
             entry.head_median, ratio(entry.base_median, entry.head_median),
         });
-        shell.echo("passed: a line added to {s}, to be committed", .{log_path});
+        shell.echo("passed: a line added to {s}, to be committed on main only", .{log_path});
     } else {
         shell.echo("passed; not logged: the head is not a commit", .{});
     }

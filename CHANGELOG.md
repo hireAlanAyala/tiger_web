@@ -6,6 +6,43 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#91](https://github.com/hireAlanAyala/tiger_web/pull/91)
+
+  A new project type-checks, says once why its handlers do not load, and installs with no
+  advisory. Before, `npx tsc --noEmit` gave 14 errors inside the SDK, and one mistake at load was
+  printed again at every start of every sidecar process.
+
+  - A project made before this needs Node's types to type-check:
+    `npm install -D @types/node@22.19.17`.
+  - A sidecar that cannot start writes why in the file `TIGERWEB_START_FAILURE` names. The server
+    says it whole once, and in one line a minute while it goes on. Without the file it is printed
+    at each start, as before.
+  - tsx is 4.22.5, with esbuild 0.28.1.
+
+- [#88](https://github.com/hireAlanAyala/tiger_web/pull/88)
+
+  Each request slot in shared memory is held by the server or by one process, never both (rule
+  H, the hand-off). Before, a slot whose CALL the server gave up (a stream's client gone) was
+  given to the next CALL at once, while the process that took the first could still be writing
+  its answer: the late answer stood where the next one was read, that answer was lost, and the
+  process it went to was killed at the time limit though it had done nothing wrong.
+
+  - Each CALL is published under a fresh number, and the slot returns to the server only once
+    the process writes that number to `done` as its final store, or once the process is reaped.
+    Giving a CALL up stores `cancel` and takes nothing away; the CALL's time limit runs on per
+    slot, and new CALLs go to the process with the least in hand: the slots it holds and the
+    requests between their round trips that will call it next.
+  - A server started with `--sidecar` and no command, which sees no reap, has a quarantined slot
+    back when its process finishes the CALL later.
+  - An answer the process finished with that is not whole (no answer, a wrong CRC, another
+    request's id) fails its request at once, instead of at the time limit.
+  - The TypeScript sidecar maps request areas through a read-only descriptor, so they cannot be
+    written, and handlers get their own copy of each CALL.
+  - Breaking: sidecar protocol 24. The request region's slot header is six 8-byte words and the
+    frames' lengths and checksums, in a block of 64 KiB, and the region's header is padded to
+    one. A sidecar of protocol 23 is refused at READY; rebuild against this server. Failure
+    records of protocol 23 are no longer replayed.
+
 - [#89](https://github.com/hireAlanAyala/tiger_web/pull/89)
 
   **Breaking.** A project's tables change in numbered migrations (`migrations/0001_name.sql`),
@@ -116,6 +153,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
     at compile time a native operation without an entry.
 
 ### Internals
+
+- [#93](https://github.com/hireAlanAyala/tiger_web/pull/93)
+
+  Three guards on what a request costs. Before, a request wrote about 400 KB whatever it used,
+  for three weeks, at half the server's throughput, and no test said so.
+
+  - `zig build ledger`, a gate: every write of a fixed size over 4096 bytes in the example's
+    production server, read from the compiler's output by TigerBeetle's `copyhound.zig`, against
+    `src/write_ledger.txt`, where each has a reason.
+  - A snapshot, under `test-sidecar`, of the bytes a slot, a connection and the server hold.
+  - `zig build scripts -- compare`: the throughput against the last commit measured. It fails
+    under 0.93, and gives no verdict on a busy machine.
 
 - [5c600e4](https://github.com/hireAlanAyala/tiger_web/commit/5c600e4)
 

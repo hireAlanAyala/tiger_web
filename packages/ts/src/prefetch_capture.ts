@@ -15,10 +15,10 @@
 // query it does not return, a query over the server's limits for a
 // statement (answer.ts).
 
-import { statementRefusal, thrownAt } from "./answer.ts";
-import { settleIgnored, thenable } from "./synchronous.ts";
-import { phaseRun } from "./ambient.ts";
-import { queries_max } from "./protocol_generated.ts";
+import { statementRefusal, thrownAt } from "./answer.js";
+import { settleIgnored, thenable } from "./synchronous.js";
+import { phaseRun } from "./ambient.js";
+import { queries_max } from "./protocol_generated.js";
 
 export interface CapturedQuery {
   sql: string;

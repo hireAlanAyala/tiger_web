@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# The checks of rule H, the shared-memory hand-off, that are not Zig
-# tests: the models and litmus tests of docs/internal/models/handoff.
-# CI's handoff job runs them, and test-arm64 runs `ruleh` on aarch64.
+# The checks of rule H, the shared-memory hand-off of the request region
+# (src/framework/shm_layout.zig), that are not Zig tests (the Zig sides
+# on threads under ThreadSanitizer are one: src/handoff_tsan_test.zig,
+# in unit-test). CI's handoff job runs them, and test-arm64 runs
+# `ruleh native disasm` on aarch64.
 #
 # Usage: bash src/scripts/handoff_checks.sh <check>...
 #   models   the two state-space models (docs/internal/models/handoff),
@@ -13,12 +15,25 @@
 #            ThreadSanitizer, 0 bad and 0 run twice and no race; its two
 #            controls (a reclaim at the cancellation, `done` stored
 #            relaxed) must each be reported as a race by ThreadSanitizer
+#   native   the native poll's own hand-off (packages/ts/native/
+#            shm_handoff.h) on threads, natively and under
+#            ThreadSanitizer: no race, 0 bad, no request id run twice;
+#            its two controls (a reclaim at the cancellation must be
+#            stopped by the finish's check; `done` loaded relaxed by the
+#            server must be reported as a race); then its map of the
+#            region, where a store into a request area must fault and
+#            mprotect must not lift it (Linux, macOS)
 #   litmus   the three litmus tests under herd7's RC11 model: each
 #            outcome forbidden and no data race; each control fails in
 #            the one way it can (control_take_once: its outcome is
 #            reachable; control_done_relaxed: RC11 flags its race, the
 #            outcome being unreachable anyway). herd7 is $HERD7 or on the
 #            PATH, its library $HERD7_LIBDIR
+#   disasm   aarch64: every sequentially consistent load of the words is
+#            `ldar` and every store `stlr`, counted exactly per function,
+#            in the Zig process side, the Zig server side and the C poll
+#            (cross-compiled with zig, read with $OBJDUMP, objdump by
+#            default): a load dropped, added or weakened changes a count
 #
 # CC is the C compiler (cc by default); TSAN needs one with
 # -fsanitize=thread (gcc or clang). On aarch64 Linux with 33 bits or
@@ -28,6 +43,7 @@ set -eu
 cd "$(git rev-parse --show-toplevel)"
 
 models=docs/internal/models/handoff
+native=packages/ts/native
 cc=${CC:-cc}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -144,6 +160,35 @@ check_ruleh() {
         fail "the relaxed-done control showed no race under ThreadSanitizer: the check cannot fail"
 }
 
+check_native() {
+    local harness=$native/test/handoff_tsan.c
+    "$cc" -O2 -Wall -Wextra -Werror -pthread -I "$native" -o "$work/handoff" "$harness"
+    "$cc" -O1 -g -fsanitize=thread -pthread -I "$native" -o "$work/handoff_tsan" "$harness"
+    "$cc" -O2 -pthread -DCONTROL_REVOKE -I "$native" -o "$work/handoff_revoke" "$harness"
+    "$cc" -O1 -g -fsanitize=thread -pthread -DCONTROL_RELAXED_DONE -I "$native" \
+        -o "$work/handoff_relaxed" "$harness"
+    echo "--- shm_handoff.h on threads, native, 200,000 rounds"
+    "$work/handoff" 200000 || fail "the native poll's hand-off: a bad answer or a CALL run twice"
+    echo "--- shm_handoff.h on threads, ThreadSanitizer, 20,000 rounds"
+    "$work/handoff_tsan" 20000 2> "$work/handoff_tsan.err" ||
+        fail "the native poll's hand-off under ThreadSanitizer: $(races "$work/handoff_tsan.err") races"
+    # The controls: each must fail, and in the one way it can.
+    echo "--- a reclaim at the cancellation (control): the finish's check must stop it"
+    timeout 120 "$work/handoff_revoke" 200000 > /dev/null 2> "$work/handoff_revoke.err" || true
+    grep -q 'FATAL: shm: a slot taken from this process before it finished' \
+        "$work/handoff_revoke.err" ||
+        fail "the revoke control was not stopped by handoff_finish's check: the check cannot fail"
+    echo "--- done loaded relaxed by the server (control): a race must be reported"
+    timeout 120 "$work/handoff_relaxed" 20000 > /dev/null 2> "$work/handoff_relaxed.err" || true
+    echo "races: $(races "$work/handoff_relaxed.err")"
+    [ "$(races "$work/handoff_relaxed.err")" -gt 0 ] ||
+        fail "the relaxed-done control showed no race under ThreadSanitizer: the check cannot fail"
+    echo "--- the region's map: request areas read-only"
+    "$cc" -O1 -g -Wall -Wextra -Werror -I "$native" -o "$work/readonly" \
+        "$native/test/handoff_readonly.c"
+    "$work/readonly"
+}
+
 check_litmus() {
     local herd=${HERD7:-herd7}
     local libdir=()
@@ -172,12 +217,86 @@ check_litmus() {
         fail "the control control_done_relaxed's race is not flagged: the race check cannot fail"
 }
 
-[ $# -gt 0 ] || fail "which checks? models ruleh litmus"
+# The body of the function `$2` in the disassembly `$1`: its name
+# exactly, or (`$3` set) the first function whose name matches the
+# regular expression `$2`, for a symbol the compiler numbers.
+disasm_body() {
+    if [ -n "${3:-}" ]; then
+        awk -v pattern="^[0-9a-f]+ <$2>:$" '!found && $0 ~ pattern { found = 1; next } /^$/ { if (found) exit } found' "$1"
+    else
+        awk -v name="<$2>:" '$2 == name { found = 1; next } /^$/ { if (found) exit } found' "$1"
+    fi
+}
+
+# In the disassembly `$1`, the function `$2` (and, `$5` set, the
+# function `$5` too, where the compiler made `$2` a jump to it; `$6`
+# set, `$2` is a pattern) has exactly `$3` ldar and `$4` stlr, and no
+# `ldapr` (acquire alone, not sequentially consistent) or `dmb`.
+disasm_count() {
+    local body
+    body=$(disasm_body "$1" "$2" "${6:-}")
+    [ -n "$body" ] || fail "disasm: no function $2"
+    if [ -n "${5:-}" ]; then body="$body
+$(disasm_body "$1" "$5")"; fi
+    local ldar stlr
+    ldar=$(printf '%s\n' "$body" | grep -cE '[[:space:]]ldar[[:space:]]' || true)
+    stlr=$(printf '%s\n' "$body" | grep -cE '[[:space:]]stlr[[:space:]]' || true)
+    echo "  $2${5:+ (and $5)}: ldar=$ldar stlr=$stlr"
+    [ "$ldar" -eq "$3" ] || fail "disasm: $2 has $ldar ldar, $3 expected"
+    [ "$stlr" -eq "$4" ] || fail "disasm: $2 has $stlr stlr, $4 expected"
+    if printf '%s\n' "$body" | grep -qE '[[:space:]](ldapr|dmb)[[:space:]]'; then
+        fail "disasm: $2 has ldapr or dmb: not the sequentially consistent lowering"
+    fi
+}
+
+check_disasm() {
+    local objdump=${OBJDUMP:-objdump}
+    echo "--- Zig, aarch64"
+    ./zig/zig build-obj -target aarch64-linux-gnu -O ReleaseSafe --dep stdx \
+        -Mroot=src/handoff_disasm.zig -Mstdx=src/framework/stdx/stdx.zig \
+        -femit-bin="$work/zig.o"
+    "$objdump" -d --no-show-raw-insn "$work/zig.o" > "$work/zig.dis"
+    disasm_count "$work/zig.dis" probe_load 1 0
+    disasm_count "$work/zig.dis" probe_store 0 1
+    # call_take: assignment, owner, assignment, cancel. Its refusals
+    # finish out of line (`finished`): assignment, owner, done, then
+    # done's store; as call_finish_nothing and call_answer do.
+    disasm_count "$work/zig.dis" process_take 4 0
+    disasm_count "$work/zig.dis" 'framework\.shm_process\.finished.*' 3 1 "" pattern
+    disasm_count "$work/zig.dis" process_finish 3 1
+    disasm_count "$work/zig.dis" process_answer 3 1
+    # publish: owner, then assignment, and no load (the server trusts
+    # its own record of a free slot).
+    disasm_count "$work/zig.dis" server_publish 0 2
+    # check_response: done (the reclaim's store is a function of its
+    # own); release: cancel (a slot whose process ended is reclaimed,
+    # by a jump to reclaim).
+    disasm_count "$work/zig.dis" server_check 1 0
+    disasm_count "$work/zig.dis" 'framework\.shm_bus\..*\.reclaim' 0 1 "" pattern
+    disasm_count "$work/zig.dis" server_release 0 1
+    echo "--- C, aarch64"
+    for optimize in -O2 -O3; do
+        ./zig/zig cc -target aarch64-linux-gnu "$optimize" -c -I "$native" \
+            -o "$work/c.o" "$native/test/handoff_disasm.c"
+        "$objdump" -d --no-show-raw-insn "$work/c.o" > "$work/c.dis"
+        disasm_count "$work/c.dis" probe_load 1 0
+        disasm_count "$work/c.dis" probe_store 0 1
+        # handoff_take: assignment, owner, assignment, cancel; its
+        # refusals call handoff_finish: assignment, owner, done, then
+        # done's store.
+        disasm_count "$work/c.dis" c_take 4 0 handoff_take
+        disasm_count "$work/c.dis" c_finish 3 1 handoff_finish
+    done
+}
+
+[ $# -gt 0 ] || fail "which checks? models ruleh native litmus disasm"
 for check in "$@"; do
     case "$check" in
         models) check_models ;;
         ruleh) check_ruleh ;;
+        native) check_native ;;
         litmus) check_litmus ;;
+        disasm) check_disasm ;;
         *) fail "unknown check $check" ;;
     esac
 done
