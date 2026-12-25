@@ -82,7 +82,6 @@ for (const [name, value] of Object.entries(primitives.item_kinds)) {
 }
 out += `} as const;\n\n`;
 
-out += `export const SlotState = {\n  free: 0,\n  call_written: 1,\n  result_written: 2,\n} as const;\n\n`;
 
 // --- Constants ---
 out += `// === Protocol Constants ===\n`;
@@ -101,7 +100,7 @@ for (const [name, field] of Object.entries(shmLayout.region_header.fields) as [s
 }
 out += `} as const;\n\n`;
 
-out += `// === SHM Slot Header (${shmLayout.slot_header.size} bytes) ===\n`;
+out += `// === SHM Slot Header, the worker region (${shmLayout.slot_header.size} bytes) ===\n`;
 out += `export const SlotHeader = {\n`;
 out += `  size: ${shmLayout.slot_header.size},\n`;
 for (const [name, field] of Object.entries(shmLayout.slot_header.fields) as [string, any][]) {
@@ -109,6 +108,27 @@ for (const [name, field] of Object.entries(shmLayout.slot_header.fields) as [str
   out += `  ${name}: { offset: ${field.offset}, size: ${field.size} },\n`;
 }
 out += `} as const;\n\n`;
+
+// The request region: rule H, the hand-off (shm_layout.json,
+// request_region). What the native poll is given and compares with its
+// own (shm_handoff.h, `handoff_layout_check`).
+{
+  const region = shmLayout.request_region;
+  const fields = region.slot_header.fields;
+  const camel = (name: string) => name.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
+  out += `// === SHM Request Region (rule H: ${region.block_size}-byte blocks) ===\n`;
+  out += `export const RequestRegion = {\n`;
+  out += `  blockSize: ${region.block_size},\n`;
+  out += `  regionHeaderSize: ${region.region_header_size},\n`;
+  out += `  slotHeaderSize: ${region.slot_header.size},\n`;
+  out += `  requestAreaOffset: ${region.request_area_offset},\n`;
+  for (const [name, field] of Object.entries(fields) as [string, any][]) {
+    out += `  ${camel(name)}: ${field.offset},\n`;
+  }
+  out += `  assignmentFirst: ${region.assignment.first}n,\n`;
+  out += `  assignmentStep: ${region.assignment.step}n,\n`;
+  out += `} as const;\n\n`;
+}
 
 // --- Frame Builders ---
 out += `// === Frame Builders ===\n\n`;

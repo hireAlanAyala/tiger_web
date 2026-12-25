@@ -6,6 +6,30 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#88](https://github.com/hireAlanAyala/tiger_web/pull/88)
+
+  Each request slot in shared memory is held by the server or by one process, never both (rule
+  H, the hand-off). Before, a slot whose CALL the server gave up (a stream's client gone) was
+  given to the next CALL at once, while the process that took the first could still be writing
+  its answer: the late answer stood where the next one was read, that answer was lost, and the
+  process it went to was killed at the time limit though it had done nothing wrong.
+
+  - Each CALL is published under a fresh number, and the slot returns to the server only once
+    the process writes that number to `done` as its final store, or once the process is reaped.
+    Giving a CALL up stores `cancel` and takes nothing away; the CALL's time limit runs on per
+    slot, and new CALLs go to the process with the least in hand: the slots it holds and the
+    requests between their round trips that will call it next.
+  - A server started with `--sidecar` and no command, which sees no reap, has a quarantined slot
+    back when its process finishes the CALL later.
+  - An answer the process finished with that is not whole (no answer, a wrong CRC, another
+    request's id) fails its request at once, instead of at the time limit.
+  - The TypeScript sidecar maps request areas through a read-only descriptor, so they cannot be
+    written, and handlers get their own copy of each CALL.
+  - Breaking: sidecar protocol 24. The request region's slot header is six 8-byte words and the
+    frames' lengths and checksums, in a block of 64 KiB, and the region's header is padded to
+    one. A sidecar of protocol 23 is refused at READY; rebuild against this server. Failure
+    records of protocol 23 are no longer replayed.
+
 - [#89](https://github.com/hireAlanAyala/tiger_web/pull/89)
 
   **Breaking.** A project's tables change in numbered migrations (`migrations/0001_name.sql`),

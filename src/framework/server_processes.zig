@@ -81,6 +81,7 @@ pub fn ServerProcessesType(comptime Server: type) type {
     return struct {
         const sidecar_connections_max =
             @typeInfo(@FieldType(Server, "sidecar_channels")).array.len;
+        const SidecarChannel = @typeInfo(@FieldType(Server, "sidecar_channels")).array.child;
 
         comptime {
             assert(@typeInfo(@FieldType(@FieldType(Server, "supervised"), "places")).array.len ==
@@ -406,6 +407,49 @@ pub fn ServerProcessesType(comptime Server: type) type {
             log.mark.err("sidecar: every request slot is quarantined ({d}): the server " ++
                 "has none to serve with. The server stops", .{slots_count});
             stop_ask(server, .slots_quarantined);
+        }
+
+        /// How many of the slots (one index for a pipeline slot and its
+        /// bus slot) are `channel`'s: a request bound to it (its pipeline
+        /// slot not idle, whether or not a CALL is out now), or a bus
+        /// slot its process holds (`ShmBus.owners`). Both, counted once:
+        /// a request between its round trips (its prefetch answered, its
+        /// handle not yet sent) holds no bus slot and will send its next
+        /// CALL on its channel; a CALL given up (its client gone) has
+        /// left its pipeline slot and holds its bus slot until the
+        /// process finishes it (rule H). Counting either alone would make
+        /// a process look idler than it is, and a slow one whose clients
+        /// left would end up holding every slot.
+        pub fn channel_load(server: *const Server, channel: *const SidecarChannel) u32 {
+            assert(channel.process != 0);
+            comptime assert(Server.pipeline_slots_max ==
+                @FieldType(Server, "shm_bus").slot_count);
+            var count: u32 = 0;
+            for (server.pipeline_slots, server.shm_bus.owners) |*slot, owner| {
+                const bound = slot.stage != .idle and slot.channel == channel;
+                if (bound or owner == channel.process) count += 1;
+            }
+            assert(count <= Server.pipeline_slots_max);
+            return count;
+        }
+
+        /// A server that supervises nothing: the slots whose gone
+        /// process has since stored `done` for their CALL come back
+        /// (`ShmBus.gone_finished`), and are no longer quarantined. A
+        /// load of `done` per quarantined slot, on each poll.
+        pub fn slots_finished_after_gone(server: *Server) void {
+            assert(!server.supervised.enabled);
+            const bus = &server.shm_bus;
+            if (bus.slots_gone_count() == 0) return;
+            var back = bus.gone_finished();
+            var slots = back.iterator(.{});
+            while (slots.next()) |index| {
+                assert(bus.owner_states[index] != .gone);
+                log.mark.info("sidecar: request slot {d} is back: the process its CALL was out " ++
+                    "to finished it after it was gone ({d} still quarantined)", .{
+                    index, bus.slots_gone_count(),
+                });
+            }
         }
 
         /// Record the kill of the process on `connection_index`, by the
