@@ -22,6 +22,19 @@ Tiger-web is one framework that ships in multiple languages — like Stripe's SD
 
 ## Layer 1: Wire format (uniform across all languages)
 
+> **Superseded (2026-12-25).** The wire as built is not big-endian
+> everywhere, and this layer was never applied: lengths, counts, request
+> ids, operation numbers, times and READY's fields are big-endian; ids
+> of 16 bytes (a CALL's id, the visitor, the user, a dispatch's page and
+> id, a worker's named id) and the integers and floats of a value are
+> little-endian; the shared memory's header words and lengths are
+> little-endian, and a frame's CRC is taken over its length as u32 LE
+> and then its bytes. The byte order of every field is in
+> `packages/vectors/frames.json` (`byte_order`), generated from the
+> server's builders and readers (`src/framework/wire_vectors.zig`), and
+> the shared memory's in `shm_layout.json`. What follows is kept as the
+> record of what was proposed.
+
 ### Endianness — big-endian everywhere
 
 All multi-byte integers in framing and metadata are big-endian. This includes frame length prefix, CRC32 fields, type tag widths, row count, column count, version numbers, and any future protocol additions.

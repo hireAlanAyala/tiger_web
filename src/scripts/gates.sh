@@ -22,7 +22,8 @@
 #                         check (the TypeScript example's project), tidy,
 #                         scripts --help
 #   build ci -- scan      CI's canonical scan (--registry-check) and the
-#                         freshness of examples/ecommerce-zig/generated/
+#                         freshness of examples/ecommerce-zig/generated/,
+#                         of the reference pages and of packages/vectors/
 #   build unit-test, build bench, build test, build test-sidecar,
 #   build fuzz -- smoke, build test-adapter: the rest of CI's test job
 #   build ledger          after bench, and not in CI: the large writes of

@@ -13,7 +13,10 @@
 // Run: npx tsx packages/ts/test/worker_slot_test.ts (Linux: /dev/shm)
 
 import { unlinkSync, writeFileSync } from "node:fs";
-import { workerSlotsOpen, type WorkerCall } from "../src/worker_slot.ts";
+import { workerSlotsOpen, type WorkerCall, type WorkerSlots } from "../src/worker_slot.ts";
+import {
+  processWordsDiffer, serverApply, transportCases, transportRegion, transportRegionEnd,
+} from "./transport_vectors.ts";
 import { crcFrame } from "../src/shm_layout.ts";
 import { shmAddon } from "../src/shm_client.ts";
 import { buildCallFrame, HandoffRegion, worker_processes_max } from "../src/protocol_generated.ts";
@@ -411,6 +414,67 @@ function queryResult(requestId: bigint, queryId: number, rows: number[]): Buffer
     thrown = String(e?.message);
   }
   check("the id 0", thrown.includes("a process id is never 0"), thrown);
+}
+
+// --- The hand-off's vectors (transport_vectors.json): each worker case's
+// server steps played into a region, and these slots held to the words
+// and outcomes of the reference process (src/framework/shm_process.zig).
+{
+  console.log("the hand-off's vectors:");
+  const cases = transportCases("workers");
+  cases.forEach((c, n) => {
+    const region = transportRegion(`tiger-worker-slot-vectors-${process.pid}-${n}`,
+      (path, size) => shmAddon().mmapShm(path, size));
+    const slots = new Map<string, WorkerSlots>();
+    const slotsOf = (id: string) => {
+      if (!slots.has(id)) slots.set(id, workerSlotsOpen(region.name, BigInt(id)));
+      return slots.get(id)!;
+    };
+    let call: WorkerCall | null = null;
+    let ok = true;
+    for (const [i, step] of c.steps.entries()) {
+      if (step.by !== "process") {
+        serverApply(region, step);
+        continue;
+      }
+      const worker = slotsOf(step.process!);
+      let outcome = "";
+      switch (step.do) {
+        case "take": {
+          // Nothing to run, whatever the reason (the words tell them apart).
+          const taken = worker.take();
+          if (taken !== null) call = taken;
+          if (taken === null) outcome = step.outcome === "run" ? "nothing" : step.outcome!;
+          else outcome = String(taken.requestId) === step.request_id ? "run" : "another";
+          break;
+        }
+        case "query":
+          outcome = worker.query(call!, step.k!, Buffer.from(step.query!, "hex")) ? "stood" : "stopped";
+          break;
+        case "reply": {
+          const reply = worker.reply(call!, step.k!, step.query_id!);
+          outcome = reply.kind === "answer" && Buffer.from(reply.frame).toString("hex") !== step.answer ?
+            "another answer" : reply.kind;
+          break;
+        }
+        case "answer":
+          worker.finish(call!, Buffer.from(step.response!, "hex"));
+          break;
+        case "finish_nothing":
+          worker.finishNothing(call!);
+          break;
+      }
+      const words = processWordsDiffer(region, step);
+      if ((step.outcome !== undefined && outcome !== step.outcome) || words !== "") {
+        check(`${c.name}: step ${i} (${step.do})`, false, `${outcome}, the vector's ${step.outcome}; ${words}`);
+        ok = false;
+        break;
+      }
+    }
+    if (ok) check(c.name, true);
+    transportRegionEnd(region);
+  });
+  check("every worker case of the vectors", cases.length >= 6, String(cases.length));
 }
 
 for (const name of made) unlinkSync(`/dev/shm/${name}`);
