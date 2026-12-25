@@ -191,6 +191,21 @@ machine." The order the owner set, with where each is written down:
    issues written down and worked.
 4. **A real application**, only after those.
 
+**Ruled 2026-12-25 (owner), for the version someone else runs:**
+
+- It has the correctness tools for an application
+  (`docs/plans/developer-primitives.md`, phase 4), which come before
+  the work of releasing.
+- "Multi languages are important": the adapters for other languages
+  keep their place in the order above, before someone else runs it. A
+  suggestion to move them after the first person was not taken.
+- Linux only. The macOS code stays as it is and gets no new work.
+- No license for now.
+- Deferred, not dropped: the first release and its install, a rewrite
+  of the README, and running the fuzzers around the clock again (the
+  last result recorded is of 2026-06-20, though the README says they
+  run 24/7).
+
 Also approved by the owner and not built (`docs/plans/todo.md`,
 "Approved, not built"): a conditional prefetch over two trips, and
 protection against a restored copy of the database or its log.
