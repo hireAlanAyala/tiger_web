@@ -16,6 +16,7 @@ const registry_checksum_compiled = sidecar_harness.registry_checksum_compiled;
 const Server = sidecar_harness.Server;
 const constants = @import("framework/constants.zig");
 const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const worker_operation = sidecar_harness.worker_operation;
 const native_operation = sidecar_harness.native_operation;
 const TestHarness = sidecar_harness.TestHarness;
@@ -376,14 +377,7 @@ test "sidecar: a RESULT for another request is ignored and the right one still s
         .success,
         "stale",
     ).?);
-    shm_slot.header.response_len = response_len;
-    var crc = Crc32.init();
-    crc.update(std.mem.asBytes(&response_len));
-    crc.update(shm_slot.response[0..response_len]);
-    shm_slot.header.response_crc = crc.final();
-    shm_slot.header.slot_state = .result_written;
-    const seq = @atomicLoad(u32, &shm_slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &shm_slot.header.sidecar_seq, shm_layout.sequence_next(seq), .release);
+    shm_process.call_answer(shm_slot, response_len);
 
     const mark = marks.check("shm: request_id mismatch");
     for (0..10) |_| h.tick_all();

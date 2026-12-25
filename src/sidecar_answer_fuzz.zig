@@ -85,7 +85,7 @@ const PRNG = stdx.PRNG;
 const fuzz = @import("fuzz_lib.zig");
 const protocol = @import("framework/protocol.zig");
 const constants = @import("framework/constants.zig");
-const shm_layout = @import("framework/shm_layout.zig");
+const shm_process = @import("framework/shm_process.zig");
 const auth = @import("framework/auth.zig");
 const time_mod = @import("framework/time.zig");
 const wal_mod = @import("framework/wal.zig");
@@ -2006,10 +2006,7 @@ fn gone_writes(env: *Env) void {
         const slot = &region.slots[index];
         const answer = "\x01gone-process";
         stdx.copy_disjoint(.exact, u8, slot.response[0..answer.len], answer);
-        slot.header.response_len = answer.len;
-        slot.header.response_crc = shm_layout.crc_frame(answer.len, slot.response[0..answer.len]);
-        slot.header.slot_state = .result_written;
-        @atomicStore(u32, &slot.header.sidecar_seq, slot.header.sidecar_seq +% 1, .release);
+        shm_process.call_answer(slot, answer.len);
         const seen = bus.sidecar_seqs_seen[index];
         tick(env);
         assert(bus.owners[index] == env.process);
@@ -3083,36 +3080,26 @@ fn call_next(env: *Env) ?Call {
 /// one: seen from now on.
 fn call_read(env: *Env, index: u8) ?Call {
     const region = env.server.shm_bus.region orelse return null;
-    const slot = &region.slots[index];
-    const seen = &env.seen[index];
-    const server_seq = @atomicLoad(u32, &slot.header.server_seq, .acquire);
-    if (!shm_layout.sequence_new(server_seq, seen.*)) return null;
-    seen.* = server_seq;
-    if (@atomicLoad(u64, &slot.header.owner, .acquire) != env.process) return null;
     // A CRC of zero: no CALL here, or one withdrawn.
-    if (slot.header.request_crc == 0) return null;
-    const request_len = slot.header.request_len;
-    assert(request_len <= protocol.frame_max);
-    assert(shm_layout.crc_frame(request_len, &slot.request) == slot.header.request_crc);
-
-    // [tag][request_id: u64 BE][name_len: u16 BE][name][args]
-    const payload = slot.request[0..request_len];
-    assert(payload[0] == @intFromEnum(protocol.CallTag.call));
-    const name_len = std.mem.readInt(u16, payload[9..11], .big);
-    const name = payload[11..][0..name_len];
-    const kind = std.meta.stringToEnum(CallKind, name) orelse
+    const taken = shm_process.call_take(&region.slots[index], &env.seen[index], env.process);
+    const call = switch (taken) {
+        .call => |call| call,
+        .none, .other, .empty => return null,
+        .unreadable => unreachable,
+    };
+    const kind = std.meta.stringToEnum(CallKind, call.name) orelse
         @panic("sidecar answer fuzz: a CALL for a function no sidecar has");
-    const context = protocol.operation_context_read(payload[11 + name_len ..]).?;
+    const context = protocol.operation_context_read(call.args).?;
     // The time of the operation the slot holds, whichever CALL of it
     // this is.
     assert(context.now_ms == env.server.pipeline_slots[index].now_ms);
     return .{
         .slot = index,
-        .server_seq = server_seq,
-        .request_id = std.mem.readInt(u64, payload[1..9], .big),
+        .server_seq = call.sequence,
+        .request_id = call.request_id,
         .kind = kind,
         .context = context,
-        .args = payload[11 + name_len + protocol.operation_context_size ..],
+        .args = call.args[protocol.operation_context_size..],
     };
 }
 
@@ -3124,16 +3111,7 @@ pub fn result_write(env: *Env, call: Call, flag: u8, data: []const u8) void {
     std.mem.writeInt(u64, slot.response[1..9], call.request_id, .big);
     slot.response[9] = flag;
     stdx.copy_disjoint(.exact, u8, slot.response[protocol.result_prefix_size..][0..data.len], data);
-    result_publish(slot, @intCast(protocol.result_prefix_size + data.len));
-}
-
-fn result_publish(slot: anytype, response_len: u32) void {
-    assert(response_len <= protocol.frame_max);
-    slot.header.response_len = response_len;
-    slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
-    slot.header.slot_state = .result_written;
-    const current = @atomicLoad(u32, &slot.header.sidecar_seq, .monotonic);
-    @atomicStore(u32, &slot.header.sidecar_seq, shm_layout.sequence_next(current), .release);
+    shm_process.call_answer(slot, @intCast(protocol.result_prefix_size + data.len));
 }
 
 /// A frame the server reads and cannot use: it is not waited for again,
@@ -3155,7 +3133,7 @@ fn result_write_unreadable(env: *Env, call: Call) void {
         2 => len = env.prng.range_inclusive(u32, 1, 4),
         else => unreachable,
     }
-    result_publish(slot, len);
+    shm_process.call_answer(slot, len);
 }
 
 /// The worker process answers one of its runs, now and then: a run
@@ -3174,19 +3152,16 @@ pub fn worker_answer_maybe(env: *Env) void {
     for (&dispatch.entries, 0..) |*entry, index| {
         if (entry.owner != env.worker_process) continue;
         const slot = &region.slots[index];
-        const answered = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
-        if (answered == dispatch.server_seqs[index]) continue;
+        if (!shm_process.worker_turn(slot)) continue;
         switch (entry.state) {
             .in_flight => {
-                assert(@atomicLoad(u64, &slot.header.owner, .acquire) == env.worker_process);
+                assert(shm_process.owned(slot, env.worker_process));
                 worker_answer_run(env, @intCast(index));
             },
             .stopping => {
                 assert(@atomicLoad(u64, &slot.header.owner, .acquire) == 0);
                 const stopped = entry.dispatch_id();
-                slot.header.response_len = 0;
-                slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
-                @atomicStore(u32, &slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+                _ = shm_process.worker_stopped(slot);
                 env.server.poll();
                 // Settled, and replaced: its kill is asked at once.
                 _ = kills_take(env);
@@ -3220,13 +3195,8 @@ fn worker_answer_run(env: *Env, index: u8) void {
         } };
     }
     const payload_len = protocol.build_worker_result(&payload, result);
-    slot.response[0] = @intFromEnum(protocol.CallTag.result);
-    std.mem.writeInt(u64, slot.response[1..9], entry.request_id, .big);
-    stdx.copy_disjoint(.exact, u8, slot.response[9..][0..payload_len], payload[0..payload_len]);
-    const response_len: u32 = @intCast(9 + payload_len);
-    slot.header.response_len = response_len;
-    slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
-    @atomicStore(u32, &slot.header.sidecar_seq, dispatch.server_seqs[index], .release);
+    const tag = @intFromEnum(protocol.CallTag.result);
+    _ = shm_process.worker_frame_write(slot, tag, entry.request_id, payload[0..payload_len]);
 
     const before = snapshot(env);
     env.server.poll();

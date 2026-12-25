@@ -20,17 +20,12 @@ const posix = std.posix;
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("framework/protocol.zig");
-const shm_layout = @import("framework/shm_layout.zig");
 const message = @import("project").message;
 
-const REGION_HEADER_SIZE = 64;
-const SLOT_HEADER_SIZE = 64;
+const shm_process = @import("framework/shm_process.zig");
+const SlotPair = @import("framework/shm_bus.zig").SharedMemoryBusType(.{}).SlotPair;
 
-const SlotState = enum(u8) {
-    free = 0,
-    call_written = 1,
-    result_written = 2,
-};
+const REGION_HEADER_SIZE = 64;
 
 /// This process, as it tells the server in READY.
 var process_id: u64 = 0;
@@ -83,10 +78,11 @@ pub fn main() !void {
     const slot_count = std.mem.readInt(u16, header_bytes[0..2], .little);
     const frame_max = std.mem.readInt(u32, header_bytes[4..8], .little);
     // Boundary assertion: external data (mmap'd header) must be sane.
+    // The server is built with this binary, from the same constants: its
+    // slots are this binary's `SlotPair`.
     assert(slot_count > 0 and slot_count <= 32);
-    assert(frame_max > 0 and frame_max <= 32 * 1024 * 1024);
-    const slot_pair_size = SLOT_HEADER_SIZE + frame_max * 2;
-    const region_size = REGION_HEADER_SIZE + @as(usize, slot_count) * slot_pair_size;
+    assert(frame_max == protocol.frame_max);
+    const region_size = REGION_HEADER_SIZE + @as(usize, slot_count) * @sizeOf(SlotPair);
 
     // Remap full region.
     _ = posix.munmap(header_map);
@@ -101,7 +97,7 @@ pub fn main() !void {
         try stdout.print("error: mmap region failed\n", .{});
         std.process.exit(1);
     };
-    const region: [*]u8 = @ptrCast(region_map);
+    const slots: [*]SlotPair = @ptrCast(@alignCast(region_map.ptr + REGION_HEADER_SIZE));
 
     try stdout.print(
         "[zig-sidecar] mapped {s}: {d} bytes, {d} slots\n",
@@ -125,83 +121,25 @@ pub fn main() !void {
         polls +%= 1;
         if (polls % server_gone_check_interval == 0 and server_gone(sock_fd)) return;
 
-        for (0..slot_count) |i| {
-            const slot_offset = REGION_HEADER_SIZE + i * slot_pair_size;
-            const hdr = region + slot_offset;
-
-            const server_seq_ptr: *const u32 = @ptrCast(@alignCast(hdr));
-            const server_seq = @atomicLoad(u32, server_seq_ptr, .acquire);
-            if (!shm_layout.sequence_new(server_seq, last_seqs[i])) continue;
-            last_seqs[i] = server_seq;
-
-            // A CALL is run by the process its slot names.
-            const owner_ptr: *const u64 = @ptrCast(@alignCast(hdr + shm_layout.slot_owner_offset));
-            if (@atomicLoad(u64, owner_ptr, .acquire) != process_id) continue;
-
-            // Read request.
-            const request_len_ptr: *const u32 = @ptrCast(@alignCast(hdr + 8));
-            const request_len = request_len_ptr.*;
-            if (request_len > frame_max) continue;
-
-            const request_area = hdr + SLOT_HEADER_SIZE;
-
-            // Validate CRC.
-            const stored_crc_ptr: *const u32 = @ptrCast(@alignCast(hdr + 16));
-            const stored_crc = stored_crc_ptr.*;
-            if (stored_crc == 0) continue; // sentinel
-            var crc = Crc32.init();
-            crc.update(std.mem.asBytes(&request_len));
-            crc.update(request_area[0..request_len]);
-            if (crc.final() != stored_crc) continue;
-
-            const call = call_parse(request_area[0..request_len]) orelse continue;
-            const request_id = call.request_id;
-            const name = call.name;
+        for (slots[0..slot_count], last_seqs[0..slot_count]) |*slot, *seen| {
+            const call = switch (shm_process.call_take(slot, seen, process_id)) {
+                .call => |call| call,
+                .none, .other, .empty, .unreadable => continue,
+            };
 
             // Build RESULT.
-            const response_area = hdr + SLOT_HEADER_SIZE + frame_max;
-            var rpos: usize = 0;
-
-            if (std.mem.eql(u8, name, "handle_render") or std.mem.eql(u8, name, "route_prefetch")) {
-                // Build RESULT: [tag][request_id][flag][payload]
-                const result_data = build_minimal_result(name, call.args);
-                rpos = protocol.build_result(
-                    response_area[0..frame_max],
-                    request_id,
-                    .success,
-                    result_data.data[0..result_data.len],
-                ) orelse continue;
-            } else {
-                rpos = protocol.build_result(
-                    response_area[0..frame_max],
-                    request_id,
-                    .success,
-                    "",
-                ) orelse continue;
-            }
-
-            // Write response metadata.
-            const resp_len: u32 = @intCast(rpos);
-            const resp_len_ptr: *u32 = @ptrCast(@alignCast(hdr + 12));
-            resp_len_ptr.* = resp_len;
-
-            var resp_crc = Crc32.init();
-            resp_crc.update(std.mem.asBytes(&resp_len));
-            resp_crc.update(response_area[0..resp_len]);
-            const resp_crc_ptr: *u32 = @ptrCast(@alignCast(hdr + 20));
-            resp_crc_ptr.* = resp_crc.final();
-
-            // slot_state = result_written
-            hdr[24] = @intFromEnum(SlotState.result_written);
-
-            // Bump sidecar_seq.
-            const sidecar_seq_ptr: *u32 = @ptrCast(@alignCast(hdr + 4));
-            @atomicStore(
-                u32,
-                sidecar_seq_ptr,
-                shm_layout.sequence_next(@atomicLoad(u32, sidecar_seq_ptr, .monotonic)),
-                .release,
-            );
+            const result = if (std.mem.eql(u8, call.name, "handle_render") or
+                std.mem.eql(u8, call.name, "route_prefetch"))
+                build_minimal_result(call.name, call.args)
+            else
+                MinimalResult{ .data = undefined, .len = 0 };
+            const response_len = protocol.build_result(
+                &slot.response,
+                call.request_id,
+                .success,
+                result.data[0..result.len],
+            ) orelse continue;
+            shm_process.call_answer(slot, @intCast(response_len));
 
             calls_processed += 1;
         }
@@ -222,45 +160,6 @@ fn server_gone(sock_fd: posix.fd_t) bool {
         else => return true,
     };
     return n == 0;
-}
-
-const Call = struct {
-    request_id: u64,
-    name: []const u8,
-    args: []const u8,
-};
-
-/// A CALL as `protocol.build_call` writes it:
-/// [tag][request_id: u64 BE][name_len: u16 BE][name][args]. Null for
-/// anything else.
-fn call_parse(payload: []const u8) ?Call {
-    const header_size = 1 + 8 + 2;
-    if (payload.len < header_size) return null;
-    if (payload[0] != @intFromEnum(protocol.CallTag.call)) return null;
-    const name_len = std.mem.readInt(u16, payload[9..11], .big);
-    if (header_size + name_len > payload.len) return null;
-    return .{
-        .request_id = std.mem.readInt(u64, payload[1..9], .big),
-        .name = payload[header_size..][0..name_len],
-        .args = payload[header_size + name_len ..],
-    };
-}
-
-test "call_parse reads what the server's build_call writes" {
-    var buf: [128]u8 = undefined;
-    const request_id: u64 = 0x0102_0304_0506_0708;
-    const len = protocol.build_call(&buf, request_id, "handle_render", "args!").?;
-    const call = call_parse(buf[0..len]).?;
-    try std.testing.expectEqual(request_id, call.request_id);
-    try std.testing.expectEqualStrings("handle_render", call.name);
-    try std.testing.expectEqualStrings("args!", call.args);
-
-    // Cut anywhere, it is not a CALL; nor is a frame of another kind.
-    for (0..1 + 8 + 2 + "handle_render".len) |cut| {
-        try std.testing.expect(call_parse(buf[0..cut]) == null);
-    }
-    buf[0] = @intFromEnum(protocol.CallTag.result);
-    try std.testing.expect(call_parse(buf[0..len]) == null);
 }
 
 const MinimalResult = struct {
