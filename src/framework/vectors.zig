@@ -27,10 +27,20 @@ const file_size_max = 4 * 1024 * 1024;
 
 pub const Form = enum { text, binary };
 
+/// The files outside `packages/vectors/` written the same way: an SDK's
+/// source generated from the server's declarations, which its tests then
+/// compare with the vector files (`rust_constants.zig`).
+const generated_sources = [_][]const u8{
+    "packages/rust/kissly/src/protocol_generated.rs",
+};
+
 /// `generated` is the committed file at `path` (from the repository's
 /// root), byte for byte; or, when asked, becomes it.
 pub fn check(comptime path: []const u8, form: Form, generated: []const u8) !void {
-    comptime assert(std.mem.startsWith(u8, path, "packages/vectors/"));
+    comptime assert(std.mem.startsWith(u8, path, "packages/vectors/") or
+        for (generated_sources) |source| {
+            if (std.mem.eql(u8, path, source)) break true;
+        } else false);
     assert(generated.len > 0);
     assert(generated.len <= file_size_max);
     const allocator = std.testing.allocator;

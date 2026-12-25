@@ -382,6 +382,10 @@ pub fn build(b: *std.Build) void {
             "Scaffold a project with the CLI and run it end to end",
         ),
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
+        .test_rust = b.step(
+            "test-rust",
+            "Run the Rust SDK's rustfmt, clippy and tests on the pinned toolchain",
+        ),
         .test_client = b.step(
             "test-client",
             "Run the browser engine's arrival model and its tests in headless Chromium and Firefox",
@@ -556,6 +560,7 @@ pub fn build(b: *std.Build) void {
         .test_adapter = steps.test_adapter,
         .native_addon = native_addon_step,
     });
+    build_rust_tests(b, .{ .test_rust = steps.test_rust });
     build_client_tests(b, .{ .install = steps.install, .test_client = steps.test_client });
     build_ledger(b, .{ .ledger = steps.ledger }, .{
         .stdx_module = stdx_module,
@@ -1732,6 +1737,18 @@ fn build_adapter_tests(
     steps.test_adapter.dependOn(&limits.step);
 }
 
+/// The Rust SDK (`packages/rust/kissly/`): on the toolchain
+/// `packages/rust/rust-toolchain.toml` pins, refusing any other,
+/// `cargo fmt --check`, clippy with every warning an error, and its tests,
+/// offline and locked (`src/scripts/test_rust.sh`). Its vector tests read
+/// the committed `packages/vectors/`; their freshness is `ci -- scan`'s.
+fn build_rust_tests(b: *std.Build, steps: struct { test_rust: *std.Build.Step }) void {
+    const run = b.addSystemCommand(&.{ "bash", "src/scripts/test_rust.sh" });
+    run.setName("test_rust.sh");
+    run.has_side_effects = true;
+    steps.test_rust.dependOn(&run.step);
+}
+
 /// The browser engine (packages/client/): the server's answers against
 /// its reader and the stand-in, by the vectors the server writes; its arrival rules against a
 /// model, from a random seed the test prints (`node
@@ -1995,6 +2012,8 @@ fn build_ci(
         // generate them (`zig build vectors`): what is committed must be
         // what they write, as for the scanner's output. The tests fail
         // on a stale file too, but only this names every file that is.
+        // The Rust SDK's constants are written by the same run
+        // (`framework/rust_constants.zig`).
         const vectors = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "vectors" });
         vectors.setName("vectors");
         vectors.has_side_effects = true;
@@ -2003,8 +2022,9 @@ fn build_ci(
             "diff",
             "--exit-code",
             "packages/vectors",
+            "packages/rust/kissly/src/protocol_generated.rs",
         });
-        vectors_freshness.setName("freshness check: packages/vectors");
+        vectors_freshness.setName("freshness check: packages/vectors, protocol_generated.rs");
         vectors_freshness.step.dependOn(&vectors.step);
         step_ci.dependOn(&vectors_freshness.step);
     }

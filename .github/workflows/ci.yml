@@ -119,6 +119,36 @@ jobs:
       # and store of its words compiled to ldar and stlr, counted exactly.
       - run: bash src/scripts/handoff_checks.sh ruleh native disasm
 
+  # The Rust SDK (packages/rust/kissly/) on the toolchain
+  # packages/rust/rust-toolchain.toml pins: rustfmt, clippy with every
+  # warning an error, and its tests against packages/vectors/
+  # (src/scripts/test_rust.sh, `zig build test-rust` in the gates). On
+  # x86-64 and arm64 Linux, both free runners on a public repository; no
+  # Zig is needed. The toolchain is installed by name from the pin, so CI
+  # runs what the pin says; the script then refuses any other rustc.
+  rust:
+    needs: changes
+    if: needs.changes.outputs.site_only != 'true'
+    strategy:
+      matrix:
+        os: ['ubuntu-latest', 'ubuntu-24.04-arm']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: rustup (when the runner has none)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: the pinned toolchain
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' packages/rust/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+      - run: bash src/scripts/test_rust.sh
+
   # Rule H, the shared-memory hand-off: what is not a Zig test
   # (src/scripts/handoff_checks.sh). The two models' output compared
   # with the committed one, the rule's rows safe and every control
@@ -315,7 +345,7 @@ jobs:
   core-pipeline:
     if: always() && github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    needs: [changes, smoke, test, handoff, clients, devhub]
+    needs: [changes, smoke, test, rust, handoff, clients, devhub]
     steps:
       - if: ${{ !(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
         run: exit 0
