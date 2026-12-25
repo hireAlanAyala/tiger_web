@@ -38,6 +38,31 @@ in `node_modules/`. The build itself does not check types. A project
 made before `@types/node` was in the scaffold's `package.json` needs it:
 `npm install -D @types/node@22.19.17`.
 
+## On Windows or a Mac
+
+Kissly runs on Linux. On Windows use WSL 2; on a Mac, a Linux virtual
+machine ([OrbStack](https://orbstack.dev) or
+[Lima](https://lima-vm.io)). Everything on this page is then typed in
+Linux. This is expected to work and has not been tried on every such
+machine yet. Five rules:
+
+- **Keep the project in Linux's own file system**: `~/myapp`, not
+  `/mnt/c/...` or your Mac's home folder. Linux is not told of a file
+  saved in a shared folder from the other side, so `dev` would not see
+  your change, and a database there is not safe. `dev` stops with a
+  message when the project is in one. Your editor opens the project from
+  the other side: `code .` in WSL, `\\wsl$` in Explorer. A network folder
+  (NFS, SMB) has the same two faults, and `dev` does not refuse it.
+- **WSL 2, not WSL 1.** `wsl -l -v` says which you have.
+- **Not in a Docker container with Docker's defaults**: they block
+  io_uring, which the server cannot do without. `dev` says so and stops.
+  [In a container](#in-a-container) has the option that allows it.
+- **Open `http://localhost:3000`**, not the machine's address. A browser
+  does not keep the visitor's cookie over plain HTTP from any other
+  address, so nobody stays signed in.
+- **Ubuntu or Debian, not Alpine**, which does not have the C library
+  (glibc) that `tiger-web` needs.
+
 ## Develop: `tiger-web dev`
 
 ```

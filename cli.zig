@@ -35,6 +35,7 @@ const failure_record = @import("src/framework/failure_record.zig");
 const protocol = @import("src/framework/protocol.zig");
 const admin = @import("src/framework/admin.zig");
 const toolchain = @import("src/toolchain.zig");
+const dev_machine = @import("src/dev_machine.zig");
 
 /// The source a project's server is built from, packed by
 /// `src/source_archive.zig` when this binary was built, and the id
@@ -425,6 +426,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
     else
         null;
 
+    if (dev_refused(gpa)) std.process.exit(1);
     const hooks = try read_dev_hooks(gpa);
     defer gpa.free(hooks.dot_tigerweb.content);
 
@@ -455,6 +457,20 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
 
     try dev.start_or_wait(null);
     try dev_watch_loop(gpa, path, deadline, &dev, &watcher);
+}
+
+/// Whether `dev` cannot work on this machine or in this folder
+/// (`dev_machine.zig`), said on standard error. A check that fails is not
+/// a refusal: `dev` goes on, and says what it then meets.
+fn dev_refused(gpa: std.mem.Allocator) bool {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const refusal = (dev_machine.check(arena) catch return false) orelse return false;
+    const project_path = std.fs.cwd().realpathAlloc(arena, ".") catch ".";
+    dev_machine.write(stderr, refusal, project_path) catch {};
+    return true;
 }
 
 /// Hooks read from .tigerweb — the three fields cmd_dev needs, parsed once.
