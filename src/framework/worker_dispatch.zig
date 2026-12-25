@@ -803,22 +803,28 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 });
             }
 
-            // Sized so that whatever the query returns fits the frame
-            // with its header: [tag:1][request_id:8][query_id:2].
-            var query_result_buffer: [slot_data_size - (1 + 8 + 2)]u8 = undefined;
+            // The QUERY_RESULT is built where it is sent, in the slot's
+            // request area: the rows behind the room for its header, so
+            // whatever the query returns fits the frame, then the
+            // header. The worker reads none of it until `server_seq`
+            // moves, below, and `query` is the server's copy of its
+            // QUERY (`answer_take`). A failed query sends the header
+            // alone, whatever it wrote behind it.
+            const header_size = protocol.query_result_header_size;
             const row_set = if (over_limit)
                 null
             else
-                query_run(query, slot_index, storage, &query_result_buffer);
-
-            // Build QUERY_RESULT into the slot's request area.
-            const payload_len = protocol.build_query_result(
+                query_run(query, slot_index, storage, slot.request[header_size..]);
+            if (row_set) |rows| assert(rows.ptr == slot.request[header_size..].ptr);
+            const row_set_len = if (row_set) |rows| rows.len else 0;
+            const header_len = protocol.query_result_header_write(
                 &slot.request,
                 frame.request_id,
                 query.query_id,
-                row_set orelse "",
-            ).?;
-            const len32: u32 = @intCast(payload_len);
+            );
+            assert(header_len == header_size);
+            const len32: u32 = @intCast(header_len + row_set_len);
+            assert(len32 <= slot_data_size);
             slot.header.request_len = len32;
             slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
 
@@ -1626,6 +1632,67 @@ test "WorkerDispatch: a read of one row that finds two fails; a list may hold an
     wd.poll_completions(&CountingStorage{ .calls = &calls, .rows = 2 }, 0);
     try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
     try testing.expectEqual(@as(u32, 4), calls);
+    wd.invariants();
+}
+
+/// Answers a query with rows of its own bytes, `rows` of them, or fails
+/// it after writing them.
+const PatternStorage = struct {
+    pub const QueryMode = enum { query, query_all };
+    rows: []const u8,
+    fails: bool,
+
+    pub fn query_raw(
+        storage: *const PatternStorage,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: QueryMode,
+        out: []u8,
+    ) ?[]const u8 {
+        // As much room as a QUERY_RESULT has for its rows.
+        assert(out.len == protocol.frame_max - protocol.query_result_header_size);
+        stdx.copy_disjoint(.exact, u8, out[0..storage.rows.len], storage.rows);
+        return if (storage.fails) null else out[0..storage.rows.len];
+    }
+};
+
+test "WorkerDispatch: a QUERY_RESULT in place is what protocol.build_query_result builds" {
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    const slot = &wd.region.?.slots[0];
+    wd.dispatch(0, "reads", "", .{ .op = 32, .index = 0 }, test_owner, 100, test_timeout_ticks);
+    const request_id = wd.entries[0].request_id;
+
+    const expected = try testing.allocator.alloc(u8, protocol.frame_max);
+    defer testing.allocator.free(expected);
+
+    const rows = try testing.allocator.alloc(u8, protocol.frame_max - 11);
+    defer testing.allocator.free(rows);
+
+    for (rows, 0..) |*byte, index| byte.* = @truncate(index *% 31);
+    // No rows and no columns (`query_run` reads the count): zeros.
+    @memset(rows[0..6], 0);
+    for ([_]usize{ rows.len, 6, 40 }, 0..) |rows_len, query| {
+        for ([_]bool{ false, true }) |fails| {
+            const query_id: u16 = @intCast(0x0100 + 2 * query + @intFromBool(fails));
+            const storage: PatternStorage = .{ .rows = rows[0..rows_len], .fails = fails };
+            simulate_query(&wd, 0, request_id, query_id, .query_all);
+            wd.poll_completions(&storage, 0);
+
+            // A failed query: the header alone, whatever it wrote.
+            const answer = if (fails) "" else storage.rows;
+            const len =
+                protocol.build_query_result(expected, request_id, query_id, answer).?;
+            const frame = slot.request[0..slot.header.request_len];
+            try testing.expectEqualSlices(u8, expected[0..len], frame);
+            try testing.expectEqual(
+                shm_layout.crc_frame(slot.header.request_len, &slot.request),
+                slot.header.request_crc,
+            );
+        }
+    }
     wd.invariants();
 }
 
