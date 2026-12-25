@@ -6,6 +6,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#107](https://github.com/hireAlanAyala/tiger_web/pull/107)
+
+  The build holds a render to its handle's statuses both ways: a branch for each status the handle
+  returns, and none for a status it does not. A misspelled or left-over branch stops the build,
+  which names the status that was meant when one is near.
+
+  - Breaking: a branch for a status the handle never returns is refused, `case "ok"` too, which
+    the build asked for before. Remove it.
+  - Breaking: only a test of `ctx.status` in the render itself counts. `const { status } = ctx`, or
+    a test inside a function written in the render, no longer does: write `ctx.status`.
+  - `storage_error`, a status nothing ever answered, is gone from every project's list.
+
 - [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
 
   `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run
