@@ -38,6 +38,20 @@ pub const Error = error{ DatabaseInUse, LogUnopenable };
 /// in a child that runs another program (a sidecar), which would keep
 /// the lock after the server's death.
 pub fn acquire(path: [:0]const u8) Error!posix.fd_t {
+    return acquire_waiting(path, {}, struct {
+        fn wait(_: void) void {
+            std.time.sleep(attempt_interval_ns);
+        }
+    }.wait);
+}
+
+/// `acquire`, given what it does between two tries: a test counts the
+/// waits, so that it does not depend on how fast the machine is.
+fn acquire_waiting(
+    path: [:0]const u8,
+    context: anytype,
+    comptime wait: fn (@TypeOf(context)) void,
+) Error!posix.fd_t {
     assert(path.len > 0);
     const fd = posix.open(
         path,
@@ -50,7 +64,7 @@ pub fn acquire(path: [:0]const u8) Error!posix.fd_t {
     errdefer posix.close(fd);
 
     for (0..attempts_max) |attempt| {
-        if (attempt > 0) std.time.sleep(attempt_interval_ns);
+        if (attempt > 0) wait(context);
         // An advisory lock: it works only between processes that take it.
         posix.flock(fd, posix.LOCK.EX | posix.LOCK.NB) catch |err| switch (err) {
             error.WouldBlock => continue,
@@ -96,14 +110,33 @@ test "database lock: a start waits for the lock of a server that is ending" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintZ(&path_buffer, "{s}/app.db.wal", .{dir});
 
-    const ending = try acquire(path);
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn close(fd: posix.fd_t) void {
-            std.time.sleep(3 * attempt_interval_ns);
-            posix.close(fd);
-        }
-    }.close, .{ending});
-    defer thread.join();
+    // The server that is ending lets go during the wait `ends_at`, or
+    // does not.
+    const Ending = struct {
+        fd: posix.fd_t,
+        ends_at: ?u32,
+        waits: u32 = 0,
 
-    posix.close(try acquire(path));
+        fn wait(ending: *@This()) void {
+            ending.waits += 1;
+            if (ending.waits == ending.ends_at) posix.close(ending.fd);
+        }
+    };
+
+    // The last wait is still in time.
+    for ([_]u32{ 1, 3, attempts_max - 1 }) |ends_at| {
+        var ending: Ending = .{ .fd = try acquire(path), .ends_at = ends_at };
+        posix.close(try acquire_waiting(path, &ending, Ending.wait));
+        try std.testing.expectEqual(ends_at, ending.waits);
+    }
+
+    // One that does not end is waited for only so long.
+    var running: Ending = .{ .fd = try acquire(path), .ends_at = null };
+    defer posix.close(running.fd);
+
+    try std.testing.expectError(
+        error.DatabaseInUse,
+        acquire_waiting(path, &running, Ending.wait),
+    );
+    try std.testing.expectEqual(@as(u32, attempts_max - 1), running.waits);
 }
