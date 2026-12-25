@@ -66,6 +66,8 @@ let rowsSaid: unknown[] = [];
 // What the cron's handle was given, and the session it answers.
 let cronSaw: any = null;
 let cronSession: unknown = null;
+// `ctx.action` as `prefetch_undefined`'s prefetch was given it.
+let prefetchAction: unknown = null;
 // The page `render_kept`'s render kept.
 let keptPage: any = null;
 const insert = "INSERT INTO items (id, name) VALUES (?1, ?2)";
@@ -129,6 +131,37 @@ const handlers: Record<string, any> = {
   // Under the limit in characters, over it in bytes: two bytes each.
   sql_over_in_bytes: {
     handle: (_ctx: any, db: any) => { db.execute("é".repeat(sql_max / 2 + 1)); return "ok"; },
+  },
+  // A misspelt name, given to SQL: undefined.
+  value_undefined: {
+    handle: (ctx: any, db: any) => { db.execute(insert, id, ctx.data.nmae); return "ok"; },
+  },
+  // Names a row and `ctx.prefetched` do not have.
+  row_misspelt: {
+    handle: (ctx: any) => ctx.prefetched.order.nn ? "ok" : "ok",
+  },
+  row_misspelt_render: {
+    handle: () => "ok",
+    render: (ctx: any, p: any) => {
+      for (const line of ctx.prefetched.lines) p.html(`<li>${line.nn}</li>`);
+    },
+  },
+  prefetched_misspelt: {
+    handle: (ctx: any) => { if (!ctx.prefetched.ordr) return "ok"; return "ok"; },
+  },
+  value_nan: {
+    handle: (_ctx: any, db: any) => { db.execute(insert, id, Number("x")); return "ok"; },
+  },
+  value_null: {
+    handle: (_ctx: any, db: any) => { db.execute(insert, id, null); return "ok"; },
+  },
+  prefetch_undefined: {
+    route: () => ({ id, data: { name: "a" } }),
+    prefetch: (ctx: any, db: any) => {
+      prefetchAction = ctx.action;
+      return { a: db.query(declarationSql, ctx.data.nmae) };
+    },
+    handle: () => { handleRan = true; return "ok"; },
   },
   params_over: {
     handle: (_ctx: any, db: any) => { db.execute(insert, ...new Array(256).fill(1)); return "ok"; },
@@ -371,6 +404,7 @@ const registry: SidecarRegistry = {
   routeTable: [
     { method: "post", pattern: "/body/:n", operation: "route_body", query_params: [] },
     { method: "post", pattern: "/sql", operation: "prefetch_sql_over", query_params: [] },
+    { method: "post", pattern: "/undefined", operation: "prefetch_undefined", query_params: [] },
     { method: "post", pattern: "/params", operation: "prefetch_params_over", query_params: [] },
     {
       method: "post", pattern: "/declarations/:n", operation: "prefetch_declarations",
@@ -392,8 +426,12 @@ const registry: SidecarRegistry = {
   ],
   prefetchKeyMap: table({
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
+    row_misspelt: [{ key: "order", mode: "query" }],
+    row_misspelt_render: [{ key: "lines", mode: "queryAll" }],
+    prefetched_misspelt: [{ key: "order", mode: "query" }],
     prefetch_sql_over: [{ key: "a", mode: "query" }],
     prefetch_params_over: [{ key: "a", mode: "query" }],
+    prefetch_undefined: [{ key: "a", mode: "query" }],
     prefetch_declarations: [{ key: "a", mode: "query" }, { key: "b", mode: "query" }],
     prefetch_declarations_far_over: [{ key: "a", mode: "query" }],
     prefetch_queries_over: Array.from({ length: queries_max + 1 }, (_, i) =>
@@ -405,6 +443,7 @@ const registry: SidecarRegistry = {
   // their route: they have no queries for the server to run first. `time_phases`' one
   // query has one parameter, the operation's time.
   prefetchParams: table({
+    prefetch_undefined: [{ params: [{ source: "body_field", field: "nmae" }] }],
     route_body: [], route_id: [], time_phases: [{ params: [{ source: "now" }] }],
   }),
   OperationValues: table(OperationValues),
@@ -759,6 +798,21 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("and the handler does not run", handleRan === false);
 }
 
+// --- A name a row or `ctx.prefetched` does not have (rows_test.ts):
+// from the handle and from the render, at the developer's line.
+{
+  for (const [operation, phase, words] of [
+    ["row_misspelt", "handle", 'the row of "order" has no column "nn"; it has n'],
+    ["row_misspelt_render", "render", 'a row of "lines" has no column "nn"; it has n'],
+    ["prefetched_misspelt", "handle", 'ctx.prefetched has no query "ordr"; it has order'],
+  ]) {
+    const said = failure(await call("handle_render",
+      handleRenderArgs(operation, 1, [rowSetInteger("n", 7)])));
+    check(`${operation} fails the action, naming what is there`,
+      said.startsWith(`[${phase}] .${operation}: ${words}`) && said.includes(thisFile), said);
+  }
+}
+
 // --- The route body: at most the project's limit (`bodyMax`, the
 // server's `body_max`), on two trips and on one alike, never cut.
 {
@@ -791,6 +845,36 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const params = failure(await call("route_prefetch", routePrefetchArgs("/params")));
   check("256 prefetch parameters fail the request",
     params.includes("db.query: 256 parameters; the most is 255"), params);
+}
+
+// --- A value that would be stored as NULL and nobody told: undefined,
+// what a misspelt name reads as, and NaN. Refused where it is given.
+{
+  const handled = failure(await call("handle_render", handleRenderArgs("value_undefined", 0, [])));
+  check("undefined given to a write fails the action, naming the value and the SQL",
+    handled.startsWith("[handle] .value_undefined: db.execute: ?2 is undefined, as a misspelt " +
+      `name is; write null if empty is meant. The SQL: ${insert}`), handled);
+  check("from the handle's own line", handled.includes(thisFile), handled);
+  const nan = failure(await call("handle_render", handleRenderArgs("value_nan", 0, [])));
+  check("so does NaN", nan.includes("db.execute: ?2 is NaN, which SQLite would store as NULL"),
+    nan);
+  const nulled = await call("handle_render", handleRenderArgs("value_null", 0, []));
+  check("null is NULL", nulled.flag === ResultFlag.success, failure(nulled));
+
+  // A prefetch, on two trips and on one, where the server had sent NULL
+  // for the field it did not find: the same refusal, and no handle run.
+  const said = `[prefetch] .prefetch_undefined: db.query: ?1 is undefined, as a misspelt name ` +
+    `is; write null if empty is meant. The SQL: ${declarationSql}`;
+  handleRan = false;
+  const two = failure(await call("route_prefetch", routePrefetchArgs("/undefined")));
+  check("undefined given to a prefetch's query fails the action, on two trips",
+    two.startsWith(said) && two.includes(thisFile), two);
+  check("a prefetch run on its own trip is given ctx.action",
+    prefetchAction === "prefetch_undefined", String(prefetchAction));
+  const one = failure(await call("handle_render", handleRenderRoutedWith("prefetch_undefined",
+    "/undefined", Uint8Array.of(1, 1, 0x05), [rowSetInteger("name", 1)])));
+  check("and on one", one.startsWith(said) && one.includes(thisFile), one);
+  check("and no handle ran", !handleRan);
 }
 
 // --- A prefetch's declarations: at most declarations_max bytes encoded,
@@ -1202,6 +1286,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     ["revoke: an id beside a sign-in", { signIn: user, revoke: user }, "{ revoke: id }"],
     ["revoke: true alone", { revoke: true }, "{ revoke: id }"],
     ["an array", [user], "{ revoke: id }"],
+    ["undefined", undefined, "session is undefined; leave it out for no change"],
   ];
   for (const [what, session, text] of refusals) {
     const refused = failure(await answerFor({ status: "ok", session }));

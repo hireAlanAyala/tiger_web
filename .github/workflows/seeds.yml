@@ -1,0 +1,38 @@
+# The seeded tests from many seeds (src/scripts/seeds.zig): a gate run
+# and a CI run draw one seed each, so a failure one seed in a hundred
+# meets is found by whoever's run is unlucky, on a change that has
+# nothing to do with it. Here it is found at night, with its seed and the
+# command that runs it again in the log's last lines.
+#
+# A failure here fails this workflow and nothing else: no pull request
+# waits on it. GitHub mails whoever last changed the schedule.
+name: Seeds
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+    inputs:
+      budget:
+        description: How long to start runs for (at most 40m)
+        default: 30m
+
+concurrency:
+  group: seeds
+
+jobs:
+  # One runner, at most an hour a night: about 6 minutes to build, 30 of
+  # runs, and what the last ones take. Standard runners are free for a
+  # public repository; a private one would pay 30 x 40 = 1,200 minutes a
+  # month.
+  seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh zig/download.sh
+      - run: ./zig/zig build scripts -- seeds "--budget=$BUDGET"
+        env:
+          BUDGET: ${{ inputs.budget || '30m' }}

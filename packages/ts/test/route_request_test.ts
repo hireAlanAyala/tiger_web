@@ -382,12 +382,19 @@ assert(
   ),
   "prefetch params: text where the handler would pass a number is refused",
 );
-// A field `route` did not return is NULL to the handler's prefetch.
-assert(
-  expectedParams(two_queries, routed(product_id, {}), scratch) ===
-    serverParams([text(product_id), integer(50)], [[0x05]]).length,
-  "prefetch params: a missing body field is NULL",
-);
+// A field `route` did not return is undefined to the handler's prefetch,
+// which `db.query` refuses. The NULL the server sent for it is no match:
+// the prefetch runs, and says so. So is an object, which SQL has no
+// value for. A field that `route` gave as null is NULL.
+const nulled = serverParams([text(product_id), integer(50)], [[0x05]]);
+for (const [what, data, matches] of [
+  ["a missing body field", {}, false],
+  ["an object", { target_id: {} }, false],
+  ["null", { target_id: null }, true],
+] as const) {
+  assertEq(prefetchParamsMatch(two_queries, routed(product_id, data), nulled, scratch), matches,
+    `prefetch params: the server's NULL for ${what}`);
+}
 // An array of ids, as JSON text.
 const by_items: PrefetchQuerySpec[] = [
   { params: [{ source: "body_json_array", field: "items", subfield: "product_id" }] },

@@ -334,6 +334,10 @@ pub fn build(b: *std.Build) void {
         .replay = b.step("replay", "Run the replay tool"),
         .test_sim = b.step("test", "Run simulation tests"),
         .test_sidecar = b.step("test-sidecar", "Run sidecar simulation tests"),
+        .seeds_build = b.step(
+            "seeds-build",
+            "Build the seeded test binaries that `scripts -- seeds` runs",
+        ),
         .fuzz = b.step("fuzz", "Run fuzz tests"),
         .fuzz_build = b.step("fuzz:build", "Build fuzz test binary"),
         .fuzz_sidecar_build = b.step(
@@ -415,13 +419,16 @@ pub fn build(b: *std.Build) void {
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
-    build_sim(b, .{ .test_sim = steps.test_sim }, .{
+    build_sim(b, .{ .test_sim = steps.test_sim, .seeds_build = steps.seeds_build }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
-    build_sidecar_sim(b, .{ .test_sidecar = steps.test_sidecar }, .{
+    build_sidecar_sim(b, .{
+        .test_sidecar = steps.test_sidecar,
+        .seeds_build = steps.seeds_build,
+    }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
@@ -504,6 +511,7 @@ pub fn build(b: *std.Build) void {
         .stdx_module = stdx_module,
         .build_options = main_options,
     });
+    steps.seeds_build.dependOn(steps.unit_test_build);
     build_unit_test_binary(
         b,
         .{ .unit_test = steps.unit_test, .unit_test_build = steps.unit_test_build },
@@ -711,7 +719,7 @@ fn build_replay(
 /// Simulation tests + populates `test` step.
 fn build_sim(
     b: *std.Build,
-    steps: struct { test_sim: *std.Build.Step },
+    steps: struct { test_sim: *std.Build.Step, seeds_build: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -722,6 +730,7 @@ fn build_sim(
     if (!project_is_reference(b)) return;
 
     const sim_tests = b.addTest(.{
+        .name = "tiger-sim-test",
         .root_source_file = b.path("src/sim.zig"),
         .target = options.target,
         .optimize = options.optimize,
@@ -730,6 +739,7 @@ fn build_sim(
     project_add(b, sim_tests, options.stdx_module);
     sim_tests.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sim_tests);
+    steps.seeds_build.dependOn(&b.addInstallArtifact(sim_tests, .{}).step);
     const run_sim_tests = b.addRunArtifact(sim_tests);
     run_sim_tests.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     steps.test_sim.dependOn(&run_sim_tests.step);
@@ -748,7 +758,7 @@ fn build_sim(
 /// the example's `schema.sql` and applies it to each database.
 fn build_sidecar_sim(
     b: *std.Build,
-    steps: struct { test_sidecar: *std.Build.Step },
+    steps: struct { test_sidecar: *std.Build.Step, seeds_build: *std.Build.Step },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
@@ -759,6 +769,7 @@ fn build_sidecar_sim(
     if (!project_is_reference(b)) return;
 
     const sidecar_sim = b.addTest(.{
+        .name = "tiger-sim-sidecar-test",
         .root_source_file = b.path("src/sim_sidecar.zig"),
         .target = options.target,
         .optimize = options.optimize,
@@ -766,6 +777,7 @@ fn build_sidecar_sim(
     sidecar_sim_project_add(b, sidecar_sim, options.stdx_module);
     sidecar_sim.root_module.addOptions("build_options", options.build_options);
     link_sqlite(sidecar_sim);
+    steps.seeds_build.dependOn(&b.addInstallArtifact(sidecar_sim, .{}).step);
     const run_sidecar_sim = b.addRunArtifact(sidecar_sim);
     run_sidecar_sim.setEnvironmentVariable("ZIG_EXE", b.graph.zig_exe);
     steps.test_sidecar.dependOn(&run_sidecar_sim.step);
@@ -1646,6 +1658,7 @@ fn build_adapter_tests(
         "packages/ts/test/worker_result_vectors_test.ts",
         "packages/ts/test/action_test.ts",
         "packages/ts/test/serde_params_test.ts",
+        "packages/ts/test/rows_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",

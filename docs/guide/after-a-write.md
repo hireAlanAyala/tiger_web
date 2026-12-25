@@ -202,7 +202,8 @@ export function render(ctx, page) {
   number or a string.
 - `page.run(code, values)` is code the browser runs when its turn
   comes. Keep `code` fixed text in your source; anything from the
-  server goes in `values`, and the code reads it by name.
+  server goes in `values`, and the code reads it by name. A value in
+  it that is `undefined` or `NaN` throws: JSON would drop it.
 
 The order is kept: a `page.run` written after a `page.sig` sees the
 page those values draw, and markup written after a `page.run` is not

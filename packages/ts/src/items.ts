@@ -50,6 +50,8 @@
 import {
   ItemKind, items_max, json_depth_max, page_max, selector_max,
 } from "./protocol_generated.js";
+import { checkedIs } from "./rows.js";
+import { jsonLoss } from "./worker.js";
 
 export type RenderItemKind = keyof typeof ItemKind;
 
@@ -177,6 +179,8 @@ export function pageMake(): Page {
           `the values the code reads, by name`);
       }
       const text = jsonLine("page.run(code, values)", { code, values: given });
+      const loss = jsonLoss(given);
+      if (loss !== null) throw new Error(`page.run(code, values): values' ${loss}`);
       push(state, "js", text, "page.run(code, values)");
     },
   });
@@ -306,7 +310,7 @@ function markupRefusal(markup: string): string | null {
 function plainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (prototype !== Object.prototype && prototype !== null && !checkedIs(value)) return false;
   return typeof (value as { toJSON?: unknown }).toJSON !== "function";
 }
 

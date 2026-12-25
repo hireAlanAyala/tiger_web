@@ -2905,8 +2905,10 @@ fn sql_identifier_char(char: u8) bool {
 /// not a JSON string), or a query parameter is not in the request's
 /// query, mirroring what `route` does with it.
 const Absent = enum {
-    /// `parsed.field`, `req.params.name`: the handler sees undefined,
-    /// the query gets NULL.
+    /// `parsed.field ?? null`, `req.params.name ?? null`: the query
+    /// gets NULL. `parsed.field`, `req.params.name`: the handler sees
+    /// undefined, which the SDK gives no query: it refuses the server's
+    /// NULL, and the action fails where its prefetch gives the value.
     null_value,
     /// `String(parsed.field || "")`.
     empty,
@@ -3172,6 +3174,14 @@ const RouteFollow = struct {
         if (Fallback.split(text)) |split| {
             fallback = split.fallback;
             text = split.source;
+        }
+        // `?? null`: the value as it is, and NULL when it is absent,
+        // which is what the server sends. String(null) is a text.
+        if (fallback) |given| {
+            if (given.operator == .nullish and std.mem.eql(u8, given.text, "null")) {
+                if (stringified) return .unknown;
+                fallback = null;
+            }
         }
         // String(undefined) is the text "undefined": not followed.
         if (stringified and fallback == null) return .unknown;

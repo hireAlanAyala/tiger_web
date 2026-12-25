@@ -692,7 +692,7 @@ function prefetchResult(
   const idHex = routedId(routeResult);
   const bodyJsonText = routedBodyJson(routeResult);
   const prefetchCtx = {
-    operation: matchedOp,
+    action: matchedOp,
     id: idHex,
     data: JSON.parse(bodyJsonText),
     // The operation's, whatever `route` returned: the server runs the
@@ -874,8 +874,12 @@ function dispatchHandleRender(
     if (!queries ||
       !prefetchParamsMatch(
         queries, { id, data: body, ...context }, serverParams, _paramsScratch)) {
+      // Warned of once the prefetch has run: one that throws (a value
+      // it gives SQL is undefined) fails the request, and is no second
+      // round trip.
+      const rerouted = prefetchResult(requestId, context, opName, outcome, FLAG_REROUTED);
       warnPrefetchRefused(opName);
-      return prefetchResult(requestId, context, opName, outcome, FLAG_REROUTED);
+      return rerouted;
     }
   } else if (bodyLen > 0) {
     try {

@@ -527,6 +527,10 @@ fn tables_named(
         else
             names(tokens, statement.text, object.name);
         if (!wanted) continue;
+        // The checker's own, and a PRAGMA: a handler's is refused.
+        authorizer_set(checker.tables.made, false);
+        defer authorizer_set(checker.tables.made, true);
+
         const rows = try annotation_migrations.query(
             arena,
             checker.tables.made,
@@ -787,6 +791,9 @@ test "queries: the server's refusals are the build's" {
         "DROP TABLE items",
         "ATTACH 'other.db' AS other",
         "PRAGMA foreign_keys = OFF",
+        "PRAGMA journal_mode",
+        "SELECT * FROM pragma_table_info('items')",
+        "SELECT id FROM items WHERE EXISTS (SELECT 1 FROM pragma_user_version)",
     };
     for (denied) |sql| {
         errdefer std.debug.print("{s}\n", .{sql});

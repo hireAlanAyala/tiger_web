@@ -42,7 +42,7 @@ import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
 } from "./protocol_generated.js";
 import { readRowSet, writeParams } from "./serde.js";
-import { statementRefusal } from "./answer.js";
+import { sqlShown, statementRefusal, thrownAt } from "./answer.js";
 import { idle_after_ms } from "./shm_client.js";
 import { workerSlotsOpen, type WorkerCall, type WorkerSlots } from "./worker_slot.js";
 import { runWorker, RunScope } from "./action.js";
@@ -223,8 +223,10 @@ export class WorkerHost {
     this.run = run;
     const scope = new RunScope(worker, new Set(entry.operations), this.operationValues);
     const db = {
-      query: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "query"),
-      queryAll: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "queryAll"),
+      query: (sql: string, ...params: unknown[]) =>
+        this.query(run, db.query, sql, params, "query"),
+      queryAll: (sql: string, ...params: unknown[]) =>
+        this.query(run, db.queryAll, sql, params, "queryAll"),
     };
     // The native take's copy, never shared memory.
     const args = Buffer.from(call.args.buffer, call.args.byteOffset, call.args.byteLength);
@@ -288,19 +290,27 @@ export class WorkerHost {
   /** A query of `run`'s, over the QUERY sub-protocol of its slot: in
    *  the run's queue, behind every query it asked before (`Run.queue`).
    *  A run has one QUERY standing at a time: its slot's answer area holds
-   *  one, and the server answers the k-th only after the (k-1)-th. */
+   *  one, and the server answers the k-th only after the (k-1)-th.
+   *  `call` is the function the worker called. A statement that cannot
+   *  be sent is found here, while the worker's line is on the stack, and
+   *  refused in its turn. */
   private query(
-    run: Run, sql: string, params: unknown[], mode: "query" | "queryAll",
+    run: Run, call: Function, sql: string, params: unknown[], mode: "query" | "queryAll",
   ): Promise<any> {
-    const answer = run.queue.then(() => this.queryNow(run, sql, params, mode));
+    const text = String(sql);
+    const refusal = statementRefusal(text, params);
+    const refused = refusal === null ? null
+      : thrownAt(new Error(`db.${mode}: ${refusal}`), call);
+    const answer = run.queue.then(() => this.queryNow(run, text, params, mode, refused));
     run.queue = answer.then(() => {}, () => {});
     return answer;
   }
 
   /** The query at the head of the run's queue: no QUERY of the run
-   *  stands, and the last one's reply, if any, was taken. */
+   *  stands, and the last one's reply, if any, was taken. `refused` is
+   *  why it cannot be sent, or null. */
   private queryNow(
-    run: Run, sql: string, params: unknown[], mode: "query" | "queryAll",
+    run: Run, sql: string, params: unknown[], mode: "query" | "queryAll", refused: Error | null,
   ): Promise<any> {
     // A run the server stopped sends nothing more: its slot is not a
     // place to write, and nothing would answer.
@@ -318,26 +328,26 @@ export class WorkerHost {
       return Promise.reject(new Error(
         `db.${mode}: a worker may make ${worker_queries_max} queries, and this one has`));
     }
+    if (refused !== null) return Promise.reject(refused);
     try {
       // The number is taken only once the QUERY is built: one refused
       // here is not handed over, and the next is still the k the server
       // expects.
       const queryId = run.queries;
-      const length = this.queryEncode(run.call.requestId, queryId, String(sql), params, mode);
+      const length = this.queryEncode(run.call.requestId, queryId, sql, params, mode);
       run.queries += 1;
-      return this.querySend(run, queryId, length, mode, String(sql));
+      return this.querySend(run, queryId, length, mode, sql);
     } catch (e) {
       return Promise.reject(e);
     }
   }
 
   /** [tag:0x12][request_id:8 BE][query_id:2 BE][sql_len:2 BE][sql][mode:1]
-   *  [param_count:1][params...], in `queryBuf`. */
+   *  [param_count:1][params...], in `queryBuf`. The statement is one
+   *  `statementRefusal` let through (`query`). */
   private queryEncode(
     requestId: bigint, queryId: number, sql: string, params: unknown[], mode: "query" | "queryAll",
   ): number {
-    const refusal = statementRefusal(sql, params);
-    if (refusal !== null) throw new Error(`db.${mode}: ${refusal}`);
     const sqlBytes = encoder.encode(sql);
     const buf = this.queryBuf;
     const dv = this.queryDv;
@@ -441,7 +451,7 @@ export class WorkerHost {
     let rows: any[];
     try {
       const dv = new DataView(rowSet.buffer, rowSet.byteOffset, rowSet.byteLength);
-      rows = readRowSet(dv, 0).result?.rows || [];
+      rows = readRowSet(dv, 0, `a row of \`${sqlShown(sql)}\``).result?.rows || [];
     } catch (e: any) {
       throw new Error(`db.${mode}: the server's answer could not be read: ${e?.message}`);
     }

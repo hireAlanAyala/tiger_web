@@ -273,6 +273,14 @@ take places from new requests'.
   Changing the object afterwards changes nothing. Over the limit, or
   with an id that is not 32 hex characters, the call throws and the
   run fails.
+- **Nothing in it is `undefined`.** JSON leaves `undefined` out, and
+  writes `NaN` and `Infinity` as `null`, without a word: an amount
+  misspelt here would be missing there. So a value like that, however
+  deep in the data, throws at the call (`action.payment_charged: the
+  data's charge_id is undefined, which JSON cannot carry; write null if
+  empty is meant`), and the same in `worker.<name>(id, data)`. Say
+  `null` for a field a provider may leave out:
+  `{ receipt: charge.receipt ?? null }`.
 
 ### The action a worker names
 
@@ -413,6 +421,11 @@ When every worker process is busy:
 - **`db.query` is for one row.** A query that returns a second row
   fails the read: the promise rejects, and unless the worker catches
   it, the run ends `"threw"`. Use `db.queryAll` for several.
+- **A row has the columns its SQL returned.** Reading another throws,
+  as in a handler ([prefetch](prefetch.md)): ``a row of `SELECT
+  total_cents FROM orders WHERE id = ?1` has no column "total"; it has
+  total_cents``. An empty column is `null`. `ctx.data` is JSON, and a
+  name it does not have is `undefined`.
 - **At most 64 queries per run**, of at most 4,096 bytes each. The
   65th is not run, and fails the run, `"threw"`: the run has ended,
   and the worker is stopped as when its time is up (`ctx.signal` is

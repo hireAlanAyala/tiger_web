@@ -340,7 +340,6 @@ test "queries: SQL the server runs is not refused" {
         prefetch("db.queryAll(\"SELECT seq FROM sqlite_sequence\")"),
         prefetch("db.queryAll(\"SELECT value ->> '$.a' FROM json_each(?1)\", ctx.data.a)"),
         prefetch("db.query(\"SELECT abs(-2), format('%d', ?1), unixepoch()\", 1)"),
-        prefetch("db.query(\"SELECT name FROM pragma_table_info('orders')\")"),
         prefetch("db.queryAll(`WITH RECURSIVE n (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n " ++
             "WHERE x < 5) SELECT x, row_number() OVER (ORDER BY x DESC) FROM n`)"),
         prefetch("db.queryAll(\"SELECT id FROM orders WHERE id = :id AND total = @t\", 1, 2)"),

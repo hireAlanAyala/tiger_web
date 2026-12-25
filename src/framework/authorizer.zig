@@ -20,23 +20,30 @@ pub const By = enum { handler, script };
 ///
 /// - any action on a table, index, trigger or view whose name begins
 ///   with `protocol.table_name_reserved_prefix`: reading or writing it,
-///   creating, dropping or altering it, a trigger on it, an index of it,
-///   a PRAGMA that names it (`table_info`). A trigger or view of the
-///   project's that reads or writes it is denied too: SQLite asks about
-///   the actions of the trigger and view bodies a statement runs, when
-///   it prepares that statement;
+///   creating, dropping or altering it, a trigger on it, an index of it.
+///   A trigger or view of the project's that reads or writes it is
+///   denied too: SQLite asks about the actions of the trigger and view
+///   bodies a statement runs, when it prepares that statement;
 /// - ATTACH and DETACH: another connection's file, or this one's under
 ///   another name, would reach the table as a table of another schema;
-/// - `PRAGMA writable_schema`: with it, a write to `sqlite_master` could
-///   redefine the table. Without it SQLite refuses such writes itself;
 /// - a table, index, trigger or view made, changed or dropped: tables
 ///   change in a migration only, which the record knows of
 ///   (`migrations.zig`). A server whose tables a handler had changed
 ///   would not start again;
-/// - the PRAGMAs that turn a check of the rows off, for every statement
-///   after them on the server's one connection: `foreign_keys`,
-///   `defer_foreign_keys` (a violation would then fail the COMMIT, which
-///   stops the server, and not its statement), `ignore_check_constraints`.
+/// - every PRAGMA. One that sets something sets it for every statement
+///   after it, on the server's one connection: a check of the rows off
+///   (`foreign_keys`), a violation that fails the COMMIT, which stops
+///   the server, and not its statement (`defer_foreign_keys`), a commit
+///   no longer safe (`journal_mode`, `synchronous`), a table of the
+///   framework's redefined (`writable_schema`). SQLite tells the
+///   authorizer the name and the argument, not whether it only reads,
+///   and has more of them in a new version, so none is let through
+///   rather than a list refused;
+/// - one read as a table (`SELECT * FROM pragma_table_info(?1)`).
+///   SQLite prepares the PRAGMA behind it at the first step, which the
+///   server would refuse and the build, which steps nothing, would not
+///   see: the read of such a table is refused, so both refuse the
+///   prepare.
 ///
 /// Everything else is allowed: the authorizer adds refusals, it gives no
 /// statement anything SQLite would not.
@@ -47,8 +54,7 @@ pub fn denied(
     argument_second: [*c]const u8,
 ) bool {
     return switch (action) {
-        c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
-        c.SQLITE_PRAGMA => pragma_denied(argument_first) or name_reserved(argument_second),
+        c.SQLITE_ATTACH, c.SQLITE_DETACH, c.SQLITE_PRAGMA => true,
         // An object's name, and for an index or a trigger its table's.
         c.SQLITE_CREATE_INDEX,
         c.SQLITE_CREATE_TABLE,
@@ -68,9 +74,9 @@ pub fn denied(
         c.SQLITE_DROP_VIEW,
         => by == .handler or name_reserved(argument_first) or name_reserved(argument_second),
         // The table (or index) first; for READ and UPDATE a column next.
+        c.SQLITE_READ => name_reserved(argument_first) or name_pragma(argument_first),
         c.SQLITE_INSERT,
         c.SQLITE_DELETE,
-        c.SQLITE_READ,
         c.SQLITE_UPDATE,
         c.SQLITE_ANALYZE,
         c.SQLITE_REINDEX,
@@ -94,16 +100,10 @@ fn name_reserved(name: [*c]const u8) bool {
     );
 }
 
-fn pragma_denied(name: [*c]const u8) bool {
-    if (name == null) return true;
-    const pragmas = [_][]const u8{
-        "writable_schema",
-        "foreign_keys",
-        "defer_foreign_keys",
-        "ignore_check_constraints",
-    };
-    for (pragmas) |pragma| {
-        if (std.ascii.eqlIgnoreCase(std.mem.span(name), pragma)) return true;
-    }
-    return false;
+/// The name of one of SQLite's tables over a PRAGMA
+/// (`pragma_table_info`), or of a table of the project's named as one:
+/// SQLite says the same of both.
+fn name_pragma(name: [*c]const u8) bool {
+    if (name == null) return false;
+    return std.ascii.startsWithIgnoreCase(std.mem.span(name), "pragma_");
 }

@@ -44,7 +44,6 @@ function throws(run: () => void): string {
 
 // Tags: 01 integer, 02 float, 03 text, 04 blob, 05 null.
 check("null", written([null]) === "05");
-check("undefined is null", written([undefined]) === "05");
 check("an integer is 8 bytes, little-endian", written([258]) === "01" + "0201000000000000");
 check("a negative integer", written([-1]) === "01" + "ffffffffffffffff");
 check("an integer past 32 bits", written([2 ** 40]) === "01" + "0000000000010000");
@@ -102,7 +101,17 @@ check("parameters follow one another",
     writeParams(new DataView(exact.buffer), 0, ["abcde"]) === 8 && exact[7] === 0x65);
 
   const object = throws(() => writeParams(new DataView(bytes.buffer), 0, [{ a: 1 }]));
-  check("a value SQL has no type for is refused", object.includes("unsupported param type"), object);
+  check("a value SQL has no type for is refused", object === "Error: a parameter is an object, " +
+    "and SQL takes null, a number, a string, a boolean, a bigint or a Uint8Array", object);
+  // What would be stored as NULL, and nobody told: refused, and nothing
+  // written for it.
+  for (const [value, what] of [[undefined, "is undefined"], [NaN, "is NaN"]] as const) {
+    const said = throws(() => written([value]));
+    check(`${String(value)} is refused, not written as NULL`,
+      said.startsWith(`Error: a parameter ${what}`), said);
+  }
+  check("an infinity is a float: SQLite stores it and gives it back",
+    written([Infinity, -Infinity]) === "02" + "000000000000f07f" + "02" + "000000000000f0ff");
 }
 
 // --- Text with its length, as a status and a statement's SQL are
@@ -171,6 +180,32 @@ check("parameters follow one another",
   const wide = statementRefusal("SELECT ?1", ["€".repeat(21846)]);
   check("text is counted in bytes at the call too",
     wide === "parameter 1 is text of 65538 bytes; the most is 65535", String(wide));
+
+  // A value SQL cannot be given: its place, what it is, what to write,
+  // and the statement, on one line and cut.
+  const sql = "INSERT INTO items (id, price)\n  VALUES (?1, ?2)";
+  const shown = "The SQL: INSERT INTO items (id, price) VALUES (?1, ?2)";
+  const refusals: Array<[string, unknown, string]> = [
+    ["undefined", undefined,
+      "?2 is undefined, as a misspelt name is; write null if empty is meant. "],
+    ["NaN", NaN,
+      "?2 is NaN, which SQLite would store as NULL; write null if empty is meant. "],
+    ["an object", { a: 1 }, "?2 is an object, and SQL takes null, a number, a string, a " +
+      "boolean, a bigint or a Uint8Array. "],
+    ["an array", [1], "?2 is an array, and SQL takes "],
+    ["a function", () => 1, "?2 is a function, and SQL takes "],
+    ["a symbol", Symbol("s"), "?2 is a symbol, and SQL takes "],
+  ];
+  for (const [what, value, said] of refusals) {
+    const refusal = String(statementRefusal(sql, ["a", value]));
+    check(`${what} is refused at the call, with its place and the SQL`,
+      refusal.startsWith(said) && refusal.endsWith(shown), refusal);
+  }
+  const long = String(statementRefusal("SELECT " + "x".repeat(4000), [undefined]));
+  check("a long statement is cut in the error", long.length < 320 && long.endsWith("x..."), long);
+  for (const value of [null, 0, -0, 1.5, "", false, 1n, Infinity, new Uint8Array(0)]) {
+    check(`${typeof value} ${String(value)} is taken`, statementRefusal(sql, ["a", value]) === null);
+  }
 }
 
 if (failed > 0) {

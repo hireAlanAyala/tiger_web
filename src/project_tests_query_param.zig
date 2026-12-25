@@ -41,7 +41,7 @@ const echo_query_source =
     \\    data: {
     \\      given: req.params.q ?? 'none',
     \\      filled: req.params.q || "empty",
-    \\      raw: req.params.q,
+    \\      raw: req.params.q ?? null,
     \\    },
     \\  };
     \\}
@@ -85,7 +85,7 @@ const echo_query_twice_source =
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const given = [req.params.q ?? "none"].join("");
     \\  const filled = [req.params.q || "empty"].join("");
-    \\  return { data: { given, filled, raw: req.params.q } };
+    \\  return { data: { given, filled, raw: req.params.q ?? null } };
     \\}
     \\
     \\// [prefetch] .echo_query_twice

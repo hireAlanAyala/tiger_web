@@ -69,7 +69,13 @@ step leaves:
    refusal here changes nothing, which is why the connection is told not
    to move SQLite's `-wal` into the database when it closes.
 3. **The port.** A taken one stops here, with nothing changed.
-4. **`journal_mode`, then the write-ahead log** against the database's
+4. **SQLite's settings** (`settings` in `migrations.zig`:
+   `synchronous`, `foreign_keys`, `ignore_check_constraints`, and
+   `journal_mode` last, the only one that writes to the file), each set
+   and then read back: SQLite answers a `journal_mode` it does not take
+   with the mode it kept, and says nothing of the others. A database
+   that does not take one is refused, unchanged. One in memory answers
+   `memory`, which the tests use. **Then the write-ahead log** against the database's
    lineage and marker (`decision-wal-dispatch-crash.md`). Before the
    migrations: a log and a database that do not belong together are
    refused with the database as it was.
@@ -101,9 +107,14 @@ newer than itself. Ship a risky one alone.
   COMMIT and not its statement, after the operation is in the log, and a
   COMMIT that fails stops the server by design: one bad request would
   bring it down.
-- **DDL in a handler**, and the PRAGMAs that turn a check off
-  (`foreign_keys`, `defer_foreign_keys`, `ignore_check_constraints`):
-  they would act on every later statement of the one connection.
+- **A file system or a file SQLite's write-ahead log does not work on**
+  (a network's, one the server may not write): the start would have gone
+  on in another mode, and said nothing (until 2026-12-25).
+- **DDL in a handler, and every PRAGMA**, also one that only reads, and
+  one read as a table (`pragma_table_info`): one that sets something
+  acts on every later statement of the one connection, and the
+  authorizer is not told which do. The framework's own statements are
+  let through (`authorize` in `storage.zig`).
 - **`schema apply`.** A file run by hand is what the record exists to
   prevent.
 
@@ -130,8 +141,6 @@ newer than itself. Ship a risky one alone.
 - No copy of the database is made before a migration: the developer's
   backup is the way back, and the guide says so. An automatic one would
   cost the database's size and a pause at every deploy.
-- `PRAGMA journal_mode` and `synchronous` in a handler's write are still
-  allowed (`docs/plans/todo.md`).
 
 ## The owner's rulings, 2026-12-25
 

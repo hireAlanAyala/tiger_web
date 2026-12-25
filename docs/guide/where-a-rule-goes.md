@@ -227,6 +227,7 @@ nothing was changed.
 | has tables and no record of migrations | It was not made by a server: check `--db` |
 | has tables something else changed | Undo it, and write it as a migration |
 | is in use, or locked | Stop the other server, or the program that holds it |
+| does not take a setting (`journal_mode`): it is on a network drive, or the server may not write to it | Move it, with every file beside it, to a disk of the machine that the server may write to |
 | has a record that cannot be read | Put back a copy |
 | has rows whose foreign key names no row | Correct them with the `sqlite3` tool. After a migration that left some: that migration was undone |
 | has rows a migration cannot take, or no disk for it | Correct them, or make room. That migration was undone |

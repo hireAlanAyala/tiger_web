@@ -63,6 +63,9 @@ export function handle(_ctx: HandleContext) {
 ```
 
 - The id is 32 hex characters and not all zero.
+- Leave `session` out when nothing changes. `session: undefined` fails
+  the action: it is what a misspelt name gives, and would sign nobody
+  in.
 - Give an account an id of its own (`ctx.random.id("user")`), never
   `ctx.visitor`. The visitor is the browser, and one browser may sign up
   several accounts: with the visitor's id, the second one's `INSERT`

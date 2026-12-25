@@ -6,6 +6,21 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#97](https://github.com/hireAlanAyala/tiger_web/pull/97)
+
+  Four mistakes that passed in silence stop, and say what they are.
+
+  - Breaking: `undefined`, `NaN` or an object given to SQL, and `undefined` in what a worker, an
+    action, `page.run` or `session` is given, throws at the line that gave it. Write `null` where
+    empty is meant, and leave `session` out for no change. Before, SQL stored NULL.
+  - Breaking: reading a column its query did not return, or a name its prefetch did not, throws
+    and lists the names there are. Use `"name" in row` where one function reads rows of several
+    queries.
+  - The server reads back the settings its safety rests on, and refuses to start on a database
+    that did not take one. A handler's SQL may run no `PRAGMA`: the build refuses it, and
+    `SELECT ... FROM pragma_...`.
+  - `zig build scripts -- seeds` runs the seeded tests from many seeds, every night on GitHub.
+
 - [#92](https://github.com/hireAlanAyala/tiger_web/pull/92)
 
   Each worker slot in shared memory is held by the server or by one worker process, never both,

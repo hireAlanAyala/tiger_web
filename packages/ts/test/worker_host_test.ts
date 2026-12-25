@@ -100,6 +100,32 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
     },
     timeout_ms: 30_000, failed: "note_failed", operations: [],
   },
+  misspelt: {
+    fn: async (ctx: any, db: any) => {
+      await db.query("SELECT n FROM t WHERE id = ?1", ctx.data.idd);
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  },
+  misspelt_column: {
+    fn: async (_ctx: any, db: any) => {
+      for (const row of await db.queryAll("SELECT n FROM t")) seen.column = row.nn;
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  },
+  misspelt_line: {
+    fn: async (ctx: any, db: any) => {
+      try {
+        await db.queryAll("SELECT n FROM t WHERE id = ?1", ctx.data.idd);
+      } catch (e: any) {
+        seen.line = String(e.stack).split("\n")[1];
+      }
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  },
+  names_undefined: {
+    fn: async (ctx: any) => { action.note_sent(ctx.id, { at: ctx.data.att }); },
+    timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
+  },
   many: {
     fn: async (_ctx: any, db: any) => {
       for (let i = 0; i < worker_queries_max; i++) await db.queryAll("SELECT 1");
@@ -347,6 +373,12 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
       (text) => text.includes("a worker returns nothing")],
     ["data that is not an object: a failure", 45n, "quiet", "[1]",
       (text) => text === "the CALL of .quiet has data that is not an object"],
+    ["a query given undefined: a failure, naming the value and the SQL", 49n, "misspelt",
+      "{\"id\":5}", (text) => text === "db.query: ?1 is undefined, as a misspelt name is; write " +
+        "null if empty is meant. The SQL: SELECT n FROM t WHERE id = ?1"],
+    ["an action named with undefined in its data: a failure", 50n, "names_undefined",
+      "{\"at\":5}", (text) => text === "action.note_sent: the data's at is undefined, which JSON " +
+        "cannot carry; write null if empty is meant"],
     ["a call that lost the run's scope, swallowed: a failure, not none", 48n, "lost", "{}",
       (text) => text.startsWith("action.note_sent: the worker .lost is running, but this " +
         "call lost its run")],
@@ -358,6 +390,13 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
     const result = resultOf(region, 0, requestId);
     const text = result === null ? "" : decoder.decode(result.subarray(1));
     check(what, result !== null && result[0] === ResultFlag.failure && textOk(text), text);
+  }
+  {
+    const { region, host } = regionWithHost();
+    dispatch(region, 0, mine, 51n, "misspelt_line", "{}");
+    await pump(host, () => !host.running && answerOf(region, 0) !== null);
+    check("a refused query's stack starts at the worker's line",
+      String(seen.line).includes("worker_host_test.ts"), String(seen.line));
   }
   check("and it is reported", reported.includes("[worker] .boom failed: the provider is down"),
     String(reported.at(-1)));
@@ -426,6 +465,19 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
     JSON.stringify(seen.rows));
   check("a query the server could not run rejects", String(seen.refused).startsWith(
     "db.query failed (the server's log says why)"), String(seen.refused));
+}
+
+// --- A column the query did not return: the run fails, as it threw.
+{
+  const { region, host } = regionWithHost();
+  dispatch(region, 1, mine, 52n, "misspelt_column", "{}");
+  await pump(host, () => !host.running && resultOf(region, 1, 52n) !== null,
+    { region, slot: 1, queries: [] });
+  const result = resultOf(region, 1, 52n);
+  const text = result === null ? "" : decoder.decode(result.subarray(1));
+  check("a column the query did not return fails the run, naming the query",
+    result !== null && result[0] === ResultFlag.failure &&
+      text === 'a row of `SELECT n FROM t` has no column "nn"; it has n', text);
 }
 
 // --- Queries asked at once (`Promise.all`) are handed over one at a

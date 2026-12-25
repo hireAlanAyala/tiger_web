@@ -22,6 +22,7 @@ const compare = @import("./scripts/compare.zig");
 const devhub = @import("./scripts/devhub.zig");
 const perf_script = @import("./scripts/perf.zig");
 const release = @import("./scripts/release.zig");
+const seeds = @import("./scripts/seeds.zig");
 
 pub fn log_fn(
     comptime message_level: std.log.Level,
@@ -44,6 +45,7 @@ const CLIArgs = union(enum) {
     devhub: devhub.CLIArgs,
     perf: perf_script.CLIArgs,
     release: release.CLIArgs,
+    seeds: seeds.CLIArgs,
 
     pub const help =
         \\Usage:
@@ -66,6 +68,9 @@ const CLIArgs = union(enum) {
         \\
         \\  zig build scripts -- release --sha=<sha> [--language=<lang>]
         \\        [--build] [--publish] [--no-changelog] [--devhub]
+        \\
+        \\  zig build scripts -- seeds [--budget=<duration>] [--runs=<n>]
+        \\        [--only=<sim|sidecar|unit|stdx>] [--concurrency=<n>]
         \\
         \\Options:
         \\
@@ -101,5 +106,6 @@ pub fn main() !void {
         .devhub => |args_devhub| try devhub.main(shell, gpa, args_devhub),
         .perf => |args_perf| try perf_script.main(shell, gpa, args_perf),
         .release => |args_release| try release.main(shell, gpa, args_release),
+        .seeds => |args_seeds| try seeds.main(shell, gpa, args_seeds),
     }
 }

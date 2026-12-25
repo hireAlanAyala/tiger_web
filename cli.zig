@@ -1244,6 +1244,7 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/index.ts", @embedFile("packages/ts/src/index.ts") },
     .{ "node_modules/tigerweb-node/src/types.ts", @embedFile("packages/ts/src/types.ts") },
     .{ "node_modules/tigerweb-node/src/serde.ts", @embedFile("packages/ts/src/serde.ts") },
+    .{ "node_modules/tigerweb-node/src/rows.ts", @embedFile("packages/ts/src/rows.ts") },
     .{ "node_modules/tigerweb-node/src/routing.ts", @embedFile("packages/ts/src/routing.ts") },
     .{ "node_modules/tigerweb-node/src/worker.ts", @embedFile("packages/ts/src/worker.ts") },
     .{

@@ -81,7 +81,7 @@ const Env = struct {
         // Not a second of waiting per test of a lock.
         _ = c.sqlite3_busy_timeout(storage.db, 10);
         if (migrations.check(storage.db, wanted)) |refusal| return try env.text(&refusal, wanted);
-        storage.journal_begin();
+        if (migrations.settings_set(storage.db)) |refusal| return try env.text(&refusal, wanted);
         const report: migrations.Report = .{
             .writer = env.said.writer(env.arena()).any(),
             .db_path = "app.db",
@@ -411,7 +411,7 @@ test "migrations: refused, a full disk, which says how much room a rebuild needs
     var storage = try Storage.open(env.path);
     defer storage.deinit();
 
-    storage.journal_begin();
+    try testing.expectEqual(null, storage.settings_begin());
     // A database that may not grow past this is a disk that is full.
     const code = c.sqlite3_exec(storage.db, "PRAGMA max_page_count = 40;", null, null, null);
     try testing.expectEqual(c.SQLITE_OK, code);
@@ -493,6 +493,11 @@ test "migrations: refused, tables without a record" {
     try env.refuses_unchanged(&Schema.empty, more);
 }
 
+const locked_words = "error: app.db is locked by another program\n" ++
+    "  = why: something other than a server holds it: the sqlite3 tool with a transaction " ++
+    "open, or a copy being made\n" ++
+    "  = help: end it, then start again.";
+
 test "migrations: refused, a database another program has locked" {
     var env: Env = undefined;
     try env.init();
@@ -504,10 +509,7 @@ test "migrations: refused, a database another program has locked" {
 
     const hold = "PRAGMA journal_mode=DELETE; CREATE TABLE t (x); BEGIN EXCLUSIVE;";
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(holder, hold, null, null, null));
-    const words = "error: app.db is locked by another program\n" ++
-        "  = why: something other than a server holds it: the sqlite3 tool with a transaction " ++
-        "open, or a copy being made\n" ++
-        "  = help: end it, then start again.";
+    const words = locked_words;
     try env.refuses_unchanged(&try env.schema(items_1, &one), words ++ " Nothing was changed\n");
     try testing.expectEqual(
         c.SQLITE_OK,
@@ -521,6 +523,97 @@ test "migrations: refused, a database another program has locked" {
     try testing.expectEqualStrings(
         words ++ " Migration 2 was rolled back whole: the database is as migration 1 left it\n",
         (try env.start(&try env.schema(items_after_2, &two))).?,
+    );
+}
+
+test "settings: refused, a database that cannot have SQLite's write-ahead log" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const schema = try env.schema(items_1, &one);
+    // SQLite with no shared memory between programs, as on a network
+    // file system.
+    const usual = c.sqlite3_vfs_find(null);
+    const shared_none = c.sqlite3_vfs_find("unix-none");
+    try testing.expect(usual != null and shared_none != null);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_vfs_register(shared_none, 1));
+    defer assert(c.sqlite3_vfs_register(usual, 1) == c.SQLITE_OK);
+
+    try env.tool("PRAGMA user_version = 7;");
+    try env.refuses_unchanged(&schema, "error: app.db does not take the setting " ++
+        "journal_mode = WAL\n" ++
+        "  --> journal_mode stayed delete\n" ++ journal_words);
+}
+
+const journal_words = "  = why: in any other mode a program that reads the database stops the " ++
+    "server's writes, and a machine that loses power can leave the file damaged\n" ++
+    "  = help: the database and its directory must be the server's to write, on a disk of this " ++
+    "machine: SQLite's write-ahead log does not work on a network file system. Move it there " ++
+    "with every file beside it, then start again. Nothing was changed\n";
+
+test "settings: refused, a database the server may not write" {
+    // Root may write to any file.
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const schema = try env.schema(items_1, &one);
+    try env.tool("PRAGMA user_version = 7;");
+    try std.posix.fchmodat(env.tmp.dir.fd, "app.db", 0o444, 0);
+    try env.refuses_unchanged(&schema, "error: app.db does not take the setting " ++
+        "journal_mode = WAL\n" ++
+        "  --> journal_mode stayed delete: attempt to write a readonly database\n" ++
+        journal_words);
+}
+
+test "settings: refused, a database another program reads in another mode" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const reader = try env.tool_open();
+    defer _ = c.sqlite3_close(reader);
+
+    const read = "CREATE TABLE t (x); DROP TABLE t; BEGIN; SELECT count(*) FROM sqlite_master;";
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(reader, read, null, null, null));
+    try env.refuses_unchanged(
+        &try env.schema(items_1, &one),
+        locked_words ++ " Nothing was changed\n",
+    );
+}
+
+test "settings: one SQLite answers otherwise for is refused by its name" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    var storage = try Storage.open(env.path);
+    defer storage.deinit();
+
+    // Each set wrong by hand, as nothing but a different SQLite would
+    // leave them, is set right by a start.
+    const wrong = "PRAGMA synchronous=OFF; PRAGMA foreign_keys=OFF; " ++
+        "PRAGMA ignore_check_constraints=ON;";
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(storage.db, wrong, null, null, null));
+    try testing.expectEqual(null, storage.settings_begin());
+    migrations.settings_assert(storage.db);
+
+    // The words of the others.
+    const schema = try env.schema(items_1, &one);
+    const refusal: migrations.Refusal = .{ .reason = .{ .setting = .{
+        .setting = &migrations.settings[1],
+        .kept = migrations.Message.init("0"),
+        .message = migrations.Message.init(""),
+    } } };
+    try testing.expectEqualStrings(
+        "error: app.db does not take the setting foreign_keys = ON\n" ++
+            "  --> foreign_keys stayed 0\n" ++
+            "  = why: without it a REFERENCES in schema.sql refuses nothing\n" ++
+            "  = help: this server was built with an SQLite that cannot do it: build it with " ++
+            "the one the framework carries, then start again. Nothing was changed\n",
+        try env.text(&refusal, &schema),
     );
 }
 
@@ -787,7 +880,7 @@ test "migrations: committed to the disk, and SQLite's -wal given back after each
     var storage = try Storage.open(env.path);
     defer storage.deinit();
 
-    storage.journal_begin();
+    try testing.expectEqual(null, storage.settings_begin());
     Steps.db = storage.db;
     Steps.dir = env.tmp.dir;
     migrations.test_stop = Steps.seen;

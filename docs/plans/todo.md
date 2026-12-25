@@ -311,8 +311,8 @@ signals it").
    - [x] **A handler's SQL could read or write the log's row**
      (`tiger_web_log`). Fixed (2026-12-11): SQLite's authorizer
      (`authorize` in `storage.zig`) denies a handler's SQL any action on
-     a name beginning with `tiger_web_`, and ATTACH, DETACH and `PRAGMA
-     writable_schema`; a migration has its own; the scanner stops
+     a name beginning with `tiger_web_`, and ATTACH, DETACH and every
+     PRAGMA; a migration has its own; the scanner stops
      at SQL literals that name the prefix.
    - [ ] **Refuse a handler's SQL a `tiger_web_` name: indirect paths
      left open.** (1) `ALTER TABLE x RENAME TO tiger_web_y`: closed
@@ -321,9 +321,9 @@ signals it").
      the prefix and gets past the scanner (built outside it) stops the
      server at its prepare's assertion, as any native SQL that does not
      prepare, instead of failing the request. (3) Other PRAGMAs a
-     handler's write may run (`journal_mode`, `synchronous`) are
-     allowed: they do not reach the table, but change the database's
-     durability.
+     handler's write may run (`journal_mode`, `synchronous`): closed
+     (2026-12-25). The authorizer refuses every PRAGMA but the
+     framework's own.
    - **A plain mutation lost from the log leaves no trace.** Only
      worker transactions write the marker (owner's decision: no cost on
      every mutation).

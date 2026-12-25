@@ -153,6 +153,15 @@ check("a call outside any handle throws",
     ["an object that writes as an array", { toJSON: () => [1] },
       "written as JSON it is [1]"],
     ["a Date, which writes as a string", new Date(0), "written as JSON it is \"1970"],
+    // What JSON.stringify leaves out or writes as null, and says nothing.
+    ["undefined in it", { amount: undefined }, "worker.a: the data's amount is undefined, " +
+      "which JSON cannot carry; write null if empty is meant"],
+    ["undefined deep in it", { order: { lines: [{ id: "a" }, { id: undefined }] } },
+      "the data's order.lines[1].id is undefined"],
+    ["undefined in an array", { ids: ["a", undefined] }, "the data's ids[1] is undefined"],
+    ["NaN in it", { amount: NaN }, "the data's amount is NaN"],
+    ["an infinity in it", { amount: -Infinity }, "the data's amount is -Infinity"],
+    ["a function in it", { done: () => 1 }, "the data's done is a function"],
   ];
   const refused: string[] = [];
   runHandle(scope, () => {
@@ -161,10 +170,12 @@ check("a call outside any handle throws",
         !throws(() => worker.a(id_a, body as any), text)) refused.push(what);
     }
     worker.a(id_a, { amount: 5 });
+    worker.a(id_a, { note: null, at: new Date(0), list: [null, 0, ""] });
   }, null, null);
   check("a body that is not a JSON object throws", refused.length === 0, refused.join(", "));
-  check("only the object was recorded",
-    scope.dispatches.length === 1 && decoder.decode(scope.dispatches[0].body) === '{"amount":5}');
+  check("only the objects were recorded, null as null",
+    scope.dispatches.map((each) => decoder.decode(each.body)).join() ===
+      '{"amount":5},{"note":null,"at":"1970-01-01T00:00:00.000Z","list":[null,0,""]}');
 }
 
 // --- `worker` holds nothing and takes nothing.
