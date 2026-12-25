@@ -21,6 +21,7 @@ import {
   items_max, ItemKind,
 } from "./protocol_generated.ts";
 import type { RenderItem } from "./items.ts";
+import { checkedMake, checkedPrototype } from "./rows.ts";
 import { readRowSet, valueRefusal, writeParams, writeText16 } from "./serde.ts";
 import { assert, type DispatchOrder } from "./types.ts";
 import { random_seed_size } from "./random.ts";
@@ -96,7 +97,7 @@ export function statementRefusal(sql: string, params: unknown[]): string | null 
 const sql_shown_max = 200;
 
 /// A statement on one line, cut to `sql_shown_max`.
-function sqlShown(sql: string): string {
+export function sqlShown(sql: string): string {
   const line = sql.replace(/\s+/g, " ").trim();
   return line.length <= sql_shown_max ? line : `${line.slice(0, sql_shown_max)}...`;
 }
@@ -650,12 +651,14 @@ export function prefetchedRead(
       `of its prefetch`);
   }
   const prefetched: Record<string, unknown> = {};
+  const names: string[] = [];
   for (let i = 0; i < count; i++) {
     const info = keys[i];
     let rows: Record<string, unknown>[];
     try {
       const dv = new DataView(args.buffer, args.byteOffset + pos, args.byteLength - pos);
-      const read = readRowSet(dv, 0);
+      const read = readRowSet(
+        dv, 0, `${info.mode === "query" ? "the row" : "a row"} of ${JSON.stringify(info.key)}`);
       rows = read.result.rows;
       pos += read.offset;
     } catch (e: any) {
@@ -664,6 +667,8 @@ export function prefetchedRead(
         `not be read: ${e?.message ?? e}`);
     }
     prefetched[info.key] = info.mode === "query" ? (rows.length > 0 ? rows[0] : null) : rows;
+    names.push(info.key);
   }
+  checkedMake(prefetched, checkedPrototype({ what: "ctx.prefetched", noun: "query" }, names));
   return prefetched;
 }

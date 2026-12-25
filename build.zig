@@ -1543,6 +1543,7 @@ fn build_adapter_tests(
         "packages/ts/test/worker_result_vectors_test.ts",
         "packages/ts/test/action_test.ts",
         "packages/ts/test/serde_params_test.ts",
+        "packages/ts/test/rows_test.ts",
         "packages/ts/test/round_trip_test.ts",
         "packages/ts/test/fuzz_test.ts",
         "packages/ts/test/replay_test.ts",

@@ -50,6 +50,7 @@
 import {
   ItemKind, items_max, json_depth_max, page_max, selector_max,
 } from "./protocol_generated.ts";
+import { checkedIs } from "./rows.ts";
 import { jsonLoss } from "./worker.ts";
 
 export type RenderItemKind = keyof typeof ItemKind;
@@ -309,7 +310,7 @@ function markupRefusal(markup: string): string | null {
 function plainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (prototype !== Object.prototype && prototype !== null && !checkedIs(value)) return false;
   return typeof (value as { toJSON?: unknown }).toJSON !== "function";
 }
 

@@ -109,6 +109,12 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
     },
     timeout_ms: 30_000, failed: "note_failed", operations: [],
   },
+  misspelt_column: {
+    fn: async (_ctx: any, db: any) => {
+      for (const row of await db.queryAll("SELECT n FROM t")) seen.column = row.nn;
+    },
+    timeout_ms: 30_000, failed: "note_failed", operations: [],
+  },
   misspelt_line: {
     fn: async (ctx: any, db: any) => {
       try {
@@ -399,6 +405,19 @@ function resultOf(buf: Buffer, slot: number, requestId: bigint): Buffer | null {
     JSON.stringify(seen.rows));
   check("a query the server could not run rejects", String(seen.refused).startsWith(
     "db.query failed (the server's log says why)"), String(seen.refused));
+}
+
+// --- A column the query did not return: the run fails, as it threw.
+{
+  const { buf, host } = regionWithHost();
+  dispatch(buf, 1, mine, 52n, "misspelt_column", "{}");
+  await pump(host, () => !host.running && resultOf(buf, 1, 52n) !== null,
+    { buf, slot: 1, queries: [] });
+  const result = resultOf(buf, 1, 52n);
+  const text = result === null ? "" : decoder.decode(result.subarray(1));
+  check("a column the query did not return fails the run, naming the query",
+    result !== null && result[0] === ResultFlag.failure &&
+      text === 'a row of `SELECT n FROM t` has no column "nn"; it has n', text);
 }
 
 // --- A run's queries are answered across the sequence number's wrap:

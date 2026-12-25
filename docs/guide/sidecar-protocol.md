@@ -335,6 +335,11 @@ language has for "not there" (`undefined`), and a float that is NaN,
 which SQLite would store as NULL, are refused where the handler gives
 them, the CALL answered as a failure that names the parameter.
 
+A column's name the row does not have is a mistake too, never "no
+value": where a language would read it as one (`undefined`), refuse it
+where the handler reads it, naming the columns there are. The same for a
+name the prefetch did not return.
+
 ## Function-Specific Payloads
 
 ### The operation's context: its time, who is asking, its seed, its order of dispatch

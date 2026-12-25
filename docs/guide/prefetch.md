@@ -125,6 +125,22 @@ same holds in a cron's prefetch, whose run fails and is tried again
 later, and on a live page, which keeps the page it showed and is tried
 again later.
 
+A row has the columns its SQL returned, and `ctx.prefetched` the names
+your prefetch returned. Reading any other name throws where you read it,
+in `handle` and in `render`, and the request fails:
+
+```
+[handle] .cancel_order: the row of "order" has no column "statsu"; it has id, status
+[handle] .cancel_order: ctx.prefetched has no query "ordr"; it has order
+```
+
+A column that is there and empty is `null`, never missing, so
+`if (order.paid_at)` is fine. In a function that is given rows of
+several queries, ask with `in`: `"paid_at" in row ? row.paid_at : null`
+(`row.paid_at ?? null` reads it, and throws). In all else a row is an
+ordinary object: log it, spread it, `JSON.stringify` it. A copy
+(`{ ...row }`) no longer refuses.
+
 ## Rules
 
 - **Not `async`, no `await`.** There is nothing to wait for: the

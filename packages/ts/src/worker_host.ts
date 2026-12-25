@@ -42,7 +42,7 @@ import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
 } from "./protocol_generated.ts";
 import { readRowSet, writeParams } from "./serde.ts";
-import { statementRefusal, thrownAt } from "./answer.ts";
+import { sqlShown, statementRefusal, thrownAt } from "./answer.ts";
 import { crcFrame, sequenceNext } from "./shm_layout.ts";
 import { shmAddon, idle_after_ms } from "./shm_client.ts";
 import {
@@ -457,7 +457,7 @@ export class WorkerHost {
     let rows: any[];
     try {
       const dv = new DataView(rowSet.buffer, rowSet.byteOffset, rowSet.byteLength);
-      rows = readRowSet(dv, 0).result?.rows || [];
+      rows = readRowSet(dv, 0, `a row of \`${sqlShown(sql)}\``).result?.rows || [];
     } catch (e: any) {
       throw new Error(`db.${mode}: the server's answer could not be read: ${e?.message}`);
     }

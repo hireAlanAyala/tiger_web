@@ -136,6 +136,19 @@ const handlers: Record<string, any> = {
   value_undefined: {
     handle: (ctx: any, db: any) => { db.execute(insert, id, ctx.data.nmae); return "ok"; },
   },
+  // Names a row and `ctx.prefetched` do not have.
+  row_misspelt: {
+    handle: (ctx: any) => ctx.prefetched.order.nn ? "ok" : "ok",
+  },
+  row_misspelt_render: {
+    handle: () => "ok",
+    render: (ctx: any, p: any) => {
+      for (const line of ctx.prefetched.lines) p.html(`<li>${line.nn}</li>`);
+    },
+  },
+  prefetched_misspelt: {
+    handle: (ctx: any) => { if (!ctx.prefetched.ordr) return "ok"; return "ok"; },
+  },
   value_nan: {
     handle: (_ctx: any, db: any) => { db.execute(insert, id, Number("x")); return "ok"; },
   },
@@ -413,6 +426,9 @@ const registry: SidecarRegistry = {
   ],
   prefetchKeyMap: table({
     rows: [{ key: "a", mode: "query" }, { key: "b", mode: "queryAll" }],
+    row_misspelt: [{ key: "order", mode: "query" }],
+    row_misspelt_render: [{ key: "lines", mode: "queryAll" }],
+    prefetched_misspelt: [{ key: "order", mode: "query" }],
     prefetch_sql_over: [{ key: "a", mode: "query" }],
     prefetch_params_over: [{ key: "a", mode: "query" }],
     prefetch_undefined: [{ key: "a", mode: "query" }],
@@ -775,6 +791,21 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("row sets missing fail the request",
     missing.includes(".rows: the server sent 1 row sets for the 2 queries of its prefetch"), missing);
   check("and the handler does not run", handleRan === false);
+}
+
+// --- A name a row or `ctx.prefetched` does not have (rows_test.ts):
+// from the handle and from the render, at the developer's line.
+{
+  for (const [operation, phase, words] of [
+    ["row_misspelt", "handle", 'the row of "order" has no column "nn"; it has n'],
+    ["row_misspelt_render", "render", 'a row of "lines" has no column "nn"; it has n'],
+    ["prefetched_misspelt", "handle", 'ctx.prefetched has no query "ordr"; it has order'],
+  ]) {
+    const said = failure(await call("handle_render",
+      handleRenderArgs(operation, 1, [rowSetInteger("n", 7)])));
+    check(`${operation} fails the action, naming what is there`,
+      said.startsWith(`[${phase}] .${operation}: ${words}`) && said.includes(thisFile), said);
+  }
 }
 
 // --- The route body: at most the project's limit (`bodyMax`, the

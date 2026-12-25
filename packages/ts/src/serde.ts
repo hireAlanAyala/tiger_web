@@ -8,6 +8,7 @@
 
 export { frame_max, columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
 import { columns_max, column_name_max, cell_value_max, TypeTag } from "./protocol_generated.ts";
+import { checkedMake, checkedPrototype } from "./rows.ts";
 
 // --- Row set reader (framework → sidecar) ---
 
@@ -25,6 +26,8 @@ export interface RowSet {
 /**
  * Read a self-describing row set from a binary buffer.
  * Returns the parsed row set and the byte offset after the last row.
+ * Reading a column a row does not have throws (rows.ts), and names the
+ * row as `what` does: `the row of "order"`.
  *
  * Wire format:
  *   [u16 BE col_count]
@@ -32,7 +35,9 @@ export interface RowSet {
  *   [u32 BE row_count]
  *   [rows: row_count x { values: col_count x { u8 type_tag, value_bytes } }]
  */
-export function readRowSet(buf: DataView, offset: number): { result: RowSet; offset: number } {
+export function readRowSet(
+  buf: DataView, offset: number, what = "the row",
+): { result: RowSet; offset: number } {
   let pos = offset;
 
   // Column count — defense-in-depth: framework is trusted but validate anyway.
@@ -64,14 +69,22 @@ export function readRowSet(buf: DataView, offset: number): { result: RowSet; off
   }
 
   // Rows.
+  const prototype = checkedPrototype({ what, noun: "column" }, columns.map((col) => col.name));
   const rows: Record<string, unknown>[] = [];
   for (let r = 0; r < rowCount; r++) {
     const row: Record<string, unknown> = {};
     for (const col of columns) {
       let value: unknown;
       [value, pos] = readTypedValue(buf, pos);
-      row[col.name] = value;
+      // Set by name, this one would be the row's prototype.
+      if (col.name === "__proto__") {
+        Object.defineProperty(row, col.name, {
+          value, enumerable: true, configurable: true, writable: true,
+        });
+      }
+      else row[col.name] = value;
     }
+    checkedMake(row, prototype);
     rows.push(row);
   }
 
