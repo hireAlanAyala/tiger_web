@@ -284,9 +284,19 @@ test "accept/connect/send/receive" {
     }.run_test();
 }
 
+/// Ours, not TigerBeetle's: the longest a test here may be held before
+/// its lateness is a failure. A bound on a hang, never a check of how
+/// soon. The coverage run (`devhub`) traces these tests under kcov, which
+/// serves no stop while it writes its report: "timeout" was held 10.6 s
+/// there (main's CI, 2026-12-25), and pauses of up to 43 s were measured.
+/// The same bound, for the same reason, as the supervisor's OS tests
+/// (`os_test_wait_ms`, supervisor.zig).
+const held_max_ms = 60_000;
+
 test "timeout" {
     const ms = 20;
-    const margin = 100;
+    // TigerBeetle's margin is 100 ms, either side. Ours differs: a timer
+    // may not fire early at all, and late is bounded by `held_max_ms`.
     const count = 10;
 
     try struct {
@@ -322,11 +332,9 @@ test "timeout" {
             try self.io.run();
             try testing.expectEqual(@as(u32, count), self.count);
 
-            try testing.expectApproxEqAbs(
-                @as(f64, ms),
-                @as(f64, @floatFromInt((self.stop_time - start_time) / std.time.ns_per_ms)),
-                margin,
-            );
+            const elapsed_ns = self.stop_time - start_time;
+            try testing.expect(elapsed_ns >= ms * std.time.ns_per_ms);
+            try testing.expect(elapsed_ns < held_max_ms * std.time.ns_per_ms);
         }
 
         fn timeout_callback(
@@ -1024,7 +1032,6 @@ fn expect_no_io_outstanding(io: *const IO) !void {
 
 test "run_once_for_ns: nothing completes, so it returns at the timeout" {
     const ms = 20;
-    const margin = 100;
 
     var time_os: TimeOS = .{};
     const timer = time_os.time();
@@ -1035,7 +1042,7 @@ test "run_once_for_ns: nothing completes, so it returns at the timeout" {
     try io.run_once_for_ns(ms * std.time.ns_per_ms);
     const elapsed_ms = timer.monotonic().duration_since(start).to_ms();
     try testing.expect(elapsed_ms >= ms);
-    try testing.expect(elapsed_ms < ms + margin);
+    try testing.expect(elapsed_ms < held_max_ms);
 
     try expect_no_io_outstanding(&io);
     try io.run();
@@ -1043,8 +1050,8 @@ test "run_once_for_ns: nothing completes, so it returns at the timeout" {
 
 test "run_once_for_ns: returns at the first completion, not at the timeout" {
     const ms = 5;
-    const wait_ms = 10_000;
-    const margin = 1_000;
+    // Past `held_max_ms`: returning at the timeout is always a failure.
+    const wait_ms = 2 * held_max_ms;
 
     try struct {
         const Context = @This();
@@ -1067,7 +1074,7 @@ test "run_once_for_ns: returns at the first completion, not at the timeout" {
             while (!self.fired) try io.run_once_for_ns(wait_ms * std.time.ns_per_ms);
             const elapsed_ms = timer.monotonic().duration_since(start).to_ms();
             try testing.expect(elapsed_ms >= ms);
-            try testing.expect(elapsed_ms < margin);
+            try testing.expect(elapsed_ms < held_max_ms);
 
             try expect_no_io_outstanding(&io);
             try io.run();
@@ -1090,8 +1097,8 @@ test "run_once_for_ns: a completion that was ready before the wait" {
     // the timeout, so the kernel does not end the timeout for it. The call must
     // still return at once, and must leave no timeout behind.
     const ms = 20;
-    const wait_ms = 10_000;
-    const margin = 1_000;
+    // Past `held_max_ms`: returning at the timeout is always a failure.
+    const wait_ms = 2 * held_max_ms;
 
     try struct {
         const Context = @This();
@@ -1119,7 +1126,7 @@ test "run_once_for_ns: a completion that was ready before the wait" {
 
             const start = timer.monotonic();
             while (self.received == 0) try io.run_once_for_ns(wait_ms * std.time.ns_per_ms);
-            try testing.expect(timer.monotonic().duration_since(start).to_ms() < margin);
+            try testing.expect(timer.monotonic().duration_since(start).to_ms() < held_max_ms);
             try testing.expectEqual(@as(usize, 4), self.received);
             try expect_no_io_outstanding(&io);
 
