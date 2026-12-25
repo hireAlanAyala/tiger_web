@@ -141,6 +141,21 @@ const Env = struct {
         return error.TestUnexpectedResult;
     }
 
+    /// `tool`, by a process that was killed after it: what it committed
+    /// is in SQLite's -wal.
+    fn tool_killed(env: *Env, sql: [:0]const u8) !void {
+        const db = try env.tool_open();
+        defer _ = c.sqlite3_close(db);
+
+        try testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_config(
+            db,
+            c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            @as(c_int, 1),
+            @as(?*c_int, null),
+        ));
+        try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, sql, null, null, null));
+    }
+
     fn tool_open(env: *Env) !*c.sqlite3 {
         var db: ?*c.sqlite3 = null;
         try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(env.path, &db));
@@ -342,6 +357,43 @@ test "migrations: refused, schema.sql that fails on a new database, which stays 
     ));
     try env.expect("0", "SELECT count(*) FROM sqlite_master;");
     try env.serves(&try env.schema(items_1, &one));
+}
+
+test "migrations: refused, a migration whose failed statement ended the transaction itself" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    try env.serves(&try env.schema(items_1, &one));
+    try env.tool("INSERT INTO items VALUES (1, 'a');");
+    const files = two ++ [_]File{.{
+        "0003_again.sql",
+        "UPDATE items SET name = 'b';\nINSERT OR ROLLBACK INTO items (id, name) VALUES (1, 'c');\n",
+    }};
+    const schema = try env.schema(items_after_2, &files);
+    const refusal = (try env.start(&schema)).?;
+    try testing.expect(std.mem.startsWith(u8, refusal, "error: migration 3 failed on app.db\n" ++
+        "  --> migrations/0003_again.sql:2: UNIQUE constraint failed: items.id\n"));
+    try env.expect("a", "SELECT name FROM items;");
+    try env.expect("1|2", "SELECT number FROM tiger_web_migrations;");
+}
+
+test "migrations: refused, with what a killed process left in -wal still there" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    try env.serves(&try env.schema(items_after_2, &two));
+    try env.tool_killed("INSERT INTO items (name) VALUES ('a');");
+    const before = try env.bytes();
+    try testing.expect(before[1].len > 0);
+
+    const older = try env.schema(items_1, &one);
+    const refusal = (try env.start(&older)).?;
+    try env.refuses_unchanged(&older, refusal);
+    const after = try env.bytes();
+    for (before, after) |a, b| try testing.expect(std.mem.eql(u8, a, b));
+    try env.expect("a", "SELECT name FROM items;");
 }
 
 test "migrations: refused, a full disk, which says how much room a rebuild needs" {

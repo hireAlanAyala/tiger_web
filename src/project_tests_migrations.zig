@@ -28,6 +28,7 @@ const schema_2 = "CREATE TABLE items (\n  id TEXT PRIMARY KEY,\n  name TEXT NOT 
 const migration_2 = "migrations/0002_add_items_weight.sql";
 const add_weight = "ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL DEFAULT 0;\n";
 
+const exited_1: std.process.Child.Term = .{ .Exited = 1 };
 const item_id = "aabbccdd11223344aabbccdd11223344";
 
 test "scaffolded project: under dev, a column is added as the guide says, and a refusal waits" {
@@ -173,7 +174,7 @@ test "scaffolded project: one server per database, and one killed leaves it free
 
     try server.wait_until_serving();
     const second = try built.start_ends();
-    try std.testing.expectEqual(@as(u8, 1), second.term.Exited);
+    try std.testing.expectEqual(exited_1, second.term);
     try std.testing.expect(std.mem.endsWith(
         u8,
         second.stderr,
@@ -186,7 +187,7 @@ test "scaffolded project: one server per database, and one killed leaves it free
         defer shell.popd();
 
         const reset = try shell.exec_raw("{cli} schema --db=built.db reset", .{ .cli = cli_exe });
-        try std.testing.expectEqual(@as(u8, 1), reset.term.Exited);
+        try std.testing.expectEqual(exited_1, reset.term);
         const in_use = "error: built.db is in use by another server";
         try std.testing.expect(std.mem.indexOf(u8, reset.stdout, in_use) != null);
     }
@@ -335,7 +336,7 @@ test "scaffolded project: a worker pending across a migration ends on the new ta
     const log_kept = try built.dir.readFileAlloc(shell.arena.allocator(), "built.db.wal", 1 << 24);
     try built.write("built.db.wal", "not a log, and longer than a header is: " ** 4);
     const refused = try built.start_ends();
-    try std.testing.expectEqual(@as(u8, 1), refused.term.Exited);
+    try std.testing.expectEqual(exited_1, refused.term);
     try std.testing.expect(std.mem.indexOf(u8, refused.stderr, "built.db.wal") != null);
     try std.testing.expect(std.mem.indexOf(u8, refused.stderr, "applying migration") == null);
     try built.write("built.db.wal", log_kept);
