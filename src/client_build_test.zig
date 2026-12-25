@@ -43,9 +43,12 @@ fn renders_of(
     buffer: *[1]client_build.Render,
 ) []const client_build.Render {
     const start = std.mem.indexOf(u8, source, "// [render]") orelse return buffer[0..0];
+    // The body as the scan spans it: past the function's `{`
+    // (`annotation_binding.Function`).
+    const open = std.mem.indexOfScalarPos(u8, source, start, '{').?;
     buffer[0] = .{
         .file = file,
-        .body = .{ .start = @intCast(start), .end = @intCast(source.len) },
+        .body = .{ .start = @intCast(open + 1), .end = @intCast(source.len) },
         .read = true,
     };
     return buffer[0..1];
@@ -177,4 +180,56 @@ test "client_build: the engine's address is the digest of what it serves, in eve
     // Another table, another address; the same table, the same one.
     try testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
     try testing.expectEqualStrings(&digests[0], &digests[2]);
+}
+
+test "client_build: a render that returns a value, each return of its own body" {
+    const source =
+        \\export function a(ctx, page) {
+        \\  if (ctx.status === "x") return;
+        \\  const rows = ctx.prefetched.rows.map(function (r) { return `<li>${r}</li>`; });
+        \\  const more = ctx.prefetched.rows.map((r) => `<li>${r}</li>`);
+        \\  if (rows.length === 0) return page.html("<p>none</p>");
+        \\  if (more.length === 1) return void page.html("<p>one</p>");
+        \\  page.html(`<ul>${rows.join("")}</ul>`);
+        \\  return undefined;
+        \\}
+        \\export function b(ctx, page) {
+        \\  if (ctx.status === "x") return "<p>x</p>";
+        \\  return [page];
+        \\}
+        \\export const c = (ctx, page) => `<p>c</p>`;
+        \\export function helper() { return "<p>a helper's is its own</p>"; }
+        \\
+    ;
+    const files = [_]File{.{ .path = "src/notes.ts", .content = source }};
+    const body = struct {
+        fn of(text: []const u8, function: []const u8, open: u8) diagnostic.Span {
+            const at = std.mem.indexOf(u8, text, function).?;
+            const start = std.mem.indexOfScalarPos(u8, text, at, open).? +
+                @intFromBool(open == '{');
+            return .{ .start = @intCast(start), .end = @intCast(text.len) };
+        }
+    };
+    const renders = [_]client_build.Render{
+        .{ .file = 0, .body = body.of(source, "function a(", '{'), .read = false },
+        .{ .file = 0, .body = body.of(source, "function b(", '{'), .read = false },
+        .{ .file = 0, .body = body.of(source, "c = (ctx, page) => ", '`'), .read = false },
+    };
+    const result = try client_build.test_build_renders(&files, &operations, &renders);
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    const expected = [_][]const u8{ "return \"<p>x</p>\";", "return [page];", "`<p>c</p>`" };
+    var found: u32 = 0;
+    for (result.list.errors_slice()) |refusal| {
+        try testing.expectEqual(Kind.client_render_returns_value, refusal.kind);
+        try testing.expectEqualStrings(
+            expected[found],
+            source[refusal.span.start..refusal.span.end],
+        );
+        found += 1;
+    }
+    try testing.expectEqual(@as(u32, expected.len), found);
 }

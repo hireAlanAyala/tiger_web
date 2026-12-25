@@ -6,8 +6,13 @@
 import crypto from 'node:crypto'
 // The server's limits, from its vectors (packages/vectors/primitives.json,
 // through the SDK's generated constants): never written again here.
-import { items_max as itemsMax, json_depth_max as jsonDepthMax } from '../../../ts/src/protocol_generated.ts'
-const kindByte = { html: 1, js: 2, signals: 3 }
+import {
+  items_max as itemsMax, json_depth_max as jsonDepthMax, selector_max as selectorMax, ItemKind as kindByte,
+} from '../../../ts/src/protocol_generated.ts'
+// The kinds that place markup beside the element a selector names, their
+// text the selector, a line feed and the markup (protocol 23).
+export const placements = ['append', 'prepend', 'before', 'after']
+export const targets = (kind) => placements.includes(kind) || kind === 'remove'
 
 export class AnswerRefusal extends Error {}
 
@@ -60,13 +65,21 @@ export const documentIs = (markup) => /^[ \t\n\r]*<(?:!doctype|html)/i.test(mark
 
 // The server's checks, refusing the answer whole. It reads no markup: a
 // list with a whole document beside other markup is the SDK's to refuse
-// (renderItems in packages/ts/src/items.ts), not the server's.
+// (`page.html` in packages/ts/src/items.ts), not the server's.
 export function itemsCheck(items) {
   if (items.length > itemsMax) throw new AnswerRefusal(`${items.length} items, more than ${itemsMax}`)
   for (const [i, item] of items.entries()) {
     if (!Object.hasOwn(kindByte, item.kind)) throw new AnswerRefusal(`item ${i}: no kind ${item.kind}`)
     if (typeof item.text !== 'string' || !item.text.isWellFormed()) throw new AnswerRefusal(`item ${i}: not UTF-8`)
-    if (item.kind === 'html') {
+    if (targets(item.kind)) {
+      // Its selector up to the first control byte: a placement's line
+      // feed, a removal's end (`selector_length` in sidecar_answer.zig).
+      const end = /[\x00-\x1f\x7f]/.exec(item.text)?.index ?? item.text.length
+      const ended = placements.includes(item.kind) ? item.text[end] === '\n' : end === item.text.length
+      const bytes = Buffer.byteLength(item.text.slice(0, end), 'utf8')
+      if (!ended || bytes === 0 || bytes > selectorMax) throw new AnswerRefusal(`item ${i} (${item.kind}): its selector`)
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(item.text.slice(end + 1))) throw new AnswerRefusal(`item ${i}: a control byte in markup`)
+    } else if (item.kind === 'html') {
       if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(item.text)) throw new AnswerRefusal(`item ${i}: a control byte in markup`)
     } else if (item.kind === 'js') {
       const v = jsonCheck(item.text, `item ${i} (js)`)
@@ -84,11 +97,19 @@ export function itemsCheck(items) {
 // sent as LF; an empty line of markup is the kind or `+` alone.
 export function eventOf(stamp, items) {
   let event = 'event: kissly\ndata: at ' + stamp + '\n'
+  const continued = (line) => 'data: +' + (line === '' ? '' : ' ' + line) + '\n'
   for (const item of items) {
+    if (placements.includes(item.kind)) {
+      // Its kind and selector one line, then each line of its markup.
+      const at = item.text.indexOf('\n')
+      event += `data: ${item.kind} ${item.text.slice(0, at)}\n`
+      for (const line of item.text.slice(at + 1).replace(/\r\n?/g, '\n').split('\n')) event += continued(line)
+      continue
+    }
     if (item.kind !== 'html') { event += `data: ${item.kind} ${item.text}\n`; continue }
     const lines = item.text.replace(/\r\n?/g, '\n').split('\n')
     event += 'data: html' + (lines[0] === '' ? '' : ' ' + lines[0]) + '\n'
-    for (let k = 1; k < lines.length; k++) event += 'data: +' + (lines[k] === '' ? '' : ' ' + lines[k]) + '\n'
+    for (let k = 1; k < lines.length; k++) event += continued(lines[k])
   }
   return event + '\n'
 }
@@ -96,6 +117,9 @@ export function eventOf(stamp, items) {
 // A document's answer script, appended after it: the stamp, then the js and
 // signals items in the list's order, one a line.
 export function answerScriptOf(stamp, live, items) {
+  // A navigation's answer that places or removes is refused before this
+  // (`items_unplaceable`): a document is the page whole.
+  if (items.some((item) => targets(item.kind))) throw new AnswerRefusal('a document places or removes nothing')
   const lines = items.filter((item) => item.kind !== 'html').map((item) => `${item.kind} ${item.text}\n`).join('')
   return `<script type="kissly-answer">\nat ${stamp}${live ? ' live' : ''}\n${lines}</script>`
 }

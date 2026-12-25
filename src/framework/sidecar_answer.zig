@@ -148,9 +148,14 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// The items of the render's list (protocol 19), at most
             /// `protocol.items_max`; 0 for a render that was not run.
             handle_item_count: u8 = 0,
-            /// How many of them are js or signals items, which only the
-            /// browser engine's answers carry (`items_undeliverable`).
+            /// How many of them are not html items (js, signals, a
+            /// placement or a removal), which only the browser engine's
+            /// answers carry (`items_undeliverable`).
             handle_item_scripts: u8 = 0,
+            /// How many of them are placements or removals (protocol 23),
+            /// which only a call's answer and a stream's event carry
+            /// (`items_unplaceable`).
+            handle_item_placed: u8 = 0,
             /// The answer is the browser engine's (`server_answers.zig`):
             /// its list is kept whole, each item apart, never joined, and
             /// a js or signals item is delivered. Set by the server before
@@ -158,6 +163,11 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// document that does not use the engine, whose html items are
             /// joined into one page.
             items_kept: bool = false,
+            /// The answer is one event of the engine's, a call's or a
+            /// stream's, which applies a placement or a removal; not a
+            /// navigation's document, which is the page whole. Set with
+            /// `items_kept`, and only beside it.
+            items_placeable: bool = false,
             /// Where the list lies in `handle_buf`, from its count to its
             /// last byte, when it is kept (`items`).
             items_offset: u32 = 0,
@@ -172,6 +182,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             /// refused, its cause `items_undeliverable`
             /// (`Failures.refused_cause`).
             handle_items_undeliverable: bool = false,
+            /// The list holds a placement or a removal, and the answer is
+            /// a navigation's document of the engine: the answer was
+            /// refused, its cause `items_unplaceable`.
+            handle_items_unplaceable: bool = false,
             body_len: u16 = 0,
 
             /// Slice-via-offset fields. Compute slice on demand against
@@ -501,8 +515,33 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 }
             }
             if (refusal_unkept(slot, reference)) |refusal| return refusal;
-            if (slot.items_kept) return null;
+            if (slot.items_kept) return items_unplaceable(slot, reference);
             return items_undeliverable(slot, reference);
+        }
+
+        /// A placement or a removal changes one element of the page the
+        /// browser shows; a navigation's document is the page whole, and
+        /// the engine applies none of its markup piece by piece. An
+        /// answer to one whose list holds one fails, nothing of it
+        /// applied, its cause `items_unplaceable`: refused before the
+        /// commit, as `items_undeliverable` is. Not a violation: the SDK
+        /// encodes what the render wrote, not knowing which a request is.
+        fn items_unplaceable(slot: *Slot, reference: u128) ?Refusal {
+            assert(slot.items_kept);
+            assert(!slot.handle_items_unplaceable);
+            assert(!slot.handle_refused_unkept);
+            assert(slot.handle_item_placed <= slot.handle_item_scripts);
+            if (slot.items_placeable) return null;
+            if (slot.handle_item_placed == 0) return null;
+            log.mark.warn("ref={x:0>32}: sidecar: .{s} answered {d} placements or removals " ++
+                "to a navigation: its document is the page whole, and only a call's answer or " ++
+                "a stream's event places or removes. Failed, nothing applied.", .{
+                reference,
+                @tagName(slot.operation),
+                slot.handle_item_placed,
+            });
+            slot.handle_items_unplaceable = true;
+            return .failed;
         }
 
         /// Only the browser engine's answers carry a js or signals item
@@ -562,7 +601,9 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             var pos: u32 = start + 1;
             var scripts: u8 = 0;
-            // The page: the html items together, held to the SDK's
+            var placed: u8 = 0;
+            // The page: the markup of the html items and the placements
+            // together, held to the SDK's
             // `page_max` here, as the SDK holds it at the render
             // (`answer.ts`, `itemsEncode`), whatever form the request is
             // answered in. Within it, what the form does not fit is the
@@ -593,7 +634,13 @@ pub fn SidecarAnswerType(comptime App: type) type {
                     return false;
                 }
                 if (kind != .html) scripts += 1;
+                if (kind.targets()) placed += 1;
                 if (kind == .html) page_len += len;
+                if (kind.places()) {
+                    // Past its selector and line feed (`item_check`).
+                    const selector_len = std.mem.indexOfScalar(u8, answer[pos..][0..len], '\n').?;
+                    page_len += len - selector_len - 1;
+                }
                 if (page_len > page_max) {
                     log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: the page of " ++
                         ".{s} is {d} bytes, the limit is {d} (the SDK's page_max)", .{
@@ -611,8 +658,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return false;
             }
             assert(scripts <= count);
+            assert(placed <= scripts);
             slot.handle_item_count = count;
             slot.handle_item_scripts = scripts;
+            slot.handle_item_placed = placed;
             slot.handle_items_checksum = checksum(answer[start..]);
             slot.html_offset = start;
             slot.html_len = 0;
@@ -621,7 +670,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 slot.items_len = @intCast(answer.len - start);
                 return true;
             }
-            // A list with a js or signals item is refused
+            // A list with an item that is not html is refused
             // (`items_undeliverable`): it has no page to join.
             if (scripts == 0) items_join(slot, answer, start);
             return true;
@@ -654,7 +703,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
         /// One item of a render's list: valid UTF-8; markup with no
         /// control byte but TAB, LF and CR; a js or signals item with
         /// no control byte at all and no `<`, valid JSON of its shape
-        /// (`json_validate.zig`). False, with a warning, when not.
+        /// (`json_validate.zig`); a placement's or a removal's selector
+        /// 1 to `selector_max` bytes with no control byte, a
+        /// placement's ended by a line feed and followed by its markup
+        /// (`selector_length`). False, with a warning, when not.
         fn item_check(
             kind: @import("protocol.zig").ItemKind,
             bytes: []const u8,
@@ -670,11 +722,21 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 });
                 return false;
             }
-            for (bytes, 0..) |byte, at| {
+            // Where the markup of a placement begins, past its selector
+            // and line feed; a removal is its selector alone.
+            const start: usize = if (kind.targets()) start: {
+                const selector_len =
+                    selector_length(kind, bytes, reference, operation, index) orelse return false;
+                break :start if (kind.places()) selector_len + 1 else bytes.len;
+            } else 0;
+            assert(start <= bytes.len);
+            for (bytes[start..], start..) |byte, at| {
                 const control = byte < 0x20 or byte == 0x7f;
                 const allowed = switch (kind) {
-                    .html => !control or byte == '\t' or byte == '\n' or byte == '\r',
+                    .html, .append, .prepend, .before, .after => !control or
+                        byte == '\t' or byte == '\n' or byte == '\r',
                     .js, .signals => !control and byte != '<',
+                    .remove => unreachable,
                 };
                 if (allowed) continue;
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} " ++
@@ -684,7 +746,7 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 return false;
             }
             const shape: json_validate.Shape = switch (kind) {
-                .html => return true,
+                .html, .append, .prepend, .before, .after, .remove => return true,
                 .js => .js,
                 .signals => .signals,
             };
@@ -699,6 +761,49 @@ pub fn SidecarAnswerType(comptime App: type) type {
                 refusal.offset,
             });
             return false;
+        }
+
+        /// The bytes of the selector of a placement or a removal: up to
+        /// the first control byte, which is a placement's line feed and
+        /// a removal's none; 1 to `selector_max` of them. Null, with a
+        /// warning, when not. What the selector says is the browser's to
+        /// read (`packages/client/src/engine.js`); the build checks a
+        /// literal one (`client_selector.zig`).
+        fn selector_length(
+            kind: @import("protocol.zig").ItemKind,
+            bytes: []const u8,
+            reference: u128,
+            operation: []const u8,
+            index: usize,
+        ) ?usize {
+            const proto = @import("protocol.zig");
+            assert(kind.targets());
+            var len: usize = 0;
+            while (len < bytes.len and bytes[len] >= 0x20 and bytes[len] != 0x7f) len += 1;
+            const ended = if (kind.places())
+                len < bytes.len and bytes[len] == '\n'
+            else
+                len == bytes.len;
+            const unended = if (kind.places())
+                "its selector is not ended by a line feed"
+            else
+                "its selector holds a control byte";
+            const why: ?[]const u8 = if (!ended)
+                unended
+            else if (len == 0)
+                "its selector is empty"
+            else if (len > proto.selector_max)
+                "its selector is over selector_max"
+            else
+                null;
+            if (why) |words| {
+                log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: item {d} ({s}) " ++
+                    "from .{s}: {s}", .{ reference, index + 1, @tagName(kind), operation, words });
+                return null;
+            }
+            assert(len >= 1);
+            assert(len <= proto.selector_max);
+            return len;
         }
 
         /// A status that is not `ok` is a refusal, and a refusal changes

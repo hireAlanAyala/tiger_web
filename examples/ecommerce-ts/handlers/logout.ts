@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 
 // [route] .logout
 // match POST /logout
@@ -18,6 +18,6 @@ export function handle(_ctx: HandleContext): { status: string; session: "signOut
 }
 
 // [render] .logout
-export function render(_ctx: RenderContext): string {
-  return "<div>Logged out</div>";
+export function render(_ctx: RenderContext, page: Page): void {
+  page.html("<div>Logged out</div>");
 }

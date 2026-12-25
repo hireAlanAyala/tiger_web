@@ -48,7 +48,7 @@ All of 2026-12-22 unless dated.
   and a server method for sending the js separately". And "the server
   can also use any js to the client to be ran immediately".
 - The server changes a signal only by `signals({...})` ("Yes this
-  seems fine"), below.
+  seems fine"), below; since 2026-12-24 written `page.set({...})`.
 - The engine does no navigation. Whether a read changes the address
   bar and what the back button does: "Maybe this is business logic?"
   Whether the query string is part of a page's identity: "same".
@@ -71,6 +71,19 @@ All of 2026-12-22 unless dated.
 - Ruled with the teapot check: the promise means what the teapot's 200
   means (below), and text typed while a save is in flight is the
   developer's.
+- A render writes its answer on `page` (2026-12-24, recorded in
+  `docs/internal/decision-render-writes-to-page.md`): "We want a lot
+  of flexibility but we don't want to sacrifice order." One render
+  may send any number of pieces; "the order you write them in is the
+  order they stay in." Of the returned list: "The array with called
+  functions inside is just not a pattern seen often, it's confusing."
+  "I think page has the best benefit if the methods push to a list
+  that is kept in order. And gets rid of the array weirdness." "We
+  don't care for many ways to do something as long as there is a
+  clear primitive that is powerful." Placement: "We can probably
+  assume if users want control over placement relative to html the
+  html will be marked somehow before hand with ids classes and such";
+  the target is written in query selector syntax.
 
 ## What a developer writes in the browser
 
@@ -109,10 +122,10 @@ export function render(ctx: RenderContext): string {
 
 ```ts
 // [render] .save_note
-export function render(ctx: RenderContext) {
+export function render(ctx: RenderContext, page: Page) {
   switch (ctx.status) {
-    case "ok": return [signals({ message: "Saved" })];
-    case "too_long": return [signals({ message: "Too long" })];
+    case "ok": page.set({ message: "Saved" }); return;
+    case "too_long": page.set({ message: "Too long" }); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }
@@ -178,44 +191,54 @@ export function render(ctx: RenderContext) {
 - **Everything else is the developer's JavaScript**, as written. Not
   ours: drag and drop, touch, charts, widgets.
 
-## What a render returns
+## What a render writes
 
-A string, or a list of:
+A render is given `page`, its second parameter, and returns nothing.
+Each call on `page` pushes one piece onto one ordered list, and the
+browser applies the list in the order written
+(`docs/internal/decision-render-writes-to-page.md`):
 
-- `html(markup)`: markup put in place by its elements' ids, through
-  the copied swap;
-- `js(code, values)`: JavaScript the browser runs when the answer is
-  applied;
-- `signals({ name: value, ... })`: new values for signals.
+- `page.html(markup)`: markup put in place by its elements' ids,
+  through the copied swap; a whole document is `page.html(document)`;
+- `page.html(markup, { append | prepend | before | after: selector })`:
+  new markup placed beside the one element the selector names, and
+  `page.remove(selector)`: that element removed (the owner's ruling on
+  placement, above; the option's form and the names are chosen, the
+  owner's to change);
+- `page.run(code, values)`: JavaScript the browser runs when its turn
+  in the answer comes;
+- `page.set({ name: value, ... })`: new values for signals.
 
-A render does nothing by side effect: what reaches the browser is what
-it returns. The names are placeholders. Because each method's argument
-is the text to read, the build need not take every string of a handler
-file for a page.
+The list is made fresh for each CALL and sealed when the render
+returns: a later call throws. A render that writes nothing, or returns
+a value, fails its request. The names `html`, `run` and `set` are
+chosen, the owner's to change. Because each method's argument is the
+text to read, the build need not take every string of a handler file
+for a page. (Before 2026-12-24 a render returned a string or a list of
+`html(...)`, `js(...)` and `signals(...)`.)
 
 A write that adds a message to a list and scrolls to it:
 
 ```ts
 // [render] .post_message
-export function render(ctx: RenderContext) {
+export function render(ctx: RenderContext, page: Page) {
   switch (ctx.status) {
     case "ok": {
       const rows = ctx.prefetched.messages
         .map((m) => `<li id="message-${esc(m.id)}">${esc(m.body)}</li>`)
         .join("");
-      return [
-        html(`<ul id="messages">${rows}</ul>`),
-        js("document.getElementById(id).scrollIntoView()",
-          { id: `message-${ctx.id}` }),
-        signals({ draft: "" }),
-      ];
+      page.html(`<ul id="messages">${rows}</ul>`);
+      page.run("document.getElementById(id).scrollIntoView()",
+        { id: `message-${ctx.id}` });
+      page.set({ draft: "" });
+      return;
     }
   }
   throw new Error("unreachable: " + ctx.status);
 }
 ```
 
-The code of `js` is text fixed in the source, read and compiled by
+The code of `page.run` is text fixed in the source, read and compiled by
 the build as a handler's is: under the policy the browser runs nothing
 else. So a server value never goes into the code; it goes beside it,
 in `values`, whose keys are bare names in the code.
@@ -225,12 +248,12 @@ in `values`, whose keys are bare names in the code.
 - `sig x = ...` sets the value once: when the signal first appears,
   again after it went and came back, or in a new document.
 - After that, a page that arrives never changes it. The server changes
-  it only by `signals({ x: ... })` in a render's list.
+  it only by `page.set({ x: ... })` in a render.
 - The browser assigns it whenever it likes, with no trip to the
   server: that is what it is for.
 - A read's render may not send a signal that the browser's code
   assigns (refused by the build): a live page's re-render would undo
-  what the person did. A write's render may (`signals({ body: "" })`
+  what the person did. A write's render may (`page.set({ body: "" })`
   from the status that saved).
 
 What this gives up: a value that both the person and the server move
@@ -282,9 +305,16 @@ from its `sig`.
 
 ## The first load
 
-- The page carries everything at once: the render's list is folded
-  into the one document, its signals as first values and its `js` as
-  inert data the engine runs once loaded. Advisers agree; not ruled.
+- The page carries everything at once, and its markup is rendered on
+  the server: the document is the render's `page.html(document)`, the
+  page the browser loads and shows. Its `page.set` and `page.run`
+  pieces are inert data in the document's answer script, which the
+  engine applies once it has read the page, in their written order,
+  after all the markup (all of a document's markup is in place before
+  any code of the page runs). Settled 2026-12-24 this way, which keeps
+  server-side rendering, over sending the pieces in order after an
+  empty document (`docs/internal/decision-render-writes-to-page.md`,
+  "The first load").
 - The engine's file is loaded by a script element the build writes
   into the head; the developer writes none. Its address holds
   the digest of its bytes. It runs before the body is read, hides the
@@ -325,21 +355,25 @@ each travels, and the reasons, are in `client-travel.md`; the rules:
 2. **What a stream draws, a call does not touch.** A call's markup
    for an element a stream drew, one inside it or one around it, is
    not applied. On
-   a live page a write's render says what happened with `signals`,
-   `js` and elements outside the live part. Chosen, the owner's to
+   a live page a write's render says what happened with `page.set`,
+   `page.run` and elements outside the live part. Chosen, the owner's to
    change.
 3. **Of two calls of one read operation, an answer to the earlier is
    ignored whole** once a later one's has been applied.
 4. **Every other answer is applied whole, when it arrives.** A
    write's answer is never dropped.
-5. **Within an answer, markup first**, then its `signals` and `js` in
-   the list's order, then the redraw, then the promise resolves. It
-   resolves for an answer that was ignored too.
+5. **Within an answer, the pieces in the order the render wrote
+   them**: after each markup piece the page is read again, after each
+   piece it is redrawn, then the promise resolves. A piece that cannot
+   be applied stops the rest (chosen, the owner's to change;
+   `docs/internal/decision-render-writes-to-page.md`). It resolves for
+   an answer that was ignored too. (Before 2026-12-24: markup first,
+   then the `signals` and `js`.)
 6. **A stream's event identical to the last from that stream is
    skipped**, by `sum`: the first event after a navigation repeats
-   nothing, and `js` does not run again at each reconnect.
+   nothing, and `page.run`'s code does not run again at each reconnect.
 7. **Signals.** A signal not yet live is made with its `sig` value. A
-   live one is changed only by `signals(...)`. A signal no script on
+   live one is changed only by `page.set(...)`. A signal no script on
    the page declares any more ends.
 8. **One uninterrupted step.** Reading the answer, the swap, the
    signals, filling the new markup's `{{ }}` and the redraw are one
@@ -628,7 +662,7 @@ of its own, after the engine.
 - After `await` goes only what is true of any answer; what follows
   from an outcome is the render's to send.
 - Text typed while a save is in flight is the developer's. An explicit
-  `signals({ body: "" })` means that and nothing less. Either empty
+  `page.set({ body: "" })` means that and nothing less. Either empty
   the box in the handler as the call is made
   (`operation.send_message(id, { body }); body = ''`: the call took its
   data) or wait for the server's confirmation, knowing what each loses.
@@ -644,7 +678,7 @@ of its own, after the engine.
 - A value both the person and the server move is written by hand.
 - A signal keeps its value across every page that arrives: a dialog
   stays open unless a handler closes it or a write's render sends
-  `signals(...)`.
+  `page.set(...)`.
 - The address follows a read only by the developer's
   `history.pushState`.
 - No list in the browser: a repeating group is the server's rows;
@@ -708,14 +742,16 @@ Unless there's good reason for a new primitive. Choose the rest of the
 decisions and start this work". So, chosen by the session, the
 owner's to change:
 
-- **Redirects** are `js("location.assign(url)", { url })` from a
-  render. No primitive.
-- **A render's methods** are `html`, `js` and `signals`. A render
-  returns a string or a list of what they return.
+- **Redirects** are `page.run("location.assign(url)", { url })` from
+  a render. No primitive.
+- **A render's methods** were `html`, `js` and `signals`, returned in
+  a list; since 2026-12-24 (the owner's ruling, above) they are
+  `page.html`, `page.run` and `page.set`, names chosen, the owner's to
+  change.
 - **The signals script** is `<script type="kissly">`.
 - **The encoder for a script** is `value`: `sig body =
   ${value(note.body)};`. The markup encoder stays `esc`.
-- **`js(code, values)`**: the keys of `values` are bare names in the
+- **`page.run(code, values)`** (then `js`): the keys of `values` are bare names in the
   code. The object is written in place with literal keys, so the
   build knows the names it compiles the code with.
 - **The order of dispatch** is `ctx.dispatch`: `{ page, order }`, or
@@ -738,7 +774,7 @@ Answered by `client-travel.md` since this list was first written: the
 deadline on a whole request, the build's mark and what an old page is
 told, how a live page's stream is opened and kept to its filter, the
 order within one answer, and which literals the build reads (the
-arguments of `html`, `js` and a returned string).
+arguments of `page.html` and `page.run`).
 
 1. **owner**: how a project lists its own files (a library, a
    stylesheet, an image) and names them in markup.

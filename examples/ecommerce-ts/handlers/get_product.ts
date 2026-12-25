@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // [route] .get_product
@@ -22,21 +22,21 @@ export function handle(ctx: HandleContext): string {
 }
 
 // [render] .get_product
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const p = ctx.prefetched.product;
-      return `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
+      page.html(`<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
         ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}` +
         (!p.active ? ` <span class="error">[inactive]</span>` : ``) +
         `<div class="meta">${esc(p.id)}</div>` +
         (p.description ? `<div class="meta">${esc(p.description)}</div>` : ``) +
         (p.image_status === "ready" ? `<img src="${esc(p.thumbnail_url)}" alt="">` : ``) +
         (p.image_status && p.image_status !== "ready" ? `<div class="meta">image: ${esc(p.image_status)}</div>` : ``) +
-        `</div>`;
+        `</div>`); return;
     }
     case "not_found":
-      return '<div class="error">Product not found</div>';
+      page.html('<div class="error">Product not found</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // [route] .page_load_dashboard
@@ -24,12 +24,12 @@ export function handle(_ctx: HandleContext): string {
 }
 
 // [render] .page_load_dashboard
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   const products = (ctx.prefetched.products || []) as any[];
   const collections = (ctx.prefetched.collections || []) as any[];
   const orders = (ctx.prefetched.orders || []) as any[];
 
-  return `<!DOCTYPE html>
+  page.html(`<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -75,5 +75,5 @@ ${orders.length === 0 ? '<div class="card">No orders</div>' :
 </div>
 </div>
 </body>
-</html>`;
+</html>`);
 }

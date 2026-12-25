@@ -1,143 +1,288 @@
-// What a render returns: the page, a string, or a list of `html`, `js`
-// and `signals` (protocol 19). The SDK encodes the list as the items of
-// the handle answer (answer.ts, `handleAnswerEncode`); the server
-// checks each before any write is applied (sidecar_answer.zig,
+// What a render writes: `page`, its second parameter. Each call on it
+// adds one piece to one ordered list, and the browser applies the list
+// in the order it was written (docs/internal/decision-render-writes-to-
+// page.md):
+//
+// - `page.html(markup)`: markup, put in place by its elements' ids;
+//   valid UTF-8 (a string always is, once encoded) with no control
+//   character but tab, line feed and carriage return.
+// - `page.set(values)`: new values for signals, by name: one line of
+//   JSON, an object of names to a boolean, a finite number or a string.
+// - `page.run(code, values)`: code the browser runs, the text fixed in
+//   the source, a server value beside it in `values`: one line of JSON,
+//   `{"code":...,"values":{...}}`.
+// - `page.html(markup, { append | prepend | before | after: selector })`:
+//   markup put at that place of the one element `selector` names, the
+//   selector, a line feed, then the markup (protocol 23).
+// - `page.remove(selector)`: the one element `selector` names, taken
+//   away; the selector alone.
+//
+// A selector is anything `document.querySelector` takes, 1 to
+// `selector_max` bytes with no control character; the browser reads it
+// at the piece's turn, and it must match exactly one element there.
+//
+// The render returns nothing. The SDK encodes the list as the items of
+// the handle answer (answer.ts, `handleAnswerEncode`, protocol 19); the
+// server checks each before any write is applied (sidecar_answer.zig,
 // `items_read`) and refuses the answer whole when one is not what it
-// says. So each item is checked here first, where the developer made
-// it: what the server would refuse throws, and the request fails in the
-// render's name, nothing of it applied.
+// says. So each piece is checked here first, at the call that writes
+// it: what the server would refuse throws there, and the request fails
+// in the render's name, nothing of it applied. The limits are checked
+// at the call too (`items_max` pieces, `page_max` bytes of markup): the
+// call that passes one throws, and the page stays refused when the
+// render catches it, so a render cannot send part of what it wrote.
 //
-// - `html(markup)`: markup, valid UTF-8 (a string always is, once
-//   encoded) with no control character but tab, line feed and carriage
-//   return.
-// - `js(code, values)`: one line of JSON, `{"code":...,"values":{...}}`.
-// - `signals(values)`: one line of JSON, an object of names to a
-//   boolean, a finite number or a string.
-//
-// The JSON is written by `JSON.stringify`, then every `<` as `\u003c`
+// The JSON is written by `JSON.stringify`, then every `<` as `<`
 // (a `<` would end the inert script the engine's document folds it
 // into), U+2028, U+2029 and DEL escaped (no control byte reaches the
-// server). It nests at most `json_depth_max` deep, the item's own object
-// counted, and holds no lone surrogate: `JSON.stringify` writes one as
-// an escape, which the server refuses as no JSON a browser reads alike.
+// server). It nests at most `json_depth_max` deep, the piece's own
+// object counted, and holds no lone surrogate: `JSON.stringify` writes
+// one as an escape, which the server refuses as no JSON a browser reads
+// alike.
 //
-// Only the engine's answers carry a js or signals item: to a request
-// the page's script did not send (a navigation, a Datastar request) an
-// answer with one fails, nothing of it applied (`items_undeliverable`).
+// Only the engine's answers carry a set, run, placement or removal
+// piece: to a request the page's script did not send (a navigation of a
+// page without the engine, a Datastar request) an answer with one fails,
+// nothing of it applied (`items_undeliverable`). A navigation's answer
+// is the page whole: one that places or removes fails too
+// (`items_unplaceable`).
 
-import { ItemKind, items_max, json_depth_max } from "./protocol_generated.ts";
-
-/// What makes an item one of these functions returned: a render's list
-/// holds nothing else.
-const itemBrand: unique symbol = Symbol("tigerweb.renderItem");
+import {
+  ItemKind, items_max, json_depth_max, page_max, selector_max,
+} from "./protocol_generated.ts";
 
 export type RenderItemKind = keyof typeof ItemKind;
 
-/// One item of a render's list, as `html`, `js` or `signals` made it:
-/// its kind and the text the answer carries.
+/// One piece of a render's list: its kind and the text the answer
+/// carries.
 export interface RenderItem {
-  readonly [itemBrand]: true;
   readonly kind: RenderItemKind;
   readonly text: string;
 }
 
-function item(kind: RenderItemKind, text: string): RenderItem {
-  return Object.freeze({ [itemBrand]: true as const, kind, text });
+/// What a render writes its answer on. Made fresh for each CALL
+/// (`pageMake`), sealed when the render returns (`pageSeal`): a call
+/// after that throws.
+export interface Page {
+  /// Markup, put in place by its elements' ids; a whole document (it
+  /// begins with `<!doctype` or `<html`) is the only markup of its page.
+  /// With a place, new markup put beside the one element its selector
+  /// names: inside it, last or first, or before or after it.
+  html(markup: string, place?: Place): void;
+  /// The one element `selector` names, taken away.
+  remove(selector: string): void;
+  /// New values for signals, by name.
+  set(values: Record<string, boolean | number | string>): void;
+  /// JavaScript the browser runs when its turn in the answer comes, with
+  /// the values beside it: each key of `values` a name the code reads.
+  /// The code is text fixed in the source; a server value goes in
+  /// `values`.
+  run(code: string, values?: Record<string, unknown>): void;
+}
+
+/// Where `page.html` puts its markup, relative to one element the page
+/// marked beforehand: exactly one of the four, its value a selector.
+export type Place =
+  | { readonly append: string }
+  | { readonly prepend: string }
+  | { readonly before: string }
+  | { readonly after: string };
+
+const placeKeys = ["append", "prepend", "before", "after"] as const;
+
+/// The list a page holds, and whether it may still be written. Kept
+/// beside the page and not on it: a render sees only its methods.
+interface PageState {
+  readonly items: RenderItem[];
+  /// The bytes of its markup, UTF-8, held to `page_max`.
+  markupBytes: number;
+  /// Whether one of its pieces is a whole document.
+  document: boolean;
+  /// Set when the render returns.
+  sealed: boolean;
+  /// The first limit a call passed: the page is refused with it, even
+  /// when the render caught it.
+  refused: Error | null;
+}
+
+const states = new WeakMap<Page, PageState>();
+
+/// A page for one render: empty, open.
+export function pageMake(): Page {
+  const state: PageState = {
+    items: [], markupBytes: 0, document: false, sealed: false, refused: null,
+  };
+  const page: Page = Object.freeze({
+    html(markup: string, place?: Place): void {
+      const what = place === undefined ? "page.html(markup)" : "page.html(markup, place)";
+      if (typeof markup !== "string") {
+        throw new Error(`${what}: markup is ${describe(markup)}; it is a string`);
+      }
+      const where = place === undefined ? null : placeRead(place);
+      const refusal = markupRefusal(markup);
+      if (refusal !== null) throw new Error(`${what}: ${refusal}`);
+      const document = documentIs(markup);
+      if (document && where !== null) {
+        throw new Error(
+          `${what}: a whole document (markup that begins with <!doctype or <html) is not ` +
+          `placed; page.html(document), with no place, is the page`);
+      }
+      const markupAny = state.items.some((each) => each.kind === "html" || placed(each.kind));
+      if (document && markupAny || state.document) {
+        throw refuse(state, new Error(
+          `${what}: a whole document (markup that begins with <!doctype or <html) ` +
+          `is the only markup of its page, and this page has other markup`));
+      }
+      const bytes = state.markupBytes + Buffer.byteLength(markup, "utf8");
+      if (bytes > page_max) {
+        throw refuse(state, new Error(
+          `${what}: the page's markup would be ${bytes} bytes; the most a response ` +
+          `carries is ${page_max}. Paginate, or render less`));
+      }
+      if (where === null) push(state, "html", markup, what);
+      else push(state, where.kind, `${where.selector}\n${markup}`, what);
+      state.markupBytes = bytes;
+      state.document = document;
+    },
+    remove(selector: string): void {
+      const refusal = selectorRefusal(selector);
+      if (refusal !== null) throw new Error(`page.remove(selector): ${refusal}`);
+      push(state, "remove", selector, "page.remove(selector)");
+    },
+    set(values: Record<string, boolean | number | string>): void {
+      if (!plainObject(values)) {
+        throw new Error(
+          `page.set(values): values is ${describe(values)}; it is a plain object of names ` +
+          `to a boolean, a finite number or a string`);
+      }
+      for (const [name, value] of Object.entries(values)) {
+        const valid = typeof value === "boolean" || typeof value === "string" ||
+          (typeof value === "number" && Number.isFinite(value));
+        if (!valid) {
+          throw new Error(
+            `page.set(values): ${JSON.stringify(name)} is ${describe(value)}; a signal is a ` +
+            `boolean, a finite number or a string`);
+        }
+      }
+      push(state, "signals", jsonLine("page.set(values)", values), "page.set(values)");
+    },
+    run(code: string, values?: Record<string, unknown>): void {
+      if (typeof code !== "string") {
+        throw new Error(`page.run(code, values): code is ${describe(code)}; it is a string`);
+      }
+      const given = values === undefined ? {} : values;
+      if (!plainObject(given)) {
+        throw new Error(
+          `page.run(code, values): values is ${describe(values)}; it is a plain object of ` +
+          `the values the code reads, by name`);
+      }
+      const text = jsonLine("page.run(code, values)", { code, values: given });
+      push(state, "js", text, "page.run(code, values)");
+    },
+  });
+  states.set(page, state);
+  return page;
+}
+
+/// The page's list, sealed: no call on it is taken after this. Throws
+/// when a call passed a limit (the render caught it), or when the render
+/// wrote nothing: an answer with no piece shows the visitor nothing and
+/// is always a mistake. The caller names the render.
+export function pageSeal(page: Page): readonly RenderItem[] {
+  const state = states.get(page);
+  if (state === undefined) throw new Error("pageSeal: not a page pageMake made");
+  if (state.sealed) throw new Error("pageSeal: the page is sealed already");
+  state.sealed = true;
+  if (state.refused !== null) throw state.refused;
+  if (state.items.length === 0) {
+    throw new Error(
+      `the render wrote nothing on page; every branch of a render writes its answer: ` +
+      `page.html(markup), page.set(values) or page.run(code, values)`);
+  }
+  return Object.freeze(state.items.slice());
+}
+
+/// A piece as given, past the checks of the methods, for the client's
+/// stand-in server (packages/client/test), whose tests send the engine
+/// pieces the SDK never makes. Not exported from the package.
+export function pagePushUnchecked(page: Page, kind: RenderItemKind, text: string): void {
+  const state = states.get(page);
+  if (state === undefined) throw new Error("pagePushUnchecked: not a page pageMake made");
+  push(state, kind, text, `a ${kind} piece`);
+}
+
+function push(state: PageState, kind: RenderItemKind, text: string, what: string): void {
+  if (state.sealed) {
+    throw new Error(
+      `${what}: called after the render returned; a render writes its answer while it runs, ` +
+      `and the page is sealed when it returns`);
+  }
+  if (state.refused !== null) throw state.refused;
+  if (state.items.length === items_max) {
+    throw refuse(state, new Error(
+      `${what}: piece ${items_max + 1} of the page; a render writes at most ${items_max} ` +
+      `pieces`));
+  }
+  state.items.push(Object.freeze({ kind, text }));
+}
+
+/// Whether an item of the kind is a placement (protocol 23).
+function placed(kind: RenderItemKind): boolean {
+  return kind === "append" || kind === "prepend" || kind === "before" || kind === "after";
+}
+
+/// The place `page.html` was given: one of the four keys, its value a
+/// selector.
+function placeRead(place: unknown): { kind: typeof placeKeys[number]; selector: string } {
+  const words = `one of { append: selector }, { prepend: selector }, { before: selector } ` +
+    `and { after: selector }`;
+  if (!plainObject(place)) {
+    throw new Error(`page.html(markup, place): place is ${describe(place)}; it is ${words}`);
+  }
+  const keys = Object.keys(place);
+  const kind = placeKeys.find((key) => key === keys[0]);
+  if (keys.length !== 1 || kind === undefined) {
+    throw new Error(
+      `page.html(markup, place): place has ${keys.length === 0 ? "no key" :
+        keys.map((key) => JSON.stringify(key)).join(", ")}; it is ${words}`);
+  }
+  const selector = (place as Record<string, unknown>)[kind];
+  const refusal = selectorRefusal(selector);
+  if (refusal !== null) throw new Error(`page.html(markup, { ${kind}: selector }): ${refusal}`);
+  return { kind, selector: selector as string };
+}
+
+const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/// What is wrong with a selector the browser would be given, or null:
+/// a string of 1 to `selector_max` bytes with no control character.
+/// What it says is the browser's to read; the build checks a literal
+/// one (src/client_selector.zig).
+function selectorRefusal(selector: unknown): string | null {
+  if (typeof selector !== "string") return `selector is ${describe(selector)}; it is a string`;
+  if (selector.length === 0) return "the selector is empty; it names the one element to change";
+  const bytes = Buffer.byteLength(selector, "utf8");
+  if (bytes > selector_max) {
+    return `the selector is ${bytes} bytes; a selector is at most ${selector_max}`;
+  }
+  const control = /[\x00-\x1f\x7f]/.exec(selector);
+  if (control !== null) {
+    const code = control[0].charCodeAt(0).toString(16).padStart(4, "0").toUpperCase();
+    return `the selector holds the control character U+${code} at ${control.index}; it holds none`;
+  }
+  // Encoded as UTF-8 it would be U+FFFD: another selector than written.
+  if (loneSurrogate.test(selector)) return "the selector holds a lone surrogate";
+  return null;
+}
+
+function refuse(state: PageState, error: Error): Error {
+  if (state.refused === null) state.refused = error;
+  return error;
 }
 
 /// A control character markup may not hold: all of C0 but tab, line
 /// feed and carriage return, and DEL.
 const markupControl = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
-
-/// Markup, put in place by its elements' ids.
-export function html(markup: string): RenderItem {
-  if (typeof markup !== "string") {
-    throw new Error(`html(markup): markup is ${describe(markup)}; it is a string`);
-  }
-  const refusal = markupRefusal(markup);
-  if (refusal !== null) throw new Error(`html(markup): ${refusal}`);
-  return item("html", markup);
-}
-
-/// JavaScript the browser runs when the answer is applied, with the
-/// values beside it: each key of `values` a name the code reads. The
-/// code is text fixed in the source; a server value goes in `values`.
-export function js(code: string, values?: Record<string, unknown>): RenderItem {
-  if (typeof code !== "string") {
-    throw new Error(`js(code, values): code is ${describe(code)}; it is a string`);
-  }
-  const given = values === undefined ? {} : values;
-  if (!plainObject(given)) {
-    throw new Error(
-      `js(code, values): values is ${describe(values)}; it is a plain object of the values ` +
-      `the code reads, by name`);
-  }
-  return item("js", jsonLine("js(code, values)", { code, values: given }));
-}
-
-/// New values for signals, by name.
-export function signals(values: Record<string, boolean | number | string>): RenderItem {
-  if (!plainObject(values)) {
-    throw new Error(
-      `signals(values): values is ${describe(values)}; it is a plain object of names to ` +
-      `a boolean, a finite number or a string`);
-  }
-  for (const [name, value] of Object.entries(values)) {
-    const valid = typeof value === "boolean" || typeof value === "string" ||
-      (typeof value === "number" && Number.isFinite(value));
-    if (!valid) {
-      throw new Error(
-        `signals(values): ${JSON.stringify(name)} is ${describe(value)}; a signal is a ` +
-        `boolean, a finite number or a string`);
-    }
-  }
-  return item("signals", jsonLine("signals(values)", values));
-}
-
-/// What a render returned, as the list the answer carries: a string is
-/// one html item; a list holds what `html`, `js` and `signals` return,
-/// at most `items_max`, a whole document the only html item of it.
-/// Throws, naming nothing but what is wrong: the caller names the
-/// render. A render that is not run has no items: its caller passes none.
-export function renderItems(returned: unknown): RenderItem[] {
-  if (typeof returned === "string") {
-    const refusal = markupRefusal(returned);
-    if (refusal !== null) throw new Error(`the page ${refusal}`);
-    return [item("html", returned)];
-  }
-  if (!Array.isArray(returned)) {
-    throw new Error(
-      `render returned ${returned === null ? "null" : typeof returned}; a render returns ` +
-      `the page, a string, or a ` +
-      `list of html(...), js(...) and signals(...)`);
-  }
-  if (returned.length > items_max) {
-    throw new Error(`render returned ${returned.length} items; the most is ${items_max}`);
-  }
-  let htmlCount = 0;
-  let documentAt = -1;
-  for (let i = 0; i < returned.length; i++) {
-    const candidate = returned[i];
-    const branded = candidate !== null && typeof candidate === "object" &&
-      (candidate as { [itemBrand]?: unknown })[itemBrand] === true;
-    if (!branded) {
-      throw new Error(
-        `item ${i + 1} of the list render returned is ${describe(candidate)}; a list holds ` +
-        `what html(...), js(...) and signals(...) return`);
-    }
-    const entry = candidate as RenderItem;
-    if (entry.kind !== "html") continue;
-    htmlCount += 1;
-    if (documentIs(entry.text)) documentAt = i;
-  }
-  if (documentAt >= 0 && htmlCount > 1) {
-    throw new Error(
-      `item ${documentAt + 1} of the list render returned is a whole document (it begins ` +
-      `with <!doctype or <html), and the list has another html item; a document is the only ` +
-      `html item of its list`);
-  }
-  return returned as RenderItem[];
-}
 
 /// Markup that is a whole document: it begins, after whitespace, with
 /// `<!doctype` or `<html`, in any case.
@@ -195,7 +340,7 @@ function jsonLine(what: string, value: object): string {
       depth += 1;
       if (depth > json_depth_max) {
         throw new Error(
-          `${what}: its JSON nests more than ${json_depth_max} deep, the item's own object ` +
+          `${what}: its JSON nests more than ${json_depth_max} deep, the piece's own object ` +
           `counted`);
       }
     } else if (code === 0x7d || code === 0x5d) {
@@ -211,7 +356,7 @@ function jsonLine(what: string, value: object): string {
 /// terminators to an older JavaScript), and DEL (no control byte reaches
 /// the server). Each is in a string, the one place JSON holds them, and
 /// the escape reads back as the character. The one escaping of the
-/// SDK's JSON for a page: `value` and the items' JSON.
+/// SDK's JSON for a page: `value` and the pieces' JSON.
 function scriptSafe(json: string): string {
   return json.replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029").replace(/\x7f/g, "\\u007f");

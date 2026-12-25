@@ -661,6 +661,7 @@ pub const Kind = enum(u8) {
     action_indexed,
     action_call_in_template,
     operation_renamed,
+    render_list_renamed,
     // What a worker reads.
     worker_db_not_named,
     worker_db_not_called,
@@ -672,6 +673,7 @@ pub const Kind = enum(u8) {
     route_params_returned,
     handle_async,
     render_async,
+    render_page_not_named,
     clock_read,
     randomness_unseeded,
     outside_reached,
@@ -775,7 +777,8 @@ pub const Kind = enum(u8) {
     client_literals_too_deep,
     client_file_not_parsed,
     client_literals_unreadable,
-    // What client code calls and names; `js(code, values)`.
+    // What client code calls and names; what a render writes on `page`;
+    // `page.run(code, values)`.
     client_action_computed,
     client_action_unknown,
     client_action_in_binding,
@@ -785,10 +788,12 @@ pub const Kind = enum(u8) {
     client_with,
     client_same_text_two_ways,
     client_signal_sent_by_read,
+    client_render_returns_value,
     client_js_code_not_literal,
     client_js_values_not_object,
     client_js_code_syntax,
     client_js_code_two_ways,
+    client_selector_invalid,
     client_code_refused_by_browser,
     // A project's own files (`client_assets.zig`).
     asset_not_found,
@@ -975,7 +980,7 @@ const texts_annotation = .{
         "`{name}` has no `;` at its end",
         "an arrow's expression body ends at its `;`, and without one the build cannot " ++
             "tell where the function stops",
-        "end the arrow function with `;`: `export const {name} = (ctx) => render(ctx);`",
+        "end the arrow function with `;` after its body: `export const {name} = (...) => ...;`",
     ),
     .arrow_returns_function = error_text(
         "an arrow function under an annotation returns a function",
@@ -1195,7 +1200,7 @@ const texts_live = .{
     .live_route_without_render = error_text(
         "a live [route]'s action has no [render]",
         "nothing to send again",
-        "what is sent again when a table changes is the page the [render] returns",
+        "what is sent again when a table changes is the page the [render] writes",
         "write the action's `// [render]`",
     ),
     .live_route_writes = error_text(
@@ -1654,6 +1659,16 @@ const texts_sdk = .{
         "import `action` instead, and write `action.payment_done(ctx.id, data);` " ++
             "where the worker wrote `operation.payment_done(ctx.id, data);`",
     ),
+    .render_list_renamed = error_text(
+        "`html`, `js` and `signals` are now methods of `page`",
+        "`{name}` is no export now",
+        "a render writes its answer on its second parameter, `page`, one piece per call, " ++
+            "and the browser applies them in the order written; the SDK has no export " ++
+            "`html`, `js` or `signals` now, and a render returns nothing",
+        "remove the import, and write `page.html(markup)` for `html(markup)`, " ++
+            "`page.set({ ... })` for `signals({ ... })`, `page.run(code, { ... })` for " ++
+            "`js(code, { ... })`, in the order the list had them",
+    ),
 };
 
 const texts_worker_reads = .{
@@ -1724,8 +1739,16 @@ const texts_phase_code = .{
     .render_async = error_text(
         "a [render] is async",
         "async",
-        "the page is what a render returns, when it returns",
+        "a render's answer is what it writes on `page` before it returns; the page is " ++
+            "sealed then",
         "remove `async`; read what the page needs in the [prefetch]",
+    ),
+    .render_page_not_named = error_text(
+        "a [render]'s second parameter is not named `page`",
+        "the second parameter",
+        "a render writes its answer on `page`, and the build reads what it writes by " ++
+            "that name: the code of `page.run` is compiled into the page's script",
+        "name it `page`: `export function render(ctx: RenderContext, page: Page) {`",
     ),
     .clock_read = error_text(
         "a handler reads the machine's clock",

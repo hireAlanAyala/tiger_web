@@ -9,6 +9,9 @@
 //   data: + <its next line>
 //   data: js {"code":"...","values":{...}}
 //   data: signals {...}
+//   data: append <selector>      (prepend, before, after alike)
+//   data: + <the first line of its markup>
+//   data: remove <selector>
 //   <blank line>
 // A document's answer script, appended after the document:
 //   <script type="kissly-answer">
@@ -17,7 +20,9 @@
 //   signals {...}
 //   </script>
 // An empty line of markup is `html` or `+` with nothing after it, with or
-// without the space: both read the same.
+// without the space: both read the same. A placement's item reads as its
+// selector, a line feed and its markup, as the server's list holds it; a
+// document's answer script holds none (protocol 23).
 
 export class WireError extends Error {}
 
@@ -114,11 +119,14 @@ export function answerRead(data) {
     const line = lines[i]
     if (line === '+' || line.startsWith('+ ')) {
       const last = items[items.length - 1]
-      if (last === undefined || last.kind !== 'html')
+      if (last === undefined || !(last.kind === 'html' || placements.includes(last.kind)))
         throw new WireError('a line of markup with no item above it')
       last.text += '\n' + line.slice(2)
     } else if (line === 'html' || line.startsWith('html ')) {
       items.push({ kind: 'html', text: line.slice(5) })
+    } else if (targetKind(line) !== null) {
+      const kind = targetKind(line)
+      items.push({ kind, text: line.slice(kind.length + 1) })
     } else {
       items.push(effectRead(line))
     }
@@ -134,6 +142,14 @@ export function answerScriptRead(text) {
     throw new WireError('an answer script begins with its stamp: ' + excerpt(lines[0] ?? ''))
   return { build: stamp[1], sum: stamp[2], live: stamp[3] !== undefined,
     items: lines.slice(1).map(effectRead) }
+}
+
+// The kinds that name an element by a selector, its kind and selector one
+// line: the placements, whose markup follows on `+` lines, and a removal.
+const placements = ['append', 'prepend', 'before', 'after']
+function targetKind(line) {
+  for (const kind of [...placements, 'remove']) if (line.startsWith(kind + ' ')) return kind
+  return null
 }
 
 function effectRead(line) {

@@ -24,10 +24,10 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import {
-  sumOf, digest, itemsCheck, eventOf, documentOf, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
+  sumOf, digest, itemsCheck, eventOf, documentOf, targets, noticeItems, failureDocument, policy, callHeaders, documentHeaders,
   streamHead, streamEndChunk, chunkOf, streamRefusalOf,
 } from './wire.js'
-import { renderItems } from '../../../ts/src/items.ts'
+import { pageMake, pageSeal } from '../../../ts/src/items.ts'
 import { engineElementSet } from './pages/head.js'
 import * as board from './pages/board.js'
 import * as shop from './pages/shop.js'
@@ -99,13 +99,15 @@ function database() {
   }
 }
 
-// The render's list as the sidecar sends it. An item marked `raw` is
-// another SDK's, written by hand; the rest are checked by this SDK.
-function itemsOf(returned) {
-  if (!Array.isArray(returned)) return renderItems(returned).map(({ kind, text }) => ({ kind, text }))
-  const branded = returned.filter((item) => item.raw !== true)
-  renderItems(branded)
-  return returned.map(({ kind, text }) => ({ kind, text }))
+// The render's list as the sidecar sends it: the render writes on a page
+// of its own and returns nothing, as dispatch.ts runs it. A piece pushed
+// unchecked (`pagePushUnchecked`) is another SDK's, written by hand; the
+// rest are checked by this SDK, at the call that wrote each.
+function itemsOf(render, ctx) {
+  const page = pageMake()
+  const returned = render(ctx, page)
+  if (returned !== undefined) throw new Error('render returned a value; a render writes on page and returns nothing')
+  return pageSeal(page).map(({ kind, text }) => ({ kind, text }))
 }
 
 export function standIn(engineFile) {
@@ -156,7 +158,7 @@ export function standIn(engineFile) {
       const handled = route.handle ? route.handle(args) : {}
       if (route.writes.length > 0) commitsPending.push(route.writes)
       const prefetched = route.prefetch ? { ...handled, ...route.prefetch(args) } : handled
-      const items = itemsOf(route.render({ status: 'ok', id: args.id, prefetched }))
+      const items = itemsOf(route.render, { status: 'ok', id: args.id, prefetched })
       if (!route.unchecked) itemsCheck(items)
       return { items, failed: false }
     } catch (error) {
@@ -406,6 +408,11 @@ export function standIn(engineFile) {
       commitsFlush()
       res.sendDate = false
       if (result.failed) return failureDocumentSend(req, res, result.reference)
+      // A navigation's answer is the page whole: one that places or
+      // removes fails, nothing applied (`items_unplaceable`).
+      if (result.items.some((item) => targets(item.kind))) {
+        return failureDocumentSend(req, res, failureReference('a navigation\'s answer places or removes'))
+      }
       const sum = sumOf(result.items)
       const document = Buffer.from(documentOf(engineBuild, `${ctl.build} ${sum}`, found.route.live, result.items))
       return documentSendWhole(res, document, cookies(req).kv === undefined ? visitorCookie() : null, found.route.policy)
@@ -515,7 +522,7 @@ function routesOf(db) {
   return [
     route('get_board', 'GET', '/board', { live: true, reads: ['board'], prefetch: () => ({ board: db().board }), render: board.render }),
     route('board_add', 'POST', '/board/add', { writes: ['board'], handle: boardAdd, render: board.renderAdd }),
-    route('fail', 'POST', '/fail', { handle: () => { throw new Error('the handler threw') }, render: () => '' }),
+    route('fail', 'POST', '/fail', { handle: () => { throw new Error('the handler threw') }, render: (_ctx, page) => page.html('') }),
     route('get_shop', 'GET', '/shop', { prefetch: () => ({ inventory: db().inventory }), render: shop.render }),
     route('get_inventory', 'GET', '/inventory', {
       live: true, reads: ['inventory'], prefetch: ({ query }) => ({ inventory: db().inventory, filter: query.get('filter') ?? '' }), render: shop.renderInventory,

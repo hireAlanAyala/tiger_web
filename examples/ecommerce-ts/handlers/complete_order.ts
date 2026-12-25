@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 import { esc, price, worker } from "tigerweb-node";
 
 // [route] .complete_order
@@ -48,14 +48,14 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .complete_order
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      return `<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}</div>`;
+      page.html(`<div class="card">Order ${esc(o.id.slice(0, 8))}... &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}</div>`); return;
     }
-    case "not_found": return '<div class="error">Order not found</div>';
-    case "order_not_pending": return '<div class="error">Order is not pending</div>';
+    case "not_found": page.html('<div class="error">Order not found</div>'); return;
+    case "order_not_pending": page.html('<div class="error">Order is not pending</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

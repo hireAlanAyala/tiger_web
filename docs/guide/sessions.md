@@ -20,7 +20,7 @@ Every function of a request is given both:
 export function route(req: RouteRequest) { /* req.visitor, req.user */ }
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) { /* ctx.visitor, ctx.user */ }
 export function handle(ctx: HandleContext, db: WriteDb) { /* ctx.visitor, ctx.user */ }
-export function render(ctx: RenderContext) { /* ctx.visitor, ctx.user */ }
+export function render(ctx: RenderContext, page: Page) { /* ctx.visitor, ctx.user */ }
 ```
 
 A prefetch may pass `ctx.visitor` or `ctx.user` to a query as they are.

@@ -159,7 +159,8 @@ fn example_annotation_b(kind: Kind) ?Example {
     return switch (kind) {
         .arrow_without_semicolon => .{
             .path = ts,
-            .source = "// [render] .get_order\nexport const render = (ctx) => page(ctx)\n",
+            .source = "// [render] .get_order\n" ++
+                "export const render = (ctx, page) => page.html(view(ctx))\n",
             .at = "render",
             .after = "\n",
             .in = "[render] .get_order",
@@ -790,6 +791,12 @@ fn example_sdk_b(kind: Kind) ?Example {
             .source = "import { operation } from \"tigerweb-node\";\n",
             .at = "operation",
         },
+        .render_list_renamed => .{
+            .path = ts,
+            .source = "import { esc, signals } from \"tigerweb-node\";\n",
+            .at = "signals",
+            .name = "signals",
+        },
         .worker_db_not_named => .{
             .path = ts,
             .source = worker ++ "export async function charge(ctx, reads) {\n",
@@ -828,7 +835,7 @@ fn sdk(source: []const u8) Example {
 
 fn example_code_a(kind: Kind) ?Example {
     const handle = "// [handle] .place_order\nexport function handle(ctx, db) {\n";
-    const render = "// [render] .get_order\nexport function render(ctx) {\n";
+    const render = "// [render] .get_order\nexport function render(ctx, page) {\n";
     return switch (kind) {
         .route_async => .{
             .path = ts,
@@ -859,8 +866,15 @@ fn example_code_a(kind: Kind) ?Example {
         },
         .render_async => .{
             .path = ts,
-            .source = "// [render] .get_order\nexport async function render(ctx) {\n",
+            .source = "// [render] .get_order\nexport async function render(ctx, page) {\n",
             .at = "async",
+            .in = "[render] .get_order",
+        },
+        .render_page_not_named => .{
+            .path = ts,
+            .source = "// [render] .get_order\n" ++
+                "export function render(ctx: RenderContext, out: Page) {\n",
+            .at = "export function render(ctx: RenderContext, out: Page)",
             .in = "[render] .get_order",
         },
         .clock_read => .{
@@ -894,7 +908,7 @@ fn example_code_a(kind: Kind) ?Example {
         .templates_too_deep => .{
             .path = ts,
             .source = render ++
-                "  return `${a ? `${b ? `${c ? `${d}` : \"\"}` : \"\"}` : \"\"}`;\n",
+                "  page.html(`${a ? `${b ? `${c ? `${d}` : \"\"}` : \"\"}` : \"\"}`);\n",
             .at = "`${d}`",
             .in = "[render] .get_order",
         },
@@ -905,7 +919,7 @@ fn example_code_a(kind: Kind) ?Example {
 fn example_code_b(kind: Kind) ?Example {
     const handle = "// [handle] .place_order\nexport function handle(ctx, db) {\n";
     const prefetch = "// [prefetch] .get_order\nexport function prefetch(ctx, db) {\n";
-    const render = "// [render] .get_order\nexport function render(ctx) {\n";
+    const render = "// [render] .get_order\nexport function render(ctx, page) {\n";
     return switch (kind) {
         .prefetch_parameters => .{
             .path = ts,

@@ -1,15 +1,13 @@
 // A live action whose render is a whole document. Its head changes with
 // the board's version: the title and a stylesheet's address.
 import { esc } from '../../../../ts/src/types.ts'
-import { html, js, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
-export function render(ctx) {
+export function render(ctx, page) {
   const board = ctx.prefetched.board
   const lines = Array.from({ length: 60 }, (_, i) => `<p>line ${i}</p>`).join('')
   const cards = board.cards.map((card) => `<li id="card-${esc(card.id)}">${esc(card.text)}</li>`).join('')
-  return [
-    html(`<!DOCTYPE html>
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}
 <meta charset="utf-8">
@@ -29,11 +27,10 @@ export function render(ctx) {
 <p id="count">${board.cards.length} cards</p>
 <p id="note"><!--k:1--><!--/k--></p>
 </body>
-</html>`),
-    js('window.__liveRuns = (window.__liveRuns || []).concat([v])', { v: board.version }),
-  ]
+</html>`)
+  page.run('window.__liveRuns = (window.__liveRuns || []).concat([v])', { v: board.version })
 }
 
-export function renderAdd(ctx) {
-  return [signals({ note: 'Added ' + ctx.prefetched.added })]
+export function renderAdd(ctx, page) {
+  page.set({ note: 'Added ' + ctx.prefetched.added })
 }

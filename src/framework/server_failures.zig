@@ -680,17 +680,24 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         ) failure_record.Cause {
             const unkept = slot.sidecar.handle_refused_unkept;
             const undeliverable = slot.sidecar.handle_items_undeliverable;
+            const unplaceable = slot.sidecar.handle_items_unplaceable;
             if (unkept) assert(outcome == .failed);
             if (undeliverable) assert(outcome == .failed);
-            // One of the two at most: the second check runs only after
-            // the first passed (`parse_handle_answer`).
+            if (unplaceable) assert(outcome == .failed);
+            // One of the three at most: a later check runs only after the
+            // one before it passed, and the last two are for answers of
+            // different forms (`parse_handle_answer`).
             if (unkept) assert(!undeliverable);
+            if (unkept) assert(!unplaceable);
+            if (undeliverable) assert(!unplaceable);
             return switch (outcome) {
                 .violation => .answer_violation,
                 .failed => if (unkept)
                     .refusal_unkept
                 else if (undeliverable)
                     .items_undeliverable
+                else if (unplaceable)
+                    .items_unplaceable
                 else
                     .answer_over_limit,
                 .no_room => .no_room,

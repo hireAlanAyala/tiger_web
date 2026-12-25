@@ -3,11 +3,10 @@
 // textarea that mirrors a signal, a true-or-false attribute and an
 // attribute of text and an expression; the write's render answers with
 // signals alone.
-import { html, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
-export function render() {
-  return `<!DOCTYPE html>
+export function render(_ctx, page) {
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Note</title></head>
 <body>
@@ -22,18 +21,18 @@ export function render() {
   <p id="note-message" role="status"><!--k:11--><!--/k--></p>
 </div>
 </body>
-</html>`
+</html>`)
 }
 
-export function renderSave(ctx) {
-  return [signals({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })]
+export function renderSave(ctx, page) {
+  page.set({ message: 'Saved: ' + ctx.prefetched.saved, body: '' })
 }
 
 // Handlers as the build compiles them: plain ones and one that awaits,
 // the window's events named on <body>, and an image that loads and one
 // that fails before the first fill.
-export function renderEvents() {
-  return `<!DOCTYPE html>
+export function renderEvents(_ctx, page) {
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Events</title></head>
 <body data-k-h-load="21" data-k-h-resize="20" data-k-h-hashchange="22">
@@ -45,7 +44,7 @@ export function renderEvents() {
 <a id="stay" href="/board" data-k-h-click="27">Stay</a>
 <p id="seen"><!--k:20--><!--/k--></p>
 </body>
-</html>`
+</html>`)
 }
 
 // Events that reach an element before the engine has seen it: a frame
@@ -54,8 +53,8 @@ export function renderEvents() {
 // focused at once fires its focus there too. A handler copies the frame
 // and the field into the page and focuses the copy; an answer brings
 // another frame and an image. Each handler says its event and element.
-export function renderArrivals() {
-  return `<!DOCTYPE html>
+export function renderArrivals(_ctx, page) {
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Arrivals</title></head>
 <body>
@@ -67,13 +66,13 @@ export function renderArrivals() {
 <div id="place"></div>
 <p id="seen"><!--k:20--><!--/k--></p>
 </body>
-</html>`
+</html>`)
 }
 
-export function renderArrivalsBring() {
+export function renderArrivalsBring(_ctx, page) {
   const ok = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
-  return [html(`<div id="place"><iframe id="frame-brought" title="brought" data-k-h-load="40"></iframe>` +
-    `<img id="image-brought" alt="" src="${ok}" data-k-h-load="44"></div>`)]
+  page.html(`<div id="place"><iframe id="frame-brought" title="brought" data-k-h-load="40"></iframe>` +
+    `<img id="image-brought" alt="" src="${ok}" data-k-h-load="44"></div>`)
 }
 
 // Markers where the build did not write them, as markup that is not the
@@ -83,15 +82,16 @@ export function renderArrivalsBring() {
 // marker of an attribute's part, two markers for one attribute. And the
 // build's own, which run: the image's handler 24 is `error` on an <img>.
 // The part (`?part=1`) is an answer whose markers the browser drops.
-export function renderMarkers(ctx) {
+export function renderMarkers(ctx, page) {
   const bad = 'data:image/gif;base64,AAAA'
   const ok = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='
   if (ctx.prefetched.part === '1') {
-    return [html(`<div id="part"><caption data-k-h-click="25">dropped</caption>` +
+    page.html(`<div id="part"><caption data-k-h-click="25">dropped</caption>` +
       `<template><p><!--k:20--><!--/k--></p><b data-k-a-11=1 >x</b></template>` +
-      `<button id="part-ok" data-k-h-click="25">kept</button></div>`)]
+      `<button id="part-ok" data-k-h-click="25">kept</button></div>`)
+    return
   }
-  return `<!DOCTYPE html>
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Markers</title></head>
 <body>
@@ -107,14 +107,14 @@ export function renderMarkers(ctx) {
 <p id="seen"><!--k:20--><!--/k--></p>
 <div id="part"></div>
 </body>
-</html>`
+</html>`)
 }
 
 // A `{{ }}` straight in a table's body and in a select, as a page has them
 // when the element opens in one literal and the `{{ }}` is in another: the
 // build marks them, and the parser moves the table's text out.
-export function renderTable() {
-  return `<!DOCTYPE html>
+export function renderTable(_ctx, page) {
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Table</title></head>
 <body>
@@ -123,5 +123,5 @@ export function renderTable() {
 <select id="pick"><!--k:20-->second<!--/k--><option>one <!--k:20--><!--/k--></option></select>
 <p id="fine"><!--k:20--><!--/k--></p>
 </body>
-</html>`
+</html>`)
 }

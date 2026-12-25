@@ -15,7 +15,9 @@
 //!   `kissly` (`event_write`): the stamp line, then each item in the
 //!   list's order; markup one `data:` line a line of it (`html` begins an
 //!   item, `+` continues it; CR LF and CR sent as LF), a `js` or
-//!   `signals` item one line.
+//!   `signals` item one line; a placement its kind and selector on one
+//!   line (`append #list`), then its markup a `+` line a line of it; a
+//!   removal its kind and selector on one line (`remove #row-7`).
 //! - A navigation's document (`document_write`): the html items as they
 //!   are, then one inert answer script holding the stamp (and `live`
 //!   for a live operation) and the js and signals items, one a line.
@@ -126,6 +128,24 @@ pub const event_empty_size = event_head.len + stamp_prefix.len + stamp_size + 1 
 /// prefix, the space after it and its line feed.
 pub const html_line_overhead = html_prefix.len + 2;
 
+/// The selector of a placement or a removal (`ItemKind.targets`): a
+/// removal's bytes, a placement's up to its line feed, which the server
+/// checked is there (`sidecar_answer.zig`, `item_check`).
+pub fn selector_of(item: Item) []const u8 {
+    assert(item.kind.targets());
+    if (item.kind == .remove) return item.bytes;
+    const at = std.mem.indexOfScalar(u8, item.bytes, '\n').?;
+    return item.bytes[0..at];
+}
+
+/// The markup of an item: an html item's bytes, a placement's past its
+/// selector and line feed, none of any other.
+pub fn markup_of(item: Item) []const u8 {
+    if (item.kind == .html) return item.bytes;
+    if (!item.kind.places()) return item.bytes[0..0];
+    return item.bytes[selector_of(item).len + 1 ..];
+}
+
 /// The bytes `event_write` writes for `items`.
 pub fn event_size(items: []const Item) usize {
     var size: usize = event_empty_size;
@@ -135,20 +155,48 @@ pub fn event_size(items: []const Item) usize {
 
 fn item_event_size(item: Item) usize {
     switch (item.kind) {
-        .html => {
-            var lines = sse.Lines{ .content = item.bytes };
-            var size: usize = 0;
-            var first = true;
-            while (lines.next()) |line| {
-                const prefix_len = if (first) html_prefix.len else continued_prefix.len;
-                first = false;
-                size += prefix_len + (if (line.len > 0) 1 + line.len else 0) + 1;
-            }
-            assert(!first);
-            return size;
+        .html => return markup_lines_size(item.bytes, html_prefix.len),
+        .js, .signals, .remove => {
+            return data_prefix.len + @tagName(item.kind).len + 1 + item.bytes.len + 1;
         },
-        .js, .signals => return data_prefix.len + @tagName(item.kind).len + 1 + item.bytes.len + 1,
+        .append, .prepend, .before, .after => {
+            const selector = selector_of(item);
+            return data_prefix.len + @tagName(item.kind).len + 1 + selector.len + 1 +
+                markup_lines_size(markup_of(item), continued_prefix.len);
+        },
     }
+}
+
+/// The bytes of markup's data lines: the first under a prefix of
+/// `first_len` bytes, each after it under `+`.
+fn markup_lines_size(markup: []const u8, first_len: usize) usize {
+    var lines = sse.Lines{ .content = markup };
+    var size: usize = 0;
+    var first = true;
+    while (lines.next()) |line| {
+        const prefix_len = if (first) first_len else continued_prefix.len;
+        first = false;
+        size += prefix_len + (if (line.len > 0) 1 + line.len else 0) + 1;
+    }
+    assert(!first);
+    return size;
+}
+
+/// Markup's data lines, the first under `first`, each after it under
+/// `+`: one line of the markup a line, CR LF and CR sent as LF.
+fn markup_lines_write(out: *Out, markup: []const u8, first: []const u8) void {
+    var lines = sse.Lines{ .content = markup };
+    var at_first = true;
+    while (lines.next()) |line| {
+        out.raw(if (at_first) first else continued_prefix);
+        at_first = false;
+        if (line.len > 0) {
+            out.raw(" ");
+            out.raw(line);
+        }
+        out.raw("\n");
+    }
+    assert(!at_first);
 }
 
 /// Write the one `kissly` event of `items` under `stamp` at the start of
@@ -162,17 +210,18 @@ pub fn event_write(buf: []u8, stamp: Stamp, items: []const Item) usize {
     out.raw("\n");
     for (items) |item| {
         switch (item.kind) {
-            .html => {
-                var lines = sse.Lines{ .content = item.bytes };
-                var first = true;
-                while (lines.next()) |line| {
-                    out.raw(if (first) html_prefix else continued_prefix);
-                    first = false;
-                    if (line.len > 0) {
-                        out.raw(" ");
-                        out.raw(line);
-                    }
-                    out.raw("\n");
+            .html => markup_lines_write(&out, item.bytes, html_prefix),
+            // Its kind and selector on one line (the server refused a
+            // control byte in a selector, `selector_length`), then its
+            // markup's lines, each continued.
+            .append, .prepend, .before, .after, .remove => {
+                out.raw(data_prefix);
+                out.raw(@tagName(item.kind));
+                out.raw(" ");
+                out.raw(selector_of(item));
+                out.raw("\n");
+                if (item.kind.places()) {
+                    markup_lines_write(&out, markup_of(item), continued_prefix);
                 }
             },
             .js, .signals => {
@@ -196,6 +245,9 @@ pub fn event_write(buf: []u8, stamp: Stamp, items: []const Item) usize {
 pub fn script_size(items: []const Item, live: bool) usize {
     var size: usize = script_open.len + stamp_size + (if (live) live_word.len else 0) + 1;
     for (items) |item| {
+        // A document carries no placement or removal: the server refused
+        // a navigation's answer with one (`items_unplaceable`).
+        assert(!item.kind.targets());
         if (item.kind == .html) continue;
         size += @tagName(item.kind).len + 1 + item.bytes.len + 1;
     }
@@ -213,6 +265,7 @@ pub fn script_write(buf: []u8, stamp: Stamp, live: bool, items: []const Item) us
     if (live) out.raw(live_word);
     out.raw("\n");
     for (items) |item| {
+        assert(!item.kind.targets());
         if (item.kind == .html) continue;
         // Refused by the server (`item_check`), checked again by its
         // writer with `constants.verify` (`items_verify`).
@@ -355,6 +408,10 @@ fn js(bytes: []const u8) Item {
 fn signals(bytes: []const u8) Item {
     return .{ .kind = .signals, .bytes = bytes };
 }
+fn placed(kind: ItemKind, bytes: []const u8) Item {
+    assert(kind.targets());
+    return .{ .kind = kind, .bytes = bytes };
+}
 
 const vector_cases = [_]VectorCase{
     .{ .name = "no items", .live = false, .items = &.{} },
@@ -391,6 +448,20 @@ const vector_cases = [_]VectorCase{
     } },
     .{ .name = "non-ASCII markup", .live = false, .items = &.{
         html("<p id=\"u\">caf\u{e9} \u{1f600} \u{2028}</p>"),
+    } },
+    // Protocol 23: a placement's selector on its kind's line, its markup
+    // on `+` lines; a removal one line. No document carries one.
+    .{ .name = "placements and a removal, in order", .live = false, .items = &.{
+        placed(.append, "#list\n<li id=\"r3\">three</li>"),
+        signals("{\"count\":3}"),
+        placed(.prepend, "ul > li:first-child\n<b>new</b>"),
+        placed(.before, "[data-row=\"7\"]\n<hr>"),
+        placed(.after, ".cart\n<p id=\"a\">a\nb</p>\n"),
+        placed(.remove, "#row-\u{e9}"),
+    } },
+    .{ .name = "a placement of nothing, and of an empty line", .live = false, .items = &.{
+        placed(.append, "#a\n"),
+        placed(.after, "#b\n\n"),
     } },
 };
 
@@ -438,6 +509,22 @@ fn vectors_write(allocator: std.mem.Allocator) ![]u8 {
         const event_len = event_write(scratch, stamp, case.items);
         try std.testing.expectEqual(event_size(case.items), event_len);
         try std.json.stringify(scratch[0..event_len], .{}, w);
+        // A list that places or removes has no document: a navigation's
+        // answer with one is refused (`items_unplaceable`).
+        const targets = for (case.items) |item| {
+            if (item.kind.targets()) break true;
+        } else false;
+        if (targets) {
+            try w.writeAll(",\n      \"script\": null,\n      \"document\": null");
+            try w.writeAll(",\n      \"call_response\": ");
+            var call_len_placed = sse.encode_headers(scratch, null, null);
+            call_len_placed += event_write(scratch[call_len_placed..], stamp, case.items);
+            try std.json.stringify(scratch[0..call_len_placed], .{}, w);
+            try w.writeAll(",\n      \"document_response\": null");
+            try vector_stream_write(w, scratch, stamp, case.items);
+            try w.print("}}{s}\n", .{if (index + 1 < vector_cases.len) "," else ""});
+            continue;
+        }
         try w.writeAll(",\n      \"script\": ");
         const script_len = script_write(scratch, stamp, case.live, case.items);
         try std.testing.expectEqual(script_size(case.items, case.live), script_len);
@@ -463,22 +550,26 @@ fn vectors_write(allocator: std.mem.Allocator) ![]u8 {
             .{},
             w,
         );
-        // A stream: its opening (headers and the first event's chunk),
-        // and the event as a later chunk.
-        try w.writeAll(",\n      \"stream_open\": ");
-        const opened_len = event_write(scratch[sse.stream_event_offset..], stamp, case.items);
-        const opened = sse.stream_open_frame(scratch, null, opened_len);
-        try std.json.stringify(scratch[opened.offset..][0..opened.len], .{}, w);
-        try w.writeAll(",\n      \"stream_event\": ");
-        const again_len = event_write(scratch[sse.stream_event_offset..], stamp, case.items);
-        const again = sse.stream_event_frame(scratch, again_len);
-        try std.json.stringify(scratch[again.offset..][0..again.len], .{}, w);
+        try vector_stream_write(w, scratch, stamp, case.items);
         try w.print("}}{s}\n", .{if (index + 1 < vector_cases.len) "," else ""});
     }
     try w.writeAll("  ],\n");
     try vectors_write_framework(w, scratch);
     try w.writeAll("}\n");
     return list.toOwnedSlice();
+}
+
+/// A stream: its opening (headers and the first event's chunk), and the
+/// event as a later chunk.
+fn vector_stream_write(w: anytype, scratch: []u8, stamp: Stamp, items: []const Item) !void {
+    try w.writeAll(",\n      \"stream_open\": ");
+    const opened_len = event_write(scratch[sse.stream_event_offset..], stamp, items);
+    const opened = sse.stream_open_frame(scratch, null, opened_len);
+    try std.json.stringify(scratch[opened.offset..][0..opened.len], .{}, w);
+    try w.writeAll(",\n      \"stream_event\": ");
+    const again_len = event_write(scratch[sse.stream_event_offset..], stamp, items);
+    const again = sse.stream_event_frame(scratch, again_len);
+    try std.json.stringify(scratch[again.offset..][0..again.len], .{}, w);
 }
 
 /// The framework's own answers to the engine: a stream's end, the

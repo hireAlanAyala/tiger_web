@@ -490,14 +490,21 @@ The route section says whether the handler's `route` still has to run.
 [dispatch_count: u8]
 [dispatches: ...]             — dispatch_count × { u8 name_len, name, u16 args_len, args }
 [item_count: u8]              — 0 to items_max (16)
-[items: ...]                  — item_count × { u8 kind (1 html, 2 js, 3 signals), u32 BE len, len bytes }
+[items: ...]                  — item_count × { u8 kind, u32 BE len, len bytes }
+                                kind: 1 html, 2 js, 3 signals, 4 append, 5 prepend, 6 before,
+                                7 after (each: selector, LF, markup), 8 remove (selector)
 ```
 
-Nothing follows the last item. The items are what `render` returned:
-a string is one html item; a list is its items in order. A `render`
-that returns anything else (an object, undefined, null, a number)
-fails its request, as a promise does: answer `failure`. Never make a
-page of it (`[object Object]`, an empty page). A `render` that is not
+Nothing follows the last item. The items are what `render` wrote on
+`page`, one per call, in the order of the calls (`page.html` an html
+item, `page.html(markup, { append: selector })` and its kin
+`prepend`, `before` and `after` a placement of that kind,
+`page.remove(selector)` a remove item, `page.run` a js item,
+`page.set` a signals item; protocol 23). A `render`
+that writes nothing, or that returns a value (a string, a list, an
+object, null, a number), fails its request, as a promise does: answer
+`failure`. Never make a page of it (`[object Object]`, an empty
+page). A `render` that is not
 run (a cron's run, a submitted operation, visitor 0) answers no items.
 
 Each item is valid UTF-8. An html item is markup with no control byte
@@ -508,7 +515,11 @@ control byte and no `<` (written `\u003c`), nested at most
 without escapes; a signals item is an object of names to `true`,
 `false`, a number or a string. An html item that is a whole document
 (it begins, after whitespace, with `<!doctype` or `<html`, in any case)
-is the only html item of its list. The server checks all of this
+is the only html item of its list. A placement is its selector, one
+line feed, then its markup, held to html's rules; a remove item is its
+selector alone. A selector is 1 to `selector_max` (256) bytes with no
+control byte; what it says is the browser's to read. The markup of
+html items and placements together is held to `page_max`. The server checks all of this
 before any write is applied and refuses the answer whole, as a broken
 protocol, when an item is not what it says.
 
@@ -521,12 +532,15 @@ What the server sends depends on who asked
   engine (a navigation of an operation the project lists among its
   engine's pages): the html items joined, the script of the answer
   appended (its js and signals items, the build and the list's sum,
-  `live` for a live page) and the page's script policy in a header. A
+  `live` for a live page) and the page's script policy in a header.
+  A navigation's document is the page whole, with nothing yet to place
+  into: an answer to one with a placement or a remove fails, nothing
+  applied (cause `items_unplaceable`). A
   live page's stream: each render one `kissly` event, nothing sent when
   the list's sum is the last one's.
 - **Datastar, or a page that does not use the engine**: the html items
-  joined in order, held to `page_max`. Neither can deliver a js or
-  signals item: an answer with one fails before the commit, nothing
+  joined in order, held to `page_max`. Neither can deliver a js,
+  signals, placement or remove item: an answer with one fails before the commit, nothing
   applied (the failure page, "nothing was changed"; to a navigation,
   that the page needs its script; cause `items_undeliverable`), and the
   sidecar is kept.
@@ -901,6 +915,7 @@ A column has no type of its own: read each value by its own tag.
 | `body_max_default` | 4096 | A route body's limit unless the project sets `body_max` (1,024 to 65,535) in `.tigerweb` |
 | `items_max` | 16 | Max items of a render's list in one handle answer |
 | `json_depth_max` | 16 | Max nesting of a js or signals item, its own object counted |
+| `selector_max` | 256 | Max selector of a placement or a remove item, in bytes |
 | `page_max` | 130320 | Max page of a response: the page of one line every form of answer carries from a large buffer (a full page 130,560, Datastar's 130,672, the engine's event 130,618, its live document 130,320); over a connection's own buffer it borrows a large one, refused when none is free. A page of many lines, or a live page's over a stream's event, can still be refused as the render's failure |
 
 These limits come from `packages/vectors` (the TypeScript SDK reads

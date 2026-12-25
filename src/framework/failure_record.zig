@@ -238,6 +238,12 @@ pub const Cause = enum(u8) {
     /// its last CALL was sent: for a slot, a sidecar's handshake or the
     /// mutation turn. Nothing applied.
     request_deadline = 22,
+    /// A sidecar handle's answer whose render's list places or removes
+    /// an element (protocol 23: `page.html(markup, { append: ... })`,
+    /// `page.remove(...)`), to a navigation of a page of the engine:
+    /// its document is the page whole, and only a call's answer or a
+    /// stream's event places or removes. None of its writes applied.
+    items_unplaceable = 23,
 };
 
 /// Every cause's kind, in one place.
@@ -256,6 +262,7 @@ pub fn kind_of(cause: Cause) Kind {
         .worker_queries_too_many,
         .worker_deadline,
         .items_undeliverable,
+        .items_unplaceable,
         => .limit,
         .answer_violation => .protocol,
         .commit_failed,

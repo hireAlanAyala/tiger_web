@@ -50,6 +50,11 @@ export const ItemKind = {
   html: 1,
   js: 2,
   signals: 3,
+  append: 4,
+  prepend: 5,
+  before: 6,
+  after: 7,
+  remove: 8,
 } as const;
 
 export const SlotState = {
@@ -65,7 +70,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 22;
+export const protocol_version = 23;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const submitted_dispatches_max = 1;
@@ -83,6 +88,7 @@ export const worker_processes_max = 16;
 export const worker_failure_body_max = 8616;
 export const items_max = 16;
 export const json_depth_max = 16;
+export const selector_max = 256;
 export const response_large_max = 131072;
 
 // === SHM Region Header (64 bytes) ===

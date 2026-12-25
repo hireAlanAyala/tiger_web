@@ -65,6 +65,18 @@ document.getElementById(id).click()
   "kissly.action.get_inventory(null, { filter: next })": function (values) { const { next } = values;
 kissly.action.get_inventory(null, { filter: next })
 },
+  "window.__seen = (window.__seen || []).concat([[document.getElementById(\"e-message\").textContent, document.getElementById(\"later\") !== null]])": function (values) { const {  } = values;
+window.__seen = (window.__seen || []).concat([[document.getElementById("e-message").textContent, document.getElementById("later") !== null]])
+},
+  "window.__lists = (window.__lists || []).concat([[...document.getElementById(\"places\").querySelectorAll(\"li, p\")].map((e) => e.textContent)])": function (values) { const {  } = values;
+window.__lists = (window.__lists || []).concat([[...document.getElementById("places").querySelectorAll("li, p")].map((e) => e.textContent)])
+},
+  "throw new Error(why)": function (values) { const { why } = values;
+throw new Error(why)
+},
+  "return Promise.reject(new Error(why))": function (values) { const { why } = values;
+return Promise.reject(new Error(why))
+},
 }
 const handlers = {
   0: { e: "input", t: "input", f: function ($ks, $kf, action, event) {

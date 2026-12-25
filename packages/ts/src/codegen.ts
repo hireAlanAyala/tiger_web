@@ -456,7 +456,7 @@ export interface OperationPhases {
    *  is skipped. */
   handle?: ((ctx: any, db: any) => unknown) | null;
   /** The page, a string, or a list of html, js and signals. */
-  render?: (ctx: any, db?: any) => unknown;
+  render?: (ctx: any, page: any) => unknown;
 }
 
 export const phases = table<OperationPhases>({\n`;

@@ -5,7 +5,10 @@
 //! (`worker_reads_check`); the operations workers name
 //! (`worker_targets`) and what each may be (`worker_targets_check`);
 //! and the project file's tables of them (`worker_failures`,
-//! `worker_operations`). In a file of their own because the scanner's
+//! `worker_operations`). And what a render writes on: its parameter
+//! `page` (`render_page_check`) and no import of the list it returned
+//! before (`render_list_imports_check`), checks of the same shape as
+//! `worker_db_not_named` and `operation_renamed`. In a file of their own because the scanner's
 //! tests are near the 256 KiB a file may have.
 
 const std = @import("std");
@@ -33,6 +36,8 @@ const worker_targets_check = annotation_binding.worker_targets_check;
 const operation_uses_check = body_checks.operation_uses_check;
 const sdk_imports_check = body_checks.sdk_imports_check;
 const worker_reads_check = body_checks.worker_reads_check;
+const render_page_check = body_checks.render_page_check;
+const render_list_imports_check = body_checks.render_list_imports_check;
 const worker_targets = body_checks.worker_targets;
 
 // --- The `// failed .operation` directive ---
@@ -498,6 +503,119 @@ test "action uses: the SDK's old name `operation`, imported from it, is refused 
     , "src/d.ts", &.{
         .{ .kind = .operation_renamed, .path = "src/d.ts", .line = 1, .column = 10 },
         .{ .kind = .operation_renamed, .path = "src/d.ts", .line = 2, .column = 10 },
+    });
+}
+
+// --- What a render writes on ---
+
+/// What `render_page_check` and `render_list_imports_check` say of one
+/// file, the scan's file 0: `expected`, and nothing from the walk.
+fn test_render_page(
+    arena: std.mem.Allocator,
+    content: []const u8,
+    path: []const u8,
+    expected: []const Expected,
+) !void {
+    const walked = try test_walk(arena, content, path);
+    try walked.expect_errors(&.{});
+    var diagnostics: Diagnostics = .{};
+    for (walked.annotations) |ann| {
+        if (ann.phase != .render) continue;
+        render_page_check(&diagnostics, ann, walked.files[0].content);
+    }
+    render_list_imports_check(&diagnostics, 0, walked.files[0], walked.annotations);
+    try build_diagnostic.expect_errors(walked.files, &diagnostics, expected);
+}
+
+test "render page: the second parameter named page, in a function, an arrow, with types" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    try test_render_page(arena,
+        \\import { esc, value, type Page, type RenderContext } from "tigerweb-node";
+        \\import { html } from "./markup.ts";
+        \\
+        \\// [render] .a
+        \\export function render(ctx: RenderContext, page: Page): void {
+        \\  page.html(html(esc(ctx.status)));
+        \\}
+        \\
+        \\// [render] .b
+        \\export const b_render = (_ctx: RenderContext, page: Page) => page.html("<p>b</p>");
+        \\
+        \\// [render] .c
+        \\export function c_render(ctx: { status: string /* , out */ }, page /* : Page */) {
+        \\  const note = { html: "x", js: 1, signals: [] };
+        \\  page.set({ n: value(1), html: note.html });
+        \\}
+    , "src/a.ts", &.{});
+
+    // A Zig render takes no page: its answer is its return.
+    try test_render_page(arena,
+        \\// [render] .a
+        \\pub fn render(ctx: Context) []const u8 {
+        \\    return "";
+        \\}
+    , "src/a.zig", &.{});
+}
+
+test "render page: another name, none, one parameter; the old list imported" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    try test_render_page(arena,
+        \\import { esc, html, signals } from "tigerweb-node";
+        \\import { js as code } from "tigerweb-node";
+        \\
+        \\// [render] .a
+        \\export function render(ctx, out) {
+        \\  out.html("<p>a</p>");
+        \\}
+        \\
+        \\// [render] .b
+        \\export function b_render(ctx) {
+        \\  return "<p>b</p>";
+        \\}
+        \\
+        \\// [render] .c
+        \\export const c_render = () => "<p>c</p>";
+        \\
+        \\// [render] .d
+        \\export const d_render = (ctx, pages) => pages.html("<p>d</p>");
+    , "src/a.ts", &.{
+        .{
+            .kind = .render_page_not_named,
+            .path = "src/a.ts",
+            .line = 5,
+            .column = 1,
+            .operation = "a",
+        },
+        .{
+            .kind = .render_page_not_named,
+            .path = "src/a.ts",
+            .line = 10,
+            .column = 1,
+            .operation = "b",
+        },
+        .{
+            .kind = .render_page_not_named,
+            .path = "src/a.ts",
+            .line = 15,
+            .column = 1,
+            .operation = "c",
+        },
+        .{
+            .kind = .render_page_not_named,
+            .path = "src/a.ts",
+            .line = 18,
+            .column = 1,
+            .operation = "d",
+        },
+        .{ .kind = .render_list_renamed, .path = "src/a.ts", .line = 1, .column = 15 },
+        .{ .kind = .render_list_renamed, .path = "src/a.ts", .line = 1, .column = 21 },
+        .{ .kind = .render_list_renamed, .path = "src/a.ts", .line = 2, .column = 10 },
     });
 }
 

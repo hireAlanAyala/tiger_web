@@ -3361,7 +3361,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             data: []const u8,
         ) ?CancelOutcome {
             assert(slot.stage == .handle_pending);
-            slot.sidecar.items_kept = Answers.items_kept(slot);
+            Answers.items_form_set(slot);
             if (SidecarAnswer.parse_handle_answer(&slot.sidecar, data, slot.reference)) |refusal| {
                 return switch (refusal) {
                     .violation => .violation,

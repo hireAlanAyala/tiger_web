@@ -32,7 +32,7 @@ const zig_exe = project_tests.zig_exe;
 const http_exchange = project_tests_client.http_exchange;
 
 const styled_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .show_styled
     \\// match GET /styled
@@ -49,9 +49,9 @@ const styled_source =
     \\}
     \\
     \\// [render] .show_styled
-    \\export function render(_ctx: RenderContext): string {
-    \\  return `<html><head><link rel="stylesheet" href="/assets/css/site.css"></head>
-    \\<body><p>Styled.</p></body></html>`;
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html(`<html><head><link rel="stylesheet" href="/assets/css/site.css"></head>
+    \\<body><p>Styled.</p></body></html>`);
     \\}
     \\
 ;

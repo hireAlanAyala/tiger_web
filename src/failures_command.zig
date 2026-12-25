@@ -579,7 +579,9 @@ fn handle_answer_decode(
 
 /// The render's list (protocol 19): `[item_count]` then per item
 /// `[kind][len: u32 BE][bytes]`. Each item a field: an html item by its
-/// size, a js or signals item as its JSON, which is one line. The page,
+/// size, a js or signals item as its JSON, which is one line, a
+/// placement by its selector and the size of its markup, a removal by
+/// its selector. The page,
 /// for a comparison line by line, is the html items joined, as the
 /// server sends them.
 fn items_decode(
@@ -606,12 +608,24 @@ fn items_decode(
             ) });
             continue;
         };
+        // A placement's selector ends at its line feed; a list the
+        // server refused may lack one, and is shown as it is.
+        const selector_end = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
         try fields.append(.{ .label = label, .value = switch (kind) {
             .html => try std.fmt.allocPrint(arena, "html {d} bytes", .{bytes.len}),
-            .js, .signals => try std.fmt.allocPrint(arena, "{s} {s}", .{
+            .js, .signals, .remove => try std.fmt.allocPrint(arena, "{s} {s}", .{
                 @tagName(kind),
                 try bytes_text(arena, bytes),
             }),
+            .append, .prepend, .before, .after => try std.fmt.allocPrint(
+                arena,
+                "{s} {s}, {d} bytes of html",
+                .{
+                    @tagName(kind),
+                    try bytes_text(arena, bytes[0..selector_end]),
+                    bytes.len - @min(bytes.len, selector_end + 1),
+                },
+            ),
         } });
         if (kind == .html) try joined.appendSlice(bytes);
     }

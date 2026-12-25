@@ -82,7 +82,25 @@
       "call_response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\ndata: html <p id=\"u\">café 😀  </p>\n\n",
       "document_response": "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 263\r\nConnection: keep-alive\r\nCache-Control: no-cache\r\nContent-Security-Policy: script-src 'self'; object-src 'none'; base-uri 'none'\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"utf-8\"><script src=/kissly-00112233445566778899aabbccddeeff.js></script></head><body><p id=\"u\">café 😀  </p><script type=\"kissly-answer\">\nat 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\n</script>",
       "stream_open": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n82\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\ndata: html <p id=\"u\">café 😀  </p>\n\n\r\n",
-      "stream_event": "82\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\ndata: html <p id=\"u\">café 😀  </p>\n\n\r\n"}
+      "stream_event": "82\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff a0156b35c45a3ca2e77fee24d8dcb434\ndata: html <p id=\"u\">café 😀  </p>\n\n\r\n"},
+    {"name": "placements and a removal, in order", "live": false, "sum": "7d733d0f4e3557e00b3b6a51997e1047",
+      "items": [{"kind": "append", "text": "#list\n<li id=\"r3\">three</li>"}, {"kind": "signals", "text": "{\"count\":3}"}, {"kind": "prepend", "text": "ul > li:first-child\n<b>new</b>"}, {"kind": "before", "text": "[data-row=\"7\"]\n<hr>"}, {"kind": "after", "text": ".cart\n<p id=\"a\">a\nb</p>\n"}, {"kind": "remove", "text": "#row-é"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff 7d733d0f4e3557e00b3b6a51997e1047\ndata: append #list\ndata: + <li id=\"r3\">three</li>\ndata: signals {\"count\":3}\ndata: prepend ul > li:first-child\ndata: + <b>new</b>\ndata: before [data-row=\"7\"]\ndata: + <hr>\ndata: after .cart\ndata: + <p id=\"a\">a\ndata: + b</p>\ndata: +\ndata: remove #row-é\n\n",
+      "script": null,
+      "document": null,
+      "call_response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff 7d733d0f4e3557e00b3b6a51997e1047\ndata: append #list\ndata: + <li id=\"r3\">three</li>\ndata: signals {\"count\":3}\ndata: prepend ul > li:first-child\ndata: + <b>new</b>\ndata: before [data-row=\"7\"]\ndata: + <hr>\ndata: after .cart\ndata: + <p id=\"a\">a\ndata: + b</p>\ndata: +\ndata: remove #row-é\n\n",
+      "document_response": null,
+      "stream_open": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n155\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff 7d733d0f4e3557e00b3b6a51997e1047\ndata: append #list\ndata: + <li id=\"r3\">three</li>\ndata: signals {\"count\":3}\ndata: prepend ul > li:first-child\ndata: + <b>new</b>\ndata: before [data-row=\"7\"]\ndata: + <hr>\ndata: after .cart\ndata: + <p id=\"a\">a\ndata: + b</p>\ndata: +\ndata: remove #row-é\n\n\r\n",
+      "stream_event": "155\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff 7d733d0f4e3557e00b3b6a51997e1047\ndata: append #list\ndata: + <li id=\"r3\">three</li>\ndata: signals {\"count\":3}\ndata: prepend ul > li:first-child\ndata: + <b>new</b>\ndata: before [data-row=\"7\"]\ndata: + <hr>\ndata: after .cart\ndata: + <p id=\"a\">a\ndata: + b</p>\ndata: +\ndata: remove #row-é\n\n\r\n"},
+    {"name": "a placement of nothing, and of an empty line", "live": false, "sum": "da006080b809c630a690b0f8073a6758",
+      "items": [{"kind": "append", "text": "#a\n"}, {"kind": "after", "text": "#b\n\n"}],
+      "event": "event: kissly\ndata: at 00112233445566778899aabbccddeeff da006080b809c630a690b0f8073a6758\ndata: append #a\ndata: +\ndata: after #b\ndata: +\ndata: +\n\n",
+      "script": null,
+      "document": null,
+      "call_response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff da006080b809c630a690b0f8073a6758\ndata: append #a\ndata: +\ndata: after #b\ndata: +\ndata: +\n\n",
+      "document_response": null,
+      "stream_open": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n91\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff da006080b809c630a690b0f8073a6758\ndata: append #a\ndata: +\ndata: after #b\ndata: +\ndata: +\n\n\r\n",
+      "stream_event": "91\r\nevent: kissly\ndata: at 00112233445566778899aabbccddeeff da006080b809c630a690b0f8073a6758\ndata: append #a\ndata: +\ndata: after #b\ndata: +\ndata: +\n\n\r\n"}
   ],
   "stream_end": "0\r\n\r\n",
   "stream_refusal": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nretry: 2500\n\n\r\n0\r\n\r\n",

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 import { assert, worker } from "tigerweb-node";
 
 // The most products one order holds. A handle makes at most 21 writes,
@@ -135,12 +135,12 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .create_order
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Order created</div>";
-    case "not_found": return '<div class="error">Product not found</div>';
-    case "insufficient_inventory": return '<div class="error">Insufficient inventory</div>';
-    case "too_many_products": return `<div class="error">An order holds at most ${order_products_max} products</div>`;
+    case "ok": page.html("<div>Order created</div>"); return;
+    case "not_found": page.html('<div class="error">Product not found</div>'); return;
+    case "insufficient_inventory": page.html('<div class="error">Insufficient inventory</div>'); return;
+    case "too_many_products": page.html(`<div class="error">An order holds at most ${order_products_max} products</div>`); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

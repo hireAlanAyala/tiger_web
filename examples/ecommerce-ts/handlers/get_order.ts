@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc, price, value } from "tigerweb-node";
 
 // An order's page, live: a browser that has it open is sent it again
@@ -12,7 +12,7 @@ import { esc, price, value } from "tigerweb-node";
 // open and sends the page again whenever a table it read (here
 // `orders`) is written.
 //
-// The render returns the whole document both times. A navigation shows
+// The render writes the whole document both times. A navigation shows
 // it; on the stream, the page's body is replaced by the new one's,
 // element by element, by id. Because the stream draws the whole body,
 // a call from this page cannot put markup in it: the retry's answer is
@@ -49,17 +49,20 @@ export function handle(ctx: HandleContext): string {
 }
 
 // [render] .get_order
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": {
       const o = ctx.prefetched.order;
-      return page(ctx.id, `<div id="order-line">Order ${esc(o.id)} &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}` +
+      page.html(orderPage(ctx.id, `<div id="order-line">Order ${esc(o.id)} &mdash; ${esc(String(o.status))} &mdash; ${price(o.total_cents)}` +
         (o.payment_status ? ` &mdash; payment: ${esc(o.payment_status)}` : ``) +
         (o.charge_id ? ` (${esc(o.charge_id)})` : ``) +
         (o.email_status ? ` &mdash; email: ${esc(o.email_status)}` : ``) +
-        `</div>` + retry_button(o.payment_status));
+        `</div>` + retry_button(o.payment_status)));
+      return;
     }
-    case "not_found": return page(ctx.id, '<div id="order-line" class="error">Order not found</div>');
+    case "not_found":
+      page.html(orderPage(ctx.id, '<div id="order-line" class="error">Order not found</div>'));
+      return;
   }
   throw new Error("unreachable: " + ctx.status);
 }
@@ -86,7 +89,7 @@ function retry_button(payment_status: string): string {
 // arrive after the stream has taken the button away. `retryMessage` is
 // what the retry's render sends when it was refused; a new retry
 // empties it first.
-function page(id: string, content: string): string {
+function orderPage(id: string, content: string): string {
   return `<!DOCTYPE html>
 <html>
 <head>

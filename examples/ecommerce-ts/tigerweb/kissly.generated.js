@@ -68,6 +68,8 @@ const closest = method(ofElement, 'closest')
 const matches = method(ofElement, 'matches')
 const append = method(ofElement, 'append')
 const prepend = method(ofElement, 'prepend')
+const before = method(ofElement, 'before')
+const after = method(ofElement, 'after')
 const remove = method(ofElement, 'remove')
 const insertAdjacentElement = method(ofElement, 'insertAdjacentElement')
 // Moving a node without resetting its state, where the browser has it.
@@ -98,7 +100,7 @@ function querySelectorAllIn(root, selector) {
     querySelectorAllOf(root, selector) : querySelectorAll(root, selector)
 }
 
-return { nodeType, nodeName, isConnected, parentNode, parentElement, firstChild, nextSibling, childNodes, nodeValue, nodeValueSet, textContent, textContentSet, contains, appendChild, insertBefore, removeChild, isEqualNode, addEventListener, dispatchEvent, tagName, localName, namespaceURI, attributes, firstElementChild, childElementCount, innerHTML, innerHTMLSet, getAttribute, setAttribute, hasAttribute, hasAttributes, removeAttribute, toggleAttribute, querySelector, querySelectorAll, closest, matches, append, prepend, remove, insertAdjacentElement, moveBefore, style, id, body, documentElement, title, titleSet, readyState, getElementById, createElement, createElementNS, createTextNode, createDocumentFragment, createTreeWalker, importNode, querySelectorAllOf, querySelectorAllIn };
+return { nodeType, nodeName, isConnected, parentNode, parentElement, firstChild, nextSibling, childNodes, nodeValue, nodeValueSet, textContent, textContentSet, contains, appendChild, insertBefore, removeChild, isEqualNode, addEventListener, dispatchEvent, tagName, localName, namespaceURI, attributes, firstElementChild, childElementCount, innerHTML, innerHTMLSet, getAttribute, setAttribute, hasAttribute, hasAttributes, removeAttribute, toggleAttribute, querySelector, querySelectorAll, closest, matches, append, prepend, before, after, remove, insertAdjacentElement, moveBefore, style, id, body, documentElement, title, titleSet, readyState, getElementById, createElement, createElementNS, createTextNode, createDocumentFragment, createTreeWalker, importNode, querySelectorAllOf, querySelectorAllIn };
 })();
 // ./vendor/morph.js
 const module1 = (() => {
@@ -694,6 +696,9 @@ const module2 = (() => {
 //   data: + <its next line>
 //   data: js {"code":"...","values":{...}}
 //   data: signals {...}
+//   data: append <selector>      (prepend, before, after alike)
+//   data: + <the first line of its markup>
+//   data: remove <selector>
 //   <blank line>
 // A document's answer script, appended after the document:
 //   <script type="kissly-answer">
@@ -702,7 +707,9 @@ const module2 = (() => {
 //   signals {...}
 //   </script>
 // An empty line of markup is `html` or `+` with nothing after it, with or
-// without the space: both read the same.
+// without the space: both read the same. A placement's item reads as its
+// selector, a line feed and its markup, as the server's list holds it; a
+// document's answer script holds none (protocol 23).
 
 class WireError extends Error {}
 
@@ -799,11 +806,14 @@ function answerRead(data) {
     const line = lines[i]
     if (line === '+' || line.startsWith('+ ')) {
       const last = items[items.length - 1]
-      if (last === undefined || last.kind !== 'html')
+      if (last === undefined || !(last.kind === 'html' || placements.includes(last.kind)))
         throw new WireError('a line of markup with no item above it')
       last.text += '\n' + line.slice(2)
     } else if (line === 'html' || line.startsWith('html ')) {
       items.push({ kind: 'html', text: line.slice(5) })
+    } else if (targetKind(line) !== null) {
+      const kind = targetKind(line)
+      items.push({ kind, text: line.slice(kind.length + 1) })
     } else {
       items.push(effectRead(line))
     }
@@ -819,6 +829,14 @@ function answerScriptRead(text) {
     throw new WireError('an answer script begins with its stamp: ' + excerpt(lines[0] ?? ''))
   return { build: stamp[1], sum: stamp[2], live: stamp[3] !== undefined,
     items: lines.slice(1).map(effectRead) }
+}
+
+// The kinds that name an element by a selector, its kind and selector one
+// line: the placements, whose markup follows on `+` lines, and a removal.
+const placements = ['append', 'prepend', 'before', 'after']
+function targetKind(line) {
+  for (const kind of [...placements, 'remove']) if (line.startsWith(kind + ' ')) return kind
+  return null
 }
 
 function effectRead(line) {
@@ -854,8 +872,13 @@ const module3 = (() => {
 //   3. Of two calls of one read action, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
-// Within an answer: its markup in the list's order, each top-level element
-// by its own check; then its signals and js in the list's order. Before
+// A placement or a removal (`page.html(markup, { append: selector })` and
+// its kin, `page.remove(selector)`) names its element by a selector, which
+// the engine reads at its turn; rule 2 holds for it then
+// (`placementAction`).
+// Within an answer: its pieces in the list's order, the order the render
+// wrote them in, each top-level element of a markup piece by its own check
+// and each signals and js piece in its turn. Before
 // all of it, an answer of another build applies its notice alone, and a
 // stream's event whose sum is the last that stream's key applied repeats
 // nothing (section 5). A sum is remembered only for what the page shows:
@@ -889,8 +912,8 @@ const module3 = (() => {
 //                 live action is answered by its stream's first event),
 //                 else null
 //   stream        { key, instance } for a stream's event, else null
-//   items         the answer's list, in order: { kind: 'js' }, { kind:
-//                 'signals' }, or { kind: 'html', targets } with one target
+//   items         the answer's list, in order: { kind } for a js, signals,
+//                 placement or removal item, or { kind: 'html', targets } with one target
 //                 per top-level element of its markup:
 //                   { kind: 'document', holds }
 //                   { kind: 'element', id, onPage, owner, holds }
@@ -904,11 +927,12 @@ const module3 = (() => {
 // The decision:
 //   apply        false: the answer is ignored whole, nothing of it applied
 //   reason       why, in words (development reports it; tests read it)
-//   steps        what to do, in order: { item, target, action } for each
-//                target of each html item ('apply', 'skip-no-id',
+//   steps        what to do, in the list's order: { item, target, action }
+//                for each target of an html item ('apply', 'skip-no-id',
 //                'skip-missing', 'skip-drawn', 'skip-nested' (a stream's
-//                markup where another stream drew), 'skip-out-of-date'), then
-//                { item, action: 'run' } for each js and signals item
+//                markup where another stream drew), 'skip-out-of-date'), and
+//                { item, action: 'run' } for every other item, in its place
+//                among them
 //   resolve      the call's promise resolves: every answer the engine
 //                finished with, an ignored one too, but an event of a
 //                replaced stream (its call was resolved when it was replaced)
@@ -1044,10 +1068,32 @@ function arrive(state, facts) {
   }
   if (key !== null)
     next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
+  return decided(next, true, 'applied', inOrder(facts, steps), true, false)
+}
+
+// The markup steps with a run step for each other item, in the
+// list's order: the order the render wrote them in is the order they are
+// applied in (docs/internal/decision-render-writes-to-page.md).
+function inOrder(facts, markup) {
+  const steps = []
+  let next = 0
   facts.items.forEach((item, index) => {
-    if (item.kind !== 'html') steps.push({ item: index, action: 'run' })
+    if (item.kind !== 'html') { steps.push({ item: index, action: 'run' }); return }
+    for (; next < markup.length && markup[next].item === index; next++) steps.push(markup[next])
   })
-  return decided(next, true, 'applied', steps, true, false)
+  assert(next === markup.length)
+  return steps
+}
+
+// An answer whose application stopped at a piece that failed (engine.js,
+// `received`): the pieces after it were not applied, so the page does not
+// show its stream's render, and the same render sent again is applied
+// again, not taken for shown (as for markup not applied, above).
+function unshown(state, key) {
+  assert(Object.hasOwn(state.streams, key))
+  const next = copy(state)
+  next.streams[key].lastSum = null
+  return next
 }
 
 // The check of one top-level element (section 7, step 2, and rule 2).
@@ -1061,6 +1107,23 @@ function targetAction(state, target, key) {
   const owner = target.kind === 'document' ? state.documentOwner : target.owner
   if (drawnByOther(owner) || target.holds.some(drawnByOther))
     return key === null ? 'skip-drawn' : 'skip-nested'
+  return 'apply'
+}
+
+// The check of a placement or a removal at its turn (rule 2), on the one
+// element its selector named then: what it changes is inside `element`
+// (append, prepend, remove) or beside it, in its parent (before, after).
+// What a stream drew, or holds inside what is removed, is changed only by
+// that stream. 'apply', 'skip-drawn' (a call's), or 'skip-nested' (another
+// stream's). What a stream places is not claimed for it: its next event
+// draws its part again whole.
+function placementAction(state, page, element, kind, key) {
+  assert(['append', 'prepend', 'before', 'after', 'remove'].includes(kind))
+  const drawnByOther = (owner) => owner !== null && owner !== key
+  const changed = kind === 'before' || kind === 'after' ? page.parent(element) : element
+  const owner = changed === null ? null : ownerOf(state, page, changed)
+  const held = kind === 'remove' ? heldBy(state, page, element) : []
+  if (drawnByOther(owner) || held.some(drawnByOther)) return key === null ? 'skip-drawn' : 'skip-nested'
   return 'apply'
 }
 
@@ -1114,7 +1177,7 @@ function assert(ok) {
   if (!ok) throw new Error('kissly: arrival: an assertion failed')
 }
 
-return { failureId, initial, opened, closed, targetFacts, isOpen, arrive, sameSumFirst, sameSumLater };
+return { failureId, initial, opened, closed, targetFacts, isOpen, arrive, unshown, placementAction, sameSumFirst, sameSumLater };
 })();
 // ./project.generated.js
 const module4 = (() => {
@@ -1151,23 +1214,23 @@ const routes = {
 const codes = {
 }
 const handlers = {
-  // handlers/get_order.ts:78:52
+  // handlers/get_order.ts:81:52
   0: { e: "click", t: "button", f: function ($ks, $kf, action, event) {
 $kf.retry()
 } },
 }
 const texts = {
-  // handlers/get_order.ts:78:71
+  // handlers/get_order.ts:81:71
   0: { k: "a", f: function ($ks, $kf) { return ($ks.retrying) } },
-  // handlers/get_order.ts:109:51
+  // handlers/get_order.ts:112:51
   1: { k: "t", f: function ($ks, $kf) { return ($ks.retryMessage) } },
 }
 const attrs = {
-  // handlers/get_order.ts:78:71
+  // handlers/get_order.ts:81:71
   0: { n: "disabled", t: "button", b: true, p: [0] },
 }
 const scripts = {
-  // handlers/get_order.ts:97:23
+  // handlers/get_order.ts:100:23
   0: { names: ["orderId", "retrying", "retryMessage"], first: [null, false, ""], functions: ["retry"], make: function ($ks, $kf, action) {
 async function retry() {
   $ks.retrying = true;
@@ -1480,43 +1543,72 @@ function declarationsApply() {
   functions = nextFunctions
 }
 
-// What the page's signals scripts will be once an answer's markup is in
-// place, checked before any of it is: the elements the page keeps (those
-// outside what the answer replaces) and the ones the answer brings. An
-// answer whose scripts cannot stand together (a script twice, a signal or
-// a function declared twice, a list that is not the table's) is refused
-// whole, and the page stays as it was. Returns why, or null.
+// What the page's signals scripts will be after each markup piece of an
+// answer is in place, checked before any of it is: the elements the page
+// keeps (those outside what the answer has replaced so far) and the ones
+// it has brought. The page is read again after each markup piece
+// (`piecesApply`), so each of those pages must stand, not only the last.
+// An answer whose scripts cannot stand together on one of them (a script
+// twice, a signal or a function declared twice, a list that is not the
+// table's) is refused whole, and the page stays as it was. Returns why,
+// or null.
 function declarationsRefusal(parsed, steps) {
   const replaced = []
   const brought = []
-  for (const step of steps) {
-    if (step.action !== 'apply') continue
-    const markup = parsed[step.item]
-    if (markup.document !== null) {
-      replaced.push(dom.body(document)); brought.push(dom.body(markup.document)); continue
+  for (const [index, step] of steps.entries()) {
+    const placement = step.action === 'run' ? parsed[step.item] : undefined
+    if (step.action === 'run' && placement === undefined) continue
+    if (placement !== undefined) {
+      if (!declarationsPlacement(placement, replaced, brought)) continue
+    } else {
+      if (step.action === 'apply') declarationsStep(parsed, step, replaced, brought)
+      const last = index + 1 === steps.length || steps[index + 1].item !== step.item
+      if (!last) continue
     }
-    const top = markup.tops[step.target]
-    // The element it replaces: the page's, or one an earlier item of this
-    // answer brings.
-    const id = dom.id(top)
-    let old = dom.getElementById(document, id)
-    for (const root of brought) {
-      if (old !== null) break
-      old = dom.id(root) === id ? root :
-        [...dom.querySelectorAll(root, '[id]')].find((element) => dom.id(element) === id) ?? null
+    const stay = [...scriptElements(document), ...brought.flatMap((root) => scriptElements(root))]
+      .filter((script) => !replaced.some((element) => dom.contains(element, script)))
+    try {
+      declarations(stay)
+    } catch (error) {
+      if (error instanceof PageError) return error.message
+      throw error
     }
-    if (old !== null) replaced.push(old)
-    brought.push(top)
-  }
-  const stay = [...scriptElements(document), ...brought.flatMap((root) => scriptElements(root))]
-    .filter((script) => !replaced.some((element) => dom.contains(element, script)))
-  try {
-    declarations(stay)
-  } catch (error) {
-    if (error instanceof PageError) return error.message
-    throw error
   }
   return null
+}
+
+// What a placement brings, and a removal takes away, for
+// `declarationsRefusal`: a removal's element as its selector names it
+// now, when it names one (one that names none or several stops the
+// answer at its turn). False when it changes no signals script.
+function declarationsPlacement(placement, replaced, brought) {
+  if (placement.malformed) return false
+  if (placement.kind !== 'remove') { brought.push(...placement.tops); return true }
+  let found
+  try { found = [...dom.querySelectorAllOf(document, placement.selector)] } catch { return false }
+  if (found.length !== 1) return false
+  replaced.push(found[0])
+  return true
+}
+
+// What one markup step replaces and brings, for `declarationsRefusal`.
+function declarationsStep(parsed, step, replaced, brought) {
+  const markup = parsed[step.item]
+  if (markup.document !== null) {
+    replaced.push(dom.body(document)); brought.push(dom.body(markup.document)); return
+  }
+  const top = markup.tops[step.target]
+  // The element it replaces: the page's, or one an earlier item of this
+  // answer brings.
+  const id = dom.id(top)
+  let old = dom.getElementById(document, id)
+  for (const root of brought) {
+    if (old !== null) break
+    old = dom.id(root) === id ? root :
+      [...dom.querySelectorAll(root, '[id]')].find((element) => dom.id(element) === id) ?? null
+  }
+  if (old !== null) replaced.push(old)
+  brought.push(top)
 }
 
 // --- handlers --------------------------------------------------------------
@@ -1889,6 +1981,14 @@ function factsOf(answer, call, stream) {
   const items = []
   const brought = new Set() // ids an earlier item of this answer brings
   answer.items.forEach((item, index) => {
+    if (placed(item.kind)) {
+      // Its elements are known to the pieces after it, as markup's are.
+      const placement = placementParse(item)
+      parsed[index] = placement
+      items.push({ kind: item.kind })
+      if (!placement.malformed) for (const id of placementIds(placement)) brought.add(id)
+      return
+    }
     if (item.kind !== 'html') { items.push({ kind: item.kind }); return }
     const markup = markupParse(item.text)
     parsed[index] = markup
@@ -1961,47 +2061,151 @@ function markupApply(parsed, step) {
   morph(old, top, 'outer')
 }
 
-// One signals or js item. Whatever it holds, the items after it are run.
-function effectRun(item) {
-  try { effectApply(item) } catch (error) {
-    failed(`a ${item.kind} item could not be run (the rest is still applied)`, error)
-  }
-}
+// A piece of an answer that could not be applied: its own words, said
+// when the answer stops at it (`received`).
+class PieceError extends Error {}
 
+// One signals or js item, in its turn. One that cannot be applied (it is not
+// what the server writes, its code was never compiled, its code throws)
+// throws, and the answer stops at it. A signal no script on the page
+// declares is not set, and said (client-light-state.md, "When an answer
+// arrives", 7): the page that called is not the one whose signals the
+// render named, which is no fault of the piece.
 function effectApply(item) {
   let value
   try { value = JSON.parse(item.text) } catch {
-    report(`a ${item.kind} item that is not JSON`, item.text.slice(0, 80)); return
+    throw new PieceError(`a ${item.kind} item that is not JSON: ${item.text.slice(0, 80)}`)
   }
   // The server writes an object for either kind; anything else is not its.
   if (value === null || typeof value !== 'object' || Array.isArray(value) ||
     (item.kind === 'js' && typeof value.code !== 'string')) {
-    report(`a ${item.kind} item that is not what the server writes (not run)`,
-      item.text.slice(0, 80)); return
+    throw new PieceError(`a ${item.kind} item that is not what the server writes: ` +
+      item.text.slice(0, 80))
   }
-  if (item.kind === 'signals') {
-    for (const [name, next] of Object.entries(value)) {
-      const entry = store.get(name)
-      if (entry === undefined) {
-        report('a signal no script on the page declares (not set)', name); continue
-      }
-      if (!primitive(next)) {
-        report('a signal value that is not a boolean, a finite number or a string',
-          name); continue
-      }
-      entry.value = next
-    }
-    remember(record.effects, ['signals', value])
-    return
-  }
-  if (!has(codes, value.code)) {
-    report('js code the build never compiled (not run)', value.code); return
-  }
+  if (item.kind === 'signals') { signalsSet(value); return }
+  if (!has(codes, value.code)) throw new PieceError(`js code the build never compiled: ${value.code}`)
   remember(record.effects, ['js', value.code])
-  try { codes[value.code](value.values) } catch (error) {
-    failed('a js item threw (the rest is still applied)', error);
-    report('a js item threw (the rest is still applied)', String(error))
+  const result = codes[value.code](value.values)
+  // Not awaited: what the code does after an `await` is outside the
+  // answer's order, and its failure is reported as a handler's is.
+  if (result instanceof Promise) {
+    result.catch((error) => {
+      failed('a js item\'s promise rejected (after the answer was applied)', error)
+      report('a js item\'s promise rejected (after the answer was applied)', String(error))
+    })
   }
+}
+
+// Every value is checked before any is set: a signals item is set whole or
+// throws.
+function signalsSet(value) {
+  for (const [name, next] of Object.entries(value)) {
+    if (!primitive(next)) {
+      throw new PieceError(`a signal value that is not a boolean, a finite number or a string: ${name}`)
+    }
+  }
+  for (const [name, next] of Object.entries(value)) {
+    const entry = store.get(name)
+    if (entry === undefined) { report('a signal no script on the page declares (not set)', name); continue }
+    entry.value = next
+  }
+  remember(record.effects, ['signals', value])
+}
+
+// --- placement and removal ---------------------------------------------------
+
+// The kinds that put markup next to one element a selector names
+// (`page.html(markup, { append | prepend | before | after: selector })`),
+// and the one that takes an element away (`page.remove(selector)`).
+const placements = new Set(['append', 'prepend', 'before', 'after'])
+const placed = (kind) => placements.has(kind) || kind === 'remove'
+
+// A placement's or a removal's item as the wire carries it: its selector, a
+// line feed and its markup; a removal's selector alone. The markup is
+// parsed with the answer's (`factsOf`), so that its elements' ids are known
+// to the pieces after it. -> { kind, selector, markup, tops, nodes, fragment } or
+// { kind, malformed } for an item that is not what the server writes.
+function placementParse(item) {
+  if (item.kind === 'remove') {
+    if (item.text.includes('\n')) return { kind: item.kind, malformed: true }
+    return { kind: item.kind, selector: item.text, markup: null, tops: [], nodes: [], fragment: null }
+  }
+  const at = item.text.indexOf('\n')
+  if (at < 1) return { kind: item.kind, malformed: true }
+  const markup = item.text.slice(at + 1)
+  const template = dom.createElement(document, 'template')
+  dom.innerHTMLSet(template, markup)
+  const fragment = template.content
+  const tops = []
+  const nodes = [] // its top elements and comments, for `markersMissing`
+  for (let node = dom.firstChild(fragment); node !== null; node = dom.nextSibling(node)) {
+    if (dom.nodeType(node) === Node.ELEMENT_NODE) tops.push(node)
+    if (dom.nodeType(node) !== Node.TEXT_NODE) nodes.push(node)
+  }
+  return { kind: item.kind, selector: item.text.slice(0, at), markup, tops, nodes, fragment }
+}
+
+// The ids of a placement's elements, its top ones and those inside them.
+function placementIds(placement) {
+  const ids = []
+  for (const top of placement.tops) {
+    if (dom.id(top) !== '') ids.push(dom.id(top))
+    for (const element of dom.querySelectorAll(top, '[id]')) ids.push(dom.id(element))
+  }
+  return ids
+}
+
+// The one element `selector` names on the page now. A selector the browser
+// does not read, or one that names none or several, stops the answer: the
+// render wrote it for one element it marked.
+function placementTarget(placement) {
+  let found
+  try { found = [...dom.querySelectorAllOf(document, placement.selector)] } catch (error) {
+    throw new PieceError(`${placement.kind}: ${JSON.stringify(placement.selector)} is no ` +
+      `selector this browser reads (${error.message})`)
+  }
+  if (found.length !== 1) {
+    throw new PieceError(`${placement.kind}: ${JSON.stringify(placement.selector)} matched ` +
+      `${found.length} elements; it names exactly one`)
+  }
+  return found[0]
+}
+
+// A placement or a removal, in its turn. Rule 2 holds as for markup: what a
+// stream drew, a call does not change (arrival.js, `placementAction`); one
+// it may not is said and not applied, as markup is, and the answer goes on.
+// Returns whether it was applied.
+function placementApply(placement, key) {
+  if (placement.malformed) {
+    throw new PieceError(`a ${placement.kind} item that is not what the server writes`)
+  }
+  const target = placementTarget(placement)
+  const action = arrival.placementAction(state, page, target, placement.kind, key)
+  if (action !== 'apply') {
+    const words = placement.kind === 'remove' ? 'removal' : 'placement'
+    report(`${words} not applied (${action})`, `${placement.kind} ${placement.selector}`)
+    return false
+  }
+  if (placement.kind === 'remove') {
+    dom.remove(target)
+    remember(record.effects, ['remove', placement.selector])
+    return true
+  }
+  // An id is one element's: markup placed with an id the page has already
+  // would make two. Markup that replaces an element by its id is
+  // `page.html(markup)` with no place.
+  for (const id of placementIds(placement)) {
+    if (dom.getElementById(document, id) !== null) {
+      throw new PieceError(`${placement.kind}: the markup holds an element of id ` +
+        `${JSON.stringify(id)}, and the page has one; page.html(markup) with no place ` +
+        `replaces an element by its id`)
+    }
+  }
+  if (development) markersMissing(placement.markup, placement.nodes)
+  const insert = { append: dom.append, prepend: dom.prepend, before: dom.before, after: dom.after }
+  insert[placement.kind](target, placement.fragment)
+  remember(record.effects, [placement.kind, placement.selector])
+  return true
 }
 
 // One answer, in one uninterrupted step. `via` names how it came, for the
@@ -2048,6 +2252,7 @@ function received(answer, via, call, stream) {
     return decision
   }
   if (development) {
+    // A placement's are checked at its turn (`placementApply`).
     const applied = new Set(
       decision.steps.filter((step) => step.action === 'apply').map((step) => step.item))
     for (const item of applied) {
@@ -2059,24 +2264,61 @@ function received(answer, via, call, stream) {
   // The engine's own line in the failure notice's element is not markup an
   // answer may morph: taken out, and put back after (liveNotice).
   if (liveNoticeElement !== null) dom.remove(liveNoticeElement)
-  inStep = true
-  try {
-    // The markup first, then the page read again from what it put in
-    // place, then the signals and js (arrival.js orders the steps so).
-    for (const step of decision.steps) if (step.action !== 'run') markupApply(parsed, step)
-    pageRead()
-    for (const step of decision.steps) if (step.action === 'run') effectRun(answer.items[step.item])
-  } catch (error) {
-    failed('an answer could not be applied', error)
-  } finally {
-    inStep = false
-  }
-  redraw()
+  const { stopped, partial } = piecesApply(answer, parsed, decision.steps, stream)
+  if ((stopped !== null || partial) && stream !== null) state = arrival.unshown(state, stream.key)
   liveNotice()
   remember(record.applyMs, performance.now() - started)
   if (development) unmarkedBraces(dom.body(document))
   keptRun()
   return decision
+}
+
+// The pieces of an answer in the order the render wrote them, in one
+// uninterrupted step (docs/internal/decision-render-writes-to-page.md).
+// After each markup piece the page is read again from what it put in place
+// (its handlers, signals and bindings), and after each piece the page is
+// redrawn: a js piece after a signals piece sees the page those values
+// draw, and markup after a js piece is not yet there when the code runs. A
+// piece that cannot be applied stops the answer there: the pieces after it
+// are not applied, because each was written assuming the ones before it
+// worked; what was applied stays, nothing is undone. A placement or a
+// removal is read again after as markup is. Returns the error it stopped
+// at, or null, and whether a placement or a removal was not applied (rule
+// 2), which leaves a stream's event unshown as markup not applied does.
+function piecesApply(answer, parsed, steps, stream) {
+  inStep = true
+  let index = 0
+  let partial = false
+  try {
+    while (index < steps.length) {
+      const step = steps[index]
+      if (step.action === 'run' && placed(answer.items[step.item].kind)) {
+        if (!placementApply(parsed[step.item], stream === null ? null : stream.key)) partial = true
+        index += 1
+        pageRead()
+      } else if (step.action === 'run') {
+        effectApply(answer.items[step.item])
+        index += 1
+      } else {
+        for (; index < steps.length && steps[index].item === step.item; index++) {
+          markupApply(parsed, steps[index])
+        }
+        pageRead()
+      }
+      redraw()
+    }
+    return { stopped: null, partial }
+  } catch (error) {
+    const piece = index < steps.length ? steps[index].item + 1 : steps.length
+    const what = `piece ${piece} of ${answer.items.length} could not be applied; the pieces after it were not`
+    failed(what, error)
+    report(what, error instanceof PieceError ? error.message : String(error))
+    // What was applied before it is on the page: read and drawn as it is.
+    try { pageRead(); redraw() } catch (again) { failed('the page could not be read again', again) }
+    return { stopped: error, partial }
+  } finally {
+    inStep = false
+  }
 }
 
 // The page's handlers, signals and bindings, read from what is on it.
@@ -2664,6 +2906,25 @@ function answerScriptFind() {
   }
 }
 
+// A navigation's js and signals pieces, in the order the render wrote
+// them, each after the page is filled and drawn: its markup is the
+// document, all of it in place before the engine runs, so these come after
+// every markup piece whatever their place in the list
+// (docs/internal/decision-render-writes-to-page.md, "The first load"). One
+// that cannot be applied stops the rest, as in an answer.
+function documentPiecesApply(items) {
+  for (const [index, item] of items.entries()) {
+    try { effectApply(item) } catch (error) {
+      const what = `piece ${index + 1} of the document's ${items.length} js and signals ` +
+        'pieces could not be applied; the pieces after it were not'
+      failed(what, error)
+      report(what, error instanceof PieceError ? error.message : String(error))
+      return
+    }
+    redraw()
+  }
+}
+
 function init() {
   const started = performance.now()
   try {
@@ -2676,7 +2937,7 @@ function init() {
     pageRead()
     ready = true
     // The document's js and signals items, once the page is filled.
-    if (answer !== null) for (const item of answer.items) effectRun(item)
+    if (answer !== null) documentPiecesApply(answer.items)
     redraw()
     keptRun()
     remember(record.applyMs, performance.now() - started)

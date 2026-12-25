@@ -1,15 +1,19 @@
-// What a render returns (items.ts): `html`, `js` and `signals`, the list
-// `renderItems` makes of a render's return, and the items as the handle
-// answer encodes them (answer.ts, `handleAnswerEncode`), protocol 19.
-// Each item the SDK makes is one the server takes (sidecar_answer.zig,
+// What a render writes (items.ts): the pieces `page.html`, `page.set`
+// and `page.run` add to a page's list, in order, the page sealed when the
+// render returns (`pageSeal`), and the pieces as the handle answer
+// encodes them (answer.ts, `handleAnswerEncode`), protocol 19. Each
+// piece the SDK makes is one the server takes (sidecar_answer.zig,
 // `item_check`): the JSON one line, no control byte, no `<`, nested at
-// most `json_depth_max` deep; what it would refuse throws here first.
+// most `json_depth_max` deep; what it would refuse throws here first, at
+// the call that wrote it.
 //
 // Run: npx tsx packages/ts/test/items_test.ts
 
-import { html, js, signals, value, renderItems, type RenderItem } from "../src/items.ts";
+import { pageMake, pageSeal, value, type Page, type RenderItem } from "../src/items.ts";
 import { handleAnswerEncode } from "../src/answer.ts";
-import { ItemKind, items_max, json_depth_max, page_max } from "../src/protocol_generated.ts";
+import {
+  ItemKind, items_max, json_depth_max, page_max, selector_max,
+} from "../src/protocol_generated.ts";
 
 let passed = 0;
 
@@ -31,12 +35,25 @@ function throws(run: () => unknown, words: string, msg: string): void {
   check(false, `${msg}: it did not throw`);
 }
 
+/// The one piece `write` puts on a fresh page.
+function one(write: (page: Page) => void): RenderItem {
+  const page = pageMake();
+  write(page);
+  const items = pageSeal(page);
+  check(items.length === 1, "one piece", items.length);
+  return items[0];
+}
+const html = (markup: string) => one((page) => page.html(markup));
+const js = (code: string, values?: Record<string, unknown>) => one((page) => page.run(code, values));
+const signals = (values: Record<string, boolean | number | string>) =>
+  one((page) => page.set(values));
+
 // --- html
 check(html("<p>a</p>").kind === "html" && html("<p>a</p>").text === "<p>a</p>", "html: as given");
 check(html("a\tb\nc\r").text === "a\tb\nc\r", "html: tab, line feed and carriage return kept");
 throws(() => html("a\x00b"), "control character U+0000 at 1", "html: NUL refused");
 throws(() => html("\x7f"), "U+007F", "html: DEL refused");
-throws(() => html(5 as any), "markup is a number; it is a string", "html: not a string");
+throws(() => html(5 as any), "page.html(markup): markup is a number; it is a string", "html: not a string");
 
 // --- js
 const run = js("document.getElementById(id).scrollIntoView()", { id: "m-</script>" });
@@ -49,7 +66,7 @@ check(js("x()").text === '{"code":"x()","values":{}}', "js: values default to {}
 const separators = js("a<b\u2028\u2029\x7f\n");
 check(separators.text === '{"code":"a\\u003cb\\u2028\\u2029\\u007f\\n","values":{}}',
   "js: line separators, DEL escaped", separators.text);
-throws(() => js(1 as any), "code is a number; it is a string", "js: code not a string");
+throws(() => js(1 as any), "page.run(code, values): code is a number; it is a string", "js: code not a string");
 throws(() => js("x", [] as any), "values is an array", "js: values an array");
 throws(() => js("x", new Date() as any), "values is an object; it is a plain object",
   "js: values of a class");
@@ -71,56 +88,63 @@ throws(() => signals({ n: NaN }), '"n" is NaN; a signal is a boolean', "signals:
 throws(() => signals({ n: Infinity }), "Infinity", "signals: Infinity");
 throws(() => signals({ n: null } as any), '"n" is null', "signals: null");
 throws(() => signals({ n: {} } as any), '"n" is an object', "signals: an object");
-throws(() => signals([] as any), "values is an array", "signals: an array");
+throws(() => signals([] as any), "page.set(values): values is an array", "signals: an array");
 
-// --- value: the encoder for a script, a signal's first value as JSON
-check(value("a") === '"a"', "value: a string is a JSON string");
-check(value(12.5) === "12.5", "value: a number");
-check(value(-0) === "0", "value: minus zero is 0, as JSON writes it");
-check(value(true) === "true" && value(false) === "false", "value: a boolean");
-check(value("</script><!--x") === '"\\u003c/script>\\u003c!--x"',
-  "value: no </script ends the script and no <!-- begins a comment", value("</script><!--x"));
-check(value("a\u2028b\u2029c\x7f") === '"a\\u2028b\\u2029c\\u007f"',
-  "value: U+2028, U+2029 and DEL escaped", value("a\u2028b\u2029c\x7f"));
-check(value('q"\\\n') === '"q\\"\\\\\\n"', "value: JSON's own escapes, one line");
-check(!value("a\nb").includes("\n"), "value: one line");
-for (const given of ["</script>", "<!--", "\u2028", "x\u2029y", "{}", "a\x7f", "é😀"]) {
-  check(JSON.parse(value(given)) === given, "value: reads back as given", given);
-}
-throws(() => value(null as any), "value(null)", "value: null is no signal's value");
-throws(() => value({} as any), "value(an object)", "value: an object is no signal's value");
-throws(() => value([] as any), "value(an array)", "value: an array is no signal's value");
-throws(() => value(NaN), "value(NaN)", "value: NaN is no JSON number");
-throws(() => value(Infinity), "value(Infinity)", "value: Infinity is no JSON number");
-throws(() => value(undefined as any), "value(undefined)", "value: undefined");
-// The same escaping as the items' JSON: one implementation.
-check(signals({ s: "</script>\u2028" }).text === '{"s":' + value("</script>\u2028") + "}",
-  "value: escapes as the items' JSON does");
-
-// --- renderItems
-const page = renderItems("<p>x</p>");
-check(page.length === 1 && page[0].kind === "html" && page[0].text === "<p>x</p>",
-  "a string is one html item");
-throws(() => renderItems("a\x01"), "the page holds the control character U+0001",
-  "a string with a control character");
-throws(() => renderItems({}), "render returned object; a render returns the page, a string, or",
-  "an object refused");
-throws(() => renderItems(undefined), "render returned undefined", "undefined refused");
-throws(() => renderItems(["<p>"]), "item 1 of the list render returned is a string",
-  "a string in a list refused");
-throws(() => renderItems([html("a"), { kind: "html", text: "b" }]),
-  "item 2 of the list render returned is an object", "an object made by hand refused");
-const many = Array.from({ length: items_max }, () => html("a"));
-check(renderItems(many).length === items_max, "items_max items");
-throws(() => renderItems([...many, html("a")]), `render returned ${items_max + 1} items; the ` +
-  `most is ${items_max}`, "one more refused");
-check(renderItems([]).length === 0, "an empty list");
-check(renderItems([html("<!DOCTYPE html><p>"), js("x()"), signals({})]).length === 3,
-  "a document beside js and signals");
-throws(() => renderItems([html("<p>"), html("  <HTML lang=en>")]),
-  "item 2 of the list render returned is a whole document", "a document beside html");
-throws(() => renderItems([html("\n<!doctype html>"), html("<p>")]), "item 1",
-  "a document first, beside html");
+// --- the page: one list, in the order written, sealed when the render
+// returns
+const ordered = pageMake();
+ordered.set({ a: 1 });
+ordered.html("<p id=x>x</p>");
+ordered.run("y()");
+ordered.html("<p id=z>z</p>");
+const list = pageSeal(ordered);
+check(list.map((each) => each.kind).join(",") === "signals,html,js,html", "in the order written",
+  list.map((each) => each.kind));
+check(Object.isFrozen(list), "the list is sealed");
+throws(() => ordered.html("<p>"), "page.html(markup): called after the render returned",
+  "a call after the seal");
+throws(() => ordered.set({ a: 2 }), "page.set(values): called after the render returned",
+  "set after the seal");
+throws(() => ordered.run("x()"), "page.run(code, values): called after the render returned",
+  "run after the seal");
+throws(() => pageSeal(ordered), "sealed already", "sealed twice");
+throws(() => pageSeal(pageMake()), "the render wrote nothing on page", "an empty page");
+check(Object.isFrozen(pageMake()), "a page's methods cannot be replaced");
+// The limit on pieces, at the call that passes it.
+const full = pageMake();
+for (let i = 0; i < items_max; i++) full.html("a");
+throws(() => full.set({ a: 1 }), `page.set(values): piece ${items_max + 1} of the page; a ` +
+  `render writes at most ${items_max} pieces`, "one piece more, at its call");
+// Caught by the render, the page stays refused.
+throws(() => pageSeal(full), `piece ${items_max + 1} of the page`, "refused at the seal");
+const many = pageMake();
+for (let i = 0; i < items_max; i++) many.run("x()");
+check(pageSeal(many).length === items_max, "items_max pieces");
+// The page's markup is held to page_max at the call.
+const big = pageMake();
+big.html("a".repeat(page_max - 1));
+throws(() => big.html("é"), `the page's markup would be ${page_max + 1} bytes; the most a ` +
+  `response carries is ${page_max}`, "markup over page_max at its call, in UTF-8 bytes");
+throws(() => pageSeal(big), `${page_max + 1} bytes`, "page_max refused at the seal");
+const exact = pageMake();
+exact.html("a".repeat(page_max - 2));
+exact.html("é");
+check(pageSeal(exact).length === 2, "markup of page_max bytes");
+// A document is the only markup of its page.
+const documented = pageMake();
+documented.html("<!DOCTYPE html><p>");
+documented.run("x()");
+documented.set({});
+check(pageSeal(documented).length === 3, "a document beside run and set");
+throws(() => { const p = pageMake(); p.html("<p>"); p.html("  <HTML lang=en>"); },
+  "a whole document", "a document after markup");
+throws(() => { const p = pageMake(); p.html("\n<!doctype html>"); p.html("<p>"); },
+  "a whole document", "markup after a document");
+// A refused piece is not written: the list holds what was before it.
+const kept = pageMake();
+kept.html("<p>");
+throws(() => kept.html("a\x01"), "control character U+0001", "a control character");
+check(pageSeal(kept).length === 1, "the refused piece is not on the list");
 
 // --- handleAnswerEncode: the items after the dispatches.
 const buf = new Uint8Array(1024);
@@ -146,9 +170,59 @@ check(new TextDecoder().decode(two.subarray(head + 13)) === '{"a":1}', "nothing 
 const large = new Uint8Array(page_max + 64);
 const largeView = new DataView(large.buffer);
 throws(() => handleAnswerEncode(large, largeView, 0, "op", "ok", { kind: "none" }, false, [], [],
-  [html("a".repeat(page_max - 1)), html("bb")]), `the page is ${page_max + 1} bytes`,
-  "two html items over page_max together");
+  [{ kind: "html", text: "a".repeat(page_max - 1) }, { kind: "html", text: "bb" }]),
+  `the page is ${page_max + 1} bytes`, "two html items over page_max together, at the encoder too");
 throws(() => encode([html("a".repeat(2000))]), "its items are 2005 bytes, and the answer has " +
   `room for ${1024 - head - 1}`, "items over the buffer");
+
+// --- placement and removal (protocol 23)
+for (const kind of ["append", "prepend", "before", "after"] as const) {
+  const item = one((page) => page.html("<li id=\"r\">x</li>", { [kind]: "#list" } as any));
+  check(item.kind === kind && item.text === "#list\n<li id=\"r\">x</li>",
+    `${kind}: its selector, a line feed, its markup`, item);
+}
+check(one((page) => page.remove("ul > li:last-child")).text === "ul > li:last-child",
+  "remove: its selector alone");
+const placedOrder = (() => {
+  const page = pageMake();
+  page.html("<b id=\"a\">a</b>");
+  page.html("<i>n</i>", { append: "#a" });
+  page.set({ n: 1 });
+  page.remove("#old");
+  page.html("<hr>", { before: ".x" });
+  return pageSeal(page).map((item) => item.kind);
+})();
+check(JSON.stringify(placedOrder) === '["html","append","signals","remove","before"]',
+  "placements and removals keep their place in the order written", placedOrder);
+throws(() => one((page) => page.html("x", { append: "" })), "the selector is empty",
+  "placement: an empty selector");
+throws(() => one((page) => page.remove("a\nb")), "control character U+000A",
+  "remove: a line feed in the selector");
+throws(() => one((page) => page.remove("x".repeat(selector_max + 1))),
+  `the selector is ${selector_max + 1} bytes; a selector is at most ${selector_max}`,
+  "remove: a selector past selector_max");
+check(one((page) => page.remove("é".repeat(selector_max / 2))).kind === "remove",
+  "remove: a selector of selector_max bytes, counted in UTF-8");
+throws(() => one((page) => page.remove("\ud800")), "lone surrogate", "remove: a lone surrogate");
+throws(() => one((page) => page.remove(7 as any)), "selector is a number", "remove: not a string");
+throws(() => one((page) => page.html("x", { append: "#a", before: "#b" } as any)),
+  'place has "append", "before"', "placement: two places");
+throws(() => one((page) => page.html("x", { inside: "#a" } as any)), 'place has "inside"',
+  "placement: a key that is no place");
+throws(() => one((page) => page.html("x", "#a" as any)), "place is a string",
+  "placement: a selector with no place");
+throws(() => one((page) => page.html("<!doctype html><p>x</p>", { append: "#a" })),
+  "is not placed", "placement: a whole document");
+throws(() => one((page) => { page.html("<!doctype html><p>x</p>"); page.html("y", { append: "#a" }); }),
+  "is the only markup of its page", "placement: beside a document");
+// Its markup counts toward page_max; its selector does not.
+throws(() => one((page) => { page.html("a".repeat(page_max)); page.html("b", { after: "#a" }); }),
+  `the page's markup would be ${page_max + 1} bytes`, "placement: markup over page_max");
+check(one((page) => page.html("a".repeat(page_max), { after: "#" + "s".repeat(200) })).kind === "after",
+  "placement: page_max of markup beside its selector");
+// The encoder counts its markup as the server does.
+throws(() => handleAnswerEncode(large, largeView, 0, "op", "ok", { kind: "none" }, false, [], [],
+  [{ kind: "html", text: "a".repeat(page_max - 1) }, { kind: "append", text: "#x\nbb" }]),
+  `the page is ${page_max + 1} bytes`, "a placement's markup over page_max, at the encoder too");
 
 console.log(`items_test: ${passed} assertions passed`);

@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 import { worker } from "tigerweb-node";
 
 // [route] .update_product
@@ -56,11 +56,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .update_product
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return '<div class="product">Updated</div>';
-    case "not_found": return '<div class="error">Product not found</div>';
-    case "version_conflict": return '<div class="error">Version conflict</div>';
+    case "ok": page.html('<div class="product">Updated</div>'); return;
+    case "not_found": page.html('<div class="error">Product not found</div>'); return;
+    case "version_conflict": page.html('<div class="error">Version conflict</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

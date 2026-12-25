@@ -31,7 +31,7 @@ import {
   type SessionAnswer, Write,
 } from "./answer.ts";
 import { HandlerRandom } from "./random.ts";
-import { renderItems, type RenderItem } from "./items.ts";
+import { pageMake, pageSeal, type RenderItem } from "./items.ts";
 import {
   ResultFlag, failure_text_max, frame_max, body_max_default, operation_context_size,
 } from "./protocol_generated.ts";
@@ -54,7 +54,7 @@ export interface OperationEntry {
   route?: (req: any) => any;
   prefetch?: (ctx: any, db: any) => any;
   handle?: ((ctx: any, db: any) => unknown) | null;
-  render?: (ctx: any, db?: any) => unknown;
+  render?: (ctx: any, page: any) => unknown;
 }
 
 /** A worker, as the generated workers table holds it: its function,
@@ -432,7 +432,7 @@ const asyncRefusals: Record<(typeof synchronousPhases)[number], string> = {
     "(`return { order: db.query(...) }`); the server reads it.",
   handle: "Its writes and status are taken when it returns: what it does after an " +
     "`await` is lost. Work that waits belongs in a worker.",
-  render: "The page is what it returns, when it returns.",
+  render: "Its answer is what it writes on page before it returns: the page is sealed then.",
 };
 for (const [operation, entry] of Object.entries(phases)) {
   for (const phase of synchronousPhases) {
@@ -941,6 +941,32 @@ function dispatchSubmittedPrefetch(
 
 /// What a handler's function threw, named as the annotation names the
 /// function, with the stack of the original.
+/// Seals a page whose render failed, so that a call on it kept past the
+/// render (a timer the guard did not stop, a reference stored) throws.
+function pageSealQuiet(page: ReturnType<typeof pageMake>): void {
+  try {
+    pageSeal(page);
+  } catch {
+    // The render failed already; why the page is refused adds nothing.
+  }
+}
+
+/// Why a render that returned something is refused, in the words of the
+/// shape it is most likely written in.
+function returnedRefusal(returned: unknown): string {
+  const page = "a render writes its answer on its second parameter, page, and returns " +
+    "nothing";
+  if (typeof returned === "string") {
+    return `render returned a string; ${page}: page.html(markup)`;
+  }
+  if (Array.isArray(returned)) {
+    return `render returned a list; ${page}: html(...), signals(...) and js(...) in a list ` +
+      `are page.html(...), page.set(...) and page.run(...), called in the order the browser ` +
+      `applies them`;
+  }
+  return `render returned ${returned === null ? "null" : typeof returned}; ${page}`;
+}
+
 function phaseError(phase: string, operation: string, e: any): Error {
   const error = new Error(`[${phase}] .${operation}: ${e?.message ?? e}`);
   if (e?.stack) error.stack = `${error.message}\n${String(e.stack).split("\n").slice(1).join("\n")}`;
@@ -1014,22 +1040,29 @@ function handleRender(
     rc.action = opName; rc.id = id; rc.now = ctx.now; rc.status = status;
     rc.visitor = ctx.visitor; rc.user = ctx.user; rc.dispatch = ctx.dispatch;
     rc.data = body; rc.prefetched = prefetched;
+    // A page of its own for this CALL: what the render writes on it is
+    // the answer's list, in the order written (items.ts).
+    const page = pageMake();
     let returned: unknown;
     try {
-      returned = phaseRun("render", renderFn, rc);
+      returned = phaseRun("render", renderFn, rc, page);
     } catch (e: any) {
+      pageSealQuiet(page);
       throw phaseError("render", opName, e);
     }
     if (thenable(returned)) {
       settleIgnored(returned);
+      pageSealQuiet(page);
       throw phaseError("render", opName, `render returned a promise; ${notAsync}`);
     }
-    // The page, a string, or a list of html, js and signals (items.ts).
-    // Anything else would be made into some: an object as "[object
-    // Object]", undefined as an empty page. Refused as a promise is:
-    // the request fails, nothing it wrote is sent.
+    // A render returns nothing: what it returned would be lost, and the
+    // old shape (a string, a list of html, js and signals) is said so.
+    if (returned !== undefined) {
+      pageSealQuiet(page);
+      throw phaseError("render", opName, returnedRefusal(returned));
+    }
     try {
-      items = renderItems(returned);
+      items = pageSeal(page);
     } catch (e: any) {
       throw phaseError("render", opName, e);
     }

@@ -699,7 +699,7 @@ pub const LiteralRead = struct {
     holes: []const literals_reader.Hole,
     /// Its markup, when it is markup.
     tokens: ?*const html.Tokens,
-    /// The code of `js(code, values)`.
+    /// The code of `page.run(code, values)`.
     js_code: bool,
 };
 

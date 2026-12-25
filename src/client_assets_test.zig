@@ -662,8 +662,8 @@ test "client_assets: a literal's refusals, each at the path: none is left" {
         try testing.expect(page.list.errors_total >= 1);
     }
 
-    // The code of `js()`.
-    const code = "export const page = () => `<p>${js(\"x.src = '/assets/img/logo.png'\")}</p>`;\n";
+    // The code of `page.run()`.
+    const code = "page.run(\"x.src = '/assets/img/logo.png'\");\n";
     const scripted = try page_build(arena, &project.table, code);
     var in_code: u32 = 0;
     for (scripted.list.errors_slice()) |found| {

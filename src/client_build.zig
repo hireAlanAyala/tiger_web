@@ -38,6 +38,7 @@ const diagnostic = @import("build_diagnostic.zig");
 const html = @import("client_html.zig");
 const js = @import("client_js.zig");
 const literals_reader = @import("client_literals.zig");
+const client_selector = @import("client_selector.zig");
 const closure_reader = @import("client_closure.zig");
 const markup = @import("client_markup.zig");
 const client_engine = @import("client_engine.zig");
@@ -63,8 +64,8 @@ pub const Operation = struct {
     read: bool,
 };
 
-/// A `[render]`'s body, for the rule that a read's render sends no
-/// signal the browser's code assigns.
+/// A `[render]`'s body, for the rules that a render returns no value
+/// and that a read's render sets no signal the browser's code assigns.
 pub const Render = struct { file: u16, body: Span, read: bool };
 
 pub const Input = struct {
@@ -152,6 +153,8 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
             .content = content,
             .literals = read.items,
             .calls = read.calls,
+            .returns = read.returns,
+            .selectors = read.selectors,
             .failure = read.failure,
             .pass = try markup.pass_run(arena, content, read.items),
         };
@@ -164,6 +167,7 @@ pub fn build(arena: std.mem.Allocator, list: *diagnostic.List, input: Input) !Ou
     for (files) |*file| try file.scripts_read();
     for (files) |*file| try file.compile();
     for (files) |*file| try file.codes_read();
+    for (files) |*file| file.selectors_check();
     try project.renders_check(files);
     // The one thing that depends on whether anything compiled: a page
     // of a project with a piece loads the engine, under a policy that
@@ -346,7 +350,7 @@ const Project = struct {
     }
 
     /// Whether the table holds anything for the engine to do: a
-    /// handler, a `{{ }}`, a signals script or a piece of `js` code.
+    /// handler, a `{{ }}`, a signals script or the code of a `page.run`.
     fn pieces_any(project: *const Project) bool {
         return project.handlers.count() + project.texts.count() + project.scripts.count() +
             project.attributes.count() + project.codes.count() > 0;
@@ -359,16 +363,27 @@ const Project = struct {
         return false;
     }
 
-    /// A read's render sends no signal the browser's code assigns: the
-    /// page would show the server's value over what the visitor typed.
+    /// A render returns no value: it writes its answer on `page`, and
+    /// what it returned would be lost (the SDK refuses it at run time
+    /// too, where a call's value is a string: `returnedRefusal` in
+    /// packages/ts/src/dispatch.ts). A read's render sets no signal the
+    /// browser's code assigns: the page would show the server's value
+    /// over what the visitor typed. Only the render's own body is read
+    /// for the second, not a helper it calls.
     fn renders_check(project: *Project, files: []FileBuild) !void {
         for (project.input.renders) |render| {
-            if (!render.read) continue;
             const file = for (files) |*file| {
                 if (file.file == render.file) break file;
             } else continue;
+            for (file.returns) |returned| {
+                if (returned.function_body != render.body.start) continue;
+                if (returned.value != .other) continue;
+                const kind: Kind = .client_render_returns_value;
+                project.refuse(kind, file.file, returned.span, .{}) catch {};
+            }
+            if (!render.read) continue;
             for (file.calls) |call| {
-                if (call.name != .signals) continue;
+                if (call.name != .set) continue;
                 if (call.open < render.body.start or call.open >= render.body.end) continue;
                 const keys = switch (call.object) {
                     .keys => |keys| keys,
@@ -496,6 +511,8 @@ const FileBuild = struct {
     content: []const u8,
     literals: []const Literal,
     calls: []const literals_reader.Call,
+    returns: []const literals_reader.Return,
+    selectors: []const literals_reader.Selector,
     failure: ?literals_reader.Failure,
     pass: markup.Pass,
     /// The signals the file's scripts declare, and where first.
@@ -1770,12 +1787,25 @@ const FileBuild = struct {
     }
 
     // -----------------------------------------------------------------
-    // js(code, values)
+    // page.run(code, values)
     // -----------------------------------------------------------------
+
+    /// Each selector of a placement or a removal written as a string
+    /// (`client_literals.Selector`), against what every browser refuses
+    /// (`client_selector.zig`): one the build refuses would stop its
+    /// answer at its piece in the browser.
+    fn selectors_check(file: *FileBuild) void {
+        for (file.selectors) |selector| {
+            const refusal = client_selector.check(selector.text) orelse continue;
+            file.refuse(.client_selector_invalid, selector.span, client_selector.words(
+                refusal.reason,
+            )) catch {};
+        }
+    }
 
     fn codes_read(file: *FileBuild) !void {
         for (file.calls) |call| {
-            if (call.name != .js) continue;
+            if (call.name != .run) continue;
             file.code_read(call) catch |err| switch (err) {
                 error.Refused => {},
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1851,7 +1881,7 @@ const FileBuild = struct {
         };
     }
 
-    /// The names of `js(code, values)`'s values: none, or an object
+    /// The names of `page.run(code, values)`'s values: none, or an object
     /// written in place with bare names for keys.
     fn values_keys(
         file: *FileBuild,
@@ -2626,15 +2656,15 @@ test "client_build: what a module refuses before it runs is refused at its piece
             .at = "sig n",
         },
         .{
-            .source = "export const go = js(\"var url = 1; let url = 2;\", { url });\n",
+            .source = "page.run(\"var url = 1; let url = 2;\", { url });\n",
             .at = "var url",
         },
         .{
-            .source = "export const go = js(\"let url = 2;\", { url });\n",
+            .source = "page.run(\"let url = 2;\", { url });\n",
             .at = "let url",
         },
         .{
-            .source = "export const go = js(\"await go(url)\", { url });\n",
+            .source = "page.run(\"await go(url)\", { url });\n",
             .at = "await",
         },
     };

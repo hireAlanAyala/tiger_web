@@ -59,7 +59,7 @@ const dev_log_size_max = 1024 * 1024;
 /// when it says so (`keep: true`; the build refuses it otherwise).
 const archive_item_source =
     \\import type {
-    \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext,
+    \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext, Page,
     \\} from "tigerweb-node";
     \\
     \\// [route] .archive_item
@@ -81,13 +81,13 @@ const archive_item_source =
     \\}
     \\
     \\// [render] .archive_item
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  switch (ctx.status) {
     \\    case "archived":
     \\    case "ok":
-    \\      return `<p>status=${ctx.status}</p>`;
+    \\      page.html(`<p>status=${ctx.status}</p>`); return;
     \\  }
-    \\  return "";
+    \\  page.html("");
     \\}
     \\
 ;
@@ -101,7 +101,7 @@ const archive_item_source =
 /// Asked for `hang`, its `handle` never returns: a sidecar stuck in a
 /// synchronous loop, which sees nothing until it is killed.
 const find_item_source =
-    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .find_item
@@ -132,11 +132,11 @@ const find_item_source =
     \\}
     \\
     \\// [render] .find_item
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const found = (ctx.prefetched.found as { name: string }[] | null) || [];
     \\  const total = ctx.prefetched.total as { n: number } | null;
     \\  const names = found.map((item) => item.name).join(",");
-    \\  return `<p>found=${names} total=${total ? total.n : "not read"}</p>`;
+    \\  page.html(`<p>found=${names} total=${total ? total.n : "not read"}</p>`);
     \\}
     \\
 ;
@@ -146,7 +146,7 @@ const find_item_source =
 /// written in single quotes, with an escaped quote, and in a template
 /// over lines: the build reads each as the SDK sends it.
 const count_items_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_items
@@ -171,10 +171,10 @@ const count_items_source =
     \\}
     \\
     \\// [render] .count_items
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const first = ctx.prefetched.first as { name: string } | null;
     \\  const names = ctx.prefetched.names as { name: string }[];
-    \\  return `<p>all first=${first ? first.name : "none"} count=${names.length}</p>`;
+    \\  page.html(`<p>all first=${first ? first.name : "none"} count=${names.length}</p>`);
     \\}
     \\
 ;
@@ -184,7 +184,7 @@ const count_items_source =
 /// for many, which read differently if they are given each other's
 /// rows.
 const count_named_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .count_named
@@ -215,12 +215,12 @@ const count_named_source =
     \\}
     \\
     \\// [render] .count_named
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const lowest = ctx.prefetched.lowest as { name: string } | null;
     \\  const names = ctx.prefetched.names as { name: string }[];
     \\  const total = ctx.prefetched.total as { n: number };
     \\  const list = names.map((item) => item.name).join(",");
-    \\  return `<p>named lowest=${lowest ? lowest.name : "none"} names=${list} n=${total.n}</p>`;
+    \\  page.html(`<p>named lowest=${lowest ? lowest.name : "none"} names=${list} n=${total.n}</p>`);
     \\}
     \\
 ;
@@ -231,7 +231,7 @@ const count_named_source =
 /// in milliseconds. The handle writes what it was given into an item
 /// named `clock-<prefetch>-<handle>`.
 const clock_item_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb, RenderContext } from "tigerweb-node";
     \\
     \\// [route] .clock_item
@@ -262,12 +262,12 @@ const clock_item_source =
     \\}
     \\
     \\// [render] .clock_item
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const clock = ctx.prefetched.clock as { now: number };
     \\  const due = (ctx.prefetched.due as { name: string }[]).map((item) => item.name);
     \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
     \\  const times = `prefetch=${clock.now} render=${ctx.now}`;
-    \\  return `<p>${times} due=${due.join(",")} dispatch=${order}</p>`;
+    \\  page.html(`<p>${times} due=${due.join(",")} dispatch=${order}</p>`);
     \\}
     \\
 ;
@@ -277,7 +277,7 @@ const clock_item_source =
 /// round trips). Its `route` runs in the sidecar and passes `req.now`
 /// on in the body.
 const clock_back_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .clock_back
@@ -298,11 +298,11 @@ const clock_back_source =
     \\}
     \\
     \\// [render] .clock_back
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const back = ctx.prefetched.back as { before: number };
     \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
     \\  const times = `route=${ctx.data.at} before=${back.before} render=${ctx.now}`;
-    \\  return `<p>${times} routed=${ctx.data.order} dispatch=${order}</p>`;
+    \\  page.html(`<p>${times} routed=${ctx.data.order} dispatch=${order}</p>`);
     \\}
     \\
 ;
@@ -314,7 +314,7 @@ const clock_back_source =
 /// when the module loaded: the build reads the handle's body and not
 /// the helper, and the sidecar refuses it when it is called.
 const stamp_request_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb, Page } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
     \\
     \\const clock = Date.now;
@@ -343,8 +343,8 @@ const stamp_request_source =
     \\}
     \\
     \\// [render] .request_stamp
-    \\export function render(): string {
-    \\  return "<p>Requested.</p>";
+    \\export function render(_ctx: unknown, page: Page): void {
+    \\  page.html("<p>Requested.</p>");
     \\}
     \\
 ;
@@ -437,7 +437,7 @@ const stamp_item_source =
 /// A request handler that dispatches a worker with a timeout of its
 /// own (below), or, in the mode `stuck`, one that never ends.
 const late_request_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb, Page } from "tigerweb-node";
     \\import { worker } from "tigerweb-node";
     \\
     \\// [route] .request_late
@@ -463,8 +463,8 @@ const late_request_source =
     \\}
     \\
     \\// [render] .request_late
-    \\export function render(): string {
-    \\  return "<p>Requested.</p>";
+    \\export function render(_ctx: unknown, page: Page): void {
+    \\  page.html("<p>Requested.</p>");
     \\}
     \\
 ;
@@ -531,7 +531,7 @@ const stamp_late_refused_source = stamp_late_refused: {
 /// applied.
 const big_page_source =
     \\import type {
-    \\  RouteRequest, RouteResult, HandleContext, RenderContext, WriteDb,
+    \\  RouteRequest, RouteResult, HandleContext, RenderContext, WriteDb, Page,
     \\} from "tigerweb-node";
     \\
     \\// [route] .big_page
@@ -554,8 +554,8 @@ const big_page_source =
     \\}
     \\
     \\// [render] .big_page
-    \\export function render(ctx: RenderContext): string {
-    \\  return "<p>" + "x".repeat(ctx.data.size) + "</p>";
+    \\export function render(ctx: RenderContext, page: Page): void {
+    \\  page.html("<p>" + "x".repeat(ctx.data.size) + "</p>");
     \\}
     \\
 ;
@@ -564,7 +564,7 @@ const big_page_source =
 /// a value far over the 4,096 bytes a value once was, and under the
 /// limit of one, `cell_value_max` (65,535).
 const store_long_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, WriteDb, Page } from "tigerweb-node";
     \\
     \\// [route] .store_long
     \\// match POST /long
@@ -586,8 +586,8 @@ const store_long_source =
     \\}
     \\
     \\// [render] .store_long
-    \\export function render(): string {
-    \\  return "<p>Stored.</p>";
+    \\export function render(_ctx: unknown, page: Page): void {
+    \\  page.html("<p>Stored.</p>");
     \\}
     \\
 ;
@@ -595,7 +595,7 @@ const store_long_source =
 /// A handler that takes a request's JSON body as its own and renders
 /// the length of its `text`: a page is at most 64 KiB.
 const echo_body_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .echo_body
     \\// match POST /echo
@@ -613,8 +613,8 @@ const echo_body_source =
     \\}
     \\
     \\// [render] .echo_body
-    \\export function render(ctx: RenderContext): string {
-    \\  return `<p>echoed=${ctx.data.text.length}</p>`;
+    \\export function render(ctx: RenderContext, page: Page): void {
+    \\  page.html(`<p>echoed=${ctx.data.text.length}</p>`);
     \\}
     \\
 ;
@@ -623,7 +623,7 @@ const echo_body_source =
 /// from the source and runs itself: the rows go in the one CALL) and
 /// renders its length, not the name: a page is at most 64 KiB.
 const read_long_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\// [route] .read_long
@@ -643,10 +643,10 @@ const read_long_source =
     \\}
     \\
     \\// [render] .read_long
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  const item = ctx.prefetched.item as { name: string } | null;
     \\  const whole = item !== null && /^t*$/.test(item.name);
-    \\  return `<p>length=${item ? item.name.length : "none"} whole=${whole}</p>`;
+    \\  page.html(`<p>length=${item ? item.name.length : "none"} whole=${whole}</p>`);
     \\}
     \\
 ;
@@ -654,7 +654,7 @@ const read_long_source =
 /// A handler added while `dev` runs: a new operation and route, which
 /// are compiled into the server.
 const ping_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\
     \\// [route] .ping
     \\// match GET /ping
@@ -671,8 +671,8 @@ const ping_source =
     \\}
     \\
     \\// [render] .ping
-    \\export function render(ctx: RenderContext): string {
-    \\  return "<p>pong</p>";
+    \\export function render(ctx: RenderContext, page: Page): void {
+    \\  page.html("<p>pong</p>");
     \\}
     \\
 ;
@@ -979,7 +979,8 @@ test "scaffolded project: its own operations are executed and recorded" {
     // the same way.
     try big.expect_failure(.failed);
     try dev.wait_until_log_count(
-        "[render] .big_page: the page is 307207 bytes; the most a response carries is 130320",
+        "[render] .big_page: page.html(markup): the page's markup would be 307207 bytes; " ++
+            "the most a response carries is 130320",
         1,
     );
     const list_after_big = try dev.request(.GET, "/", null);
@@ -1174,7 +1175,7 @@ fn expect_call_recorded(shell: *Shell, project: []const u8, operation: u16) !voi
 /// replay's comparison exists to catch. Its handle prints, as a
 /// developer's log line does.
 pub const count_seen_source =
-    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, HandleContext, RenderContext, Page } from "tigerweb-node";
     \\
     \\let seen = 0;
     \\
@@ -1195,8 +1196,8 @@ pub const count_seen_source =
     \\}
     \\
     \\// [render] .count_seen
-    \\export function render(_ctx: RenderContext): string {
-    \\  return `<p>seen=${seen}</p>`;
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html(`<p>seen=${seen}</p>`);
     \\}
     \\
 ;
@@ -1208,7 +1209,7 @@ pub const count_seen_source =
 /// `--all`, the second CALL runs in a fresh process, where the flag was
 /// never set.
 const wait_primed_source =
-    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, HandleContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb } from "tigerweb-node";
     \\
     \\let primed = false;
@@ -1234,8 +1235,8 @@ const wait_primed_source =
     \\}
     \\
     \\// [render] .wait_primed
-    \\export function render(_ctx: RenderContext): string {
-    \\  return "<p>primed</p>";
+    \\export function render(_ctx: RenderContext, page: Page): void {
+    \\  page.html("<p>primed</p>");
     \\}
     \\
 ;

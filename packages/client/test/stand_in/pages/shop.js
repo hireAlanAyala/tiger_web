@@ -2,7 +2,6 @@
 // action get_inventory draws once it is called; and the writes and reads
 // that answer beside it.
 import { esc } from '../../../../ts/src/types.ts'
-import { html, js, signals } from '../../../../ts/src/items.ts'
 import { engineElement } from './head.js'
 
 export function inventoryMarkup(inventory, filter, drawnBy) {
@@ -13,8 +12,8 @@ export function inventoryMarkup(inventory, filter, drawnBy) {
     '</ul>'
 }
 
-export function render(ctx) {
-  return `<!DOCTYPE html>
+export function render(ctx, page) {
+  page.html(`<!DOCTYPE html>
 <html>
 <head>${engineElement}<meta charset="utf-8"><title>Shop</title></head>
 <body>
@@ -30,7 +29,7 @@ export function render(ctx) {
 <ul id="results"></ul>
 <div id="detail">none</div>
 </body>
-</html>`
+</html>`)
 }
 
 // The filter `replace` answers with a js item that calls the action
@@ -38,61 +37,55 @@ export function render(ctx) {
 // still reading the events of the chunk that brought it.
 // A second live action that draws the element the inventory is inside:
 // two live actions nested (client-travel.md, "Chosen here").
-export function renderShopLive(ctx) {
+export function renderShopLive(ctx, page) {
   const inventory = ctx.prefetched.inventory
-  return [html(`<section id="shop-main" class="live" data-drawn-by="shop-live" data-version="${inventory.version}">
+  page.html(`<section id="shop-main" class="live" data-drawn-by="shop-live" data-version="${inventory.version}">
   <h2 id="shop-h">Shop live</h2>
   ${inventoryMarkup(inventory, '', 'shop-live')}
   <p id="shop-message"><!--k:3--><!--/k--></p>
-</section>`)]
+</section>`)
 }
 
-export function renderInventory(ctx) {
+export function renderInventory(ctx, page) {
   const filter = ctx.prefetched.filter
-  const items = [
-    html(inventoryMarkup(ctx.prefetched.inventory, filter, '')),
-    js('window.__invRuns = (window.__invRuns || []).concat([tag])', { tag: ctx.prefetched.inventory.version + ':' + filter }),
-  ]
-  if (filter === 'replace') items.push(js('kissly.action.get_inventory(null, { filter: next })', { next: 'a' }))
-  return items
+  page.html(inventoryMarkup(ctx.prefetched.inventory, filter, ''))
+  page.run('window.__invRuns = (window.__invRuns || []).concat([tag])', { tag: ctx.prefetched.inventory.version + ':' + filter })
+  if (filter === 'replace') page.run('kissly.action.get_inventory(null, { filter: next })', { next: 'a' })
 }
 
 // A write whose render sends markup for an element inside the live part
 // (not applied, rule 2), markup beside it, and a signal.
-export function renderBuy(ctx) {
+export function renderBuy(ctx, page) {
   const item = ctx.prefetched.item
-  return [
-    html(`<li id="item-${esc(item.id)}" data-drawn-by="buy"><span id="qty-${esc(item.id)}">${item.qty}</span> ${esc(item.name)} (bought)</li>`),
-    html(`<p id="buy-note">Bought ${esc(item.name)}: ${item.qty} left</p>`),
-    signals({ message: 'Bought ' + item.name }),
-  ]
+  page.html(`<li id="item-${esc(item.id)}" data-drawn-by="buy"><span id="qty-${esc(item.id)}">${item.qty}</span> ${esc(item.name)} (bought)</li>`)
+  page.html(`<p id="buy-note">Bought ${esc(item.name)}: ${item.qty} left</p>`)
+  page.set({ message: 'Bought ' + item.name })
 }
 
 // Markup for the live part's own element.
-export function renderRestock(ctx) {
-  return [html(inventoryMarkup(ctx.prefetched.inventory, '', 'restock')), signals({ message: 'Restocked' })]
+export function renderRestock(ctx, page) {
+  page.html(inventoryMarkup(ctx.prefetched.inventory, '', 'restock'))
+  page.set({ message: 'Restocked' })
 }
 
 // Markup for an element that holds the live part, with a place for it or
 // without one.
-export function renderRestyle(ctx) {
+export function renderRestyle(ctx, page) {
   const keep = ctx.prefetched.keep
-  return [html(`<section id="shop-main" class="v2" data-drawn-by="restyle">
+  page.html(`<section id="shop-main" class="v2" data-drawn-by="restyle">
   <h2 id="shop-h">Shop v2</h2>
   ${keep ? '<ul id="inventory" data-drawn-by="restyle"><li>stale copy</li></ul>' : ''}
   <p id="shop-message"><!--k:3--><!--/k--></p>
-</section>`)]
+</section>`)
 }
 
-export function renderSearch(ctx) {
+export function renderSearch(ctx, page) {
   const q = ctx.prefetched.q
-  return [
-    html(`<ul id="results" data-q="${esc(q)}">${ctx.prefetched.hits.map((hit) => `<li>${esc(hit)}</li>`).join('')}</ul>`),
-    signals({ resultsFor: q }),
-    js('window.__searchJs = (window.__searchJs || []).concat([q])', { q }),
-  ]
+  page.html(`<ul id="results" data-q="${esc(q)}">${ctx.prefetched.hits.map((hit) => `<li>${esc(hit)}</li>`).join('')}</ul>`)
+  page.set({ resultsFor: q })
+  page.run('window.__searchJs = (window.__searchJs || []).concat([q])', { q })
 }
 
-export function renderSelect(ctx) {
-  return [html(`<div id="detail" data-id="${esc(ctx.id)}">Item ${esc(ctx.id)}</div>`)]
+export function renderSelect(ctx, page) {
+  page.html(`<div id="detail" data-id="${esc(ctx.id)}">Item ${esc(ctx.id)}</div>`)
 }

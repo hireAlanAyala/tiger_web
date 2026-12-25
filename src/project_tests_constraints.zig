@@ -29,7 +29,7 @@ const zig_exe = project_tests.zig_exe;
 /// checks that there is that much. Its SQL is relative, as the guide
 /// says to write it; the schema's CHECK is what stops it.
 const oversell_source =
-    \\import type { RouteRequest, RouteResult, RenderContext } from "tigerweb-node";
+    \\import type { RouteRequest, RouteResult, RenderContext, Page } from "tigerweb-node";
     \\import type { PrefetchContext, PrefetchDb, HandleContext, WriteDb } from "tigerweb-node";
     \\
     \\// [route] .oversell
@@ -58,10 +58,10 @@ const oversell_source =
     \\}
     \\
     \\// [render] .oversell
-    \\export function render(ctx: RenderContext): string {
+    \\export function render(ctx: RenderContext, page: Page): void {
     \\  switch (ctx.status) {
-    \\    case "ok": return "<div>Sold</div>";
-    \\    case "not_found": return '<div class="error">Product not found</div>';
+    \\    case "ok": page.html("<div>Sold</div>"); return;
+    \\    case "not_found": page.html('<div class="error">Product not found</div>'); return;
     \\  }
     \\  throw new Error("unreachable: " + ctx.status);
     \\}

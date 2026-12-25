@@ -34,6 +34,7 @@
 //   U  events dispatched at an element before the engine has seen it: a
 //      frame's load as the parser, a handler or an answer inserts it, a
 //      focus at once
+//   V  an answer's pieces in the order written, and one that fails
 //   I  the policy over every page above, and the console
 import fs from 'node:fs'
 import os from 'node:os'
@@ -42,6 +43,7 @@ import zlib from 'node:zlib'
 import { bundle } from '../bundle.js'
 import { standIn, hostile, policy } from './stand_in/server.js'
 import * as itemsPage from './stand_in/pages/items.js'
+import { pageMake, pageSeal } from '../../ts/src/items.ts'
 import * as chromium from './chromium.js'
 import * as firefox from './firefox.js'
 import * as webkit from './webkit.js'
@@ -198,6 +200,8 @@ try {
   if (runs('S')) await sectionS()
   if (runs('T')) await sectionT()
   if (runs('U')) await sectionU()
+  if (runs('V')) await sectionV()
+  if (runs('W')) await sectionW()
   if (runs('I')) await sectionI()
 } catch (error) {
   results.push({ section, name: 'the run', pass: false })
@@ -367,7 +371,7 @@ async function sectionD() {
   check('a document: [html(A), js(B), html(C), signals(D)]: B sees C and D\'s old value; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before']], 'after1'])
   let n = await start(`kissly.action.get_items(null, { shape: 'fragments', n: '2' })`)
   await settle(n)
-  check('the same list as an event: B sees the new C and D\'s value from before the answer; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before'], ['C2', 'after1']], 'after2'])
+  check('the same list as an event, in the order written: B sees C as it was before C\'s piece, and D\'s value from before; then D', [await js('window.__order'), await js(`kissly.debug.value('d')`)], [[['C1', 'before'], ['C1', 'after1']], 'after2'])
   await open('/items?shape=split&n=1')
   check('a document split over two html items is refused (by the SDK, naming the render): the server\'s failure document, no engine on it',
     await js(`({ title: document.title, failure: document.body.dataset.tigerWebFailure, engine: document.querySelectorAll('script').length, reference: /^Reference: [0-9a-f]{32}$/.test(document.querySelector('p:last-of-type').textContent) })`),
@@ -381,7 +385,9 @@ async function sectionD() {
   check('the answer script: a js value holding </script>, <!--, quotes and 30 KB arrives exact; a raw U+2028 from another SDK too', await js(`[window.__edge[0] === ${JSON.stringify(hostile)}, window.__edge[0].length, window.__edge[1] === 'raw\\u2028and\\u2029']`), [true, hostile.length, true])
   n = await start(`kissly.action.get_items(null, { shape: 'edges', n: '2' })`)
   await settle(n)
-  const sent = itemsPage.render({ status: 'ok', id: null, prefetched: { shape: 'edges', n: '2', hostile } })
+  const sentPage = pageMake()
+  itemsPage.render({ status: 'ok', id: null, prefetched: { shape: 'edges', n: '2', hostile } }, sentPage)
+  const sent = pageSeal(sentPage)
   const want = sent.map((item) => ({ kind: item.kind, text: item.kind === 'html' ? item.text.replace(/\r\n?/g, '\n') : item.text }))
   check('the event: the engine reads back every item with its boundary (adjacent, empty, a trailing newline; CR LF and CR as LF)', await js(`${record}.answers.at(-1).items`), want)
   check('the event applied: adjacent items each replaced their element; the textarea follows the copied swap', await js(`({ x1: document.getElementById('x1').textContent, x2: document.getElementById('x2').textContent, x3: document.getElementById('x3').textContent, x4: document.getElementById('x4').value })`), { x1: '1-2', x2: '2-2', x3: 't2', x4: 'a2\nb\nc' })
@@ -405,7 +411,7 @@ async function sectionD() {
   check('... a list that is not JSON (nothing but JSON.parse reads it)', await whole('not-json'), stays('the first values of the signals script 5 are not JSON'))
   check('... a first value that is not a boolean, a number or a string', await whole('not-a-value'), stays('the first value of "body" is not a boolean, a finite number or a string'))
   check('an answer whose later item replaces what its earlier item brought has the script once: applied', (await whole('replaced-in-answer')).slice(1), [true, 'applied', 'A1', '["n2","y"]inner7', 'replaced7', 2])
-  check('... and its signals have the values of the item that stayed', await js(`[kissly.debug.value('noteId'), kissly.debug.value('body')]`), ['n2', 'y'])
+  check('... and its signals have the values of the item that first brought the script: the page is read after each piece, and a live signal is changed only by a signals piece', await js(`[kissly.debug.value('noteId'), kissly.debug.value('body')]`), ['n1', 'x'])
 }
 
 async function sectionE() {
@@ -1135,13 +1141,17 @@ async function sectionQ() {
   check('... and once an answer\'s markup has taken the handler away, the form is the browser\'s: its submit is not prevented', await js('window.__submits'), [true, false])
   // Items no SDK writes.
   let r0 = (await reports()).length
-  check('an answer whose js item is `null`, whose signals items are `null` and a list, whose js has no code: each is said and passed over, and the item after them is applied',
-    [await answer('js-null'), await value('message'), (await reports()).slice(r0).map((r) => r.split(':')[0]), await js(`${record}.errors.length`)],
-    ['resolved', 'after them', ['a js item that is not what the server writes (not run)', 'a signals item that is not what the server writes (not run)', 'a signals item that is not what the server writes (not run)', 'a js item that is not what the server writes (not run)'], 0])
+  let e0 = await js(`${record}.errors.length`)
+  check('an answer whose first js item is `null`: said, and nothing after it is applied',
+    [await answer('js-null'), await value('message'), (await reports()).slice(r0), (await js(`${record}.errors.length`)) - e0],
+    ['resolved', '', ['piece 1 of 5 could not be applied; the pieces after it were not: a js item that is not what the server writes: null'], 1])
   r0 = (await reports()).length
-  check('a signals item with a value that is an object: that signal is not set and is said; the others are',
-    [await answer('bad-signal'), await value('message'), await value('q'), await text('#e-message'), (await reports()).slice(r0)],
-    ['resolved', 'after them', 'good', 'after them', ['a signal value that is not a boolean, a finite number or a string: message']])
+  const kept = [await value('message'), await value('q')]
+  check('a signals item with a value that is an object: none of its signals is set, and it is said',
+    [await answer('bad-signal'), await value('message'), await value('q'), (await reports()).slice(r0)],
+    ['resolved', ...kept, ['piece 1 of 1 could not be applied; the pieces after it were not: a signal value that is not a boolean, a finite number or a string: message']])
+  await answer('set-q')
+  for (let i = logs.length - 1; i >= 0; i--) if (/could not be applied/.test(logs[i])) logs.splice(i, 1)
   // A click made by an answer's own js.
   check('an event an answer\'s js dispatches while the answer is applied runs no handler: the step is not entered twice',
     [await answer('click-in-step'), await value('q'), await value('message')], ['resolved', 'good', 'clicked'])
@@ -1202,6 +1212,101 @@ async function sectionU() {
   await js(`document.getElementById('bring').click()`)
   await until(`window.__marked.includes('load:frame-brought') && window.__marked.includes('load:image-brought')`, 'the brought frame\'s and image\'s load')
   check('an answer brings a frame (its load inside the swap) and an image: both handlers ran, after the answer\'s step', await seen(), await marked())
+}
+
+// An answer's pieces in the order the render wrote them
+// (docs/internal/decision-render-writes-to-page.md): after a signals piece
+// the page is drawn before the next piece, markup written after a js piece
+// is not there when the code runs, and a piece that fails stops the rest.
+async function sectionV() {
+  section = 'V'
+  const answer = async (which) => settle(await start(`kissly.action.edge_answer(null, { which: '${which}' })`))
+  const value = (name) => js(`kissly.debug.value('${name}') ?? null`)
+  const quiet = (pattern) => { for (let i = logs.length - 1; i >= 0; i--) if (pattern.test(logs[i])) logs.splice(i, 1) }
+  control.reset()
+  await open('/edge')
+  check('[set, run, html, run, set, run]: each run sees the page the pieces before it drew, and none after it',
+    [await answer('order'), await js('window.__seen')],
+    ['resolved', [['one', false], ['one', true], ['two', true]]])
+  let r0 = (await reports()).length
+  let e0 = await js(`${record}.errors.length`)
+  check('a run that throws in the middle: the pieces before it stay, none after it is applied, and it is said',
+    [await answer('throw-middle'), await value('message'), await text('#e-message'), await text('#child'),
+      (await reports()).slice(r0), (await js(`${record}.errors.length`)) - e0],
+    ['resolved', 'before', 'before', 'old', ['piece 2 of 4 could not be applied; the pieces after it were not: Error: planted'], 1])
+  r0 = (await reports()).length
+  check('code the build never compiled stops the answer the same way',
+    [await answer('not-compiled-middle'), await value('message'), (await reports()).slice(r0)],
+    ['resolved', 'before', ['piece 2 of 3 could not be applied; the pieces after it were not: js code the build never compiled: notCompiled()']])
+  r0 = (await reports()).length
+  e0 = await js(`${record}.errors.length`)
+  await answer('rejects')
+  await until(`${record}.errors.length > ${e0}`, 'the rejection')
+  check('a run whose promise rejects: not awaited, the pieces after it applied, its rejection said',
+    [await value('message'), (await reports()).slice(r0)],
+    ['after the promise', ["a js item's promise rejected (after the answer was applied): Error: later"]])
+  quiet(/could not be applied|promise rejected/)
+}
+
+// Placement and removal (protocol 23): page.html(markup, { append |
+// prepend | before | after: selector }) and page.remove(selector), each at
+// its turn among the other pieces; a selector that names no element, two,
+// or none a browser reads, and markup with an id the page has, stop the
+// answer; rule 2 holds for them; and the build's selector check agrees with
+// this browser (packages/vectors/selector_vectors.json).
+async function sectionW() {
+  section = 'W'
+  const answer = async (which) => settle(await start(`kissly.action.edge_answer(null, { which: '${which}' })`))
+  const value = (name) => js(`kissly.debug.value('${name}') ?? null`)
+  const quiet = (pattern) => { for (let i = logs.length - 1; i >= 0; i--) if (pattern.test(logs[i])) logs.splice(i, 1) }
+  const stops = 'piece 2 of 3 could not be applied; the pieces after it were not: '
+  control.reset()
+  await open('/edge')
+  check('each placement and a removal, in the order written: a run between them sees the page as the pieces before it left it',
+    [await answer('place-each'), await js('window.__lists')],
+    ['resolved', [['one', 'two', 'a', 'b'], ['before', 'zero', 'two', 'after', 'a', 'b']]])
+  for (const [which, words] of [
+    ['place-none', 'append: "#nothing" matched 0 elements; it names exactly one'],
+    ['place-two', 'after: ".twin" matched 2 elements; it names exactly one'],
+    ['remove-none', 'remove: "#gone" matched 0 elements; it names exactly one'],
+    ['place-duplicate', 'append: the markup holds an element of id "child", and the page has one; ' +
+      'page.html(markup) with no place replaces an element by its id'],
+  ]) {
+    const r0 = (await reports()).length
+    check(`${which}: the answer stops there, the piece before it applied and the one after not, and it is said`,
+      [await answer(which), await value('message'), (await reports()).slice(r0)], ['resolved', 'before', [stops + words]])
+  }
+  check('... and the duplicate was not placed', await js(`document.querySelectorAll('#child').length`), 1)
+  const r1 = (await reports()).length
+  const unread = [await answer('place-unread'), await value('message'), (await reports()).slice(r1)]
+  check('a selector this browser does not read stops the answer the same way, in the browser\'s words',
+    [unread[0], unread[1], unread[2].length, unread[2][0]?.startsWith(stops + 'append: "ul >" is no selector this browser reads (')],
+    ['resolved', 'before', 1, true])
+  check('an element a placement brought is there for a later piece that names it by id',
+    [await answer('place-then-target'), await text('#l9')], ['resolved', 'replaced by id'])
+  quiet(/could not be applied/)
+  const navigation = await fetch(base + '/edge/answer?which=place-each')
+  check('a navigation\'s answer that places is refused: its document is the page whole',
+    (await navigation.text()).includes('<h1>This could not be done</h1>'), true)
+
+  // Rule 2: a call's placement inside the live part, and its removal of an
+  // element the stream drew, are not applied, and said; the answer goes on.
+  control.reset()
+  await open('/clobber?shape=div')
+  await settle(await start(`kissly.action.get_clobber_live(null, { shape: 'div' })`))
+  const r2 = (await reports()).length
+  check('rule 2: a call does not place into, or remove from, what a stream drew; beside it, it does, and the answer goes on',
+    [await answer('place-live'), await js(`document.getElementById('pl')`), await text('#lqty') !== null,
+      await text('#pl2'), await value('message'), (await reports()).slice(r2)],
+    ['resolved', null, true, 'beside', 'went on',
+      ['placement not applied (skip-drawn): append #live-part', 'removal not applied (skip-drawn): remove #lqty']])
+
+  // The build's check of a literal selector against this browser: what it
+  // refuses, the browser refuses; what it passes, the browser reads.
+  const cases = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'vectors', 'selector_vectors.json'), 'utf8'))
+  const verdicts = await js(`${JSON.stringify(cases)}.map((c) => { try { document.querySelectorAll(c.selector); return false } catch { return true } })`)
+  check(`the build's selector check agrees with this browser on each of its ${cases.length} cases`,
+    cases.filter((c, i) => c.refused !== verdicts[i]).map((c) => c.selector), [])
 }
 
 async function sectionI() {

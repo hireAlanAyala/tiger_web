@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 
 // [route] .request_login_code
 // match POST /login/request
@@ -29,9 +29,9 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 }
 
 // [render] .request_login_code
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Code sent</div>";
+    case "ok": page.html("<div>Code sent</div>"); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

@@ -35,8 +35,9 @@ export {
 
 export { matchRoute } from "./routing.js";
 
-// What a render returns, beside a string: a list of these (protocol 19).
-export { html, js, signals, value, type RenderItem } from "./items.ts";
+// What a render writes its answer on (its second parameter), and the
+// encoder of a signal's first value for a script.
+export { value, type Page } from "./items.ts";
 
 // One specifier for each of these modules everywhere in the package: the
 // sidecar, the worker host and the handlers must load the same one.

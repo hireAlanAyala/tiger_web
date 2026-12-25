@@ -375,6 +375,12 @@ pub fn handle_verdict(context: HandleContext, shape: HandleShape, list: List) Ve
     // but to the engine's forms, which keep the list whole.
     const engine = if (context.form) |form| answer_form_engine(form) else false;
     if (shape.items_fault == .script_valid and !engine) return .refuse_kept;
+    // A placement or a removal: failed to a navigation, whose document is
+    // the page whole (`items_unplaceable`).
+    if (list.placed and context.form.? == .engine_document) {
+        assert(shape.items_fault == .script_valid);
+        return .refuse_kept;
+    }
     const stream = if (context.form) |form| answer_form_stream(form) else false;
     // A live operation's answer that opens a stream changes no session:
     // a violation (`stream_page_refused`). A revoke from a read is
@@ -511,12 +517,18 @@ pub fn items_build(env: *Env, encoder: *Encoder, shape: HandleShape, record: *Ha
     if (shape.items_fault != .none) assert(page_len == shape.page_len);
 
     const script_index: ?u8 = if (script) prng.int_inclusive(u8, html_count) else null;
+    // The script item a placement or a removal: its markup is the page's
+    // too (`items_read`).
+    var placed = false;
+    var markup_len: u32 = 0;
     var left = page_len;
     var html_index: u8 = 0;
     for (0..count) |index| {
         record.item_at[index] = encoder.len;
         if (script_index != null and script_index.? == index) {
-            item_script_build(prng, encoder, shape.items_fault);
+            const item = item_script_build(prng, encoder, shape.items_fault);
+            placed = item.kind.targets();
+            markup_len = placement_markup_len(item);
             continue;
         }
         const len = if (html_index + 1 == html_count)
@@ -540,7 +552,12 @@ pub fn items_build(env: *Env, encoder: *Encoder, shape: HandleShape, record: *Ha
     record.item_count = count;
     record.page_len = page_len;
     items_fault_make(prng, encoder, shape.items_fault, record);
-    return .{ .count = encoder.buf[record.items_at], .page_len = page_len };
+    if (!placed) assert(markup_len == 0);
+    return .{
+        .count = encoder.buf[record.items_at],
+        .page_len = page_len + markup_len,
+        .placed = placed,
+    };
 }
 
 /// A list's fault, made on the list written: an item's kind, one item
@@ -558,7 +575,7 @@ pub fn items_fault_make(
         .none, .script_byte, .script_json, .script_valid => {},
         .kind_unknown => {
             const at = record.item_at[prng.int_inclusive(u8, record.item_count - 1)];
-            buf[at] = if (prng.boolean()) 0 else prng.range_inclusive(u8, 4, 255);
+            buf[at] = if (prng.boolean()) 0 else prng.range_inclusive(u8, kind_unknown_min, 255);
         },
         .cut_short => switch (prng.int_inclusive(u8, 2)) {
             0 => buf[record.items_at] += 1,
@@ -606,6 +623,14 @@ pub fn items_fault_make(
         },
     }
 }
+
+/// The least byte that is none of `ItemKind`: they run from 1 without a
+/// gap.
+const kind_unknown_min: u8 = kind_unknown_min: {
+    const fields = @typeInfo(protocol.ItemKind).@"enum".fields;
+    for (fields, 1..) |field, value| assert(field.value == value);
+    break :kind_unknown_min fields.len + 1;
+};
 
 /// A control byte an html item may not hold: below 0x20 but TAB, LF
 /// and CR, or DEL.
@@ -672,6 +697,49 @@ pub const scripts_invalid = [_]ScriptItem{
     .{ .kind = .signals, .json = "{\"a\":\"\\udc00\"}" },
 };
 
+/// Placements and removals the server must find valid (protocol 23):
+/// a selector of 1 to `selector_max` bytes with no control byte, a
+/// placement's ended by a line feed, its markup as html's. The script
+/// faults' `script_valid` picks from these too; `script_byte` does not,
+/// as `<` and a line feed are a placement's markup.
+pub const targets_valid = [_]ScriptItem{
+    .{ .kind = .append, .json = "#list\n<li id=\"x\">x</li>" },
+    .{ .kind = .prepend, .json = "ul > li:first-child\n" },
+    .{ .kind = .before, .json = "[data-x=\"a b\"]\n<p>one\n\ntwo</p>" },
+    .{ .kind = .after, .json = "#a\n\r\n<b>\t</b>\r" },
+    .{ .kind = .remove, .json = "#row-1" },
+};
+
+/// Placements and removals the server must refuse, a violation: no line
+/// feed after a placement's selector, an empty selector, a control byte
+/// in a removal's. A selector at and over `selector_max` does not fit
+/// `items_fault_room`: the sidecar simulation's tests hold that bound
+/// (`sim_sidecar_engine.zig`).
+pub const targets_invalid = [_]ScriptItem{
+    .{ .kind = .append, .json = "#list" },
+    .{ .kind = .after, .json = "\n<b>x</b>" },
+    .{ .kind = .remove, .json = "" },
+    .{ .kind = .remove, .json = "#a\n" },
+    .{ .kind = .prepend, .json = "#a\t#b\nx" },
+    .{ .kind = .append, .json = "#a\n<b>\x01</b>" },
+};
+
+comptime {
+    for (targets_valid ++ targets_invalid) |item| {
+        assert(item.kind.targets());
+        assert(item.json.len < items_fault_room - protocol.item_header_size - 1);
+    }
+}
+
+/// The markup a placement brings to the page: its bytes past its
+/// selector and line feed; none for any other item, or one with no line
+/// feed (refused before its page is weighed).
+fn placement_markup_len(item: ScriptItem) u32 {
+    if (!item.kind.places()) return 0;
+    const end = std.mem.indexOfScalar(u8, item.json, '\n') orelse return 0;
+    return @intCast(item.json.len - end - 1);
+}
+
 comptime {
     @setEvalBranchQuota(10_000);
     for (scripts_valid ++ scripts_invalid) |item| {
@@ -695,27 +763,35 @@ pub fn scripts_check() void {
 
 pub fn script_shape(kind: protocol.ItemKind) json_validate.Shape {
     return switch (kind) {
-        .html => unreachable,
+        .html, .append, .prepend, .before, .after, .remove => unreachable,
         .js => .js,
         .signals => .signals,
     };
 }
 
-/// A js or signals item, with its header: a valid one, one that is not
-/// JSON of its shape, or a valid one with `<` or a control byte put in
-/// at random (in a string, between tokens, or anywhere: refused for the
-/// byte, whether or not it leaves the JSON valid).
-pub fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) void {
+/// A js or signals item, or a placement or a removal, with its header:
+/// a valid one, one that is not of its shape, or a valid js or signals
+/// item with `<` or a control byte put in at random (in a string,
+/// between tokens, or anywhere: refused for the byte, whether or not it
+/// leaves the JSON valid). Returns the item as built but for that byte.
+pub fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) ScriptItem {
     const item = switch (fault) {
-        .script_valid, .script_byte => scripts_valid[prng.index(&scripts_valid)],
-        .script_json => scripts_invalid[prng.index(&scripts_invalid)],
+        .script_valid => if (prng.boolean())
+            scripts_valid[prng.index(&scripts_valid)]
+        else
+            targets_valid[prng.index(&targets_valid)],
+        .script_byte => scripts_valid[prng.index(&scripts_valid)],
+        .script_json => if (prng.boolean())
+            scripts_invalid[prng.index(&scripts_invalid)]
+        else
+            targets_invalid[prng.index(&targets_invalid)],
         else => unreachable,
     };
     encoder.int(u8, @intFromEnum(item.kind));
     if (fault != .script_byte) {
         encoder.int(u32, @intCast(item.json.len));
         encoder.bytes(item.json);
-        return;
+        return item;
     }
     const at = prng.int_inclusive(usize, item.json.len);
     const byte: u8 = if (prng.boolean()) '<' else switch (prng.int_inclusive(u8, 0x20)) {
@@ -726,6 +802,8 @@ pub fn item_script_build(prng: *PRNG, encoder: *Encoder, fault: ItemsFault) void
     encoder.bytes(item.json[0..at]);
     encoder.int(u8, byte);
     encoder.bytes(item.json[at..]);
+    assert(!item.kind.targets());
+    return item;
 }
 
 /// The session part, `[byte]` or `[byte][user 16 LE]`; returns the
@@ -1070,8 +1148,10 @@ pub fn handle_field_mutate(
 /// The render's list of a valid answer, html items of letters, changed.
 /// Its count changed, the list is refused: fewer items leave bytes after
 /// the last, more are cut short. An item's kind changed to any other is
-/// refused: none of `ItemKind`, or js or signals that are letters, not
-/// JSON. Its length or any byte changed: the server's to choose.
+/// refused: none of `ItemKind`, js or signals that are letters, not
+/// JSON, or a placement of letters with no line feed after its
+/// selector. A removal of letters may be a valid one, its verdict the
+/// server's to choose, as its length or any byte changed.
 pub fn handle_items_mutate(
     env: *Env,
     encoder: *Encoder,
@@ -1094,6 +1174,16 @@ pub fn handle_items_mutate(
             assert(buf[at] == @intFromEnum(protocol.ItemKind.html));
             buf[at] = prng.int(u8);
             if (buf[at] == @intFromEnum(protocol.ItemKind.html)) return record.verdict;
+            if (buf[at] == @intFromEnum(protocol.ItemKind.remove)) return .either;
+            const item_len = std.mem.readInt(u32, buf[at + 1 ..][0..4], .big);
+            const bytes = buf[at + protocol.item_header_size ..][0..item_len];
+            const placement = std.meta.intToEnum(protocol.ItemKind, buf[at]) catch
+                return .refuse;
+            // Letters with a line break (`line_breaks`): a selector and
+            // markup, perhaps valid.
+            if (placement.places() and std.mem.indexOfAny(u8, bytes, "\r\n") != null) {
+                return .either;
+            }
             return .refuse;
         },
         .item_len => {

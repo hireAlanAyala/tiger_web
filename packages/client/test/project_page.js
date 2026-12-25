@@ -76,6 +76,7 @@ try {
   await js(`document.getElementById('add').click()`)
   await until(`document.getElementById('add').textContent.includes('${total + 2} so far, answered')`, 'a second call')
   check('a second call counts on', await button(), `Add (${total + 2} so far, answered)`)
+  check('each answer\'s placement appended to the list, in its place', await js(`[...document.querySelectorAll('#log > li')].map((li) => li.textContent)`), ['pear', 'pear'])
 
   await cdp('Page.reload')
   await until(`document.readyState === 'complete' && document.getElementById('add') !== null && /\\d so far, idle/.test(document.getElementById('add').textContent)`, 'the page again')

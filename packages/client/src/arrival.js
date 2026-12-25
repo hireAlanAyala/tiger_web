@@ -17,8 +17,13 @@
 //   3. Of two calls of one read action, an answer to the earlier is
 //      ignored whole once a later one's has been applied.
 //   4. Every other answer is applied whole, when it arrives.
-// Within an answer: its markup in the list's order, each top-level element
-// by its own check; then its signals and js in the list's order. Before
+// A placement or a removal (`page.html(markup, { append: selector })` and
+// its kin, `page.remove(selector)`) names its element by a selector, which
+// the engine reads at its turn; rule 2 holds for it then
+// (`placementAction`).
+// Within an answer: its pieces in the list's order, the order the render
+// wrote them in, each top-level element of a markup piece by its own check
+// and each signals and js piece in its turn. Before
 // all of it, an answer of another build applies its notice alone, and a
 // stream's event whose sum is the last that stream's key applied repeats
 // nothing (section 5). A sum is remembered only for what the page shows:
@@ -52,8 +57,8 @@
 //                 live action is answered by its stream's first event),
 //                 else null
 //   stream        { key, instance } for a stream's event, else null
-//   items         the answer's list, in order: { kind: 'js' }, { kind:
-//                 'signals' }, or { kind: 'html', targets } with one target
+//   items         the answer's list, in order: { kind } for a js, signals,
+//                 placement or removal item, or { kind: 'html', targets } with one target
 //                 per top-level element of its markup:
 //                   { kind: 'document', holds }
 //                   { kind: 'element', id, onPage, owner, holds }
@@ -67,11 +72,12 @@
 // The decision:
 //   apply        false: the answer is ignored whole, nothing of it applied
 //   reason       why, in words (development reports it; tests read it)
-//   steps        what to do, in order: { item, target, action } for each
-//                target of each html item ('apply', 'skip-no-id',
+//   steps        what to do, in the list's order: { item, target, action }
+//                for each target of an html item ('apply', 'skip-no-id',
 //                'skip-missing', 'skip-drawn', 'skip-nested' (a stream's
-//                markup where another stream drew), 'skip-out-of-date'), then
-//                { item, action: 'run' } for each js and signals item
+//                markup where another stream drew), 'skip-out-of-date'), and
+//                { item, action: 'run' } for every other item, in its place
+//                among them
 //   resolve      the call's promise resolves: every answer the engine
 //                finished with, an ignored one too, but an event of a
 //                replaced stream (its call was resolved when it was replaced)
@@ -207,10 +213,32 @@ export function arrive(state, facts) {
   }
   if (key !== null)
     next.streams[key].lastSum = steps.every((step) => step.action === 'apply') ? facts.sum : null
+  return decided(next, true, 'applied', inOrder(facts, steps), true, false)
+}
+
+// The markup steps with a run step for each other item, in the
+// list's order: the order the render wrote them in is the order they are
+// applied in (docs/internal/decision-render-writes-to-page.md).
+function inOrder(facts, markup) {
+  const steps = []
+  let next = 0
   facts.items.forEach((item, index) => {
-    if (item.kind !== 'html') steps.push({ item: index, action: 'run' })
+    if (item.kind !== 'html') { steps.push({ item: index, action: 'run' }); return }
+    for (; next < markup.length && markup[next].item === index; next++) steps.push(markup[next])
   })
-  return decided(next, true, 'applied', steps, true, false)
+  assert(next === markup.length)
+  return steps
+}
+
+// An answer whose application stopped at a piece that failed (engine.js,
+// `received`): the pieces after it were not applied, so the page does not
+// show its stream's render, and the same render sent again is applied
+// again, not taken for shown (as for markup not applied, above).
+export function unshown(state, key) {
+  assert(Object.hasOwn(state.streams, key))
+  const next = copy(state)
+  next.streams[key].lastSum = null
+  return next
 }
 
 // The check of one top-level element (section 7, step 2, and rule 2).
@@ -224,6 +252,23 @@ function targetAction(state, target, key) {
   const owner = target.kind === 'document' ? state.documentOwner : target.owner
   if (drawnByOther(owner) || target.holds.some(drawnByOther))
     return key === null ? 'skip-drawn' : 'skip-nested'
+  return 'apply'
+}
+
+// The check of a placement or a removal at its turn (rule 2), on the one
+// element its selector named then: what it changes is inside `element`
+// (append, prepend, remove) or beside it, in its parent (before, after).
+// What a stream drew, or holds inside what is removed, is changed only by
+// that stream. 'apply', 'skip-drawn' (a call's), or 'skip-nested' (another
+// stream's). What a stream places is not claimed for it: its next event
+// draws its part again whole.
+export function placementAction(state, page, element, kind, key) {
+  assert(['append', 'prepend', 'before', 'after', 'remove'].includes(kind))
+  const drawnByOther = (owner) => owner !== null && owner !== key
+  const changed = kind === 'before' || kind === 'after' ? page.parent(element) : element
+  const owner = changed === null ? null : ownerOf(state, page, changed)
+  const held = kind === 'remove' ? heldBy(state, page, element) : []
+  if (drawnByOther(owner) || held.some(drawnByOther)) return key === null ? 'skip-drawn' : 'skip-nested'
   return 'apply'
 }
 

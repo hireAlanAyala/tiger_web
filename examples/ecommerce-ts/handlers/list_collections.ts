@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc } from "tigerweb-node";
 
 // [route] .list_collections
@@ -20,8 +20,8 @@ export function handle(_ctx: HandleContext): string {
 }
 
 // [render] .list_collections
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   const items = ctx.prefetched.collections as unknown[] | null;
-  if (!items || items.length === 0) return "<div>No collections</div>";
-  return items.map((c: any) => `<div class="card">${esc(c.name)}</div>`).join("");
+  if (!items || items.length === 0) { page.html("<div>No collections</div>"); return; }
+  page.html(items.map((c: any) => `<div class="card">${esc(c.name)}</div>`).join(""));
 }

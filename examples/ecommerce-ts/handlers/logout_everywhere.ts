@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 
 // [route] .logout_everywhere
 // match POST /logout/everywhere
@@ -22,10 +22,10 @@ export function handle(
 }
 
 // [render] .logout_everywhere
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Signed out on every other browser</div>";
-    case "not_signed_in": return '<div class="error">Not signed in</div>';
+    case "ok": page.html("<div>Signed out on every other browser</div>"); return;
+    case "not_signed_in": page.html('<div class="error">Not signed in</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

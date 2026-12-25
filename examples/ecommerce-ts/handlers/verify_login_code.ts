@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
 import { assert } from "tigerweb-node";
 
 // [route] .verify_login_code
@@ -43,11 +43,11 @@ export function handle(
 }
 
 // [render] .verify_login_code
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
-    case "ok": return "<div>Verified</div>";
-    case "invalid_code": return '<div class="error">Invalid code</div>';
-    case "code_expired": return '<div class="error">Code expired</div>';
+    case "ok": page.html("<div>Verified</div>"); return;
+    case "invalid_code": page.html('<div class="error">Invalid code</div>'); return;
+    case "code_expired": page.html('<div class="error">Code expired</div>'); return;
   }
   throw new Error("unreachable: " + ctx.status);
 }

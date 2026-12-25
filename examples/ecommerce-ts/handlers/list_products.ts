@@ -1,4 +1,4 @@
-import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext } from "tigerweb-node";
+import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
 import { esc, price } from "tigerweb-node";
 
 // The products, or with `?q=` those whose name holds it: one action,
@@ -35,19 +35,19 @@ export function handle(_ctx: HandleContext): string {
 }
 
 // [render] .list_products
-export function render(ctx: RenderContext): string {
+export function render(ctx: RenderContext, page: Page): void {
   const products = ctx.prefetched.products as unknown[] | null;
   if (ctx.data.query) {
-    if (!products || products.length === 0) return '<div class="search-results">No results</div>';
-    return `<div class="search-results">${products.map((p: any) =>
+    if (!products || products.length === 0) { page.html('<div class="search-results">No results</div>'); return; }
+    page.html(`<div class="search-results">${products.map((p: any) =>
       `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}</div>`
-    ).join("")}</div>`;
+    ).join("")}</div>`); return;
   }
-  if (!products || products.length === 0) return '<div class="meta">No products</div>';
-  return products
+  if (!products || products.length === 0) { page.html('<div class="meta">No products</div>'); return; }
+  page.html(products
     .filter((p: any) => p.active)
     .map((p: any) =>
       `<div class="card"><strong>${esc(p.name)}</strong> &mdash; ${price(p.price_cents)}` +
       ` &mdash; inv: ${esc(String(p.inventory))} &mdash; v${esc(String(p.version))}</div>`)
-    .join("");
+    .join(""));
 }

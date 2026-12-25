@@ -1812,18 +1812,37 @@ fn worker_read_argument(
 }
 
 /// Whether a worker's second parameter, if it takes one, is named `db`.
-/// `header` is the bound function's (`Function.header`): its parameters
-/// are in the first parentheses (`function name(`, `= async (`). An
-/// arrow with one parameter and no parentheses takes no second. A
-/// parameter list this does not read to its end (a `<` or a closing
-/// bracket of a default value) is refused, never passed.
+/// A parameter list `second_parameter` does not read to its end is
+/// refused, never passed.
 fn worker_db_named(header: []const u8, line_comment: []const u8) bool {
-    const open = std.mem.indexOfScalar(u8, header, '(') orelse return true;
+    return switch (second_parameter(header, line_comment)) {
+        .none => true,
+        .at => |at| word_at(header, at, "db"),
+        .unreadable => false,
+    };
+}
+
+/// A function's second parameter, as its header (`Function.header`)
+/// writes it: its parameters are in the first parentheses (`function
+/// name(`, `= async (`). An arrow with one parameter and no parentheses
+/// takes no second.
+const SecondParameter = union(enum) {
+    /// One parameter, or none.
+    none,
+    /// Where the second begins in the header.
+    at: usize,
+    /// A parameter list this does not read to its end (a `<` or a
+    /// closing bracket of a default value).
+    unreadable,
+};
+
+fn second_parameter(header: []const u8, line_comment: []const u8) SecondParameter {
+    const open = std.mem.indexOfScalar(u8, header, '(') orelse return .none;
     var depth: u32 = 0;
     var pos = open + 1;
     while (true) {
         pos = skip_space_and_comments(header, pos, line_comment);
-        if (pos == header.len) return false;
+        if (pos == header.len) return .unreadable;
         const char = header[pos];
         if (char == '"' or char == '\'' or char == '`') {
             pos = skip_string_literal(header, pos);
@@ -1836,18 +1855,96 @@ fn worker_db_named(header: []const u8, line_comment: []const u8) bool {
         if (char == ',' and depth == 0) {
             const second = skip_space_and_comments(header, pos + 1, line_comment);
             // A comma after the only parameter.
-            if (second < header.len and header[second] == ')') return true;
-            return word_at(header, second, "db");
+            if (second < header.len and header[second] == ')') return .none;
+            return .{ .at = second };
         }
         switch (char) {
             '(', '[', '{', '<' => depth += 1,
             ')', ']', '}', '>' => {
-                if (depth == 0) return char == ')'; // One parameter, or none.
+                if (depth == 0) return if (char == ')') .none else .unreadable;
                 depth -= 1;
             },
             else => {},
         }
         pos += 1;
+    }
+}
+
+// =====================================================================
+// What a render writes on
+//
+// A sidecar's render writes its answer on its second parameter, named
+// `page` (packages/ts/src/items.ts): `page.html(markup)`,
+// `page.set(values)`, `page.run(code, values)`. The name is what the
+// build reads the calls by (`client_literals.zig`, `Call`): the code of
+// `page.run` is compiled into the client file, and a read's render's
+// `page.set` held to `client_signal_sent_by_read`. A page under another
+// name would send code the build never compiled, which the browser
+// refuses at its turn. The SDK no longer exports `html`, `js` and
+// `signals`, the list a render returned before (`render_list_renamed`).
+// =====================================================================
+
+/// A render whose second parameter is not named `page`, or that takes
+/// none: one error, at the header's first line, under the annotation.
+pub fn render_page_check(diagnostics: *Diagnostics, render: Annotation, content: []const u8) void {
+    assert(render.phase == .render);
+    const adapter = find_adapter(render.file) orelse return;
+    if (adapter.runtime != .sidecar) return;
+    const function = switch (render.binding) {
+        .function => |function| function,
+        .none, .skipped, .refused => return,
+    };
+    const header = function.header.text(content);
+    const named = switch (second_parameter(header, adapter.comment_prefix)) {
+        .at => |at| word_at(header, at, render_page_name),
+        .none, .unreadable => false,
+    };
+    if (named) return;
+    const line = header[0 .. std.mem.indexOfScalar(u8, header, '\n') orelse header.len];
+    const width = std.mem.trimRight(u8, line, " \t\r{").len;
+    assert(width > 0);
+    diagnostics.add(diagnostic.make(.render_page_not_named, render.file_index, .{
+        .start = function.header.start,
+        .end = function.header.start + @as(u32, @intCast(width)),
+    }, .{ .annotation = render.span }));
+}
+
+/// The name of a render's second parameter.
+pub const render_page_name = "page";
+
+/// The SDK's exports a render's list was made of before `page`: an
+/// import of one of them from the SDK is refused, naming the method that
+/// does its work.
+const render_list_names = [_][]const u8{ "html", "js", "signals" };
+
+/// Each import of `html`, `js` or `signals` from the SDK, in a file of a
+/// sidecar language: one error at the name.
+pub fn render_list_imports_check(
+    diagnostics: *Diagnostics,
+    file_index: u16,
+    file: FileRecord,
+    annotations: []const Annotation,
+) void {
+    const adapter = find_adapter(file.path) orelse return;
+    if (adapter.runtime != .sidecar) return;
+    const content = file.content;
+    var tokens = CodeTokenIterator{ .body = content, .line_comment = adapter.comment_prefix };
+    var seen: CodeSeen = .{};
+    while (tokens.next()) |token| {
+        defer seen.read(content, token);
+
+        if (token.member) continue;
+        const text = content[token.start..token.end];
+        const listed = for (render_list_names) |name| {
+            if (std.mem.eql(u8, text, name)) break true;
+        } else false;
+        if (!listed) continue;
+        const imported = import_names_use(content, adapter, token, seen) orelse continue;
+        if (imported == .import_other) continue;
+        diagnostics.add(diagnostic.make(.render_list_renamed, file_index, token_span(token), .{
+            .annotation = annotation_around(file, annotations, token.start),
+            .name = text,
+        }));
     }
 }
 
