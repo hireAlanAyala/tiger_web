@@ -19,13 +19,17 @@
 // calls, at the line that reached it. `phaseRun` runs one phase.
 //
 // A handler that catches the error and goes on still fails: the first
-// refusal of a phase is thrown again when the phase ends, whatever it
-// returned or threw. A worker is exempt; it is never run in a phase.
+// failure of a phase is thrown again when the phase ends, whatever it
+// returned or threw. A failed `assert` (assert.ts) is kept the same way
+// (`phaseFail`). A worker is exempt; it is never run in a phase.
+//
+// The machine's time zone is not given either: `ambientInstall` sets the
+// process to UTC, for a phase and a worker alike.
 //
 // What this does not catch (the decision lists them): state kept at the
 // top of a module, synchronous system calls (a file read), the
-// environment (`process.env`), clocks reached another way
-// (`Intl.DateTimeFormat().format()`, `performance.mark()`,
+// environment (`process.env`, and with it the machine's locale), clocks
+// reached another way (`Intl.DateTimeFormat().format()`, `performance.mark()`,
 // `process.uptime()`), `process.nextTick` (Node's own streams call it
 // when a handler writes to the console), and a handler that sets out to
 // get around it (`node:vm`, `process.binding`).
@@ -45,8 +49,9 @@ export class AmbientError extends Error {}
 interface AmbientState {
   /** The phase being called, or null between calls. */
   phase: Phase | null;
-  /** The first refusal of the phase being called. */
-  refused: AmbientError | null;
+  /** The first failure of the phase being called that it cannot catch: a
+   *  refusal of a source here, or a failed assertion (`phaseFail`). */
+  failure: Error | null;
   installed: boolean;
 }
 
@@ -56,7 +61,7 @@ interface AmbientState {
 // copy comes first, and every copy's `phaseRun` sets the flag they read.
 const state_key = Symbol.for("tigerweb-node.ambient");
 const state_holder = globalThis as { [state_key]?: AmbientState };
-const state = (state_holder[state_key] ??= { phase: null, refused: null, installed: false });
+const state = (state_holder[state_key] ??= { phase: null, failure: null, installed: false });
 
 /** The parameter a phase is given, by which it names the operation's
  *  time and randomness. */
@@ -89,8 +94,17 @@ function refuse(form: string, kind: Kind, trap: Function): never {
   if (phase === null) throw new Error("ambient: a refusal outside a phase");
   const error = new AmbientError(refusalMessage(form, kind, phase));
   Error.captureStackTrace?.(error, trap);
-  if (state.refused === null) state.refused = error;
+  phaseFail(error);
   throw error;
+}
+
+/** Keep `error` as the running phase's failure, unless it has one:
+ *  `phaseRun` throws the first again, whatever the handler does with it.
+ *  False when no phase is running. */
+export function phaseFail(error: Error): boolean {
+  if (state.phase === null) return false;
+  if (state.failure === null) state.failure = error;
+  return true;
 }
 
 /** A wrapper over a function that is refused in a phase. */
@@ -155,6 +169,11 @@ function nodeCryptoGuard(): void {
  * (bin/tigerweb-sidecar.ts), and again in `createSidecar`, for handlers
  * reached by another road (where a reference taken at load, before it,
  * is not covered). A second call does nothing.
+ *
+ * It sets the process to UTC too, over the machine's zone and a `TZ` in
+ * the environment: a page that prints a time prints the same one on
+ * every machine. Here and not in the server's environment for it,
+ * because a project's `start` line may set its own.
  */
 export function ambientInstall(): void {
   if (state.installed) return;
@@ -178,6 +197,11 @@ export function ambientInstall(): void {
   guard(globalThis, "setImmediate", "`setImmediate()`", "wait");
   guard(globalThis, "queueMicrotask", "`queueMicrotask()`", "wait");
 
+  // Node applies an assignment to `TZ` at once, to dates already made too.
+  process.env.TZ = "UTC";
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (zone !== "UTC") throw new Error(`ambient: the time zone is ${zone}, not UTC`);
+
   state.installed = true;
 }
 
@@ -189,8 +213,9 @@ export function ambientInstalled(): boolean {
 /**
  * Call one phase of a handler, `fn(...args)`, with the sources
  * withheld, and return what it returned. Phases do not nest: the
- * sidecar calls them one after another. If the phase reached a source,
- * that refusal is thrown, even when the handler caught it and returned.
+ * sidecar calls them one after another. If the phase reached a source or
+ * failed an assertion, the first such failure is thrown, even when the
+ * handler caught it and returned.
  * Only the handler's call: the sidecar's own work (its timing, the
  * answer) runs outside.
  */
@@ -200,16 +225,16 @@ export function phaseRun<A extends unknown[], R>(
   if (state.phase !== null) {
     throw new Error(`ambient: ${phase} called while ${state.phase} runs; phases do not nest`);
   }
-  if (state.refused !== null) throw new Error("ambient: a refusal outlived its phase");
+  if (state.failure !== null) throw new Error("ambient: a failure outlived its phase");
   state.phase = phase;
   try {
     const result = fn(...args);
-    if (state.refused !== null) throw state.refused;
+    if (state.failure !== null) throw state.failure;
     return result;
   } catch (e) {
-    throw state.refused ?? e;
+    throw state.failure ?? e;
   } finally {
     state.phase = null;
-    state.refused = null;
+    state.failure = null;
   }
 }

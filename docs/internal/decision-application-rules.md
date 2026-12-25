@@ -44,13 +44,15 @@ CREATE UNIQUE INDEX order_charge_once ON orders (charge_id) WHERE charge_id != '
 From the TigerBeetle review.
 
 ```ts
-assert(products.length <= items.length, "at most one row per product asked for");
+assert(products.length <= items.length);
 ```
 
 - **Buys:** any rule a handler can state about the rows it was given,
   in the code that relies on it. A failed assertion is the handler
-  throwing: nothing applied, recorded with its text, replayed with its
-  stack. Exists today (`assert` in `tigerweb-node`).
+  throwing: nothing applied, recorded with the line it failed at (it
+  has no message), replayed with its stack. A handler cannot catch it
+  away. Exists today (`assert` in `tigerweb-node`,
+  `packages/ts/src/assert.ts`).
 - **Costs:** it sees the rows as prefetch read them, before the
   handler's own writes, and nothing it did not prefetch. It is correct
   because one mutation runs at a time (`decision-mutation-turn.md`).

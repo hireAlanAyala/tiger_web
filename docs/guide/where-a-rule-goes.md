@@ -246,15 +246,30 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const products = ctx.prefetched.products as Array<any>;
   // `route` made one line per product, and an id is a product's key:
   // at most one row each.
-  assert(products.length <= items.length, "at most one row per product asked for");
+  assert(products.length <= items.length);
   ...
 }
 ```
 
 A failed assertion throws. The request fails as any handler that throws
-does: nothing saved, the failure page, and a record whose text is
-`[handle] .create_order: assertion failed: at most one row per product
-asked for`. Replay throws it again, with the stack.
+does: nothing saved, the failure page, and a record whose text names the
+line, `[handle] .create_order: assertion failed (at handle
+(/app/src/create_order.ts:79:3))`. Replay throws it again, with the
+stack.
+
+It cannot be caught away: a handler that catches a failed assertion and
+goes on still fails with it. So does a worker, whose failure action then
+runs with `"threw"`.
+
+The condition is `true` or `false`. A length, a row or a promise is a
+type error, and fails when the code runs too: write
+`assert(rows.length > 0)`, `assert(order !== null)`.
+
+There is no message to write, as in TigerBeetle, for the same reasons.
+A failed assertion is read by whoever has the code: the line says what
+was expected, and a string beside it can come to say something else. Why
+it holds is a comment above it. To know which part failed, write two:
+`assert(a); assert(b);`, not `assert(a && b);`.
 
 What it can see: the rows as `prefetch` read them, before this
 handler's writes. They are current: the server runs one request that

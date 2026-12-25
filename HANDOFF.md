@@ -177,8 +177,8 @@ machine." The order the owner set, with where each is written down:
    | 4 Handle | write ownership (literal SQL and `.expectRows` are built) |
    | 5 Statuses | render checked both ways (the other three rulings are built) |
    | 6 Render | the render is rewritten (`page`); escaping is deferred past the alpha (owner, 2026-12-24) |
-   | 8 Time and randomness | rulings 1 to 5; a way to tell production from development |
-   | 9 Assertions and helpers | `assert` with no message; `unreachable`, `price`, `shortId` out of the SDK |
+   | 8 Time and randomness | rulings 1 to 5 (of 4, UTC is built; the locale is not decided); a way to tell production from development |
+   | 9 Assertions and helpers | rulings 1 to 4 are built (2026-12-25); ruling 5, a crash in development, is not settled |
    | 11 Crons | a computed prefetch parameter; per-cron statistics |
    | 12 Live pages | the build's refusal (ruling 2); streams ending with their session or access |
    | 14 Project files | rulings 1 to 5: the CLI, the template, `handlers/` to `src/` |

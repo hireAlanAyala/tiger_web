@@ -1291,6 +1291,7 @@ const package_files = .{
     .{ "node_modules/tigerweb-node/src/items.ts", @embedFile("packages/ts/src/items.ts") },
     .{ "node_modules/tigerweb-node/src/random.ts", @embedFile("packages/ts/src/random.ts") },
     .{ "node_modules/tigerweb-node/src/ambient.ts", @embedFile("packages/ts/src/ambient.ts") },
+    .{ "node_modules/tigerweb-node/src/assert.ts", @embedFile("packages/ts/src/assert.ts") },
     .{ "node_modules/tigerweb-node/src/sidecar.ts", @embedFile("packages/ts/src/sidecar.ts") },
     .{ "node_modules/tigerweb-node/src/dispatch.ts", @embedFile("packages/ts/src/dispatch.ts") },
     .{ "node_modules/tigerweb-node/src/replay.ts", @embedFile("packages/ts/src/replay.ts") },

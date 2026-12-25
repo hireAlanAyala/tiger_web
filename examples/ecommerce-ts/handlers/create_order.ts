@@ -76,10 +76,11 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   // query, the route, or the schema): it is asserted, and a failure
   // throws, applying nothing. A user's mistake is answered with a
   // status below, never with an assertion.
-  assert(products.length <= items.length, "at most one row per product asked for");
+  assert(products.length <= items.length);
   const productById = new Map<string, any>();
   for (const p of products) productById.set(p.id, p);
-  assert(productById.size === products.length, "no product's row twice");
+  // No product's row twice.
+  assert(productById.size === products.length);
 
   // Validate: all items map to an active product with sufficient inventory.
   let total = 0;

@@ -5,11 +5,10 @@ import { worker } from "tigerweb-node";
 // match PUT /products/:id
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
-  const name = String(parsed.name || "");
-  if (name.length === 0) return null;
-  // As create_product.ts: whole numbers, never below zero.
-  const price_cents = parsed.price_cents ?? 0;
-  const inventory = parsed.inventory ?? 0;
+  const name = parsed.name;
+  if (typeof name !== "string" || name.length === 0) return null;
+  // As create_product.ts: whole numbers, never below zero, and sent.
+  const { price_cents, inventory } = parsed;
   if (!Number.isSafeInteger(price_cents) || price_cents < 0) return null;
   if (!Number.isSafeInteger(inventory) || inventory < 0) return null;
   return {
@@ -41,7 +40,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   // was refused just above.
   db.execute(
     "UPDATE products SET name = ?2, description = ?3, price_cents = ?4, inventory = ?5, version = ?6, active = ?7 WHERE id = ?1",
-    ctx.id, ctx.data.name, ctx.data.description || "", ctx.data.price_cents || 0, ctx.data.inventory || 0, (ctx.prefetched.product.version as number) + 1, true,
+    ctx.id, ctx.data.name, ctx.data.description, ctx.data.price_cents, ctx.data.inventory, (ctx.prefetched.product.version as number) + 1, true,
   ).expectRows(1);
   // A new image is made into a thumbnail afterwards (process_image.ts).
   // The product names the image it asks for: the worker's action
