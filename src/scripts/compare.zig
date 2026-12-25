@@ -320,9 +320,10 @@ fn measure(shell: *Shell, name: []const u8, dir: []const u8) !u32 {
 
     var db_buf: [paths.path_max]u8 = undefined;
     const db = paths.temporary(&db_buf, "compare", ".db");
-    // A server makes its tables as it starts. One from before migrations
-    // (#89, 2026-12-25) was given them by a command that is gone.
-    if (!try shell.dir_exists("migrations")) {
+    // A server makes its tables as it starts, from what its build put in
+    // tigerweb/schema/. One from before that (#89, 2026-12-25) is given
+    // them by its own command, which is gone since.
+    if (!try shell.dir_exists("tigerweb/schema")) {
         try shell.exec("tigerweb/bin/tiger-web schema --db={db} apply schema.sql", .{ .db = db });
     }
 

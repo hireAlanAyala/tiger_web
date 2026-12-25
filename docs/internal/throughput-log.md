@@ -8,3 +8,4 @@ of two lines are of two days: only a line's ratio compares code.
 
 | date | base | head | base, requests/s | head, requests/s | ratio |
 |---|---|---|---|---|---|
+| 2026-12-25 | 67bf1b5f2cb7 | 2315a245349e | 103505 | 102308 | 0.988 |
