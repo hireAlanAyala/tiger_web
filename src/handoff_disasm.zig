@@ -53,3 +53,64 @@ export fn server_check(bus: *ShmBus, index: u8) void {
 export fn server_release(bus: *ShmBus, index: u8) void {
     bus.release(index);
 }
+
+/// The worker region's process side, beside the take and finish above
+/// (which it shares). A query: `assignment`, `owner` (still this run's),
+/// `cancel`, then the store of `turn`. A look for its reply: `cancel`,
+/// then `reply`.
+export fn process_worker_query(
+    slot: *SlotPair,
+    assignment: u64,
+    process: u64,
+    k: u64,
+    query: [*]const u8,
+    len: u32,
+) u8 {
+    return @intFromEnum(shm_process.worker_query(slot, assignment, process, k, query[0..len]));
+}
+
+export fn process_worker_reply(
+    slot: *SlotPair,
+    assignment: u64,
+    k: u64,
+    request_id: u64,
+    query_id: u16,
+    buf: [*]u8,
+) u8 {
+    const copy = buf[0..slot.request.len];
+    const reply = shm_process.worker_reply(slot, assignment, k, request_id, query_id, copy);
+    return @intFromEnum(reply);
+}
+
+/// The worker region's server side: the publish (`owner`, then
+/// `assignment`), the stop (`cancel`, one store), and the poll of one
+/// region (each slot's `done`, then its `turn`; the reclaim's store of
+/// `assignment`, and a query's `reply`).
+const Workers = @import("framework/worker_dispatch.zig").WorkerDispatchType(4);
+
+/// A storage whose every query fails: the poll's code, not the database.
+const ProbeStorage = struct {
+    pub const QueryMode = enum { query, query_all };
+    pub fn query_raw(
+        _: *const ProbeStorage,
+        _: []const u8,
+        _: []const u8,
+        _: u8,
+        _: QueryMode,
+        _: []u8,
+    ) ?[]const u8 {
+        return null;
+    }
+};
+
+export fn server_worker_dispatch(workers: *Workers, index: u8, owner: u64) void {
+    workers.dispatch(index, "w", "", .{ .op = 1, .index = 0 }, owner, 0, 1000);
+}
+
+export fn server_worker_stop(workers: *Workers, index: u8) void {
+    workers.stop(&workers.entries[index], 0, 1);
+}
+
+export fn server_worker_poll(workers: *Workers) void {
+    workers.poll_completions(&ProbeStorage{}, 0);
+}

@@ -6,14 +6,14 @@
 
 13631904 memset x2 framework.server.ServerType.wire_sidecar  # startup: the messages of the control socket, allocated once
 10596352 memset x1 framework.server.ServerType.init  # startup: the connections, allocated once
-8389694 memset x1 framework.server.ServerType.wire_sidecar  # startup: the workers' shared memory, zeroed once
+9502720 memset x1 framework.server.ServerType.wire_sidecar  # startup: the workers' shared memory, zeroed once
 2424832 memset x1 framework.server.ServerType.wire_sidecar  # startup: the requests' shared memory, zeroed once
 2097152 memset x5 replay_command.run_all  # command: `replay --all`, its processes' frames
 1607488 memset x1 framework.server.ServerType.init  # startup: the slots' large memory, allocated once
 1048576 memset x1 framework.server.ServerType.init  # startup: the large response buffers, allocated once
 1048576 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copies of the answers, allocated once
-904944 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
-904944 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
+904640 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
+904640 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
 524288 memset x2 main.failures_reference_run  # command: `failures`, a record's frames
 524288 memset x1 replay_command.records_read  # command: `replay`, a record's frames
 269328 memset x1 main.server_run  # startup: the index the log is read into
@@ -27,7 +27,7 @@
 82784 memset x8 framework.server.ServerType.init  # startup: a connection, for each
 81921 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
 76304 memcpy x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
-67552 memcpy x1 framework.server.ServerType.init  # startup: the crons' schedule
+67248 memcpy x1 framework.server.ServerType.init  # startup: the crons' schedule
 65552 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
 44622 memset x1 framework.failure_page.engine_event_write  # failure: the engine's notice, for a call refused, failed or of an old page
 44183 memset x1 framework.server.ServerType.failure_respond  # failure: the record on a failure page, with --failures-on-page only

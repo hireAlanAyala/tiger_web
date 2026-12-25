@@ -51,9 +51,9 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (24: the request region's hand-off,
-  rule H; since 22, `process` is the id the server started the process
-  with).
+- `version` is `protocol_version` (25: rule H, the hand-off, in both
+  regions, 24 having brought it to the request region; since 22,
+  `process` is the id the server started the process with).
 - `process` is this sidecar process's id, never 0: the one the server
   started it with, given in its environment as `TIGERWEB_PROCESS`
   (decimal; another each time the server starts a process). A server
@@ -145,14 +145,14 @@ names.
 
 ## SHM Region Layout
 
-The two regions have the same region header. The request region
-follows rule H, the hand-off (below); the worker region still uses
-the sequence numbers of protocol 23 (see Worker Dispatch).
-`packages/vectors/shm_layout.json` is the contract, written from
-`src/framework/shm_layout.zig`.
+The two regions have the same layout, and both follow rule H, the
+hand-off (below): the request region, and the worker region (see
+Worker Dispatch, where two of the words carry a run's queries).
+`packages/vectors/shm_layout.json` (`handoff_region`) is the contract,
+written from `src/framework/shm_layout.zig`.
 
 ```
-Request region (protocol 24: rule H)
+Both regions (protocol 25: rule H)
 
 RegionHeader (a block of 64 KiB)
   slot_count: u16 LE @ 0    — number of slots in this region (1 to 32).
@@ -166,9 +166,11 @@ Slot[slot_count]:
     owner:        u64 LE @ 8   — the process g is for (its id from READY).
                                   Server, only while assignment is 0.
     cancel:       u64 LE @ 16  — g: assignment g is cancelled. Server.
-    reply:        u64 LE @ 24  — worker region's word; 0 here.
+    reply:        u64 LE @ 24  — worker region: g + k, the answer to the run's
+                                  k-th QUERY stands. Server. 0 in the request region.
     done:         u64 LE @ 32  — g: the process has finished with g. Process.
-    turn:         u64 LE @ 40  — worker region's word; 0 here.
+    turn:         u64 LE @ 40  — worker region: g + k, the run's k-th QUERY
+                                  stands. Process. 0 in the request region.
     request_len:  u32 LE @ 48  — the CALL's length. Server, while it holds the slot.
     request_crc:  u32 LE @ 52  — CRC32 of (le_u32(request_len) ++ request[0..request_len]).
     response_len: u32 LE @ 56  — the answer's length; 0: finished with nothing.
@@ -176,8 +178,10 @@ Slot[slot_count]:
     response_crc: u32 LE @ 60  — CRC32 of (le_u32(response_len) ++ response[0..response_len]).
     zero to the end of the block.
 
-  request[frame_max]   — the server writes CALL frames here.
-  response[frame_max]  — the process writes RESULT frames here.
+  request[frame_max]   — the server writes CALL frames here (and, in the
+                         worker region, QUERY_RESULTs).
+  response[frame_max]  — the process writes RESULT frames here (and, in
+                         the worker region, QUERYs).
 
 Total region size: 65536 + slot_count * (65536 + frame_max * 2)
 ```
@@ -200,7 +204,7 @@ The 4-byte length prefix is included in the CRC to detect corrupted
 length fields (a corrupted length produces a CRC mismatch rather
 than a garbage read).
 
-## Rule H, the hand-off (request region)
+## Rule H, the hand-off (both regions)
 
 Each slot, both areas included, is held by the server or by one
 process, never by both. Holding passes from one side to the other
@@ -260,9 +264,12 @@ it looked at last, and `ran`, the request id it last ran there):
 **Process finishes**: first confirm that `assignment` is still `a`
 and `owner` is still your id; if either changed the server is broken,
 so abort without storing anything. To answer, write the RESULT into
-`response`, set `response_len` and `response_crc`, read both back, and
-store `done = a`. To finish with nothing, set `response_len` to 0 and
-its CRC, and store `done = a`.
+`response`, set `response_len` and `response_crc`, and store
+`done = a`. To finish with nothing, set `response_len` to 0 and its
+CRC, and store `done = a`. Once `done` is stored, touch nothing of the
+slot under `a` again: keep, in your own memory, which assignment you
+hold each slot under, and refuse any write under one you have
+finished.
 
 **Server reads** once it sees `done == g`. If the CALL is still
 waiting, it copies `response_len` bytes into its own buffer and checks
@@ -276,7 +283,9 @@ and a process the server started is killed) and holds the slot,
 giving it no CALL, until that process is reaped. If the CALL
 was given up, the server reads nothing and reclaims the slot.
 
-**Server gives a CALL up** (its client left, or its stream ended): it
+**Server gives a CALL up** (in the request region its client left, or
+its stream ended; in the worker region its run's deadline passed, or
+it asked one query too many): it
 stores `cancel = g` and the slot remains the process's. The CALL's
 time limit (`sidecar_response_timeout_ms`) is counted per slot from
 the publish and keeps counting after the give-up. When it runs out
@@ -297,11 +306,12 @@ Assignment numbers restart at 128; the server uses every multiple of
 128 below 2^63, and stops at the publish after the last.
 
 The models and checks behind this rule (every interleaving of one
-slot, the rule as C11 threads under ThreadSanitizer, litmus tests under
-RC11, the aarch64 instructions) are in `docs/internal/models/handoff/`
-and run by `src/scripts/handoff_checks.sh`; the server's and the
-process's own Zig code runs on threads under ThreadSanitizer in
-`src/handoff_tsan_test.zig`.
+slot, a worker's turns and stops among them, the rule as C11 threads
+under ThreadSanitizer, litmus tests under RC11, the aarch64
+instructions) are in `docs/internal/models/handoff/` and run by
+`src/scripts/handoff_checks.sh`; the server's and the process's own
+code, Zig and C, runs on threads under ThreadSanitizer in both regions
+(`src/handoff_tsan_test.zig`, `packages/ts/native/test/`).
 
 ## Frame Types
 
@@ -388,12 +398,10 @@ must give the worker an error for the first and "no rows" for the
 second.
 
 A worker that the server gave up on (its timeout passed) may still be
-running in the adapter. The server withdraws the slot from it (its
-`owner` becomes 0) and gives the slot to no other run until the
-process answers or is killed. Before writing a QUERY or a RESULT, check
-that the slot still names this process and that the server's last
-frame in it (the CALL or a QUERY_RESULT) carries this worker's
-`request_id`; when it does not, write the stopped run's answer instead
+running in the adapter. The server stores `cancel = g` and gives the
+slot to no other run until the process stores `done = g` or is reaped.
+Before handing a QUERY over, load `cancel`; when the run's function
+returns stopped, finish with nothing
 ([Worker Dispatch](#worker-dispatch), "Stopping a run").
 
 ## Type Tags
@@ -807,115 +815,119 @@ promise or anything that is not one of its queries, and answers
 
 ## Worker Dispatch
 
-The worker SHM uses the frame format of the request SHM, and the
-slot layout and sequence numbers of protocol 23 (below). Only worker
-processes (READY `role` 2) poll it. Differences:
+The worker SHM uses the frames, the slot layout and rule H of the
+request SHM (above). Only worker processes (READY `role` 2) poll it.
+A run is one hand-off: the server publishes its CALL under an
+assignment `g`, the process holds the slot until it stores `done = g`,
+and in between the two sides take turns for the run's queries.
+Differences:
 
-- **Slot layout**: a 64-byte header after a 64-byte region header:
-
-  ```
-  SlotHeader (64 bytes)
-    server_seq:   u32 LE @ 0   — the server moves it to its next number after writing a frame.
-    sidecar_seq:  u32 LE @ 4   — the process writes the server_seq of the frame it answers.
-    request_len:  u32 LE @ 8
-    response_len: u32 LE @ 12
-    request_crc:  u32 LE @ 16
-    response_crc: u32 LE @ 20
-    _reserved:    8 bytes      — zero.
-    owner:        u64 LE @ 32  — the worker process the run is for, or 0. Server only.
-    _pad:         24 bytes     — zero.
-  request[frame_max], response[frame_max]
-  Total: 64 + slot_count * (64 + frame_max * 2)
-  ```
-
-  A number moves to the next one, wrapping past 2^32 - 1 to 1 (0 is
-  skipped); a reader asks only whether it differs from the one it took.
-
-- **Slot count**: `max_in_flight_workers` (default 16), read from region header.
+- **Slot count**: `max_in_flight_workers` (default 16), read from the
+  region header; an adapter refuses more.
 - **CALL**: server sends worker function name + args (the id and the
   body the handler dispatched).
 - **One run per process.** The server gives a worker process a CALL
-  only when it runs none, so at most one slot names a process at a
-  time. A process that finds a second slot naming it while it runs
-  one has met a broken server: it exits.
-- **QUERY sub-protocol**: during worker execution, the sidecar may
-  send QUERY frames (0x12) and wait for QUERY_RESULT (0x13). The
-  slot alternates between sidecar-writes and server-writes. Each
-  exchange bumps the respective seq counter. See diagram below.
-- **RESULT**: terminates the worker execution. Tag 0x11 marks it.
-- **Maximum QUERY round-trips**: 64 per worker execution
-  (`worker_queries_max`). The 65th is answered as a query that could
-  not run, the database is not asked, and the worker has failed:
-  whatever it sends after that is ignored.
+  only when it runs none, so at most one slot is assigned to a process
+  at a time. A process that takes a second while it runs one has met a
+  broken server: it exits.
+- **Turns.** Inside a run the slot passes back and forth by two more
+  words, each compared for equality alone. The run's k-th QUERY (k
+  from 1) is the exchange `g + k`, and `g + 1` to `g + 65` never meet
+  another assignment's (the step is 128).
+- **RESULT**: ends the run: written in `response`, then `done = g`.
+- **Maximum QUERY round-trips**: 64 per run (`worker_queries_max`).
+  The 65th is answered as a query that could not run, the database is
+  not asked, and the run has failed and is stopped: whatever it sends
+  after that is not read.
 - **A second row** of a single-row QUERY (mode 0) fails it: it is
   answered as a query that could not run, as a prefetch's would be.
+
+**A worker's query** (`k` counts from 1). One QUERY of a run stands at
+a time: the k-th is handed over only as the first, or once the
+(k-1)-th's answer has been taken. A worker that starts several queries
+at once has them handed over one after another, in the order it asked
+them (the TypeScript adapter queues them; its native code refuses a
+QUERY out of turn).
+
+1. The process loads `cancel`. If it is `g`, the query is refused
+   ("stopped"), and nothing is stored.
+2. It writes the QUERY into `response`, sets `response_len` and
+   `response_crc`, and stores `turn = g + k`. The turn is the server's:
+   it neither writes nor reads the areas until it is handed back. Nor
+   does it finish while the QUERY stands, unless the run was stopped:
+   a function that returns before its query's answer finishes once the
+   answer comes, and a query it asked after that one is refused.
+3. It waits, loading `cancel` and `reply`. `cancel == g`: the query is
+   refused ("stopped"). `reply == g + k`: it copies `request_len` bytes
+   of `request` into memory of its own and checks the length, the CRC,
+   the tag QUERY_RESULT, the run's request id and the query's id on the
+   copy; the rows are read from the copy. The turn is its own again.
+
+**The server, on a run whose process has not stored `done`**: it loads
+`turn`. Equal to `g + k` for the next `k` it expects, it copies the
+QUERY out of `response`, checks it on the copy, runs it, writes the
+QUERY_RESULT into `request` with its length and CRC, and stores
+`reply = g + k`, last. A turn handed over with no QUERY of the run in
+`response` (its length, CRC, tag, request id or payload wrong) is not
+answered: the run fails at once, and is stopped.
 
 ### Worker QUERY sequence diagram
 
 ```
-Server                          Sidecar (worker slot N)
-  │                                │
-  ├─── CALL ──────────────────────►│  server writes slot.request, bumps server_seq
-  │                                │  sidecar detects server_seq > last_seen
-  │                                │  sidecar starts async worker function
-  │                                │
-  │                                │  worker calls db.query(sql, params)
-  │◄── QUERY ─────────────────────┤  sidecar writes slot.response (tag 0x12), bumps sidecar_seq
-  │                                │
-  │    server detects sidecar_seq  │
-  │    server executes SQL         │
-  │                                │
-  ├─── QUERY_RESULT ──────────────►│  server writes slot.request (tag 0x13), bumps server_seq
-  │                                │  sidecar detects server_seq, reads rows
-  │                                │  worker resumes with query result
-  │                                │
-  │                                │  (repeat for more db.query calls)
-  │                                │
-  │                                │  worker function returns
-  │◄── RESULT ────────────────────┤  sidecar writes slot.response (tag 0x11), bumps sidecar_seq
-  │                                │
-  │    server detects RESULT       │
-  │    the run has ended           │
+Server                              Worker process (worker slot N)
+  │                                    │
+  ├─── CALL ──────────────────────────►│  server: request, len, CRC, owner = W,
+  │                                    │  assignment = g
+  │                                    │  process: assignment, owner, assignment
+  │                                    │  again: its own; copies, checks; runs
+  │                                    │
+  │                                    │  worker calls db.query(sql, params)
+  │◄── QUERY ─────────────────────────┤  process: cancel is not g; response,
+  │                                    │  len, CRC; turn = g + 1
+  │    server loads turn g + 1         │
+  │    copies, checks, runs the SQL    │
+  │                                    │
+  ├─── QUERY_RESULT ──────────────────►│  server: request, len, CRC; reply = g + 1
+  │                                    │  process loads reply g + 1: copies,
+  │                                    │  checks, reads its rows
+  │                                    │
+  │                                    │  (repeat: g + 2, g + 3, ...)
+  │                                    │
+  │                                    │  worker function returns
+  │◄── RESULT ────────────────────────┤  process: response, len, CRC; done = g
+  │                                    │
+  │    server loads done g: copies,    │
+  │    checks, the run has ended;      │
+  │    assignment = 0                  │
 ```
-
-**Whose CALL**: a worker slot's header holds `owner: u64 LE @ 32`, as a
-request slot's does: the id of the process its CALL is for, or 0. The
-server writes it with the CALL and sets it back to 0 when it is done
-with the run (answered, past its deadline, or its process gone). The
-whole rule for an adapter:
-
-- Run the CALL of a slot whose `owner` is your id and whose
-  `request_crc` matches. Run no other. A process that starts later
-  finds finished workers' CALLs still in their slots, and a second
-  process sees every slot: neither may run them.
-- Never write `owner`.
-- Answer a frame by storing that frame's `server_seq` in
-  `sidecar_seq`, after the answer and its CRC. Do not add one to what
-  was there: the process before you may have died between a frame and
-  its answer.
 
 When a process ends with a worker running, the run ends `no_answer`
 and the server submits the worker's failure operation. The worker is
-not given to another process.
+not given to another process, and the slot is given to no other run
+until that process is reaped. A process that stored `done = g` before
+it ended finished its run: its RESULT is read and the run ends as it
+answered, and the slot is free at once.
 
-**Stopping a run.** At a run's deadline the server sets the slot's
-`owner` to 0 while the run is still going. That is the signal: the
-adapter aborts the run's `AbortSignal` (`ctx.signal`). There is no
-timer in the adapter and no timeout on the wire. When the function has
-settled, the adapter writes the stopped run's answer into the slot:
-`response_len` 0, the CRC of nothing, and `sidecar_seq` set to
-`server_seq`. The server reads nothing of it; it only frees the slot
-and the process. If no answer comes within `worker_stop_grace_ms`
-(the same 5 seconds as a request's time limit), the server kills the
-process's group and starts another. Until one of the two, the slot is
-given to no other run and the process to no other worker.
+**Stopping a run.** At a run's deadline, or when it asks one query
+too many, the server stores `cancel = g`, one store. That is the
+signal: the adapter aborts the run's `AbortSignal` (`ctx.signal`) and
+refuses its queries, a QUERY standing among them, whose wait ends on
+`cancel`. There is no timer in the adapter and no timeout on the wire.
+When the function has returned, the adapter finishes with nothing
+(`response_len` 0, its CRC, `done = g`); a process that saw `reply`
+before `cancel` and finished with its RESULT has that RESULT go
+unread all the same. A process that took the CALL only after the stop
+finishes with nothing as it takes it, and runs nothing. From the stop on the server
+reads `done` alone: nothing in `response` is read, and `done == g`
+frees the slot and the process. If `done` does not come within
+`worker_stop_grace_ms` (the same 5 seconds as a request's time limit),
+the server kills the process and starts another; the slot comes back
+at its reap. Until one of the two, the slot is given to no other run
+and the process to no other worker.
 
-**Turn tracking**: the seq counters determine whose turn it is.
-After the server bumps `server_seq` (CALL or QUERY_RESULT), the
-sidecar's next write to `response` is expected. After the sidecar
-bumps `sidecar_seq` (QUERY or RESULT), the server's next read from
-`response` is expected. The adapter polls `server_seq` changes to
-detect QUERY_RESULT arrivals.
+What is stored, and in what order, decides everything: the adapter
+never stores `assignment`, `owner`, `cancel` or `reply`, stores `turn`
+only for the k it is on, and stores `done` once, last.
 
 ### Worker CALL args
 
@@ -1010,7 +1022,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 24 | Sent in READY; the server refuses any other |
+| `protocol_version` | 25 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 92 | The operation's time, visitor, user, seed and order of dispatch that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |
@@ -1066,9 +1078,9 @@ An adapter must:
      trip of an operation a worker submitted: run its `prefetch`.
 4. **Poll worker slots, in a worker process** (`TIGERWEB_ROLE=worker`): same
    protocol, different region, one run at a time. Worker CALLs name
-   the worker function. QUERY sub-protocol for database reads during
-   worker execution; the RESULT names the operation, and a withdrawn
-   slot gets the stopped run's answer.
+   the worker function. A run's queries take turns in its slot
+   (`turn`, `reply`); the RESULT names the operation, and a stopped
+   run (`cancel = g`) finishes with nothing.
 5. **Signal readiness**: connect to the control socket and send READY
    (see [READY handshake](#ready-handshake)). Keep the socket open:
    the server treats its close as the sidecar dying.

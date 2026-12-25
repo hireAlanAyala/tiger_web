@@ -113,6 +113,7 @@ const wal = @import("framework/wal.zig");
 const pd = @import("framework/pending_dispatch.zig");
 const protocol = @import("framework/protocol.zig");
 const shm_process = @import("framework/shm_process.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const App = @import("app.zig");
 const harness = @import("sim_sidecar_harness.zig");
 
@@ -335,9 +336,9 @@ const Run = struct {
     queries_done: u8 = 0,
     /// The server stopped it, and the stop was counted.
     stopped_seen: bool = false,
-    /// It answered the stop with a QUERY or with nothing: it waits for
-    /// its kill.
-    stop_answered: bool = false,
+    /// It met the stop with a QUERY or with nothing, and does not
+    /// finish: it waits for its kill.
+    kill_awaited: bool = false,
 };
 
 const Request = struct {
@@ -1006,23 +1007,38 @@ fn workers_act(env: *Env) void {
     }
 }
 
-/// The server waits for the process: it has written nothing since the
-/// server's last frame in the slot.
+/// The process holds the turn in its run (rule H): it has not finished
+/// (`done = g`), and no QUERY of it stands unanswered while the run is
+/// out. A stopped run's process is not held by its QUERY: its wait ends
+/// on `cancel`.
 fn worker_turn(h: *TestHarness, slot: u8) bool {
-    return shm_process.worker_turn(&h.server.worker_dispatch.region.?.slots[slot]);
+    const dispatch = &h.server.worker_dispatch;
+    const entry = &dispatch.entries[slot];
+    const header = &dispatch.region.?.slots[slot].header;
+    const g = entry.assignment;
+    assert(g != 0);
+    if (@atomicLoad(u64, &header.done, .seq_cst) == g) return false;
+    if (entry.state == .stopping) return true;
+    const turn = @atomicLoad(u64, &header.turn, .seq_cst);
+    const reply = @atomicLoad(u64, &header.reply, .seq_cst);
+    const query_stands = turn > g and turn < g + shm_layout.assignment_step and reply != turn;
+    return !query_stands;
 }
 
-/// The slot names the process: its run is not over. A stopped run's
-/// slot no longer does (`WorkerDispatch.stop`), and that is how its
-/// process learns of the stop.
+/// The run is not stopped: no `cancel = g` (`WorkerDispatch.stop`),
+/// which is how its process learns of the stop. The slot is its own
+/// either way, until it finishes.
 fn worker_owns(h: *TestHarness, slot: u8, process: u64) bool {
-    return shm_process.owned(&h.server.worker_dispatch.region.?.slots[slot], process);
+    const dispatch = &h.server.worker_dispatch;
+    const entry = &dispatch.entries[slot];
+    assert(entry.owner == process);
+    return !shm_process.call_cancelled(&dispatch.region.?.slots[slot], entry.assignment);
 }
 
 fn run_act(env: *Env, index: usize) void {
     const run = &env.runs[index].?;
     // A QUERY past the most ends the run in the poll that reads it: the
-    // slot no longer names the process by its next turn.
+    // run is stopped (`cancel = g`) by its next turn.
     assert(run.queries_done <= constants.worker_queries_max);
     if (run.queries_done < run.plan.queries) {
         harness.worker_query_write(&env.h, run.slot, run.queries_done, "SELECT 1");
@@ -1104,12 +1120,12 @@ fn answer_named(operation: App.Operation, data: []const u8) WorkerAnswer {
     } };
 }
 
-/// The process sees the slot no longer names it: the server stopped
-/// its run. Nothing it writes now is read as the run's (I8).
+/// The process sees `cancel = g`: the server stopped its run. Nothing it
+/// writes now is read as the run's (I8).
 fn stopped_act(env: *Env, index: usize) void {
     const h = &env.h;
     const run = &env.runs[index].?;
-    if (run.stop_answered) return;
+    if (run.kill_awaited) return;
     switch (run.plan.stop) {
         .settled => {
             h.worker_stopped_answer(run.slot);
@@ -1122,11 +1138,15 @@ fn stopped_act(env: *Env, index: usize) void {
         },
         .query => {
             // Begun before it saw the stop: it waits for the answer, and
-            // is killed when the grace passes.
-            harness.worker_query_write(h, run.slot, run.queries_done, "SELECT 1");
-            run.stop_answered = true;
+            // is killed when the grace passes. A run that has had all
+            // its exchanges has no turn left to hand over (a process
+            // side refuses the next): it waits all the same.
+            if (run.queries_done < shm_layout.exchanges_max) {
+                harness.worker_query_write(h, run.slot, run.queries_done, "SELECT 1");
+            }
+            run.kill_awaited = true;
         },
-        .nothing => run.stop_answered = true,
+        .nothing => run.kill_awaited = true,
         .dies => worker_die(env, index),
     }
 }

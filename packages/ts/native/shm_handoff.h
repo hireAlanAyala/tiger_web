@@ -1,21 +1,27 @@
-// Rule H, the hand-off: the process side of the request region, in C.
+// Rule H, the hand-off: the process side of both regions, in C.
 //
-// What `shm.c` (the TypeScript adapter's native poll) runs, written
-// without Node-API so that a test can run the same functions on two
-// threads under ThreadSanitizer (test/handoff_tsan.c). The Zig twin is
-// src/framework/shm_process.zig; the server is src/framework/shm_bus.zig;
-// the layout is packages/vectors/shm_layout.json (request_region),
-// written from src/framework/shm_layout.zig.
+// What `shm.c` (the TypeScript adapter's native code) runs for the
+// request region and the worker region, written without Node-API so that
+// a test can run the same functions on two threads under ThreadSanitizer
+// (test/handoff_tsan.c). The Zig twin is src/framework/shm_process.zig;
+// the servers are src/framework/shm_bus.zig (requests) and
+// src/framework/worker_dispatch.zig (workers); the layout is
+// packages/vectors/shm_layout.json (handoff_region), written from
+// src/framework/shm_layout.zig. TypeScript reads and writes no word of
+// either region itself.
 //
 // Either the server or one process holds a slot, and holding moves by
 // a single store. The server writes the frame, its length and CRC and
 // `owner`, then publishes with `assignment = g`. The process returns
 // the slot with `done = g`, its final store for g; after that it does
 // not touch the slot at all. `cancel = g` is a request to stop, and
-// the slot stays the process's. The six words are atomics, loaded and stored
-// sequentially consistent; lengths, CRCs and the areas are plain
-// memory, which each side touches only while it holds the slot. No
-// compare-and-swap, no fence.
+// the slot stays the process's. Inside a worker's run the two sides take
+// turns: the process hands over with `turn = g + k` (its k-th QUERY in
+// the answer area), the server hands back with `reply = g + k` (the
+// QUERY_RESULT in the request area). The six words are atomics, loaded
+// and stored sequentially consistent; lengths, CRCs and the areas are
+// plain memory, which each side touches only while it holds the slot
+// (or, in a run, has the turn). No compare-and-swap, no fence.
 
 #ifndef SHM_HANDOFF_H
 #define SHM_HANDOFF_H
@@ -36,12 +42,12 @@ _Static_assert(__atomic_always_lock_free(8, 0), "a u64 atomic must be lock-free"
 #error "little-endian hosts only: the header's words are little-endian"
 #endif
 
-// The layout (shm_layout.json, request_region). The TypeScript client
+// The layout (shm_layout.json, handoff_region). The TypeScript client
 // passes the generated values in and `handoff_layout_check` compares
 // them with these, so that the three cannot drift apart unseen.
 #define HANDOFF_BLOCK_SIZE    65536u
 // The region's header, a slot's header, and where a slot's request area
-// begins: each one block (shm_layout.json, request_region:
+// begins: each one block (shm_layout.json, handoff_region:
 // region_header_size, slot_header.size, request_area_offset). The map
 // below lays the region out by these.
 #define HANDOFF_REGION_HEADER_SIZE  HANDOFF_BLOCK_SIZE
@@ -58,6 +64,12 @@ _Static_assert(__atomic_always_lock_free(8, 0), "a u64 atomic must be lock-free"
 #define HANDOFF_RESPONSE_LEN  56
 #define HANDOFF_RESPONSE_CRC  60
 #define HANDOFF_SLOTS_MAX     32u
+// A run's exchanges, g + 1 to g + 65: its queries (worker_queries_max)
+// and the one past them (shm_layout.zig, exchanges_max), below the
+// assignment step of 128.
+#define HANDOFF_EXCHANGES_MAX 65u
+#define HANDOFF_ASSIGNMENT_STEP 128u
+_Static_assert(HANDOFF_EXCHANGES_MAX < HANDOFF_ASSIGNMENT_STEP, "a run's exchanges fit a step");
 
 // Self-contained CRC32 (IEEE 802.3 / ISO-HDLC, polynomial 0xEDB88320),
 // the table computed at first use and checked against a known vector
@@ -118,11 +130,27 @@ static inline void handoff_store(uint8_t *header, uint32_t offset, uint64_t valu
   __atomic_store_n((uint64_t *)(header + offset), value, __ATOMIC_SEQ_CST);
 }
 
-// What a process keeps of each slot, in its own memory.
+// What a process keeps of each slot, in its own memory. `held` is the
+// assignment it holds the slot under: set as it takes a CALL of its
+// own, 0 again as it stores `done`. Every call below but the take
+// refuses an assignment not held, so nothing reaches a slot after its
+// `done`, or a slot given to another process since. In a worker's run,
+// `handed` and `replied` say whose turn it is: the run's k-th QUERY is
+// handed over only as the first (k = 1, none handed yet) or as the one
+// after the last whose reply was taken; a reply is taken only for the
+// QUERY that stands.
 typedef struct {
-  uint64_t seen; // the assignment it looked at most recently
-  uint64_t ran;  // the request id it ran most recently in this slot
+  uint64_t seen;    // the assignment it looked at most recently
+  uint64_t ran;     // the request id it ran most recently in this slot
+  uint64_t held;    // the assignment it holds the slot under, or 0
+  uint64_t handed;  // the k of the run's last QUERY handed over, or 0
+  int replied;      // that QUERY's reply was taken
 } handoff_holder;
+
+// Whether the process holds the slot under assignment `a`.
+static inline int handoff_held(const handoff_holder *holder, uint64_t a) {
+  return a != 0 && holder->held == a;
+}
 
 // A slot, as the process mapped it: its header block and answer area
 // read-write, its request area read-only.
@@ -150,13 +178,34 @@ static inline uint64_t handoff_request_id(const uint8_t *frame) {
   return id;
 }
 
-// Finish assignment `a`: `len` bytes of answer the process wrote in the
-// answer area (0: finished with nothing), their length and CRC read
-// back, then `done = a`, last. While the process holds the slot the
-// server may store only `cancel`, so `assignment` and `owner` must still
-// be ours; if not, the server is broken and we abort instead of
-// storing. Once `done` is stored the slot is left alone.
-static inline void handoff_finish(const handoff_slot *slot, uint64_t a, uint64_t process, uint32_t len) {
+// Finish assignment `a` with the `len` bytes at `answer` (0: finished
+// with nothing; `answer` is the process's own memory, never the slot):
+// checked first, then the bytes copied into the answer area, their
+// length and CRC, then `done = a`, last. 1 when finished. Refused, and
+// nothing stored: 0 when the process does not hold the slot under `a`
+// (finished already, or never taken; nothing loaded either), and -1
+// when a QUERY of the run stands unanswered and the run was not
+// stopped: from its `turn` to its `reply` the answer area, its length
+// and its CRC are the server's to read, and a RESULT written there
+// would land under the server's copy of the QUERY. (After a stop the
+// server reads nothing but `done`.) While the process holds the slot the server
+// may store only `cancel` (and, in a run, `reply`), so `assignment` and
+// `owner` must still be ours; if not, the server is broken and we abort
+// before any write. Once `done` is stored the slot is left alone, and
+// the process holds nothing of it.
+//
+// No read-back of the length and CRC: nothing else stores into them
+// while the process holds the slot, and a plain load after a plain
+// store is folded by the compiler into the value just stored, so it
+// would check nothing. The server checks both on its own copy.
+static inline int handoff_finish(const handoff_slot *slot, handoff_holder *holder, uint64_t a,
+                                 uint64_t process, const uint8_t *answer, uint32_t len) {
+  if (!handoff_held(holder, a)) return 0;
+  if (len > slot->frame_max || (len > 0 && answer == NULL)) abort();
+  if (holder->handed != 0 && !holder->replied &&
+      handoff_load(slot->header, HANDOFF_CANCEL) != a) {
+    return -1;
+  }
   if (handoff_load(slot->header, HANDOFF_ASSIGNMENT) != a ||
       handoff_load(slot->header, HANDOFF_OWNER) != process) {
     fprintf(stderr, "FATAL: shm: a slot taken from this process before it finished\n");
@@ -166,20 +215,27 @@ static inline void handoff_finish(const handoff_slot *slot, uint64_t a, uint64_t
     fprintf(stderr, "FATAL: shm: an assignment finished twice\n");
     abort();
   }
-  if (len > slot->frame_max) abort();
-  uint32_t crc = handoff_crc_frame(slot->response, len);
+  uint32_t crc = handoff_crc_frame(answer, len);
+  if (answer != NULL && len > 0) memcpy(slot->response, answer, len);
   memcpy(slot->header + HANDOFF_RESPONSE_LEN, &len, 4);
   memcpy(slot->header + HANDOFF_RESPONSE_CRC, &crc, 4);
-  // The read-back has to come before `done`: after it the slot can
-  // already belong to someone else.
-  uint32_t len_back, crc_back;
-  memcpy(&len_back, slot->header + HANDOFF_RESPONSE_LEN, 4);
-  memcpy(&crc_back, slot->header + HANDOFF_RESPONSE_CRC, 4);
-  if (len_back != len || crc_back != crc) {
-    fprintf(stderr, "FATAL: shm: the answer's length or CRC did not read back\n");
+  holder->held = 0;
+  holder->handed = 0;
+  holder->replied = 0;
+  handoff_store(slot->header, HANDOFF_DONE, a);
+  return 1;
+}
+
+// A finish the caller knows is its to make (it holds the slot): a
+// refusal there is this process's own bug.
+static inline void handoff_finish_held(const handoff_slot *slot, handoff_holder *holder,
+                                       uint64_t a, uint64_t process, const uint8_t *answer,
+                                       uint32_t len) {
+  if (handoff_finish(slot, holder, a, process, answer, len) != 1) {
+    fprintf(stderr, "FATAL: shm: a finish of a slot this process does not hold, or while its "
+                    "QUERY stands\n");
     abort();
   }
-  handoff_store(slot->header, HANDOFF_DONE, a);
 }
 
 // Take the slot's assignment (the guide's "Process takes"):
@@ -187,7 +243,8 @@ static inline void handoff_finish(const handoff_slot *slot, uint64_t a, uint64_t
 //   2. load `owner`;
 //   3. load `assignment` again: another number means `owner` may be a
 //      later publish's: nothing now, looked at again next poll;
-//   4. `seen` = it; another owner is another process's;
+//   4. `seen` = it; another owner is another process's; this
+//      process's is held from here (`holder->held`);
 //   5. copy `request_len` bytes into `copy` (the process's own) and
 //      check the length, the CRC and the tag on the copy;
 //   6. the request id run last on the slot is not run again;
@@ -203,6 +260,16 @@ static inline handoff_taken handoff_take(
   if (handoff_load(slot->header, HANDOFF_ASSIGNMENT) != a) return HANDOFF_NONE;
   holder->seen = a;
   if (owner != process) return HANDOFF_OTHER;
+  // A new assignment of this process's in a slot it still holds: the
+  // server gave the slot again before this process's `done`.
+  if (holder->held != 0) {
+    fprintf(stderr, "FATAL: shm: a slot taken from this process before it finished: "
+                    "published again while it held it\n");
+    abort();
+  }
+  holder->held = a;
+  holder->handed = 0;
+  holder->replied = 0;
   *taken = a;
 
   uint32_t request_len, request_crc;
@@ -222,11 +289,106 @@ static inline handoff_taken handoff_take(
   return HANDOFF_CALL;
 
 finished:
-  handoff_finish(slot, a, process, 0);
+  handoff_finish_held(slot, holder, a, process, NULL, 0);
   return HANDOFF_FINISHED;
 }
 
-// The request region as a process maps it: every byte from a
+// =====================================================================
+// The worker region: a run's turns. The take and the finish are the
+// ones above (`handoff_take`, `handoff_finish`); a run's queries are
+// these.
+// =====================================================================
+
+typedef enum {
+  HANDOFF_STOOD = 0,   // the QUERY stands: the turn is the server's
+  HANDOFF_STOPPED = 1, // `cancel = g`: refused, and nothing stored
+  HANDOFF_QUERY_REFUSED = 2, // not this process's turn under `a`: nothing loaded or stored
+} handoff_stood;
+
+// QUERY_RESULT frame layout: [tag:1][request_id:8 BE][query_id:2 BE][row set]
+#define HANDOFF_TAG_QUERY_RESULT 0x13
+#define HANDOFF_QUERY_RESULT_HEADER 11
+
+// While the process holds the slot the server stores only `cancel`
+// and, on its turn, `reply`: `assignment` and `owner` must still be
+// this run's, or the server is broken and storing anything could do
+// harm.
+static inline void handoff_turn_held(const handoff_slot *slot, uint64_t a, uint64_t process) {
+  if (handoff_load(slot->header, HANDOFF_ASSIGNMENT) != a ||
+      handoff_load(slot->header, HANDOFF_OWNER) != process) {
+    fprintf(stderr, "FATAL: shm: a worker slot taken from this process in its run\n");
+    abort();
+  }
+}
+
+// Hand the turn to the server with the run's k-th QUERY (k from 1):
+//   0. refused unless the process holds the slot under `a` and the turn
+//      is its own: k = 1 with no QUERY handed over yet, or k = the last
+//      one's + 1 with that one's reply taken (`holder`, the process's
+//      own memory): a QUERY handed over while another stands would be
+//      written into the area the server may be copying;
+//   1. load `cancel`: `a` refuses the query, and nothing is stored;
+//   2. the QUERY's `len` bytes in the answer area, its length and CRC,
+//      then `turn = a + k`, last. No read-back (`handoff_finish` says
+//      why).
+static inline handoff_stood handoff_query(const handoff_slot *slot, handoff_holder *holder,
+                                          uint64_t a, uint64_t process, uint64_t k,
+                                          const uint8_t *query, uint32_t len) {
+  if (len == 0 || len > slot->frame_max) abort();
+  if (!handoff_held(holder, a)) return HANDOFF_QUERY_REFUSED;
+  if (k == 0 || k > HANDOFF_EXCHANGES_MAX || k != holder->handed + 1) return HANDOFF_QUERY_REFUSED;
+  if (holder->handed != 0 && !holder->replied) return HANDOFF_QUERY_REFUSED;
+  handoff_turn_held(slot, a, process);
+  if (handoff_load(slot->header, HANDOFF_CANCEL) == a) return HANDOFF_STOPPED;
+  memcpy(slot->response, query, len);
+  uint32_t crc = handoff_crc_frame(query, len);
+  memcpy(slot->header + HANDOFF_RESPONSE_LEN, &len, 4);
+  memcpy(slot->header + HANDOFF_RESPONSE_CRC, &crc, 4);
+  holder->handed = k;
+  holder->replied = 0;
+  handoff_store(slot->header, HANDOFF_TURN, a + k);
+  return HANDOFF_STOOD;
+}
+
+typedef enum {
+  HANDOFF_WAITING = 0,       // the turn is still the server's
+  HANDOFF_REPLY_STOPPED = 1, // `cancel = g`: the query is refused
+  HANDOFF_ANSWER = 2,        // `reply = g + k`: `copy` holds the QUERY_RESULT
+  HANDOFF_BROKEN = 3,        // `reply = g + k`, and not this query's QUERY_RESULT
+  HANDOFF_REPLY_REFUSED = 4, // no k-th QUERY of `a` stands unanswered: nothing loaded
+} handoff_reply;
+
+// One look of a process waiting on its k-th QUERY: refused unless the
+// process holds the slot under `a` and its k-th QUERY is the one
+// handed over and not yet answered; `cancel == a` is stopped (looked at
+// first); `reply == a + k`: the request area copied into `copy` (the
+// process's own, `frame_max` bytes), its length, CRC, tag, request id
+// and query id checked on the copy. The turn is the process's again
+// either way but waiting (and stopped, after which it hands nothing
+// over: the run finishes).
+static inline handoff_reply handoff_reply_take(const handoff_slot *slot, handoff_holder *holder,
+                                               uint64_t a, uint64_t k, uint64_t request_id,
+                                               uint16_t query_id, uint8_t *copy,
+                                               uint32_t *copy_len) {
+  if (!handoff_held(holder, a)) return HANDOFF_REPLY_REFUSED;
+  if (k == 0 || k != holder->handed || holder->replied) return HANDOFF_REPLY_REFUSED;
+  if (handoff_load(slot->header, HANDOFF_CANCEL) == a) return HANDOFF_REPLY_STOPPED;
+  if (handoff_load(slot->header, HANDOFF_REPLY) != a + k) return HANDOFF_WAITING;
+  holder->replied = 1;
+  uint32_t len, crc;
+  memcpy(&len, slot->header + HANDOFF_REQUEST_LEN, 4);
+  memcpy(&crc, slot->header + HANDOFF_REQUEST_CRC, 4);
+  if (len < HANDOFF_QUERY_RESULT_HEADER || len > slot->frame_max) return HANDOFF_BROKEN;
+  memcpy(copy, slot->request, len);
+  if (handoff_crc_frame(copy, len) != crc) return HANDOFF_BROKEN;
+  if (copy[0] != HANDOFF_TAG_QUERY_RESULT) return HANDOFF_BROKEN;
+  if (handoff_request_id(copy) != request_id) return HANDOFF_BROKEN;
+  if ((uint16_t)(((uint16_t)copy[9] << 8) | copy[10]) != query_id) return HANDOFF_BROKEN;
+  *copy_len = len;
+  return HANDOFF_ANSWER;
+}
+
+// A region (requests or workers) as a process maps it: every byte from a
 // read-write descriptor, then the region's header and each slot's
 // request area again over themselves (MAP_FIXED), read-only, from a
 // second, read-only descriptor of the same object. Any store into a
@@ -242,7 +404,9 @@ typedef struct {
   uint32_t frame_max;
 } handoff_map;
 
-static inline const char *handoff_map_open(const char *name, handoff_map *map) {
+static inline const char *handoff_map_open(const char *name, uint32_t slots_max,
+                                           handoff_map *map) {
+  if (slots_max == 0 || slots_max > HANDOFF_SLOTS_MAX) return "invalid slots_max";
   const char *failure = NULL;
   int fd_write = shm_open(name, O_RDWR, 0);
   if (fd_write < 0) return "shm_open (read-write) failed";
@@ -280,7 +444,7 @@ static inline const char *handoff_map_open(const char *name, handoff_map *map) {
   memcpy(&slot_count, (uint8_t *)header + 0, 2);
   memcpy(&frame_max, (uint8_t *)header + 4, 4);
   munmap(header, HANDOFF_REGION_HEADER_SIZE);
-  if (slot_count == 0 || slot_count > HANDOFF_SLOTS_MAX) {
+  if (slot_count == 0 || slot_count > slots_max) {
     failure = "invalid slot_count in the region's header";
     goto done;
   }

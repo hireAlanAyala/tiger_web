@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The checks of rule H, the shared-memory hand-off of the request region
+# The checks of rule H, the shared-memory hand-off of both regions
 # (src/framework/shm_layout.zig), that are not Zig tests (the Zig sides
 # on threads under ThreadSanitizer are one: src/handoff_tsan_test.zig,
 # in unit-test). CI's handoff job runs them, and test-arm64 runs
@@ -7,11 +7,13 @@
 #
 # Usage: bash src/scripts/handoff_checks.sh <check>...
 #   models   the two state-space models (docs/internal/models/handoff),
-#            every interleaving of one slot: their output must be the
+#            every interleaving of one slot, the worker region's turns
+#            and stops among them: their output must be the
 #            committed .txt, byte for byte (they are deterministic), the
 #            rule's rows must count nothing unsafe, and each control's
 #            rows must count something
-#   ruleh    ruleh.c, the rule as C11 threads: natively and under
+#   ruleh    ruleh.c, the rule as C11 threads, in its request mode and
+#            its worker mode (a run's queries): natively and under
 #            ThreadSanitizer, 0 bad and 0 run twice and no race; its two
 #            controls (a reclaim at the cancellation, `done` stored
 #            relaxed) must each be reported as a race by ThreadSanitizer
@@ -22,7 +24,15 @@
 #            stopped by the finish's check; `done` loaded relaxed by the
 #            server must be reported as a race); then its map of the
 #            region, where a store into a request area must fault and
-#            mprotect must not lift it (Linux, macOS)
+#            mprotect must not lift it (Linux, macOS); then the worker
+#            region's (test/handoff_worker_tsan.c: the take, the run's
+#            turns, a stop, the finish) the same way, natively and under
+#            ThreadSanitizer, no race, 0 bad, no run twice, runs with
+#            queries that finish with every query answered, and none of
+#            the runs cancelled before their take run; its two
+#            controls (a reclaim at the stop must be stopped by the
+#            native code's check; `turn` loaded relaxed by the server
+#            must be reported as a race)
 #   litmus   the three litmus tests under herd7's RC11 model: each
 #            outcome forbidden and no data race; each control fails in
 #            the one way it can (control_take_once: its outcome is
@@ -31,7 +41,8 @@
 #            PATH, its library $HERD7_LIBDIR
 #   disasm   aarch64: every sequentially consistent load of the words is
 #            `ldar` and every store `stlr`, counted exactly per function,
-#            in the Zig process side, the Zig server side and the C poll
+#            in the Zig process side, the Zig servers of both regions and
+#            the C poll and worker calls
 #            (cross-compiled with zig, read with $OBJDUMP, objdump by
 #            default): a load dropped, added or weakened changes a count
 #
@@ -183,6 +194,26 @@ check_native() {
     echo "races: $(races "$work/handoff_relaxed.err")"
     [ "$(races "$work/handoff_relaxed.err")" -gt 0 ] ||
         fail "the relaxed-done control showed no race under ThreadSanitizer: the check cannot fail"
+    local worker=$native/test/handoff_worker_tsan.c
+    "$cc" -O2 -Wall -Wextra -Werror -pthread -I "$native" -o "$work/worker" "$worker"
+    "$cc" -O1 -g -fsanitize=thread -pthread -I "$native" -o "$work/worker_tsan" "$worker"
+    "$cc" -O2 -pthread -DCONTROL_REVOKE -I "$native" -o "$work/worker_revoke" "$worker"
+    "$cc" -O1 -g -fsanitize=thread -pthread -DCONTROL_RELAXED_TURN -I "$native" \
+        -o "$work/worker_relaxed" "$worker"
+    echo "--- the worker region on threads, native, 200,000 runs"
+    "$work/worker" 200000 || fail "the worker region: a bad frame or a run twice"
+    echo "--- the worker region on threads, ThreadSanitizer, 20,000 runs"
+    "$work/worker_tsan" 20000 2> "$work/worker_tsan.err" ||
+        fail "the worker region under ThreadSanitizer: $(races "$work/worker_tsan.err") races"
+    echo "--- a reclaim at the stop (control): the native code's check must stop it"
+    timeout 120 "$work/worker_revoke" 200000 > /dev/null 2> "$work/worker_revoke.err" || true
+    grep -q 'FATAL: shm: a .*slot taken from this process' "$work/worker_revoke.err" ||
+        fail "the worker revoke control was not stopped by the native code's check"
+    echo "--- turn loaded relaxed by the server (control): a race must be reported"
+    timeout 120 "$work/worker_relaxed" 20000 > /dev/null 2> "$work/worker_relaxed.err" || true
+    echo "races: $(races "$work/worker_relaxed.err")"
+    [ "$(races "$work/worker_relaxed.err")" -gt 0 ] ||
+        fail "the relaxed-turn control showed no race under ThreadSanitizer: the check cannot fail"
     echo "--- the region's map: request areas read-only"
     "$cc" -O1 -g -Wall -Wextra -Werror -I "$native" -o "$work/readonly" \
         "$native/test/handoff_readonly.c"
@@ -229,15 +260,16 @@ disasm_body() {
 }
 
 # In the disassembly `$1`, the function `$2` (and, `$5` set, the
-# function `$5` too, where the compiler made `$2` a jump to it; `$6`
-# set, `$2` is a pattern) has exactly `$3` ldar and `$4` stlr, and no
+# function `$5` too, where the compiler made `$2` a call or a jump to
+# it; `$6` set, `$2` and `$5` are patterns) has exactly `$3` ldar and
+# `$4` stlr, and no
 # `ldapr` (acquire alone, not sequentially consistent) or `dmb`.
 disasm_count() {
     local body
     body=$(disasm_body "$1" "$2" "${6:-}")
     [ -n "$body" ] || fail "disasm: no function $2"
     if [ -n "${5:-}" ]; then body="$body
-$(disasm_body "$1" "$5")"; fi
+$(disasm_body "$1" "$5" "${6:-}")"; fi
     local ldar stlr
     ldar=$(printf '%s\n' "$body" | grep -cE '[[:space:]]ldar[[:space:]]' || true)
     stlr=$(printf '%s\n' "$body" | grep -cE '[[:space:]]stlr[[:space:]]' || true)
@@ -252,19 +284,35 @@ $(disasm_body "$1" "$5")"; fi
 check_disasm() {
     local objdump=${OBJDUMP:-objdump}
     echo "--- Zig, aarch64"
-    ./zig/zig build-obj -target aarch64-linux-gnu -O ReleaseSafe --dep stdx \
+    # The worker region's server reads `constants.zig`, which reads the
+    # build's options; none of them touches the functions counted, so
+    # any values do.
+    cat > "$work/build_options.zig" <<'OPTIONS'
+pub const config_verify = true;
+pub const sidecar_count: u8 = 1;
+pub const pipeline_slots: u8 = 8;
+pub const response_large_buffers: u8 = 4;
+pub const git_commit: ?[40]u8 = null;
+pub const release: []const u8 = "0.0.1";
+pub const release_client_min: []const u8 = "0.0.1";
+OPTIONS
+    ./zig/zig build-obj -target aarch64-linux-gnu -O ReleaseSafe --dep stdx --dep build_options \
         -Mroot=src/handoff_disasm.zig -Mstdx=src/framework/stdx/stdx.zig \
-        -femit-bin="$work/zig.o"
+        -Mbuild_options="$work/build_options.zig" -femit-bin="$work/zig.o"
     "$objdump" -d --no-show-raw-insn "$work/zig.o" > "$work/zig.dis"
     disasm_count "$work/zig.dis" probe_load 1 0
     disasm_count "$work/zig.dis" probe_store 0 1
     # call_take: assignment, owner, assignment, cancel. Its refusals
-    # finish out of line (`finished`): assignment, owner, done, then
-    # done's store; as call_finish_nothing and call_answer do.
+    # finish out of line (`finished`): cancel (only while a QUERY of a
+    # worker's run stands unanswered, which must then have been
+    # stopped), assignment, owner, done, then done's store; as
+    # call_finish_nothing and call_answer do.
     disasm_count "$work/zig.dis" process_take 4 0
-    disasm_count "$work/zig.dis" 'framework\.shm_process\.finished.*' 3 1 "" pattern
-    disasm_count "$work/zig.dis" process_finish 3 1
-    disasm_count "$work/zig.dis" process_answer 3 1
+    disasm_count "$work/zig.dis" 'framework\.shm_process\.finished.*' 4 1 \
+        'framework\.shm_process\.call_finish_nothing.*' pattern
+    disasm_count "$work/zig.dis" process_finish 4 1 \
+        'framework\.shm_process\.call_finish_nothing.*' pattern
+    disasm_count "$work/zig.dis" process_answer 4 1
     # publish: owner, then assignment, and no load (the server trusts
     # its own record of a free slot).
     disasm_count "$work/zig.dis" server_publish 0 2
@@ -274,6 +322,16 @@ check_disasm() {
     disasm_count "$work/zig.dis" server_check 1 0
     disasm_count "$work/zig.dis" 'framework\.shm_bus\..*\.reclaim' 0 1 "" pattern
     disasm_count "$work/zig.dis" server_release 0 1
+    # The worker region. The process's query: assignment, owner, cancel,
+    # then turn's store; its look for the reply: cancel, reply. The
+    # server's publish: owner, then assignment; its stop: cancel, one
+    # store; its poll of a region: done and turn, and the stores of a
+    # reclaim (assignment) and of a query's reply.
+    disasm_count "$work/zig.dis" process_worker_query 3 1
+    disasm_count "$work/zig.dis" process_worker_reply 2 0
+    disasm_count "$work/zig.dis" server_worker_dispatch 0 2
+    disasm_count "$work/zig.dis" server_worker_stop 0 1
+    disasm_count "$work/zig.dis" server_worker_poll 2 2
     echo "--- C, aarch64"
     for optimize in -O2 -O3; do
         ./zig/zig cc -target aarch64-linux-gnu "$optimize" -c -I "$native" \
@@ -282,10 +340,17 @@ check_disasm() {
         disasm_count "$work/c.dis" probe_load 1 0
         disasm_count "$work/c.dis" probe_store 0 1
         # handoff_take: assignment, owner, assignment, cancel; its
-        # refusals call handoff_finish: assignment, owner, done, then
-        # done's store.
+        # refusals call handoff_finish: cancel (only while a QUERY of a
+        # worker's run stands unanswered: refused unless stopped), then
+        # assignment, owner, done, then done's store. The refusals of a
+        # slot not held load nothing.
         disasm_count "$work/c.dis" c_take 4 0 handoff_take
-        disasm_count "$work/c.dis" c_finish 3 1 handoff_finish
+        disasm_count "$work/c.dis" c_finish 4 1 handoff_finish
+        # The worker calls: a query (assignment, owner, cancel, then
+        # turn's store) and a look for its reply (cancel, reply). Their
+        # refusals out of turn read only the process's own memory.
+        disasm_count "$work/c.dis" c_query 3 1 handoff_query
+        disasm_count "$work/c.dis" c_reply 2 0 handoff_reply_take
     done
 }
 

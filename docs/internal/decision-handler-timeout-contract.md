@@ -51,8 +51,8 @@ limit into the project file (`worker_timeouts_ms`) and the manifest
 (`worker_timeouts_check`). Each in-flight worker carries its own
 limit in ticks, given with its CALL; the run gets the whole of it.
 Past it, the run ends `no_answer` and the worker's failure operation
-is submitted. The run's slot is withdrawn from its process, which
-aborts the run's `ctx.signal`; a process that has not answered
+is submitted. The run is stopped (`cancel = g`, rule H), and its
+process aborts the run's `ctx.signal`; a process that has not answered
 within `worker_stop_grace_ms` (`sidecar_response_timeout_ms`, 5
 seconds) is killed with its process group, and what it sends after
 the deadline is not read (`docs/guide/workers.md`, "How long a worker

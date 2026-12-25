@@ -9,8 +9,8 @@
       "_pad": { "offset": 8, "size": 56 }
     }
   },
-  "request_region": {
-    "description": "Rule H, the hand-off. Either the server or one process holds a slot, and holding moves by a single store: the server stores owner while assignment is 0, then assignment = g; the process stores done = g as its final store; cancel = g is a request only. The six u64 words are atomics, sequentially consistent on both sides; lengths, CRCs and the areas are plain memory. Request areas are mapped read-only, from a descriptor opened read-only.",
+  "handoff_region": {
+    "description": "Rule H, the hand-off, the layout of the request region and the worker region alike. Either the server or one process holds a slot, and holding moves by a single store: the server stores owner while assignment is 0, then assignment = g; the process stores done = g as its final store; cancel = g is a request only. The six u64 words are atomics, sequentially consistent on both sides; lengths, CRCs and the areas are plain memory. Request areas are mapped read-only, from a descriptor opened read-only.",
     "block_size": 65536,
     "region_header_size": 65536,
     "slot_header": {
@@ -19,9 +19,9 @@
         "assignment": { "offset": 0, "size": 8, "type": "u64 LE atomic", "stored_by": "server", "description": "0 while free; g while assignment g is in force and the slot is its process's." },
         "owner": { "offset": 8, "size": 8, "type": "u64 LE atomic", "stored_by": "server", "description": "The id of the process g is for. Stored only while assignment is 0." },
         "cancel": { "offset": 16, "size": 8, "type": "u64 LE atomic", "stored_by": "server", "description": "g: the server gave assignment g up. The slot stays the process's until done = g." },
-        "reply": { "offset": 24, "size": 8, "type": "u64 LE atomic", "stored_by": "server", "description": "Worker region only: g + k once the request area holds the reply to QUERY k. 0 in the request region." },
+        "reply": { "offset": 24, "size": 8, "type": "u64 LE atomic", "stored_by": "server", "description": "Worker region only: g + k once the request area holds the QUERY_RESULT of QUERY k; the turn is the process's again. 0 in the request region." },
         "done": { "offset": 32, "size": 8, "type": "u64 LE atomic", "stored_by": "process", "description": "g: the process has finished with g and stores nothing more, and reads nothing more of the slot." },
-        "turn": { "offset": 40, "size": 8, "type": "u64 LE atomic", "stored_by": "process", "description": "Worker region only: g + k once the answer area holds QUERY k. 0 in the request region." },
+        "turn": { "offset": 40, "size": 8, "type": "u64 LE atomic", "stored_by": "process", "description": "Worker region only: g + k once the answer area holds QUERY k; the turn is the server's. 0 in the request region." },
         "request_len": { "offset": 48, "size": 4, "type": "u32 LE", "stored_by": "server", "description": "Byte length of the CALL in the request area. Stored while the server holds the slot." },
         "request_crc": { "offset": 52, "size": 4, "type": "u32 LE", "stored_by": "server", "description": "CRC32 of (request_len as LE bytes ++ request area)." },
         "response_len": { "offset": 56, "size": 4, "type": "u32 LE", "stored_by": "process", "description": "Byte length of the answer in the answer area; 0: finished with nothing. Stored while the process holds the slot." },
@@ -32,30 +32,11 @@
     "response_area_offset_formula": "block_size + frame_max",
     "slot_size_formula": "block_size + frame_max * 2",
     "slot_n_offset_formula": "region_header_size + n * (block_size + frame_max * 2)",
-    "assignment": { "first": 128, "step": 128, "limit": 9223372036854775808, "description": "The server takes the next multiple of step, from first, and stops rather than reach limit. No value of a word means two things in one region, and words are compared only for equality." }
-  },
-  "slot_header": {
-    "description": "The worker region's slot header (sequence numbers, until it moves to rule H). slot_pair: 64 + frame_max + frame_max; region: 64 + slot_count * (64 + frame_max * 2).",
-    "size": 64,
-    "fields": {
-      "server_seq": { "offset": 0, "size": 4, "type": "u32 LE", "description": "Server moves it to its next number (see sequence) after writing a frame to the request area." },
-      "sidecar_seq": { "offset": 4, "size": 4, "type": "u32 LE", "description": "The process writes the server_seq of the frame it answers." },
-      "request_len": { "offset": 8, "size": 4, "type": "u32 LE", "description": "Byte length of the frame in the request area." },
-      "response_len": { "offset": 12, "size": 4, "type": "u32 LE", "description": "Byte length of the frame in the response area." },
-      "request_crc": { "offset": 16, "size": 4, "type": "u32 LE", "description": "CRC32 of (request_len as LE bytes ++ request payload)." },
-      "response_crc": { "offset": 20, "size": 4, "type": "u32 LE", "description": "CRC32 of (response_len as LE bytes ++ response payload)." },
-      "_reserved": { "offset": 24, "size": 8 },
-      "owner": { "offset": 32, "size": 8, "type": "u64 LE", "description": "The worker process the run is for: the id it sent in READY. 0 for none. Written by the server only, before server_seq." },
-      "_pad": { "offset": 40, "size": 24 }
-    }
+    "assignment": { "first": 128, "step": 128, "limit": 9223372036854775808, "description": "The server takes the next multiple of step, from first, and stops rather than reach limit. A worker's run names its exchanges g + 1 to g + 65 (its queries, and the one past them). No value of a word means two things in one region, and words are compared only for equality." },
+    "worker_query": "Worker region. The process holds the slot from its take; for its k-th QUERY (k from 1) it loads cancel (g: stopped, nothing stored), writes the QUERY in the answer area, its length and CRC, then turn = g + k: the turn is the server's. The server reads the QUERY when turn = g + k, writes the QUERY_RESULT in the request area, its length and CRC, then reply = g + k: the turn is the process's again. The process waits on cancel and reply. A stop is cancel = g alone; the server then reads done only."
   },
   "crc_convention": {
     "description": "CRC32 is computed over: u32 LE payload_len bytes ++ payload bytes",
     "example": "For a 11-byte payload: crc32([0x0B, 0x00, 0x00, 0x00] ++ payload[0..11])"
-  },
-  "sequence": {
-    "next": "Worker region. One more, wrapping past 2^32 - 1, and 0 skipped: 0xFFFFFFFF -> 1. 0 is a slot that has never held a frame.",
-    "new": "A reader takes a frame when the number is not 0 and differs from the one it took last. Equality only: an order compare stops a slot at the wrap.",
-    "examples": [[0, 1], [1, 2], [4294967294, 4294967295], [4294967295, 1]]
   }
 }

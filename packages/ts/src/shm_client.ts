@@ -3,7 +3,7 @@
 // response writing happens in C (pollRequests, rule H). JS only runs handlers.
 
 import { createRequire } from "node:module";
-import { RequestRegion } from "./protocol_generated.js";
+import { HandoffRegion } from "./protocol_generated.js";
 
 // Native addon must use require — Node.js doesn't support import for .node files.
 // Platform detection follows TigerBeetle's index.ts pattern:
@@ -57,7 +57,7 @@ export function answerChecked(answer: Uint8Array, slotDataSize: number): Uint8Ar
 
 /**
  * The request region, as this process holds it under rule H, the
- * hand-off (packages/vectors/shm_layout.json, request_region): the
+ * hand-off (packages/vectors/shm_layout.json, handoff_region): the
  * native addon maps it, request areas read-only from a read-only
  * descriptor, and polls it (native/shm_handoff.h). JS only runs the
  * handler; what it is given is a copy, never shared memory.
@@ -77,7 +77,7 @@ export class ShmClient {
   private constructor(shmName: string, processId: bigint) {
     if (processId === 0n) throw new Error("ShmClient: a process id is never 0");
     const shmPath = shmName.startsWith("/") ? shmName : "/" + shmName;
-    this.handle = this.addon.openRequests(shmPath, processId, RequestRegion);
+    this.handle = this.addon.openRequests(shmPath, processId, HandoffRegion);
     this.slotCount = this.handle.slotCount;
     this.slotDataSize = this.handle.frameMax;
     console.log(`[shm] mapped ${shmName}: ${this.handle.size} bytes, ${this.slotCount} slots`);

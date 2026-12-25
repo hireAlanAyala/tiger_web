@@ -4,44 +4,45 @@
 //! the HTTP request ShmBus). The server sends CALLs when dispatching
 //! workers, and polls for RESULTs when workers complete.
 //!
-//! Same SHM layout as ShmBus (SlotHeader, SlotPair, RegionHeader,
-//! Region), same CRC convention, same seq protocol. Leading 24 bytes
-//! of SlotHeader and the RegionHeader are the shared substrate — see
-//! framework/shm_layout.zig.
+//! The same layout as ShmBus, under the same rule: rule H, the hand-off
+//! (`shm_layout.zig`; docs/guide/sidecar-protocol.md). A slot is the
+//! server's or one process's, and changes hands by one store of one word:
+//!
+//!   - the server gives it with `assignment = g` (`dispatch`), after the
+//!     CALL, its length and CRC, and `owner`;
+//!   - inside the run the two sides take turns: the process hands over
+//!     with `turn = g + k` (its k-th QUERY stands in the answer area),
+//!     the server hands back with `reply = g + k` (the QUERY_RESULT
+//!     stands in the request area: `query_take`);
+//!   - the process gives the slot back with `done = g`, its last store
+//!     for the run, whatever happened (`poll_completions`);
+//!   - a stop is `cancel = g`, one store (`stop`): it asks, and takes
+//!     nothing away. The server then looks at `done` alone;
+//!   - a process gone before `done` holds the slot until its reap
+//!     (`end_lost`, `process_reaped`).
 //!
 //! **Why a separate region, not multiplexed into ShmBus.** The two
-//! transports look identical at the byte layout but diverge on
-//! semantics:
+//! transports share their layout but not their semantics:
 //!
 //!   - ShmBus: HTTP request dispatch. Bounded latency (handler must
-//!     finish within a request deadline), strict write ordering
-//!     (CALL → RESULT is a pair, no re-use of a slot until RESULT is
-//!     consumed), and the slot is pinned 1:1 to a pipeline slot. The
-//!     SlotHeader carries an explicit `slot_state` enum because the
-//!     lifecycle is short-lived and crash-safety depends on it.
+//!     finish within a request deadline), one CALL and one answer a
+//!     hand-off, and the slot is pinned to a pipeline slot.
 //!   - Worker dispatch: background work. Unbounded latency (a worker
-//!     may block on an external API for seconds), no write ordering
-//!     requirement, and the slot is pinned 1:1 to a WAL dispatch entry
-//!     so the server knows which pending dispatch a RESULT completes.
-//!     Lifecycle lives in `Entry.State` on the server side. What the
-//!     slot says is one thing: which sidecar process its CALL is for
-//!     (`SlotHeader.owner`), or that it holds none.
+//!     may block on an external API for seconds), the run's queries
+//!     inside one hand-off, and the slot is pinned 1:1 to a WAL
+//!     dispatch entry so the server knows which pending dispatch a
+//!     RESULT completes. Lifecycle lives in `Entry.State` on the server
+//!     side; nothing is decided by reading a state out of shared memory.
 //!
 //! **The server owns a worker's state; a sidecar process runs what it
-//! is given.** A process runs a CALL only if the slot names it, and the
-//! server takes the name away the moment the worker's run is over
-//! (answered, past its deadline, or its process gone). So a process
+//! is given.** A process runs a CALL only if the slot's `owner` names
+//! it, and the number it came under is new (`assignment`). So a process
 //! that starts later finds nothing left over to run, and two processes
 //! never run one worker. What happens to a worker whose process ended
 //! is the server's decision (`Server.workers_of_ended_process`), not a
 //! consequence of what bytes were left in the slot.
 //!
-//! Multiplexing would force one lifecycle model onto the other — the
-//! HTTP path would pay the cost of Entry.State indirection, or the
-//! worker path would pay the cost of slot_state round-trips. Two
-//! regions with a shared substrate (shm_layout) is the right primitive.
-//!
-//! Both sides busy-poll per-slot sequence numbers. No futex dependency.
+//! Both sides busy-poll the words. No futex dependency.
 //! (See shm_bus.zig header for why busy-poll, not io_uring FUTEX_WAIT.)
 
 const std = @import("std");
@@ -74,34 +75,32 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         const WorkerDispatch = @This();
 
         // =============================================================
-        // SHM layout — identical to ShmBus, standalone to avoid
-        // IoUring dependency. Same extern struct sizes.
+        // SHM layout: rule H's, the request region's too
         // =============================================================
 
-        /// The worker region's slot header, declared in `shm_layout.zig`
-        /// (`SequenceSlotHeader`), where packages/vectors/shm_layout.json
-        /// is generated from it. No slot_state byte: worker dispatch
-        /// tracks a run's lifecycle in `Entry.State`, not in shared memory.
-        pub const SlotHeader = shm_layout.SequenceSlotHeader;
+        /// Rule H's slot header (`shm_layout.HandoffSlotHeader`): six
+        /// words, the frames' lengths and CRCs, a 64 KiB block. Read by
+        /// no one in the server as an invariant: a process can write it.
+        pub const SlotHeader = shm_layout.HandoffSlotHeader;
 
         const slot_data_size = constants.frame_max;
         /// The largest CALL: tag, request id, name length, name, args.
         const call_size_max = 1 + 8 + 2 + constants.worker_name_max + constants.worker_args_max;
 
-        pub const SlotPair = extern struct {
-            header: SlotHeader,
-            request: [slot_data_size]u8,
-            response: [slot_data_size]u8,
-        };
+        pub const SlotPair = shm_layout.HandoffSlotType(slot_data_size);
 
         pub const RegionHeader = shm_layout.RegionHeader;
 
         pub const Region = extern struct {
-            header: RegionHeader,
+            header: shm_layout.HandoffRegionHeader,
             slots: [max_entries]SlotPair,
 
             comptime {
-                assert(@sizeOf(Region) == 64 + @as(usize, max_entries) * @sizeOf(SlotPair));
+                assert(@offsetOf(Region, "slots") == shm_layout.handoff_block_size);
+                assert(@sizeOf(Region) == shm_layout.handoff_block_size +
+                    @as(usize, max_entries) * @sizeOf(SlotPair));
+                // 16 slots: 9.06 MiB, of which 1.06 MiB is the blocks.
+                assert(@sizeOf(Region) <= 16 * 1024 * 1024);
             }
         };
 
@@ -111,6 +110,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         pub const Entry = struct {
             state: State = .free,
+            /// The run's assignment (rule H): the number its CALL was
+            /// published under, whose exchanges are `g + 1` on
+            /// (`shm_layout.exchange`). Kept until the entry is free,
+            /// after the slot is reclaimed too.
+            assignment: u64 = 0,
             /// Wide enough never to wrap, so a late frame from an
             /// earlier use of the slot can never match a later one
             /// (as the request region's: `decision-runtime-topology.md`,
@@ -120,16 +124,16 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// in the pending index (`dispatch_id`).
             dispatch_op: u64 = 0,
             dispatch_index: u8 = 0,
-            /// The worker process the run was given to
-            /// (`SlotHeader.owner`). Kept after the run is over, until
-            /// the entry is free: a process with an entry that is not
-            /// free is not idle (`idle`, I7).
+            /// The worker process the run was given to (`owner`). Kept
+            /// after the run is over, until the entry is free: a
+            /// process with an entry that is not free is not idle
+            /// (`idle`, I7).
             owner: u64 = 0,
             /// The server's tick count when the CALL was sent: the
             /// run's timeout counts from it.
             dispatched_tick: u32 = 0,
             /// The server's tick count when its answer arrived: a
-            /// RESULT, or the QUERY past its most that ended it
+            /// RESULT, or the QUERY that cut it short
             /// (`poll_completions`). With `dispatched_tick`, how long its
             /// record says the run took (`failure_record.Duration`).
             answered_tick: u32 = 0,
@@ -146,7 +150,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// A named operation's data, or the text the worker threw.
             result_data: [constants.worker_result_max]u8 = undefined,
             result_len: u16 = 0,
-            /// How many queries the worker has been answered.
+            /// How many queries the worker has been answered: its next
+            /// QUERY stands at `turn = g + queries + 1`.
             queries: u8 = 0,
             /// The run's reference (`failure_record.zig`), in its log
             /// lines and its record when it does not return: set by the
@@ -158,21 +163,22 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// result.
             run_failure: RunFailure = .none,
             /// When `stopping`: the tick `stop` was called and the
-            /// grace the process has to answer. `stop_grace_ticks` is
+            /// grace the process has to finish. `stop_grace_ticks` is
             /// not zero exactly when `stopping`; the two are kept apart
             /// (not one deadline) so the comparison wraps as the tick
             /// count does.
             stop_tick: u32 = 0,
             stop_grace_ticks: u32 = 0,
             /// The grace passed and the server was asked to kill the
-            /// process (`stop_overdue`): once (I9). From then on what
-            /// the process writes is not looked at: its close frees
+            /// process (`stop_overdue`): once (I9). From then on the
+            /// slot is not looked at: its process's close and reap free
             /// the entry.
             kill_asked: bool = false,
-            /// When `stopping`: the process said its function has
-            /// settled (`stop_answered`). The entry waits for the
-            /// server to free it and to replace the process
-            /// (`take_settled`), in the poll that saw it.
+            /// When `stopping`: the process stored `done = g` (rule H),
+            /// its last store for the run: the slot is the server's
+            /// again, reclaimed in the poll that saw it. The entry waits
+            /// for the server to free it and to replace the process
+            /// (`take_settled`), in that same poll.
             settled: bool = false,
             /// Its process was reaped by its supervisor before the server
             /// ended the run (`process_reaped`): it reads and writes
@@ -190,8 +196,19 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 /// word, as at a deadline (`take_cut_short`, `stop`),
                 /// and the run's entry is never `completed`.
                 queries_too_many,
-                /// Its RESULT is not a worker's
-                /// (`protocol.parse_worker_result` refused it).
+                /// It handed the turn over (`turn = g + k`) with no
+                /// QUERY of this run in the answer area: a length past
+                /// the area, a CRC that does not match the server's
+                /// copy, another tag or request id, or a payload that
+                /// does not parse. Not answered; cut short as a query
+                /// past the most is (`take_cut_short`), its process
+                /// waiting on `cancel`.
+                query_malformed,
+                /// It finished (`done = g`) with no RESULT of this run
+                /// (no answer, a length past the area, a CRC that does
+                /// not match, another tag or request id), or with one
+                /// that is not a worker's (`protocol.parse_worker_result`
+                /// refused it).
                 answer_malformed,
             };
 
@@ -206,42 +223,43 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 return entry.result_data[0..entry.result_len];
             }
 
+            /// A run the server cut short on its own word, in the poll
+            /// that read its QUERY (`take_cut_short`).
+            pub fn cut_short(entry: *const Entry) bool {
+                return entry.run_failure == .queries_too_many or
+                    entry.run_failure == .query_malformed;
+            }
+
             pub const State = enum(u8) {
                 free = 0,
-                /// The CALL is out; the worker has not answered. With
-                /// `run_failure` set (`queries_too_many`) the server has
+                /// Assignment `g` stands; the worker has not finished.
+                /// With `run_failure` set (`cut_short`) the server has
                 /// cut the run short, and ends it in the same poll
                 /// (`take_cut_short`): nothing more of the slot is read.
                 in_flight = 1,
-                /// The worker answered: its RESULT, read whole (or one
-                /// that is not a worker's: `answer_malformed`). The
+                /// The worker finished (`done = g`): its RESULT, read
+                /// whole into the entry, or the failure that it is not
+                /// one (`answer_malformed`). The slot is reclaimed. The
                 /// answer waits here for the server to take it
                 /// (`take_completed`, `release`).
                 completed = 2,
                 /// The server ended the run without its process's word
-                /// (its deadline, or a query past its most): the slot no
-                /// longer names the process, and the entry waits for the
-                /// process to say its function settled (the empty answer,
-                /// or the RESULT of the run, not read: `settled`), its
-                /// close, or its kill. Never given to another dispatch
-                /// until then.
+                /// (its deadline, or a query cut short) and stored
+                /// `cancel = g`. The slot is still the process's, and
+                /// the entry waits for its `done = g` (`settled`), its
+                /// close, or its kill. Nothing of the answer area is
+                /// read, and the slot is given to no other run until
+                /// then.
                 stopping = 3,
                 /// The run ended because its process is gone (its
                 /// connection closed, after its kill was asked or not:
-                /// `end_lost`), and that process is not yet reaped: it
-                /// may still run, and read and write the slot. Nothing in
-                /// the slot is read, and the slot is not given to another
-                /// run, until its reap (`process_reaped`).
+                /// `end_lost`) before it stored `done`, and that process
+                /// is not yet reaped: it may still run, and read and
+                /// write the slot. Nothing in the slot is read, and the
+                /// slot is given to no other run, until its reap
+                /// (`process_reaped`).
                 gone = 4,
             };
-        };
-
-        /// A slot's answer header, as it was loaded: what a refused
-        /// answer is remembered by.
-        const Refused = struct {
-            response_len: u32 = 0,
-            response_crc: u32 = 0,
-            set: bool = false,
         };
 
         // =============================================================
@@ -252,28 +270,29 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         next_request_id: u64 = 1,
         region: ?*Region = null,
         shm_fd: posix.fd_t = -1,
-        server_seqs: [max_entries]u32 = [_]u32{0} ** max_entries,
+        /// The region's assignment counter (`shm_layout.Assignments`).
+        assignments_next: shm_layout.Assignments = .{},
+        /// Each slot's standing assignment, as published: 0 once
+        /// reclaimed (`assignment = 0`). The server's own record, which
+        /// it trusts; the region's word is memory a process can write.
+        assignments: [max_entries]u64 = [_]u64{0} ** max_entries,
         /// The server's copy of the frame it is reading from a slot:
         /// every check and parse reads these bytes, which no other
         /// process can write. One buffer: a frame is read, acted on and
         /// done with inside one slot's turn of `poll_completions`
-        /// (`handle_result` copies what it keeps into its entry).
+        /// (`result_take` copies what it keeps into its entry).
         /// Heap-allocated, `frame_max` bytes.
         answer: ?*[slot_data_size]u8 = null,
-        /// The header (length, CRC) of the last frame in each slot that
-        /// was read and not acted on: refused, of no use, or another
-        /// run's. Not copied and checked again on every tick; cleared
-        /// whenever the server's number for the slot moves.
-        refused: [max_entries]Refused = [_]Refused{.{}} ** max_entries,
-        /// The header of the frame `answer_take` last returned for each
-        /// slot, as it loaded it: what `answer_refused` remembers.
-        taken: [max_entries]Refused = [_]Refused{.{}} ** max_entries,
 
         // =============================================================
         // Init / deinit
         // =============================================================
 
-        /// Create the worker SHM region.
+        /// Create the worker SHM region. Rule H rests on the region being
+        /// fresh (its assignment numbers start again at every start): the
+        /// name is unlinked, opened exclusively and zeroed, so a process
+        /// of an earlier server keeps the old, unlinked object and never
+        /// sees this one (`fresh`, after the memset).
         pub fn create(self: *WorkerDispatch, name: []const u8) !void {
             assert(self.region == null);
             assert(name.len > 0);
@@ -312,14 +331,49 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.answer = std.heap.page_allocator.create([slot_data_size]u8) catch
                 return error.OutOfMemory;
 
-            // Zero the region, then write header fields.
-            // Struct defaults don't apply to mmap'd memory.
+            if (!self.region_init()) {
+                log.err("worker shm: {s}: a word of the region was written between its " ++
+                    "creation and its check: another process of this user opened it; not " ++
+                    "started", .{path});
+                return error.RegionNotFresh;
+            }
+            log.info("worker shm: region={d}B, {d} slots", .{ @sizeOf(Region), max_entries });
+        }
+
+        /// Zero the region, check it fresh, then write its header's
+        /// fields. Struct defaults don't apply to mmap'd memory. False,
+        /// the header unwritten, when it is not fresh.
+        fn region_init(self: *WorkerDispatch) bool {
             const region = self.region.?;
             @memset(@as([*]u8, @ptrCast(region))[0..@sizeOf(Region)], 0);
-            region.header.slot_count = max_entries;
-            region.header.frame_max = slot_data_size;
+            if (!self.fresh()) return false;
+            region.header.header.slot_count = max_entries;
+            region.header.header.frame_max = slot_data_size;
+            return true;
+        }
 
-            log.info("worker shm: region={d}B, {d} slots", .{ @sizeOf(Region), max_entries });
+        /// Rule H's precondition: the region is fresh, every word of
+        /// every slot 0, so that no `done` left by a process of an
+        /// earlier server can match this server's first assignment.
+        /// Checked right after the region is zeroed, before its name is
+        /// given to any process: from then on the words are memory a
+        /// process can write, and the server trusts only its own record
+        /// (`assignments`). The name is known (`tiger-<port>-workers`),
+        /// and a process of the same user could open it once it exists
+        /// and write into it between the memset and this check: then the
+        /// check fails, and the server refuses to start (`create`)
+        /// rather than stop on an assertion; a region that only another
+        /// process wrote into is the operator's to look at, not a bug of
+        /// the server's.
+        fn fresh(self: *const WorkerDispatch) bool {
+            const region = self.region.?;
+            for (&region.slots, self.assignments) |*slot, assignment| {
+                assert(assignment == 0);
+                inline for (.{ "assignment", "owner", "cancel", "reply", "done", "turn" }) |word| {
+                    if (@atomicLoad(u64, &@field(slot.header, word), .seq_cst) != 0) return false;
+                }
+            }
+            return true;
         }
 
         pub fn deinit(self: *WorkerDispatch) void {
@@ -352,10 +406,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.region = @ptrCast(@alignCast(ptr));
             self.answer = std.heap.page_allocator.create([slot_data_size]u8) catch
                 @panic("worker_dispatch: test answer alloc failed");
-            const region = self.region.?;
-            @memset(@as([*]u8, @ptrCast(region))[0..@sizeOf(Region)], 0);
-            region.header.slot_count = max_entries;
-            region.header.frame_max = slot_data_size;
+            // Anonymous and private: nothing else can write it.
+            assert(self.region_init());
             return self;
         }
 
@@ -379,14 +431,24 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         pub fn acquire_slot(self: *const WorkerDispatch) ?u8 {
             assert(self.region != null);
             for (&self.entries, 0..) |*entry, i| {
-                if (entry.state == .free) return @intCast(i);
+                if (entry.state == .free) {
+                    // Pair: a free entry's slot was reclaimed (`free`).
+                    assert(self.assignments[i] == 0);
+                    return @intCast(i);
+                }
             }
             return null;
         }
 
-        /// Dispatch a worker CALL to the given SHM slot. The largest
-        /// name and args a dispatch can have fit a slot (below), so
-        /// there is no CALL that cannot be sent.
+        /// Dispatch a worker CALL to the given SHM slot: publish it to
+        /// `owner` (rule H). The frame's bytes, length and CRC in the
+        /// request area, then `owner`, then `assignment = g`, a number
+        /// never used before in this region: that store is the publish.
+        /// From then until `done = g` or the process's reap the server
+        /// stores into the slot only `cancel`, and, on its turn in the
+        /// run, a QUERY_RESULT with its `reply`. The largest name and
+        /// args a dispatch can have fit a slot (below), so there is no
+        /// CALL that cannot be sent.
         pub fn dispatch(
             self: *WorkerDispatch,
             slot_index: u8,
@@ -402,8 +464,11 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(slot_index < max_entries);
             assert(self.region != null);
             assert(self.entries[slot_index].state == .free);
-            // Pair: free state implies no active dispatch.
+            // Pair: free state implies no active dispatch, and the slot
+            // reclaimed: the server's own record, trusted (a process can
+            // write the region's `assignment`).
             assert(self.entries[slot_index].dispatch_op == 0);
+            assert(self.assignments[slot_index] == 0);
             assert(name.len > 0);
             assert(name.len <= constants.worker_name_max);
             assert(args.len <= constants.worker_args_max);
@@ -413,9 +478,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(timeout_ticks <= constants.worker_timeout_max_ticks);
 
             const region = self.region.?;
-            var slot = &region.slots[slot_index];
+            const slot = &region.slots[slot_index];
 
-            // Build CALL frame directly into SHM request area.
+            // Build CALL frame directly into SHM request area: the slot
+            // is the server's.
             const payload_len = protocol.build_call(
                 &slot.request,
                 self.next_request_id,
@@ -424,20 +490,23 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             ).?;
             assert(payload_len <= call_size_max);
 
+            const assignment = self.assignments_next.take();
+            self.assignments[slot_index] = assignment;
+
             // CRC convention (len ++ payload) is defined in shm_layout.
             const len32: u32 = @intCast(payload_len);
             slot.header.request_len = len32;
             slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
-            @atomicStore(u64, &slot.header.owner, owner, .release);
-
-            // Bump server_seq (release — visible to worker).
-            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
-            self.refused[slot_index] = .{};
-            @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
+            // `owner` only while `assignment` is 0: a process that loads
+            // `assignment` twice around its load of `owner` and finds
+            // the same number knows `owner` was not stored in between.
+            @atomicStore(u64, &slot.header.owner, owner, .seq_cst);
+            @atomicStore(u64, &slot.header.assignment, assignment, .seq_cst);
 
             // Mark entry.
             self.entries[slot_index] = .{
                 .state = .in_flight,
+                .assignment = assignment,
                 .request_id = self.next_request_id,
                 .dispatch_op = id.op,
                 .dispatch_index = id.index,
@@ -449,16 +518,19 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             self.next_request_id += 1;
         }
 
-        /// Poll the slots for frames from worker processes. For an
-        /// `in_flight` entry: a RESULT ends the exchange (entry →
-        /// `completed`); a QUERY is run and answered (entry stays
-        /// `in_flight`), and one past the most cuts the run short
-        /// (`take_cut_short`). For a `stopping` entry, a frame only says
-        /// whether the process has settled its function
-        /// (`stop_answered`): nothing in it is acted on (I8). An entry
-        /// that waits for the server (cut short, settled) or for its
-        /// process's close (`kill_asked`) is not looked at. `tick` is
-        /// the server's tick count, for `Entry.answered_tick`.
+        /// Poll the slots (rule H). For an `in_flight` entry: `done = g`
+        /// ends the run, its RESULT read from the server's copy (entry →
+        /// `completed`, the slot reclaimed); otherwise `turn = g + k`,
+        /// for the QUERY the server expects next, is the server's turn:
+        /// the QUERY is read, run and answered with `reply = g + k`
+        /// (`query_take`), and one past the most, or one that is not
+        /// one, cuts the run short (`take_cut_short`). For a `stopping`
+        /// entry only `done = g` is looked at: the run's process has
+        /// finished with the slot (`settled`), and nothing of what it
+        /// wrote is read (I8). An entry that waits for the server (cut
+        /// short, settled) or for its process's close (`kill_asked`) is
+        /// not looked at. `tick` is the server's tick count, for
+        /// `Entry.answered_tick`.
         pub fn poll_completions(self: *WorkerDispatch, storage: anytype, tick: u32) void {
             const region = self.region orelse return;
 
@@ -468,111 +540,74 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .in_flight => if (entry.run_failure != .none) continue,
                     .stopping => if (entry.settled or entry.kill_asked) continue,
                 }
-
-                // An active entry has had a CALL: a non-zero server_seq.
-                assert(self.server_seqs[i] != 0);
+                const slot_index: u8 = @intCast(i);
+                const assignment = self.assignments[i];
+                // Pair: an active entry's slot stands assigned, under its
+                // own number.
+                assert(assignment != 0);
+                assert(assignment == entry.assignment);
 
                 const slot = &region.slots[i];
-                const sidecar_seq = @atomicLoad(u32, &slot.header.sidecar_seq, .acquire);
-                // Answered when the process has written the number of the
-                // server's last frame (worker_slot.ts): equality, never
-                // order, which fails at the wrap (`shm_layout.sequence_next`).
-                if (sidecar_seq != self.server_seqs[i]) continue;
+                if (@atomicLoad(u64, &slot.header.done, .seq_cst) == assignment) {
+                    if (entry.state == .stopping) {
+                        log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process " ++
+                            "has finished with its slot", .{ entry.reference, slot_index });
+                        entry.settled = true;
+                    } else {
+                        self.result_take(entry, slot, slot_index);
+                        assert(entry.state == .completed);
+                        entry.answered_tick = tick;
+                    }
+                    self.reclaim(slot_index);
+                    continue;
+                }
+                if (entry.state == .stopping) continue;
 
-                if (entry.state == .stopping) {
-                    self.stop_answered(entry, slot);
-                    continue;
-                }
-
-                const bytes = self.answer_take(slot, @intCast(i)) orelse continue;
-                // Anything but a RESULT or a QUERY for this dispatch is
-                // not an answer to it: ignored, and the deadline ends
-                // the run if no answer comes.
-                const frame = protocol.parse_sidecar_frame(bytes) orelse {
-                    self.answer_refused(@intCast(i));
-                    continue;
-                };
-                if (frame.request_id != entry.request_id) {
-                    self.answer_refused(@intCast(i));
-                    continue;
-                }
-                switch (frame.tag) {
-                    .result => handle_result(entry, frame.payload),
-                    .query => self.handle_query(entry, slot, frame, @intCast(i), storage),
-                    .call, .query_result, .ready => unreachable, // `parse_sidecar_frame`.
-                }
-                if (entry.state == .completed) {
-                    entry.answered_tick = tick;
-                    withdraw(slot);
-                } else if (entry.run_failure != .none) {
+                // Equality only: a stale `turn` matches nothing.
+                const expected = shm_layout.exchange(assignment, @as(u64, entry.queries) + 1);
+                if (@atomicLoad(u64, &slot.header.turn, .seq_cst) != expected) continue;
+                self.query_take(entry, slot, slot_index, storage);
+                if (entry.run_failure != .none) {
                     assert(entry.state == .in_flight);
-                    assert(entry.run_failure == .queries_too_many);
+                    assert(entry.cut_short());
                     entry.answered_tick = tick;
                 }
             }
         }
 
-        /// A `stopping` entry's process has written to the slot since
-        /// the last frame the server sent. Two writes say that it has
-        /// settled the run's function and runs nothing (`settled`):
-        /// the empty answer (`response_len` 0), which it gives when it
-        /// sees the slot no longer names it; and a RESULT of this run,
-        /// which it wrote when it last read the slot as its own, just
-        /// before the stop. Neither is read beyond that: a RESULT's
-        /// payload is not looked at, let alone acted on (I8). Anything
-        /// else (a QUERY the server did not read in time, a frame of no
-        /// use) leaves it waiting: the process may still be in the run,
-        /// waiting for that QUERY's answer, and is waited on until it
-        /// settles, its connection closes, or the grace passes and it
-        /// is killed.
-        fn stop_answered(self: *WorkerDispatch, entry: *Entry, slot: *const SlotPair) void {
-            assert(entry.state == .stopping);
-            assert(entry.stop_grace_ticks > 0);
-            assert(!entry.settled);
-            assert(!entry.kill_asked);
-            const slot_index = self.entry_index(entry);
-            if (@atomicLoad(u32, &slot.header.response_len, .acquire) != 0) {
-                const bytes = self.answer_take(slot, slot_index) orelse return;
-                const frame = protocol.parse_sidecar_frame(bytes) orelse {
-                    return self.answer_refused(slot_index);
-                };
-                if (frame.request_id != entry.request_id or frame.tag != .result) {
-                    return self.answer_refused(slot_index);
-                }
-            }
-            log.debug("ref={x:0>32}: worker slot {d}: the stopped run's process has settled", .{
-                entry.reference,
-                self.entry_index(entry),
-            });
-            entry.settled = true;
-        }
-
-        /// The run's slot no longer names its process: the process is
-        /// to run nothing of what the slot holds. Every way out of
-        /// `in_flight` passes here.
-        ///
-        /// Nothing is asserted of the header here or anywhere: the
-        /// region is memory a sidecar process can write, so what it
-        /// holds is input. What the server gave out is `Entry.owner`.
-        fn withdraw(slot: *SlotPair) void {
-            @atomicStore(u64, &slot.header.owner, 0, .release);
+        /// The slot is the server's again: `assignment = 0`, one store,
+        /// once its process stored `done = g` or was reaped. `owner`, the
+        /// lengths and both areas keep their old bytes until the next
+        /// publish replaces them, and a process that reads 0 skips the
+        /// slot.
+        fn reclaim(self: *WorkerDispatch, slot_index: u8) void {
+            assert(slot_index < max_entries);
+            assert(self.assignments[slot_index] != 0);
+            self.assignments[slot_index] = 0;
+            const slot = &self.region.?.slots[slot_index];
+            @atomicStore(u64, &slot.header.assignment, 0, .seq_cst);
         }
 
         /// The server has ended the run in `entry` without its
         /// process's word: its deadline passed (`expire_past_deadline`),
-        /// or it was cut short (`take_cut_short`). Its process is told
-        /// so by the slot no longer naming it, and has `grace_ticks` to
-        /// settle its function and say so (`stop_answered`). The entry
-        /// keeps its owner: the process is not idle until then (I7).
+        /// or it was cut short (`take_cut_short`). `cancel = g`, one
+        /// store: it asks the process to stop, and takes nothing away.
+        /// The slot stays the process's until it stores `done = g`
+        /// (`settled`), or it is killed after `grace_ticks`
+        /// (`stop_overdue`), and reaped. The entry keeps its owner: the
+        /// process is not idle until then (I7).
         pub fn stop(self: *WorkerDispatch, entry: *Entry, tick: u32, grace_ticks: u32) void {
             assert(entry.state == .in_flight);
-            assert(entry.run_failure == .none or entry.run_failure == .queries_too_many);
+            assert(entry.run_failure == .none or entry.cut_short());
             assert(entry.result_len == 0);
             assert(entry.owner != 0);
             assert(grace_ticks > 0);
             assert(!entry.kill_asked);
             assert(!entry.settled);
-            withdraw(&self.region.?.slots[self.entry_index(entry)]);
+            const slot_index = self.entry_index(entry);
+            assert(self.assignments[slot_index] == entry.assignment);
+            const slot = &self.region.?.slots[slot_index];
+            @atomicStore(u64, &slot.header.cancel, entry.assignment, .seq_cst);
             entry.state = .stopping;
             entry.stop_tick = tick;
             entry.stop_grace_ticks = grace_ticks;
@@ -582,7 +617,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         /// process the server has not yet been asked to kill, or null.
         /// It is marked asked: the kill is asked for once (I9). The
         /// entry is freed when the killed process's connection closes
-        /// (`entry_of`).
+        /// and it is reaped (`entry_of`, `end_lost`, `process_reaped`).
         pub fn stop_overdue(self: *WorkerDispatch, tick: u32) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state != .stopping) continue;
@@ -610,7 +645,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// The entry whose run is out to the process `owner` and not
-        /// answered (`in_flight`), or being stopped (`stopping`), or
+        /// finished (`in_flight`), or being stopped (`stopping`), or
         /// null. For the server to decide what becomes of it when that
         /// process has ended (`Workers.workers_of_ended_process`), which
         /// frees it. None is `completed`, cut short or settled: those
@@ -629,16 +664,46 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// The process of an `in_flight` or `stopping` entry is gone:
-        /// no answer will come, and nothing is left to stop. The slot
-        /// is given back when that process is reaped: now, if it was
-        /// already (`owner_reaped`), or at its reap (`gone`,
-        /// `process_reaped`). Until then it may still run and touch the
-        /// slot, and a run given the slot would be read by it.
+        /// The process of an `in_flight` entry is gone (its connection
+        /// closed, read before the poll that would have seen its `done`),
+        /// and it stored `done = g` first: it finished its run, and its
+        /// RESULT stands whole in the slot, stored before `done` and not
+        /// touched after it. Taken as `poll_completions` takes it (the
+        /// entry `completed`, the slot reclaimed), so that a run that
+        /// answered is not ended as one that did not. False, and nothing
+        /// read but `done`, when it had not finished.
+        pub fn lost_answer_take(self: *WorkerDispatch, entry: *Entry, tick: u32) bool {
+            assert(entry.state == .in_flight);
+            assert(entry.run_failure == .none);
+            const slot_index = self.entry_index(entry);
+            const assignment = self.assignments[slot_index];
+            assert(assignment == entry.assignment);
+            const slot = &self.region.?.slots[slot_index];
+            if (@atomicLoad(u64, &slot.header.done, .seq_cst) != assignment) return false;
+            self.result_take(entry, slot, slot_index);
+            assert(entry.state == .completed);
+            entry.answered_tick = tick;
+            self.reclaim(slot_index);
+            return true;
+        }
+
+        /// The process of an `in_flight` or `stopping` entry is gone (its
+        /// connection closed): no answer will come, and nothing is left
+        /// to stop. If it stored `done = g` before it went, it stores
+        /// nothing more, and the slot is the server's: the entry is free
+        /// now (what it wrote is not read). So too if it was reaped
+        /// already (`owner_reaped`). Otherwise it is held (`gone`) until
+        /// its reap (`process_reaped`): until then the process may still
+        /// run and touch the slot, and a run given the slot would be
+        /// read by it.
         pub fn end_lost(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state == .in_flight or entry.state == .stopping);
-            withdraw(&self.region.?.slots[self.entry_index(entry)]);
-            if (entry.owner_reaped) return self.free(entry);
+            const slot_index = self.entry_index(entry);
+            const assignment = self.assignments[slot_index];
+            assert(assignment == entry.assignment);
+            const slot = &self.region.?.slots[slot_index];
+            const done = @atomicLoad(u64, &slot.header.done, .seq_cst) == assignment;
+            if (done or entry.owner_reaped) return self.free(entry);
             entry.state = .gone;
             entry.stop_grace_ticks = 0;
             entry.kill_asked = false;
@@ -647,9 +712,9 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 
         /// The process `owner` was reaped by its supervisor: it reads
         /// and writes nothing any more. Its entry held after its run
-        /// ended (`gone`) is freed; one whose run the server has not
-        /// ended yet (its close not read) is freed when it is
-        /// (`end_lost`).
+        /// ended (`gone`) is freed, its slot reclaimed; one whose run the
+        /// server has not ended yet (its close not read) is freed when it
+        /// is (`end_lost`).
         pub fn process_reaped(self: *WorkerDispatch, owner: u64) void {
             assert(owner != 0);
             for (&self.entries) |*entry| {
@@ -662,45 +727,43 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             }
         }
 
-        /// Validate CRC and bounds on the response area. Returns the frame
-        /// slice on success, null on failure (CRC mismatch, zero length, etc.).
-        /// The slot's frame, copied into the server's buffer (`answer`)
-        /// and checked there: its length and CRC loaded once, the bytes
-        /// copied, the CRC computed over the copy. A process can write
-        /// its slot at any time; what is checked is what is parsed.
-        /// Null for an empty frame, one out of range, one whose CRC does
-        /// not match, and one already read and not acted on.
-        fn answer_take(self: *WorkerDispatch, slot: *const SlotPair, slot_index: u8) ?[]const u8 {
+        /// The RESULT of a run whose process stored `done = g`, copied
+        /// into the server's own buffer (`answer`) and checked there: its
+        /// length within the area, its CRC, a RESULT's tag and this run's
+        /// request id. The process stores nothing more after `done`, so
+        /// the length and CRC are loaded once and are what it stored. One
+        /// that is not whole fails the run now, as an answer that is not
+        /// a worker's (`answer_malformed`): the process said it had
+        /// finished, so there is nothing to wait for.
+        fn result_take(
+            self: *WorkerDispatch,
+            entry: *Entry,
+            slot: *const SlotPair,
+            slot_index: u8,
+        ) void {
+            assert(entry.state == .in_flight);
             assert(slot_index < max_entries);
             const answer = self.answer.?;
-            const header: Refused = .{
-                .response_len = @atomicLoad(u32, &slot.header.response_len, .monotonic),
-                .response_crc = @atomicLoad(u32, &slot.header.response_crc, .monotonic),
-                .set = true,
+            const response_len = slot.header.response_len;
+            const response_crc = slot.header.response_crc;
+            const why: []const u8 = why: {
+                if (response_len == 0) break :why "it finished with no answer";
+                if (response_len > slot_data_size) break :why "a length past the area";
+                const bytes = answer[0..response_len];
+                stdx.copy_disjoint(.exact, u8, bytes, slot.response[0..response_len]);
+                if (shm_layout.crc_frame(response_len, bytes) != response_crc) {
+                    break :why "a CRC that does not match";
+                }
+                const frame = protocol.parse_sidecar_frame(bytes) orelse
+                    break :why "not a frame";
+                if (frame.tag != .result) break :why "not a RESULT";
+                if (frame.request_id != entry.request_id) break :why "another request's";
+                return handle_result(entry, frame.payload);
             };
-            if (std.meta.eql(header, self.refused[slot_index])) return null;
-            if (header.response_len == 0 or header.response_len > slot_data_size) {
-                self.refused[slot_index] = header;
-                return null;
-            }
-            const bytes = answer[0..header.response_len];
-            stdx.copy_disjoint(.exact, u8, bytes, slot.response[0..header.response_len]);
-            if (shm_layout.crc_frame(header.response_len, bytes) != header.response_crc) {
-                self.refused[slot_index] = header;
-                return null;
-            }
-            self.taken[slot_index] = header;
-            return bytes;
-        }
-
-        /// The frame `answer_take` returned is of no use to the run: it
-        /// is not read again until the slot's header changes.
-        /// The header it is remembered by is the one `answer_take`
-        /// loaded, never loaded again.
-        fn answer_refused(self: *WorkerDispatch, slot_index: u8) void {
-            assert(slot_index < max_entries);
-            assert(self.taken[slot_index].set);
-            self.refused[slot_index] = self.taken[slot_index];
+            log.mark.warn("ref={x:0>32}: worker slot {d}: its run finished with no RESULT " ++
+                "of its own ({s}): taken as a failure", .{ entry.reference, slot_index, why });
+            entry.state = .completed;
+            entry.run_failure = .answer_malformed;
         }
 
         /// Handle a RESULT: the entry is `completed`, with what the
@@ -741,26 +804,30 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             entry.result_len = @intCast(data.len);
         }
 
-        /// Handle a QUERY frame — execute SQL, write QUERY_RESULT, bump seq.
-        /// The entry stays in_flight; the worker continues after receiving
-        /// the QUERY_RESULT.
-        fn handle_query(
+        /// The server's turn in a run (`turn = g + k`): the k-th QUERY,
+        /// copied out of the answer area into the server's buffer and
+        /// checked there, then run, and its QUERY_RESULT written in the
+        /// request area with its length and CRC; then `reply = g + k`,
+        /// last: the turn is the process's again. The entry stays
+        /// `in_flight`. A QUERY that is not one is not answered, and
+        /// cuts the run short (`query_malformed`). The one past the most
+        /// is answered with no row set and cuts it short
+        /// (`queries_too_many`).
+        fn query_take(
             self: *WorkerDispatch,
             entry: *Entry,
             slot: *SlotPair,
-            frame: protocol.SidecarFrame,
             slot_index: u8,
             storage: anytype,
         ) void {
             assert(entry.state == .in_flight);
+            assert(entry.run_failure == .none);
             assert(slot_index < max_entries);
-            assert(frame.tag == .query);
-            assert(frame.request_id == entry.request_id);
+            assert(entry.queries <= constants.worker_queries_max);
+            const k: u64 = @as(u64, entry.queries) + 1;
 
-            const query = protocol.parse_query_payload(frame.payload) orelse {
-                log.warn("worker slot {d}: QUERY cut short or of an unknown mode, skipping.", .{
-                    slot_index,
-                });
+            const query = self.query_copy(entry, slot, slot_index) orelse {
+                entry.run_failure = .query_malformed;
                 return;
             };
 
@@ -771,7 +838,6 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             // run's. The server ends the run on its own word, as at a
             // deadline (`take_cut_short`): the process is still in its
             // function, which may catch the failed query and go on.
-            assert(entry.queries <= constants.worker_queries_max);
             const over_limit = entry.queries == constants.worker_queries_max;
             if (over_limit) {
                 log.warn("ref={x:0>32}: worker slot {d}: more than {d} queries: taken as " ++
@@ -783,12 +849,12 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             }
 
             // The QUERY_RESULT is built where it is sent, in the slot's
-            // request area: the rows behind the room for its header, so
-            // whatever the query returns fits the frame, then the
-            // header. The worker reads none of it until `server_seq`
-            // moves, below, and `query` is the server's copy of its
-            // QUERY (`answer_take`). A failed query sends the header
-            // alone, whatever it wrote behind it.
+            // request area, which no process writes: the rows behind
+            // the room for its header, so whatever the query returns
+            // fits the frame, then the header. The process reads none
+            // of it until `reply`, below, and `query` is the server's
+            // copy of its QUERY. A failed query sends the header alone,
+            // whatever it wrote behind it.
             const header_size = protocol.query_result_header_size;
             const row_set = if (over_limit)
                 null
@@ -798,7 +864,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             const row_set_len = if (row_set) |rows| rows.len else 0;
             const header_len = protocol.query_result_header_write(
                 &slot.request,
-                frame.request_id,
+                entry.request_id,
                 query.query_id,
             );
             assert(header_len == header_size);
@@ -806,11 +872,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             assert(len32 <= slot_data_size);
             slot.header.request_len = len32;
             slot.header.request_crc = shm_layout.crc_frame(len32, &slot.request);
-
-            // Bump server_seq (release — visible to worker).
-            self.server_seqs[slot_index] = shm_layout.sequence_next(self.server_seqs[slot_index]);
-            self.refused[slot_index] = .{};
-            @atomicStore(u32, &slot.header.server_seq, self.server_seqs[slot_index], .release);
+            const reply = shm_layout.exchange(entry.assignment, k);
+            @atomicStore(u64, &slot.header.reply, reply, .seq_cst);
 
             if (over_limit) {
                 assert(entry.result_len == 0);
@@ -820,6 +883,38 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             }
         }
 
+        /// The QUERY the process handed the turn over with, copied into
+        /// the server's buffer (`answer`) and parsed from the copy: the
+        /// process stores nothing while the turn is the server's, so its
+        /// length and CRC are loaded once. Null, with one warning, when
+        /// it is not a QUERY of this run.
+        fn query_copy(
+            self: *WorkerDispatch,
+            entry: *const Entry,
+            slot: *const SlotPair,
+            slot_index: u8,
+        ) ?protocol.QueryPayload {
+            const answer = self.answer.?;
+            const response_len = slot.header.response_len;
+            const response_crc = slot.header.response_crc;
+            const why: []const u8 = why: {
+                if (response_len > slot_data_size) break :why "a length past the area";
+                const bytes = answer[0..response_len];
+                stdx.copy_disjoint(.exact, u8, bytes, slot.response[0..response_len]);
+                if (shm_layout.crc_frame(response_len, bytes) != response_crc) {
+                    break :why "a CRC that does not match";
+                }
+                const frame = protocol.parse_sidecar_frame(bytes) orelse
+                    break :why "not a frame";
+                if (frame.tag != .query) break :why "not a QUERY";
+                if (frame.request_id != entry.request_id) break :why "another request's";
+                if (protocol.parse_query_payload(frame.payload)) |query| return query;
+                break :why "cut short, or of an unknown mode";
+            };
+            log.mark.warn("ref={x:0>32}: worker slot {d}: its turn handed over with no QUERY " ++
+                "of its own ({s}): taken as a failure", .{ entry.reference, slot_index, why });
+            return null;
+        }
         /// The row set of one of a worker's queries, or null when it
         /// failed. SQL that is empty or longer than `protocol.sql_max`
         /// fails here, where the QUERY is read, and never reaches the
@@ -901,22 +996,23 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         }
 
         /// The first `in_flight` entry the server cut short (a query
-        /// past its most: `run_failure`), or null. The caller ends the
-        /// run and stops it (`stop`), as at a deadline, which takes it
-        /// out of this search. Never `release`d from here: its process
-        /// has not said that its function settled.
+        /// past its most, or a turn handed over with no QUERY:
+        /// `Entry.cut_short`), or null. The caller ends the run and
+        /// stops it (`stop`), as at a deadline, which takes it out of
+        /// this search. Never `release`d from here: its process has not
+        /// finished with the slot.
         pub fn take_cut_short(self: *WorkerDispatch) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state != .in_flight) continue;
                 if (entry.run_failure == .none) continue;
-                assert(entry.run_failure == .queries_too_many);
+                assert(entry.cut_short());
                 return entry;
             }
             return null;
         }
 
-        /// The first `stopping` entry whose process said its function
-        /// settled (`settled`), or null. The caller releases it.
+        /// The first `stopping` entry whose process stored `done = g`
+        /// (`settled`), or null. The caller releases it.
         pub fn take_settled(self: *WorkerDispatch) ?*Entry {
             for (&self.entries) |*entry| {
                 if (entry.state != .stopping) continue;
@@ -945,22 +1041,30 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             return null;
         }
 
-        /// Release an entry whose process has spoken: its run's answer
-        /// was taken (`completed`), or the process said the stopped
-        /// run's function settled (`settled`). Either way the process
-        /// is in no function of this run, so the slot can be given to
-        /// another (I7, I8). An entry whose process is gone is given
-        /// back by `end_lost`; no other is freed.
+        /// Release an entry whose process has finished with its slot
+        /// (`done = g`): its run's answer was taken (`completed`), or the
+        /// stopped run's process finished (`settled`). Either way the
+        /// slot was reclaimed in the poll that saw it, and can be given
+        /// to another run (I7, I8). An entry whose process is gone is
+        /// given back by `end_lost` or `process_reaped`; no other is
+        /// freed.
         pub fn release(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state == .completed or (entry.state == .stopping and entry.settled));
             self.free(entry);
         }
 
+        /// The entry is free, and its slot the server's: reclaimed now if
+        /// it was not (a process gone, then reaped, or one that finished
+        /// before its close was read).
         fn free(self: *WorkerDispatch, entry: *Entry) void {
             assert(entry.state != .free); // Negative space: releasing a free entry is a bug.
             assert(entry.dispatch_op > 0); // Pair: active entries always have a dispatch op.
             const idx = self.entry_index(entry);
             assert(idx < max_entries);
+            if (self.assignments[idx] != 0) {
+                assert(self.assignments[idx] == entry.assignment);
+                self.reclaim(idx);
+            }
             self.entries[idx] = .{};
             assert(self.entries[idx].state == .free); // Post-condition: entry is now free.
         }
@@ -978,6 +1082,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
         pub fn invariants(self: *const WorkerDispatch) void {
             for (&self.entries, 0..) |*entry, i| {
                 if (entry.state == .free) {
+                    assert(self.assignments[i] == 0);
+                    assert(entry.assignment == 0);
                     assert(entry.request_id == 0);
                     assert(entry.dispatch_op == 0);
                     assert(entry.owner == 0);
@@ -990,6 +1096,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     continue;
                 }
                 assert(entry.request_id > 0);
+                assert(entry.assignment >= shm_layout.assignment_first);
+                assert(entry.assignment % shm_layout.assignment_step == 0);
+                // The slot stands assigned under the run's number until
+                // its process finished (`completed`, `settled`: reclaimed
+                // in that poll) or is reaped.
+                const reclaimed = entry.state == .completed or entry.settled;
+                assert(self.assignments[i] == if (reclaimed) 0 else entry.assignment);
                 assert(entry.dispatch_op > 0);
                 assert(entry.owner != 0);
                 assert(entry.timeout_ticks > 0);
@@ -1010,8 +1123,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     .in_flight, .stopping => {
                         assert(entry.result_len == 0);
                         assert(entry.result_kind == .none);
-                        assert(entry.run_failure == .none or
-                            entry.run_failure == .queries_too_many);
+                        assert(entry.run_failure == .none or entry.cut_short());
                     },
                     // Held for a process that is gone: freed at its reap.
                     .gone => {
@@ -1021,7 +1133,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                         assert(!entry.owner_reaped);
                     },
                     .completed => {
-                        assert(entry.run_failure != .queries_too_many);
+                        assert(!entry.cut_short());
                         if (entry.result_kind == .named) {
                             assert(entry.result_operation != 0);
                             assert(entry.result_len > 0);
@@ -1032,6 +1144,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                 }
                 for (self.entries[i + 1 ..]) |*other| {
                     if (other.state == .free) continue;
+                    // No assignment twice.
+                    assert(other.assignment != entry.assignment);
                     // No dispatch twice among active entries.
                     assert(!other.dispatch_id().eql(entry.dispatch_id()));
                     // A process runs one run at a time (I7).
@@ -1045,6 +1159,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
 // =========================================================================
 // Tests
 // =========================================================================
+//
+// The process's side is played here by stores of its words
+// (`simulate_*`), as `shm_process.zig` makes them; the two sides
+// together, and 2.2's stop table row by row, are tested there.
 
 const testing = std.testing;
 
@@ -1074,6 +1192,10 @@ const DummyStorage = struct {
     }
 };
 
+fn test_word(wd: *const TestDispatch, slot_index: u8, comptime name: []const u8) u64 {
+    return @atomicLoad(u64, &@field(wd.region.?.slots[slot_index].header, name), .seq_cst);
+}
+
 test "WorkerDispatch: create and deinit" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
@@ -1085,16 +1207,24 @@ test "WorkerDispatch: create and deinit" {
 test "WorkerDispatch: header init — slot_count and frame_max written after memset" {
     // Regression: mmap'd memory doesn't get struct defaults. If create/init_test
     // zeroes the region but forgets to write header fields, the sidecar reads
-    // slot_count=0 and maps a 64-byte region (header only, no slots).
+    // slot_count=0 and maps a region with no slots.
     var wd = WorkerDispatchType(8).init_test();
     defer wd.deinit_test();
 
     const region = wd.region.?;
-    try testing.expectEqual(@as(u16, 8), region.header.slot_count);
-    try testing.expectEqual(@as(u32, constants.frame_max), region.header.frame_max);
+    try testing.expectEqual(@as(u16, 8), region.header.header.slot_count);
+    try testing.expectEqual(@as(u32, constants.frame_max), region.header.header.frame_max);
+    // Both areas of every slot on a block boundary.
+    const base = @intFromPtr(region);
+    for (&region.slots) |*slot| {
+        try testing.expectEqual(@as(usize, 0), (@intFromPtr(&slot.request) - base) %
+            shm_layout.handoff_block_size);
+        try testing.expectEqual(@as(usize, 0), (@intFromPtr(&slot.response) - base) %
+            shm_layout.handoff_block_size);
+    }
 }
 
-test "WorkerDispatch: dispatch writes CALL to SHM" {
+test "WorkerDispatch: dispatch publishes the CALL: frame, owner, then a new assignment" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1109,25 +1239,39 @@ test "WorkerDispatch: dispatch writes CALL to SHM" {
         test_timeout_ticks,
     );
 
-    try testing.expectEqual(EntryState.in_flight, wd.entries[slot].state);
-    try testing.expectEqual(@as(u64, 1), wd.entries[slot].request_id);
-    try testing.expectEqual(@as(u64, 1), wd.entries[slot].dispatch_op);
-    try testing.expectEqual(@as(u32, 100), wd.entries[slot].dispatched_tick);
-    try testing.expectEqual(test_owner, wd.region.?.slots[slot].header.owner);
+    const entry = &wd.entries[slot];
+    try testing.expectEqual(EntryState.in_flight, entry.state);
+    try testing.expectEqual(@as(u64, 1), entry.request_id);
+    try testing.expectEqual(@as(u64, 1), entry.dispatch_op);
+    try testing.expectEqual(@as(u32, 100), entry.dispatched_tick);
+    try testing.expectEqual(shm_layout.assignment_first, entry.assignment);
+    try testing.expectEqual(shm_layout.assignment_first, test_word(&wd, slot, "assignment"));
+    try testing.expectEqual(test_owner, test_word(&wd, slot, "owner"));
+    // Nothing else is stored: the process's words and the stop are 0.
+    inline for (.{ "cancel", "reply", "done", "turn" }) |name| {
+        try testing.expectEqual(@as(u64, 0), test_word(&wd, slot, name));
+    }
     try testing.expect(!wd.idle(test_owner));
     try testing.expect(wd.idle(test_owner_other));
 
     // Verify CALL frame in SHM.
-    const request = wd.region.?.slots[slot].request;
+    const header = &wd.region.?.slots[slot].header;
+    const request = &wd.region.?.slots[slot].request;
     try testing.expectEqual(@as(u8, 0x10), request[0]); // call tag
-    const request_id = std.mem.readInt(u64, request[1..9], .big);
-    try testing.expectEqual(@as(u64, 1), request_id);
+    try testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, request[1..9], .big));
+    try testing.expectEqual(shm_layout.crc_frame(header.request_len, request), header.request_crc);
 
-    // Next slot should be 1 (slot 0 is in_flight).
+    // Next slot should be 1 (slot 0 is in_flight); its number the next.
     try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
+    wd.dispatch(1, "b", "", .{ .op = 2, .index = 0 }, test_owner_other, 100, test_timeout_ticks);
+    try testing.expectEqual(
+        shm_layout.assignment_first + shm_layout.assignment_step,
+        test_word(&wd, 1, "assignment"),
+    );
+    wd.invariants();
 }
 
-test "WorkerDispatch: a RESULT naming an operation completes the run" {
+test "WorkerDispatch: a RESULT naming an operation completes the run, and the slot is reclaimed" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1140,7 +1284,11 @@ test "WorkerDispatch: a RESULT naming an operation completes the run" {
         200,
         test_timeout_ticks,
     );
-    simulate_named(&wd, 0, 1, 7, 0xAB, "{\"ok\":true}");
+    // Its RESULT stands, done not yet stored: not read.
+    simulate_named_write(&wd, 0, 1, 7, 0xAB, "{\"ok\":true}");
+    wd.poll_completions(&DummyStorage{}, 240);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+    simulate_done(&wd, 0);
     wd.poll_completions(&DummyStorage{}, 250);
 
     const entry = &wd.entries[0];
@@ -1151,11 +1299,17 @@ test "WorkerDispatch: a RESULT naming an operation completes the run" {
     try testing.expectEqualSlices(u8, "{\"ok\":true}", entry.result_data_slice());
     try testing.expectEqual(TestDispatch.Entry.RunFailure.none, entry.run_failure);
     try testing.expectEqual(@as(u32, 250), entry.answered_tick);
-    // The slot no longer names the process; the process is not idle
-    // until the answer is taken.
-    try testing.expectEqual(@as(u64, 0), wd.region.?.slots[0].header.owner);
+    // Reclaimed: one store, assignment 0; owner stays. The process is
+    // not idle until the answer is taken.
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
+    try testing.expectEqual(test_owner, test_word(&wd, 0, "owner"));
     try testing.expect(!wd.idle(test_owner));
     wd.invariants();
+
+    // What the entry holds is the server's, whatever the slot holds now.
+    const slot = &wd.region.?.slots[0];
+    @memset(slot.response[0..slot.header.response_len], 0xAA);
+    try testing.expectEqualSlices(u8, "{\"ok\":true}", entry.result_data_slice());
 
     try testing.expect(wd.take_completed().? == entry);
     wd.release(entry);
@@ -1196,7 +1350,56 @@ test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no w
     try testing.expectEqual(@as(usize, 0), wd.entries[2].result_data_slice().len);
 }
 
-test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is read" {
+test "WorkerDispatch: a finished run with no whole RESULT fails at once" {
+    // The process stored done = g: it has finished, so there is nothing
+    // to wait for. What it left is not a RESULT of its run, and the run
+    // fails in the poll that saw it, as a RESULT that is no worker's.
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    const Fault = enum { nothing, length, crc, request_id, tag, short };
+    for (std.enums.values(Fault), 1..) |fault, op| {
+        wd.dispatch(0, "a", "", .{ .op = op, .index = 0 }, test_owner, 10, test_timeout_ticks);
+        const request_id = wd.entries[0].request_id;
+        const slot = &wd.region.?.slots[0];
+        switch (fault) {
+            .nothing => simulate_finished_nothing(&wd, 0),
+            .length => {
+                simulate_named_write(&wd, 0, request_id, 7, 1, "{}");
+                slot.header.response_len = constants.frame_max + 1;
+                simulate_done(&wd, 0);
+            },
+            .crc => {
+                simulate_named_write(&wd, 0, request_id, 7, 1, "{}");
+                slot.header.response_crc +%= 1;
+                simulate_done(&wd, 0);
+            },
+            .request_id => simulate_named(&wd, 0, request_id + 1, 7, 1, "{}"),
+            .tag => {
+                simulate_named_write(&wd, 0, request_id, 7, 1, "{}");
+                slot.response[0] = @intFromEnum(protocol.CallTag.query);
+                slot.header.response_crc =
+                    shm_layout.crc_frame(slot.header.response_len, &slot.response);
+                simulate_done(&wd, 0);
+            },
+            .short => {
+                slot.response[0] = @intFromEnum(protocol.CallTag.result);
+                slot.header.response_len = 5;
+                slot.header.response_crc = shm_layout.crc_frame(5, &slot.response);
+                simulate_done(&wd, 0);
+            },
+        }
+        wd.poll_completions(&DummyStorage{}, 20);
+        const entry = &wd.entries[0];
+        try testing.expectEqual(EntryState.completed, entry.state);
+        try testing.expectEqual(TestDispatch.Entry.RunFailure.answer_malformed, entry.run_failure);
+        try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
+        wd.invariants();
+        wd.release(wd.take_completed().?);
+    }
+}
+
+test "WorkerDispatch: a run past its deadline is stopped by cancel = g; it settles on done alone" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1209,6 +1412,7 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
         100,
         test_timeout_ticks,
     );
+    const assignment = wd.entries[0].assignment;
 
     // Not past its deadline yet.
     try testing.expect(wd.expire_past_deadline(100 + test_timeout_ticks - 1) == null);
@@ -1220,7 +1424,11 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
     try testing.expectEqual(EntryState.in_flight, expired.state);
     wd.stop(expired, 100 + test_timeout_ticks, test_grace_ticks);
     try testing.expectEqual(EntryState.stopping, expired.state);
-    try testing.expectEqual(@as(u64, 0), wd.region.?.slots[0].header.owner);
+    // One store: cancel. The slot stays the process's: assignment and
+    // owner as they were.
+    try testing.expectEqual(assignment, test_word(&wd, 0, "cancel"));
+    try testing.expectEqual(assignment, test_word(&wd, 0, "assignment"));
+    try testing.expectEqual(test_owner, test_word(&wd, 0, "owner"));
     try testing.expect(wd.expire_past_deadline(9000) == null);
     try testing.expect(wd.take_completed() == null);
     // The slot is not given out, and the process is not idle.
@@ -1228,29 +1436,30 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
     try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
     wd.invariants();
 
-    // A QUERY it wrote before it saw the stop: not answered, and the
-    // process may still be in its run, waiting for it: the entry waits.
-    const server_seq = wd.server_seqs[0];
+    // A QUERY it wrote before it saw the stop: not answered (the turn
+    // is not looked at), and the entry waits.
     simulate_query(&wd, 0, 1, 0, .query);
     wd.poll_completions(&DummyStorage{}, 3200);
     try testing.expectEqual(EntryState.stopping, wd.entries[0].state);
-    try testing.expectEqual(server_seq, wd.server_seqs[0]);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "reply"));
     try testing.expect(wd.take_settled() == null);
-    // So does a RESULT of another run's.
-    simulate_named(&wd, 0, 2, 7, 1, "{}");
+    // Its RESULT, written and not finished: the same.
+    simulate_named_write(&wd, 0, 1, 7, 1, "{}");
     wd.poll_completions(&DummyStorage{}, 3200);
     try testing.expect(wd.take_settled() == null);
 
-    // The process says it has settled: the empty answer. Not free until
-    // the server takes it.
-    simulate_stopped_answer(&wd, 0);
+    // done = g: the process has finished with the slot. Reclaimed, and
+    // not free until the server takes it; nothing of its RESULT read.
+    simulate_done(&wd, 0);
     wd.poll_completions(&DummyStorage{}, 3201);
     try testing.expectEqual(EntryState.stopping, wd.entries[0].state);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
     try testing.expect(!wd.idle(test_owner));
     wd.invariants();
     const settled = wd.take_settled().?;
     try testing.expect(settled == &wd.entries[0]);
     try testing.expectEqual(@as(u16, 0), settled.result_len);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, settled.result_kind);
     wd.release(settled);
     try testing.expectEqual(EntryState.free, wd.entries[0].state);
     try testing.expect(wd.idle(test_owner));
@@ -1258,42 +1467,42 @@ test "WorkerDispatch: a run past its deadline is stopped; nothing in its slot is
     wd.invariants();
 }
 
-test "WorkerDispatch: a stopped run's RESULT says its process settled; nothing of it is read" {
-    // The process read the slot as its own, the server stopped the run,
-    // and the process wrote its RESULT: it is in no function, and will
-    // write nothing more. Its RESULT is not acted on (I8).
+test "WorkerDispatch: a stopped run does not settle before done, its last store" {
+    // The interleaving the sequence numbers settled early on: a QUERY
+    // stands, the stop lands, and the process begins its stopped answer.
+    // There the server settled on the first of its three stores (a
+    // length of 0, as the QUERY's number already matched) and gave the
+    // slot away with two stores to come. Here only done = g, stored last,
+    // settles it.
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
-    wd.dispatch(0, "racy", "", .{ .op = 23, .index = 0 }, test_owner, 0, test_timeout_ticks);
-    const stop_tick = test_timeout_ticks;
-    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
-    simulate_named(&wd, 0, 1, 7, 1, "{\"ok\":true}");
-    wd.poll_completions(&DummyStorage{}, stop_tick + 1);
-    try testing.expect(wd.take_completed() == null);
-    const settled = wd.take_settled().?;
-    try testing.expectEqual(@as(u16, 0), settled.result_len);
-    try testing.expectEqual(TestDispatch.Entry.ResultKind.none, settled.result_kind);
-    wd.invariants();
-    wd.release(settled);
-    try testing.expect(wd.idle(test_owner));
+    wd.dispatch(0, "racy", "", .{ .op = 25, .index = 0 }, test_owner, 0, test_timeout_ticks);
+    const assignment = wd.entries[0].assignment;
+    const slot = &wd.region.?.slots[0];
 
-    // Once its kill is asked, nothing it writes is looked at: its
-    // close ends the run, and its reap frees the entry.
-    wd.dispatch(0, "stuck", "", .{ .op = 24, .index = 0 }, test_owner, 0, test_timeout_ticks);
-    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
-    try testing.expect(wd.stop_overdue(stop_tick + test_grace_ticks) != null);
-    simulate_stopped_answer(&wd, 0);
-    wd.poll_completions(&DummyStorage{}, stop_tick + test_grace_ticks + 1);
+    // 1. A QUERY stands: its bytes, length, CRC, turn = g + 1.
+    simulate_query(&wd, 0, 1, 0, .query);
+    // 2. The stop lands before the server reads it.
+    wd.stop(wd.expire_past_deadline(test_timeout_ticks).?, test_timeout_ticks, test_grace_ticks);
+    // 3. The process's wait ends on cancel; it finishes with nothing, one
+    // store at a time, the server polling between each.
+    slot.header.response_len = 0;
+    wd.poll_completions(&DummyStorage{}, test_timeout_ticks + 1);
     try testing.expect(wd.take_settled() == null);
-    wd.end_lost(wd.entry_of(test_owner).?);
-    try testing.expect(!wd.idle(test_owner));
-    wd.process_reaped(test_owner);
-    try testing.expect(wd.idle(test_owner));
+    try testing.expectEqual(assignment, test_word(&wd, 0, "assignment"));
+    slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
+    wd.poll_completions(&DummyStorage{}, test_timeout_ticks + 2);
+    try testing.expect(wd.take_settled() == null);
+    try testing.expectEqual(@as(?u8, 1), wd.acquire_slot());
+    @atomicStore(u64, &slot.header.done, assignment, .seq_cst);
+    wd.poll_completions(&DummyStorage{}, test_timeout_ticks + 3);
+    wd.release(wd.take_settled().?);
+    try testing.expectEqual(@as(?u8, 0), wd.acquire_slot());
     wd.invariants();
 }
 
-test "WorkerDispatch: a stopped run's process that does not answer is killed once" {
+test "WorkerDispatch: a stopped run's process that does not finish is killed once" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1319,12 +1528,28 @@ test "WorkerDispatch: a stopped run's process that does not answer is killed onc
     try testing.expectEqual(EntryState.gone, lost.state);
     try testing.expect(!wd.idle(test_owner));
     try testing.expect(wd.acquire_slot().? != 0);
+    try testing.expect(test_word(&wd, 0, "assignment") != 0);
     wd.poll_completions(&DummyStorage{}, stop_tick + 3 * test_grace_ticks);
     wd.invariants();
     wd.process_reaped(test_owner);
     try testing.expectEqual(EntryState.free, lost.state);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
     try testing.expect(wd.idle(test_owner));
     try testing.expectEqual(@as(?u8, 0), wd.acquire_slot());
+    wd.invariants();
+
+    // Once its kill is asked the slot is not looked at: a done stored
+    // then is not a settle. At its close the server finds the done, and
+    // the slot is its own at once: the process stores nothing more.
+    wd.dispatch(0, "late", "", .{ .op = 26, .index = 0 }, test_owner, 0, test_timeout_ticks);
+    wd.stop(wd.expire_past_deadline(stop_tick).?, stop_tick, test_grace_ticks);
+    try testing.expect(wd.stop_overdue(stop_tick + test_grace_ticks) != null);
+    simulate_finished_nothing(&wd, 0);
+    wd.poll_completions(&DummyStorage{}, stop_tick + test_grace_ticks + 1);
+    try testing.expect(wd.take_settled() == null);
+    wd.end_lost(wd.entry_of(test_owner).?);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
     wd.invariants();
 }
 
@@ -1401,7 +1626,9 @@ const CountingStorage = struct {
     }
 };
 
-/// Play the worker asking the database something.
+/// Play the worker asking the database something: its QUERY in the
+/// answer area, its length and CRC, then `turn = g + k` for the run's
+/// next exchange (the server's count of answered queries, plus one).
 fn simulate_query(
     wd: anytype,
     slot_index: u8,
@@ -1429,10 +1656,18 @@ fn simulate_query(
     const response_len: u32 = @intCast(pos);
     slot.header.response_len = response_len;
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
-    @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
+    simulate_turn(wd, slot_index);
 }
 
-test "WorkerDispatch: a worker's queries are answered up to the limit, and one more ends it" {
+/// The turn handed to the server for the run's next exchange.
+fn simulate_turn(wd: anytype, slot_index: u8) void {
+    const entry = &wd.entries[slot_index];
+    const k: u64 = @as(u64, entry.queries) + 1;
+    const turn = shm_layout.exchange(entry.assignment, k);
+    @atomicStore(u64, &wd.region.?.slots[slot_index].header.turn, turn, .seq_cst);
+}
+
+test "WorkerDispatch: queries are answered on their turns up to the limit, one more ends it" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1450,6 +1685,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
         test_timeout_ticks,
     );
     const request_id = wd.entries[0].request_id;
+    const assignment = wd.entries[0].assignment;
 
     for (0..constants.worker_queries_max) |query| {
         const query_id: u16 = @intCast(query);
@@ -1458,10 +1694,15 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
 
         try testing.expectEqual(@as(u32, query_id) + 1, calls);
         try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
-        // The answer: [tag][request_id][query_id][row set of 6 bytes].
+        // The answer: [tag][request_id][query_id][row set of 6 bytes],
+        // under reply = g + k: the turn is the process's again.
+        try testing.expectEqual(assignment + query + 1, test_word(&wd, 0, "reply"));
         try testing.expectEqual(@as(u32, 1 + 8 + 2 + 6), slot.header.request_len);
         try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
         try testing.expectEqual(query_id, std.mem.readInt(u16, slot.request[9..11], .big));
+        // The same turn polled again: answered once.
+        wd.poll_completions(&storage, 0);
+        try testing.expectEqual(@as(u32, query_id) + 1, calls);
         wd.invariants();
     }
 
@@ -1471,6 +1712,7 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     simulate_query(&wd, 0, request_id, constants.worker_queries_max, .query);
     wd.poll_completions(&storage, 40);
     try testing.expectEqual(@as(u32, constants.worker_queries_max), calls);
+    try testing.expectEqual(assignment + shm_layout.exchanges_max, test_word(&wd, 0, "reply"));
     try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
     try testing.expect(wd.take_completed() == null);
     try testing.expect(!wd.idle(test_owner));
@@ -1492,11 +1734,11 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     try testing.expect(wd.take_completed() == null);
     try testing.expectEqual(TestDispatch.Entry.ResultKind.none, cut.result_kind);
 
-    // Stopped as at a deadline: the slot no longer names it, and its
-    // RESULT (written when it last read the slot as its own) says it
-    // settled. Only then is the entry released.
+    // Stopped as at a deadline: cancel = g, and its done (stored when it
+    // finished with its RESULT) says it has finished. Only then is the
+    // entry released.
     wd.stop(cut, 42, test_grace_ticks);
-    try testing.expectEqual(@as(u64, 0), slot.header.owner);
+    try testing.expectEqual(assignment, test_word(&wd, 0, "cancel"));
     try testing.expect(!wd.idle(test_owner));
     wd.invariants();
     wd.poll_completions(&storage, 43);
@@ -1509,81 +1751,50 @@ test "WorkerDispatch: a worker's queries are answered up to the limit, and one m
     wd.invariants();
 }
 
-test "WorkerDispatch: a run's frames are answered across the sequence number's wrap" {
+test "WorkerDispatch: a turn with no QUERY of its run cuts the run short, unanswered" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
-    var calls: u32 = 0;
-    const storage = CountingStorage{ .calls = &calls };
-    const slot = &wd.region.?.slots[0];
-
-    // The slot has carried 2^32 - 2 frames: the CALL takes the most
-    // number, the server's answer to the query the next, which skips 0.
-    const most = std.math.maxInt(u32);
-    wd.server_seqs[0] = most - 1;
-    wd.dispatch(
-        0,
-        "asks_across_the_wrap",
-        "",
-        .{ .op = 31, .index = 0 },
-        test_owner,
-        100,
-        test_timeout_ticks,
-    );
-    try testing.expectEqual(most, slot.header.server_seq);
-    const request_id = wd.entries[0].request_id;
-
-    simulate_query(&wd, 0, request_id, 0, .query);
-    wd.poll_completions(&storage, 0);
-    try testing.expectEqual(@as(u32, 1), calls);
-    try testing.expectEqual(@as(u32, 1), slot.header.server_seq);
-    try testing.expectEqual(@intFromEnum(protocol.CallTag.query_result), slot.request[0]);
-    wd.invariants();
-
-    // The answer to the frame numbered 1 is read, as it was at 2^32 - 1.
-    simulate_named(&wd, 0, request_id, 7, 0xAB, "{}");
-    wd.poll_completions(&storage, 10);
-    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
-    wd.invariants();
-}
-
-test "WorkerDispatch: a frame is read from the server's copy; a refused one is not read again" {
-    var wd = TestDispatch.init_test();
-    defer wd.deinit_test();
-
-    wd.dispatch(
-        0,
-        "process_image",
-        "",
-        .{ .op = 5, .index = 0 },
-        test_owner,
-        200,
-        test_timeout_ticks,
-    );
-    const slot = &wd.region.?.slots[0];
-
-    // A RESULT whose CRC does not match is refused, remembered by its
-    // header, and not copied again while the header stays.
-    simulate_named(&wd, 0, 1, 7, 0xAB, "{\"ok\":true}");
-    const crc = slot.header.response_crc;
-    slot.header.response_crc = crc ^ 1;
-    wd.poll_completions(&DummyStorage{}, 210);
-    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
-    try testing.expect(wd.refused[0].set);
-    try testing.expectEqual(crc ^ 1, wd.refused[0].response_crc);
-    wd.poll_completions(&DummyStorage{}, 211);
-    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
-
-    // The process writes its checksum again: a new header, read.
-    slot.header.response_crc = crc;
-    wd.poll_completions(&DummyStorage{}, 212);
-    try testing.expectEqual(EntryState.completed, wd.entries[0].state);
-    try testing.expectEqualSlices(u8, "{\"ok\":true}", wd.entries[0].result_data_slice());
-
-    // What the entry holds is the server's, whatever the slot holds now.
-    @memset(slot.response[0..slot.header.response_len], 0xAA);
-    try testing.expectEqualSlices(u8, "{\"ok\":true}", wd.entries[0].result_data_slice());
-    wd.invariants();
+    const Fault = enum { length, crc, request_id, tag, payload, mode };
+    for (std.enums.values(Fault), 1..) |fault, op| {
+        wd.dispatch(0, "a", "", .{ .op = op, .index = 0 }, test_owner, 10, test_timeout_ticks);
+        const request_id = wd.entries[0].request_id;
+        const slot = &wd.region.?.slots[0];
+        switch (fault) {
+            .request_id => simulate_query(&wd, 0, request_id + 1, 0, .query),
+            else => {
+                simulate_query(&wd, 0, request_id, 0, .query);
+                switch (fault) {
+                    .length => slot.header.response_len = constants.frame_max + 1,
+                    .crc => slot.header.response_crc +%= 1,
+                    .tag => slot.response[0] = @intFromEnum(protocol.CallTag.result),
+                    // A QUERY of its tag and request id alone.
+                    .payload => slot.header.response_len = 1 + 8,
+                    .mode => slot.response[1 + 8 + 2 + 2 + "SELECT 1".len] = 0xFF,
+                    .request_id => unreachable,
+                }
+                if (fault != .length and fault != .crc) {
+                    slot.header.response_crc =
+                        shm_layout.crc_frame(slot.header.response_len, &slot.response);
+                }
+            },
+        }
+        wd.poll_completions(&DummyStorage{}, 20);
+        const entry = &wd.entries[0];
+        try testing.expectEqual(EntryState.in_flight, entry.state);
+        try testing.expectEqual(TestDispatch.Entry.RunFailure.query_malformed, entry.run_failure);
+        try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "reply"));
+        try testing.expectEqual(@as(u32, 20), entry.answered_tick);
+        const cut = wd.take_cut_short().?;
+        try testing.expect(cut == entry);
+        wd.stop(cut, 20, test_grace_ticks);
+        wd.invariants();
+        simulate_finished_nothing(&wd, 0);
+        wd.poll_completions(&DummyStorage{}, 21);
+        wd.release(wd.take_settled().?);
+        wd.region.?.slots[0].header.turn = 0;
+        wd.invariants();
+    }
 }
 
 test "WorkerDispatch: a read of one row that finds two fails; a list may hold any number" {
@@ -1675,7 +1886,7 @@ test "WorkerDispatch: a QUERY_RESULT in place is what protocol.build_query_resul
     wd.invariants();
 }
 
-test "WorkerDispatch: a process that ended loses its run" {
+test "WorkerDispatch: a process that ended loses its run; one that finished first frees it" {
     var wd = TestDispatch.init_test();
     defer wd.deinit_test();
 
@@ -1689,8 +1900,10 @@ test "WorkerDispatch: a process that ended loses its run" {
     wd.end_lost(lost);
     try testing.expect(wd.entry_of(test_owner) == null);
     try testing.expectEqual(EntryState.gone, wd.entries[0].state);
+    try testing.expect(test_word(&wd, 0, "assignment") != 0);
     wd.process_reaped(test_owner);
     try testing.expectEqual(EntryState.free, wd.entries[0].state);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
     try testing.expectEqual(EntryState.in_flight, wd.entries[1].state);
 
     // Reaped, then closed: free at the close.
@@ -1702,6 +1915,16 @@ test "WorkerDispatch: a process that ended loses its run" {
     try testing.expectEqual(EntryState.free, wd.entries[0].state);
     wd.invariants();
 
+    // Finished (done = g), then closed before the server polled: it
+    // stores nothing more, so the slot is the server's at once; what it
+    // wrote is not read.
+    wd.dispatch(0, "d", "", .{ .op = 4, .index = 0 }, test_owner, 25, test_timeout_ticks);
+    simulate_named(&wd, 0, wd.entries[0].request_id, 7, 1, "{}");
+    wd.end_lost(wd.entry_of(test_owner).?);
+    try testing.expectEqual(EntryState.free, wd.entries[0].state);
+    try testing.expectEqual(@as(u64, 0), test_word(&wd, 0, "assignment"));
+    wd.invariants();
+
     // An answered run is not lost with its process: its answer is
     // taken as any other.
     simulate_result(&wd, 1, 2, .failure, "boom");
@@ -1709,6 +1932,28 @@ test "WorkerDispatch: a process that ended loses its run" {
     try testing.expect(wd.entry_of(test_owner_other) == null);
     try testing.expect(!wd.idle(test_owner_other));
     wd.release(wd.take_completed().?);
+    wd.invariants();
+}
+
+test "WorkerDispatch: a stale word of an earlier run matches nothing" {
+    // Every value a word takes names one thing in the region: a done or
+    // a turn left by the run before on this slot is not this run's.
+    var wd = TestDispatch.init_test();
+    defer wd.deinit_test();
+
+    wd.dispatch(0, "a", "", .{ .op = 1, .index = 0 }, test_owner, 10, test_timeout_ticks);
+    simulate_query(&wd, 0, 1, 0, .query);
+    simulate_named(&wd, 0, 1, 7, 1, "{}");
+    wd.poll_completions(&DummyStorage{}, 20);
+    wd.release(wd.take_completed().?);
+
+    // The next run on the slot: done and turn still hold the last run's.
+    wd.dispatch(0, "b", "", .{ .op = 2, .index = 0 }, test_owner, 30, test_timeout_ticks);
+    try testing.expect(test_word(&wd, 0, "done") != 0);
+    try testing.expect(test_word(&wd, 0, "turn") != 0);
+    wd.poll_completions(&DummyStorage{}, 40);
+    try testing.expectEqual(EntryState.in_flight, wd.entries[0].state);
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.none, wd.entries[0].run_failure);
     wd.invariants();
 }
 
@@ -1736,7 +1981,16 @@ test "CRC32 cross-language test vector" {
 // Test helpers
 // =========================================================================
 
-fn simulate_result(
+/// The run in `slot_index` has finished: `done = g`, the process's last
+/// store.
+fn simulate_done(wd: anytype, slot_index: u8) void {
+    const assignment = wd.entries[slot_index].assignment;
+    @atomicStore(u64, &wd.region.?.slots[slot_index].header.done, assignment, .seq_cst);
+}
+
+/// A RESULT for `request_id`, written: its bytes, length and CRC, and
+/// no `done` yet.
+fn simulate_result_write(
     wd: anytype,
     slot_index: u8,
     request_id: u64,
@@ -1753,17 +2007,26 @@ fn simulate_result(
         data,
     ).?;
 
-    // Set response metadata.
     const response_len: u32 = @intCast(pos);
     slot.header.response_len = response_len;
     slot.header.response_crc = shm_layout.crc_frame(response_len, &slot.response);
-
-    // Bump sidecar_seq to signal response ready.
-    @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
 }
 
-/// A worker's RESULT that names `operation` with `id` and `data`.
-fn simulate_named(
+/// A RESULT for `request_id`, and the run finished (`done = g`).
+fn simulate_result(
+    wd: anytype,
+    slot_index: u8,
+    request_id: u64,
+    flag: ResultFlag,
+    data: []const u8,
+) void {
+    simulate_result_write(wd, slot_index, request_id, flag, data);
+    simulate_done(wd, slot_index);
+}
+
+/// A worker's RESULT that names `operation` with `id` and `data`,
+/// written and not finished.
+fn simulate_named_write(
     wd: anytype,
     slot_index: u8,
     request_id: u64,
@@ -1776,14 +2039,27 @@ fn simulate_named(
     std.mem.writeInt(protocol.OperationValue, bytes[0..2], operation, .big);
     std.mem.writeInt(u128, bytes[2..18], id, .little);
     stdx.copy_disjoint(.exact, u8, bytes[18..][0..data.len], data);
-    simulate_result(wd, slot_index, request_id, .success, bytes[0 .. 18 + data.len]);
+    simulate_result_write(wd, slot_index, request_id, .success, bytes[0 .. 18 + data.len]);
 }
 
-/// A stopped run's process says it is free: nothing, and the checksum
-/// of nothing, at the server's sequence number.
-fn simulate_stopped_answer(wd: anytype, slot_index: u8) void {
+/// A worker's RESULT that names `operation`, and the run finished.
+fn simulate_named(
+    wd: anytype,
+    slot_index: u8,
+    request_id: u64,
+    operation: protocol.OperationValue,
+    id: u128,
+    data: []const u8,
+) void {
+    simulate_named_write(wd, slot_index, request_id, operation, id, data);
+    simulate_done(wd, slot_index);
+}
+
+/// The process finishes with nothing: a length of 0, its CRC, then
+/// `done = g`.
+fn simulate_finished_nothing(wd: anytype, slot_index: u8) void {
     const slot = &wd.region.?.slots[slot_index];
     slot.header.response_len = 0;
     slot.header.response_crc = shm_layout.crc_frame(0, &slot.response);
-    @atomicStore(u32, &slot.header.sidecar_seq, wd.server_seqs[slot_index], .release);
+    simulate_done(wd, slot_index);
 }

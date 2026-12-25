@@ -59,7 +59,7 @@ int main(void) {
   memcpy(server + 4, &frame_max, 4);
 
   handoff_map map = {0};
-  const char *failure = handoff_map_open(name, &map);
+  const char *failure = handoff_map_open(name, HANDOFF_SLOTS_MAX, &map);
   check("the region maps", failure == NULL);
   if (failure != NULL) {
     fprintf(stderr, "%s\n", failure);

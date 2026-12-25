@@ -1281,6 +1281,8 @@ pub const Env = struct {
     call_bufs: [Server.pipeline_slots_max][protocol.frame_max]u8,
     /// The simulated worker process's id: a new one each time it starts.
     worker_process: u64,
+    /// What it keeps of each worker slot (rule H): new with each process.
+    worker_holders: [constants.in_flight_workers_max]shm_process.Holder,
     /// The handlers' fingerprint the sidecar process states in READY: a
     /// new one stands for a deploy, which releases the dispatches held
     /// (`deploy`).
@@ -1696,6 +1698,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.handlers_fingerprint = 0;
     env.holders = @splat(.{});
     env.worker_process = 0x7100;
+    env.worker_holders = @splat(.{});
 
     env.answer = try allocator.alloc(u8, answer_max);
     errdefer allocator.free(env.answer);
@@ -1999,6 +2002,7 @@ fn gone_writes(env: *Env) void {
 fn worker_connect(env: *Env) void {
     assert(!env.io.clients[worker_client].connected);
     env.worker_process += 0x1_0000;
+    env.worker_holders = @splat(.{});
     env.io.connect_client(worker_client, sidecar_listen_fd);
     for (0..request_ticks_max) |_| {
         tick(env);
@@ -3144,7 +3148,7 @@ fn result_write_unreadable(env: *Env, call: Call) void {
 /// The worker process answers one of its runs, now and then: a run
 /// out to it with what the run came to (protocol 16: it named nothing,
 /// it named one operation its worker may name, or it threw); a run the
-/// server stopped with the empty answer, which says it is free. The
+/// server stopped finished with nothing (`done = g`, rule H). The
 /// server takes it at once (`poll`), so that no RESULT here waits to be
 /// taken in a poll that checks another: a run that named nothing is
 /// resolved by an entry of its own, and the others submit an operation,
@@ -3154,19 +3158,31 @@ pub fn worker_answer_maybe(env: *Env) void {
     if (!worker_ready(env)) return;
     const dispatch = &env.server.worker_dispatch;
     const region = dispatch.region orelse return;
+    const static = struct {
+        var buf: [protocol.frame_max]u8 = undefined;
+    };
     for (&dispatch.entries, 0..) |*entry, index| {
         if (entry.owner != env.worker_process) continue;
+        if (entry.state != .in_flight and entry.state != .stopping) continue;
         const slot = &region.slots[index];
-        if (!shm_process.worker_turn(slot)) continue;
+        // It takes the run and finishes it in one go (rule H): a run it
+        // took is never left standing here.
+        const taken = shm_process.call_take(
+            slot,
+            &env.worker_holders[index],
+            env.worker_process,
+            &static.buf,
+        );
         switch (entry.state) {
             .in_flight => {
-                assert(shm_process.owned(slot, env.worker_process));
-                worker_answer_run(env, @intCast(index));
+                const call = taken.call;
+                assert(call.assignment == entry.assignment);
+                worker_answer_run(env, @intCast(index), call);
             },
             .stopping => {
-                assert(@atomicLoad(u64, &slot.header.owner, .acquire) == 0);
+                // Taken after the stop: finished with nothing at the take.
+                assert(taken.finished == .cancelled);
                 const stopped = entry.dispatch_id();
-                _ = shm_process.worker_stopped(slot);
                 env.server.poll();
                 // Settled, and replaced: its kill is asked at once.
                 _ = kills_take(env);
@@ -3179,7 +3195,7 @@ pub fn worker_answer_maybe(env: *Env) void {
     }
 }
 
-fn worker_answer_run(env: *Env, index: u8) void {
+fn worker_answer_run(env: *Env, index: u8, call: shm_process.Call) void {
     const dispatch = &env.server.worker_dispatch;
     const entry = &dispatch.entries[index];
     const slot = &dispatch.region.?.slots[index];
@@ -3201,7 +3217,14 @@ fn worker_answer_run(env: *Env, index: u8) void {
     }
     const payload_len = protocol.build_worker_result(&payload, result);
     const tag = @intFromEnum(protocol.CallTag.result);
-    _ = shm_process.worker_frame_write(slot, tag, entry.request_id, payload[0..payload_len]);
+    shm_process.worker_finish(
+        slot,
+        call.assignment,
+        env.worker_process,
+        tag,
+        call.request_id,
+        payload[0..payload_len],
+    );
 
     const before = snapshot(env);
     env.server.poll();
