@@ -114,7 +114,7 @@ fn primitives_constants() {
     assert!(u32::from_str_radix(polynomial, 16).unwrap() == crc::POLYNOMIAL);
 }
 
-fn field_check(fields: &Json, name: &str, field: Field) {
+fn field_check(fields: Json, name: &str, field: Field) {
     let committed = fields.get(name);
     assert!(
         committed.get("offset").usize() == field.offset,
@@ -278,7 +278,7 @@ fn random_every_draw() {
 
     let random = Random::from_seed(seed);
     let ids = vectors.get("id").items();
-    for case in ids {
+    for &case in &ids {
         let name = case.get("name").str();
         assert!(
             random.id(name).to_string() == case.get("id").str(),
@@ -286,7 +286,7 @@ fn random_every_draw() {
         );
     }
     let ints = vectors.get("int").items();
-    for case in ints {
+    for &case in &ints {
         let name = case.get("name").str();
         let n = case.get("n").u64();
         assert!(
@@ -295,7 +295,7 @@ fn random_every_draw() {
         );
     }
     let bytes = vectors.get("bytes").items();
-    for case in bytes {
+    for &case in &bytes {
         let name = case.get("name").str();
         let expected = case.get("hex").hex();
         let drawn = match case.get("n").usize() {

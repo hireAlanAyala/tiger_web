@@ -10,9 +10,10 @@
 #        (cd packages/rust && rustup toolchain install)
 #   2. cargo fmt --check
 #   3. cargo clippy on the library and its tests, every warning an error
-#   4. cargo test: the unit tests, the vector tests (tests/vectors.rs,
-#      against packages/vectors/) and the doc tests, the compile-fail
-#      ones among them
+#   4. cargo test: the unit tests, the vector tests (tests/vectors.rs and
+#      tests/json_vectors.rs, against packages/vectors/), JSON's fuzzer
+#      (tests/json_fuzz.rs, its seeds fixed) and the doc tests, the
+#      compile-fail ones among them
 #
 # Offline and locked: the crate has no dependency, so nothing is
 # fetched, and a lockfile that is not the committed one fails. The
