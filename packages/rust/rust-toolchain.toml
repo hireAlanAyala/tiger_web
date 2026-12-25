@@ -1,0 +1,9 @@
+# The one Rust toolchain the SDK is built and tested with. rustup reads
+# this file in this directory and the ones below it; `zig build
+# test-rust` (src/scripts/test_rust.sh) refuses any other rustc, and
+# CI installs exactly this one. A new toolchain is a change here, with
+# the SDK's tests, clippy and rustfmt green on it.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

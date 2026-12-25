@@ -136,6 +136,7 @@ comptime {
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
     _ = @import("framework/wire_vectors.zig");
+    _ = @import("framework/rust_constants.zig");
     _ = @import("framework/files.zig");
     _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");

@@ -87,7 +87,7 @@ pub const int_bound_max: u64 = 1 << 32;
 /// bytes are not all zero is the id. Each try is zero with probability
 /// 2^-128; four in a row do not happen. Bounded so that the loop has a
 /// bound, and asserted, not handled.
-const id_counters_max = 4;
+pub const id_counters_max = 4;
 
 /// The kind byte of each block: the same name for two kinds gives
 /// independent values (`id("x")` is not `bytes("x", 16)`).
