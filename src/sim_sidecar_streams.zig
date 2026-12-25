@@ -1698,6 +1698,10 @@ test "rule H: a client that goes away mid-CALL leaves its slot to the process un
     try std.testing.expectEqual(held.assignment, slot.header.cancel);
     try std.testing.expect(h.server.shm_bus.slot_abandoned(@intCast(held.slot)));
     try std.testing.expect(!h.server.shm_bus.slot_available(@intCast(held.slot)));
+    // The answer read below is this POST's, not the one `table_write`
+    // left: read, that one lets the test go on with this POST's CALL
+    // still out, and counted as run when the process is ticked.
+    h.prepare_next_request();
     h.inject_post();
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
@@ -1791,7 +1795,11 @@ test "rule H: a slow process whose clients go away does not collect the slots" {
             h.tick_all();
         } else break;
         const slot = rerender_slot(&h).?;
-        if (h.server.shm_bus.owners[slot] != slow) {
+        // The first process may have run this one before it stopped, in
+        // the tick of the write's commit: finished, not given up.
+        const header = &h.server.shm_bus.region.?.slots[slot].header;
+        const finished = header.done == header.assignment;
+        if (finished or h.server.shm_bus.owners[slot] != slow) {
             for (0..ticks_max) |_| {
                 h.tick_all();
                 if (rerender_slot(&h) != slot) break;
