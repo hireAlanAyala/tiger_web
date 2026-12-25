@@ -791,6 +791,7 @@ comptime {
     _ = @import("project_tests_accounts.zig");
     _ = @import("project_tests_handle_answers.zig");
     _ = @import("project_tests_first_app.zig");
+    _ = @import("project_tests_load_failure.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {

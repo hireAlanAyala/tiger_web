@@ -64,7 +64,7 @@ What a saved file causes depends on what changed:
 | The body of a handler | The server replaces the sidecar and the worker processes: it kills each, and starts it again at once with the new code. The server keeps running. A request waiting on the sidecar at that moment gets the failure page (nothing was changed); a worker that was running ends `"no_answer"` and its failure action runs ([workers](workers.md)); nothing is run again | about a second |
 | An action, a route, a status, or the SQL of a `prefetch` | The server is compiled again; server and sidecar are restarted on the same port | a few seconds |
 | Something that does not scan or compile | The error is printed. What was running keeps running | |
-| A handler file that does not load (a syntax error the scan does not see) | The sidecar prints the error and exits, and `dev` says that your handlers did not start. The server starts it again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
+| A handler file that does not load (a package that is not installed, code outside its functions that throws, a syntax error the scan does not see) | The error is printed once, with your file and line ("When the sidecar cannot load your handlers", below), and `dev` says that your handlers did not start. The server starts the sidecar again, waiting a little longer each time, up to 5 seconds; saving the fix starts it at once | |
 | `schema.sql` or a file of `migrations/`, and the two agree | The server is compiled again and restarted, and applies the new migration as it starts | a few seconds |
 | One of them only | The error says what the other lacks. What was running keeps running, and the database is not touched | |
 | A migration that was applied already | The server refuses to start and says why. `dev` waits for the next save: put the file back, or reset the database | |
@@ -151,7 +151,10 @@ arguments.
   A fourth, `TIGERWEB_PROCESS`, is the process's id, which it gives
   the server when it connects. The sidecar refuses to start without the
   role (a worker process without its id too), so a wrapper that clears
-  the environment has to pass all four on.
+  the environment has to pass all four on. A fifth,
+  `TIGERWEB_START_FAILURE`, names a file beside the socket where a
+  sidecar that cannot start leaves why, for the server to say once;
+  without it the sidecar prints it, at each start.
 - The command must become the process that runs your handlers: the
   server pairs only the process it started itself, so that when that
   process ends it knows nothing of the handlers runs any more. Start
@@ -276,10 +279,35 @@ wrong when it cannot:
 | `error: <project>/tigerweb/handlers.generated.ts names a function its file no longer exports (...). Run 'tiger-web build'` | A function the last build bound was renamed, or is no longer exported |
 
 Building again binds the functions as the files are now, or says what
-it cannot bind. Any other failure to load is
-`error: failed to load handlers: ...`, with the reason; that includes a
-generated table that is not as `tiger-web build` writes it.
-`tigerweb-replay` loads the same file, and stops with the same lines.
+it cannot bind.
+
+A handler file that does not load is said as the build says what it
+refuses ([build errors](build-errors.md)): what went wrong, your file and
+line, why, and what to do.
+
+```
+error: a handler file threw as it loaded: Error: DATABASE_KEY is not set
+  --> src/mail.ts:12:30
+   |
+12 | if (key === undefined) throw new Error("DATABASE_KEY is not set");
+   |                              ^ thrown here
+   |
+   = why: code outside a file's functions runs once, as the file loads, before any request is answered; what it throws stops all your handlers
+   = help: give it what it needs (an environment variable, a file), or move it into the function that uses it
+```
+
+What is thrown and is no `Error` (`throw "no key"`) carries no line: the
+file is named.
+
+Any other failure to load is `error: failed to load handlers: ...`, with
+the reason; that includes a generated table that is not as `tiger-web
+build` writes it. `tigerweb-replay` loads the same file, and stops with
+the same lines.
+
+The server starts the sidecar again for as long as it does not start. It
+says why once, not at each start: again whole when the reason changes,
+and otherwise in one line a minute, with the file and line and how many
+starts failed. So the end of a log tells why no page is served.
 
 ## Deploy
 

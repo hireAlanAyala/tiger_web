@@ -26,6 +26,7 @@ import { createWorkerHost } from "../worker_host.js";
 import { generatedLoad } from "../dispatch.js";
 import { ambientInstall } from "../ambient.js";
 import { handlersFingerprint } from "../fingerprint.js";
+import { startFailureSay } from "../load_failure.js";
 
 const shmName = process.argv[2];
 const sockPath = process.argv[3];
@@ -82,15 +83,19 @@ try {
   // about to be loaded.
   const fingerprintStart = performance.now();
   const fingerprint = handlersFingerprint(process.cwd());
-  console.log(`[shm] handlers ${(fingerprint >> 80n).toString(16).padStart(12, "0")} ` +
-    `(fingerprint in ${(performance.now() - fingerprintStart).toFixed(1)} ms)`);
+  const fingerprint_ms = (performance.now() - fingerprintStart).toFixed(1);
   // What is wrong with the generated module, if anything, is said by
   // `generatedLoad` in the line it throws.
   const registry = await generatedLoad(genPath);
+  // Said once they loaded: handlers that do not are tried again and
+  // again, and why is said once (load_failure.ts).
+  console.log(`[shm] handlers ${(fingerprint >> 80n).toString(16).padStart(12, "0")} ` +
+    `(fingerprint in ${fingerprint_ms} ms)`);
   if (role === "worker") createWorkerHost(shmName, sockPath, registry, fingerprint, processId);
   else createSidecar(shmName, sockPath, registry, fingerprint, processId);
 } catch (e: any) {
   const message = String(e?.message ?? e);
-  console.error(message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);
+  startFailureSay(
+    message.startsWith("error: ") ? message : `error: failed to load handlers: ${message}`);
   process.exit(1);
 }
