@@ -745,6 +745,7 @@ An application's own business rules go in its schema (CHECK, UNIQUE: a write tha
 |---|---|
 | `src/scripts/cfo.zig` | Continuous Fuzzing Orchestrator — picks fuzzers from `Fuzzer` enum (cross-checked against `src/fuzzers.zig` at comptime), runs continuously, reports seeds |
 | `src/scripts/devhub.zig` | Per-commit metrics + coverage uploader to `tiger-web-devhubdb` Pages site; iterates over `src/fuzzers.zig` for kcov coverage |
+| `src/scripts/seeds.zig` | The seeded tests (`test`, `test-sidecar`, `unit-test`) from many seeds: `zig build scripts -- seeds [--budget=30m] [--runs=<n>] [--only=sim]`. Prints each seed that failed with the command that runs it again. Run every night by `.github/workflows/seeds.yml`, which is what finds a failure one seed in a thousand meets; a gate run draws one seed |
 | `src/scripts/ci.zig` | CI driver — orchestrates `zig build ci -- {smoke,test,fuzz,clients}` modes |
 | `src/scripts/bench_calibrate.zig` | Recalibrate budgets in `*_benchmark.zig` from a fresh measurement |
 | `src/scripts/perf.zig` | `perf record` driver for hot-path profiling |
