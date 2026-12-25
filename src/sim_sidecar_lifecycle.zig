@@ -128,15 +128,15 @@ test "sidecar: requests are answered up to the assignment numbers' limit" {
 
     // The region has given 2^56 assignments, less eight: the last
     // numbers below 2^63 are taken, each new, the last of them too, and
-    // then none is left (`assignment_next` null): the next publish would
-    // stop the server rather than wrap (`ShmBus.assignment_take`). Rule H
+    // then none is left (`Assignments.next` null): the next publish would
+    // stop the server rather than wrap (`Assignments.take`). Rule H
     // never wraps, so a word's value is never reused within one region.
     const step = shm_layout.assignment_step;
     const last = shm_layout.assignment_limit - step;
     const left = 8;
-    h.server.shm_bus.assignment_next = last - (left - 1) * step;
+    h.server.shm_bus.assignments_next.next = last - (left - 1) * step;
     var requests: u32 = 0;
-    while (h.server.shm_bus.assignment_next != null) : (requests += 1) {
+    while (h.server.shm_bus.assignments_next.next != null) : (requests += 1) {
         // Each request takes one number or more: at most one each.
         try std.testing.expect(requests < left);
         h.inject_post();

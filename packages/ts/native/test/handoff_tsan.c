@@ -61,8 +61,9 @@ static uint64_t rng(uint64_t *s) {
 
 static void *process(void *arg) {
   uint64_t id = (uint64_t)(uintptr_t)arg;
-  handoff_holder holders[SLOTS] = {{0, 0}};
+  handoff_holder holders[SLOTS] = {{0, 0, 0, 0, 0}};
   static __thread uint8_t copy[FRAME];
+  static __thread uint8_t answer[FRAME];
   while (!atomic_load(&stop)) {
     int ran = 0;
     for (int i = 0; i < SLOTS; i++) {
@@ -71,15 +72,17 @@ static void *process(void *arg) {
       uint64_t a = 0;
       if (handoff_take(&slot, &holders[i], id, copy, &len, &a) != HANDOFF_CALL) continue;
       // The answer: the CALL's request id, and its args echoed.
+      // Built in the process's own memory: the finish checks the slot
+      // is still its own before it copies it in.
       uint32_t args = len - HANDOFF_CALL_HEADER;
-      slot.response[0] = 0x11;
-      memcpy(slot.response + 1, copy + 1, 8);
-      slot.response[9] = 0;
-      memcpy(slot.response + 10, copy + HANDOFF_CALL_HEADER, args);
+      answer[0] = 0x11;
+      memcpy(answer + 1, copy + 1, 8);
+      answer[9] = 0;
+      memcpy(answer + 10, copy + HANDOFF_CALL_HEADER, args);
       uint64_t request_id = handoff_request_id(copy);
       if (request_id == 0 || (long)request_id > runs_count) abort();
       atomic_fetch_add(&runs[request_id], 1);
-      handoff_finish(&slot, a, id, 10 + args);
+      handoff_finish_held(&slot, &holders[i], a, id, answer, 10 + args);
       ran = 1;
     }
     if (!ran) sched_yield();

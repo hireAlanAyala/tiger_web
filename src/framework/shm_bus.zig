@@ -112,11 +112,10 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         region: ?*Region = null,
         shm_fd: posix.fd_t = -1,
 
-        /// The number the next publish takes (`shm_layout.assignment_next`),
-        /// or null once the last number below the limit has been taken:
-        /// the region's numbers are exhausted, and a publish stops the
-        /// server.
-        assignment_next: ?u64 = shm_layout.assignment_first,
+        /// The region's assignment counter: the number the next publish
+        /// takes (`shm_layout.Assignments`); once the numbers are
+        /// exhausted a publish stops the server.
+        assignments_next: shm_layout.Assignments = .{},
         /// Each slot's standing assignment, as published: 0 when free.
         assignments: [slot_count]u64 = [_]u64{0} ** slot_count,
         /// The server waits for the answer of the slot's assignment: it
@@ -203,7 +202,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // fresh (its assignment numbers start again at every start):
             // the name is unlinked, opened exclusively and zeroed, so a
             // process of an earlier server keeps the old, unlinked object
-            // and never sees this one (`fresh_assert`, after the memset).
+            // and never sees this one (`fresh`, after the memset).
             _ = std.c.shm_unlink(path.ptr);
 
             // Create shared memory — POSIX flags, cross-platform.
@@ -233,7 +232,11 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             // Struct defaults don't apply to mmap'd memory — must be explicit.
             const region = self.region.?;
             @memset(@as([*]u8, @ptrCast(region))[0..@sizeOf(Region)], 0);
-            self.fresh_assert();
+            if (!self.fresh()) {
+                log.err("shm bus: {s}: a word of the region was written between its creation " ++
+                    "and its check: another process of this user opened it; not started", .{path});
+                return error.RegionNotFresh;
+            }
             region.header.header.slot_count = slot_count;
             region.header.header.frame_max = slot_data_size;
 
@@ -298,7 +301,8 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             self.region = @ptrCast(@alignCast(ptr));
             const region = self.region.?;
             @memset(@as([*]u8, @ptrCast(region))[0..@sizeOf(Region)], 0);
-            self.fresh_assert();
+            // Anonymous and private: nothing else can write it.
+            assert(self.fresh());
             region.header.header.slot_count = slot_count;
             region.header.header.frame_max = slot_data_size;
         }
@@ -380,7 +384,7 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             assert(self.slot_available(slot_index));
             const slot = &region.slots[slot_index];
 
-            const assignment = self.assignment_take();
+            const assignment = self.assignments_next.take();
             self.assignments[slot_index] = assignment;
             self.call_outstanding[slot_index] = true;
             self.owners[slot_index] = owner;
@@ -402,22 +406,6 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
             @atomicStore(u64, &slot.header.assignment, assignment, .seq_cst);
         }
 
-        /// The next assignment number, and the counter moved past it.
-        /// Every number below the limit is used, the last one too
-        /// (`shm_layout.assignment_next` gives null after it); the
-        /// publish after it stops the server rather than use a number
-        /// twice.
-        fn assignment_take(self: *SharedMemoryBus) u64 {
-            const assignment = self.assignment_next orelse
-                @panic("shm bus: the region's assignment numbers are exhausted (2^63): " ++
-                    "the server stops rather than use one twice");
-            assert(assignment >= shm_layout.assignment_first);
-            assert(assignment % shm_layout.assignment_step == 0);
-            assert(assignment < shm_layout.assignment_limit);
-            self.assignment_next = shm_layout.assignment_next(assignment);
-            return assignment;
-        }
-
         /// Rule H's precondition: the region is fresh, every word of
         /// every slot 0, so that no `done` left by a process of an earlier
         /// server can match this server's first assignment. Checked in
@@ -425,15 +413,21 @@ pub fn SharedMemoryBusType(comptime options: Options) type {
         /// given to any process: from then on the words are memory a
         /// process can write, and the server trusts only its own record
         /// (`assignments`). It holds because `create` unlinks the name,
-        /// opens it exclusively and zeroes it.
-        fn fresh_assert(self: *const SharedMemoryBus) void {
+        /// opens it exclusively and zeroes it, unless a process of the
+        /// same user opened the name (`tiger-<port>`, known) once it
+        /// existed and wrote into it between the memset and this check:
+        /// then `create` refuses to start rather than stop on an
+        /// assertion. (A write after the check is memory a process can
+        /// write, which the server never trusts.)
+        fn fresh(self: *const SharedMemoryBus) bool {
             const region = self.region.?;
             for (&region.slots, self.assignments) |*slot, assignment| {
                 assert(assignment == 0);
                 inline for (.{ "assignment", "owner", "cancel", "reply", "done", "turn" }) |word| {
-                    assert(@atomicLoad(u64, &@field(slot.header, word), .seq_cst) == 0);
+                    if (@atomicLoad(u64, &@field(slot.header, word), .seq_cst) != 0) return false;
                 }
             }
+            return true;
         }
 
         /// Look at the slot's assignment: when its process has stored

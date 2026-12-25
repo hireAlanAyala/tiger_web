@@ -4,7 +4,8 @@
 // The server starts worker processes beside the request sidecars
 // (`TIGERWEB_ROLE=worker`, bin/tigerweb-sidecar.ts). Each opens the worker region
 // (`<shm>-workers`), not the request region, sends READY with its role,
-// and polls the slots for a CALL that names it (worker_slot.ts). A run
+// and polls the slots for a CALL that is its own to run (rule H, through
+// the native code: worker_slot.ts). A run
 // is the worker's function, given `ctx = { id, data, signal }` and a
 // read-only `db`, inside a scope of its own (action.ts). When the
 // function settles, its RESULT says what the run did (protocol 16):
@@ -15,12 +16,12 @@
 //
 // One run per process is what lets the server stop exactly one run: it
 // kills the process (docs/internal/lifecycles.md). Before it does, it
-// withdraws the run's slot (the slot names no process), and gives the
-// run a grace period. That is the signal here: the run's `ctx.signal`
-// is aborted, its queries are refused, and when its function settles
-// the slot is given the empty answer of a stopped run, which tells the
-// server only that this process is free. There is no timer here and no
-// timeout on the wire: the server's clock alone decides.
+// stops the run (`cancel = g`), and gives it a grace period. That is the
+// signal here: the run's `ctx.signal` is aborted, its queries are
+// refused, and when its function settles the slot is finished with
+// nothing (`done = g`), which tells the server only that this process is
+// done with it. There is no timer here and no timeout on the wire: the
+// server's clock alone decides.
 //
 // A server that names this process in a second slot while a run is on
 // has broken the rule this rests on; the process ends, and the server
@@ -31,9 +32,8 @@
 // was refused) or that the server stopped may leave timers, listeners
 // and rejections behind, and the next run would meet them. So after
 // such a run the host runs nothing more and the process exits once the
-// server has its answer: a RESULT that failed once the slot no longer
-// holds it (the server withdraws a slot when it reads a RESULT), a
-// stopped run at once (the server decided its end when it stopped it).
+// server has its answer: the slot taken back (`assignment` no longer the
+// run's: the server reclaims a slot when it reads its `done`).
 // The server sees the control connection close, and whoever started the
 // process starts a fresh one (supervisor.zig, under `tiger-web dev` too), as it
 // does for a process the server killed.
@@ -43,12 +43,8 @@ import {
 } from "./protocol_generated.js";
 import { readRowSet, writeParams } from "./serde.js";
 import { statementRefusal } from "./answer.js";
-import { crcFrame, sequenceNext } from "./shm_layout.js";
-import { shmAddon, idle_after_ms } from "./shm_client.js";
-import {
-  workerCallOwned, workerSlotAnswered, workerSlotHolds, workerSlotOwner, workerSlotStopped,
-  type WorkerCall,
-} from "./worker_slot.js";
+import { idle_after_ms } from "./shm_client.js";
+import { workerSlotsOpen, type WorkerCall, type WorkerSlots } from "./worker_slot.js";
 import { runWorker, RunScope } from "./action.js";
 import { controlConnect, readyPayload } from "./sidecar.js";
 import type { SidecarRegistry } from "./dispatch.js";
@@ -92,32 +88,16 @@ export function workerResultEncode(buf: Uint8Array, start: number, result: Worke
   }
 }
 
-/** The worker region, as the server makes it: a header of 64 bytes,
- *  then per slot a header of 64 and two areas of `frameMax`. */
-export interface WorkerRegion {
-  buf: Buffer;
-  slotCount: number;
-  frameMax: number;
-}
-
 /** Why a run's signal is aborted and its reads refused: the server
- * withdrew its slot, at its timeout or after too many queries. */
+ * stopped it (`cancel = g`), at its timeout or after too many queries. */
 function runEnded(worker: string): string {
   return `the run of .${worker} has ended: its timeout passed, or it made too many queries`;
 }
 
-const region_header_size = 64;
-const slot_header_size = 64;
-/** Slot header offsets this file writes (worker_slot.ts reads the rest). */
-const server_seq_offset = 0;
-const request_len_offset = 8;
-const response_len_offset = 12;
-const response_crc_offset = 20;
 /** Frames: [tag:1][request_id:8 BE], then for a QUERY or QUERY_RESULT
  *  [query_id:2 BE]. */
 const result_tag = 0x11;
 const query_tag = 0x12;
-const query_result_tag = 0x13;
 const query_result_header = 1 + 8 + 2;
 /** A worker's CALL args: [id:16 LE][data JSON]. */
 const id_size = 16;
@@ -125,20 +105,27 @@ const id_size = 16;
  *  and data of `worker_result_max`. A slot's area holds it. */
 const result_frame_max = 1 + 8 + 1 + 2 + id_size + worker_result_max;
 
-/** The run that ended this process's use: one that did not end cleanly. */
-interface Ended {
-  slot: number;
-  requestId: bigint;
-}
-
 /** The run this process is on. */
 interface Run {
-  slot: number;
-  requestId: bigint;
+  call: WorkerCall;
   worker: string;
   controller: AbortController;
-  /** Queries sent, the next one's id. */
+  /** QUERYs handed over: the next one is the run's k-th, k = this + 1,
+   *  with the id k - 1. */
   queries: number;
+  /** The run's queries, one after another: the next is handed over only
+   *  once the one before has its answer (or failed), as rule H's turns
+   *  require. A worker that starts two at once (`Promise.all`) has both
+   *  answered, in the order it asked them. Never rejects. */
+  queue: Promise<void>;
+  /** The QUERY that stands, until its answer is taken or the run is
+   *  stopped: settles then, and never rejects. Its function's return
+   *  waits for it before the finish, since the slot's answer area is the
+   *  server's until the reply. */
+  standing: Promise<void> | null;
+  /** Its function has settled: no query of the run is handed over
+   *  after it (one queued and not yet sent is refused). */
+  returned: boolean;
 }
 
 const decoder = new TextDecoder();
@@ -146,10 +133,7 @@ const encoder = new TextEncoder();
 const hexTable: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 export class WorkerHost {
-  private readonly region: WorkerRegion;
-  private readonly slotPairSize: number;
-  private readonly seqsSeen: Uint32Array;
-  private readonly processId: bigint;
+  private readonly slots: WorkerSlots;
   private readonly workers: SidecarRegistry["workerFunctions"];
   private readonly operationValues: SidecarRegistry["OperationValues"];
   private readonly report: (line: string) => void;
@@ -157,29 +141,25 @@ export class WorkerHost {
    *  past a slot's area would land in the next slot. */
   private readonly queryBuf: Uint8Array;
   private readonly queryDv: DataView;
+  private readonly resultBuf: Uint8Array;
   private run: Run | null = null;
   /** Set when a run ends without ending cleanly: no run starts after it. */
-  private ended: Ended | null = null;
+  private ended: WorkerCall | null = null;
 
   constructor(
-    region: WorkerRegion, processId: bigint,
+    slots: WorkerSlots,
     registry: Pick<SidecarRegistry, "workerFunctions" | "OperationValues">,
     report: (line: string) => void,
   ) {
-    assert(processId !== 0n, "a process id is never 0");
-    assert(region.slotCount > 0, "a region has slots");
-    assert(region.frameMax >= result_frame_max, "a slot's area holds the largest RESULT");
-    assert(region.buf.length >= region_header_size +
-      region.slotCount * (slot_header_size + region.frameMax * 2), "the region holds its slots");
-    this.region = region;
-    this.slotPairSize = slot_header_size + region.frameMax * 2;
-    this.seqsSeen = new Uint32Array(region.slotCount);
-    this.processId = processId;
+    assert(slots.slotCount > 0, "a region has slots");
+    assert(slots.frameMax >= result_frame_max, "a slot's area holds the largest RESULT");
+    this.slots = slots;
     this.workers = registry.workerFunctions;
     this.operationValues = registry.OperationValues;
     this.report = report;
-    this.queryBuf = new Uint8Array(region.frameMax);
+    this.queryBuf = new Uint8Array(slots.frameMax);
     this.queryDv = new DataView(this.queryBuf.buffer);
+    this.resultBuf = new Uint8Array(result_frame_max);
   }
 
   /** True while a run is on: its function has not settled. */
@@ -189,64 +169,46 @@ export class WorkerHost {
 
   /**
    * True once a run that did not end cleanly has ended and the server
-   * has its answer: the process is to exit (the header says why). Its
-   * slot no longer names this process, or names it for another
-   * exchange (a CALL the server gave after it took the answer, which
-   * ends with this process as any run of a lost process does).
+   * has its answer: the process is to exit (the header says why). It
+   * finished with its slot (`done = g`), and the server has taken the
+   * slot back since: the run's assignment no longer stands there.
    */
   get spent(): boolean {
     const ended = this.ended;
     if (ended === null) return false;
     assert(this.run === null, "no run starts after one that did not end cleanly");
-    const header = this.slotHeader(ended.slot);
-    return !this.slotNamesThis(ended.slot) ||
-      !workerSlotHolds(this.region.buf, header, ended.requestId);
+    return !this.slots.held(ended);
   }
 
   /**
-   * Look at every slot once: start the run of a new CALL that names this
-   * process, and abort the run whose slot no longer names it. True when
+   * Look at every slot once: start the run of a new CALL that is this
+   * process's, and abort the run the server stopped. True when
    * something was there to see.
    */
   poll(): boolean {
     // A process whose run did not end cleanly runs nothing more; it
     // waits for the server to take its answer, then exits (`spent`).
     if (this.ended !== null) return false;
-    const { buf, slotCount, frameMax } = this.region;
     let seen = false;
-    for (let slot = 0; slot < slotCount; slot++) {
-      const header = this.slotHeader(slot);
-      const serverSeq = buf.readUInt32LE(header + server_seq_offset);
-      if (serverSeq === this.seqsSeen[slot]) continue;
-      this.seqsSeen[slot] = serverSeq;
+    const call = this.slots.take();
+    if (call !== null) {
       seen = true;
-      // Not this process's, or not a CALL (the answer to this run's query).
-      const call = workerCallOwned(buf, header, frameMax, this.processId);
-      if (call === null) continue;
       if (this.run !== null) {
-        throw new Error(`[worker] the server gave this process a second run (slot ${slot}, ` +
-          `request ${call.requestId}) while slot ${this.run.slot} runs one: a worker process ` +
-          "runs one run at a time");
+        throw new Error(`[worker] the server gave this process a second run (slot ` +
+          `${call.slot}, request ${call.requestId}) while slot ${this.run.call.slot} runs ` +
+          "one: a worker process runs one run at a time");
       }
-      this.start(slot, call);
+      this.start(call);
     }
     const run = this.run;
-    if (run !== null && !run.controller.signal.aborted && !this.slotNamesThis(run.slot)) {
+    if (run !== null && !run.controller.signal.aborted && this.slots.cancelled(run.call)) {
       run.controller.abort(new Error(runEnded(run.worker)));
       seen = true;
     }
     return seen;
   }
 
-  private slotHeader(slot: number): number {
-    return region_header_size + slot * this.slotPairSize;
-  }
-
-  private slotNamesThis(slot: number): boolean {
-    return workerSlotOwner(this.region.buf, this.slotHeader(slot)) === this.processId;
-  }
-
-  private start(slot: number, call: WorkerCall): void {
+  private start(call: WorkerCall): void {
     const worker = decoder.decode(call.name);
     // The server runs only a worker of its project, and this table is
     // exactly the project's workers (`registryCheck`, dispatch.ts). It
@@ -255,7 +217,8 @@ export class WorkerHost {
     assert(entry !== undefined, `the server ran the worker ${worker}, which is not one of ` +
       "this process's: its handlers are not the ones the server was built with");
     const run: Run = {
-      slot, requestId: call.requestId, worker, controller: new AbortController(), queries: 0,
+      call, worker, controller: new AbortController(), queries: 0, queue: Promise.resolve(),
+      standing: null, returned: false,
     };
     this.run = run;
     const scope = new RunScope(worker, new Set(entry.operations), this.operationValues);
@@ -263,9 +226,8 @@ export class WorkerHost {
       query: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "query"),
       queryAll: (sql: string, ...params: unknown[]) => this.query(run, sql, params, "queryAll"),
     };
-    // A copy: the run goes on after this turn, and the slot's bytes are
-    // the server's to write over.
-    const args = Buffer.from(call.args);
+    // The native take's copy, never shared memory.
+    const args = Buffer.from(call.args.buffer, call.args.byteOffset, call.args.byteLength);
     void this.execute(run, scope, entry.fn, args, db);
   }
 
@@ -286,51 +248,58 @@ export class WorkerHost {
       // RESULT may carry.
       result = { kind: "threw", text: encoder.encode(text).subarray(0, worker_result_max) };
     }
+    // A query the function did not wait for may stand: the slot's answer
+    // area is the server's until its reply (or the stop), and the RESULT
+    // goes there after it. Nothing more of the run is handed over.
+    run.returned = true;
+    if (run.standing !== null) await run.standing;
     this.finish(run, result);
   }
 
-  /** The run's function has settled: answer its slot, and be free. */
+  /** The run's function has settled: finish its slot (`done = g`), with
+   *  its RESULT, or with nothing if the server stopped it, and be free. */
   private finish(run: Run, result: WorkerResult): void {
     assert(this.run === run, "a process runs one run at a time");
     assert(this.ended === null, "no run starts after one that did not end cleanly");
-    const { buf } = this.region;
-    const header = this.slotHeader(run.slot);
-    const owner = workerSlotOwner(buf, header);
     this.run = null;
-    if (owner === this.processId) {
-      // Nothing but this run's frames is given to its slot while it runs
-      // (a second CALL is refused by `poll`).
-      assert(workerSlotHolds(buf, header, run.requestId), "the slot is on this run's exchange");
-      this.resultWrite(header, run.requestId, result);
+    if (!this.slots.cancelled(run.call)) {
+      this.slots.finish(run.call, this.resultEncode(run.call.requestId, result));
       // What it threw is reported already (`execute`).
-      if (result.kind === "threw") this.ended = { slot: run.slot, requestId: run.requestId };
+      if (result.kind === "threw") this.ended = run.call;
       return;
     }
-    this.ended = { slot: run.slot, requestId: run.requestId };
+    this.ended = run.call;
     this.report(`[worker] .${run.worker} ended after the server stopped its run: its result ` +
       "is not sent, and this process exits; the next run starts in a fresh one");
-    // A stopped run's slot is given to no other run until this answer
-    // frees it. A slot that names another process is not this one's.
-    if (owner === 0n) workerSlotStopped(buf, header);
+    this.slots.finishNothing(run.call);
   }
 
-  /** Write the RESULT: data, length, checksum, then the count, last. A
-   *  process killed in between leaves a checksum that does not match or
-   *  a count the server has not seen: never half an answer. */
-  private resultWrite(header: number, requestId: bigint, result: WorkerResult): void {
-    const { buf, frameMax } = this.region;
-    const responseAt = header + slot_header_size + frameMax;
-    const response = buf.subarray(responseAt, responseAt + frameMax);
-    response[0] = result_tag;
-    response.writeBigUInt64BE(requestId, 1);
-    const length = workerResultEncode(response, 9, result);
-    buf.writeUInt32LE(length, header + response_len_offset);
-    buf.writeUInt32LE(crcFrame(length, response), header + response_crc_offset);
-    workerSlotAnswered(buf, header);
+  /** The RESULT, [tag][request_id][payload], in a buffer of this
+   *  process's: the native finish copies it into the slot, then stores
+   *  its length and CRC, then `done`. */
+  private resultEncode(requestId: bigint, result: WorkerResult): Uint8Array {
+    const frame = this.resultBuf;
+    frame[0] = result_tag;
+    new DataView(frame.buffer, frame.byteOffset, frame.byteLength).setBigUint64(1, requestId, false);
+    const length = workerResultEncode(frame, 9, result);
+    return frame.subarray(0, length);
   }
 
-  /** A query of `run`'s, over the QUERY sub-protocol of its slot. */
+  /** A query of `run`'s, over the QUERY sub-protocol of its slot: in
+   *  the run's queue, behind every query it asked before (`Run.queue`).
+   *  A run has one QUERY standing at a time: its slot's answer area holds
+   *  one, and the server answers the k-th only after the (k-1)-th. */
   private query(
+    run: Run, sql: string, params: unknown[], mode: "query" | "queryAll",
+  ): Promise<any> {
+    const answer = run.queue.then(() => this.queryNow(run, sql, params, mode));
+    run.queue = answer.then(() => {}, () => {});
+    return answer;
+  }
+
+  /** The query at the head of the run's queue: no QUERY of the run
+   *  stands, and the last one's reply, if any, was taken. */
+  private queryNow(
     run: Run, sql: string, params: unknown[], mode: "query" | "queryAll",
   ): Promise<any> {
     // A run the server stopped sends nothing more: its slot is not a
@@ -338,7 +307,9 @@ export class WorkerHost {
     if (run.controller.signal.aborted) {
       return Promise.reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
     }
-    if (this.run !== run) {
+    // Its function returned: the slot is finished, or about to be, and
+    // no longer this process's to write.
+    if (this.run !== run || run.returned) {
       return Promise.reject(new Error(`db.${mode}: the worker .${run.worker} has already ended`));
     }
     // The server ends a run that asks for one more; refuse it here
@@ -347,10 +318,13 @@ export class WorkerHost {
       return Promise.reject(new Error(
         `db.${mode}: a worker may make ${worker_queries_max} queries, and this one has`));
     }
-    const queryId = run.queries;
-    run.queries += 1;
     try {
-      const length = this.queryEncode(run.requestId, queryId, String(sql), params, mode);
+      // The number is taken only once the QUERY is built: one refused
+      // here is not handed over, and the next is still the k the server
+      // expects.
+      const queryId = run.queries;
+      const length = this.queryEncode(run.call.requestId, queryId, String(sql), params, mode);
+      run.queries += 1;
       return this.querySend(run, queryId, length, mode, String(sql));
     } catch (e) {
       return Promise.reject(e);
@@ -387,69 +361,83 @@ export class WorkerHost {
     return pos;
   }
 
-  /** Put the QUERY built in `queryBuf` in the run's slot, and wait for
-   *  its QUERY_RESULT. Resolves with the row or null (query), or every
-   *  row (queryAll). Rejects when the server could not run it, and when
-   *  the run is stopped while it waits: the server answers no query of
-   *  a run it stopped. */
+  /** Hand the turn to the server with the QUERY built in `queryBuf`, the
+   *  run's k-th (`k = queryId + 1`), and wait for its QUERY_RESULT.
+   *  Resolves with the row or null (query), or every row (queryAll).
+   *  Rejects when the server could not run it, and when the run is
+   *  stopped before or while it waits: the server answers no query of a
+   *  run it stopped. */
   private querySend(
     run: Run, queryId: number, length: number, mode: "query" | "queryAll", sql: string,
   ): Promise<any> {
-    const { buf, frameMax } = this.region;
-    const header = this.slotHeader(run.slot);
-    if (!this.slotNamesThis(run.slot) || !workerSlotHolds(buf, header, run.requestId)) {
+    const k = queryId + 1;
+    if (!this.slots.query(run.call, k, this.queryBuf.subarray(0, length))) {
       return Promise.reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
     }
-    const responseAt = header + slot_header_size + frameMax;
-    buf.set(this.queryBuf.subarray(0, length), responseAt);
-    buf.writeUInt32LE(length, header + response_len_offset);
-    buf.writeUInt32LE(crcFrame(length, buf.subarray(responseAt, responseAt + length)),
-      header + response_crc_offset);
-    // The server answers by moving server_seq to its next number, and
-    // may have done so by the time the line after this one runs: read
-    // what it is first. Its next number wraps and skips 0, so the wait
-    // is for that number, never for a greater one.
-    const answeredSeq = sequenceNext(workerSlotAnswered(buf, header));
+    assert(run.standing === null, "a run has one QUERY standing at a time");
+    // It stands until its answer is taken or the stop is seen: then the
+    // turn is the process's again, at once, before the query's promise
+    // settles (the next in the run's queue starts on that).
+    let stood: () => void = () => {};
+    const standing = new Promise<void>((resolve) => { stood = resolve; });
+    run.standing = standing;
+    const end = () => {
+      assert(run.standing === standing, "the QUERY that stood is this one");
+      run.standing = null;
+      stood();
+    };
     return new Promise<any>((resolve, reject) => {
       const look = () => {
-        if (run.controller.signal.aborted) {
-          reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
+        // Not reached while the run's function waits for this query's
+        // turn to end (`execute`); a second guard: once the run is
+        // finished, nothing of its slot is looked at again.
+        if (this.run !== run) {
+          end();
+          reject(new Error(`db.${mode}: the worker .${run.worker} has already ended`));
           return;
         }
-        if (buf.readUInt32LE(header + server_seq_offset) !== answeredSeq) {
-          setImmediate(look);
-          return;
-        }
-        try {
-          resolve(this.queryResultRead(run, header, queryId, mode, sql));
-        } catch (e) {
-          reject(e);
+        const reply = this.slots.reply(run.call, k, queryId);
+        switch (reply.kind) {
+          case "waiting":
+            setImmediate(look);
+            return;
+          case "stopped":
+            // Seen here before the poll saw it: the run's signal says so
+            // now, and the queries behind this one are refused.
+            if (!run.controller.signal.aborted) {
+              run.controller.abort(new Error(runEnded(run.worker)));
+            }
+            end();
+            reject(new Error(`db.${mode}: ${runEnded(run.worker)}`));
+            return;
+          case "broken":
+            end();
+            reject(new Error(`db.${mode}: the server's answer is not this query's`));
+            return;
+          case "answer":
+            end();
+            try {
+              resolve(this.queryResultRead(reply.frame, mode, sql));
+            } catch (e) {
+              reject(e);
+            }
         }
       };
       setImmediate(look);
     });
   }
 
-  /** The QUERY_RESULT in the run's slot:
+  /** A QUERY_RESULT, the native code's copy, checked there (length, CRC,
+   *  tag, request id, query id):
    *  [tag:0x13][request_id:8 BE][query_id:2 BE][row_set...]. */
-  private queryResultRead(
-    run: Run, header: number, queryId: number, mode: "query" | "queryAll", sql: string,
-  ): any {
-    const { buf, frameMax } = this.region;
-    const requestAt = header + slot_header_size;
-    const length = buf.readUInt32LE(header + request_len_offset);
-    if (length < query_result_header || length > frameMax || buf[requestAt] !== query_result_tag ||
-      buf.readBigUInt64BE(requestAt + 1) !== run.requestId ||
-      buf.readUInt16BE(requestAt + 9) !== queryId) {
-      throw new Error(`db.${mode}: the server's answer is not this query's`);
-    }
+  private queryResultRead(frame: Uint8Array, mode: "query" | "queryAll", sql: string): any {
     // No row set at all: the server could not run the query (SQL it
     // refuses, a write, a second row for `query`). An answer with no
     // rows still has its columns.
-    if (length === query_result_header) {
+    if (frame.length === query_result_header) {
       throw new Error(`db.${mode} failed (the server's log says why): ${sql}`);
     }
-    const rowSet = buf.subarray(requestAt + query_result_header, requestAt + length);
+    const rowSet = frame.subarray(query_result_header);
     let rows: any[];
     try {
       const dv = new DataView(rowSet.buffer, rowSet.byteOffset, rowSet.byteLength);
@@ -478,21 +466,6 @@ function workerContext(
   return { id, data, signal };
 }
 
-/** Open the worker region the server made for `shmName`. */
-function workerRegionOpen(shmName: string): WorkerRegion {
-  const path = "/" + shmName + "-workers";
-  const headerBuf: Buffer = shmAddon().mmapShm(path, region_header_size);
-  const slotCount = headerBuf.readUInt16LE(0); // RegionHeader.slot_count
-  const frameMax = headerBuf.readUInt32LE(4); // RegionHeader.frame_max
-  // External data: the server's, read once, held to what it can be.
-  if (slotCount === 0 || slotCount > 32) throw new Error(`invalid worker slot_count: ${slotCount}`);
-  if (frameMax < result_frame_max || frameMax > 32 * 1024 * 1024) {
-    throw new Error(`invalid worker frame_max: ${frameMax}`);
-  }
-  const size = region_header_size + slotCount * (slot_header_size + frameMax * 2);
-  return { buf: shmAddon().mmapShm(path, size), slotCount, frameMax };
-}
-
 /** Start a worker process: open the worker region, send READY with the
  *  role `worker` and the id the server started it with (`processId`,
  *  from `TIGERWEB_PROCESS`: a server pairs a worker process only if it
@@ -504,9 +477,9 @@ export function createWorkerHost(
   if (Object.keys(registry.workerFunctions).length === 0) {
     throw new Error("this project has no [worker]: the server starts no worker process for it");
   }
-  const region = workerRegionOpen(shmName);
-  console.log(`[worker] ${shmName}-workers: ${region.slotCount} slots of ${region.frameMax} bytes`);
-  const host = new WorkerHost(region, processId, registry, (line) => console.error(line));
+  const slots = workerSlotsOpen(shmName + "-workers", processId);
+  console.log(`[worker] ${shmName}-workers: ${slots.slotCount} slots of ${slots.frameMax} bytes`);
+  const host = new WorkerHost(slots, registry, (line) => console.error(line));
   if (socketPath) {
     controlConnect(socketPath, readyPayload(registry, processId, handlersFingerprint,
       ProcessRole.worker));

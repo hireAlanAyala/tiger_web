@@ -6,6 +6,39 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#92](https://github.com/hireAlanAyala/tiger_web/pull/92)
+
+  Each worker slot in shared memory is held by the server or by one worker process, never both,
+  as each request slot is (rule H, the hand-off). Before, a run's slot was told apart by
+  sequence numbers: a stopped run's process said it was free with three stores, and if a query
+  of the run was waiting the server could take the first of them as all three and give the
+  slot to the next run while two were still to come.
+
+  - A run is published under a fresh number and is the process's until it writes that number
+    to `done`, its last store, with its result or with nothing, or until it is reaped. A stop
+    stores `cancel` alone and takes nothing away; a run's queries take turns in its slot under
+    numbers of the run's own (`turn`, `reply`).
+  - A run that finished with no result of its own, or that handed a query over with none in
+    the slot, fails at once, instead of at its deadline. A run stopped before its process took
+    it is finished with nothing as it is taken, so the stop settles at once instead of waiting
+    out the grace and a kill; as after any stop, that process is replaced before it runs
+    another.
+  - A run has one query in its slot at a time. The TypeScript worker host queues a run's
+    queries, so queries started together (`Promise.all`) are answered one after another in the
+    order they were asked, where before the second was written over the first and the run hung
+    or failed. A run's function that returns while a query it did not wait for is still
+    out finishes once that query is answered; queries it asked after that one are refused. The
+    native addon refuses a query out of turn, a finish while a query is out, and any call on a
+    run after it finished.
+  - A run that finished just before its process's connection closed keeps its result; before,
+    a close read first ended it as having no answer and ran its failure operation.
+  - The TypeScript worker host reaches its slots only through the native addon, as the request
+    loop does: one reader, in C, with the worker region's request areas mapped read-only.
+  - Breaking: sidecar protocol 25. The worker region's slots are the request region's, six
+    8-byte words and the frames' lengths and checksums in a block of 64 KiB. A worker process of
+    protocol 24 is refused at READY; rebuild against this server. Failure records of protocol
+    24 are no longer replayed.
+
 - [#95](https://github.com/hireAlanAyala/tiger_web/pull/95)
 
   The build refuses a handler's SQL that does not fit the project's tables. Before, a misspelt

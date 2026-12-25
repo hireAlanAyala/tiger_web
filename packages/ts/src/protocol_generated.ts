@@ -64,7 +64,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 24;
+export const protocol_version = 25;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const submitted_dispatches_max = 1;
@@ -92,20 +92,8 @@ export const RegionHeader = {
   frame_max: { offset: 4, size: 4 },
 } as const;
 
-// === SHM Slot Header, the worker region (64 bytes) ===
-export const SlotHeader = {
-  size: 64,
-  server_seq: { offset: 0, size: 4 },
-  sidecar_seq: { offset: 4, size: 4 },
-  request_len: { offset: 8, size: 4 },
-  response_len: { offset: 12, size: 4 },
-  request_crc: { offset: 16, size: 4 },
-  response_crc: { offset: 20, size: 4 },
-  owner: { offset: 32, size: 8 },
-} as const;
-
-// === SHM Request Region (rule H: 65536-byte blocks) ===
-export const RequestRegion = {
+// === SHM Regions, requests and workers (rule H: 65536-byte blocks) ===
+export const HandoffRegion = {
   blockSize: 65536,
   regionHeaderSize: 65536,
   slotHeaderSize: 65536,

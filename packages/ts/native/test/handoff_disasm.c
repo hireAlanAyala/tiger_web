@@ -18,7 +18,23 @@ __attribute__((noinline)) int c_take(const handoff_slot *slot, handoff_holder *h
   return (int)handoff_take(slot, holder, process, copy, len, taken);
 }
 
-__attribute__((noinline)) void c_finish(const handoff_slot *slot, uint64_t a, uint64_t process,
-                                        uint32_t len) {
-  handoff_finish(slot, a, process, len);
+__attribute__((noinline)) int c_finish(const handoff_slot *slot, handoff_holder *holder,
+                                       uint64_t a, uint64_t process, const uint8_t *answer,
+                                       uint32_t len) {
+  return handoff_finish(slot, holder, a, process, answer, len);
+}
+
+// The worker region's turns: a query (`assignment`, `owner`, `cancel`,
+// then the store of `turn`) and a look for its reply (`cancel`, `reply`).
+// Their refusals (`holder`) load nothing.
+__attribute__((noinline)) int c_query(const handoff_slot *slot, handoff_holder *holder,
+                                      uint64_t a, uint64_t process, uint64_t k,
+                                      const uint8_t *query, uint32_t len) {
+  return (int)handoff_query(slot, holder, a, process, k, query, len);
+}
+
+__attribute__((noinline)) int c_reply(const handoff_slot *slot, handoff_holder *holder,
+                                      uint64_t a, uint64_t k, uint64_t request_id,
+                                      uint16_t query_id, uint8_t *copy, uint32_t *len) {
+  return (int)handoff_reply_take(slot, holder, a, k, request_id, query_id, copy, len);
 }

@@ -24,6 +24,7 @@ pub const Supervision = @import("framework/supervision.zig").SupervisionType(Ser
 pub const FailureOutcome = @import("framework/failure_page.zig").Outcome;
 const build_wire_frame = @import("sim_io.zig").build_wire_frame;
 const shm_process = @import("framework/shm_process.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const marks = @import("framework/marks.zig");
 const http = @import("framework/http.zig");
 const kissly = @import("framework/kissly.zig");
@@ -746,7 +747,7 @@ pub const SimSidecar = struct {
         self.os_serial = os_serial;
     }
 
-    /// Process one tick. Scans SHM slots for new CALLs (server_seq
+    /// Process one tick. Scans SHM slots for new CALLs (assignment
     /// changed), parses them, builds RESULTs, writes back to SHM.
     /// Same model as the real TS sidecar: poll SHM, not Unix socket.
     pub fn tick(self: *SimSidecar) void {
@@ -1739,6 +1740,14 @@ pub const TestHarness = struct {
     /// the simulated OS (`kills_take`).
     killed: [killed_max]u64,
     killed_count: u8,
+    /// What the test, playing the worker processes, keeps of each worker
+    /// slot (rule H): a holder (`shm_process.Holder`: one per slot does
+    /// for every process, as no assignment is used twice in a region),
+    /// and the assignment the run there was taken under and not yet
+    /// finished, 0 for none. Each server's region is fresh, and so are
+    /// these (`server_start`).
+    worker_holders: [worker_slots]shm_process.Holder,
+    worker_taken: [worker_slots]u64,
     /// The failure record, in memory, for the tests that ask for it
     /// (`failures_record`): no file is made.
     failures: ?failure_record.Writer,
@@ -1750,6 +1759,7 @@ pub const TestHarness = struct {
     /// cleanly (`kills_take`): a test of several has several.
     const killed_max = 32;
     const worker_calls_max = 64;
+    const worker_slots = @import("framework/constants.zig").in_flight_workers_max;
 
     const WorkerCall = struct {
         server_generation: u32,
@@ -1889,6 +1899,8 @@ pub const TestHarness = struct {
         for (&h.workers, 0..) |*worker, index| {
             worker.* = SimWorkerProcess.init(&h.io, &h.os, index, sidecar_listen_fd);
         }
+        h.worker_holders = @splat(.{});
+        h.worker_taken = @splat(0);
         // The kernel's answer for a connection's peer: the group, now,
         // of the pid that connected it.
         h.io.peer_groups = .{
@@ -2313,6 +2325,25 @@ pub const TestHarness = struct {
     /// next `connect_workers`. One the server had killed has ended
     /// already (`kills_take`): no worker has its id, and the server is
     /// only waited for.
+    /// The worker process `process` closes its connection and ends, and
+    /// the server reads the close before its next tick: the IO alone is
+    /// run (as it runs after a tick), so nothing the process stored is
+    /// polled first.
+    pub fn worker_process_close_read(h: *TestHarness, process: u64) void {
+        assert(process != 0);
+        const worker: *SimWorkerProcess = for (&h.workers) |*worker| {
+            if (worker.process == process) break worker;
+        } else unreachable;
+        assert(worker.connected());
+        worker.disconnect();
+        if (h.os.running(worker.os_serial)) |os_process| h.os.exit(os_process.pid);
+        for (0..max_wait_ticks) |_| {
+            if (h.worker_channel_index(process) == null) break;
+            h.io.run_for_ns(10 * std.time.ns_per_ms);
+            h.kills_take();
+        } else @panic("worker_process_close_read: the server did not read the close");
+    }
+
     pub fn worker_process_close(h: *TestHarness, process: u64) void {
         assert(process != 0);
         const live: ?*SimWorkerProcess = for (&h.workers) |*worker| {
@@ -2538,9 +2569,26 @@ pub const TestHarness = struct {
         if (h.tick_observer) |observe| observe(h);
         h.sidecar.tick();
         h.sidecar_b.tick();
+        h.workers_take();
         h.io.run_for_ns(10 * std.time.ns_per_ms);
         h.kills_take();
         if (h.tick_observer) |observe| observe(h);
+    }
+
+    /// The worker processes take the runs out to them, as a worker host
+    /// does at its next poll (`worker_take`): a run the test then stops
+    /// was taken, and its process holds the slot until the test finishes
+    /// it. A run out to a process that is gone is taken all the same:
+    /// a take stores nothing.
+    pub fn workers_take(h: *TestHarness) void {
+        const dispatch = &h.server.worker_dispatch;
+        for (&dispatch.entries, 0..) |*entry, index| {
+            if (entry.state != .in_flight) continue;
+            if (h.worker_taken[index] == entry.assignment) continue;
+            const header = &dispatch.region.?.slots[index].header;
+            if (@atomicLoad(u64, &header.assignment, .seq_cst) != entry.assignment) continue;
+            _ = h.worker_take(@intCast(index));
+        }
     }
 
     /// Keep, of the worker CALLs recorded (`worker_calls_take`), only
@@ -2819,29 +2867,95 @@ pub const TestHarness = struct {
         return h.worker_stopping_index() != null;
     }
 
-    /// A worker CALL that is out and that `worker_answer` has not
-    /// answered yet: an answered one stays in flight until the server
-    /// next looks.
+    /// A worker CALL that is out, whose process the test has not
+    /// finished (`done = g`), and whose turn is the process's: no QUERY
+    /// of it stands unanswered. A finished one stays in flight until the
+    /// server next looks.
     pub fn worker_unanswered_index(h: *TestHarness) ?u8 {
         const dispatch = &h.server.worker_dispatch;
         for (&dispatch.entries, 0..) |*entry, index| {
             if (entry.state != .in_flight) continue;
-            if (shm_process.worker_turn(&dispatch.region.?.slots[index])) return @intCast(index);
+            const header = &dispatch.region.?.slots[index].header;
+            const g = entry.assignment;
+            if (@atomicLoad(u64, &header.done, .seq_cst) == g) continue;
+            const turn = @atomicLoad(u64, &header.turn, .seq_cst);
+            const reply = @atomicLoad(u64, &header.reply, .seq_cst);
+            // A QUERY of this run stands, the server's turn.
+            if (turn > g and turn < g + shm_layout.assignment_step and reply != turn) continue;
+            return @intCast(index);
         }
         return null;
     }
 
-    /// Play the worker process the unanswered run was given to: write
-    /// its RESULT into its worker slot.
+    /// The test plays the process that the worker slot `index` names:
+    /// it takes the slot's assignment (`shm_process.call_take`), once,
+    /// and holds it until it finishes. The assignment, or null when the
+    /// take finished it with nothing (it was stopped before it ran).
+    pub fn worker_take(h: *TestHarness, index: u8) ?u64 {
+        const dispatch = &h.server.worker_dispatch;
+        const taken = h.worker_taken[index];
+        if (taken != 0 and taken == dispatch.entries[index].assignment) return taken;
+        h.worker_taken[index] = 0;
+        const slot = &dispatch.region.?.slots[index];
+        const owner = @atomicLoad(u64, &slot.header.owner, .seq_cst);
+        // The slot names the process the server's entry gave the run to,
+        // and that is a ready worker process: taken as that process, the
+        // test plays it, so a server that published to another (or to a
+        // request process, or to none ready) fails here, not by luck.
+        const entry_owner = dispatch.entries[index].owner;
+        assert(dispatch.entries[index].state != .free);
+        assert(owner == entry_owner);
+        assert(h.worker_process_ready(owner));
+        const static = struct {
+            var buf: [protocol.frame_max]u8 = undefined;
+        };
+        switch (shm_process.call_take(slot, &h.worker_holders[index], owner, &static.buf)) {
+            .call => |call| {
+                // The worker is given what the handler dispatched: id
+                // and body.
+                assert(App.Operation.from_string(call.name).?.is_worker());
+                const entry = &dispatch.entries[index];
+                if (entry.state != .free and entry.assignment == call.assignment) {
+                    assert(entry.request_id == call.request_id);
+                    if (h.server.pending_index.find(entry.dispatch_id())) |pending| {
+                        assert(std.mem.eql(u8, call.args, pending.args_slice()));
+                    }
+                }
+                h.worker_taken[index] = call.assignment;
+                return call.assignment;
+            },
+            .finished => |why| {
+                assert(why == .cancelled);
+                return null;
+            },
+            .none, .other => unreachable,
+        }
+    }
+
+    /// `process` is the process of a ready worker connection: one the
+    /// server paired with the role `worker`.
+    fn worker_process_ready(h: *const TestHarness, process: u64) bool {
+        assert(process != 0);
+        for (&h.server.sidecar_channels) |*channel| {
+            if (channel.process != process) continue;
+            return channel.ready and channel.role == .worker;
+        }
+        return false;
+    }
+
+    /// Play the worker process the unanswered run was given to: its
+    /// RESULT, and the run finished.
     pub fn worker_answer(h: *TestHarness, answer: WorkerAnswer) void {
         const index = h.worker_unanswered_index().?;
         const request_id = h.server.worker_dispatch.entries[index].request_id;
         h.worker_answer_call(index, request_id, answer);
     }
 
-    /// The RESULT of the CALL `request_id`, which the worker slot
-    /// `index` holds: the server may have ended the run since, and then
-    /// reads none of it (I8).
+    /// The RESULT of the CALL `request_id`, which the test's process took
+    /// (or takes now) in the worker slot `index`, and `done = g`: the
+    /// server may have stopped the run since, and then reads none of it
+    /// (I8). A run stopped before its process took it is finished with
+    /// nothing at the take, and no RESULT is written.
     pub fn worker_answer_call(
         h: *TestHarness,
         index: u8,
@@ -2850,21 +2964,8 @@ pub const TestHarness = struct {
     ) void {
         const dispatch = &h.server.worker_dispatch;
         const shm_slot = &dispatch.region.?.slots[index];
-
-        // The request area holds the CALL, unless a QUERY was answered
-        // since.
-        if (shm_process.call_parse(shm_slot.request[0..shm_slot.header.request_len])) |call| {
-            assert(call.request_id == request_id);
-            assert(App.Operation.from_string(call.name).?.is_worker());
-            // The worker is given what the handler dispatched: id and body.
-            const entry = &dispatch.entries[index];
-            // (A stopped run's dispatch may be resolved already.)
-            if (entry.state != .free and entry.request_id == request_id) {
-                if (h.server.pending_index.find(entry.dispatch_id())) |pending| {
-                    assert(std.mem.eql(u8, call.args, pending.args_slice()));
-                }
-            }
-        }
+        const assignment = h.worker_take(index) orelse return;
+        const owner = @atomicLoad(u64, &shm_slot.header.owner, .seq_cst);
 
         var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
         const payload: []const u8 = switch (answer) {
@@ -2884,15 +2985,21 @@ pub const TestHarness = struct {
         };
         // RESULT: [tag][request_id: u64 BE][payload: flag and after].
         const result = @intFromEnum(protocol.CallTag.result);
-        _ = shm_process.worker_frame_write(shm_slot, result, request_id, payload);
+        shm_process.worker_finish(shm_slot, assignment, owner, result, request_id, payload);
+        h.worker_taken[index] = 0;
     }
 
-    /// Play a worker process whose run was stopped (its slot no longer
-    /// names it): its function has settled, and it says it is free with
-    /// the empty answer (`workerSlotAnswered`, `worker_slot.ts`): no bytes,
-    /// the checksum of none, at the server's sequence number.
+    /// Play a worker process whose run was stopped (`cancel = g`): its
+    /// function has returned, and it finishes with nothing
+    /// (`shm_process.call_finish_nothing`), or at its take if it had not
+    /// taken the CALL.
     pub fn worker_stopped_answer(h: *TestHarness, index: u8) void {
-        _ = shm_process.worker_stopped(&h.server.worker_dispatch.region.?.slots[index]);
+        const shm_slot = &h.server.worker_dispatch.region.?.slots[index];
+        const assignment = h.worker_take(index) orelse return;
+        assert(shm_process.call_cancelled(shm_slot, assignment));
+        const owner = @atomicLoad(u64, &shm_slot.header.owner, .seq_cst);
+        shm_process.call_finish_nothing(shm_slot, assignment, owner);
+        h.worker_taken[index] = 0;
     }
 
     /// The dispatch is resolved and nothing of it is left behind: no
@@ -2997,8 +3104,9 @@ pub const TestHarness = struct {
         try std.posix.dup2(full, h.wal.?.fd);
     }
 
-    /// The sidecar process the worker slot `index` names, 0 for none:
-    /// what a sidecar process reads to know whether a CALL is its own.
+    /// The sidecar process the worker slot `index` names (`owner`): what
+    /// a sidecar process reads, with `assignment`, to know whether a CALL
+    /// is its own. It stays after the run until the next publish.
     pub fn worker_slot_owner(h: *TestHarness, index: u8) u64 {
         return h.server.worker_dispatch.region.?.slots[index].header.owner;
     }
@@ -3014,12 +3122,23 @@ pub const TestHarness = struct {
         return true;
     }
 
-    /// No worker slot names any process: nothing for one to run.
-    pub fn worker_slots_unowned(h: *TestHarness) bool {
-        for (0..h.server.worker_dispatch.entries.len) |index| {
-            if (h.worker_slot_owner(@intCast(index)) != 0) return false;
+    /// No worker slot is assigned (rule H: `assignment` 0): nothing for a
+    /// process to take.
+    pub fn worker_slots_free(h: *TestHarness) bool {
+        for (&h.server.worker_dispatch.region.?.slots) |*slot| {
+            if (@atomicLoad(u64, &slot.header.assignment, .seq_cst) != 0) return false;
         }
         return true;
+    }
+
+    /// The run in worker slot `index` is stopped: `cancel = g`, its
+    /// slot still assigned to its process (rule H).
+    pub fn worker_slot_cancelled(h: *TestHarness, index: u8) bool {
+        const entry = &h.server.worker_dispatch.entries[index];
+        const header = &h.server.worker_dispatch.region.?.slots[index].header;
+        return entry.assignment != 0 and
+            @atomicLoad(u64, &header.cancel, .seq_cst) == entry.assignment and
+            @atomicLoad(u64, &header.assignment, .seq_cst) == entry.assignment;
     }
 
     /// The server gave up on the primary sidecar for an answer that
@@ -3236,42 +3355,76 @@ pub fn one_slot_handle_pending(h: *TestHarness) bool {
 }
 
 /// Play the running worker asking the database `sql`, with no
-/// parameters: write its QUERY, run the server until it answers, and
-/// return whether the answer holds a row set (a query that ran).
+/// parameters: hand the turn over with its QUERY, run the server until
+/// it answers (`reply`), and return whether the answer holds a row set
+/// (a query that ran).
 pub fn worker_query(h: *TestHarness, query_id: u16, sql: []const u8) bool {
     const index = h.worker_unanswered_index().?;
     const shm_slot = &h.server.worker_dispatch.region.?.slots[index];
-    const answered = worker_query_frame(h, index, query_id, sql);
+    const exchange = worker_query_frame(h, index, query_id, sql);
+    const assignment = h.worker_taken[index];
+    const request_id = h.server.worker_dispatch.entries[index].request_id;
 
     // QUERY_RESULT: [tag][request_id][query_id][row set, if it ran].
+    const static = struct {
+        var buf: [protocol.frame_max]u8 = undefined;
+    };
     const answer = for (0..TestHarness.max_wait_ticks) |_| {
         h.tick_all();
-        if (shm_process.worker_query_answer(shm_slot, answered)) |answer| break answer;
+        switch (shm_process.worker_reply(
+            shm_slot,
+            assignment,
+            exchange,
+            request_id,
+            query_id,
+            &static.buf,
+        )) {
+            .waiting => {},
+            .answer => |answer| break answer,
+            // The server answered and stopped the run in one poll (its
+            // query past the most): the process looks at cancel first,
+            // and its query is refused.
+            .stopped => return false,
+            .broken => @panic("worker_query: the server's answer is not this query's"),
+        }
     } else @panic("worker_query: the server did not answer");
     assert(answer[0] == @intFromEnum(protocol.CallTag.query_result));
     assert(std.mem.readInt(u16, answer[9..11], .big) == query_id);
     return answer.len > 1 + 8 + 2;
 }
 
-/// Play the process of the run in worker slot `index` writing a QUERY
-/// of `sql`, with no parameters, at the server's sequence number, and
-/// nothing more: whether and when the server answers is the test's to
-/// look at. A stopped run's process may write one it began before it
-/// saw the stop.
+/// Play the process of the run in worker slot `index` handing the turn
+/// over with a QUERY of `sql`, with no parameters, and nothing more:
+/// whether and when the server answers is the test's to look at. A
+/// stopped run's process may hand one over that it began before the
+/// stop: the steps of `shm_process.worker_query` but its look at
+/// `cancel`.
 pub fn worker_query_write(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) void {
     _ = worker_query_frame(h, index, query_id, sql);
 }
 
-/// `worker_query_write`, returning the number its answer is under
-/// (`shm_process.worker_answer`).
-fn worker_query_frame(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) u32 {
+/// The k of the QUERY handed over: the next exchange of the run, by the
+/// turns the slot has seen (`turn`, which only the process stores).
+fn worker_query_frame(h: *TestHarness, index: u8, query_id: u16, sql: []const u8) u64 {
     const dispatch = &h.server.worker_dispatch;
     assert(dispatch.entries[index].state != .free);
     const shm_slot = &dispatch.region.?.slots[index];
+    const assignment = h.worker_take(index).?;
+    const turn = @atomicLoad(u64, &shm_slot.header.turn, .seq_cst);
+    const k: u64 = if (turn > assignment and turn < assignment + shm_layout.assignment_step)
+        turn - assignment + 1
+    else
+        1;
 
     // QUERY: [tag][request_id: u64 BE][query_id: u16 BE][sql_len: u16 BE]
     //   [sql][mode][param_count]
-    const frame = &shm_slot.response;
+    // Room for SQL past the limit too: a test sends some, for the
+    // server to refuse.
+    const static = struct {
+        var frame: [15 + 2 * protocol.sql_max]u8 = undefined;
+    };
+    assert(sql.len <= 2 * protocol.sql_max);
+    const frame = &static.frame;
     frame[0] = @intFromEnum(protocol.CallTag.query);
     std.mem.writeInt(u64, frame[1..9], dispatch.entries[index].request_id, .big);
     std.mem.writeInt(u16, frame[9..11], query_id, .big);
@@ -3279,7 +3432,14 @@ fn worker_query_frame(h: *TestHarness, index: u8, query_id: u16, sql: []const u8
     stdx.copy_disjoint(.exact, u8, frame[13..][0..sql.len], sql);
     frame[13 + sql.len] = 0x01; // mode = query_all
     frame[14 + sql.len] = 0; // param_count
-    return shm_process.worker_answer(shm_slot, @intCast(15 + sql.len));
+    const len = 15 + sql.len;
+    // The steps of `worker_query` after its look at `cancel`: a process
+    // that looked before the stop hands the turn over all the same.
+    stdx.copy_disjoint(.exact, u8, shm_slot.response[0..len], frame[0..len]);
+    shm_slot.header.response_len = @intCast(len);
+    shm_slot.header.response_crc = shm_layout.crc_frame(@intCast(len), &shm_slot.response);
+    @atomicStore(u64, &shm_slot.header.turn, shm_layout.exchange(assignment, k), .seq_cst);
+    return k;
 }
 
 /// Tick the server alone: the sidecar answers nothing meanwhile.

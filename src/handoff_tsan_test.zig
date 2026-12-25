@@ -1,5 +1,6 @@
-//! Rule H, the hand-off of the request region, on threads under
-//! ThreadSanitizer: the server's real side (`shm_bus.zig`'s
+//! Rule H, the hand-off, on threads under ThreadSanitizer, in both
+//! regions. The request region (first): the server's real side
+//! (`shm_bus.zig`'s
 //! `SharedMemoryBus`) on the test's thread, and two processes, each a
 //! thread that takes and answers with the real process side
 //! (`shm_process.zig`'s `call_take` and `call_answer`). The Zig twin of
@@ -249,4 +250,253 @@ test "rule H on threads: the real server and process sides, no race, no CALL twi
     try std.testing.expect(harness.given_up > 0);
     try std.testing.expect(harness.answered_count > 0);
     try std.testing.expect(ran >= harness.answered_count);
+}
+
+// =====================================================================
+// The worker region: the real `WorkerDispatch` on the test's thread, two
+// worker processes on others (`call_take`, `worker_query`,
+// `worker_reply`, `worker_finish`, `call_finish_nothing`). Each run asks
+// a few queries, each answered on the server's turn, and finishes with a
+// RESULT; the server stops runs at random (`cancel = g`, one store), and
+// a stopped run's process finishes with nothing. ThreadSanitizer checks
+// every access to the QUERY in the answer area, the QUERY_RESULT in the
+// request area and the RESULT against the words that order it (`turn`,
+// `reply`, `done`); the test checks that no run runs twice, every QUERY
+// the server reads is the run's next, every QUERY_RESULT a process
+// reads is its query's, every RESULT read is whole and the run's, and
+// every run ends once, answered or stopped. Mutations it catches: in
+// the server's query, `reply` stored before the QUERY_RESULT's length and
+// CRC (races on them); in the process's query, `turn` stored before the
+// QUERY's length (races, and QUERYs the server cannot read).
+// =====================================================================
+
+const WorkerDispatch = @import("framework/worker_dispatch.zig").WorkerDispatchType(4);
+const DispatchId = @import("framework/pending_dispatch.zig").DispatchId;
+const worker_processes = [_]u64{ 0x31, 0x32 };
+const worker_runs = 4_000;
+/// One in this many polls of a run that is out stops it.
+const worker_stop_one_in = 64;
+
+/// The QUERY of run `request_id`'s query `query_id`: its SQL names both,
+/// and the server's storage answers with a row count that names them
+/// too, so that either side can tell the right one from any other.
+fn worker_sql(buf: []u8, request_id: u64, query_id: u16) []const u8 {
+    return std.fmt.bufPrint(buf, "SELECT {d}, {d}", .{ request_id, query_id }) catch unreachable;
+}
+
+fn worker_rows_count(request_id: u64, query_id: u16) u32 {
+    return @truncate(request_id *% 131 +% query_id);
+}
+
+fn worker_queries(request_id: u64) u16 {
+    return @intCast(request_id % 4);
+}
+
+const WorkerHarness = struct {
+    wd: WorkerDispatch,
+    stop: std.atomic.Value(bool) = .init(false),
+    runs: [worker_runs + 1]std.atomic.Value(u8) = @splat(.init(0)),
+    process_bad: std.atomic.Value(u32) = .init(0),
+    stopped_seen: std.atomic.Value(u32) = .init(0),
+
+    // The server's thread only.
+    queries_bad: u32 = 0,
+    results_bad: u32 = 0,
+    answered: u32 = 0,
+    stopped: u32 = 0,
+};
+
+/// The server's storage: answers each QUERY with no columns and a row
+/// count of its request id and query id, read from its SQL, which the
+/// server copied out of the answer area.
+const WorkerStorage = struct {
+    pub const QueryMode = enum { query, query_all };
+    harness: *WorkerHarness,
+
+    pub fn query_raw(
+        storage: *const WorkerStorage,
+        sql: []const u8,
+        _: []const u8,
+        _: u8,
+        mode: QueryMode,
+        out: []u8,
+    ) ?[]const u8 {
+        assert(mode == .query_all);
+        var words = std.mem.tokenizeAny(u8, sql, "SELECT ,");
+        const request_id = std.fmt.parseInt(u64, words.next() orelse "", 10) catch 0;
+        const query_id = std.fmt.parseInt(u16, words.next() orelse "", 10) catch 0;
+        if (request_id == 0 or request_id > worker_runs) storage.harness.queries_bad += 1;
+        std.mem.writeInt(u16, out[0..2], 0, .big);
+        std.mem.writeInt(u32, out[2..6], worker_rows_count(request_id, query_id), .big);
+        return out[0..6];
+    }
+};
+
+fn worker_process_run(harness: *WorkerHarness, process: u64, buf: []u8) void {
+    var holders: [4]shm_process.Holder = @splat(.{});
+    const slots = &harness.wd.region.?.slots;
+    var query_frame: [64]u8 = undefined;
+    var sql_buf: [32]u8 = undefined;
+    while (!harness.stop.load(.seq_cst)) {
+        var taken = false;
+        for (slots, &holders) |*slot, *holder| {
+            const call = switch (shm_process.call_take(slot, holder, process, buf)) {
+                .none, .other => continue,
+                .finished => |why| {
+                    taken = true;
+                    if (why != .cancelled) _ = harness.process_bad.fetchAdd(1, .seq_cst);
+                    continue;
+                },
+                .call => |call| call,
+            };
+            taken = true;
+            if (call.request_id == 0 or call.request_id > worker_runs) {
+                _ = harness.process_bad.fetchAdd(1, .seq_cst);
+                shm_process.call_finish_nothing(slot, call.assignment, process);
+                continue;
+            }
+            _ = harness.runs[call.request_id].fetchAdd(1, .seq_cst);
+            const assignment = call.assignment;
+            const request_id = call.request_id;
+            var stopped = false;
+            for (0..worker_queries(request_id)) |query| {
+                const query_id: u16 = @intCast(query);
+                const k: u64 = query + 1;
+                const sql = worker_sql(&sql_buf, request_id, query_id);
+                var payload: [48]u8 = undefined;
+                std.mem.writeInt(u16, payload[0..2], query_id, .big);
+                std.mem.writeInt(u16, payload[2..4], @intCast(sql.len), .big);
+                stdx.copy_disjoint(.exact, u8, payload[4..][0..sql.len], sql);
+                payload[4 + sql.len] = @intFromEnum(protocol.QueryMode.query_all);
+                payload[5 + sql.len] = 0;
+                const tag = @intFromEnum(protocol.CallTag.query);
+                const query_payload = payload[0 .. 6 + sql.len];
+                const len = shm_process.frame_write(&query_frame, tag, request_id, query_payload);
+                const query_sent = query_frame[0..len];
+                const stood = shm_process.worker_query(slot, assignment, process, k, query_sent);
+                if (stood == .stopped) {
+                    stopped = true;
+                    break;
+                }
+                const reply = while (true) {
+                    const look =
+                        shm_process.worker_reply(slot, assignment, k, request_id, query_id, buf);
+                    switch (look) {
+                        .waiting => std.Thread.yield() catch {},
+                        else => |reply| break reply,
+                    }
+                };
+                switch (reply) {
+                    .waiting => unreachable,
+                    .stopped => {
+                        stopped = true;
+                        break;
+                    },
+                    .broken => _ = harness.process_bad.fetchAdd(1, .seq_cst),
+                    .answer => |frame| {
+                        const rows = frame[protocol.query_result_header_size..];
+                        if (rows.len != 6 or std.mem.readInt(u32, rows[2..6], .big) !=
+                            worker_rows_count(request_id, query_id))
+                        {
+                            _ = harness.process_bad.fetchAdd(1, .seq_cst);
+                        }
+                    },
+                }
+            }
+            if (stopped or shm_process.call_cancelled(slot, assignment)) {
+                _ = harness.stopped_seen.fetchAdd(1, .seq_cst);
+                shm_process.call_finish_nothing(slot, assignment, process);
+                continue;
+            }
+            // The RESULT: named nothing.
+            var result: [3]u8 = undefined;
+            const result_len = protocol.build_worker_result(&result, .none);
+            const tag = @intFromEnum(protocol.CallTag.result);
+            const payload = result[0..result_len];
+            shm_process.worker_finish(slot, assignment, process, tag, request_id, payload);
+        }
+        if (!taken) std.Thread.yield() catch {};
+    }
+}
+
+test "rule H on threads, worker region: the real server and worker sides, no race, no run twice" {
+    const allocator = std.testing.allocator;
+    const harness = try allocator.create(WorkerHarness);
+    defer allocator.destroy(harness);
+
+    harness.* = .{ .wd = WorkerDispatch.init_test() };
+    defer harness.wd.deinit_test();
+
+    var buffers: [worker_processes.len][]u8 = undefined;
+    for (&buffers) |*buffer| buffer.* = try allocator.alloc(u8, protocol.frame_max);
+    defer for (buffers) |buffer| allocator.free(buffer);
+
+    var threads: [worker_processes.len]std.Thread = undefined;
+    for (&threads, worker_processes, buffers) |*thread, process, buffer| {
+        thread.* = try std.Thread.spawn(.{}, worker_process_run, .{ harness, process, buffer });
+    }
+
+    const wd = &harness.wd;
+    const storage: WorkerStorage = .{ .harness = harness };
+    var prng = stdx.PRNG.from_seed(0x5eed_70c4);
+    var dispatched: u64 = 0;
+    var tick: u32 = 0;
+    var stuck_passes: u64 = 0;
+    const timeout_ticks = @import("framework/constants.zig").worker_timeout_min_ms /
+        @import("framework/constants.zig").tick_ms;
+    while (true) : (tick +%= 1) {
+        // Each process one run at a time (I7), in a free slot.
+        for (worker_processes) |process| {
+            if (dispatched == worker_runs) break;
+            if (!wd.idle(process)) continue;
+            const slot = wd.acquire_slot() orelse break;
+            dispatched += 1;
+            const id: DispatchId = .{ .op = dispatched, .index = 0 };
+            wd.dispatch(slot, "w", "", id, process, tick, timeout_ticks);
+            assert(wd.entries[slot].request_id == dispatched);
+        }
+        wd.poll_completions(&storage, tick);
+        while (wd.take_completed()) |entry| {
+            if (entry.run_failure != .none or entry.result_kind != .none) harness.results_bad += 1;
+            harness.answered += 1;
+            wd.release(entry);
+        }
+        // A query past the most, or one that is not one: never here.
+        if (wd.take_cut_short() != null) harness.queries_bad += 1;
+        while (wd.take_settled()) |entry| wd.release(entry);
+        for (&wd.entries) |*entry| {
+            if (entry.state != .in_flight) continue;
+            if (!prng.chance(stdx.PRNG.ratio(1, worker_stop_one_in))) continue;
+            wd.stop(entry, tick, 1_000_000);
+            harness.stopped += 1;
+        }
+        wd.invariants();
+        var all_free = true;
+        for (&wd.entries) |*entry| {
+            if (entry.state != .free) all_free = false;
+        }
+        if (all_free and dispatched == worker_runs) break;
+        stuck_passes += 1;
+        if (stuck_passes > 50_000_000) break;
+        if (tick % 64 == 0) std.Thread.yield() catch {};
+    }
+    harness.stop.store(true, .seq_cst);
+    for (threads) |thread| thread.join();
+
+    try std.testing.expect(stuck_passes <= 50_000_000);
+    var ran: u32 = 0;
+    for (1..worker_runs + 1) |request_id| {
+        const runs = harness.runs[request_id].load(.seq_cst);
+        try std.testing.expect(runs <= 1);
+        ran += runs;
+    }
+    try std.testing.expectEqual(@as(u32, 0), harness.process_bad.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 0), harness.queries_bad);
+    try std.testing.expectEqual(@as(u32, 0), harness.results_bad);
+    // Every run ended once: answered, or stopped.
+    try std.testing.expectEqual(@as(u32, worker_runs), harness.answered + harness.stopped);
+    try std.testing.expect(harness.stopped > 0);
+    try std.testing.expect(harness.answered > 0);
+    try std.testing.expect(harness.stopped_seen.load(.seq_cst) > 0);
+    try std.testing.expect(ran >= harness.answered);
 }

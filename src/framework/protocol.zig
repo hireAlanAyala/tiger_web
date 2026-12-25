@@ -169,9 +169,9 @@ pub const in_flight_workers_max = 16;
 pub const worker_processes_max: u8 = in_flight_workers_max;
 
 /// How long a stopped run's worker process has to give its place back
-/// once the server has withdrawn the run (its timeout passed): from
-/// the withdrawal until the process writes its empty answer
-/// (`WorkerDispatch.stop`). Then the server kills its process group
+/// once the server has stopped the run (its timeout passed): from the
+/// stop (`cancel = g`, `WorkerDispatch.stop`) until the process
+/// finishes with its slot (`done = g`). Then the server kills its process group
 /// and the supervisor starts another (`sidecar_kills` in `server.zig`).
 /// Why this number: it is the patience the server has for any answer
 /// from handler code, `sidecar_response_timeout_ms`, one number and
@@ -628,7 +628,14 @@ pub const CallTag = enum(u8) {
 /// the server publishes `assignment = g`, a number never used twice,
 /// and the process gives the slot back with `done = g`, stored last.
 /// The worker region is 23's.
-pub const protocol_version: u16 = 24;
+/// Version 25 is rule H in the worker region: its slots are the request
+/// region's (the same header, the same 64 KiB blocks), and a run is one
+/// hand-off: the CALL under `assignment = g`, the run's k-th QUERY under
+/// `turn = g + k` and its QUERY_RESULT under `reply = g + k`, a stop
+/// under `cancel = g` alone, and the run finished with `done = g`,
+/// stored last, with a RESULT or with nothing. The sequence numbers
+/// (`server_seq`, `sidecar_seq`) are gone.
+pub const protocol_version: u16 = 25;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).

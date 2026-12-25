@@ -183,8 +183,8 @@ test "worker lifecycle: dispatch → CALL → RESULT naming an operation → WAL
         WorkerDispatch.Entry.State.completed,
         worker_dispatch.entries[slot].state,
     );
-    // The slot no longer names the process: its run is over.
-    try testing.expectEqual(@as(u64, 0), worker_dispatch.region.?.slots[slot].header.owner);
+    // The process finished with the slot: reclaimed, assignment = 0.
+    try testing.expectEqual(@as(u64, 0), worker_dispatch.region.?.slots[slot].header.assignment);
 
     // --- Phase 4: Take the end; the named operation commits ---
     const completed = worker_dispatch.take_completed().?;
@@ -287,19 +287,22 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
     const grace_ticks: u32 = 500;
     worker_dispatch.stop(expired, 100 + timeout_ticks, grace_ticks);
     try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
-    try testing.expectEqual(@as(u64, 0), worker_dispatch.region.?.slots[slot].header.owner);
-    // The process is not idle until it says it is free.
+    // Rule H: one store, cancel = g; the slot stays its process's.
+    const header = &worker_dispatch.region.?.slots[slot].header;
+    try testing.expectEqual(expired.assignment, header.cancel);
+    try testing.expectEqual(expired.assignment, header.assignment);
+    // The process is not idle until it has finished with the slot.
     try testing.expect(!worker_dispatch.idle(test_owner));
 
-    // A frame of another run, written after the stop, is not read and
-    // frees nothing. This run's RESULT, written before its process saw
-    // the stop, says the process has settled: nothing of it is read,
-    // and the server releases the slot (`take_settled`). The empty
-    // answer would say the same.
+    // A RESULT written and not finished (no `done`) is not read and
+    // frees nothing. Its finish (`done = g`, here with the RESULT it
+    // wrote before it saw the stop) says the process has finished with
+    // the slot: nothing of it is read, and the server releases the slot
+    // (`take_settled`). A finish with nothing would say the same.
     var payload_buf: [protocol.worker_result_payload_max]u8 = undefined;
     const payload_len = protocol.build_worker_result(&payload_buf, .none);
     const payload = payload_buf[0..payload_len];
-    simulate_worker_result(&worker_dispatch, slot, expired.request_id +% 1, payload);
+    simulate_worker_bytes(&worker_dispatch, slot, expired.request_id, payload);
     worker_dispatch.poll_completions(&DummyStorage{}, 100 + timeout_ticks + 1);
     try testing.expectEqual(WorkerDispatch.Entry.State.stopping, expired.state);
     try testing.expect(!expired.settled);
@@ -348,9 +351,10 @@ test "worker lifecycle: dispatch → deadline → stopped → its failure operat
 // Test helpers
 // =========================================================================
 
-/// The worker process writes `payload` as its RESULT for `request_id`:
-/// `[tag][request_id u64 BE][payload]`. An empty `payload` writes the
-/// empty answer a stopped run's process gives (`response_len` 0).
+/// The worker process finishes its run with `payload` as its RESULT for
+/// `request_id`: `[tag][request_id u64 BE][payload]`, then `done = g`.
+/// An empty `payload` finishes with nothing, as a stopped run's process
+/// does (`response_len` 0).
 fn simulate_worker_result(
     dispatch: *WorkerDispatch,
     slot_idx: u8,
@@ -358,10 +362,26 @@ fn simulate_worker_result(
     payload: []const u8,
 ) void {
     const slot = &dispatch.region.?.slots[slot_idx];
+    const entry = &dispatch.entries[slot_idx];
     if (payload.len == 0) {
-        _ = shm_process.worker_stopped(slot);
+        shm_process.call_finish_nothing(slot, entry.assignment, entry.owner);
     } else {
         const tag = @intFromEnum(protocol.CallTag.result);
-        _ = shm_process.worker_frame_write(slot, tag, request_id, payload);
+        shm_process.worker_finish(slot, entry.assignment, entry.owner, tag, request_id, payload);
     }
+}
+
+/// The worker process writes a RESULT's bytes, length and CRC, and
+/// hands nothing over: no `done`.
+fn simulate_worker_bytes(
+    dispatch: *WorkerDispatch,
+    slot_idx: u8,
+    request_id: u64,
+    payload: []const u8,
+) void {
+    const slot = &dispatch.region.?.slots[slot_idx];
+    const tag = @intFromEnum(protocol.CallTag.result);
+    const len = shm_process.frame_write(&slot.response, tag, request_id, payload);
+    slot.header.response_len = len;
+    slot.header.response_crc = @import("framework/shm_layout.zig").crc_frame(len, &slot.response);
 }

@@ -1,5 +1,5 @@
 // What the native poll does with the request region, under rule H, the
-// hand-off (native/shm_handoff.h; shm_layout.json, request_region).
+// hand-off (native/shm_handoff.h; shm_layout.json, handoff_region).
 //
 // The test plays the server: it makes a region in /dev/shm as the server
 // leaves it, writes CALLs, owners and assignment numbers into it, and
@@ -13,7 +13,7 @@
 import { createRequire } from "node:module";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { crcFrame } from "../src/shm_layout.ts";
-import { buildCallFrame, RequestRegion } from "../src/protocol_generated.ts";
+import { buildCallFrame, HandoffRegion } from "../src/protocol_generated.ts";
 import { answerChecked } from "../src/shm_client.ts";
 
 const require_ = createRequire(import.meta.url);
@@ -32,10 +32,10 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 // The smallest frame a region can have: one block.
-const frameMax = RequestRegion.blockSize;
+const frameMax = HandoffRegion.blockSize;
 const slotCount = 4;
-const slotSize = RequestRegion.blockSize + frameMax * 2;
-const regionSize = RequestRegion.regionHeaderSize + slotCount * slotSize;
+const slotSize = HandoffRegion.blockSize + frameMax * 2;
+const regionSize = HandoffRegion.regionHeaderSize + slotCount * slotSize;
 
 const mine = 0x1111_2222_3333_4444n;
 const other = 0x5555_6666_7777_8888n;
@@ -52,7 +52,7 @@ function regionMake(): Region {
   bytes.writeUInt32LE(frameMax, 4);
   writeFileSync(`/dev/shm/${name}`, bytes);
   const server: Buffer = addon.mmapShm(`/${name}`, regionSize);
-  return { name, server, next: RequestRegion.assignmentFirst };
+  return { name, server, next: HandoffRegion.assignmentFirst };
 }
 
 function regionEnd(region: Region): void {
@@ -60,7 +60,7 @@ function regionEnd(region: Region): void {
 }
 
 function header(slot: number): number {
-  return RequestRegion.regionHeaderSize + slot * slotSize;
+  return HandoffRegion.regionHeaderSize + slot * slotSize;
 }
 
 function word(region: Region, slot: number, offset: number): bigint {
@@ -68,31 +68,31 @@ function word(region: Region, slot: number, offset: number): bigint {
 }
 
 function responseLen(region: Region, slot: number): number {
-  return region.server.readUInt32LE(header(slot) + RequestRegion.responseLen);
+  return region.server.readUInt32LE(header(slot) + HandoffRegion.responseLen);
 }
 
 /** Publish a CALL in `slot` for `owner`, as the server does: the frame,
  *  its length and CRC, owner, then the assignment. Its number. */
 function publish(region: Region, slot: number, owner: bigint, requestId: bigint): bigint {
   const at = header(slot);
-  const request = region.server.subarray(at + RequestRegion.requestAreaOffset, at + slotSize);
+  const request = region.server.subarray(at + HandoffRegion.requestAreaOffset, at + slotSize);
   const length = buildCallFrame(request, requestId, "handle_render", new Uint8Array([7]));
-  region.server.writeUInt32LE(length, at + RequestRegion.requestLen);
-  region.server.writeUInt32LE(crcFrame(length, request), at + RequestRegion.requestCrc);
-  region.server.writeBigUInt64LE(owner, at + RequestRegion.owner);
+  region.server.writeUInt32LE(length, at + HandoffRegion.requestLen);
+  region.server.writeUInt32LE(crcFrame(length, request), at + HandoffRegion.requestCrc);
+  region.server.writeBigUInt64LE(owner, at + HandoffRegion.owner);
   const assignment = region.next;
-  region.next += RequestRegion.assignmentStep;
-  region.server.writeBigUInt64LE(assignment, at + RequestRegion.assignment);
+  region.next += HandoffRegion.assignmentStep;
+  region.server.writeBigUInt64LE(assignment, at + HandoffRegion.assignment);
   return assignment;
 }
 
 /** The server takes the slot back: `assignment = 0`. */
 function reclaim(region: Region, slot: number): void {
-  region.server.writeBigUInt64LE(0n, header(slot) + RequestRegion.assignment);
+  region.server.writeBigUInt64LE(0n, header(slot) + HandoffRegion.assignment);
 }
 
 function open(region: Region, processId: bigint): any {
-  return addon.openRequests(`/${region.name}`, processId, RequestRegion);
+  return addon.openRequests(`/${region.name}`, processId, HandoffRegion);
 }
 
 function resultOf(requestId: bigint): Uint8Array {
@@ -126,13 +126,13 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   const ranMine = poll(clientMine);
   check("this process runs the CALLs that name it", ranMine.join() === "10,12", ranMine.join());
   check("and finishes each, done = g",
-    word(region, 0, RequestRegion.done) === a0 && word(region, 2, RequestRegion.done) === a2);
+    word(region, 0, HandoffRegion.done) === a0 && word(region, 2, HandoffRegion.done) === a2);
   check("its answer's length is stored", responseLen(region, 0) === 10);
-  check("another's slot is not finished", word(region, 1, RequestRegion.done) === 0n);
+  check("another's slot is not finished", word(region, 1, HandoffRegion.done) === 0n);
 
   const ranOther = poll(clientOther);
   check("another process runs its own, and not these", ranOther.join() === "11", ranOther.join());
-  check("and finishes it", word(region, 1, RequestRegion.done) === a1);
+  check("and finishes it", word(region, 1, HandoffRegion.done) === a1);
   check("once", poll(clientMine).length === 0 && poll(clientOther).length === 0);
 
   // A process that starts later finds these assignments standing: none
@@ -165,7 +165,7 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   const region = regionMake();
   let thrown = "";
   try {
-    addon.openRequests(`/${region.name}`, mine, { ...RequestRegion, done: 40 });
+    addon.openRequests(`/${region.name}`, mine, { ...HandoffRegion, done: 40 });
   } catch (e) {
     thrown = String((e as Error).message);
   }
@@ -178,10 +178,10 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   const region = regionMake();
   const client = open(region, mine);
   const assignment = publish(region, 0, mine, 20n);
-  region.server.writeBigUInt64LE(assignment, header(0) + RequestRegion.cancel);
+  region.server.writeBigUInt64LE(assignment, header(0) + HandoffRegion.cancel);
   check("a CALL given up is not run", poll(client).length === 0);
   check("it is finished with nothing",
-    word(region, 0, RequestRegion.done) === assignment && responseLen(region, 0) === 0);
+    word(region, 0, HandoffRegion.done) === assignment && responseLen(region, 0) === 0);
   regionEnd(region);
 }
 
@@ -190,13 +190,13 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   const region = regionMake();
   const client = open(region, mine);
   const assignment = publish(region, 0, mine, 21n);
-  region.server.writeUInt32LE(0xdead_beef, header(0) + RequestRegion.requestCrc);
+  region.server.writeUInt32LE(0xdead_beef, header(0) + HandoffRegion.requestCrc);
   check("a CALL whose CRC does not match its copy is not run", poll(client).length === 0);
-  check("it is finished with nothing", word(region, 0, RequestRegion.done) === assignment);
+  check("it is finished with nothing", word(region, 0, HandoffRegion.done) === assignment);
   const past = publish(region, 1, mine, 22n);
-  region.server.writeUInt32LE(frameMax + 1, header(1) + RequestRegion.requestLen);
+  region.server.writeUInt32LE(frameMax + 1, header(1) + HandoffRegion.requestLen);
   check("nor one whose length is past the area",
-    poll(client).length === 0 && word(region, 1, RequestRegion.done) === past);
+    poll(client).length === 0 && word(region, 1, HandoffRegion.done) === past);
   regionEnd(region);
 }
 
@@ -209,7 +209,7 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   reclaim(region, 0);
   const again = publish(region, 0, mine, 30n);
   check("the same request id, published again, is not run", poll(client).length === 0);
-  check("and is finished with nothing", word(region, 0, RequestRegion.done) === again);
+  check("and is finished with nothing", word(region, 0, HandoffRegion.done) === again);
   regionEnd(region);
 }
 
@@ -227,8 +227,8 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   check("the poll throws",
     thrown.includes(`a result of ${frameMax + 1} bytes for a slot of ${frameMax}`), thrown);
   check("the slot is finished with nothing",
-    word(region, 0, RequestRegion.done) === assignment && responseLen(region, 0) === 0);
-  const answerArea = header(0) + RequestRegion.requestAreaOffset + frameMax;
+    word(region, 0, HandoffRegion.done) === assignment && responseLen(region, 0) === 0);
+  const answerArea = header(0) + HandoffRegion.requestAreaOffset + frameMax;
   check("the slot's answer area is untouched",
     region.server.subarray(answerArea, answerArea + frameMax).every((byte) => byte === 0));
 
@@ -236,7 +236,7 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   const full = publish(region, 1, mine, 41n);
   poll(client, () => new Uint8Array(frameMax).fill(0x11));
   check("a result of the slot's size is written",
-    responseLen(region, 1) === frameMax && word(region, 1, RequestRegion.done) === full);
+    responseLen(region, 1) === frameMax && word(region, 1, HandoffRegion.done) === full);
   regionEnd(region);
 }
 
@@ -254,7 +254,7 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
     thrown = String((e as Error).message);
   }
   check("the throw reaches the poll's caller", thrown === "handler threw", thrown);
-  check("the slot is finished with nothing", word(region, 0, RequestRegion.done) === assignment);
+  check("the slot is finished with nothing", word(region, 0, HandoffRegion.done) === assignment);
   regionEnd(region);
 }
 
@@ -270,7 +270,7 @@ function poll(client: any, answer: (requestId: bigint) => Uint8Array = resultOf)
   });
   // The server writes the next CALL's bytes in the area.
   reclaim(region, 0);
-  const at = header(0) + RequestRegion.requestAreaOffset;
+  const at = header(0) + HandoffRegion.requestAreaOffset;
   region.server.fill(0xee, at, at + 64);
   check("what a handler kept of its args is unchanged",
     kept !== null && (kept as Buffer).length === 1 && (kept as Buffer)[0] === 7);

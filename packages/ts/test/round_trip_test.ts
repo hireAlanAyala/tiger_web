@@ -7,13 +7,12 @@
 // Run: npx tsx packages/ts/test/round_trip_test.ts
 
 import { readFileSync } from "node:fs";
-import { HEADER_OFFSETS, sequenceNext } from "../src/shm_layout.ts";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   TypeTag, CallTag, ResultFlag, QueryMode,
   frame_max, columns_max, column_name_max, cell_value_max, sql_max, writes_max,
-  RegionHeader, SlotHeader, RequestRegion,
+  RegionHeader, HandoffRegion,
   protocol_version, ready_frame_size, ProcessRole,
   buildCallFrame, buildResultFrame, buildReadyFrame, registryChecksum,
   parseCallFrame, parseResultFrame,
@@ -63,31 +62,17 @@ let passed = 0;
   assert(RegionHeader.slot_count.offset === layout.region_header.fields.slot_count.offset, "slot_count offset");
   assert(RegionHeader.frame_max.offset === layout.region_header.fields.frame_max.offset, "frame_max offset");
 
-  assert(SlotHeader.size === layout.slot_header.size, "SlotHeader.size");
-  assert(SlotHeader.server_seq.offset === layout.slot_header.fields.server_seq.offset, "server_seq offset");
-  assert(SlotHeader.sidecar_seq.offset === layout.slot_header.fields.sidecar_seq.offset, "sidecar_seq offset");
-  assert(SlotHeader.request_len.offset === layout.slot_header.fields.request_len.offset, "request_len offset");
-  assert(SlotHeader.response_len.offset === layout.slot_header.fields.response_len.offset, "response_len offset");
-  assert(SlotHeader.request_crc.offset === layout.slot_header.fields.request_crc.offset, "request_crc offset");
-  assert(SlotHeader.response_crc.offset === layout.slot_header.fields.response_crc.offset, "response_crc offset");
-  assert(SlotHeader.owner.offset === layout.slot_header.fields.owner.offset, "owner offset");
-  assert(HEADER_OFFSETS.OWNER === layout.slot_header.fields.owner.offset, "HEADER_OFFSETS.OWNER");
-
-  // The request region, rule H: the generated constants are the file's.
-  const request = layout.request_region;
-  assert(RequestRegion.blockSize === request.block_size, "RequestRegion.blockSize");
-  assert(RequestRegion.regionHeaderSize === request.region_header_size, "regionHeaderSize");
-  assert(RequestRegion.requestAreaOffset === request.request_area_offset, "requestAreaOffset");
+  // Both regions, rule H: the generated constants are the file's.
+  const request = layout.handoff_region;
+  assert(HandoffRegion.blockSize === request.block_size, "HandoffRegion.blockSize");
+  assert(HandoffRegion.regionHeaderSize === request.region_header_size, "regionHeaderSize");
+  assert(HandoffRegion.requestAreaOffset === request.request_area_offset, "requestAreaOffset");
   for (const [name, field] of Object.entries(request.slot_header.fields) as [string, any][]) {
     const camel = name.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
-    assert((RequestRegion as any)[camel] === field.offset, `RequestRegion.${camel}`);
+    assert((HandoffRegion as any)[camel] === field.offset, `HandoffRegion.${camel}`);
   }
-  assert(RequestRegion.assignmentFirst === BigInt(request.assignment.first), "assignmentFirst");
-  assert(RequestRegion.assignmentStep === BigInt(request.assignment.step), "assignmentStep");
-
-  for (const [sequence, next] of layout.sequence.examples as [number, number][]) {
-    assert(sequenceNext(sequence) === next, `sequenceNext(${sequence})`);
-  }
+  assert(HandoffRegion.assignmentFirst === BigInt(request.assignment.first), "assignmentFirst");
+  assert(HandoffRegion.assignmentStep === BigInt(request.assignment.step), "assignmentStep");
 
   passed++;
   console.log("  SHM layout matches shm_layout.json: OK");
@@ -143,8 +128,8 @@ let passed = 0;
   assert(dv.getUint16(1, false) === protocol_version, "READY version");
   // READY's process is the id the supervisor started it with since
   // protocol 22; 23 added the placement and remove items; 24 is rule H
-  // in the request region's header.
-  assert(protocol_version === 24, "protocol 24: READY is protocol 22's");
+  // in the request region's header, 25 in the worker region's.
+  assert(protocol_version === 25, "protocol 25: READY is protocol 22's");
   assert(dv.getUint32(3, false) === 0xDEADBEEF, "READY registry checksum");
   assert(dv.getBigUint64(7, false) === 0x0102030405060708n, "READY process id");
   // The fingerprint, big-endian, as protocol.zig's test builds it.
