@@ -216,7 +216,7 @@ pub fn server_run(allocator: std.mem.Allocator, opts: ServerOptions) !void {
     const listen_fd = try io.open_listener(listen_addr);
     const actual_port = resolve_port(listen_fd, opts.port);
 
-    storage.journal_begin();
+    if (storage.settings_begin()) |refusal| return database_refused(&refusal, opts.db);
     var pending_index = App.Wal.PendingIndex{};
     const wal_opened = App.Wal.open(
         wal_path,

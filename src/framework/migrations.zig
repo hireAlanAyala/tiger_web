@@ -305,6 +305,14 @@ pub const Refusal = struct {
         },
         /// The file is not an SQLite database, or is a damaged one.
         unreadable: Message,
+        /// SQLite did not take a setting the server's safety rests on.
+        setting: struct {
+            setting: *const Setting,
+            /// What it answers for the setting instead.
+            kept: Message,
+            /// Its error, empty when it gave none.
+            message: Message,
+        },
     };
 };
 
@@ -418,6 +426,19 @@ pub fn refusal_write(
             try w.writeAll(why ++ "the file is not an SQLite database, or is a damaged one\n" ++
                 help ++ "if this is the wrong file, correct --db. If it is the right one, ");
             try restore_write(w, db);
+        },
+        .setting => |*refused| {
+            const setting = refused.setting;
+            try w.print("error: {s} does not take the setting {s} = {s}\n", .{
+                db, setting.name, setting.value,
+            });
+            try w.print(arrow ++ "{s} stayed {s}", .{ setting.name, refused.kept.slice() });
+            if (refused.message.slice().len > 0) {
+                try w.print(": {s}", .{refused.message.slice()});
+            }
+            try w.print("\n" ++ why ++ "{s}\n" ++ help ++ "{s}, then start again.", .{
+                setting.why, setting.help,
+            });
         },
         .failed => |*failure| try failure_write(w, failure, refusal.applying, schema, db),
         .foreign_keys => |*violations| try violations_write(w, violations, db),
@@ -1079,8 +1100,8 @@ fn transact(db: *c.sqlite3, schema: *const Schema, unit: Unit, now_ms: i64) ?Ref
     foreign_keys_set(db, false);
     // On the disk before the server goes on: the log's entries after
     // this one are the new schema's.
-    assert(run(db, "PRAGMA synchronous=FULL;") == c.SQLITE_OK);
-    defer assert(run(db, "PRAGMA synchronous=NORMAL;") == c.SQLITE_OK);
+    synchronous_set(db, .full);
+    defer synchronous_set(db, .normal);
 
     const begun = run(db, "BEGIN IMMEDIATE;");
     if (begun != c.SQLITE_OK) return .{
@@ -1170,6 +1191,138 @@ fn record_insert(db: *c.sqlite3, migration: *const Migration, now_ms: i64) bool 
     const row = insert.step();
     assert(!row);
     return insert.code == c.SQLITE_OK;
+}
+
+// =====================================================================
+// Settings
+// =====================================================================
+
+/// A setting of SQLite's the server's safety rests on.
+pub const Setting = struct {
+    name: [:0]const u8,
+    /// As it is set.
+    value: [:0]const u8,
+    /// As SQLite answers when asked for it.
+    answer: []const u8,
+    /// For the refusal: what goes wrong without it, and what to do.
+    why: []const u8,
+    help: []const u8,
+};
+
+/// Every setting the adapter depends on, set at each start and read
+/// back: SQLite says nothing of one it does not take (a PRAGMA it does
+/// not know, `foreign_keys` inside a transaction), and answers a
+/// refused `journal_mode` with the mode it kept, as a row.
+///
+/// The others it depends on are set by a call that says so
+/// (`Storage.open`: the busy timeout, no checkpoint on close), or by
+/// where they matter (`synchronous=FULL` around a migration).
+///
+/// `journal_mode` last: it is the one that writes to the file, so a
+/// refusal of any of them leaves the database as it was.
+pub const settings = [_]Setting{
+    .{
+        // No write to the disk at each commit: safe against a process
+        // killed, not against a machine that loses power, on storage
+        // that does not keep what it was given (a cloud's block
+        // storage does). Measured: 30,574 to 37,099 requests a second
+        // (+21%) at 128 connections.
+        .name = "synchronous",
+        .value = "NORMAL",
+        .answer = "1",
+        .why = "it says when a commit is on the disk, which a database is recovered by",
+        .help = connection_help,
+    },
+    .{
+        .name = "foreign_keys",
+        .value = "ON",
+        .answer = "1",
+        .why = "without it a REFERENCES in schema.sql refuses nothing",
+        .help = connection_help,
+    },
+    .{
+        .name = "ignore_check_constraints",
+        .value = "OFF",
+        .answer = "0",
+        .why = "with it a CHECK in schema.sql refuses nothing",
+        .help = connection_help,
+    },
+    .{
+        .name = "journal_mode",
+        .value = "WAL",
+        .answer = "wal",
+        .why = "in any other mode a program that reads the database stops the server's " ++
+            "writes, and a machine that loses power can leave the file damaged",
+        .help = "the database and its directory must be the server's to write, on a disk of " ++
+            "this machine: SQLite's write-ahead log does not work on a network file system. " ++
+            "Move it there with every file beside it",
+    },
+};
+
+/// Of the settings of a connection, which do not depend on the file.
+const connection_help = "this server was built with an SQLite that cannot do it: build it with " ++
+    "the one the framework carries";
+
+/// Set every one of `settings` and read it back: null, or the first
+/// SQLite did not take, with nothing in the file changed.
+pub fn settings_set(db: *c.sqlite3) ?Refusal {
+    // Inside one, SQLite takes none of them.
+    assert(c.sqlite3_get_autocommit(db) != 0);
+    inline for (&settings) |*setting| {
+        const code = run(db, "PRAGMA " ++ setting.name ++ "=" ++ setting.value ++ ";");
+        const message = Message.init(if (code == c.SQLITE_OK) "" else sqlite.error_message(db));
+        if (code & 0xff == c.SQLITE_BUSY) return .{ .reason = .locked };
+
+        const kept = setting_read(db, setting);
+        if (code != c.SQLITE_OK or !setting_holds(db, setting, kept.slice())) return .{
+            .reason = .{ .setting = .{ .setting = setting, .kept = kept, .message = message } },
+        };
+    }
+    settings_assert(db);
+    return null;
+}
+
+/// Pair of `settings_set`: they still hold.
+pub fn settings_assert(db: *c.sqlite3) void {
+    inline for (&settings) |*setting| {
+        const kept = setting_read(db, setting);
+        assert(setting_holds(db, setting, kept.slice()));
+    }
+}
+
+/// What SQLite answers for a setting; empty when it answers nothing.
+fn setting_read(db: *c.sqlite3, comptime setting: *const Setting) Message {
+    var read = Statement.init(db, "PRAGMA " ++ setting.name ++ ";");
+    defer read.deinit();
+
+    return Message.init(if (read.step()) read.bytes(0) else "");
+}
+
+fn setting_holds(db: *c.sqlite3, setting: *const Setting, kept: []const u8) bool {
+    if (std.mem.eql(u8, kept, setting.answer)) return true;
+    // A database in memory (the tests') has no file to log for. SQLite
+    // names its file as empty.
+    const file = c.sqlite3_db_filename(db, "main");
+    const in_memory = file == null or file[0] == 0;
+    return in_memory and std.mem.eql(u8, setting.name, "journal_mode") and
+        std.mem.eql(u8, kept, "memory");
+}
+
+/// When a commit is on the disk (`settings`), and read it back.
+fn synchronous_set(db: *c.sqlite3, comptime level: enum { normal, full }) void {
+    assert(c.sqlite3_get_autocommit(db) != 0);
+    const code = run(db, "PRAGMA synchronous=" ++ @tagName(level) ++ ";");
+    assert(code == c.SQLITE_OK);
+
+    var read = Statement.init(db, "PRAGMA synchronous;");
+    defer read.deinit();
+
+    const row = read.step();
+    assert(row);
+    assert(read.integer(0) == switch (level) {
+        .normal => 1,
+        .full => 2,
+    });
 }
 
 /// Turn the check of foreign keys on or off, and read it back: the

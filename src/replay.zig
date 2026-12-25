@@ -402,7 +402,15 @@ fn database_open(path: [:0]const u8, number: *u16) Storage {
     number.* = migrations.number_read(storage.db) catch
         fatal("the database's record of its migrations cannot be read");
     if (number.* > 0) {
-        storage.journal_begin();
+        if (storage.settings_begin()) |refusal| {
+            migrations.refusal_write(
+                std.io.getStdErr().writer(),
+                &refusal,
+                &migrations.Schema.empty,
+                path,
+            ) catch {};
+            std.process.exit(1);
+        }
         storage.ready();
         return storage;
     }

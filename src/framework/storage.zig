@@ -116,23 +116,28 @@ fn framework_statement_end() void {
 ///
 /// - any action on a table, index, trigger or view whose name begins
 ///   with `reserved_prefix`: reading or writing it, creating, dropping
-///   or altering it, a trigger on it, an index of it, a PRAGMA that
-///   names it (`table_info`). A trigger or view of the project's that
+///   or altering it, a trigger on it, an index of it. A trigger or view
+///   of the project's that
 ///   reads or writes it is denied too: SQLite asks about the actions
 ///   of the trigger and view bodies a statement runs, when it prepares
 ///   that statement;
 /// - ATTACH and DETACH: another connection's file, or this one's under
 ///   another name, would reach the table as a table of another schema;
-/// - `PRAGMA writable_schema`: with it, a write to `sqlite_master` could
-///   redefine the table. Without it SQLite refuses such writes itself;
 /// - a table, index, trigger or view made, changed or dropped: tables
 ///   change in a migration only, which the record knows of
 ///   (`migrations.zig`). A server whose tables a handler had changed
 ///   would not start again;
-/// - the PRAGMAs that turn a check of the rows off, for every statement
-///   after them on the server's one connection: `foreign_keys`,
-///   `defer_foreign_keys` (a violation would then fail the COMMIT, which
-///   stops the server, and not its statement), `ignore_check_constraints`.
+/// - every PRAGMA. One that sets something sets it for every statement
+///   after it, on the server's one connection: a check of the rows off
+///   (`foreign_keys`), a violation that fails the COMMIT, which stops
+///   the server, and not its statement (`defer_foreign_keys`), a commit
+///   no longer safe (`journal_mode`, `synchronous`), a table of the
+///   framework's redefined (`writable_schema`). SQLite tells the
+///   authorizer the name and the argument, not whether it only reads,
+///   and has more of them in a new version, so none is let through
+///   rather than a list refused. One read as a table (`SELECT * FROM
+///   pragma_table_info(?1)`) is refused as it is stepped: SQLite
+///   prepares the PRAGMA then;
 ///
 /// Everything else is allowed, as it was before: the authorizer adds
 /// refusals, it gives no statement anything SQLite would not. What it
@@ -155,8 +160,7 @@ pub fn authorize(
         return c.SQLITE_OK;
     }
     const denied = switch (action) {
-        c.SQLITE_ATTACH, c.SQLITE_DETACH => true,
-        c.SQLITE_PRAGMA => pragma_denied(argument_first) or name_reserved(argument_second),
+        c.SQLITE_ATTACH, c.SQLITE_DETACH, c.SQLITE_PRAGMA => true,
         // An object's name, and for an index or a trigger its table's.
         c.SQLITE_CREATE_INDEX,
         c.SQLITE_CREATE_TABLE,
@@ -203,20 +207,6 @@ fn name_reserved(name: [*c]const u8) bool {
     const text = std.mem.span(name);
     if (text.len < reserved_prefix.len) return false;
     return std.ascii.eqlIgnoreCase(text[0..reserved_prefix.len], reserved_prefix);
-}
-
-fn pragma_denied(name: [*c]const u8) bool {
-    if (name == null) return true;
-    const denied = [_][]const u8{
-        "writable_schema",
-        "foreign_keys",
-        "defer_foreign_keys",
-        "ignore_check_constraints",
-    };
-    for (denied) |pragma| {
-        if (std.ascii.eqlIgnoreCase(std.mem.span(name), pragma)) return true;
-    }
-    return false;
 }
 
 /// Prepare one of the framework's statements that the connection keeps
@@ -918,14 +908,14 @@ pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
         pub fn init(path: [*:0]const u8) !Storage {
             var storage = try open(path);
             if (storage.check()) |refusal| refused(&refusal, path);
-            storage.journal_begin();
+            if (storage.settings_begin()) |refusal| refused(&refusal, path);
             if (storage.migrate(&.{})) |refusal| refused(&refusal, path);
             storage.ready();
             return storage;
         }
 
         fn refused(refusal: *const migrations.Refusal, path: [*:0]const u8) noreturn {
-            const schema = if (project_schema) |*schema| schema else unreachable;
+            const schema = if (project_schema) |*schema| schema else &migrations.Schema.empty;
             var buffer: [4096]u8 = undefined;
             var stream = std.io.fixedBufferStream(&buffer);
             migrations.refusal_write(
@@ -953,7 +943,8 @@ pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
             checkpoint_on_close_set(real_db, false);
 
             // Busy timeout: 1 second.
-            _ = c.sqlite3_busy_timeout(real_db, 1000);
+            const timeout_code = c.sqlite3_busy_timeout(real_db, 1000);
+            assert(timeout_code == c.SQLITE_OK);
             return .{ .db = real_db, .stmt_cache = .{null} ** stmt_cache_size };
         }
 
@@ -974,21 +965,13 @@ pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
             return migrations.check(self.db, if (project_schema) |*schema| schema else return null);
         }
 
-        /// The database is the server's to change: SQLite's own log for
-        /// it, before the first write.
-        pub fn journal_begin(self: *Storage) void {
+        /// The database is the server's to change: the settings its
+        /// safety rests on (`migrations.settings`), before the first
+        /// write. Null when SQLite took them all; else which it did not,
+        /// with the database as it was.
+        pub fn settings_begin(self: *Storage) ?migrations.Refusal {
             assert(!self.is_ready);
-            exec(self.db, "PRAGMA journal_mode=WAL;");
-
-            // Skip fsync on regular commits — safe against process crash,
-            // not bare-metal power loss. SQLite's WAL journal survives process
-            // crashes regardless. On cloud VPS (AWS EBS, GCP, Hetzner), the
-            // storage backend provides power-loss durability, making NORMAL
-            // effectively equivalent to FULL.
-            //
-            // Measured impact: 30,574 → 37,099 req/s (+21%) at 128 connections.
-            // The fsync per tick (~10-50μs on NVMe) was the hidden floor.
-            exec(self.db, "PRAGMA synchronous=NORMAL;");
+            return migrations.settings_set(self.db);
         }
 
         /// Bring the database to the project's schema; null when it is.
@@ -1004,6 +987,9 @@ pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
             assert(!self.is_ready);
             assert(!self.in_transaction());
             migrations.foreign_keys_set(self.db, true);
+            // Pair: `settings_begin` set them, and a migration between
+            // the two had `synchronous` and `foreign_keys` changed.
+            migrations.settings_assert(self.db);
             checkpoint_on_close_set(self.db, true);
 
             // Before any statement of the project's: once, because
@@ -2040,8 +2026,8 @@ pub fn SqliteStorageType(comptime project_schema: ?migrations.Schema) type {
                     // Nothing is cached: the caller has no statement.
                     log.mark.warn("prepare_raw: refused: the SQL makes, changes or drops " ++
                         "a table (a migration does), names one of the framework's own (" ++
-                        reserved_prefix ++ "), attaches a database, or sets a PRAGMA that " ++
-                        "turns a check off: {s}: \"{s}\"", .{
+                        reserved_prefix ++ "), attaches a database, or runs a PRAGMA: " ++
+                        "{s}: \"{s}\"", .{
                         c.sqlite3_errmsg(self.db),
                         sql[0..@min(sql.len, 64)],
                     });
@@ -3576,16 +3562,6 @@ test "ready: foreign keys are checked, whatever a handler asks" {
     )).init(":memory:");
     defer s.deinit();
 
-    const off = [_][]const u8{
-        "PRAGMA foreign_keys = OFF;",
-        "PRAGMA defer_foreign_keys = ON;",
-        "PRAGMA ignore_check_constraints = ON;",
-    };
-    for (off) |sql| {
-        const mark = marks.check("prepare_raw: refused");
-        try std.testing.expect(!s.execute_raw(sql, &.{}, 0));
-        try mark.expect_hit();
-    }
     try std.testing.expect(!s.execute_raw("INSERT INTO children VALUES (7);", &.{}, 0));
     try std.testing.expectEqualStrings(
         "FOREIGN KEY constraint failed",
@@ -3594,6 +3570,72 @@ test "ready: foreign keys are checked, whatever a handler asks" {
     try std.testing.expect(s.execute_raw("INSERT INTO parents VALUES (7);", &.{}, 0));
     try std.testing.expect(s.execute_raw("INSERT INTO children VALUES (7);", &.{}, 0));
     try std.testing.expect(!s.execute_raw("DELETE FROM parents;", &.{}, 0));
+}
+
+test "authorizer: a handler's SQL runs no PRAGMA, one that reads or one read as a table" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    var path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/db.sqlite", .{dir});
+    var s = try SqliteStorageType(null).init(path);
+    defer s.deinit();
+
+    s.script_execute("CREATE TABLE things (id INTEGER);");
+    const pragmas = [_][]const u8{
+        "PRAGMA foreign_keys = OFF;",
+        "PRAGMA defer_foreign_keys = ON;",
+        "PRAGMA ignore_check_constraints = ON;",
+        "PRAGMA journal_mode = DELETE;",
+        "pragma main.JOURNAL_MODE = off;",
+        "PRAGMA synchronous = OFF;",
+        "PRAGMA synchronous(0);",
+        "PRAGMA locking_mode = EXCLUSIVE;",
+        "PRAGMA wal_checkpoint(TRUNCATE);",
+        "PRAGMA user_version = 7;",
+        "PRAGMA table_info(things);",
+        "PRAGMA quick_check;",
+        "PRAGMA journal_mode;",
+        "EXPLAIN PRAGMA journal_mode = DELETE;",
+        // No PRAGMA SQLite knows: refused all the same, and not run as
+        // nothing.
+        "PRAGMA no_such_pragma = 1;",
+    };
+    var out_buf: [4096]u8 = undefined;
+    for (pragmas) |sql| {
+        const mark = marks.check("prepare_raw: refused");
+        try std.testing.expect(!s.execute_raw(sql, &.{}, 0));
+        try mark.expect_hit();
+        const mark_read = marks.check("prepare_raw: refused");
+        try std.testing.expect(s.query_raw(sql, &.{}, 0, .query_all, &out_buf) == null);
+        try mark_read.expect_hit();
+    }
+    // As a table: prepared, and refused at its step, where SQLite
+    // prepares the PRAGMA behind it.
+    const tables = [_][]const u8{
+        "SELECT * FROM pragma_journal_mode;",
+        "SELECT * FROM pragma_table_info('things');",
+        "SELECT name FROM pragma_table_xinfo('tiger_web_revoked');",
+        "SELECT * FROM pragma_user_version;",
+        "SELECT * FROM pragma_optimize;",
+    };
+    for (tables) |sql| {
+        try std.testing.expect(s.query_raw(sql, &.{}, 0, .query_all, &out_buf) == null);
+        try std.testing.expect(!s.execute_raw(
+            "INSERT INTO things SELECT 1 WHERE EXISTS (SELECT 1 FROM pragma_user_version);",
+            &.{},
+            0,
+        ));
+    }
+    try std.testing.expectEqual(@as(i64, 0), test_count(&s, "SELECT count(*) FROM things"));
+    // Nothing was set, and the framework's own still run.
+    framework_statement_begin();
+    migrations.settings_assert(s.db);
+    framework_statement_end();
+    s.changes_check();
+    try std.testing.expectEqual(@as(u32, 0), s.data_version_unread);
 }
 
 test "authorizer: a handler's SQL makes, changes and drops no table" {

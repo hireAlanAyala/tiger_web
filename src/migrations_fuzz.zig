@@ -608,7 +608,7 @@ fn start(project: *Project, schema: *const migrations.Schema) !?migrations.Refus
         assert(refusal.applying == null);
         return refusal;
     }
-    storage.journal_begin();
+    if (storage.settings_begin()) |_| @panic("the settings were refused");
     if (migrations.migrate(storage.db, schema, &.{})) |refusal| return refusal;
     storage.ready();
     return null;

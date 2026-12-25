@@ -359,6 +359,7 @@ fn failure_say(checker: *Checker, file: u16, reason: *const migrations.Refusal.R
         .record_unreadable,
         .schema_differs,
         .unreadable,
+        .setting,
         => unreachable,
     }
 }
