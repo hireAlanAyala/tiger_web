@@ -6,7 +6,7 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
-- [#98](https://github.com/hireAlanAyala/tiger_web/pull/98)
+- [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
 
   `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run
   Kissly on Windows (WSL 2) and on a Mac (a Linux virtual machine). Before, a project in a folder
