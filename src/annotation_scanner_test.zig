@@ -1577,21 +1577,6 @@ test "status: a brace in the signature is not the body" {
     const ss_lines = try test_ts_statuses(content_lines);
     try std.testing.expectEqual(@as(u8, 2), ss_lines.len);
     try std.testing.expect(has_name(&ss_lines, "failed"));
-
-    // A render: its statuses are read from its body the same way.
-    const render =
-        \\// [render] .charge_payment
-        \\export function render(ctx: RenderContext & { extra: { a: 1 } }): string {
-        \\  switch (ctx.status) {
-        \\    case "failed": return "";
-        \\    case "ok": return "";
-        \\  }
-        \\}
-    ;
-    const rs = extract_statuses_from_body(test_body(render), ts_adapter.render_patterns);
-    try std.testing.expectEqual(@as(u8, 2), rs.len);
-    try std.testing.expect(has_name(&rs, "failed"));
-    try std.testing.expect(has_name(&rs, "ok"));
 }
 
 test "status: no body (no brace) still returns ok" {
@@ -1623,22 +1608,6 @@ test "render: extracts Zig switch arms" {
         \\}
     ;
     const ss = extract_statuses_from_body(test_body(content), zig_adapter.render_patterns);
-    try std.testing.expectEqual(@as(u8, 2), ss.len);
-    try std.testing.expect(has_name(&ss, "ok"));
-    try std.testing.expect(has_name(&ss, "not_found"));
-}
-
-test "render: extracts TS case statements" {
-    const content =
-        \\// [render] .get_product
-        \\export function render(ctx) {
-        \\    switch (ctx.status) {
-        \\        case "ok": return renderProduct(ctx);
-        \\        case "not_found": return "<div>Not found</div>";
-        \\    }
-        \\}
-    ;
-    const ss = extract_statuses_from_body(test_body(content), ts_adapter.render_patterns);
     try std.testing.expectEqual(@as(u8, 2), ss.len);
     try std.testing.expect(has_name(&ss, "ok"));
     try std.testing.expect(has_name(&ss, "not_found"));
@@ -2398,12 +2367,12 @@ test "ts handle: a status returned as a bare string is extracted" {
     try std.testing.expect(has_name(&statuses, "archived"));
 }
 
-test "statuses_collect: framework statuses first, the rest by name, each once" {
+test "statuses_collect: `ok` first, the rest by name, each once" {
     const op_statuses = [_]OperationStatuses{
         .{ .operation = "get_item", .statuses = &.{ "ok", "not_found" } },
         .{
             .operation = "archive_item",
-            .statuses = &.{ "archived", "not_found", "storage_error" },
+            .statuses = &.{ "archived", "not_found" },
         },
     };
     var diagnostics: Diagnostics = .{};
@@ -2418,13 +2387,13 @@ test "statuses_collect: framework statuses first, the rest by name, each once" {
 
     try std.testing.expectEqual(@as(u32, 0), diagnostics.errors_total);
 
-    const expected = [_][]const u8{ "ok", "storage_error", "archived", "not_found" };
+    const expected = [_][]const u8{ "ok", "archived", "not_found" };
     try std.testing.expectEqual(expected.len, statuses.items.len);
     for (expected, statuses.items) |name_expected, name| {
         try std.testing.expectEqualStrings(name_expected, name);
     }
 
-    // No handlers at all: the framework's statuses still exist.
+    // No handlers at all: `ok` still exists.
     var none = try statuses_collect(std.testing.allocator, &diagnostics, &.{}, &.{}, &.{});
     defer none.deinit();
 
@@ -3057,7 +3026,7 @@ test "project_zig_text: the project file is as zig fmt writes it" {
         .{ .name = "refund", .value = 10, .worker = true },
         .{ .name = "refunded", .value = 11, .submitted = true },
     };
-    const statuses = [_][]const u8{ "ok", "storage_error", "not_found" };
+    const statuses = [_][]const u8{ "ok", "not_found" };
     for ([_]?u32{ null, 8_192 }) |body_max| {
         const text = try scanner.project_zig_text(
             arena,
@@ -3163,7 +3132,7 @@ test "build digest: a bound function renamed changes the manifest and not the pr
         .{ .name = "root", .value = 0, .mutation = false },
         .{ .name = "get_item", .value = 1, .mutation = false },
     };
-    const statuses = [_][]const u8{ "ok", "storage_error" };
+    const statuses = [_][]const u8{"ok"};
     const sources = [_][]const u8{
         "export function route(req) { return { id: req.params.id }; }\n",
         "export function accept(req) { return { id: req.params.id }; }\n",

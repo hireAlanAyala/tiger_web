@@ -1357,6 +1357,8 @@ fn build_unit_tests(
         "src/annotation_body_checks.zig",
         "src/annotation_handle_checks.zig",
         "src/annotation_handle_checks_test.zig",
+        "src/annotation_render_checks.zig",
+        "src/annotation_render_checks_test.zig",
         "src/annotation_get_writes.zig",
         "src/annotation_sql.zig",
         "src/annotation_binding.zig",

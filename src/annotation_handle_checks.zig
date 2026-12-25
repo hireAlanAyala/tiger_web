@@ -10,6 +10,10 @@
 //! words. In a file of its own because the scanner and its body checks
 //! are near the 256 KiB a file may have (tidy, "tidy no large blobs").
 //!
+//! A sidecar's `[render]` is read by the same walk (`render_read`), for
+//! which statuses it tests; what is made of them is
+//! `annotation_render_checks.zig`'s.
+//!
 //! TypeScript only. A Zig handle's status is a field of its project's
 //! `Status` enum, which the Zig compiler holds it to; the scanner reads
 //! its statuses by its adapter's patterns (`extract_statuses_from_body`).
@@ -17,7 +21,9 @@
 //! What this reads is code: comments, strings, template literals and
 //! regular expressions are skipped whole, so a brace or a `return` in
 //! one is text. A `return` inside a template's `${...}` is in a function
-//! written there, so skipping the template loses none of the handle's.
+//! written there, so skipping the template loses none of the handle's. A
+//! render's test may be in one (`${ctx.status === "ok" ? a : b}`), so its
+//! walk skips the template's text and reads that code.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -78,6 +84,23 @@ pub const Write = struct {
     block: u32,
 };
 
+/// A test of a render's status: a `case "x":` of a `switch` on it, or a
+/// comparison of it with `"x"`, in the render's own code.
+pub const StatusTest = struct {
+    /// The literal, with its quotes.
+    literal: Span,
+    /// The branch it guards is that status's: a `case` or `===`. A `!==`
+    /// guards every other status, and says nothing of which.
+    covers: bool,
+
+    pub fn name(status_test: StatusTest, content: []const u8) []const u8 {
+        const text = status_test.literal.text(content);
+        assert(text.len >= 2);
+        assert(text[0] == '"' or text[0] == '\'');
+        return text[1 .. text.len - 1];
+    }
+};
+
 /// What `handle_read` read of one handle. Its lists are bounded by the
 /// handle's length: each entry is at a different place in it.
 pub const HandleCode = struct {
@@ -86,8 +109,11 @@ pub const HandleCode = struct {
     writes: std.ArrayList(Write),
     /// Its own words and marks, for how it ends (`return_missing_check`).
     tokens: std.ArrayList(handle_end.Token),
+    /// A render's tests of its status (`render_read`); none for a handle.
+    status_tests: std.ArrayList(StatusTest),
 
     pub fn deinit(code: *HandleCode) void {
+        code.status_tests.deinit();
         code.tokens.deinit();
         code.blocks.deinit();
         code.returns.deinit();
@@ -116,6 +142,31 @@ pub fn handle_read(
     function: Function,
     line_comment: []const u8,
 ) !HandleCode {
+    return function_read(allocator, content, function, line_comment, null);
+}
+
+/// A render, read as a handle is, with the tests of its status
+/// (`HandleCode.status_tests`): of `<context_name>.status`, in its own
+/// code. Null, a render that gives its context no name, has none.
+pub fn render_read(
+    allocator: std.mem.Allocator,
+    content: []const u8,
+    function: Function,
+    line_comment: []const u8,
+    context_name: ?[]const u8,
+) !HandleCode {
+    return function_read(allocator, content, function, line_comment, .{
+        .context_name = context_name,
+    });
+}
+
+fn function_read(
+    allocator: std.mem.Allocator,
+    content: []const u8,
+    function: Function,
+    line_comment: []const u8,
+    render: ?Render,
+) !HandleCode {
     assert(function.body.end <= content.len);
     assert(line_comment.len > 0);
     var walk: Walk = .{
@@ -126,8 +177,10 @@ pub fn handle_read(
             .returns = std.ArrayList(Return).init(allocator),
             .writes = std.ArrayList(Write).init(allocator),
             .tokens = std.ArrayList(handle_end.Token).init(allocator),
+            .status_tests = std.ArrayList(StatusTest).init(allocator),
         },
         .stack = std.ArrayList(Open).init(allocator),
+        .render = render,
     };
     errdefer walk.code.deinit();
     defer walk.stack.deinit();
@@ -152,18 +205,29 @@ pub fn handle_read(
         },
     }
     assert(walk.code.blocks.items.len >= 1);
+    if (render == null) assert(walk.code.status_tests.items.len == 0);
     return walk.code;
 }
 
+/// What a render's walk reads beside a handle's.
+const Render = struct { context_name: ?[]const u8 };
+
 /// A bracket that is open where the walk is: a brace (one of the
-/// handle's own blocks, or not), a parenthesis or a square bracket.
+/// handle's own blocks, or not), a parenthesis or a square bracket; and,
+/// in a render, the code of a template's `${` (`$`) and an arrow's body
+/// that is an expression (`>`), which no bracket opens or closes.
 const Open = struct {
     char: u8,
+    start: usize,
     /// The handle's own block the brace opens; null for any other.
     block: ?u32,
     /// For a `(`: the word just before it (`if`, `for`, a function's
     /// name), which says what a `{` after its `)` opens.
     word: ?Span,
+    /// In a render: the body of a function written inside it.
+    function: bool = false,
+    /// In a render: the body of a `switch` on its status.
+    status_switch: bool = false,
 };
 
 /// The last thing of code the walk passed, which says what a `{` opens
@@ -197,6 +261,15 @@ const Walk = struct {
     /// For an `else` the walk is just past: the chain of the branch in
     /// braces it follows, or null when it follows none.
     else_of: ?u32 = null,
+    /// Null for a handle.
+    render: ?Render,
+    /// Functions open that are written inside the render: while any is,
+    /// a test is not the render's own.
+    functions: u32 = 0,
+    /// The `switch` whose `)` the walk is past is on the status.
+    status_switch_pending: bool = false,
+    /// Past the last thing of code the walk passed.
+    code_end: usize = 0,
 
     fn run(walk: *Walk, start: usize, end: usize) !void {
         assert(start <= end);
@@ -223,9 +296,28 @@ const Walk = struct {
     /// One thing of code at `pos`, and where the next begins.
     fn step(walk: *Walk, pos: usize, end: usize) !usize {
         const content = walk.content;
-        const char = content[pos];
         if (code_skip(content, pos, end, walk.line_comment)) |skipped| return skipped;
+        if (std.ascii.isWhitespace(content[pos])) {
+            if (content[pos] == '\n' and walk.arrow_open() and
+                !line_goes_on(content, pos, walk.code_end, pos, end)) walk.arrows_close();
+            return pos + 1;
+        }
+        const next = try walk.code_step(pos, end);
+        assert(next > pos);
+        walk.code_end = next;
+        return next;
+    }
+
+    /// `step`, where neither white space nor a comment is.
+    fn code_step(walk: *Walk, pos: usize, end: usize) !usize {
+        const content = walk.content;
+        const char = content[pos];
+        if (char == '`' and walk.render != null) {
+            try walk.token(.other, pos);
+            return walk.template_text(pos + 1, end);
+        }
         if (char == '"' or char == '\'' or char == '`') {
+            try walk.status_test_reversed(pos, end);
             walk.previous = .{ .other = '"' };
             try walk.token(.other, pos);
             return @min(skip_string_literal(content, pos), end);
@@ -239,13 +331,15 @@ const Walk = struct {
         if (std.mem.startsWith(u8, content[pos..end], "=>")) {
             walk.previous = .arrow;
             try walk.token(.other, pos);
+            if (walk.render != null) try walk.arrow_expression_open(pos + 2, end);
             return pos + 2;
         }
         switch (char) {
             '{' => try walk.brace_open(pos),
             '(', '[' => try walk.bracket_open(pos),
-            '}', ')', ']' => try walk.close(pos),
-            else => if (!std.ascii.isWhitespace(char)) {
+            '}', ')', ']' => return walk.close(pos, end),
+            else => {
+                if (char == ',' or char == ';') walk.arrows_close();
                 try walk.token(switch (char) {
                     ';' => .semicolon,
                     ':' => .colon,
@@ -270,6 +364,7 @@ const Walk = struct {
         };
         try walk.token(if (member) .other else handle_end.Token.Kind.of_word(text), pos);
         if (!member) {
+            try walk.status_test_word(span, end);
             if (std.mem.eql(u8, text, "return") and walk.foreign == 0) {
                 try walk.code.returns.append(.{
                     .keyword = span,
@@ -310,10 +405,21 @@ const Walk = struct {
 
     fn brace_open(walk: *Walk, pos: usize) !void {
         assert(walk.content[pos] == '{');
+        const function = walk.render != null and walk.brace_function();
+        const status_switch = walk.status_switch_pending;
+        walk.status_switch_pending = false;
+        if (function) walk.functions += 1;
         const kind = walk.brace_kind();
         if (walk.foreign > 0 or kind == null) {
             try walk.token(.group, pos);
-            try walk.stack.append(.{ .char = '{', .block = null, .word = null });
+            try walk.stack.append(.{
+                .char = '{',
+                .start = pos,
+                .block = null,
+                .word = null,
+                .function = function,
+                .status_switch = status_switch,
+            });
             walk.foreign += 1;
         } else {
             try walk.token(.block_open, pos);
@@ -325,7 +431,14 @@ const Walk = struct {
                 .start = pos,
                 .end = pos,
             });
-            try walk.stack.append(.{ .char = '{', .block = block, .word = null });
+            try walk.stack.append(.{
+                .char = '{',
+                .start = pos,
+                .block = block,
+                .word = null,
+                .function = function,
+                .status_switch = status_switch,
+            });
         }
         walk.previous = .{ .other = '{' };
     }
@@ -387,28 +500,234 @@ const Walk = struct {
             else => null,
         };
         try walk.token(.group, pos);
-        try walk.stack.append(.{ .char = char, .block = null, .word = before });
+        try walk.stack.append(.{ .char = char, .start = pos, .block = null, .word = before });
         walk.foreign += 1;
         walk.previous = .{ .other = char };
     }
 
-    /// A closing bracket. One that closes nothing open (code the
-    /// language's own compiler refuses) is passed over.
-    fn close(walk: *Walk, pos: usize) !void {
+    /// A closing bracket, and where the code after it begins. One that
+    /// closes nothing open (code the language's own compiler refuses) is
+    /// passed over.
+    fn close(walk: *Walk, pos: usize, end: usize) !usize {
         const char = walk.content[pos];
+        walk.arrows_close();
         const open = walk.stack.pop() orelse {
             walk.previous = .{ .other = char };
-            return;
+            return pos + 1;
         };
+        if (open.function) walk.functions -= 1;
         if (open.block) |block| {
             try walk.token(.block_close, pos);
             walk.code.blocks.items[block].end = pos + 1;
             walk.previous = .{ .close_brace = walk.code.blocks.items[block].chain };
-            return;
+            return pos + 1;
         }
         assert(walk.foreign > 0);
         walk.foreign -= 1;
+        // The template the code was in goes on.
+        if (open.char == '$') return walk.template_text(pos + 1, end);
         walk.previous = if (char == ')') .{ .close_paren = open.word } else .{ .other = char };
+        if (char == ')' and open.word != null) {
+            if (std.mem.eql(u8, open.word.?.text(walk.content), "switch")) {
+                walk.status_switch_pending = walk.status_only(open.start + 1, pos);
+            }
+        }
+        return pos + 1;
+    }
+
+    // -----------------------------------------------------------------
+    // A render's tests of its status. All of this is of a render's walk
+    // alone: a handle's reads a template whole, and no test.
+    // -----------------------------------------------------------------
+
+    /// A template's text from `from`: to past its closing backtick, or
+    /// into the code of its next `${`, which the walk reads as any other
+    /// and whose `}` goes on with the text (`close`).
+    fn template_text(walk: *Walk, from: usize, end: usize) !usize {
+        assert(walk.render != null);
+        const content = walk.content;
+        var pos = from;
+        while (pos < end) : (pos += 1) {
+            if (content[pos] == '\\') {
+                pos += 1;
+            } else if (content[pos] == '`') {
+                break;
+            } else if (std.mem.startsWith(u8, content[pos..end], "${")) {
+                try walk.stack.append(.{
+                    .char = '$',
+                    .start = pos + 1,
+                    .block = null,
+                    .word = null,
+                });
+                walk.foreign += 1;
+                walk.previous = .{ .other = '(' };
+                return pos + 2;
+            }
+        }
+        walk.previous = .{ .other = '"' };
+        return @min(pos + 1, end);
+    }
+
+    /// Past an arrow's `=>`: when its body is an expression, a function
+    /// that no bracket opens. It ends at the `,` or `;` after it, at the
+    /// bracket that closes around it, or with its line (`line_goes_on`).
+    fn arrow_expression_open(walk: *Walk, from: usize, end: usize) !void {
+        assert(walk.render != null);
+        const pos = code_next(walk.content, from, end, walk.line_comment);
+        if (pos == end or walk.content[pos] == '{') return;
+        try walk.stack.append(.{
+            .char = '>',
+            .start = pos,
+            .block = null,
+            .word = null,
+            .function = true,
+        });
+        walk.functions += 1;
+        walk.foreign += 1;
+    }
+
+    fn arrow_open(walk: *const Walk) bool {
+        const depth = walk.stack.items.len;
+        return depth > 0 and walk.stack.items[depth - 1].char == '>';
+    }
+
+    /// The arrows whose expression ends here: `a => b => c` is two.
+    fn arrows_close(walk: *Walk) void {
+        while (walk.arrow_open()) {
+            _ = walk.stack.pop();
+            walk.functions -= 1;
+            walk.foreign -= 1;
+        }
+    }
+
+    /// Whether a `{` the walk is at opens a function's body, or a
+    /// class's, by what came before it: not a block of a statement, nor
+    /// an object literal, which is where an expression is.
+    fn brace_function(walk: *const Walk) bool {
+        return switch (walk.previous) {
+            .arrow => true,
+            .none, .close_brace => false,
+            .close_paren => |before| !word_among(walk.content, before, &.{
+                "if", "for", "while", "switch", "catch", "with",
+            }),
+            // The last word of a return type, or a class's name.
+            .word => |before| !word_among(walk.content, before, &.{
+                "else",  "do",     "try",    "finally", "catch", "return", "throw", "typeof",
+                "case",  "in",     "of",     "new",     "void",  "delete", "await", "yield",
+                "const", "import", "export", "default",
+            }),
+            // The end of a return type: `Promise<x>`, `x[]`, `{ x: y }`, `"x"`.
+            .other => |other| other == '>' or other == ']' or other == '}' or
+                other == '"',
+        };
+    }
+
+    /// `<context>.status` whose first word is at `start`, whole: past it,
+    /// or null. A member of the status (`ctx.status.length`), or a call
+    /// of it, is not the status.
+    fn status_end(walk: *const Walk, start: usize, end: usize) ?usize {
+        const name = (walk.render orelse return null).context_name orelse return null;
+        assert(name.len > 0);
+        const content = walk.content;
+        if (!word_is(content, start, end, name)) return null;
+        const dot = code_next(content, start + name.len, end, walk.line_comment);
+        if (dot == end or content[dot] != '.') return null;
+        const member = code_next(content, dot + 1, end, walk.line_comment);
+        if (!word_is(content, member, end, "status")) return null;
+        const member_end = member + "status".len;
+        const next = code_next(content, member_end, end, walk.line_comment);
+        if (next < end and std.mem.indexOfScalar(u8, ".[(?!", content[next]) != null) {
+            // `ctx.status !== "x"` and `ctx.status ? a : b` go on with
+            // an operator; `ctx.status?.length` and `ctx.status!` do not.
+            if (std.mem.startsWith(u8, content[next..end], "!==")) return member_end;
+            if (content[next] == '?' and !std.mem.startsWith(u8, content[next..end], "?.")) {
+                return member_end;
+            }
+            return null;
+        }
+        return member_end;
+    }
+
+    /// Whether the code from `start` to `end`, a `switch`'s subject, is
+    /// the status, with a type after it (`ctx.status as Status`) or not.
+    fn status_only(walk: *const Walk, start: usize, end: usize) bool {
+        const from = code_next(walk.content, start, end, walk.line_comment);
+        const past = walk.status_end(from, end) orelse return false;
+        const next = code_next(walk.content, past, end, walk.line_comment);
+        return next == end or word_is(walk.content, next, end, "as");
+    }
+
+    /// At a word: `ctx.status === "x"`, or `!==`; or `case "x":` of a
+    /// `switch` on the status.
+    fn status_test_word(walk: *Walk, word_span: Span, end: usize) !void {
+        if (walk.render == null or walk.functions > 0) return;
+        const content = walk.content;
+        if (std.mem.eql(u8, word_span.text(content), "case")) {
+            const depth = walk.stack.items.len;
+            if (depth == 0 or !walk.stack.items[depth - 1].status_switch) return;
+            const literal = walk.literal_at(word_span.end, end) orelse return;
+            const colon = code_next(content, literal.end, end, walk.line_comment);
+            if (colon == end or content[colon] != ':') return;
+            try walk.code.status_tests.append(.{ .literal = literal, .covers = true });
+            return;
+        }
+        if (walk.operand_applied()) return;
+        const status_past = walk.status_end(word_span.start, end) orelse return;
+        const operator = walk.equality_at(status_past, end) orelse return;
+        const literal = walk.literal_at(operator.end, end) orelse return;
+        if (walk.operand_goes_on(literal.end, end)) return;
+        try walk.code.status_tests.append(.{ .literal = literal, .covers = operator.equal });
+    }
+
+    /// At a string: `"x" === ctx.status`, or `!==`.
+    fn status_test_reversed(walk: *Walk, pos: usize, end: usize) !void {
+        if (walk.render == null or walk.functions > 0) return;
+        if (walk.operand_applied()) return;
+        const literal = walk.literal_at(pos, end) orelse return;
+        const operator = walk.equality_at(literal.end, end) orelse return;
+        const status_start = code_next(walk.content, operator.end, end, walk.line_comment);
+        const status_past = walk.status_end(status_start, end) orelse return;
+        if (walk.operand_goes_on(status_past, end)) return;
+        try walk.code.status_tests.append(.{ .literal = literal, .covers = operator.equal });
+    }
+
+    /// Something before an operand that binds to it closer than `===`
+    /// does (`typeof ctx.status === "string"`, `"a" + "b" === ...`): what
+    /// is compared is not the operand.
+    fn operand_applied(walk: *const Walk) bool {
+        return switch (walk.previous) {
+            .word => |before| word_among(walk.content, before, &.{ "typeof", "void", "await" }),
+            .other => |other| std.mem.indexOfScalar(u8, "+-*/%!~", other) != null,
+            .none, .arrow, .close_brace, .close_paren => false,
+        };
+    }
+
+    /// The same, after it (`ctx.status === "a" + b`, `"a".length`).
+    fn operand_goes_on(walk: *const Walk, from: usize, end: usize) bool {
+        const next = code_next(walk.content, from, end, walk.line_comment);
+        if (next == end) return false;
+        return std.mem.indexOfScalar(u8, "+-*/%.[(", walk.content[next]) != null;
+    }
+
+    /// The string literal that is the next code from `from`.
+    fn literal_at(walk: *const Walk, from: usize, end: usize) ?Span {
+        const content = walk.content;
+        const start = code_next(content, from, end, walk.line_comment);
+        if (start == end) return null;
+        if (content[start] != '"' and content[start] != '\'') return null;
+        const past = skip_string_literal(content[0..end], start);
+        if (past < start + 2 or content[past - 1] != content[start]) return null;
+        return .{ .start = @intCast(start), .end = @intCast(past) };
+    }
+
+    const Equality = struct { equal: bool, end: usize };
+
+    fn equality_at(walk: *const Walk, from: usize, end: usize) ?Equality {
+        const start = code_next(walk.content, from, end, walk.line_comment);
+        const rest = walk.content[start..end];
+        if (std.mem.startsWith(u8, rest, "===")) return .{ .equal = true, .end = start + 3 };
+        if (std.mem.startsWith(u8, rest, "!==")) return .{ .equal = false, .end = start + 3 };
+        return null;
     }
 
     /// The innermost of the handle's own blocks open: the body when
@@ -433,6 +752,38 @@ const Walk = struct {
         };
     }
 };
+
+/// Whether the word at `span` is one of `words`; no word is none.
+fn word_among(content: []const u8, span: ?Span, words: []const []const u8) bool {
+    const text = (span orelse return false).text(content);
+    for (words) |among| {
+        if (std.mem.eql(u8, text, among)) return true;
+    }
+    return false;
+}
+
+/// Whether the whole word at `start` is `wanted`.
+fn word_is(content: []const u8, start: usize, end: usize, wanted: []const u8) bool {
+    assert(start <= end);
+    if (!std.mem.startsWith(u8, content[start..end], wanted)) return false;
+    const past = start + wanted.len;
+    return past == end or !is_identifier_char(content[past]);
+}
+
+/// The next code from `from`, past white space and comments, or `end`.
+fn code_next(content: []const u8, from: usize, end: usize, line_comment: []const u8) usize {
+    assert(from <= end);
+    var pos = from;
+    while (pos < end) {
+        if (std.ascii.isWhitespace(content[pos])) {
+            pos += 1;
+        } else {
+            pos = code_skip(content, pos, end, line_comment) orelse return pos;
+        }
+    }
+    assert(pos == end);
+    return end;
+}
 
 /// Past a comment at `pos`, or null when none begins there.
 fn code_skip(content: []const u8, pos: usize, end: usize, line_comment: []const u8) ?usize {
