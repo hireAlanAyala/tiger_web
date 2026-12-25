@@ -1674,7 +1674,7 @@ fn prefetch_assigned_site(body: []const u8, name: []const u8, line_comment: []co
 
 /// The first position at or after `start` that is neither whitespace
 /// nor in a comment.
-fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const u8) usize {
+pub fn skip_space_and_comments(body: []const u8, start: usize, line_comment: []const u8) usize {
     assert(start <= body.len);
     assert(line_comment.len > 0);
     var pos = start;

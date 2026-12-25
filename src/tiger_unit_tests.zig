@@ -51,6 +51,8 @@ comptime {
     _ = @import("annotation_body_checks.zig");
     _ = @import("annotation_handle_checks.zig");
     _ = @import("annotation_handle_checks_test.zig");
+    _ = @import("annotation_render_checks.zig");
+    _ = @import("annotation_render_checks_test.zig");
     _ = @import("annotation_handle_end.zig");
     _ = @import("annotation_get_writes.zig");
     _ = @import("annotation_statuses.zig");
@@ -136,6 +138,7 @@ comptime {
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
     _ = @import("framework/wire_vectors.zig");
+    _ = @import("framework/rust_constants.zig");
     _ = @import("framework/files.zig");
     _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");

@@ -52,9 +52,9 @@
 8192 memset x2 state_machine.StateMachineType.init  # startup: the revoked sessions, read from the database and kept
 7480 memcpy x1 main.server_run  # startup: the storage, returned by `open`
 7456 memset x1 main.server_run  # startup: the storage, before it is opened
-5616 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
+5568 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
 5396 memset x1 framework.server.ServerType.request_take  # failure: a cross-site write refused, with --failures-on-page only
-4368 memset x1 trace.init  # startup: the tracer
+4320 memset x1 trace.init  # startup: the tracer
 4192 memset x1 framework.server.ServerType.poll_shm  # worker: its place let go, once for a run that ended
 4192 memset x1 framework.worker_dispatch.WorkerDispatchType.free  # worker: its place let go, once for a run that ended
 4134 memset x1 framework.server_workers.ServerWorkersType.run_ended_append  # worker: how it ended, for the log, once for a run that ended

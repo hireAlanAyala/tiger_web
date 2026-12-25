@@ -62,7 +62,6 @@ const grade_item_source =
     \\  switch (ctx.status) {
     \\    case "passed":
     \\    case "low":
-    \\    case "ok":
     \\      page.html(`<p>grade=${ctx.status}</p>`); return;
     \\  }
     \\  page.html("");

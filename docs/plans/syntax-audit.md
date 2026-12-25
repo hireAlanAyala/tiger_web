@@ -855,8 +855,8 @@ operation succeeded, not that the worker's job is done.
   `UPDATE`, `DELETE` or upsert says its rows (`write_rows_unstated`,
   `.expectRows(n)`); `ctx.body` is `ctx.data`.
 - Write ownership is not built.
-- The guide does not say that a status is not a rollback, nor what
-  `"ok"` means after a dispatch.
+- The guide says that a refusal saves nothing, and since 2026-12-25 what
+  `"ok"` means after a dispatch (`where-a-rule-goes.md`).
 
 ## 5. Statuses
 
@@ -951,11 +951,18 @@ wire as its name, not a number.
   status, or one the build did not read in it, fails with nothing saved
   (cause `status_unknown`). Each operation has its own list now, in the
   project file and the sidecar's table (`operation_statuses`,
-  `statuses`). Open: the render checked both ways.
-- `storage_error` is still in every project's list from an earlier
-  design, though no render is given it.
-- The guide does not say what a status is not (an HTTP status, a
-  rollback as things stand).
+  `statuses`). The render is checked both ways, 2026-12-25
+  (`annotation_render_checks.zig`): `render_status_missing` and
+  `render_status_unreturned`, by the render's own tests of
+  `ctx.status`. All four are built.
+- `storage_error`, in every project's list from an earlier design though
+  no render was given it, is gone (2026-12-25). A status is written
+  everywhere by its name, so no log, failure record or database holds
+  the number it had.
+- The guide says what a status is not, an HTTP status, and what `"ok"`
+  means after a dispatch (`where-a-rule-goes.md`, 2026-12-25).
+
+Nothing of this piece is owed.
 
 ## 6. Render
 

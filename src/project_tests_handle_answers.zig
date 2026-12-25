@@ -3,12 +3,13 @@
 //!
 //! The build refuses a handle that can end without a status
 //! (`handle_return_missing`) and a GET's that writes (`get_writes`), the
-//! route's match shown beside. What no reading of the code sees, here a
-//! status or a session spread into the returned object, is held at run
-//! time under `tiger-web dev`, with the real sidecar: an answer with no
-//! status, one with a status the build did not read, and a GET that
-//! signs the browser out each fail, nothing of them saved, the failure
-//! page saying why.
+//! route's match shown beside, and a render that does not cover its
+//! handle's statuses, or tests for one that is none of them. What no
+//! reading of the code sees, here a status or a session spread into the
+//! returned object, is held at run time under `tiger-web dev`, with the
+//! real sidecar: an answer with no status, one with a status the build
+//! did not read, and a GET that signs the browser out each fail, nothing
+//! of them saved, the failure page saying why.
 //!
 //! In a file of its own, imported by `project_tests.zig` (its head).
 
@@ -71,6 +72,41 @@ const get_writes_source = imports ++
     \\
     \\// [render] .peek
     \\export function render(_ctx: RenderContext, page: Page): void { page.html("peeked"); }
+    \\
+;
+
+/// A render whose second test is not of a status of its handle: the one
+/// below, which returns `ok` and `gone`, or none, which answers `ok`. The
+/// `[handle]` is on line 14, its function, when it has one, a line more.
+fn render_source(comptime handle: []const u8, comptime status: []const u8) []const u8 {
+    return imports ++
+        \\// [route] .look
+        \\// match GET /look/:id
+        \\export function route(req: RouteRequest): RouteResult | null {
+        \\  return { id: req.params.id, data: {} };
+        \\}
+        \\
+        \\// [prefetch] .look
+        \\export function prefetch() { return {}; }
+        \\
+        \\// [handle] .look
+        \\
+    ++ handle ++
+        \\
+        \\// [render] .look
+        \\export function render(ctx: RenderContext, page: Page): void {
+        \\  if (ctx.status === "ok") page.html("seen");
+        \\  if (ctx.status === "
+    ++ status ++
+        \\") page.html("gone");
+        \\}
+        \\
+    ;
+}
+const look_missing_source = render_source(look_handle, "goen");
+const look_unreturned_source = render_source("", "gone");
+const look_handle =
+    \\export const handle = (ctx: HandleContext) => ctx.now > 0 ? "ok" : "gone";
     \\
 ;
 
@@ -150,6 +186,20 @@ test "scaffolded project: a handle that ends with no status, or a GET that write
     try project_tests.build_refused(shell, project, "src/peek.ts", get_writes_source, .{
         .kind = "get_writes",
         .place = "src/peek.ts:16:3",
+    });
+    // A render held to its handle's statuses, both ways, and to the `ok`
+    // that a handle with no function answers.
+    try project_tests.build_refused(shell, project, "src/look.ts", look_missing_source, .{
+        .kind = "render_status_missing",
+        .place = "src/look.ts:17:4",
+    });
+    try project_tests.build_refused(shell, project, "src/look.ts", look_missing_source, .{
+        .kind = "render_status_unreturned",
+        .place = "src/look.ts:20:22",
+    });
+    try project_tests.build_refused(shell, project, "src/look.ts", look_unreturned_source, .{
+        .kind = "render_status_unreturned",
+        .place = "src/look.ts:19:22",
     });
 
     var dir = try std.fs.openDirAbsolute(project, .{});

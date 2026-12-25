@@ -647,11 +647,6 @@ pub const MessageResponse = struct {
         .result = .{ .empty = {} },
     };
 
-    pub const storage_error = MessageResponse{
-        .status = .storage_error,
-        .result = .{ .empty = {} },
-    };
-
     pub const invalid_code = MessageResponse{
         .status = .invalid_code,
         .result = .{ .empty = {} },

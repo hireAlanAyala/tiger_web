@@ -172,17 +172,16 @@ pub const Operation = enum(u16) {
 /// stored anywhere and may change between builds.
 pub const Status = enum(u8) {
     ok = 1,
-    storage_error = 2,
-    code_expired = 3,
-    ignored = 4,
-    insufficient_inventory = 5,
-    invalid_code = 6,
-    not_found = 7,
-    not_retryable = 8,
-    not_signed_in = 9,
-    order_not_pending = 10,
-    too_many_products = 11,
-    version_conflict = 12,
+    code_expired = 2,
+    ignored = 3,
+    insufficient_inventory = 4,
+    invalid_code = 5,
+    not_found = 6,
+    not_retryable = 7,
+    not_signed_in = 8,
+    order_not_pending = 9,
+    too_many_products = 10,
+    version_conflict = 11,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -880,4 +879,4 @@ pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x0172fa1bbf21d1f5d755db18c7f42cd9;
+pub const build_digest: u128 = 0x1483e042e16936dc49d81d16a3c0bcfd;

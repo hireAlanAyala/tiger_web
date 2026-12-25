@@ -70,7 +70,8 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
    with the handler's writes. Either the order and the request for its
    charge are both saved, or neither is. If the handler throws, or one
    of its writes is refused, the request fails and the worker is never
-   run.
+   run. So `"ok"` here means that the charge was asked for, not that the
+   card was charged: the page says "Payment is being taken".
 2. **The worker**, `[worker] .charge_payment`: one `async` function,
    and nothing else. It may `await`, call other services, and read the
    database (`db.query`, `db.queryAll`). It cannot write. It ends by

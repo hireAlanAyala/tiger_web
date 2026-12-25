@@ -86,7 +86,6 @@ const archive_item_source =
     \\export function render(ctx: RenderContext, page: Page): void {
     \\  switch (ctx.status) {
     \\    case "archived":
-    \\    case "ok":
     \\      page.html(`<p>status=${ctx.status}</p>`); return;
     \\  }
     \\  page.html("");

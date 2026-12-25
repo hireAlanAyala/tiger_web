@@ -734,8 +734,23 @@ error[render_status_missing]: a [render] does not show a status its [handle] ret
   |                                      ^^^^^^^^ returned here
   |
   = in: [render] .place_order
-  = why: the build checks that every outcome of a handle has a page, branch by branch
-  = help: add a branch for it: `case "sold_out":` or `if (ctx.status === "sold_out")`
+  = why: the build checks that every outcome of a handle has a branch, by the render's own tests of `ctx.status`; a copy of it, a `default` and another function's tests are not read
+  = help: add a branch for it: `case "sold_out":` in a `switch (ctx.status)`, or `if (ctx.status === "sold_out")`
+
+error[render_status_unreturned]: a [render] tests for a status its [handle] does not return
+  --> src/orders.ts:10:10
+   |
+ 9 |   switch (ctx.status) {
+10 |     case "soldout": page.html("Sold out"); return;
+   |          ^^^^^^^^^ never the status here
+  --> src/orders.ts:1:4
+   |
+ 1 | // [handle] .place_order
+   |    ^^^^^^^^^^^^^^^^^^^^^ the handle, which returns no such status
+   |
+   = in: [render] .place_order
+   = why: a render is given only a status its handle returns (`ok` alone when no function is under the [handle]), so this test always comes out the same: a typo, or what is left of a status that is gone
+   = help: write `sold_out`, which the handle returns, or remove the test
 
 error[status_not_literal]: a [handle] returns a status the build cannot read
  --> src/orders.ts:4:10
@@ -843,7 +858,7 @@ error[statuses_too_many]: a project's handlers return more statuses than a proje
   |           ^^^^^^^^^^^^^^^^^^^^^ `gift_wrap_unavailable` is one past the limit
   |
   = in: [handle] .place_order
-  = why: the server holds an action's status in one byte, and keeps two of its values for the framework's own statuses
+  = why: the server holds an action's status in one byte, and one of its values is `ok`, which every project has
   = help: let actions share statuses (`not_found`, `invalid`) rather than each its own
 
 error[worker_not_declared]: a [handle] dispatches a worker that does not exist

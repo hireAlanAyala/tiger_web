@@ -255,6 +255,13 @@ const Errors = struct {
         );
     }
 
+    pub fn add_rust_unsafe_allowed(errors: *Errors, file: SourceFile, offset: usize) void {
+        errors.emit(
+            "{s}:{d}: error: lifts deny(unsafe_code); see tidy's rust_unsafe_files\n",
+            .{ file.path, file.line_number(offset) },
+        );
+    }
+
     pub fn add_assert_cost(errors: *Errors, file: SourceFile, line_index: usize) void {
         errors.emit(
             "{s}:{d}: error: assert walks bytes (std.mem); gate it with constants.verify\n",
@@ -334,6 +341,13 @@ fn tidy_file(
             tidy_dead_declarations(file, &tree, counter, errors);
         }
         tidy_ast(file, &tree, errors);
+    }
+    if (file.has_extension(".rs")) {
+        tidy_lines(file, errors);
+        tidy_trailing_whitespace(file, errors);
+        tidy_reminders(file, errors);
+        tidy_rust_reminders(file, errors);
+        tidy_rust_unsafe(file, &rust_unsafe_files, errors);
     }
     if (file.has_extension(".md")) {
         tidy_markdown_title(file, errors);
@@ -453,6 +467,14 @@ fn tidy_banned(file: SourceFile, errors: *Errors) void {
         }
     }
 
+    tidy_reminders(file, errors);
+}
+
+/// Tiger-web addition: split out of `tidy_banned` so that the Rust SDK's
+/// files (`.rs`), which take none of the Zig bans, take the reminders.
+fn tidy_reminders(file: SourceFile, errors: *Errors) void {
+    if (std.mem.eql(u8, file.path, "src/tidy.zig")) return;
+
     // Reminders:
     // Do use FIXME comments proactively while iterating on the code when you want to make sure
     // something is revisited before getting into the main branch.
@@ -478,6 +500,99 @@ fn tidy_banned(file: SourceFile, errors: *Errors) void {
             }
         }
     }
+}
+
+/// Tiger-web addition (no TB analog): Rust's own forms of the reminders
+/// above. `dbg!` prints values, and `todo!` and `unimplemented!` are
+/// code shipped expecting to be written later.
+fn tidy_rust_reminders(file: SourceFile, errors: *Errors) void {
+    assert(file.has_extension(".rs"));
+    inline for (.{ "dbg!(", "todo!(", "unimplemented!(" }) |banned| {
+        if (std.mem.indexOf(u8, file.text, banned)) |offset| {
+            errors.add_banned_reminder(file, offset, banned);
+        }
+    }
+}
+
+test tidy_rust_reminders {
+    try check_tidy_file(
+        "packages/rust/kissly/src/example.rs",
+        "pub fn f() -> u32 {\n    dbg!(1);\n    todo!()\n}\n",
+        snap(@src(),
+            \\packages/rust/kissly/src/example.rs:2: error: leftover dbg!(, remove before merge
+            \\packages/rust/kissly/src/example.rs:3: error: leftover todo!(, remove before merge
+            \\
+        ),
+    );
+}
+
+/// Tiger-web addition (no TB analog): trailing whitespace, in a language
+/// whose formatter does not remove it everywhere (rustfmt does not touch
+/// comments' or string literals' text).
+fn tidy_trailing_whitespace(file: SourceFile, errors: *Errors) void {
+    var line_iterator = mem.splitScalar(u8, file.text, '\n');
+    var line_index: usize = 0;
+    while (line_iterator.next()) |line| : (line_index += 1) {
+        if (std.mem.endsWith(u8, line, " ")) {
+            errors.add_trailing_whitespace(file, line_index);
+        }
+    }
+}
+
+test tidy_trailing_whitespace {
+    try check_tidy_file(
+        "packages/rust/kissly/src/example.rs",
+        "/// A comment. \npub const X: u32 = 1;\n",
+        snap(@src(),
+            \\packages/rust/kissly/src/example.rs:1: error: trailing whitespace
+            \\
+        ),
+    );
+}
+
+/// The Rust SDK's files that may hold `unsafe`: to be the shared
+/// memory's map (`shm.rs`) and the kernel's filter (`sandbox_linux.rs`),
+/// each added here with it. None yet.
+const rust_unsafe_files = [_][]const u8{};
+
+/// Tiger-web addition (no TB analog): the Rust SDK's root denies
+/// `unsafe_code` (`packages/rust/kissly/src/lib.rs`), so rustc refuses
+/// `unsafe` in every module that does not lift the lint, and clippy's
+/// `undocumented_unsafe_blocks` requires a `// SAFETY:` comment on each
+/// block in a module that does. What neither sees is which modules lift
+/// it: here, only the files named in `files`, each with an attribute of
+/// its own at its top (`#![allow(unsafe_code)]`), so that the file says
+/// so itself; an `allow`, `expect` or `warn` of the lint anywhere else, on
+/// a `mod` line or an item, is refused.
+fn tidy_rust_unsafe(file: SourceFile, files: []const []const u8, errors: *Errors) void {
+    assert(file.has_extension(".rs"));
+    for (files) |allowed| {
+        if (std.mem.eql(u8, file.path, allowed)) return;
+    }
+    inline for (.{ "allow(unsafe_code", "expect(unsafe_code", "warn(unsafe_code" }) |lift| {
+        if (std.mem.indexOf(u8, file.text, lift)) |offset| {
+            errors.add_rust_unsafe_allowed(file, offset);
+        }
+    }
+}
+
+test tidy_rust_unsafe {
+    const text = "#![deny(unsafe_code)]\n\n#[allow(unsafe_code)]\nmod shm;\n";
+    try check_tidy_file(
+        "packages/rust/kissly/src/lib.rs",
+        text,
+        snap(@src(),
+            \\packages/rust/kissly/src/lib.rs:3: error: lifts deny(unsafe_code); see tidy's rust_unsafe_files
+            \\
+        ),
+    );
+    // A file the list names may.
+    var errors: Errors = .{ .captured = .{} };
+    defer errors.captured.?.deinit(std.testing.allocator);
+
+    const file: SourceFile = .{ .path = "packages/rust/kissly/src/shm.rs", .text = text };
+    tidy_rust_unsafe(file, &.{"packages/rust/kissly/src/shm.rs"}, &errors);
+    try std.testing.expectEqual(0, errors.count);
 }
 
 /// Tiger-web addition (no TB analog): every `*_benchmark.zig` file must
@@ -2073,6 +2188,7 @@ test "tidy extensions" {
         .{".sql"}, // storage/schema.sql, templates/ts/schema.sql
         .{".bin"}, // packages/vectors/*.bin (cross-language test vectors)
         .{".litmus"}, // docs/internal/models/handoff/*.litmus (herd7's tests of rule H)
+        .{".lock"}, // packages/rust/kissly/Cargo.lock (the Rust SDK's committed lockfile)
         // .dockerignore is a dotfile, not an extension — handled in exceptions below.
     });
 
