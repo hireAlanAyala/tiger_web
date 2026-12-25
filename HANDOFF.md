@@ -195,7 +195,12 @@ machine." The order the owner set, with where each is written down:
 
 - It has the correctness tools for an application
   (`docs/plans/developer-primitives.md`, phase 4), which come before
-  the work of releasing.
+  the work of releasing. They are "the next most important thing": ahead
+  of what is left of item 1 above, but for the four pieces being built
+  that day (assertions, SQL's clock and randomness, the render's
+  statuses, a mutation's time).
+- No database without SQL, for now, as the database of record
+  (`docs/internal/decision-build-rules.md`).
 - "Multi languages are important": the adapters for other languages
   keep their place in the order above, before someone else runs it. A
   suggestion to move them after the first person was not taken.

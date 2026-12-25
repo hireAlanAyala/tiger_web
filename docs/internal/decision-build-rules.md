@@ -154,11 +154,11 @@ pages and the log rest on it. The contract is written before a second
 database is; no code moves for it until there is one, because a seam
 drawn from one example is a guess.
 
-**A database without tables or SQL.** Not ruled by the owner. The
-recommendation is no, for the database of record: the checks of queries
-against tables, of foreign keys and of migrations would have nothing to
-stand on. A cache or a search index is reached from a worker, and SQL
-keeps the truth.
+**A database without tables or SQL.** Ruled out for now, as the
+database of record (owner, 2026-12-25): the checks of queries against
+tables, of foreign keys and of migrations would have nothing to stand
+on. So the adapter's contract may assume SQL. A cache or a search index
+is reached from a worker, and SQL keeps the truth.
 
 **A tool we ask** (SQLite, tree-sitter, node, the Zig compiler).
 Brought up to date on purpose. A rule that quotes such a tool must have

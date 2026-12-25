@@ -240,9 +240,11 @@ reproduces. Neither replaces the other.
 ### 4. Simulating the application
 
 **The next big gap (owner, 2026-12-25), under the principle in
-`docs/internal/decision-correctness-tools.md`.** To be designed first,
-by a fresh Fable session after 2026-12-30 13:00, then both advisers,
-then the owner, who rules on any command. The questions for it:
+`docs/internal/decision-correctness-tools.md`, and the next most
+important thing to build (owner, 2026-12-25, later that day), ahead of
+what is left of the syntax audit.** To be designed first, by a fresh
+Fable session, then both advisers, then the owner, who rules on any
+command. The questions for it:
 
 - Where sensible inputs come from. The build knows an operation, its
   route and its statuses, and not the shape of its body; types are
