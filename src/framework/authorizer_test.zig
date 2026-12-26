@@ -6,6 +6,7 @@
 //! `sim_sidecar_sql_values.zig`. At the build: `annotation_queries_test.zig`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const authorizer = @import("authorizer.zig");
@@ -379,6 +380,36 @@ test "side effects: the connection's random and randomblob are SQLite's for a wo
     try testing.expectEqual(@as(i64, 1), proto.read_value(told, told_pos).?.value.integer);
 }
 
+/// How long a child that is to stop is given: it does a millisecond's
+/// work. The longest a busy machine should ever make of that.
+const child_stop_max_ms = 30 * std.time.ms_per_s;
+
+/// The status a child stopped with. One that does not stop is killed
+/// and fails its test with what it was doing, where waiting for it held
+/// CI for hours: on aarch64 Linux a panic can write its trace without
+/// end, since Zig 0.14.1's unwinder leaves where a frame starts out of
+/// what `DW_CFA_restore_state` restores (std/debug/SelfInfo.zig).
+fn child_stopped(child: std.posix.pid_t) !u32 {
+    assert(child > 0);
+    var timer = try std.time.Timer.start();
+    while (timer.read() < child_stop_max_ms * std.time.ns_per_ms) {
+        const result = std.posix.waitpid(child, std.posix.W.NOHANG);
+        if (result.pid == child) return result.status;
+        assert(result.pid == 0);
+        std.time.sleep(std.time.ns_per_ms);
+    }
+    for ([_][]const u8{ "status", "wchan", "syscall" }) |name| {
+        var path_buf: [64]u8 = undefined;
+        var state_buf: [4096]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "/proc/{d}/{s}", .{ child, name });
+        const state = std.fs.cwd().readFile(path, &state_buf) catch |err| @errorName(err);
+        std.debug.print("the child's {s}:\n{s}\n", .{ name, state });
+    }
+    try std.posix.kill(child, std.posix.SIG.KILL);
+    _ = std.posix.waitpid(child, 0);
+    return error.ChildDidNotStop;
+}
+
 test "side effects: a Zig handler's SQL stops the server, and never reads as no row" {
     const Row = struct { at: i64 };
     const Asks = enum { query, query_all, execute, named };
@@ -390,8 +421,11 @@ test "side effects: a Zig handler's SQL stops the server, and never reads as no 
 
         const child = try std.posix.fork();
         if (child == 0) {
-            // Its panic's words are not this test's.
-            const nowhere = std.posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch
+            // Its panic's words are not this test's. Opened to be read:
+            // a panic that cannot write its first line aborts there,
+            // without the trace of its stack, which on aarch64 Linux
+            // Zig 0.14.1 may write without end (`child_stopped`).
+            const nowhere = std.posix.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch
                 std.posix.exit(1);
             std.posix.dup2(nowhere, std.posix.STDERR_FILENO) catch std.posix.exit(1);
             std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch std.posix.exit(1);
@@ -411,7 +445,7 @@ test "side effects: a Zig handler's SQL stops the server, and never reads as no 
             }
             std.posix.exit(0);
         }
-        const status = std.posix.waitpid(child, 0).status;
+        const status = try child_stopped(child);
         errdefer std.debug.print("{s}: status {d}\n", .{ @tagName(asks), status });
         try testing.expect(std.posix.W.IFSIGNALED(status));
         try testing.expectEqual(@as(u32, std.posix.SIG.ABRT), std.posix.W.TERMSIG(status));
