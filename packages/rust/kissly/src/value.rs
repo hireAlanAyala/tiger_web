@@ -108,12 +108,18 @@ fn bytes_encode(out: &mut Vec<u8>, tag: TypeTag, bytes: &[u8]) {
     note = "a parameter is an i64 (or i32, i16, i8, u32, u16, u8), an f64, a str, a String, \
             bytes ([u8], Vec<u8>), an Id, or an Option of one"
 )]
-pub trait ToValue {
+pub trait ToValue: sealed::Sealed {
     fn to_value(&self) -> Value<'_>;
+}
+
+mod sealed {
+    pub trait Sealed {}
 }
 
 macro_rules! integer_to_value {
     ($($Integer:ty),*) => {$(
+        impl sealed::Sealed for $Integer {}
+
         impl ToValue for $Integer {
             fn to_value(&self) -> Value<'_> {
                 Value::Integer(i64::from(*self))
@@ -124,11 +130,15 @@ macro_rules! integer_to_value {
 
 integer_to_value!(i64, i32, i16, i8, u32, u16, u8);
 
+impl sealed::Sealed for f64 {}
+
 impl ToValue for f64 {
     fn to_value(&self) -> Value<'_> {
         Value::Float(*self)
     }
 }
+
+impl sealed::Sealed for str {}
 
 impl ToValue for str {
     fn to_value(&self) -> Value<'_> {
@@ -136,11 +146,15 @@ impl ToValue for str {
     }
 }
 
+impl sealed::Sealed for String {}
+
 impl ToValue for String {
     fn to_value(&self) -> Value<'_> {
         Value::Text(Cow::Borrowed(self))
     }
 }
+
+impl sealed::Sealed for [u8] {}
 
 impl ToValue for [u8] {
     fn to_value(&self) -> Value<'_> {
@@ -148,11 +162,15 @@ impl ToValue for [u8] {
     }
 }
 
+impl sealed::Sealed for Vec<u8> {}
+
 impl ToValue for Vec<u8> {
     fn to_value(&self) -> Value<'_> {
         Value::Blob(Cow::Borrowed(self))
     }
 }
+
+impl sealed::Sealed for Id {}
 
 /// An id is text in SQL: 32 lowercase hex digits.
 impl ToValue for Id {
@@ -160,6 +178,8 @@ impl ToValue for Id {
         Value::Text(Cow::Owned(self.to_string()))
     }
 }
+
+impl<T: ToValue> sealed::Sealed for Option<T> {}
 
 impl<T: ToValue> ToValue for Option<T> {
     fn to_value(&self) -> Value<'_> {
@@ -170,11 +190,15 @@ impl<T: ToValue> ToValue for Option<T> {
     }
 }
 
+impl<T: ToValue + ?Sized> sealed::Sealed for &T {}
+
 impl<T: ToValue + ?Sized> ToValue for &T {
     fn to_value(&self) -> Value<'_> {
         (**self).to_value()
     }
 }
+
+impl sealed::Sealed for Value<'_> {}
 
 /// A value is its own parameter: a `list`'s.
 impl ToValue for Value<'_> {

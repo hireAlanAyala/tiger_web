@@ -163,8 +163,10 @@ pub struct DispatchOrder {
 /// The operation's context, which every CALL of an operation begins its
 /// args with, the same bytes in each (`operation_context_write`):
 ///
-///   [now_ms: u64 BE][visitor: u128 LE][user: u128 LE][seed: 32]
-///   [dispatch_page: u128 LE][dispatch_order: u32 BE]
+/// ```text
+/// [now_ms: u64 BE][visitor: u128 LE][user: u128 LE][seed: 32]
+/// [dispatch_page: u128 LE][dispatch_order: u32 BE]
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
     /// Milliseconds since the Unix epoch: positive.
@@ -231,7 +233,9 @@ pub enum Call<'a> {
 
 /// A request's first trip: route it, and declare its prefetch.
 ///
-///   [context][method: u8][target_len: u16 BE][target][body_len: u16 BE][body]
+/// ```text
+/// [context][method: u8][target_len: u16 BE][target][body_len: u16 BE][body]
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoutePrefetch<'a> {
     /// A request's: it has a visitor.
@@ -245,8 +249,10 @@ pub struct RoutePrefetch<'a> {
 
 /// The request a handle_render carries on one trip, for its `route`:
 ///
-///   [route_len: u16 BE][method: u8][target: route_len - 1]
-///   [parameters_len: u16 BE][parameters]
+/// ```text
+/// [route_len: u16 BE][method: u8][target: route_len - 1]
+/// [parameters_len: u16 BE][parameters]
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteSection<'a> {
     pub method: Method,
@@ -260,8 +266,10 @@ pub struct RouteSection<'a> {
 
 /// `handle`, and `render` when there is a visitor:
 ///
-///   [context][operation: u16 BE][id: u128 LE][route section, or two
-///   zero lengths][body_len: u16 BE][body][row_set_count: u8][row sets]
+/// ```text
+/// [context][operation: u16 BE][id: u128 LE][route section, or two
+/// zero lengths][body_len: u16 BE][body][row_set_count: u8][row sets]
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandleRender<'a> {
     pub context: Context,
@@ -276,7 +284,9 @@ pub struct HandleRender<'a> {
 /// The first trip of an operation a worker's end submitted: no visitor,
 /// no user, its id and data.
 ///
-///   [context][operation: u16 BE][id: u128 LE][body_len: u16 BE][body]
+/// ```text
+/// [context][operation: u16 BE][id: u128 LE][body_len: u16 BE][body]
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubmittedPrefetch<'a> {
     pub context: Context,

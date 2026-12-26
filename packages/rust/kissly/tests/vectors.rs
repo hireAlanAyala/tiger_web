@@ -1,16 +1,16 @@
 //! The SDK against the files the server's own code writes
 //! (`packages/vectors/`): the generated constants against
 //! `primitives.json`, `shm_layout.json` and `random_vectors.json`; the CRC
-//! against every frame of the wire and every area of rule H's steps; the
-//! randomness against every draw of the vectors; SHA-256 and HMAC against
-//! their standards' own vectors.
+//! against every frame of the wire and every area of rule H's steps;
+//! SHA-256 and HMAC against their standards' own vectors. (Every draw of
+//! `random_vectors.json` is a unit test of `random.rs`: the math under a
+//! phase's `Draws` is the crate's own.)
 
 mod json;
 
 use json::{Json, hex, vector};
 use kissly::crc;
 use kissly::protocol_generated::{self as protocol, Field, handoff, region_header};
-use kissly::random::Random;
 use kissly::sha256;
 
 /// One enum of `primitives.json`: each entry, in order, is the generated
@@ -262,63 +262,6 @@ fn crc_of_the_registry() {
         canonical.extend_from_slice(name.as_bytes());
     }
     assert!(u128::from(crc::checksum(&canonical)) == registry.get("checksum").u128());
-}
-
-#[test]
-fn random_every_draw() {
-    let vectors = vector("random_vectors.json");
-    assert!(vectors.get("label").str() == protocol::RANDOM_SEED_LABEL);
-    assert!(vectors.get("name_max").usize() == protocol::RANDOM_NAME_MAX);
-    assert!(vectors.get("bytes_max").usize() == protocol::RANDOM_BYTES_MAX);
-    assert!(vectors.get("int_bound_max").u64() == protocol::RANDOM_INT_BOUND_MAX);
-
-    // The seed, as the server takes it: HMAC(key, label ++ [0] ++
-    // reference as 16 bytes little-endian).
-    let reference = u128::from_str_radix(vectors.get("reference").str(), 16).unwrap();
-    let mut message = protocol::RANDOM_SEED_LABEL.as_bytes().to_vec();
-    message.push(0);
-    message.extend_from_slice(&reference.to_le_bytes());
-    let seed = sha256::hmac(&vectors.get("key").hex(), &message);
-    assert!(seed.len() == protocol::RANDOM_SEED_SIZE);
-    assert!(seed.to_vec() == vectors.get("seed").hex(), "the seed");
-
-    let random = Random::from_seed(seed);
-    let ids = vectors.get("id").items();
-    for &case in &ids {
-        let name = case.get("name").str();
-        assert!(
-            random.id(name).to_string() == case.get("id").str(),
-            "id({name})"
-        );
-    }
-    let ints = vectors.get("int").items();
-    for &case in &ints {
-        let name = case.get("name").str();
-        let n = case.get("n").u64();
-        assert!(
-            u128::from(random.int(name, n)) == case.get("value").u128(),
-            "int({name}, {n})"
-        );
-    }
-    let bytes = vectors.get("bytes").items();
-    for &case in &bytes {
-        let name = case.get("name").str();
-        let expected = case.get("hex").hex();
-        let drawn = match case.get("n").usize() {
-            1 => random.bytes::<1>(name).to_vec(),
-            16 => random.bytes::<16>(name).to_vec(),
-            32 => random.bytes::<32>(name).to_vec(),
-            33 => random.bytes::<33>(name).to_vec(),
-            64 => random.bytes::<64>(name).to_vec(),
-            256 => random.bytes::<256>(name).to_vec(),
-            n => panic!("bytes({name}, {n}): a length this test does not draw"),
-        };
-        assert!(drawn == expected, "bytes({name}, {})", expected.len());
-    }
-    assert!(
-        ids.len() >= 6 && ints.len() >= 30 && bytes.len() >= 30,
-        "every case"
-    );
 }
 
 /// FIPS 180-4's examples, and the NIST test of a million "a".
