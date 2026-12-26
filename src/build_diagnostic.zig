@@ -721,6 +721,8 @@ pub const Kind = enum(u16) {
     sql_column_unknown,
     sql_table_unknown,
     sql_not_prepared,
+    sql_clock_read,
+    sql_randomness_drawn,
     sql_values_count,
     // A page's client pieces: where a literal is and what it holds.
     client_tagged_template,
@@ -848,6 +850,7 @@ pub const Kind = enum(u16) {
     schema_object_differs,
     schema_rows_differ,
     schema_row_from_clock,
+    schema_default_changes,
     schema_missing,
     migrations_missing,
     migration_name,
@@ -1985,6 +1988,9 @@ const texts_sql = .{
 
 const queries_why = "the server runs this SQL on the tables `schema.sql` makes, where SQLite " ++
     "refuses it: whatever runs it would fail, each time";
+const sql_effect_why = "a handler run again on the same action (a live page, a replay, a test) " ++
+    "must give the same answer, and a write run again from the log must write the same row; " ++
+    "the server refuses this SQL too";
 const queries_removed = "the newest migration took it away";
 
 const texts_queries = .{
@@ -2010,6 +2016,22 @@ const texts_queries = .{
         queries_why,
         "correct the statement; or, when SQLite's words are about a view or a trigger the " ++
             "statement uses, correct that in `schema.sql` and in a migration",
+    ),
+    .sql_clock_read = error_text(
+        "a handler's SQL reads the clock",
+        "{name}",
+        sql_effect_why,
+        "pass the action's time, `ctx.now`, as a parameter: `db.query(\"SELECT id FROM orders " ++
+            "WHERE due_at < ?1\", ctx.now)`. It is in milliseconds; as SQLite writes a time it " ++
+            "is `datetime(?1 / 1000, 'unixepoch')`",
+    ),
+    .sql_randomness_drawn = error_text(
+        "a handler's SQL draws randomness",
+        "{name}",
+        sql_effect_why,
+        "draw it with `ctx.random` and pass it as a parameter: `db.execute(\"INSERT INTO " ++
+            "codes (code) VALUES (?1)\", ctx.random.int(\"code\", 1000000))`. For rows in a " ++
+            "random order, read them and choose with `ctx.random` in the [handle]",
     ),
     .sql_values_count = error_text(
         "a call gives its SQL more or fewer values than the SQL has parameters",

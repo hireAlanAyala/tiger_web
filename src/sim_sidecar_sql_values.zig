@@ -196,6 +196,54 @@ test "SQL that names the framework's table is refused as SQL that cannot be run;
     try std.testing.expectEqual(op_before, h.wal.?.op);
 }
 
+test "SQL that asks for the time or for randomness fails the action, nothing committed" {
+    // Named, and refused as it is prepared; and a time that only shows
+    // when the statement runs, which SQLite answers with NULL and no
+    // error. Every form of each: `framework/authorizer_test.zig`.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    const op_before = h.wal.?.op;
+    const prepared = "prepare_raw: refused";
+    try expect_declaration_fails(&h, "SELECT random() AS n", prepared);
+    try expect_declaration_fails(&h, "SELECT CURRENT_TIMESTAMP AS at", prepared);
+    try expect_declaration_fails(&h, "SELECT datetime('now') AS at", "query_raw: refused");
+    try expect_declaration_fails(&h, "SELECT unixepoch() AS at", "query_raw: refused");
+
+    const failed = "handler write failed";
+    const insert = "INSERT INTO login_codes (email, code, expires_at) VALUES ";
+    try expect_second_write_fails(&h, insert ++ "('e', random(), 1);", &.{}, prepared);
+    try expect_second_write_fails(&h, insert ++ "('e', 'c', unixepoch('now'));", &.{}, failed);
+    // The text of a request's own field, passed on.
+    try expect_second_write_fails(&h, insert ++ "('e', 'c', unixepoch(?1));", &.{"now"}, failed);
+    try std.testing.expectEqual(op_before, h.wal.?.op);
+}
+
+test "worker: its own SQL may ask for the time and for randomness" {
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    _ = try h.dispatch_worker();
+    const allowed = [_][]const u8{
+        "SELECT random() AS n",
+        "SELECT CURRENT_TIMESTAMP AS at",
+        "SELECT CAST(unixepoch('now') > 1700000000 AS TEXT) AS v",
+    };
+    for (allowed, 0..) |sql, query_id| {
+        try std.testing.expect(worker_query(&h, @intCast(query_id), sql));
+    }
+    const index = h.worker_unanswered_index().?;
+    const shm_slot = &h.server.worker_dispatch.region.?.slots[index];
+    const answer = shm_slot.request[0..shm_slot.header.request_len];
+    try std.testing.expectEqualStrings("1", row_set_first_value(answer[1 + 8 + 2 ..]).text);
+}
+
 test "worker: a query whose SQL cannot be run as given is answered as a failed query" {
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
@@ -435,7 +483,8 @@ test "values: a value at the limit reaches a one-trip CALL whole; over it, no ro
 
     assert(App.prefetch_specs[@intFromEnum(App.Operation.list_collections)] != null);
     const insert = "INSERT INTO collections (id, name) " ++
-        "VALUES (randomblob(16), printf('%.*c', 65535, 'd'));";
+        "VALUES (CAST(printf('%016d', (SELECT count(*) FROM collections)) AS BLOB), " ++
+        "printf('%.*c', 65535, 'd'));";
     try std.testing.expect(h.storage.execute(insert, .{}));
     h.sidecar.rows_seen = null;
     h.io.inject_get(TestHarness.http_slot, "/collections");
@@ -471,7 +520,8 @@ test "values: rows that do not fit a one-trip CALL send no rows of the query" {
     // project's body limit).
     for (0..4) |_| {
         const insert = "INSERT INTO collections (id, name) " ++
-            "VALUES (randomblob(16), printf('%.*c', 65535, 'd'));";
+            "VALUES (CAST(printf('%016d', (SELECT count(*) FROM collections)) AS BLOB), " ++
+            "printf('%.*c', 65535, 'd'));";
         try std.testing.expect(h.storage.execute(insert, .{}));
     }
     try expect_one_trip_fails(&h, mark_rows_over);

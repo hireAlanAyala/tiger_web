@@ -434,6 +434,8 @@ When every worker process is busy:
   total_cents FROM orders WHERE id = ?1` has no column "total"; it has
   total_cents``. An empty column is `null`. `ctx.data` is JSON, and a
   name it does not have is `undefined`.
+- **It may ask SQLite for the time and for randomness** (`'now'`,
+  `random()`), which a handler's SQL may not: a run is not run again.
 - **At most 64 queries per run**, of at most 4,096 bytes each. The
   65th is not run, and fails the run, `"threw"`: the run has ended,
   and the worker is stopped as when its time is up (`ctx.signal` is

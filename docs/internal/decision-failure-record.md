@@ -199,7 +199,7 @@ gives up names a cause; `kind_of` maps each to its kind.
 |---|---|---|
 | `sidecar_failed` | application | the sidecar answered with the failure flag, class `threw` (a handler threw); before protocol 26, any failure it answered |
 | `sidecar_assertion` | application | the sidecar answered with the failure flag, class `assertion` (the SDK's `assert` not given true, caught or not), for a phase or a worker's run; it stops a server started with `--failures-on-page` once recorded (added 2026-12-25, protocol 26) |
-| `query_failed` | application | a prefetch query failed |
+| `query_failed` | application | a prefetch query failed; its text says so when the SQL asked for the clock or for randomness (2026-12-25) |
 | `query_several_rows` | application | a prefetch's query for one row (`db.query`) found a second; its text names the query's key and its SQL (added 2026-12-25) |
 | `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
 | `worker_failed` | application | a worker's run threw (class `threw`; before protocol 26, any failure it answered) |

@@ -91,7 +91,7 @@ const Workers = @import("framework/worker_dispatch.zig").WorkerDispatchType(4);
 /// A storage whose every query fails: the poll's code, not the database.
 const ProbeStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(
+    pub fn query_raw_worker(
         _: *const ProbeStorage,
         _: []const u8,
         _: []const u8,

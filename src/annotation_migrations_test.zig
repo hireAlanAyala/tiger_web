@@ -21,6 +21,22 @@ const first = "migrations/0001_initial.sql";
 const second = "migrations/0002_add_weight.sql";
 const add_weight = "ALTER TABLE items ADD COLUMN weight INTEGER NOT NULL DEFAULT 0;\n";
 
+const defaults_two = "CREATE TABLE a (x, y DEFAULT CURRENT_TIMESTAMP);\n" ++
+    "CREATE TABLE b (x DEFAULT 1, z DEFAULT (random() % 6));\n";
+const defaults_same = "CREATE TABLE a (t DEFAULT 'now', b DEFAULT (date('2026-12-25')), " ++
+    "c DEFAULT \"current_time\", d DEFAULT (abs(-1)), e DEFAULT -1, f DEFAULT TRUE, " ++
+    "g DEFAULT NULL, h DEFAULT x'00', i DEFAULT word);\n";
+
+/// A project whose one column has this default, and what is said of it.
+fn default_refused(comptime default: []const u8, comptime says: []const u8) Case {
+    const schema = "CREATE TABLE t (x, at DEFAULT " ++ default ++ ");\n";
+    return .{
+        .kinds = &.{.schema_default_changes},
+        .files = &.{ .{ "schema.sql", schema }, .{ first, schema } },
+        .says = "the default of `t.at` " ++ says,
+    };
+}
+
 const Built = struct {
     diagnostics: diagnostic.List = .{},
     files: std.ArrayList(diagnostic.File),
@@ -145,12 +161,33 @@ const cases = [_]Case{
     .{
         .kinds = &.{.schema_row_from_clock},
         .files = &.{
-            .{ "schema.sql", "CREATE TABLE t (at TEXT DEFAULT CURRENT_TIMESTAMP, x);\n" ++
-                "INSERT INTO t (x) VALUES (1);" },
-            .{ first, "CREATE TABLE t (at TEXT DEFAULT CURRENT_TIMESTAMP, x);\n" ++
-                "INSERT INTO t (x) VALUES (1);" },
+            .{ "schema.sql", "CREATE TABLE t (at TEXT, x);\n" ++
+                "INSERT INTO t VALUES (CURRENT_TIMESTAMP, 1);" },
+            .{ first, "CREATE TABLE t (at TEXT, x);\n" ++
+                "INSERT INTO t VALUES (CURRENT_TIMESTAMP, 1);" },
         },
     },
+    // A default, by each of its functions, named or given the time.
+    default_refused("CURRENT_TIMESTAMP", "reads the clock"),
+    default_refused("current_date", "reads the clock"),
+    default_refused("CURRENT_TIME", "reads the clock"),
+    default_refused("(datetime('now'))", "reads the clock"),
+    default_refused("(unixepoch() * 1000)", "reads the clock"),
+    default_refused("(strftime('%s', 'no' || 'w') -- the time\n)", "reads the clock"),
+    default_refused("(random())", "draws randomness"),
+    default_refused("(lower(hex(randomblob(16))))", "draws randomness"),
+    // Every column of every table is read.
+    .{
+        .kinds = &.{ .schema_default_changes, .schema_default_changes },
+        .files = &.{
+            .{ "schema.sql", defaults_two }, .{ first, defaults_two },
+        },
+        .says = "the default of `b.z` draws randomness",
+    },
+    // One that is the same each time, or a text.
+    .{ .kinds = &.{}, .files = &.{
+        .{ "schema.sql", defaults_same }, .{ first, defaults_same },
+    } },
     // The files.
     .{ .kinds = &.{.schema_missing}, .files = &.{.{ first, items }} },
     .{ .kinds = &.{.migrations_missing}, .files = &.{.{ "schema.sql", items }} },
@@ -295,6 +332,8 @@ test "a project's tables: the words of the guide are the build's" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
+    const since = "CREATE TABLE plans (\n  name TEXT PRIMARY KEY,\n" ++
+        "  since TEXT DEFAULT CURRENT_TIMESTAMP\n);\n";
     const plans = "CREATE TABLE plans (name TEXT PRIMARY KEY, seats INTEGER);\n";
     const projects = [_]struct { Kind, []const File }{
         .{ .schema_not_migrated, &.{ .{ "schema.sql", items_weight }, .{ first, items } } },
@@ -307,6 +346,7 @@ test "a project's tables: the words of the guide are the build's" {
             .{ "schema.sql", plans ++ "INSERT INTO plans VALUES ('free', 3);\n" },
             .{ first, plans ++ "INSERT INTO plans VALUES ('free', 2);\n" },
         } },
+        .{ .schema_default_changes, &.{ .{ "schema.sql", since }, .{ first, since } } },
     };
     const arena = arena_state.allocator();
     for (projects) |project| {

@@ -50,7 +50,10 @@ error[clock_read]: a handler reads the machine's clock
 Every error the build can give, with an example, is in
 [What the build says when it refuses a project](build-errors.md).
 
-The build reads code: the words in a comment, a string, SQL or a
+SQL is held to the same: see [the clock and randomness in
+SQL](#the-clock-and-randomness-in-sql).
+
+The build reads code: the words in a comment, a string or a
 template's text are not refused, and a template's `${...}` parts are
 code. A method of something else (`order.fetch(...)`) is not the
 global. The build does not read the body of a helper your function
@@ -367,6 +370,47 @@ reproduces every value the action drew: a code drawn this way is as
 secret as those files. A value passed to a prefetch query makes the
 action take two round trips. A `[worker]` function is not given
 `random`, and may use the platform's.
+
+## The clock and randomness in SQL
+
+SQL can read the clock and draw randomness too, and a handler's may not,
+in a prefetch, a handle or a cron: pass `ctx.now` or a value drawn from
+`ctx.random` as a parameter. The build refuses the functions that do
+nothing else, where the SQL names them, and in a view or a trigger it
+uses: `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `random()` and
+`randomblob()`:
+
+```
+error[sql_clock_read]: a handler's SQL reads the clock
+```
+
+It refuses a column whose `DEFAULT` is one of them, or `datetime('now')`,
+in `schema.sql`.
+
+SQLite's date functions read the clock only when they are asked for the
+time now: `'now'`, `'subsec'`, or no time at all (`unixepoch()`). The
+build does not see that, because it may arrive as a value: a parameter,
+or a column's. The server does, when the statement runs: the action
+fails, nothing of it is saved, and the failure's record says:
+
+```
+[prefetch] .list_due: "due", the SQL asks for the current time ('now', a date function given no time, or a column's default): pass the action's time, ctx.now, as a parameter: SELECT id FROM reminders WHERE send_at <= datetime('now')
+```
+
+SQLite may not reach the clock on a table with no rows, so run such a
+query once with a row in the table.
+
+A date function that is given a time is allowed, and `ctx.now` is one,
+in milliseconds:
+
+```ts
+db.queryAll("SELECT id FROM reminders WHERE send_at <= datetime(?1 / 1000, 'unixepoch')", ctx.now)
+```
+
+A date a client sends may be the word `now`: check it in `route`, or the
+action fails. For rows in a random order, read them and choose in
+`handle` with `ctx.random`. A worker's own queries may ask for both, as
+its code may.
 
 ## Rules of your own
 
