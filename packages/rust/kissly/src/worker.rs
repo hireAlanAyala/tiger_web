@@ -73,6 +73,15 @@ pub enum QueryError {
     Failed(String),
 }
 
+/// Why a query of the loop's gave no rows: a `QueryError` the worker
+/// reads, or a refusal that fails the run at the query's line (a QUERY
+/// over a frame, an answer that is not the query's).
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    Error(QueryError),
+    Refused(Refusal),
+}
+
 /// What a worker's queries go through: the loop that holds its slot.
 pub(crate) trait Queries {
     /// Runs one query, and gives its rows to `read`.
@@ -82,7 +91,7 @@ pub(crate) trait Queries {
         sql: &str,
         parameters: &[Value<'_>],
         read: &mut dyn FnMut(&RowSet<'_>),
-    ) -> Result<(), QueryError>;
+    ) -> Result<(), Unanswered>;
 }
 
 /// A worker's `db`: it reads, and writes nothing. Each query is its own
@@ -189,7 +198,11 @@ impl<'q> WorkerDb<'q> {
             assert!(unread.is_none(), "one row set a query");
             unread = each(rows).err();
         };
-        self.queries.query(mode, sql, parameters, &mut read)?;
+        match self.queries.query(mode, sql, parameters, &mut read) {
+            Ok(()) => {}
+            Err(Unanswered::Error(error)) => return Err(error),
+            Err(Unanswered::Refused(refusal)) => refuse(refusal),
+        }
         if let Some(error) = unread {
             refuse(Refusal::threw(format!(
                 "a worker's query: the rows are not {}'s: {error}",

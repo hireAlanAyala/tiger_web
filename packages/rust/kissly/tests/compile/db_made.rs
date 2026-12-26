@@ -6,5 +6,5 @@ use kissly::prelude::*;
 pub fn prefetch(_: &PrefetchCtx<NoData>, _: &mut PrefetchDb) {
     let mut db = WriteDb::new(false);
     db.execute("DELETE FROM todos", params![]);
-    let _ = PrefetchDb::new();
+    let _ = PrefetchDb::new(&[]);
 }
