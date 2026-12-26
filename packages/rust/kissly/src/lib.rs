@@ -8,6 +8,12 @@
 //! SHA-256 and HMAC the handlers' randomness is drawn with, the draws
 //! themselves, and the server's verdict on JSON in each place it goes
 //! (`json`).
+//!
+//! Above them, the data of the wire: a statement's parameters (`value`),
+//! row sets and a row read into a struct (`rows`), each CALL decoded
+//! (`call`) and each answer encoded (`answer`). Every limit a
+//! developer's call can pass is refused at that call, as a failure of
+//! class `limit` (`failure`).
 
 // `unsafe` is refused, but in the modules tidy names
 // (`rust_unsafe_files`, src/tidy.zig), each of which lifts this itself;
@@ -17,7 +23,10 @@
 // tidy's 70 lines for a Zig function (clippy.toml).
 #![warn(clippy::too_many_lines)]
 
+pub mod answer;
+pub mod call;
 pub mod crc;
+pub mod failure;
 pub mod id;
 pub mod json;
 // Written by src/framework/rust_constants.zig: its form is the generator's,
@@ -25,6 +34,9 @@ pub mod json;
 #[rustfmt::skip]
 pub mod protocol_generated;
 pub mod random;
+pub mod rows;
 pub mod sha256;
+pub mod value;
 
+pub use call::Method;
 pub use id::Id;
