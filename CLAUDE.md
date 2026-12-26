@@ -520,7 +520,8 @@ the stand-in's.
 The crate a Rust project's handlers are compiled with: `kissly`, version
 0.0.0, not published (the CLI is to carry it into each project), edition
 2024, std only, no dependency. What is here is the Rust adapter's first
-piece: the constants, the primitives, their vectors. (The workspace of
+two pieces: the constants, the primitives, their vectors; and JSON, read
+and written by the server's rules for each place it goes. (The workspace of
 three crates that `docs/plans/multi-language-adapters.md`'s phase 5
 names is not the shape taken: the adapter is this one crate.)
 
@@ -535,7 +536,12 @@ names is not the shape taken: the adapter is this one crate.)
 | `packages/rust/kissly/src/random.rs` | `Random` (`ctx.random`): one per CALL from its seed (`from_seed`); `id`, `int` (`u32`), `bytes::<N>` (N from 1 to 256 by a `const` assertion), drawn by name as `handler_random.zig` and `random.ts` draw; a limit broken panics at the caller's line naming it |
 | `packages/rust/kissly/src/id.rs` | `Id`: 128 bits, never zero (`NonZeroU128`), written as 32 lowercase hex digits |
 | `packages/rust/kissly/tests/vectors.rs` | Against `packages/vectors/`: every constant and tag against `primitives.json`, `shm_layout.json`, `random_vectors.json`; the CRC of every frame (`frames.json`), every area of rule H's steps (`transport_vectors.json`, the bad-CRC fault the one that differs), `crc_vectors.json`, the registry's checksum; every draw and the seed; SHA-256 (FIPS 180-4, a million "a") and HMAC (RFC 4231) |
-| `packages/rust/kissly/tests/json/mod.rs` | A JSON reader for those tests alone (numbers kept as text); the SDK's own bounded reader is R2's |
+| `packages/rust/kissly/src/json.rs` | JSON (`kissly::json`): `Place` (a render's `js` or `signals` item of its `Shape`; a request's body; a dispatch's body, a worker's named data, a route's data) and its rules, the server's for that place: an item as `item_check` and `json_validate.zig` read it (no control byte, DEL or `<` anywhere, so no TAB, LF or CR between tokens; paired surrogates; `JSON_DEPTH_MAX`), data as `json_check.zig` (a lone surrogate's escape taken; `DATA_DEPTH_MAX`, 4,096), a body as data but `JSON_DEPTH_MAX` deep; a BOM refused everywhere; input at most a frame. `Document`, flat (no recursion: read, compared, written and dropped in loops), and `Value` (`get` the last of a repeated name, as `JSON.parse`; `str` nothing for a string with a lone surrogate); `Number` kept as written (`i64`, `u64` exact on integer syntax, `-0` neither; `f64` correctly rounded, `1e400` an infinity) |
+| `packages/rust/kissly/src/json/read.rs` | `read(bytes, place)`: one pass, `json_check.zig`'s states, `json_validate.zig`'s strings, numbers and shapes; a refusal says why (`Refused`) and at which byte |
+| `packages/rust/kissly/src/json/write.rs` | `Writer::new(place)`: no white space; strings as the vectors' canonical group (`JSON.stringify`'s escapes, then `<`, DEL, U+2028, U+2029 as `\uXXXX`); `f64` the shortest that reads back, never of integer syntax (`1.0`, `1e16`), NaN and infinities refused; the place's depth; `value` writes a read `Value` back (numbers as written, a lone surrogate as its escape, refused in an item), checked before a byte is written. A misuse panics |
+| `packages/rust/kissly/tests/json/mod.rs` | The vector files read with `kissly::json` (`Place::Data`), with accessors that fail the test on a missing value or another kind |
+| `packages/rust/kissly/tests/json_vectors.rs` | Against `json_vectors.json`: every document, and the 512 the server's PRNG made near its readers' edges, read in each field with the server's verdict (items as `Place::Item` of their shape, the dispatch body, worker data and `json_check` as `Place::Data`); a body as data within 16; the depths at 16, 17, 4,096 and 4,097; the canonical strings byte for byte in every place; every document taken written, read as the same, and written the same again |
+| `packages/rust/kissly/tests/json_fuzz.rs` | Seeded (`KISSLY_JSON_FUZZ_SEED`, `KISSLY_JSON_FUZZ_RUNS`, 1,000 by default): model trees written for every place and read back as the model (or refused for depth, or as not of an item's shape, where the model says so); documents changed a few bytes at a time, each place's verdict against a reference reader of the test's own (recursive descent), an item taking nothing data refuses, and every document taken round-tripping |
 
 ### Framework (`src/framework/`) — domain-free, parameterized on App
 
