@@ -5,8 +5,9 @@
 //! generated from its declarations (`protocol_generated`), and every
 //! primitive here is checked against the vectors the server writes
 //! (`packages/vectors/`): the CRC-32 of the shared memory's frames, the
-//! SHA-256 and HMAC the handlers' randomness is drawn with, and the draws
-//! themselves.
+//! SHA-256 and HMAC the handlers' randomness is drawn with, the draws
+//! themselves, and the server's verdict on JSON in each place it goes
+//! (`json`).
 
 // `unsafe` is refused, but in the modules tidy names
 // (`rust_unsafe_files`, src/tidy.zig), each of which lifts this itself;
@@ -18,6 +19,7 @@
 
 pub mod crc;
 pub mod id;
+pub mod json;
 // Written by src/framework/rust_constants.zig: its form is the generator's,
 // held to tidy's rules for every `.rs` file, and not rustfmt's.
 #[rustfmt::skip]

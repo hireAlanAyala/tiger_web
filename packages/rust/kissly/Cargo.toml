@@ -13,7 +13,7 @@ publish = false
 description = "Kissly's SDK for handlers written in Rust"
 
 # None. The SDK depends on std alone: what it needs (CRC-32, SHA-256,
-# HMAC, and next a bounded JSON reader) it holds, each checked against
+# HMAC, a bounded JSON reader and its writer) it holds, each checked against
 # the server's vectors, so a project builds with no network and no crate
 # outside the trust boundary it draws for itself.
 [dependencies]

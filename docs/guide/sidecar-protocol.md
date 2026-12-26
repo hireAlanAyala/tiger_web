@@ -1111,5 +1111,5 @@ committed one is stale), each read by the server's own code:
 | `frames.json` | Every CALL kind and answer kind, READY too, as hex and field by field (place, size, encoding, value), and the byte order of every field (`byte_order`) |
 | `transport_vectors.json` | Rule H step by step, both regions: the server's words to store, the words and outcome a process must end each of its steps with |
 | `param_vectors.json` | How each kind of value becomes a parameter; what the server binds from each source of a one-trip prefetch; a list as one parameter and what `json_each` reads of it |
-| `json_vectors.json` | JSON documents taken or refused in each field (a js or signals item, a dispatch's body, a worker's named data), and how a string is written in an item |
+| `json_vectors.json` | JSON documents taken or refused in each field (a js or signals item, a dispatch's body, a worker's named data), and how a string is written in an item; and 512 documents the server's seeded PRNG made near its readers' edges, with its verdict on each in each field |
 | `shm_layout.json`, `primitives.json` | The regions' layout and the rule's numbers; tags, flags and limits |

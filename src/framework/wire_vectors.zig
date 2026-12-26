@@ -1242,6 +1242,8 @@ test "wire vectors: every frame, built and read by the server, is the committed 
 // body within the wire's sizes can reach. `canonical`: how an SDK
 // writes a string in an item (`JSON.stringify`, then `<`, U+2028,
 // U+2029 and DEL escaped), each read back by `std.json` as the string.
+// `generated`: documents a seeded PRNG makes from these, near the
+// readers' edges, each read in every field as the others are.
 // =====================================================================
 
 const JsonField = enum { items_js, items_signals, dispatch_body, worker_data, json_check };
@@ -1411,8 +1413,9 @@ test "json vectors: each document, read where it is written, as committed" {
         "deep, no control byte and no < anywhere); dispatch_body, a dispatch's body; " ++
         "worker_data, the data a worker's run names an action with (both RFC 8259, a lone " ++
         "surrogate's escape taken); json_check, that checker alone (4096 deep at most). true " ++
-        "is taken. canonical: a string as an SDK writes it in an item. Written by " ++
-        "src/framework/wire_vectors.zig.\",\n  \"documents\": [");
+        "is taken. canonical: a string as an SDK writes it in an item. generated: documents " ++
+        "made from these by a seeded PRNG, near the readers' edges, each read in every " ++
+        "field. Written by src/framework/wire_vectors.zig.\",\n  \"documents\": [");
     var refused = std.EnumArray(JsonField, u32).initFill(0);
     for (json_documents, 0..) |row, index| {
         try writer.print("{s}\n    {{\"name\": \"{s}\", \"hex\": \"{s}\"", .{
@@ -1462,6 +1465,129 @@ test "json vectors: each document, read where it is written, as committed" {
         try std.json.stringify(written.items, .{}, writer);
         try writer.writeAll("}");
     }
+    // Near the edges of every reader: each read where it is written.
+    try writer.writeAll("\n  ],\n  \"generated\": [");
+    var prng = stdx.PRNG.from_seed(json_generated_seed);
+    var generated_refused = std.EnumArray(JsonField, u32).initFill(0);
+    for (0..json_generated_count) |index| {
+        var document_buf: [json_generated_size_max]u8 = undefined;
+        const document = json_generate(&prng, &document_buf);
+        try writer.print("{s}\n    {{\"hex\": \"{s}\"", .{
+            if (index > 0) "," else "", std.fmt.fmtSliceHexLower(document),
+        });
+        for (std.enums.values(JsonField)) |field| {
+            const accepted = try json_accepted(field, document, buffers);
+            if (!accepted) generated_refused.getPtr(field).* += 1;
+            try writer.print(", \"{s}\": {}", .{ @tagName(field), accepted });
+        }
+        try writer.writeAll("}");
+    }
+    for (std.enums.values(JsonField)) |field| {
+        try testing.expect(generated_refused.get(field) > 0);
+        try testing.expect(generated_refused.get(field) < json_generated_count);
+    }
     try writer.writeAll("\n  ]\n}\n");
     try @import("vectors.zig").check("packages/vectors/json_vectors.json", .text, out.items);
+}
+
+/// `generated`: documents a PRNG makes from `json_documents`, each
+/// changed one to three times by a piece of JSON, a byte that some
+/// reader refuses, or a byte taken away, so that most fall near an
+/// edge of some reader. The seed is fixed: the file is the same on
+/// every run, and an SDK's fuzzer holds its reader to the server's
+/// verdict on each.
+const json_generated_count = 512;
+const json_generated_seed = 0x6b69_7373_6c79_6a73;
+const json_generated_changes_max = 3;
+const json_generated_pieces = [_][]const u8{
+    "{",        "}",       "[",     "]",       "\"",       ",",          ":",
+    " ",        "\t",      "\n",    "\\",      "\\u",      "\\ud83d",    "\\ude00",
+    "\\u0041",  "\\u003c", "<",     "\x7f",    "\x01",     "0",          "-",
+    ".",        "e",       "1e400", "-0",      "true",     "null",       "\u{2028}",
+    "\u{feff}", "\xc3",    "\xff",  "{\"a\":", "\"code\"", "\"values\"",
+};
+/// What a string may hold, and what some reader refuses in one.
+const json_generated_text = [_][]const u8{
+    "a",       "\\u00e9", "\\ud83d\\ude00", "\\ud83d", "\\ude00",   "\u{2028}", "\x7f",
+    "<",       "\\n",     "\\/",            "\u{e9}",  "\u{1f600}", "\\\"",     "\\u0000",
+    "\\uD83D", "\\uDe00", "\\x",            "\t",
+};
+const json_generated_size_max = size_max: {
+    var longest: usize = 0;
+    for (json_documents) |row| longest = @max(longest, row.document.len);
+    var piece_longest: usize = 0;
+    for (json_generated_pieces ++ json_generated_text) |piece| {
+        piece_longest = @max(piece_longest, piece.len);
+    }
+    break :size_max longest + json_generated_changes_max * piece_longest;
+};
+
+/// A quote of `document` that opens a string (after `{`, `[`, `,`, `:`
+/// or nothing, white space aside), picked at random; null for none.
+fn json_string_opening(document: []const u8, prng: *stdx.PRNG) ?usize {
+    var openings: [json_generated_size_max]u32 = undefined;
+    var count: u32 = 0;
+    var before: u8 = '[';
+    for (document, 0..) |byte, at| {
+        if (byte == '"' and std.mem.indexOfScalar(u8, "{[,:", before) != null) {
+            openings[count] = @intCast(at);
+            count += 1;
+        }
+        if (!std.ascii.isWhitespace(byte)) before = byte;
+    }
+    if (count == 0) return null;
+    return openings[prng.index(openings[0..count])];
+}
+
+fn json_generate(prng: *stdx.PRNG, buf: *[json_generated_size_max]u8) []const u8 {
+    // Mostly from a document that is JSON, so that a change lands near
+    // an edge rather than past one.
+    var base = json_documents[prng.index(&json_documents)].document;
+    for (0..json_documents.len) |_| {
+        if (prng.chance(stdx.PRNG.ratio(1, 4)) or @import("json_check.zig").valid(base)) break;
+        base = json_documents[prng.index(&json_documents)].document;
+    }
+    var len: usize = base.len;
+    stdx.copy_disjoint(.exact, u8, buf[0..len], base);
+    const changes = prng.range_inclusive(u32, 1, json_generated_changes_max);
+    for (0..changes) |_| {
+        var at = prng.int_inclusive(usize, len);
+        const change = prng.chances(.{
+            .piece = 2,
+            .byte_taken = 1,
+            .byte_changed = 1,
+            .text_piece = 4,
+        });
+        const piece = if (change == .text_piece)
+            json_generated_text[prng.index(&json_generated_text)]
+        else
+            json_generated_pieces[prng.index(&json_generated_pieces)];
+        switch (change) {
+            // A piece put in.
+            .piece => {},
+            .byte_taken => {
+                if (at < len) {
+                    stdx.copy_left(.exact, u8, buf[at .. len - 1], buf[at + 1 .. len]);
+                    len -= 1;
+                }
+                continue;
+            },
+            // A byte made a piece's first.
+            .byte_changed => {
+                if (at < len) buf[at] = piece[0];
+                continue;
+            },
+            // A string's piece put in where a string opens: most stay
+            // JSON.
+            .text_piece => if (json_string_opening(buf[0..len], prng)) |quote| {
+                at = quote + 1;
+            },
+        }
+        assert(at <= len);
+        assert(len + piece.len <= buf.len);
+        stdx.copy_right(.exact, u8, buf[at + piece.len .. len + piece.len], buf[at..len]);
+        stdx.copy_disjoint(.exact, u8, buf[at..][0..piece.len], piece);
+        len += piece.len;
+    }
+    return buf[0..len];
 }
