@@ -17,28 +17,29 @@
 //! a string literal at the call), and R8a's `disallowed-methods` list,
 //! which has `Box::leak` and must have `String::leak` and `Vec::leak`
 //! beside it. The capture's check compares the SQL with the plan's as
-//! well. Each limit of the wire is refused at the call that passes it,
-//! as a panic at the developer's line whose payload is the refusal
-//! (`Refused`), class `limit` (or `threw` for a value SQL cannot be
-//! given).
+//! well, at each call. Each limit of the wire is refused at the call
+//! that passes it, as a panic at the developer's line whose payload is
+//! the refusal (`Refused`), class `limit` (or `threw` for a value SQL
+//! cannot be given).
 
 use std::panic::Location;
 
-use crate::answer::{Dispatch, Dispatches, Rows, Write, Writes};
+use crate::answer::{Declarations, Declared, Dispatch, Dispatches, Rows, Write, Writes};
 use crate::data::data_json;
 use crate::failure::Refusal;
+use crate::glue::Key;
 use crate::id::Id;
 use crate::outcome::Worker;
 use crate::protocol_generated::{QUERIES_MAX, QueryMode};
-use crate::value::{Value, statement_check};
+use crate::value::Value;
 
 /// A refusal at a call of the SDK's: the payload of its panic, which the
 /// failure boundary takes as the CALL's failure.
 ///
-/// The boundary (R4b) downcasts a panic's payload to this type alone,
-/// never to the public `Refusal`: this one only the SDK can make, so a
-/// phase cannot `panic_any(Refusal::limit(..))` to fail with a class of
-/// its choosing.
+/// The boundary (`boundary.rs`) downcasts a panic's payload to this
+/// type alone, never to the public `Refusal`: this one only the SDK can
+/// make, so a phase cannot `panic_any(Refusal::limit(..))` to fail with
+/// a class of its choosing.
 #[derive(Debug)]
 pub(crate) struct Refused(pub Refusal);
 
@@ -48,49 +49,71 @@ pub(crate) fn refuse(refusal: Refusal) -> ! {
     std::panic::panic_any(Refused(refusal))
 }
 
-/// A query a prefetch made: what the capture compares with the build's
-/// plan, and what its declarations are made of.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Made {
-    pub mode: QueryMode,
-    pub sql: &'static str,
-    pub parameters: Vec<Value<'static>>,
-    /// The line of the call, in the developer's file.
-    pub line: u32,
-}
-
 /// A prefetch's `db`: it records the queries made, and reads nothing.
+/// Each is checked at its call against the build's plan for its
+/// position (the capture's check, 4.5): the mode, the SQL byte for byte,
+/// the number of parameters and the line of the call. A difference
+/// fails the phase at that line, as `threw`; a limit of the
+/// declarations (`Declarations::push`) as `limit`.
 #[derive(Debug)]
 pub struct PrefetchDb {
-    made: Vec<Made>,
+    keys: &'static [Key],
+    declarations: Declarations<'static>,
 }
 
 impl PrefetchDb {
-    pub(crate) fn new() -> PrefetchDb {
-        PrefetchDb { made: Vec::new() }
+    pub(crate) fn new(keys: &'static [Key]) -> PrefetchDb {
+        PrefetchDb {
+            keys,
+            declarations: Declarations::new(),
+        }
     }
 
-    pub(crate) fn made(&self) -> &[Made] {
-        &self.made
+    #[cfg(test)]
+    pub(crate) fn declarations(&self) -> &Declarations<'static> {
+        &self.declarations
+    }
+
+    /// The queries made, once the prefetch has returned: every query of
+    /// the plan, or the phase fails.
+    pub(crate) fn finish(self) -> Result<Declarations<'static>, Refusal> {
+        let made = self.declarations.queries().len();
+        assert!(made <= self.keys.len());
+        if made < self.keys.len() {
+            let key = &self.keys[made];
+            return Err(Refusal::threw(format!(
+                "the prefetch made {made} of the {} queries the build read; the next is {} on \
+                 line {}: every query is a field of the struct it returns, as name: db.query(..)",
+                self.keys.len(),
+                key.name,
+                key.line
+            )));
+        }
+        Ok(self.declarations)
     }
 
     #[track_caller]
     fn record(&mut self, mode: QueryMode, sql: &'static str, parameters: &[Value<'_>]) {
-        if self.made.len() == QUERIES_MAX {
+        let at = self.declarations.queries().len();
+        if at == QUERIES_MAX {
             refuse(Refusal::limit(format!(
                 "a prefetch makes at most {QUERIES_MAX} queries (queries_max); this would be {}",
                 QUERIES_MAX + 1
             )));
         }
-        if let Err(refusal) = statement_check(sql, parameters) {
-            refuse(refusal);
+        let line = Location::caller().line();
+        if let Some(why) = plan_differs(self.keys, at, mode, sql, parameters.len(), line) {
+            refuse(Refusal::threw(why));
         }
-        self.made.push(Made {
+        let declared = Declared {
+            key: self.keys[at].name,
             mode,
             sql,
             parameters: parameters.iter().cloned().map(Value::into_owned).collect(),
-            line: Location::caller().line(),
-        });
+        };
+        if let Err(refusal) = self.declarations.push(declared) {
+            refuse(refusal);
+        }
     }
 
     /// A query for one row, or none: a field of the struct the prefetch
@@ -143,6 +166,49 @@ impl PrefetchDb {
         self.record(QueryMode::QueryAll, sql, parameters);
         Vec::new()
     }
+}
+
+/// Why the query at position `at` is not the one the build read there,
+/// or none when it is.
+fn plan_differs(
+    keys: &[Key],
+    at: usize,
+    mode: QueryMode,
+    sql: &str,
+    parameters: usize,
+    line: u32,
+) -> Option<String> {
+    let call = match mode {
+        QueryMode::Query => "db.query",
+        QueryMode::QueryAll => "db.query_all",
+    };
+    let Some(key) = keys.get(at) else {
+        return Some(format!(
+            "query {} ({call}), and the build read {} queries in this prefetch: every query is \
+             a field of the struct it returns, as name: db.query(..)",
+            at + 1,
+            keys.len()
+        ));
+    };
+    let why = if key.line != line {
+        format!("on line {line}, and the build read it on line {}", key.line)
+    } else if key.mode != mode {
+        format!("a {call}, and the build read the other mode")
+    } else if key.sql != sql {
+        "its SQL is not the SQL the build read".to_owned()
+    } else if usize::from(key.parameters) != parameters {
+        format!(
+            "{parameters} parameters, and the build read {}",
+            key.parameters
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "query {} ({}) is not the one the build read: {why}. Build the project again",
+        at + 1,
+        key.name
+    ))
 }
 
 /// A handle's `db`: it records writes, saved together when the handle
@@ -268,19 +334,10 @@ impl Execute<'_> {
 }
 
 /// The refusal `call` panicked with: a test's view of a limit refused
-/// at the call.
+/// at the call, through the failure boundary.
 #[cfg(test)]
 pub(crate) fn refused(call: impl FnOnce()) -> Refusal {
-    use std::panic::{self, AssertUnwindSafe};
-    let hook = panic::take_hook();
-    panic::set_hook(Box::new(|_| {}));
-    let payload = panic::catch_unwind(AssertUnwindSafe(call));
-    panic::set_hook(hook);
-    let payload = payload.expect_err("the call is refused");
-    let Ok(refused) = payload.downcast::<Refused>() else {
-        panic!("a refusal's payload")
-    };
-    refused.0
+    crate::boundary::refused_at(call).0
 }
 
 #[cfg(test)]

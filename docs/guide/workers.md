@@ -472,7 +472,7 @@ is written to the log as it ends, so a restart keeps it:
 A retry is a person's. The failure action writes the failure into
 your own tables, the person's page shows it (a live page without a
 reload) with a way to try again, and trying again is a new request
-and a new dispatch. In the example shop, an order whose payment is
+and a new dispatch. In the example shop, a pending order whose payment is
 `unknown` or `declined` shows a button that posts to
 `/orders/:id/retry_payment`, whose handle sets it `charging` again and
 dispatches `charge_payment`.
@@ -502,6 +502,7 @@ dispatch:
 export function handle(ctx: HandleContext, db: WriteDb): string {
   const order = ctx.prefetched.order;
   if (!order) return "not_found";
+  if (order.status !== "pending") return "order_not_pending";
   if (order.payment_status !== "unknown" && order.payment_status !== "declined") {
     return "not_retryable";
   }

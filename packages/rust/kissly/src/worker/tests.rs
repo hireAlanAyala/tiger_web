@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Named, Queries, QueryError, Signal, WorkerCtx, WorkerDb, WorkerRun};
+use super::{Named, Queries, QueryError, Signal, Unanswered, WorkerCtx, WorkerDb, WorkerRun};
+use crate::boundary::refused_at;
 use crate::call::Reader;
 use crate::data::{Object, Out, ReadError, field, field_write};
 use crate::db::refused;
@@ -56,9 +57,9 @@ impl Queries for Server {
         sql: &str,
         parameters: &[Value<'_>],
         read: &mut dyn FnMut(&RowSet<'_>),
-    ) -> Result<(), QueryError> {
+    ) -> Result<(), Unanswered> {
         if self.stopped {
-            return Err(QueryError::Stopped);
+            return Err(Unanswered::Error(QueryError::Stopped));
         }
         self.asked.push((mode, sql.to_owned(), parameters.len()));
         let mut reader = Reader::new(&self.rows);
@@ -137,24 +138,9 @@ fn a_worker_reads_rows_into_its_struct() {
         "{refusal}"
     );
     // At the developer's line: the panic's location is the call's.
-    let line = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let hook = std::panic::take_hook();
-        let at = Arc::new(std::sync::Mutex::new(0));
-        let seen = Arc::clone(&at);
-        std::panic::set_hook(Box::new(move |info| {
-            *seen.lock().unwrap() = info.location().unwrap().line();
-        }));
-        let call = line!() + 1;
-        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            _ = db.query::<Customer>("SELECT 1", crate::params![]);
-        }));
-        std::panic::set_hook(hook);
-        assert!(read.is_err());
-        let line = *at.lock().unwrap();
-        (call, line)
-    }))
-    .unwrap();
-    assert!(line.0 + 1 == line.1, "{line:?}");
+    let call = line!() + 1;
+    let (_, line) = refused_at(|| _ = db.query::<Customer>("SELECT 1", crate::params![]));
+    assert!(line == call, "{line} {call}");
 
     let mut stopped = Server {
         rows: TWO.to_vec(),
@@ -259,7 +245,7 @@ impl Queries for Customers {
         sql: &str,
         _: &[Value<'_>],
         read: &mut dyn FnMut(&RowSet<'_>),
-    ) -> Result<(), QueryError> {
+    ) -> Result<(), Unanswered> {
         assert!(mode == QueryMode::Query && sql == "SELECT name FROM customers");
         let bytes = [
             0, 1, 0, 4, b'n', b'a', b'm', b'e', 0, 0, 0, 1, 3, 0, 1, b'a',

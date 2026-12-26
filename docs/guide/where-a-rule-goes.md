@@ -259,7 +259,7 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 A failed assertion throws. The request fails as any handler that throws
 does: nothing saved, the failure page, and a record whose text names the
 line, `[handle] .create_order: assertion failed (at handle
-(/app/src/create_order.ts:79:3))`. Replay throws it again, with the
+(/app/src/create_order.ts:84:3))`. Replay throws it again, with the
 stack. Under `tiger-web dev` the server stops at it, so that it is not
 missed, and starts again at the next save ([failures](failures.md)).
 
@@ -329,8 +329,8 @@ Decide before you write. A status other than `"ok"` is a refusal, and a
 refusal saves nothing: the build refuses a handle that can return one
 after a `db.execute` or a `worker.` call
 (`write_before_refusal`). When the writes are meant to stay (a failed
-sign-in that counts the attempt), say so on that return:
-`return { status: "invalid_password", keep: true };`.
+sign-in that counts the attempt), say so on that return, as the shop's
+`verify_login_code` does: `return { status: "invalid_code", keep: true };`.
 
 ## A status, and the render that shows it
 
@@ -459,19 +459,33 @@ decide what someone may do.
 ## A rule over time
 
 A rule about what may follow what ("an order is cancelled only while
-pending", "a paid order is never marked unknown") is held one of two
-ways.
+pending, and before it is charged", "a paid order is never marked
+unknown") is held one of two ways.
 
 **Where the change is decided.** The handler that makes the change
-checks the row it read. `cancel_order` answers `order_not_pending` for
-an order that is not pending. When the change is made by a write that
-may come late, say it in the write itself: `charge_payment` marks a
-failed charge only on an order still being charged, so a late failure
-never overwrites `paid`:
+checks the row it read, and answers each case in its own words. From
+the shop's `cancel_order`:
 
-```sql
-UPDATE orders SET payment_status = 'unknown' WHERE id = ?1 AND payment_status = 'charging'
+```ts
+if (order.status !== "pending") return "order_not_pending";
+if (order.payment_status === "paid") return "order_paid";
+if (order.payment_status === "charging") return "payment_charging";
+if (order.payment_status === "unknown") return "payment_unknown";
 ```
+
+Think of the states that are not settled yet, too: an order that is
+`charging` may be paid a moment later, so it cannot be cancelled either.
+An action a worker names may come late, and checks in the same way:
+`payment_failed` marks only an order still `charging`, so a late failure
+never overwrites `paid`.
+
+How two columns of a row go together can be a `CHECK` as well ("a
+confirmed order is paid"), when every row there is keeps it. Rows made
+before the rule may not: the migration that adds the `CHECK` then stops,
+and the server does not start on that database. Correct those rows in
+the migration if there is a true value to give them. The shop has none
+to give an order that was confirmed and never paid, so it leaves the
+`CHECK` out, and its `schema.sql` says so.
 
 **By keeping the history as rows.** Then the rule is about rows that
 exist now, and the schema can hold it. An order's lines keep the price

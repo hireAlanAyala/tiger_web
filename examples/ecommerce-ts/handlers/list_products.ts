@@ -12,16 +12,18 @@ export function route(req: RouteRequest): RouteResult | null {
   return { data: { query: req.params.q || "" } };
 }
 
-// One query for both: with no query, the first products by id; with
-// one, the first active products whose name holds it.
+// One query for both: the first products by id, or with a query the
+// first whose name holds it. Never a deleted one. Descriptions are not
+// shown here, so they are not read: fifty long ones would be more than
+// a handler is given.
 
 // [prefetch] .list_products
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
     products: db.queryAll(
-      `SELECT id, name, description, price_cents, inventory, version, active
+      `SELECT id, name, price_cents, inventory, version
        FROM products
-       WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%')
+       WHERE active = 1 AND (?1 = '' OR name LIKE '%' || ?1 || '%')
        ORDER BY id
        LIMIT 50`,
       ctx.data.query,
@@ -44,10 +46,8 @@ export function render(ctx: RenderContext, page: Page): void {
     ).join("")}</div>`); return;
   }
   if (!products || products.length === 0) { page.html('<div class="meta">No products</div>'); return; }
-  page.html(products
-    .filter((p: any) => p.active)
-    .map((p: any) =>
-      `<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)}` +
-      ` &mdash; inv: ${p.inventory} &mdash; v${p.version}</div>`)
-    .join(""));
+  page.html(products.map((p: any) =>
+    `<div class="card"><strong>${p.name}</strong> &mdash; ${price(p.price_cents)}` +
+    ` &mdash; inv: ${p.inventory} &mdash; v${p.version}</div>`
+  ).join(""));
 }

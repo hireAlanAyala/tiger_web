@@ -108,6 +108,10 @@ fn status(s: &Status) -> &'static str {
 }
 
 const SQL: &str = "SELECT id FROM todos WHERE title = ?1";
+// The line of each prefetch's `query` in this file: the plan's.
+const ADD_TODO_LINE: u32 = 52;
+const COUNT_LINE: u32 = 410;
+const SWEEP_LINE: u32 = 471;
 
 static ADD_TODO: Glue<AddTodo, Prefetched, Status> = Glue {
     action: "add_todo",
@@ -118,12 +122,11 @@ static ADD_TODO: Glue<AddTodo, Prefetched, Status> = Glue {
         mode: QueryMode::Query,
         sql: SQL,
         parameters: 1,
-        line: 57,
+        line: ADD_TODO_LINE,
     }],
     rows,
     status,
     statuses: &["ok", "taken"],
-    assertions: &[66],
 };
 
 fn add_todo(call: &mut Call<'_>) {
@@ -197,7 +200,7 @@ fn a_request_through_its_four_phases() {
     phases_of(add_todo, |phases| {
         let plan = phases.plan();
         assert!(plan.action == "add_todo" && plan.keys == ADD_TODO.keys);
-        assert!(plan.statuses == ["ok", "taken"] && plan.assertions == [66]);
+        assert!(plan.statuses == ["ok", "taken"]);
         assert!(plan.routes && plan.renders);
 
         let route = Route {
@@ -211,11 +214,11 @@ fn a_request_through_its_four_phases() {
         let declined = route.request(Method::Post, "/todos", "{}").unwrap();
         assert!(phases.route(&declined).unwrap().is_none());
 
-        let mut db = PrefetchDb::new();
+        let mut db = PrefetchDb::new(ADD_TODO.keys);
         phases
             .prefetch(&given("add_todo"), &routed.data, &mut db)
             .unwrap();
-        let made = db.made();
+        let made = db.declarations().queries();
         assert!(made.len() == 1 && made[0].sql == SQL && made[0].mode == QueryMode::Query);
         assert!(made[0].parameters == [Value::Text("<a>".into())]);
 
@@ -276,7 +279,7 @@ fn a_call_that_does_not_fit_the_action() {
         );
         let refusal = phases.handle(&given, "{\"titel\":\"a\"}", &[], &mut db, true);
         assert!(refusal.unwrap_err().text == "the action's data, title: missing");
-        let mut db = PrefetchDb::new();
+        let mut db = PrefetchDb::new(ADD_TODO.keys);
         let refusal = phases
             .prefetch(&given, "{\"title\":1}", &mut db)
             .unwrap_err();
@@ -285,7 +288,7 @@ fn a_call_that_does_not_fit_the_action() {
                 .text
                 .contains("title: a number where a string is read")
         );
-        assert!(db.made().is_empty());
+        assert!(db.declarations().queries().is_empty());
     });
 }
 
@@ -434,21 +437,22 @@ fn counted(s: &mut Sets<'_, '_>) -> Result<Counted, ReadError> {
     Ok(Counted { count: one(s, 0)? })
 }
 
+const COUNT_KEY: Key = Key {
+    name: "count",
+    mode: QueryMode::Query,
+    sql: "SELECT count(*) AS count FROM todos",
+    parameters: 0,
+    line: COUNT_LINE,
+};
+
 static COUNT: Glue<NoData, Counted, Status> = Glue {
     action: "count",
     data_read: no_data_read,
     data_write: no_data_write,
-    keys: &[Key {
-        name: "count",
-        mode: QueryMode::Query,
-        sql: "SELECT count(*) AS count FROM todos",
-        parameters: 0,
-        line: 1,
-    }],
+    keys: &[COUNT_KEY],
     rows: counted,
     status,
     statuses: &["ok", "taken"],
-    assertions: &[],
 };
 
 fn count(call: &mut Call<'_>) {
@@ -473,8 +477,21 @@ fn sweep_handle(ctx: &HandleCtx<NoData, Counted>, db: &mut WriteDb) -> Status {
     Status::Ok
 }
 
+static SWEEP: Glue<NoData, Counted, Status> = Glue {
+    action: "count",
+    data_read: no_data_read,
+    data_write: no_data_write,
+    keys: &[Key {
+        line: SWEEP_LINE,
+        ..COUNT_KEY
+    }],
+    rows: counted,
+    status,
+    statuses: &["ok", "taken"],
+};
+
 fn sweep(call: &mut Call<'_>) {
-    submitted(call, &COUNT, sweep_prefetch, sweep_handle);
+    submitted(call, &SWEEP, sweep_prefetch, sweep_handle);
 }
 
 fn expire_handle(_: &HandleCtx<NoData, Counted>, db: &mut WriteDb) -> Submitted<Status> {
@@ -485,7 +502,7 @@ fn expire_handle(_: &HandleCtx<NoData, Counted>, db: &mut WriteDb) -> Submitted<
 }
 
 fn expire(call: &mut Call<'_>) {
-    submitted(call, &COUNT, sweep_prefetch, expire_handle);
+    submitted(call, &SWEEP, sweep_prefetch, expire_handle);
 }
 
 #[test]
@@ -498,9 +515,9 @@ fn a_live_page_and_a_cron() {
         };
         let routed = phases.route(&route.request(Method::Get, "/count", "").unwrap());
         assert!(routed.unwrap().unwrap().data == "{}");
-        let mut db = PrefetchDb::new();
+        let mut db = PrefetchDb::new(COUNT.keys);
         phases.prefetch(&given("count"), "{}", &mut db).unwrap();
-        assert!(db.made().len() == 1);
+        assert!(db.declarations().queries().len() == 1);
         // NoData is {} and nothing else.
         let refusal = phases
             .prefetch(&given("count"), "{\"a\":1}", &mut db)

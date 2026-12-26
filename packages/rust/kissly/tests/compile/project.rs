@@ -104,7 +104,6 @@ pub mod todos {
             rows,
             status,
             statuses: &["ok", "taken"],
-            assertions: &[50],
         };
         pub fn add_todo(call: &mut Call) {
             glue::request(call, &ADD_TODO, route, prefetch, handle, render)
@@ -271,7 +270,6 @@ pub mod orders {
             rows,
             status,
             statuses: &["ok", "not_found", "too_late"],
-            assertions: &[],
         };
         pub fn cancel_order(call: &mut Call) {
             glue::request(call, &CANCEL_ORDER, route, prefetch, handle, render)
@@ -379,7 +377,6 @@ pub mod stock {
             rows,
             status,
             statuses: &["ok"],
-            assertions: &[],
         };
         pub fn stock(call: &mut Call) {
             glue::live(call, &STOCK, route, prefetch, handle, render)
@@ -428,7 +425,6 @@ pub mod sweep {
             rows,
             status,
             statuses: &["ok"],
-            assertions: &[],
         };
         pub fn sweep(call: &mut Call) {
             glue::submitted(call, &SWEEP, prefetch, handle)
@@ -488,7 +484,6 @@ pub mod refunds {
             rows,
             status,
             statuses: &["ok", "too_much"],
-            assertions: &[],
         };
         pub fn payment_refunded(call: &mut Call) {
             glue::submitted(call, &PAYMENT_REFUNDED, prefetch, handle)
@@ -565,4 +560,54 @@ pub mod pay {
             glue::worker(call, &REFUND, refund)
         }
     }
+}
+
+/// The tables, as the build writes them: the request processes' and the
+/// worker processes', and the line of every `assert!`.
+#[doc(hidden)]
+pub mod __kissly {
+    use kissly::__kissly_glue::{
+        Assertions, Kind, Operation, Route, Table, TableRoute, WorkerEntry, WorkerTable,
+    };
+    use kissly::Method;
+    static ASSERTIONS: &[Assertions] = &[
+        Assertions { file: "src/todos.rs", lines: &[50] },
+        Assertions { file: "workers/src/pay.rs", lines: &[45, 46] },
+    ];
+    pub static TABLE: Table = Table {
+        operations: &[
+            Operation { name: "add_todo", value: 1, kind: Kind::Request, named: false,
+                run: crate::todos::__kissly::add_todo },
+            Operation { name: "cancel_order", value: 2, kind: Kind::Request, named: false,
+                run: crate::orders::__kissly::cancel_order },
+            Operation { name: "stock", value: 3, kind: Kind::Live, named: false,
+                run: crate::stock::__kissly::stock },
+            Operation { name: "sweep", value: 4, kind: Kind::Cron, named: false,
+                run: crate::sweep::__kissly::sweep },
+            Operation { name: "payment_refunded", value: 6, kind: Kind::Submitted, named: true,
+                run: crate::refunds::__kissly::payment_refunded },
+        ],
+        routes: &[
+            TableRoute { action: "add_todo",
+                route: Route { method: Method::Post, pattern: "/todos", query: &[] } },
+            TableRoute { action: "cancel_order",
+                route: Route { method: Method::Post, pattern: "/orders/:id/cancel", query: &[] } },
+            TableRoute { action: "stock",
+                route: Route { method: Method::Get, pattern: "/stock/:id", query: &[] } },
+        ],
+        body_max: 4_096,
+        assertions: ASSERTIONS,
+        dependencies: false,
+    };
+    pub static WORKERS: WorkerTable = WorkerTable {
+        workers: &[WorkerEntry {
+            name: "refund_payment",
+            run: crate::pay::__kissly::refund_payment,
+        }],
+        registry: &[
+            ("root", 0), ("add_todo", 1), ("cancel_order", 2), ("stock", 3), ("sweep", 4),
+            ("refund_payment", 5), ("payment_refunded", 6),
+        ],
+        assertions: ASSERTIONS,
+    };
 }

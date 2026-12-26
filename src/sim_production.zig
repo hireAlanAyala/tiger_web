@@ -39,6 +39,7 @@
 //! form, in the place of the committed one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const auth = @import("framework/auth.zig");
@@ -84,7 +85,7 @@ pub const Line = struct {
     /// `$fill` is `fill`.
     body: ?std.json.Value = null,
     /// More header lines, each ending in CRLF. `$build` is the build's
-    /// digest.
+    /// engine digest, without which a call reaches no handler.
     headers: []const u8 = "",
     /// Sent in place of the jar's cookie.
     cookie: ?[]const u8 = null,
@@ -94,6 +95,12 @@ pub const Line = struct {
     /// In place of a request: the server is stopped, this SQL is run
     /// on its database, and it is started again.
     restart: ?[]const u8 = null,
+    /// What the request is here for: the status its handler answers in
+    /// production, `failed` when the handler threw, or `none` when no
+    /// answer is on record (`step_status`). A rule of the example's
+    /// that changes what a request reaches fails there, and does not
+    /// leave a step that compares less than it did.
+    status: ?[]const u8 = null,
 };
 
 /// Text near the most a body holds, so that a sequence can have a body
@@ -117,6 +124,9 @@ pub const Step = struct {
     records: []const Record = &.{},
     /// What the step appended to the log.
     log: []const u8 = "",
+    /// Which line of the sequence it is (production's run); null for a
+    /// start of the driver's own.
+    line: ?usize = null,
 };
 
 pub const Response = struct {
@@ -609,6 +619,65 @@ fn differences_print(production: *const Run, differences: []const Difference) vo
     }
 }
 
+/// What the handler answered the step's request: its status, `failed`,
+/// or `none` when neither server keeps a record of an answer (refused
+/// before a CALL, or declined by `route`).
+fn step_status(step: *const Step) []const u8 {
+    var status: []const u8 = "none";
+    for (step.records) |*record| {
+        if (record.kind() != .request or record.answer.len < result_header_size) continue;
+        status = switch (result_flag(record.answer)) {
+            .success => if (handle_answer(record)) |answer| answer.status else continue,
+            .failure => "failed",
+            .route_declined, .rerouted => continue,
+        };
+    }
+    return status;
+}
+
+/// RESULT: [tag][request_id: u64][flag].
+const result_header_size = 1 + 8 + 1;
+
+fn result_flag(answer: []const u8) protocol.ResultFlag {
+    return @enumFromInt(answer[result_header_size - 1]);
+}
+
+/// The status of a handle's answer, and whether it is a refusal that
+/// keeps its writes (`keep: true`): the beginning of the layout beside
+/// `protocol.handle_result_status_offset`. Null for the first of two
+/// trips, which answers no handle.
+fn handle_answer(record: *const Record) ?struct { status: []const u8, kept: bool } {
+    assert(result_flag(record.answer) == .success);
+    const call = shm_process.call_parse(record.call).?;
+    if (!std.mem.eql(u8, call.name, "handle_render")) return null;
+    const payload = record.answer[result_header_size..];
+    const status_len = std.mem.readInt(u16, payload[0..2], .big);
+    const session: protocol.SessionByte = @enumFromInt(payload[2 + status_len]);
+    const user_size: usize = if (session.names_user()) 16 else 0;
+    return .{
+        .status = payload[2..][0..status_len],
+        .kept = payload[2 + status_len + 1 + user_size] == 1,
+    };
+}
+
+/// Hold production's run to what each line says it is there for. The
+/// server's own restarts are steps with no line (`server_life_ms`), so
+/// each step names its line.
+fn statuses_check(run: *const Run, lines: []const Line) !void {
+    var wrong: u32 = 0;
+    for (run.steps, 0..) |*step, index| {
+        const line = &lines[step.line orelse continue];
+        const expected = line.status orelse continue;
+        const status = step_status(step);
+        if (std.mem.eql(u8, status, expected)) continue;
+        wrong += 1;
+        std.debug.print("step {d}, line {d} ({s} {s}): answered {s}, and is there for {s}\n", .{
+            index, step.line.?, line.method, line.path, status, expected,
+        });
+    }
+    if (wrong > 0) return error.StepReachesAnother;
+}
+
 /// What a sequence reached in production: a sequence that no longer
 /// reaches one of these compares less than this test says it does.
 const Reached = struct {
@@ -618,6 +687,8 @@ const Reached = struct {
     one_trip: u32 = 0,
     two_trips: u32 = 0,
     rerouted: u32 = 0,
+    /// Refusals whose writes were saved (`keep: true`).
+    kept: u32 = 0,
     handler_failed: u32 = 0,
     visitor_new: u32 = 0,
     signed_in: u32 = 0,
@@ -672,10 +743,11 @@ const Reached = struct {
         const whole = std.mem.eql(u8, call.name, "handle_render");
         if (first and whole) reached.one_trip += 1;
         if (first and !whole) reached.two_trips += 1;
-        // RESULT: [tag][request_id: u64][flag].
-        if (record.answer.len < 10) return;
-        switch (@as(protocol.ResultFlag, @enumFromInt(record.answer[9]))) {
-            .success => {},
+        if (record.answer.len < result_header_size) return;
+        switch (result_flag(record.answer)) {
+            .success => if (handle_answer(record)) |answer| {
+                reached.kept += @intFromBool(answer.kept);
+            },
             .failure => reached.handler_failed += 1,
             // Neither server keeps a record of the CALL of a route that
             // declined: its response is compared, and nothing of its own.
@@ -700,6 +772,9 @@ const Reached = struct {
 };
 
 test "production and simulation: the same requests, the same answers, log and database" {
+    // As `project_tests.zig`'s: the server's shared memory and its
+    // worker process are found where Linux keeps them.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const shell = try Shell.create(std.testing.allocator);
     defer shell.destroy();
 
@@ -717,6 +792,7 @@ test "production and simulation: the same requests, the same answers, log and da
 
     const lines = try std.json.parseFromSliceLeaky([]const Line, arena, text, .{});
     const production = try Production.run(shell, try directory.file(arena, "production"), lines);
+    try statuses_check(&production, lines);
     const reached = Reached.init(&production);
     if (given != null) reached.print();
     if (given == null and !reached.all()) {

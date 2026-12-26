@@ -12,7 +12,7 @@ export function route(_req: RouteRequest): RouteResult | null {
 // [prefetch] .page_load_dashboard
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    products: db.queryAll("SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1", 50),
+    products: db.queryAll("SELECT id, name, price_cents, inventory, version FROM products WHERE active = 1 ORDER BY id LIMIT ?1", 50),
     collections: db.queryAll("SELECT id, name, active FROM collections WHERE active = 1 ORDER BY id LIMIT ?1", 50),
     orders: db.queryAll("SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE visitor = ?1 OR user_id = ?2 ORDER BY id LIMIT ?3", ctx.visitor, ctx.user, 50),
   };

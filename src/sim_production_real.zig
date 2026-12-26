@@ -9,8 +9,10 @@ const assert = std.debug.assert;
 
 const App = @import("app.zig");
 const auth = @import("framework/auth.zig");
+const constants = @import("framework/constants.zig");
 const c = @import("framework/sqlite.zig").c;
 const paths = @import("framework/testing/paths.zig");
+const shm_layout = @import("framework/shm_layout.zig");
 const test_options = @import("test_options");
 const sim_production = @import("sim_production.zig");
 const Shell = @import("shell.zig");
@@ -23,11 +25,29 @@ const Step = sim_production.Step;
 const poll_ms = 2;
 /// Two minutes: a start of node on a machine that builds beside this.
 const polls_max = 60_000;
-/// A little over the server's tick (10 ms): what it does of its own
-/// after a commit is done, and a record of one step is not dropped for
-/// those of the last (`failure_records_per_tick_max`).
-const rest_ms = 12;
+/// How long a server runs before it is started again between two
+/// steps, however slow the machine: half its shortest cron's interval,
+/// which it waits after the run it makes at its start. A cron's run is
+/// then never beside a request, where its place would be the clock's.
+const server_life_ms: u64 = life: {
+    var life: u64 = std.math.maxInt(u32);
+    for (App.cron_intervals_ticks) |ticks| life = @min(life, ticks * constants.tick_ms / 2);
+    break :life life;
+};
 const file_size_max = 64 * 1024 * 1024;
+
+/// Where the workers' shared memory (`WorkerDispatchType.Region`) keeps
+/// each slot's assignment.
+const WorkerRegion = struct {
+    const slots_max = constants.in_flight_workers_max;
+    const SlotPair = shm_layout.HandoffSlotType(constants.frame_max);
+
+    fn assignment_offset(index: usize) u64 {
+        assert(index < slots_max);
+        return shm_layout.handoff_block_size + index * @sizeOf(SlotPair) +
+            @offsetOf(SlotPair, "header") + @offsetOf(shm_layout.HandoffSlotHeader, "assignment");
+    }
+};
 
 pub const Production = struct {
     shell: *Shell,
@@ -35,6 +55,8 @@ pub const Production = struct {
     /// The database; its log and failure record are beside it.
     db: [:0]const u8,
     child: ?std.process.Child = null,
+    /// Since the server was started.
+    life: std.time.Timer,
     port: u16 = 0,
     connection: ?std.net.Stream = null,
     /// The cookie each `who` was given last.
@@ -67,17 +89,26 @@ pub const Production = struct {
     /// Send every line, and return what the server did with each.
     pub fn run(shell: *Shell, db: [:0]const u8, lines: []const Line) !Run {
         const arena = shell.arena.allocator();
-        var production = Production{ .shell = shell, .arena = arena, .db = db };
+        var production = Production{
+            .shell = shell,
+            .arena = arena,
+            .db = db,
+            .life = try std.time.Timer.start(),
+        };
         defer production.stop();
 
         var steps = std.ArrayList(Step).init(arena);
         try steps.append(try production.step(.{ .start = .{ .sql = "" } }, false));
-        for (lines) |*line| {
+        for (lines, 0..) |*line, index| {
+            if (production.life.read() >= server_life_ms * std.time.ns_per_ms) {
+                try steps.append(try production.step(.{ .start = .{ .sql = "" } }, false));
+            }
             const input: Input = if (line.restart) |sql|
                 .{ .start = .{ .sql = sql } }
             else
                 .{ .request = try production.request_text(line) };
-            const done = try production.step(input, line.kill_worker);
+            var done = try production.step(input, line.kill_worker);
+            done.line = index;
             if (line.who) |who| {
                 if (sim_production.cookie_value(done.response.bytes, "Set-Cookie")) |cookie| {
                     try production.jars.put(arena, who, cookie);
@@ -114,13 +145,15 @@ pub const Production = struct {
                 try production.records_wait();
             },
             .request => |bytes| {
-                const stopped = if (kill_worker) try production.worker_pid() else null;
-                if (stopped) |pid| try std.posix.kill(pid, std.posix.SIG.STOP);
-                response = try production.exchange(bytes);
-                if (stopped) |pid| {
-                    std.time.sleep(5 * rest_ms * std.time.ns_per_ms);
+                if (kill_worker) {
+                    const pid = try production.worker_pid();
+                    try std.posix.kill(pid, std.posix.SIG.STOP);
+                    try production.worker_stopped_wait(pid);
+                    const runs = try production.worker_runs();
+                    response = try production.exchange(bytes);
+                    try production.worker_run_wait(runs);
                     try std.posix.kill(pid, std.posix.SIG.KILL);
-                }
+                } else response = try production.exchange(bytes);
             },
         }
         try production.settle();
@@ -159,7 +192,7 @@ pub const Production = struct {
             });
         }
         var digest: [32]u8 = undefined;
-        _ = std.fmt.bufPrint(&digest, "{x:0>32}", .{App.build_digest}) catch unreachable;
+        _ = std.fmt.bufPrint(&digest, "{x:0>32}", .{App.engine_build}) catch unreachable;
         try out.writeAll(try std.mem.replaceOwned(u8, arena, line.headers, "$build", &digest));
         const given = line.body orelse {
             try out.writeAll("\r\n");
@@ -189,6 +222,7 @@ pub const Production = struct {
 
     fn start(production: *Production) !void {
         assert(production.child == null);
+        production.life.reset();
         const arena = production.arena;
         const port_path = try production.path(".port");
         std.fs.cwd().deleteFile(port_path) catch {};
@@ -274,7 +308,7 @@ pub const Production = struct {
     }
 
     /// Wait until the server is at rest: no dispatch is left without
-    /// its end in the log, and a tick has passed.
+    /// its end in the log, and a tick has passed since (`tick_wait`).
     fn settle(production: *Production) !void {
         const log_path = try production.arena.dupeZ(u8, try production.path(".wal"));
         const pending = try production.arena.create(App.Wal.PendingIndex);
@@ -284,7 +318,31 @@ pub const Production = struct {
             if (pending.len == 0) break;
             std.time.sleep(poll_ms * std.time.ns_per_ms);
         } else return error.WorkersNeverSettled;
-        std.time.sleep(rest_ms * std.time.ns_per_ms);
+        try production.tick_wait();
+    }
+
+    /// Wait until the server has finished what it was doing, and one
+    /// whole tick more: a tick accepts a connection, and only a later
+    /// turn of its one thread reads what came on it. So the records of
+    /// the operation whose log entry was just read are written, and
+    /// those of the next step are counted from zero
+    /// (`failure_records_per_tick_max`). What is sent is no HTTP: the
+    /// server closes the connection, and takes no slot, draws nothing
+    /// and records nothing.
+    fn tick_wait(production: *Production) !void {
+        const address = try std.net.Address.parseIp4("127.0.0.1", production.port);
+        const connection = try std.net.tcpConnectToAddress(address);
+        defer connection.close();
+
+        try connection.writeAll("not HTTP\r\n\r\n");
+        var buffer: [1024]u8 = undefined;
+        while (true) {
+            const count = connection.read(&buffer) catch |err| switch (err) {
+                error.ConnectionResetByPeer => return,
+                else => return err,
+            };
+            if (count == 0) return;
+        }
     }
 
     fn records_wait(production: *Production) !void {
@@ -296,6 +354,45 @@ pub const Production = struct {
             std.time.sleep(poll_ms * std.time.ns_per_ms);
         }
         return error.CronNeverRan;
+    }
+
+    /// Wait until every thread of the process has stopped: a signal is
+    /// sent before it is acted on.
+    fn worker_stopped_wait(production: *Production, pid: std.posix.pid_t) !void {
+        const stat_path = try std.fmt.allocPrint(production.arena, "/proc/{d}/stat", .{pid});
+        for (0..polls_max) |_| {
+            const stat = try std.fs.cwd().readFileAlloc(production.arena, stat_path, 4096);
+            const name_end = std.mem.lastIndexOfScalar(u8, stat, ')').?;
+            if (stat[name_end + 2] == 'T') return;
+            std.time.sleep(poll_ms * std.time.ns_per_ms);
+        }
+        return error.WorkerNeverStopped;
+    }
+
+    /// The assignment of each slot of the workers' shared memory: a run
+    /// given to a process changes one (`shm_layout.zig`, rule H).
+    fn worker_runs(production: *Production) ![WorkerRegion.slots_max]u64 {
+        var path_buf: [paths.path_max]u8 = undefined;
+        const name = paths.shared_memory(&path_buf, production.port, .workers);
+        const region = try std.fs.openFileAbsolute(name, .{});
+        defer region.close();
+
+        var runs: [WorkerRegion.slots_max]u64 = undefined;
+        for (&runs, 0..) |*run_assignment, index| {
+            const at = WorkerRegion.assignment_offset(index);
+            const count = try region.preadAll(std.mem.asBytes(run_assignment), at);
+            assert(count == @sizeOf(u64));
+        }
+        return runs;
+    }
+
+    /// Wait until the server has given a process a run since `before`.
+    fn worker_run_wait(production: *Production, before: [WorkerRegion.slots_max]u64) !void {
+        for (0..polls_max) |_| {
+            if (!std.meta.eql(before, try production.worker_runs())) return;
+            std.time.sleep(poll_ms * std.time.ns_per_ms);
+        }
+        return error.WorkerNeverGivenARun;
     }
 
     /// The server's one worker process, by the role it was started with.

@@ -794,6 +794,7 @@ comptime {
     _ = @import("project_tests_first_app.zig");
     _ = @import("project_tests_load_failure.zig");
     _ = @import("project_tests_assert.zig");
+    _ = @import("project_tests_shop.zig");
 }
 
 test "scaffolded project: its own operations are executed and recorded" {
@@ -3296,7 +3297,7 @@ pub fn login(
 /// The last login code the log records for `email`: the write of
 /// `request_login_code.ts` holds the email and then the code, each a
 /// text parameter (`[tag][len u16 BE][bytes]`).
-fn login_code_read(shell: *Shell, project: []const u8, email: []const u8) ![6]u8 {
+pub fn login_code_read(shell: *Shell, project: []const u8, email: []const u8) ![6]u8 {
     const path = try shell.fmt("{s}/tiger_web.db.wal", .{project});
     const bytes = try std.fs.cwd().readFileAlloc(shell.arena.allocator(), path, wal_size_max);
     const email_at = std.mem.lastIndexOf(u8, bytes, email) orelse return error.LoginCodeMissing;
@@ -4788,7 +4789,7 @@ pub const ProjectServer = struct {
 
     /// `wait_until_body` for the browser whose `__Host-tiger_id` is `cookie`
     /// (a new visitor each time when null).
-    fn wait_until_body_as(
+    pub fn wait_until_body_as(
         dev: *const ProjectServer,
         method: std.http.Method,
         path: []const u8,

@@ -7,9 +7,9 @@
 //! types out of the functions here (`data`'s for JSON; for rows, a
 //! `Row` for each row's struct out of `cell`, and the prefetch's struct
 //! out of `one` and `many`), its plan of queries (`Key`), its statuses,
-//! the lines of its assertions, and one function for the table that
-//! hands its four phases to `request` (or `live`, `submitted`; a
-//! worker's to `worker`).
+//! and one function for the table that hands its four phases to
+//! `request` (or `live`, `submitted`; a worker's to `worker`). The lines
+//! of the project's assertions are the table's (`Assertions`), by file.
 //! Those take the phases at their own types, so rustc holds one `D`, one
 //! `P` and one `S` across the phases and the glue: a phase of another
 //! action's types, a render that takes a `db`, an `async` handle, a
@@ -20,6 +20,7 @@
 //! what the loop runs is compiled once, not once per action.
 
 use crate::answer::{Handle, Session};
+use crate::boundary::Phase;
 use crate::context::{
     Given, HandleCtx, LiveHandleCtx, LivePrefetchCtx, LiveRenderCtx, PrefetchCtx, RenderCtx,
 };
@@ -62,8 +63,6 @@ pub struct Glue<D, P, S: 'static> {
     /// A status's name on the wire.
     pub status: fn(&S) -> &'static str,
     pub statuses: &'static [&'static str],
-    /// The line of each `assert!` in the action's file, ascending.
-    pub assertions: &'static [u32],
 }
 
 /// A worker's name for the build's `worker` module.
@@ -250,7 +249,6 @@ pub(crate) struct Plan {
     pub action: &'static str,
     pub keys: &'static [Key],
     pub statuses: &'static [&'static str],
-    pub assertions: &'static [u32],
     pub routes: bool,
     pub renders: bool,
 }
@@ -399,7 +397,6 @@ where
             action: self.glue.action,
             keys: self.glue.keys,
             statuses: self.glue.statuses,
-            assertions: self.glue.assertions,
             routes: self.route.is_some(),
             renders: self.render.is_some(),
         }
@@ -446,7 +443,10 @@ where
         returned_check(given, status, &outcome, db)?;
         let page = match (render, self.render) {
             (false, _) => None,
-            (true, Some(render)) => Some(render(&C::render(ctx, outcome.status)).page()?),
+            (true, Some(render)) => {
+                crate::boundary::phase_now(Phase::Render);
+                Some(render(&C::render(ctx, outcome.status)).page()?)
+            }
             (true, None) => panic!("{}: a render asked of an action with none", given.action),
         };
         Ok(Handled {
