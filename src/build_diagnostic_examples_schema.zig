@@ -48,10 +48,17 @@ pub fn example(kind: diagnostic.Kind) ?Example {
         },
         .schema_row_from_clock => .{
             .path = schema,
-            .source = "CREATE TABLE plans (name TEXT, since TEXT DEFAULT CURRENT_TIMESTAMP);\n" ++
-                "INSERT INTO plans (name) VALUES ('free');\n",
+            .source = "CREATE TABLE plans (name TEXT, since TEXT);\n" ++
+                "INSERT INTO plans VALUES ('free', CURRENT_TIMESTAMP);\n",
             .at = "plans",
             .name = "plans",
+        },
+        .schema_default_changes => .{
+            .path = schema,
+            .source = "CREATE TABLE plans (\n  name TEXT PRIMARY KEY,\n" ++
+                "  since TEXT DEFAULT CURRENT_TIMESTAMP\n);\n",
+            .at = "since",
+            .name = "the default of `plans.since` reads the clock",
         },
         .schema_missing => .{ .path = schema, .source = "", .at = "" },
         .migrations_missing => .{ .path = "migrations", .source = "", .at = "" },

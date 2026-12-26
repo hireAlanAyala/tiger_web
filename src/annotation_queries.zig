@@ -68,6 +68,8 @@ const Checker = struct {
     before: union(enum) { unmade, none, made: Database } = .unmade,
     /// The migration that last changed each table asked about.
     changed: std.StringHashMapUnmanaged(?usize) = .{},
+    /// Whose SQL is being read.
+    by: authorizer.By = .handler,
 };
 
 /// Prepare every statement of the handlers, and say each that cannot be.
@@ -98,6 +100,7 @@ pub fn check(
         switch (adapter.runtime) {
             .sidecar => switch (ann.phase) {
                 .prefetch, .execute, .worker => {
+                    checker.by = if (ann.phase == .worker) .worker else .handler;
                     var calls = sql_calls.CallIterator.init(content, function.body, prefix);
                     while (calls.next()) |call| {
                         try sidecar_call_check(&checker, ann, content, function.body, prefix, call);
@@ -107,6 +110,7 @@ pub fn check(
             },
             .native => switch (ann.phase) {
                 .prefetch, .execute, .render => {
+                    checker.by = .handler;
                     var literals = NativeLiterals.init(content, function.body, prefix);
                     while (literals.next()) |start| {
                         try literal_check(&checker, ann, content, start, function.body.end, null);
@@ -140,7 +144,9 @@ fn authorize(
     _: [*c]const u8,
 ) callconv(.c) c_int {
     assert(user_data == null);
-    const refused = authorizer.denied(.handler, action, argument_first, argument_second);
+    // By nobody: the checker's own, which reads names.
+    const by = authorizer.statement_by() orelse .handler;
+    const refused = authorizer.denied(by, action, argument_first, argument_second);
     return if (refused) c.SQLITE_DENY else c.SQLITE_OK;
 }
 
@@ -274,7 +280,7 @@ fn literal_check(
         .offsets = offsets[0..part.len],
         .stop = @intCast(part.stop),
     };
-    switch (try prepare(checker.arena, checker.tables.made, text)) {
+    switch (try prepare(checker, checker.tables.made, text)) {
         .failed => |failure| try failure_say(checker, &statement, failure),
         .parameters => |parameters| {
             const given = values orelse return;
@@ -303,13 +309,18 @@ const Failure = struct {
     message: []const u8,
     /// The byte of the statement they are about, when SQLite says.
     offset: ?usize,
+    /// It is refused for what it asks for (`authorizer.refused`).
+    refused: ?authorizer.SideEffect = null,
 };
 
 const Prepared = union(enum) { parameters: u32, failed: Failure };
 
 /// Ask SQLite. The statement is finalized and never stepped.
-fn prepare(arena: std.mem.Allocator, database: Database, sql: []const u8) !Prepared {
+fn prepare(checker: *const Checker, database: Database, sql: []const u8) !Prepared {
     assert(sql.len > 0);
+    authorizer.statement_begin(checker.by);
+    defer authorizer.statement_end();
+
     var stmt: ?*c.sqlite3_stmt = null;
     const code = c.sqlite3_prepare_v2(database.db, sql.ptr, @intCast(sql.len), &stmt, null);
     defer _ = c.sqlite3_finalize(stmt);
@@ -317,15 +328,16 @@ fn prepare(arena: std.mem.Allocator, database: Database, sql: []const u8) !Prepa
     if (code != c.SQLITE_OK) {
         const offset = c.sqlite3_error_offset(database.db);
         return .{ .failed = .{
-            .message = try arena.dupe(u8, sqlite.error_message(database.db)),
+            .message = try checker.arena.dupe(u8, sqlite.error_message(database.db)),
             .offset = if (offset < 0) null else @intCast(offset),
+            .refused = authorizer.refused(),
         } };
     }
     return .{ .parameters = @intCast(c.sqlite3_bind_parameter_count(stmt)) };
 }
 
-fn prepares(arena: std.mem.Allocator, database: Database, sql: []const u8) !bool {
-    return try prepare(arena, database, sql) == .parameters;
+fn prepares(checker: *const Checker, database: Database, sql: []const u8) !bool {
+    return try prepare(checker, database, sql) == .parameters;
 }
 
 // =====================================================================
@@ -371,6 +383,7 @@ fn unqualified(name: []const u8) []const u8 {
 fn failure_say(checker: *Checker, statement: *const Statement, failure: Failure) !void {
     const arena = checker.arena;
     const tokens = try annotation_migrations.tokens_of(arena, statement.text);
+    if (failure.refused) |effect| return refused_say(checker, statement, tokens, failure, effect);
     if (try object_broken(checker, statement, tokens)) |object| {
         const words = try std.fmt.allocPrint(arena, "{s}, in {s}", .{ failure.message, object });
         return general_say(checker, statement, tokens, .{ .message = words, .offset = null }, true);
@@ -413,6 +426,56 @@ fn failure_say(checker: *Checker, statement: *const Statement, failure: Failure)
     checker.diagnostics.add(said);
 }
 
+/// A function the statement may not call, under its name; or under the
+/// statement, when a view or a trigger it uses calls it.
+fn refused_say(
+    checker: *Checker,
+    statement: *const Statement,
+    tokens: []const Token,
+    failure: Failure,
+    effect: authorizer.SideEffect,
+) !void {
+    // SQLite's words: "not authorized to use function: random".
+    const function = text_after(failure.message, ": ");
+    const object = try object_broken(checker, statement, tokens);
+    const name = try std.fmt.allocPrint(checker.arena, "`{s}` {s}{s}{s}", .{
+        function,
+        switch (effect) {
+            .clock => "reads the clock",
+            .randomness => "draws randomness",
+        },
+        if (object == null) "" else ", in ",
+        object orelse "",
+    });
+    const part = statement_part(tokens, if (object == null) failure.offset else null);
+    checker.diagnostics.add(diagnostic.make(
+        switch (effect) {
+            .clock => .sql_clock_read,
+            .randomness => .sql_randomness_drawn,
+        },
+        statement.ann.file_index,
+        statement.span(part),
+        .{ .annotation = statement.ann.span, .name = name },
+    ));
+}
+
+fn text_after(message: []const u8, mark: []const u8) []const u8 {
+    const at = std.mem.lastIndexOf(u8, message, mark) orelse return message;
+    return message[at + mark.len ..];
+}
+
+/// The word at `offset`, or the whole statement.
+fn statement_part(tokens: []const Token, offset_maybe: ?usize) Span {
+    // SQLite was given a statement, or it would have refused none.
+    assert(tokens.len > 0);
+    if (offset_maybe) |offset| {
+        for (tokens) |token| {
+            if (token.span.end > offset) return token.span;
+        }
+    }
+    return .{ .start = tokens[0].span.start, .end = tokens[tokens.len - 1].span.end };
+}
+
 /// SQLite's words, under the word they are about, or under the statement,
 /// and the tables it names. A view that is `broken` has no columns.
 fn general_say(
@@ -422,16 +485,7 @@ fn general_say(
     failure: Failure,
     broken: bool,
 ) !void {
-    // SQLite was given a statement, or it would have refused none.
-    assert(tokens.len > 0);
-    var part: Span = .{ .start = tokens[0].span.start, .end = tokens[tokens.len - 1].span.end };
-    if (failure.offset) |offset| {
-        for (tokens) |token| {
-            if (token.span.end <= offset) continue;
-            part = token.span;
-            break;
-        }
-    }
+    const part = statement_part(tokens, failure.offset);
     var said = diagnostic.make(
         .sql_not_prepared,
         statement.ann.file_index,
@@ -462,7 +516,7 @@ fn object_broken(
         const read = try std.fmt.allocPrint(arena, "SELECT * FROM {s};", .{
             try annotation_migrations.identifier(arena, view[0]),
         });
-        if (try prepares(arena, made, read)) continue;
+        if (try prepares(checker, made, read)) continue;
         return try std.fmt.allocPrint(arena, "the view `{s}`", .{view[0]});
     }
     if (statement.ann.phase != .execute) return null;
@@ -480,7 +534,7 @@ fn object_broken(
         made.exec(drop);
     }
     authorizer_set(made, true);
-    const alone = try prepares(arena, made, statement.text);
+    const alone = try prepares(checker, made, statement.text);
     authorizer_set(made, false);
     made.exec("ROLLBACK;");
     authorizer_set(made, true);
@@ -673,7 +727,7 @@ fn corrected(
             copied = token.span.end;
         }
         try out.appendSlice(sql[copied..]);
-        if (try prepares(arena, checker.tables.made, out.items)) return true;
+        if (try prepares(checker, checker.tables.made, out.items)) return true;
     }
     return false;
 }
@@ -730,7 +784,7 @@ fn removed_place(
         .none => return null,
         .made => |database| database,
     };
-    if (!try prepares(checker.arena, before, statement.text)) return null;
+    if (!try prepares(checker, before, statement.text)) return null;
 
     const file = checker.tables.migration_newest.?;
     const sql = checker.files[file].content;
@@ -784,6 +838,12 @@ test "queries: the server's refusals are the build's" {
 
     database.exec("CREATE TABLE items (id); CREATE TABLE tiger_web_log (id);");
     connection_ready(database);
+    var checker: Checker = .{
+        .arena = arena_state.allocator(),
+        .diagnostics = undefined,
+        .files = &.{},
+        .tables = undefined,
+    };
     const denied = [_][]const u8{
         "SELECT * FROM 'tiger_web_log'",
         "DELETE FROM tiger_web_log",
@@ -797,9 +857,27 @@ test "queries: the server's refusals are the build's" {
     };
     for (denied) |sql| {
         errdefer std.debug.print("{s}\n", .{sql});
-        const prepared = try prepare(arena_state.allocator(), database, sql);
+        const prepared = try prepare(&checker, database, sql);
         try std.testing.expect(std.mem.indexOf(u8, prepared.failed.message, "authorized") != null or
             std.mem.indexOf(u8, prepared.failed.message, "prohibited") != null);
     }
-    try std.testing.expect(try prepares(arena_state.allocator(), database, "SELECT id FROM items"));
+    try std.testing.expect(try prepares(&checker, database, "SELECT id FROM items"));
+
+    // What a worker's SQL may ask for, and a handler's may not.
+    const effects = [_][]const u8{
+        "SELECT random()",
+        "SELECT Hex(RandomBlob(8))",
+        "SELECT id FROM items ORDER BY random()",
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT id FROM items WHERE id > current_date",
+        "SELECT (SELECT current_time)",
+    };
+    for (effects) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        checker.by = .handler;
+        const prepared = try prepare(&checker, database, sql);
+        try std.testing.expect(prepared.failed.refused != null);
+        checker.by = .worker;
+        try std.testing.expect(try prepares(&checker, database, sql));
+    }
 }

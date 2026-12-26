@@ -26,6 +26,9 @@ database to it when it starts. The code: `src/framework/migrations.zig`
 | A migration holds no BEGIN, COMMIT, SAVEPOINT, ATTACH, PRAGMA (but `quick_check`, which SQLite runs itself for some `ADD COLUMN`), temporary object or `tiger_web_` name | SQLite's authorizer | the build, and again at the start |
 | No column that SQLite adds only to an empty table | the build, from SQLite's own program for the statement (`EXPLAIN`) | the build |
 | Every handler's SQL can be prepared on the tables `schema.sql` makes, and is given a value for each parameter where the call's text says how many it gives | the build: SQLite, never running it, with foreign keys on and the server's own refusals (`framework/authorizer.zig`) | the build (`src/annotation_queries.zig`) |
+| A handler's SQL reads no clock and draws no randomness: what it names (`random()`, `CURRENT_TIMESTAMP`), in a view or a trigger it uses too | SQLite's authorizer (`denied` in `framework/authorizer.zig`) | the build, and the prepare |
+| The same, for what only shows when it runs: `'now'` in any form, a column's default | the connection's clock and its own `random` and `randomblob` (`authorizer.zig`) | each step |
+| No column's `DEFAULT` reads the clock or draws randomness | the build, running it as the server would (`default_refused`) | the build |
 | The files compiled into the server are the ones the build checked | their SHA-256 (`digests_verify`) | every start |
 | The database's migrations are the first of the server's, unchanged | the record, `tiger_web_migrations` | every start |
 | The tables are as the last migration left them | the copy of them, `tiger_web_schema` | every start |
@@ -118,8 +121,88 @@ newer than itself. Ship a risky one alone.
 - **`schema apply`.** A file run by hand is what the record exists to
   prevent.
 
+## A handler's SQL asks for no time and no randomness
+
+Owner, 2026-12-16 (`docs/plans/syntax-audit.md`, section 8, ruling 1):
+the adapter takes SQL's side effects away from the handle it gives a
+phase. Built 2026-12-25, all of it in `src/framework/authorizer.zig`,
+which the server and the build both ask.
+
+**By name.** The authorizer denies `random`, `randomblob`,
+`current_timestamp`, `current_date` and `current_time`, so the statement
+is not prepared, at the build or by the server.
+
+**The clock.** `date`, `time`, `datetime`, `julianday`, `unixepoch`,
+`strftime` and `timediff` read the clock when a value says so: `'now'`,
+`'subsec'`, or no value. The authorizer is told a function's name and not
+its arguments, and the value may be a parameter's or a column's. All of
+them ask one function of SQLite's, and that one the VFS. So the server
+opens its database on SQLite's own file system with another clock
+(`open`, `clock_read`). Asked by a handler's statement, it fails **and
+keeps that it was asked**; whoever steps the statement (`step_result` in
+`storage.zig`, the one place that does) then fails it, whatever SQLite
+said.
+
+Failing the clock alone is not enough: SQLite makes NULL of it with no
+error, so a query would find no rows and a write would store NULL. Nor
+is a list of functions put in SQLite's place: it would have to write
+seven of them again, and would miss the eighth. What was asked is a fact
+about the run, so it does not matter which function asked, what its
+argument was made of, or that `coalesce` or `INSERT OR IGNORE` hid the
+NULL.
+
+A write that was refused may have run, with no time in it. It is in the
+operation's transaction, which is rolled back, and `execute_raw` asserts
+that there is one.
+
+Who needs that clock: SQLite itself asks it only to time statements for
+a profiler, which nothing sets. The framework's own statements are given
+times as parameters. A migration and a worker's query are told the time.
+
+**Randomness in a default.** SQLite does not ask the authorizer about the
+functions of a column's default. `random` and `randomblob` are therefore
+replaced on the connection by the server's own, which fail a handler's
+statement and do what SQLite's do for a worker's.
+
+**What a refusal gets**: the operation fails, nothing committed, and its
+record says what to write (`SideEffect.words`): cause `query_failed` or
+`write_failed`. A Zig handler's SQL stops the server, as its failed write
+does: its `query` answers null for a row that is not there, and that may
+not also mean this.
+
+**A default in `schema.sql`** is refused at the build even when every
+INSERT gives the column a value: the default would then never be used,
+and the first INSERT that forgot it would fail at run time.
+
+**Not held to it**: a worker's `db.query` (its run is not run again, and
+its code may read the clock), and a migration (it runs once per database, and is not in the log). The
+build finds a row a migration inserts with the time or a random value,
+because `schema.sql`'s differs; it does not find an UPDATE that gives one
+to the rows a real database holds.
+
+**Not seen by the build**: `'now'`. A query that asks for it only for a
+row it compares (`WHERE at > datetime('now')`) does not fail on an empty
+table either: there it reads no clock.
+
+**Still open**, none of them the clock or `random()`:
+
+- the modifiers `'localtime'` and `'utc'`, which read the machine's time
+  zone;
+- `total_changes()`, which counts since the connection was opened;
+- the rowid SQLite picks at random for a table that already holds the
+  largest one, 9223372036854775807 (`INTEGER PRIMARY KEY` without
+  `AUTOINCREMENT`).
+
+`authorizer_test.zig` asks SQLite for its functions that are not
+deterministic, and fails on one that nobody has looked at.
+
 ## Costs
 
+- **The clock's watch**: two stores as a statement begins, one as it
+  ends, one comparison at each step. The shortest statement (`SELECT 1`,
+  prepared before) went from 110 ns to between 111 and 114; one by its
+  key (330 ns), a write (1.2 µs) and a query of 1,000 rows (81 µs) moved
+  less than two runs of one binary do (2026-12-25, a busy machine).
 - **Foreign keys on each write**: nothing for a table without
   `REFERENCES`; about 0.2 µs per reference written (SQLite alone, in
   memory: 4 inserts in a transaction 7.70 µs off, 7.72 µs on; with 6

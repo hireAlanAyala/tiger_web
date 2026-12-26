@@ -10,6 +10,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const authorizer = @import("authorizer.zig");
 const migrations = @import("migrations.zig");
 const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
@@ -534,11 +535,17 @@ test "settings: refused, a database that cannot have SQLite's write-ahead log" {
     const schema = try env.schema(items_1, &one);
     // SQLite with no shared memory between programs, as on a network
     // file system.
-    const usual = c.sqlite3_vfs_find(null);
     const shared_none = c.sqlite3_vfs_find("unix-none");
-    try testing.expect(usual != null and shared_none != null);
-    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_vfs_register(shared_none, 1));
-    defer assert(c.sqlite3_vfs_register(usual, 1) == c.SQLITE_OK);
+    try testing.expect(shared_none != null);
+    // The one a server's connection is opened on is made by the first.
+    var first: ?*c.sqlite3 = null;
+    try testing.expectEqual(c.SQLITE_OK, authorizer.open(":memory:", &first));
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_close(first));
+    const server = c.sqlite3_vfs_find(authorizer.vfs_name);
+    const usual = server.*;
+    defer server.* = usual;
+
+    server.*.pAppData = shared_none.*.pAppData;
 
     try env.tool("PRAGMA user_version = 7;");
     try env.refuses_unchanged(&schema, "error: app.db does not take the setting " ++

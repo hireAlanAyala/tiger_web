@@ -30,6 +30,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const authorizer = @import("framework/authorizer.zig");
 const diagnostic = @import("build_diagnostic.zig");
 const migrations = @import("framework/migrations.zig");
 const sqlite = @import("framework/sqlite.zig");
@@ -349,9 +350,47 @@ fn databases_check(checker: *Checker) !?Database {
     }
     const whole = checker.diagnostics.errors_total == errors_before;
     try migrations_check(checker, made, failure_schema == null);
+    if (failure_schema == null) try defaults_check(checker, made);
     if (whole) return made;
     made.close();
     return null;
+}
+
+/// Every column whose default reads the clock or draws randomness: the
+/// server refuses a handler's INSERT that takes it, and SQLite's
+/// authorizer, which the check of the handlers' SQL asks, is not told of
+/// a default's functions. The refusal's own function runs each.
+fn defaults_check(checker: *Checker, made: Database) !void {
+    const arena = checker.arena;
+    var watched: ?*c.sqlite3 = null;
+    const code = authorizer.open(":memory:", &watched);
+    defer _ = c.sqlite3_close(watched);
+
+    if (code != c.SQLITE_OK) return error.SqliteOpenFailed;
+
+    for (try objects_read(arena, made)) |object| {
+        if (!std.mem.eql(u8, object.type, "table")) continue;
+        const columns = try query(arena, made, "SELECT name, dflt_value FROM " ++
+            "pragma_table_xinfo(?1) WHERE dflt_value IS NOT NULL ORDER BY cid;", &.{object.name});
+        for (columns) |column| {
+            const select = try std.fmt.allocPrint(arena, "SELECT ({s}\n);", .{column[1]});
+            const effect = authorizer.default_refused(watched.?, select) orelse continue;
+            const name = try std.fmt.allocPrint(arena, "the default of `{s}.{s}` {s}", .{
+                object.name,
+                column[0],
+                switch (effect) {
+                    .clock => "reads the clock",
+                    .randomness => "draws randomness",
+                },
+            });
+            checker.diagnostics.add(diagnostic.make(
+                .schema_default_changes,
+                checker.schema_file,
+                schema_span(checker, object.name, column[0]),
+                .{ .annotation = null, .name = name },
+            ));
+        }
+    }
 }
 
 /// The migrations, one after the other, and what they made against

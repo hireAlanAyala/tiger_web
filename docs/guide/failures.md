@@ -136,7 +136,8 @@ CHECK constraint failed: product_inventory_not_negative, in write 1: UPDATE prod
 
 A `db.query` that finds a second row is `query_several_rows`, the
 application's too: its record names the query and its SQL
-([Prefetch](prefetch.md)).
+([Prefetch](prefetch.md)). SQL that asks for the current time is
+`query_failed` or `write_failed`, and its record says to pass `ctx.now`.
 
 So are the answers a handle may not give. The build refuses each where
 it can read it in your code, and the server refuses it when it comes all

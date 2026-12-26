@@ -44,6 +44,19 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
     a test inside a function written in the render, no longer does: write `ctx.status`.
   - `storage_error`, a status nothing ever answered, is gone from every project's list.
 
+- [#106](https://github.com/hireAlanAyala/tiger_web/pull/106)
+
+  The SQL of a handler or a cron reads no clock and draws no randomness, as its code already did
+  not. Before, `CURRENT_TIMESTAMP` or `random()` in a write gave other values when the same action
+  was run again.
+
+  - Breaking: such SQL fails its action and nothing is saved. Pass `ctx.now`, or a value drawn
+    from `ctx.random`, as a parameter. The build refuses `CURRENT_TIMESTAMP`, `CURRENT_DATE`,
+    `CURRENT_TIME`, `random()` and `randomblob()`; `'now'` in a date function is refused when it
+    runs. In a Zig handler that stops the server.
+  - Breaking: the build refuses a column in `schema.sql` whose `DEFAULT` is the time or random.
+  - A worker's own SQL and a migration may still use both.
+
 - [#105](https://github.com/hireAlanAyala/tiger_web/pull/105)
 
   An assertion is its condition alone and cannot be caught away; the SDK holds no helper of a

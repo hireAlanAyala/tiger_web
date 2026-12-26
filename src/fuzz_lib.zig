@@ -12,10 +12,10 @@ pub const FuzzArgs = struct {
 
 /// Dummy storage for tests and fuzzers that don't exercise QUERY frames.
 /// QUERY frames are never generated in unit tests — DummyStorage panics
-/// if query_raw is called (indicating a test bug).
+/// if query_raw_worker is called (indicating a test bug).
 pub const DummyStorage = struct {
     pub const QueryMode = enum { query, query_all };
-    pub fn query_raw(
+    pub fn query_raw_worker(
         _: *const DummyStorage,
         _: []const u8,
         _: []const u8,
@@ -23,7 +23,7 @@ pub const DummyStorage = struct {
         _: QueryMode,
         _: []u8,
     ) ?[]const u8 {
-        @panic("DummyStorage.query_raw called — test should not generate QUERY frames");
+        @panic("DummyStorage.query_raw_worker called — test should not generate QUERY frames");
     }
 };
 

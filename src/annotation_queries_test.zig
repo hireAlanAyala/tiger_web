@@ -94,6 +94,41 @@ const Case = struct {
     lacks: []const []const u8 = &.{},
 };
 
+fn effect_ts(comptime function: []const u8, comptime kind: Kind) Case {
+    return effect(function, kind, .{
+        .source = prefetch("db.queryAll(\"SELECT id FROM orders WHERE id > " ++ function ++ "\")"),
+    }, " --> src/orders.ts:3:");
+}
+
+fn effect_zig(comptime function: []const u8, comptime kind: Kind) Case {
+    return effect(function, kind, .{
+        .path = "handlers/orders.zig",
+        .source = "// [prefetch] .get_order\n" ++
+            "pub fn prefetch(storage: anytype, msg: *const t.Message) ?Prefetch {\n" ++
+            "    return .{ .row = storage.query(t.Order, \"SELECT id FROM orders " ++
+            "WHERE id > " ++ function ++ ";\", .{}) };\n}\n",
+    }, " --> handlers/orders.zig:3:");
+}
+
+fn effect(
+    comptime function: []const u8,
+    comptime kind: Kind,
+    comptime project: Project,
+    comptime place: []const u8,
+) Case {
+    const end = comptime std.mem.indexOfScalar(u8, function, '(') orelse function.len;
+    return .{
+        .kind = kind,
+        .project = project,
+        .says = &.{
+            place,
+            " " ++ "^" ** end ++ " `",
+            if (kind == .sql_clock_read) "` reads the clock\n" else "` draws randomness\n",
+            if (kind == .sql_clock_read) "`ctx.now`" else "`ctx.random`",
+        },
+    };
+}
+
 const cases = [_]Case{
     // The place, through a template's lines and escapes.
     .{
@@ -258,6 +293,42 @@ const cases = [_]Case{
         .project = .{ .source = handle("db.execute(\"INSERT INTO stock VALUES (?1)\", ctx.id)") },
         .says = &.{"table stock has 2 columns but 1 values were supplied"},
     },
+    // The clock and randomness: each function, by a handler in
+    // TypeScript and one in Zig.
+    effect_ts("CURRENT_TIMESTAMP", .sql_clock_read),
+    effect_ts("current_date", .sql_clock_read),
+    effect_ts("Current_Time", .sql_clock_read),
+    effect_ts("random()", .sql_randomness_drawn),
+    effect_ts("randomblob(16)", .sql_randomness_drawn),
+    effect_zig("CURRENT_TIMESTAMP", .sql_clock_read),
+    effect_zig("current_date", .sql_clock_read),
+    effect_zig("Current_Time", .sql_clock_read),
+    effect_zig("random()", .sql_randomness_drawn),
+    effect_zig("randomblob(16)", .sql_randomness_drawn),
+    .{
+        .kind = .sql_randomness_drawn,
+        .project = .{ .source = handle("db.execute(\"INSERT INTO orders (id) " ++
+            "VALUES (lower(hex(randomblob(16))))\")") },
+        .says = &.{ ":3:57\n", " ^^^^^^^^^^ `randomblob` draws randomness\n" },
+    },
+    // In a view, and in a trigger a write runs: the statement is shown.
+    .{
+        .kind = .sql_clock_read,
+        .project = .{
+            .source = prefetch("db.query(\"SELECT day FROM today\")"),
+            .schema = "CREATE VIEW today AS SELECT CURRENT_DATE AS day;",
+        },
+        .says = &.{"^^^^^^^^^^^^^^^^^^^^^ `CURRENT_DATE` reads the clock, in the view `today`\n"},
+    },
+    .{
+        .kind = .sql_randomness_drawn,
+        .project = .{
+            .source = handle("db.execute(\"INSERT INTO orders (id) VALUES (?1)\", ctx.id)"),
+            .schema = orders ++ "CREATE TABLE seen (n); CREATE TRIGGER told AFTER INSERT " ++
+                "ON orders BEGIN INSERT INTO seen VALUES (random()); END;",
+        },
+        .says = &.{"^ `random` draws randomness, in a trigger the write runs\n"},
+    },
     // The values.
     .{
         .kind = .sql_values_count,
@@ -353,6 +424,8 @@ test "queries: SQL the server runs is not refused" {
             "WHERE orders.id = order_id\")" ++
             ".expectRows(\"any\")"),
         worker("db.queryAll(\"SELECT id FROM orders WHERE id = ?1\", ctx.id)"),
+        // A worker's run is not run again.
+        worker("db.queryAll(\"SELECT id, CURRENT_DATE FROM orders ORDER BY random()\")"),
         // No table in it.
         prefetch("db.query(\"SELECT ?1 AS asked\", ctx.id)"),
         // Zig: a constant, and a string that is no SQL of a call.
@@ -429,7 +502,8 @@ test "queries: the words of the guide are the build's" {
 
     const arena = arena_state.allocator();
     const kinds = [_]Kind{
-        .sql_column_unknown, .sql_table_unknown, .sql_not_prepared, .sql_values_count,
+        .sql_column_unknown, .sql_table_unknown,    .sql_not_prepared,
+        .sql_clock_read,     .sql_randomness_drawn, .sql_values_count,
     };
     for (kinds) |kind| {
         const example = examples.example_of(kind);

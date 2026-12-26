@@ -19,6 +19,7 @@ const sidecar_dispatch = @import("sidecar_dispatch.zig");
 // The server's scope: these lines are the server's, wherever they are.
 const log = marks.wrap_log(std.log.scoped(.server));
 
+const SideEffect = @import("authorizer.zig").SideEffect;
 const FailureCause = @import("failure_record.zig").Cause;
 
 pub fn ServerPrefetchType(comptime App: type, comptime Server: type) type {
@@ -42,7 +43,7 @@ pub fn ServerPrefetchType(comptime App: type, comptime Server: type) type {
 
             /// What the record is given. The text is this struct's.
             pub fn told(failure: *const Failure) Server.Failures.Failure {
-                assert((failure.text_len > 0) == (failure.cause == .query_several_rows));
+                if (failure.cause == .query_several_rows) assert(failure.text_len > 0);
                 return .{
                     .cause = failure.cause,
                     .text = failure.text_buf[0..failure.text_len],
@@ -61,21 +62,46 @@ pub fn ServerPrefetchType(comptime App: type, comptime Server: type) type {
                 index: usize,
                 sql: []const u8,
             ) void {
+                const said = "a query for one row, found a second (read a list with queryAll)";
+                failure.cause = .query_several_rows;
+                failure.text_set(reference, operation, index, said, sql);
+            }
+
+            /// The query asked for the clock or for randomness. The cause
+            /// stays `query_failed`, and the text says what to write.
+            fn refused_set(
+                failure: *Failure,
+                reference: u128,
+                operation: App.Operation,
+                index: usize,
+                effect: SideEffect,
+                sql: []const u8,
+            ) void {
                 assert(failure.cause == .query_failed);
+                failure.text_set(reference, operation, index, effect.words(), sql);
+            }
+
+            fn text_set(
+                failure: *Failure,
+                reference: u128,
+                operation: App.Operation,
+                index: usize,
+                said: []const u8,
+                sql: []const u8,
+            ) void {
                 assert(failure.text_len == 0);
                 assert(sql.len > 0);
                 const keys = App.prefetch_keys[@intFromEnum(operation)];
                 var stream = std.io.fixedBufferStream(&failure.text_buf);
                 // A full buffer cuts the text: the rest is not written.
-                stream.writer().print("[prefetch] .{s}: \"{s}\", a query for one row, found a " ++
-                    "second (read a list with queryAll): {s}", .{
+                stream.writer().print("[prefetch] .{s}: \"{s}\", {s}: {s}", .{
                     @tagName(operation),
                     // The build's names, in the prefetch's order. A
                     // sidecar that declared more queries has none.
                     if (index < keys.len) keys[index] else "?",
+                    said,
                     sql,
                 }) catch {};
-                failure.cause = .query_several_rows;
                 failure.text_len = @intCast(stream.pos);
                 assert(failure.text_len > 0);
                 log.mark.warn("ref={x:0>32}: prefetch query failed: {s}", .{
@@ -149,6 +175,10 @@ pub fn ServerPrefetchType(comptime App: type, comptime Server: type) type {
                         failure.several_rows_set(reference, msg.operation, index, query.sql);
                         return null;
                     }
+                    if (storage.raw_refused) |effect| {
+                        failure.refused_set(reference, msg.operation, index, effect, query.sql);
+                        return null;
+                    }
                     log.mark.warn("ref={x:0>32}: 1-RT: prefetch query failed: .{s}: " ++
                         "\"{s}\" (params={d}), its rows given {d} of the CALL's {d} bytes. " ++
                         "A request takes two round trips; a cron's run fails.", .{
@@ -213,6 +243,10 @@ pub fn ServerPrefetchType(comptime App: type, comptime Server: type) type {
             const rows = result orelse {
                 if (server.state_machine.storage.raw_several_rows) {
                     failure.several_rows_set(reference, operation, index, declaration.sql);
+                    return false;
+                }
+                if (server.state_machine.storage.raw_refused) |effect| {
+                    failure.refused_set(reference, operation, index, effect, declaration.sql);
                     return false;
                 }
                 log.mark.warn("ref={x:0>32}: prefetch query failed: .{s}: \"{s}\" " ++
