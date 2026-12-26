@@ -76,6 +76,55 @@ Open, for the owner: whether `rules.sql` belongs in the first release, or
 waits until a real application has a rule none of the primitives can hold
 (a total across rows, a step from one state to another).
 
+## `maybe`: what must be tried
+
+The owner, 2026-12-26: planned, built with `check` and not before it.
+
+```ts
+// Someone buys the very last one.
+maybe(product.inventory === quantity);
+```
+
+`assert` says what must hold; `maybe` says that both answers are normal,
+and that both are to be tried. TigerBeetle has it as documentation ("maybe
+one day we plug it into coverage"). SQLite's `testcase()` is the same
+thing with the coverage: a condition its tests must see both true and
+false, used 1,184 times, mostly at the edges of a comparison, and nothing
+at all in a release.
+
+- **It takes true or false, and never fails.** As with `assert`, any other
+  value is refused, and it has no message: the line is the message.
+- **In a live server it does nothing** but work out its condition. The
+  live protocol does not change: only the loop that answers `check` over
+  pipes tells what was seen, two bits for each `maybe`, however often it
+  runs.
+- **The build lists every `maybe`**, in helpers a handler imports too, so
+  that one whose line never ran is reported. A project names one by its
+  file and condition, not its line, which moves.
+- **The report says one of three things**: never run, always true, always
+  false.
+- **It fails `check` by the same rule as a status** (ruling 4): only when
+  something seen before is not seen any more. A new `maybe` never fails.
+- **One function in each language**, under the same name.
+
+Not added: `unreachable`, which is `assert(false)`; `ALWAYS` and `NEVER`
+(SQLite) and `always` (Antithesis), which are `assert`.
+
+To settle before it is built: `maybe` in a worker, which `check` does not
+run; and whether the name misleads people who know `Maybe` as a type.
+
+### Looked at elsewhere, and what we take
+
+| From | What | Verdict |
+|---|---|---|
+| Antithesis, `sometimes` | Must be true once | `maybe`, which asks for both sides |
+| FoundationDB, `CODE_PROBE` | The same, counted over many runs | Count over all runs of a `check`, not one |
+| FoundationDB, `BUGGIFY` | The code itself asks for trouble at a place | Not a word for developers: `check` makes the trouble, at the places the framework knows |
+| Antithesis numeric assertions, Hypothesis `target` | Steers the search toward an edge | Later, and with no new word: `check` can read both sides of a `maybe` that compares two numbers |
+| Hypothesis, `assume` | Throws a case away | No: a handler answers every request |
+| Eiffel and SPARK, postconditions | What holds after a function | Not now: explored as the after-write check (`decision-application-rules.md`) |
+| SQLite, mutation testing | Breaks the code to see whether the tests notice | Later, a tool and not a word: break a handler, and say whether any `assert` or constraint fired |
+
 ## Order
 
 - [x] **Do inferred inputs reach real bugs?** Yes, 2026-12-26, on the
@@ -87,6 +136,7 @@ waits until a real application has a rule none of the primitives can hold
       the shop), carried by the CLI.
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
+- [ ] `maybe`.
 - [ ] `rules.sql`, then `before.`.
 - [ ] Runs that keep going until stopped.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
