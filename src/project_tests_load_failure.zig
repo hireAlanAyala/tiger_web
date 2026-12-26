@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
 
@@ -91,7 +92,7 @@ test "scaffolded project: handlers that do not load are said once, with their fi
 
     // A throw, through many starts; then another reason, with nothing
     // saved: the next start says it, and once too.
-    try dir.writeFile(.{ .sub_path = "reason.txt", .data = "DATABASE_KEY is not set" });
+    try reason_write(dir, "DATABASE_KEY is not set");
     try dir.writeFile(.{
         .sub_path = handler,
         .data = try shell.fmt("{s}{s}", .{ source, thrower }),
@@ -103,7 +104,7 @@ test "scaffolded project: handlers that do not load are said once, with their fi
     try said_once(try dev.log_read(), first);
     try said_once(try dev.log_read(), place);
 
-    try dir.writeFile(.{ .sub_path = "reason.txt", .data = "SMTP_HOST is not set" });
+    try reason_write(dir, "SMTP_HOST is not set");
     const second = "error: a handler file threw as it loaded: Error: SMTP_HOST is not set\n";
     try dev.wait_until_log_count(second, 1);
     const log = try dev.log_read();
@@ -177,6 +178,17 @@ fn server_check(
     while (try entries.next()) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "server.sock.start-"));
     }
+}
+
+/// What the next start throws, in one step: written beside, then renamed
+/// over the last. Written in place, a start that read it between its
+/// truncation and its bytes would throw an empty message, another reason,
+/// said as one (`Supervisor.failure_say`): every start reads one reason
+/// or the other, as when a variable is set between two starts.
+fn reason_write(dir: std.fs.Dir, reason: []const u8) !void {
+    assert(reason.len > 0);
+    try dir.writeFile(.{ .sub_path = "reason.txt.next", .data = reason });
+    try dir.rename("reason.txt.next", "reason.txt");
 }
 
 /// Wait until the handlers were started `count` times.
