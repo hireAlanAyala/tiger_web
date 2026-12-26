@@ -160,7 +160,10 @@ fn navigation_body(
     comptime page_words: Words,
     comptime with_reference: bool,
 ) []const u8 {
-    const words = comptime words_wording(outcome, page_words);
+    return navigation_document(words_wording(outcome, page_words), with_reference);
+}
+
+fn navigation_document(comptime words: Wording, comptime with_reference: bool) []const u8 {
     const reference = if (with_reference)
         "<p>" ++ reference_label ++ reference_placeholder ++ "</p>\n"
     else
@@ -933,7 +936,10 @@ fn notice_wording(comptime notice: Notice) Wording {
 /// The notice, an element on one line, before its last `</div>`, where
 /// the development record goes. Fixed at the top of the viewport.
 fn engine_element_before(comptime notice: Notice, comptime with_reference: bool) []const u8 {
-    const words = comptime notice_wording(notice);
+    return engine_element_of(notice_wording(notice), with_reference);
+}
+
+fn engine_element_of(comptime words: Wording, comptime with_reference: bool) []const u8 {
     const reference = if (with_reference)
         " <span>" ++ reference_label ++ reference_placeholder ++ "</span>"
     else
@@ -961,6 +967,10 @@ const engine_element_size_max: u32 = size_max: {
         for ([_]bool{ false, true }) |with_reference| {
             size = @max(size, engine_element_before(notice, with_reference).len);
         }
+    }
+    for (std.enums.values(http.TooLarge.Limit)) |limit| {
+        const words = too_large_wording(limit, http.body_max_ceiling);
+        size = @max(size, engine_element_of(words, false).len);
     }
     break :size_max size + engine_element_after.len;
 };
@@ -1093,7 +1103,12 @@ fn engine_event_write(
         },
     }
     element.raw(engine_element_after);
-    const html = element.written();
+    return engine_element_event_write(buffer, element.written(), build);
+}
+
+/// Write one notice element, `html`, on one line, as the one item of an
+/// answer of `build`. Returns the length.
+fn engine_element_event_write(buffer: []u8, html: []const u8, build: u128) u32 {
     assert(html.len > 0);
 
     const items = [_]kissly.Item{.{ .kind = .html, .bytes = html }};
@@ -1105,6 +1120,101 @@ fn engine_event_write(
     assert(event_len == kissly.event_empty_size + kissly.html_line_overhead + html.len);
     assert(event_len <= engine_event_size_max);
     return @intCast(event_len);
+}
+
+// =====================================================================
+// A request over a limit (`http.TooLarge`), refused before it was read
+// whole (`connection_refusal.zig`). Outcome `failed`: nothing of it was
+// applied, and the same request cannot succeed. The page says which
+// limit, as it is the reader who sent too much. No visitor was resolved
+// and no slot taken: no cookie, no reference and no record.
+// =====================================================================
+
+/// The words of a refusal for `limit`, on a server whose request body
+/// limit is `request_body_max`.
+fn too_large_wording(comptime limit: http.TooLarge.Limit, comptime request_body_max: u32) Wording {
+    const header_max = thousands(http.max_header_size);
+    return switch (limit) {
+        .body => .{
+            .heading = "What was sent is too large",
+            .paragraph = "Nothing was changed. At most " ++ thousands(request_body_max) ++
+                " bytes can be sent at once.",
+            .marker = wording(.failed).marker,
+        },
+        .address => .{
+            .heading = "This address is too long",
+            .paragraph = "Nothing was changed. What was sent is too large: an address, with " ++
+                "what the browser sends beside it, can be at most " ++ header_max ++ " bytes.",
+            .marker = wording(.failed).marker,
+        },
+        .headers => .{
+            .heading = "What was sent is too large",
+            .paragraph = "Nothing was changed. What the browser sends beside an address, " ++
+                "its cookies among it, can be at most " ++ header_max ++ " bytes. Deleting " ++
+                "this site&#39;s cookies may help.",
+            .marker = wording(.failed).marker,
+        },
+    };
+}
+
+/// A number as a reader reads it: `8,192`.
+fn thousands(comptime number: u32) []const u8 {
+    comptime {
+        const digits = std.fmt.comptimePrint("{d}", .{number});
+        var out: []const u8 = "";
+        for (digits, 0..) |digit, index| {
+            if (index > 0 and (digits.len - index) % 3 == 0) out = out ++ ",";
+            out = out ++ &[_]u8{digit};
+        }
+        return out;
+    }
+}
+
+/// `engine_build`: the build of the browser engine the server's pages
+/// use, zero for none.
+pub fn TooLargeType(comptime request_body_max: u32, comptime engine_build: u128) type {
+    return struct {
+        /// Write the whole answer to a request over `limit` into
+        /// `buffer`: a document, its headers alone for a `head`; or, when
+        /// the engine asked, its notice. Returns the length. The caller
+        /// sends it and ends the connection after it.
+        pub fn write(
+            buffer: []u8,
+            limit: http.TooLarge.Limit,
+            client: enum { navigation, navigation_head, engine },
+        ) u32 {
+            assert(buffer.len >= engine_response_size_max);
+            switch (limit) {
+                inline else => |limit_comptime| {
+                    const words = comptime too_large_wording(limit_comptime, request_body_max);
+                    const document = comptime document: {
+                        const body = navigation_document(words, false);
+                        break :document navigation_head(
+                            std.fmt.comptimePrint("{d}", .{body.len}),
+                        ) ++ "\r\n" ++ body;
+                    };
+                    const element = comptime engine_element_of(words, false) ++
+                        engine_element_after;
+                    comptime assert(document.len <= response_size_max);
+                    comptime assert(element.len <= engine_element_size_max);
+                    const answer = switch (client) {
+                        .navigation => document,
+                        .navigation_head => document[0..comptime response_head_len(document) + 2],
+                        .engine => {
+                            if (engine_build == 0) unreachable;
+                            const pos = sse.encode_headers(buffer, null, null);
+                            const event_len =
+                                engine_element_event_write(buffer[pos..], element, engine_build);
+                            assert(pos + event_len <= engine_response_size_max);
+                            return @intCast(pos + event_len);
+                        },
+                    };
+                    stdx.copy_disjoint(.exact, u8, buffer[0..answer.len], answer);
+                    return @intCast(answer.len);
+                },
+            }
+        }
+    };
 }
 
 /// Where the reference's digits are in an element.
@@ -1183,6 +1293,52 @@ test "failure page: navigation is a complete response with its Content-Length" {
         try testing.expect(std.mem.indexOf(u8, parsed.body, words.heading) != null);
         try testing.expect(std.mem.indexOf(u8, parsed.body, words.paragraph) != null);
     }
+}
+
+test "failure page: a request over a limit is told which, in each form" {
+    const build: u128 = 0xabc;
+    const Page = TooLargeType(20_000, build);
+    const Case = struct { limit: http.TooLarge.Limit, heading: []const u8, most: []const u8 };
+    const cases = [_]Case{
+        .{ .limit = .body, .heading = "What was sent is too large", .most = "20,000 bytes" },
+        .{ .limit = .address, .heading = "This address is too long", .most = "8,192 bytes" },
+        .{ .limit = .headers, .heading = "What was sent is too large", .most = "8,192 bytes" },
+    };
+    for (cases) |case| {
+        var buffer: [http.send_buf_max]u8 = undefined;
+        const parsed = try parse(buffer[0..Page.write(&buffer, case.limit, .navigation)]);
+        const content_length = header(parsed.head, "Content-Length").?;
+        try testing.expectEqual(parsed.body.len, try std.fmt.parseInt(usize, content_length, 10));
+        try testing.expectEqualStrings("close", header(parsed.head, "Connection").?);
+        try testing.expectEqualStrings("no-store", header(parsed.head, "Cache-Control").?);
+        try testing.expect(std.mem.startsWith(u8, parsed.body, "<!DOCTYPE html>\n"));
+        try testing.expectEqual(@as(?Outcome, .failed), outcome_of(parsed.body));
+
+        var event_buffer: [http.send_buf_max]u8 = undefined;
+        const event_bytes = event_buffer[0..Page.write(&event_buffer, case.limit, .engine)];
+        const event = try parse(event_bytes);
+        const content_type = header(event.head, "Content-Type").?;
+        try testing.expectEqualStrings("text/event-stream", content_type);
+        try testing.expect(std.mem.startsWith(u8, event.body, "event: kissly\ndata: at 0000"));
+        try testing.expect(std.mem.endsWith(u8, event.body, "</div>\n\n"));
+        try testing.expectEqual(@as(?Outcome, .failed), outcome_of(event.body));
+        for ([_][]const u8{ parsed.body, event.body }) |body| {
+            for ([_][]const u8{ case.heading, "Nothing was changed.", case.most }) |text| {
+                try testing.expect(std.mem.indexOf(u8, body, text) != null);
+            }
+            try testing.expect(std.mem.indexOf(u8, body, reference_label) == null);
+        }
+
+        // A HEAD's is the document's headers, and no byte after.
+        var head_buffer: [http.send_buf_max]u8 = undefined;
+        const head_len = Page.write(&head_buffer, case.limit, .navigation_head);
+        try testing.expect(std.mem.startsWith(u8, buffer[0..], head_buffer[0..head_len]));
+        const headers_end = std.mem.indexOf(u8, head_buffer[0..head_len], "\r\n\r\n").? + 4;
+        try testing.expectEqual(head_len, @as(u32, @intCast(headers_end)));
+    }
+    try testing.expectEqualStrings("7", comptime thousands(7));
+    try testing.expectEqualStrings("1,024", comptime thousands(1_024));
+    try testing.expectEqualStrings("65,535", comptime thousands(65_535));
 }
 
 test "failure page: every response fits the smallest send buffer" {

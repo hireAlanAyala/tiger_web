@@ -11,9 +11,12 @@
 //! digest, a query after a file's address, the plain path), a GET with a body
 //! (no request: the connection is closed with no answer), a page a handler
 //! renders (through the simulated sidecar), a request that asks for the
-//! connection to be closed. Around them the socket takes what it is sent at
-//! once or in parts of any size, clients stop reading and read again, go away
-//! in the middle, and sends fail.
+//! connection to be closed, a request over a limit (its body, its address or
+//! its headers, a page's script's or not, with more behind it: it is answered
+//! that it is too large, and nothing behind it is read as a request). Around
+//! them the socket takes what it is sent at once or in parts of any size,
+//! clients stop reading and read again, go away in the middle, and sends
+//! fail.
 //!
 //! Before them, the table's lookup alone (`files.find`) against a
 //! search of every entry, on tables of no file, one, and a few.
@@ -37,8 +40,10 @@ const assert = std.debug.assert;
 const stdx = @import("stdx");
 const App = @import("app.zig");
 const constants = @import("framework/constants.zig");
+const failure_page = @import("framework/failure_page.zig");
 const files = @import("framework/files.zig");
 const fuzz = @import("fuzz_lib.zig");
+const http = @import("framework/http.zig");
 const sidecar_harness = @import("sim_sidecar_harness.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const PRNG = stdx.PRNG;
@@ -99,6 +104,9 @@ const Expected = union(enum) {
     cut,
     /// These bytes, after which the server closes.
     closing: []const u8,
+    /// The page of a request over a limit: the server ends its side, and
+    /// closes when the client has ended its own.
+    too_large: struct { limit: http.TooLarge.Limit, engine: bool },
     /// A handler's page: a whole response of the length it states.
     page,
 };
@@ -139,6 +147,7 @@ const Stats = struct {
     queries: u64 = 0,
     bodies_empty: u64 = 0,
     bodies_refused: u64 = 0,
+    too_large: u64 = 0,
     piece_edges: u64 = 0,
 };
 
@@ -173,12 +182,12 @@ pub fn main(allocator: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     log.info("files fuzz: requests={d} files_whole={d} huge_whole={d} heads={d} pages={d} " ++
         "unmapped={d} pipelined={d} behind_file={d} behind_page={d} closes={d} cuts={d} " ++
         "leaves={d} leaves_mid_file={d} stalls={d} queries={d} bodies_empty={d} " ++
-        "bodies_refused={d} piece_edges={d}", .{
+        "bodies_refused={d} piece_edges={d} too_large={d}", .{
         stats.requests,        stats.files_whole, stats.huge_whole, stats.heads,
         stats.pages,           stats.unmapped,    stats.pipelined,  stats.behind_file,
         stats.behind_page,     stats.closes,      stats.cuts,       stats.leaves,
         stats.leaves_mid_file, stats.stalls,      stats.queries,    stats.bodies_empty,
-        stats.bodies_refused,  stats.piece_edges,
+        stats.bodies_refused,  stats.piece_edges, stats.too_large,
     });
     // Each path the fuzzer is for was taken, once a run is long enough.
     if (events_max < 20_000) return;
@@ -196,6 +205,7 @@ pub fn main(allocator: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     assert(stats.queries > 0);
     assert(stats.bodies_empty > 0);
     assert(stats.bodies_refused > 0);
+    assert(stats.too_large > 0);
     assert(stats.piece_edges > 0);
 }
 
@@ -303,6 +313,11 @@ fn tick(env: *Env) void {
             if (client.connected and client.expected_count > 0) client.may_be_cut = true;
         }
     }
+    for (&env.clients) |*client| {
+        // One that does not read its refusal is cut in the end.
+        if (!client.connected or !client.stalled or client.expected_count == 0) continue;
+        if (client.expected[client.expected_count - 1] == .too_large) client.may_be_cut = true;
+    }
     env.h.tick_all();
     if (env.faults_ticks > 0) {
         env.faults_ticks -= 1;
@@ -350,6 +365,7 @@ const Kind = enum {
     query,
     body_empty,
     body,
+    too_large,
 };
 
 fn request_one(env: *Env, client: *Client, io_index: usize) void {
@@ -364,6 +380,7 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
         .query = 1,
         .body_empty = 1,
         .body = 1,
+        .too_large = 1,
     });
     // The largest file seldom: it is most of a run's bytes.
     var file = &App.files[env.prng.index(App.files)];
@@ -442,6 +459,12 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
             answer = .cut;
             env.stats.bodies_refused += 1;
         },
+        .too_large => {
+            answer = too_large_send(env, io_index);
+            // Behind it, whole requests: read as one, they are answered.
+            line_end = "\r\nGET " ++ page_path ++ " HTTP/1.1\r\n\r\nGET " ++ page_path ++
+                " HTTP/1.1\r\n\r\n";
+        },
     }
     io.inject_bytes(io_index, line_end);
     client.expected[client.expected_count] = answer;
@@ -449,13 +472,45 @@ fn request_one(env: *Env, client: *Client, io_index: usize) void {
     // After an answer that closes, the server reads nothing more.
     const closes = switch (answer) {
         .file => !keep_alive,
-        .closing, .cut => true,
+        .closing, .cut, .too_large => true,
         // A handler's page says itself whether the connection is kept
         // (`take_page` reads it): the server keeps it whatever the
         // request asked.
         .page => false,
     };
     if (closes) client.closing_sent = true;
+}
+
+/// A request over a limit, but for the end of its line, and the answer
+/// it is owed.
+fn too_large_send(env: *Env, io_index: usize) Expected {
+    const io = &env.h.io;
+    const engine = env.prng.boolean();
+    const limit = env.prng.enum_uniform(http.TooLarge.Limit);
+    const engine_line = "Kissly-Request: 00000000000000000000000000c0ffee 1\r\n";
+    const long = "a" ** http.max_header_size;
+    switch (limit) {
+        .body => {
+            var length: [64]u8 = undefined;
+            io.inject_bytes(io_index, "POST " ++ page_path ++ " HTTP/1.1\r\n");
+            if (engine) io.inject_bytes(io_index, engine_line);
+            io.inject_bytes(io_index, std.fmt.bufPrint(&length, "Content-Length: {d}\r\n", .{
+                env.prng.range_inclusive(u32, App.request_body_max + 1, 1 << 20),
+            }) catch unreachable);
+        },
+        .address => {
+            io.inject_bytes(io_index, "GET /" ++ long ++ " HTTP/1.1\r\n");
+            if (engine) io.inject_bytes(io_index, engine_line);
+        },
+        .headers => {
+            io.inject_bytes(io_index, "GET / HTTP/1.1\r\n");
+            const before = env.prng.boolean();
+            if (engine and before) io.inject_bytes(io_index, engine_line);
+            io.inject_bytes(io_index, "Cookie: " ++ long ++ "\r\n");
+            if (engine and !before) io.inject_bytes(io_index, engine_line);
+        },
+    }
+    return .{ .too_large = .{ .limit = limit, .engine = engine } };
 }
 
 /// A client goes away, whatever it is owed.
@@ -482,9 +537,11 @@ fn read(env: *Env, client: *Client, io_index: usize) void {
     while (bytes.len > 0) {
         // Never a byte nobody asked for.
         assert(client.expected_count > 0);
+        const refused = client.expected[0] == .too_large;
         const taken = take(env, client, bytes);
         assert(taken > 0);
         bytes = bytes[taken..];
+        if (refused and client.expected_count == 0) env.h.io.end_client(io_index);
     }
     sim_client.recv_len = 0;
     if (!sim_client.server_closed) return;
@@ -493,6 +550,8 @@ fn read(env: *Env, client: *Client, io_index: usize) void {
     // because a send failed.
     const cut = client.expected_count > 0 and client.expected[0] == .cut;
     if ((client.expected_count == 0 or cut) and client.closing_sent) {
+        // One that ended its side read its answer: it was not reset.
+        assert(!(sim_client.send_ended and sim_client.reset));
         env.stats.closes += 1;
     } else {
         assert(client.may_be_cut);
@@ -537,6 +596,20 @@ fn take(env: *Env, client: *Client, bytes: []const u8) usize {
             client.expected_pos += taken;
             if (client.expected_pos == want.len) {
                 env.stats.unmapped += 1;
+                answered(client, true);
+            }
+            return taken;
+        },
+        .too_large => |owed| {
+            const Page = failure_page.TooLargeType(App.request_body_max, App.engine_build);
+            var buffer: [http.send_buf_max]u8 = undefined;
+            const len = Page.write(&buffer, owed.limit, if (owed.engine) .engine else .navigation);
+            const want = buffer[0..len];
+            const taken = @min(bytes.len, want.len - client.expected_pos);
+            assert(std.mem.eql(u8, bytes[0..taken], want[client.expected_pos..][0..taken]));
+            client.expected_pos += taken;
+            if (client.expected_pos == want.len) {
+                env.stats.too_large += 1;
                 answered(client, true);
             }
             return taken;

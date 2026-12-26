@@ -102,7 +102,19 @@ pub const met = [_]Limit{
     }),
     of(.requests, http, "max_header_size", .bytes, .{
         .what = "A request's line and headers",
-        .why = "A request with longer headers is refused, however its bytes arrive.",
+        .why = "A request with longer headers is refused, however its bytes arrive, and its " ++
+            "sender told so. Nothing sets it.",
+    }),
+    of(.requests, constants, "refusal_bytes_max", .bytes, .{
+        .what = "What a client may still send of a request over a limit and read the page that " ++
+            "says so",
+        .why = "It is read and dropped; past it the connection is cut, and the browser shows " ++
+            "an error of its own.",
+    }),
+    of(.requests, constants, "refusal_time_max_ms", .milliseconds, .{
+        .what = "The time a client has to finish sending a request over a limit and read the " ++
+            "page that says so",
+        .why = "A connection held longer would be one fewer for everyone else.",
     }),
     of(.requests, constants, "connections_max", .count, .{
         .what = "Connections open at once",
@@ -416,6 +428,7 @@ const not_met = [_][]const u8{
     "live_retry_max_ms",
     "live_refusal_bucket_ms",
     "live_ending_hold_ms",
+    "refusal_quiet_max_ms",
     "live_spread_percent",
     // http.zig
     "request_size_min",

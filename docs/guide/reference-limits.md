@@ -27,7 +27,15 @@ whole reasoning is written beside it.
   two bytes on the wire, so a longer one could not reach a handler.
   `body_max_ceiling`
 - **A request's line and headers:** 8,192 bytes (8 KiB). A request with longer
-  headers is refused, however its bytes arrive. `max_header_size`
+  headers is refused, however its bytes arrive, and its sender told so.
+  Nothing sets it. `max_header_size`
+- **What a client may still send of a request over a limit and read the page
+  that says so:** 67,108,864 bytes (64 MiB). It is read and dropped; past it
+  the connection is cut, and the browser shows an error of its own.
+  `refusal_bytes_max`
+- **The time a client has to finish sending a request over a limit and read
+  the page that says so:** 30 seconds. A connection held longer would be one
+  fewer for everyone else. `refusal_time_max_ms`
 - **Connections open at once:** 128. Every connection's buffers are allocated
   when the server starts. `connections_max`
 - **The time a handler has to answer one call (a route, a prefetch, a handle
@@ -62,12 +70,11 @@ whole reasoning is written beside it.
 
 ## A project's files
 
-- **One file of a project's `assets/`:** 4,194,304 bytes (4096 KiB). What a
-  page should make a browser fetch in one piece; a larger file wants ranges
-  and a server made for files, and the build refuses it by name.
-  `file_size_max`
-- **A project's files together, as they are served:** 16,777,216 bytes (16384
-  KiB). The files are compiled into the server and held in its memory; the
+- **One file of a project's `assets/`:** 4,194,304 bytes (4 MiB). What a page
+  should make a browser fetch in one piece; a larger file wants ranges and a
+  server made for files, and the build refuses it by name. `file_size_max`
+- **A project's files together, as they are served:** 16,777,216 bytes (16
+  MiB). The files are compiled into the server and held in its memory; the
   build refuses a project over it, with the sizes. `files_size_max`
 - **The files of a project's `assets/`:** 1,023. A project with more is
   serving a tree, not a page's files; the build refuses it. `assets_max`

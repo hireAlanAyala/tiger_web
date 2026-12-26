@@ -103,8 +103,11 @@ known about the outcome (`failure_page.Outcome`):
 
 The developer gets the detail in the log; the page never shows it.
 
-- An incoming HTTP request over the limits: the connection is closed,
-  as before: the server does not answer what it did not read.
+- An incoming HTTP request over the limits is answered `failed` too
+  (2026-12-26; before, its connection was closed with no answer): the
+  page says that what was sent is too large and names the limit
+  (`src/framework/connection_refusal.zig`). A malformed one is still
+  closed unanswered.
 - Not HTTP 418: the teapot is the philosophy, not a status.
 
 - **(a) A sidecar's failure flag is answered `failed`.** A sidecar

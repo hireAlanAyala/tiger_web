@@ -467,6 +467,43 @@ test "engine: a failure to a call is the notice in an event, its element the eng
     try std.testing.expect(std.mem.endsWith(u8, response.body, "</div>\n\n"));
 }
 
+test "engine: a call over a limit is told so in the engine's notice, nothing applied" {
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    h.connect_http();
+    h.sidecar.write_sql = row_insert;
+    const rows_before = sidecar_harness.rows_count(&h);
+    const calls = h.sidecar.calls_processed;
+    const long = "a" ** http.max_header_size;
+    const cases = [_]struct { path: []const u8, body: []const u8, heading: []const u8 }{
+        .{
+            .path = "/products",
+            .body = "b" ** (App.request_body_max + 1),
+            .heading = "What was sent is too large",
+        },
+        // The call's header is past the limit the address passed.
+        .{ .path = "/products?q=" ++ long, .body = "{}", .heading = "This address is too long" },
+    };
+    for (cases) |case| {
+        const mark = marks.check("request too large");
+        const client = TestHarness.http_slot;
+        h.io.inject_post_with_headers(client, case.path, case.body, call_headers);
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try std.testing.expect(head_has(&h, "Content-Type: text/event-stream"));
+        try std.testing.expect(std.mem.startsWith(u8, response.body, "event: kissly\ndata: at "));
+        try notice_expect(response.body, .failed);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, case.heading) != null);
+        try std.testing.expect(response.set_cookie == null);
+        h.prepare_next_request();
+    }
+    try std.testing.expectEqual(rows_before, sidecar_harness.rows_count(&h));
+    try std.testing.expectEqual(calls, h.sidecar.calls_processed);
+}
+
 // =====================================================================
 // Streams.
 // =====================================================================

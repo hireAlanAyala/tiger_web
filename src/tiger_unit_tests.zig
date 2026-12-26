@@ -282,6 +282,7 @@ const excluded_files = [_][]const u8{
     "src/sim_os.zig",
     "src/sim_io.zig",
     "src/sim_connection_streams.zig",
+    "src/sim_connection_refusal.zig",
     // Rule H on threads, built with ThreadSanitizer as a test root of
     // its own (build.zig, unit-test): in this binary it would run
     // without the sanitizer, which is what it checks with.

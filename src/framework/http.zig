@@ -169,6 +169,10 @@ pub const ParseResult = union(enum) {
     incomplete,
     /// Malformed HTTP — connection should be closed.
     invalid,
+    /// A request, well formed as far as it was read, over a limit of the
+    /// server's: it is answered that it is too large, and nothing after
+    /// it on its connection is a request (`connection_refusal.zig`).
+    too_large: TooLarge,
     /// A complete HTTP request was parsed.
     complete: struct {
         method: Method,
@@ -204,6 +208,29 @@ pub const ParseResult = union(enum) {
         /// cross-site refusal (`cross_site.zig`).
         cross_site: CrossSiteHeaders,
     },
+};
+
+/// A request over a limit of the server's, as its refusal needs it.
+pub const TooLarge = struct {
+    limit: Limit,
+    /// The bytes its body is stated to be, `maxInt(u32)` for that or
+    /// more; zero for the other limits, whose request was not read to
+    /// its end.
+    body_len: u32,
+    /// Its method is HEAD: its answer has no body.
+    head: bool,
+    /// Whether it carried `Kissly-Request`; null when its headers were
+    /// not read to their end and had not shown it.
+    engine: ?bool,
+
+    pub const Limit = enum {
+        /// `max_header_size`, most of it the request line's.
+        address,
+        /// `max_header_size`, most of it the headers'.
+        headers,
+        /// The project's request body limit.
+        body,
+    };
 };
 
 /// What `parse_request` read of a complete request.
@@ -414,6 +441,75 @@ fn content_length_parse(value: []const u8) ?u32 {
     return @intCast(length);
 }
 
+/// For a value `content_length_parse` gave null: `maxInt(u32)` when it
+/// is digits only and a number past a u32, however long, which is a body
+/// too large and not a malformed request. Null for anything else, a
+/// small number written with more than ten digits included.
+fn content_length_huge(value: []const u8) ?u32 {
+    assert(content_length_parse(value) == null);
+    for (value) |byte| {
+        if (byte < '0') return null;
+        if (byte > '9') return null;
+    }
+    const digits = std.mem.trimLeft(u8, value, "0");
+    if (digits.len < 10) return null;
+    if (digits.len == 10 and content_length_parse(digits) != null) return null;
+    return std.math.maxInt(u32);
+}
+
+/// Whether a request whose headers did not end in the first
+/// `max_header_size` bytes, `window`, is one that is too large: every
+/// line in the window is what a request's is, by the rules
+/// `parse_request` holds it to, the last as far as it goes. Anything
+/// else is malformed, whatever its size.
+fn headers_too_large(window: []const u8) ParseResult {
+    assert(window.len == max_header_size);
+    assert(find_header_end(window) == null);
+    const line_end = std.mem.indexOf(u8, window, "\r\n");
+    const line = window[0 .. line_end orelse window.len];
+
+    const method_end = std.mem.indexOfScalar(u8, line, ' ') orelse return .invalid;
+    const head = std.mem.eql(u8, line[0..method_end], "HEAD");
+    if (!head and parse_method(line[0..method_end]) == null) return .invalid;
+    const after_method = line[method_end + 1 ..];
+    const path_end = std.mem.indexOfScalar(u8, after_method, ' ');
+    const path = after_method[0 .. path_end orelse after_method.len];
+    if (path.len == 0) return .invalid;
+    if (path[0] != '/') return .invalid;
+    if (!target_bytes_valid(path)) return .invalid;
+
+    var too_large: TooLarge = .{
+        .limit = if (line.len > max_header_size / 2) .address else .headers,
+        .body_len = 0,
+        .head = head,
+        .engine = null,
+    };
+    if (line_end == null) {
+        assert(too_large.limit == .address);
+        // Cut by the limit in its version, its CR included, at most.
+        const version_start = if (path_end) |end| after_method[end + 1 ..] else "";
+        if (!std.mem.startsWith(u8, "HTTP/1.1\r", version_start) and
+            !std.mem.startsWith(u8, "HTTP/1.0\r", version_start)) return .invalid;
+        return .{ .too_large = too_large };
+    }
+    const version = after_method[(path_end orelse return .invalid) + 1 ..];
+    if (!std.mem.eql(u8, version, "HTTP/1.0") and !std.mem.eql(u8, version, "HTTP/1.1")) {
+        return .invalid;
+    }
+    // Bounded by the window: each pass takes a line of it.
+    var rest = window[line_end.? + 2 ..];
+    while (std.mem.indexOf(u8, rest, "\r\n")) |header_end| {
+        const header = rest[0..header_end];
+        assert(header.len > 0); // Else the headers ended in the window.
+        rest = rest[header_end + 2 ..];
+        if (!header_line_valid(header)) return .invalid;
+        const name = header[0..std.mem.indexOfScalar(u8, header, ':').?];
+        if (ascii_eql_ignore_case(name, "Transfer-Encoding")) return .invalid;
+        if (ascii_eql_ignore_case(name, dispatch_header_name)) too_large.engine = true;
+    }
+    return .{ .too_large = too_large };
+}
+
 pub const Method = enum {
     get,
     put,
@@ -422,10 +518,12 @@ pub const Method = enum {
 };
 
 /// Parse an HTTP/1.1 request from a buffer. The buffer may contain a partial
-/// request (returns .incomplete) or a malformed one (returns .invalid).
+/// request (returns .incomplete), a malformed one (returns .invalid) or one
+/// over a limit (returns .too_large).
 ///
 /// `request_body_max` is the project's request body limit: a request
-/// whose Content-Length is over it is invalid.
+/// whose Content-Length is over it is too large, told as soon as its
+/// headers are whole.
 ///
 /// Only extracts what we need: method, path, Content-Length, and body.
 /// All other headers are ignored.
@@ -438,7 +536,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     const header_window = buf[0..@min(buf.len, max_header_size)];
     const header_end = find_header_end(header_window) orelse {
         // No \r\n\r\n within the limit.
-        if (buf.len >= max_header_size) return .invalid;
+        if (buf.len >= max_header_size) return headers_too_large(header_window);
         return .incomplete;
     };
     assert(header_end + 4 <= max_header_size);
@@ -633,7 +731,7 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
     // (a sign, `1_0`, an overflow, nothing) was once read as 0, and the
     // body it described as the next request.
     const content_length: u32 = if (content_length_value) |v|
-        content_length_parse(v) orelse return .invalid
+        content_length_parse(v) orelse content_length_huge(v) orelse return .invalid
     else
         0;
 
@@ -644,11 +742,11 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         },
         .put => {
             if (content_length == 0) return .invalid;
-            if (content_length > request_body_max) return .invalid;
+            if (content_length > request_body_max) return body_too_large(content_length, engine);
         },
         .post => {
             // POST may have no body (e.g., action endpoints with IDs in URL).
-            if (content_length > request_body_max) return .invalid;
+            if (content_length > request_body_max) return body_too_large(content_length, engine);
         },
     }
 
@@ -677,6 +775,16 @@ pub fn parse_request(buf: []const u8, request_body_max: u32) ParseResult {
         .dispatch = dispatch,
         .engine = engine,
         .cross_site = cross_site,
+    } };
+}
+
+fn body_too_large(content_length: u32, engine: ?EngineRequest) ParseResult {
+    assert(content_length > body_max_floor);
+    return .{ .too_large = .{
+        .limit = .body,
+        .body_len = content_length,
+        .head = false,
+        .engine = engine != null,
     } };
 }
 
@@ -873,7 +981,7 @@ test "invalid — PUT without Content-Length" {
     try std.testing.expect(result == .invalid);
 }
 
-test "invalid — headers too large" {
+test "headers past the limit that are no request's are invalid, not too large" {
     // Build a request with headers > max_header_size.
     var big_header: [max_header_size + 100]u8 = undefined;
     @memset(&big_header, 'X');
@@ -889,7 +997,7 @@ test "invalid — headers too large" {
 
 test "headers: the limit holds when their end arrives with them" {
     // Headers of exactly `max_header_size` bytes, blank line included,
-    // are parsed; one byte more is invalid, though the end is in the
+    // are parsed; one byte more is too large, though the end is in the
     // buffer. Path of the request: "/" then 'a's.
     const prefix = "GET /";
     const suffix = " HTTP/1.1\r\n\r\n";
@@ -904,6 +1012,57 @@ test "headers: the limit holds when their end arrives with them" {
             try std.testing.expect(result == .complete);
             const path_len = size - prefix.len - suffix.len + 1;
             try std.testing.expectEqual(path_len, result.complete.path.len);
+        } else {
+            try std.testing.expectEqual(TooLarge{
+                .limit = .address,
+                .body_len = 0,
+                .head = false,
+                .engine = null,
+            }, result.too_large);
+        }
+    }
+}
+
+test "headers: too large names what is long, who asked, and no malformed request" {
+    const fill = "a" ** max_header_size;
+    const asked = dispatch_header_name ++ ": 0123456789abcdef0123456789abcdef 3\r\n";
+    const Case = struct { request: []const u8, too_large: ?TooLarge };
+    const address: TooLarge =
+        .{ .limit = .address, .body_len = 0, .head = false, .engine = null };
+    const headers: TooLarge =
+        .{ .limit = .headers, .body_len = 0, .head = false, .engine = null };
+    const line = "GET / HTTP/1.1\r\n";
+    const cases = [_]Case{
+        .{ .request = "GET /" ++ fill, .too_large = address },
+        .{ .request = "POST /" ++ fill, .too_large = address },
+        .{
+            .request = "HEAD /" ++ fill,
+            .too_large = .{ .limit = .address, .body_len = 0, .head = true, .engine = null },
+        },
+        .{ .request = line ++ "Cookie: " ++ fill, .too_large = headers },
+        .{
+            .request = line ++ asked ++ "Cookie: " ++ fill,
+            .too_large = .{ .limit = .headers, .body_len = 0, .head = false, .engine = true },
+        },
+        // Past the limit no line is read: who asked is not known.
+        .{ .request = line ++ "Cookie: " ++ fill ++ "\r\n" ++ asked, .too_large = headers },
+        .{ .request = "PATCH /" ++ fill, .too_large = null },
+        .{ .request = "GET x" ++ fill, .too_large = null },
+        .{ .request = "GET  " ++ fill, .too_large = null },
+        .{ .request = fill, .too_large = null },
+        .{ .request = "GET /\x01" ++ fill, .too_large = null },
+        .{ .request = "GET / HTTP/2.0\r\nCookie: " ++ fill, .too_large = null },
+        .{ .request = "GET /\r\nCookie: " ++ fill, .too_large = null },
+        .{ .request = line ++ "no colon\r\nCookie: " ++ fill, .too_large = null },
+        .{
+            .request = line ++ "Transfer-Encoding: chunked\r\nCookie: " ++ fill,
+            .too_large = null,
+        },
+    };
+    for (cases) |case| {
+        const result = parse_request(case.request, body_max);
+        if (case.too_large) |too_large| {
+            try std.testing.expectEqual(too_large, result.too_large);
         } else {
             try std.testing.expect(result == .invalid);
         }
@@ -926,9 +1085,38 @@ test "body: the limit is the one the parser is given" {
                 try std.testing.expect(result == .complete);
                 try std.testing.expectEqual(size, result.complete.body.len);
             } else {
-                try std.testing.expect(result == .invalid);
+                const too_large: TooLarge =
+                    .{ .limit = .body, .body_len = size, .head = false, .engine = false };
+                try std.testing.expectEqual(too_large, result.too_large);
+                // Told from the headers alone: no body is waited for.
+                const early = parse_request(request[0..head.len], limit);
+                try std.testing.expectEqual(too_large, early.too_large);
             }
         }
+    }
+}
+
+test "body: a length no u32 holds is too large, however long it is written" {
+    const u32_max = std.math.maxInt(u32);
+    const cases = [_]struct { length: []const u8, body_len: u32 }{
+        .{ .length = "4294967294", .body_len = u32_max - 1 },
+        .{ .length = "4294967295", .body_len = u32_max },
+        .{ .length = "4294967296", .body_len = u32_max },
+        .{ .length = "99999999999", .body_len = u32_max },
+        .{ .length = "18446744073709551616", .body_len = u32_max },
+        .{ .length = "0004294967296", .body_len = u32_max },
+        .{ .length = "9" ** 100, .body_len = u32_max },
+    };
+    var request: [256]u8 = undefined;
+    for (cases) |case| {
+        const text = "{s} /x HTTP/1.1\r\nContent-Length: {s}\r\n\r\nGET /y HTTP/1.1\r\n\r\n";
+        const post = try std.fmt.bufPrint(&request, text, .{ "POST", case.length });
+        const result = parse_request(post, body_max);
+        try std.testing.expectEqual(TooLarge.Limit.body, result.too_large.limit);
+        try std.testing.expectEqual(case.body_len, result.too_large.body_len);
+        // A method that takes no body is malformed with one of any size.
+        const get = try std.fmt.bufPrint(&request, text, .{ "GET", case.length });
+        try std.testing.expect(parse_request(get, body_max) == .invalid);
     }
 }
 
@@ -1324,7 +1512,7 @@ test "fuzz — parse_request never crashes on random bytes" {
 
         const result = parse_request(buf[0..len], body_max);
         switch (result) {
-            .incomplete, .invalid => {},
+            .incomplete, .invalid, .too_large => {},
             .complete => |c| {
                 try std.testing.expect(c.total_len <= len);
             },
@@ -1427,7 +1615,7 @@ test "fuzz — parse_request with structured mutations" {
 
         const result = parse_request(buf[0..pos], body_max);
         switch (result) {
-            .incomplete, .invalid => {},
+            .incomplete, .invalid, .too_large => {},
             .complete => |c| {
                 try std.testing.expect(c.total_len <= pos);
             },
@@ -1503,10 +1691,10 @@ test "a request two readers could take two ways is invalid" {
     // in front may read otherwise: where its body ends, or what its
     // target is.
     const refused = [_][]const u8{
-        // A length that is not digits that fit was read as 0, and the
-        // body as the next request.
-        "POST /x HTTP/1.1\r\nContent-Length: 4294967296\r\n\r\nGET /y HTTP/1.1\r\n\r\n",
-        "POST /x HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n",
+        // A length that is not digits was read as 0, and the body as
+        // the next request. (One too long for a u32 is too large.)
+        "POST /x HTTP/1.1\r\nContent-Length: 00000000005\r\n\r\nhello",
+        "POST /x HTTP/1.1\r\nContent-Length: 42949672960x\r\n\r\n",
         "POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
         "POST /x HTTP/1.1\r\nContent-Length: 1_0\r\n\r\n0123456789",
         "POST /x HTTP/1.1\r\nContent-Length: 5 5\r\n\r\nhello",

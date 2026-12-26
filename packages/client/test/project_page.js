@@ -82,8 +82,22 @@ try {
   await until(`document.readyState === 'complete' && document.getElementById('add') !== null && /\\d so far, idle/.test(document.getElementById('add').textContent)`, 'the page again')
   check('the page asked for again shows what the calls wrote', await button(), `Add (${total + 2} so far, idle)`)
 
+  // A call over the project's limit (.tigerweb's body_max), many times
+  // what a socket holds: the server answers while the browser still
+  // sends, and the engine shows its notice.
+  await js(`{ const sent = window.fetch; window.fetch = (url, options) => sent(url, { ...options, body: options.body + ' '.repeat(3000000) }) }`)
+  await js(`document.getElementById('add').click()`)
+  await until(`document.getElementById('kissly-failure')?.textContent`, 'the notice of a call that is too large')
+  check('a call that is too large says so, and that nothing was changed', await js(`document.getElementById('kissly-failure').textContent`), 'What was sent is too large Nothing was changed. At most 8,192 bytes can be sent at once.')
+
   check('no policy violation: the page, the engine\'s file, the handler, the call and its answer', await js('window.__violations'), [])
   check('nothing in the console', logs.filter((line) => /error|EXCEPTION|violat/i.test(line)), [])
+
+  // A form of the same size, sent as a navigation: the page that says so,
+  // not the browser's own for a connection that was reset.
+  await js(`{ const form = document.createElement('form'); form.method = 'post'; form.action = '/tally/add'; const text = document.createElement('textarea'); text.name = 'name'; text.value = 'a'.repeat(3000000); form.append(text); document.body.append(form); form.submit() }`)
+  await until(`document.readyState === 'complete' && document.querySelector('h1') !== null`, 'the page of a form that is too large')
+  check('a form that is too large is answered with the page that says so', await js(`document.querySelector('h1').textContent + ' ' + document.querySelector('p').textContent.slice(0, 20)`), 'What was sent is too large Nothing was changed.')
 
   // The same image opened as a document of its own: its script does not
   // run. (Checked last: the browser says so in its console.)

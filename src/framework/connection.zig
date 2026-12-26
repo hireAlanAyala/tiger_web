@@ -7,6 +7,7 @@ const sse = @import("sse.zig");
 const constants = @import("constants.zig");
 const ResponsePool = @import("response_pool.zig").ResponsePool;
 const Identity = @import("message.zig").Identity;
+const connection_refusal = @import("connection_refusal.zig");
 const marks = @import("marks.zig");
 const log = marks.wrap_log(std.log.scoped(.connection));
 
@@ -29,12 +30,13 @@ const log = marks.wrap_log(std.log.scoped(.connection));
 /// binding's): the parser refuses a longer body, and the receive buffer
 /// holds a request's headers and a body of that size whole.
 ///
-/// `engine_built`: whether the project's pages use the browser's engine,
-/// which decides which client a request is (`http.Client.of`).
+/// `engine_build`: the build of the browser's engine the project's pages
+/// use, zero for none, which decides which client a request is
+/// (`http.Client.of`) and stamps what a refusal tells the engine.
 pub fn ConnectionType(
     comptime IO: type,
     comptime request_body_max: u32,
-    comptime engine_built: bool,
+    comptime engine_build: u128,
 ) type {
     return struct {
         const Connection = @This();
@@ -74,6 +76,13 @@ pub fn ConnectionType(
         /// The send of a file compiled into the server (`.sending_file`).
         pub const file = @import("connection_files.zig").FileSendType(Connection);
 
+        /// The refusal of a request over a limit (`.refusing`).
+        pub const refusal_of = connection_refusal.RefusalType(
+            Connection,
+            request_body_max,
+            engine_build,
+        );
+
         pub const State = enum {
             /// Slot is not in use.
             free,
@@ -88,6 +97,12 @@ pub fn ConnectionType(
             /// memory, in pieces (`connection_files.zig`, `file`). Ends as
             /// `.sending` does. Ours, not TigerBeetle's.
             sending_file,
+            /// A request over a limit is being refused: it is answered
+            /// that it is too large while what its client still sends is
+            /// read and dropped, within bounds, and the connection ends
+            /// (`connection_refusal.zig`, `refusal_of`). Never read as a
+            /// request again. Ours, not TigerBeetle's.
+            refusing,
             /// A stream: the request's answer was the first event of a
             /// chunked response that stays open (`stream_open`). Its
             /// receive is always armed, into a buffer of its own, so
@@ -104,7 +119,7 @@ pub fn ConnectionType(
             /// no place; the server holds it (`ServerStreams.ending_hold`).
             /// Ours, not TigerBeetle's.
             ending,
-            /// A stream that ended, from either side: its
+            /// A stream that ended, from either side, or a refusal cut: its
             /// socket is shut down, and the kernel still owns a
             /// completion of it, its receive, its send or both. Freed
             /// (`do_close`) when the last comes back.
@@ -186,6 +201,12 @@ pub fn ConnectionType(
         file_body: []const u8 = &.{},
         file_pos: u32 = 0,
 
+        /// The refusal in progress. Of no meaning outside `.refusing`.
+        refusal: connection_refusal.Refusal,
+        /// The server's count of the refusals in progress. Given at
+        /// init, at a stable address.
+        refusals: *connection_refusal.Refusals,
+
         // How many bytes the parsed HTTP request consumed from recv_buf.
         // Used to shift leftover bytes for keep-alive pipelining.
         request_consumed: u32,
@@ -226,6 +247,7 @@ pub fn ConnectionType(
             on_close_fn: *const fn (*anyopaque, *Connection) void,
             on_stream_sent_fn: *const fn (*anyopaque, *Connection) void,
             response_pool: *ResponsePool,
+            refusals: *connection_refusal.Refusals,
         ) Connection {
             return .{
                 .state = .free,
@@ -246,6 +268,8 @@ pub fn ConnectionType(
                 .send_len = 0,
                 .send_pos = 0,
                 .send_completion = .{},
+                .refusal = undefined,
+                .refusals = refusals,
                 .request_consumed = 0,
                 .response_after = .close,
                 .request = null,
@@ -332,6 +356,7 @@ pub fn ConnectionType(
                     assert(conn.recv_completion.operation == .none);
                 },
                 .sending_file => file.invariants(conn),
+                .refusing => refusal_of.invariants(conn),
                 .streaming, .ending => conn.invariants_streaming(),
                 .closing => {
                     assert(conn.fd > 0);
@@ -400,7 +425,8 @@ pub fn ConnectionType(
                     conn.terminate();
                 },
                 .closing => conn.close_join(),
-                .free, .ready, .sending, .sending_file => unreachable,
+                // A refusal's receive has its own callback.
+                .free, .ready, .sending, .sending_file, .refusing => unreachable,
             }
         }
 
@@ -431,6 +457,7 @@ pub fn ConnectionType(
                 conn.submit_recv(.callback);
             }
             // .free: the request was invalid, and it was closed.
+            // .refusing: it is over a limit, and its refusal runs.
         }
 
         /// Try to parse an HTTP request from the current recv buffer.
@@ -446,7 +473,7 @@ pub fn ConnectionType(
                     assert(parsed.total_len > 0);
                     assert(parsed.total_len <= conn.recv_pos);
                     assert(conn.request == null);
-                    conn.request = http.Request.of(&parsed, engine_built);
+                    conn.request = http.Request.of(&parsed, engine_build != 0);
                     conn.request_consumed = parsed.total_len;
                     conn.state = .ready;
                 },
@@ -455,6 +482,9 @@ pub fn ConnectionType(
                     log.mark.warn("invalid HTTP request fd={d}", .{conn.fd});
                     conn.close(told);
                 },
+                // Ends from a completion or the server's tick, never
+                // within this call.
+                .too_large => |too_large| refusal_of.begin(conn, too_large),
             }
         }
 
@@ -617,7 +647,9 @@ pub fn ConnectionType(
                         conn.terminate();
                     }
                 },
-                .free, .receiving, .ready, .sending, .sending_file, .closing => unreachable,
+                .free, .receiving, .ready, .sending, .sending_file, .refusing, .closing => {
+                    unreachable;
+                },
             }
         }
 
@@ -672,6 +704,8 @@ pub fn ConnectionType(
                 },
                 // What was behind the request is not HTTP.
                 .free => return .closed,
+                // It is over a limit: its refusal ends by a callback.
+                .refusing => return .pending,
                 .sending, .sending_file, .streaming, .ending, .closing => unreachable,
             }
         }
@@ -692,8 +726,9 @@ pub fn ConnectionType(
                     conn.close_join();
                     return;
                 },
-                // A file's send has its own callback (`file`).
-                .free, .receiving, .ready, .sending_file => unreachable,
+                // A file's send has its own callback (`file`), and a
+                // refusal's (`refusal_of`).
+                .free, .receiving, .ready, .sending_file, .refusing => unreachable,
             }
 
             stdx.maybe(result <= 0);
@@ -966,7 +1001,8 @@ pub fn ConnectionType(
 
         /// Free the closing connection if the kernel holds none of its
         /// completions; else the last to come back calls this again.
-        fn close_join(conn: *Connection) void {
+        /// A cut refusal's callbacks come here too.
+        pub fn close_join(conn: *Connection) void {
             assert(conn.state == .closing);
             if (conn.recv_completion.operation != .none) return;
             if (conn.send_completion.operation != .none) return;
@@ -989,7 +1025,8 @@ pub fn ConnectionType(
         /// operation (a send error, a peer that closed, invalid HTTP),
         /// or with none submitted (a full receive buffer, a response
         /// whose request asked for the close). A stream ends through
-        /// `terminate`, which waits for both of its own.
+        /// `terminate`, which waits for both of its own, and a refusal
+        /// as `connection_refusal.zig` says.
         pub fn do_close(conn: *Connection) void {
             conn.close(.callback);
         }

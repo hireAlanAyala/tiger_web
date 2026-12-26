@@ -19,13 +19,14 @@ const App = @import("app.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const page_event = @import("sim_io.zig").page_event;
 const ConnectionType = @import("framework/connection.zig").ConnectionType;
+const Refusals = @import("framework/connection_refusal.zig").Refusals;
 const ResponsePool = @import("framework/response_pool.zig").ResponsePool;
 const http_response = @import("framework/http_response.zig");
 const kissly = @import("framework/kissly.zig");
 const sse = @import("framework/sse.zig");
 const marks = @import("framework/marks.zig");
 
-const Connection = ConnectionType(SimIO, App.request_body_max, true);
+const Connection = ConnectionType(SimIO, App.request_body_max, build);
 
 /// The browser engine's build these tests' requests state and their
 /// events are stamped with. The connection reads it, and compares it
@@ -41,6 +42,7 @@ const stream_headers = sse.stream_status_and_headers ++ "\r\n";
 const Harness = struct {
     io: SimIO,
     pool: ResponsePool,
+    refusals: Refusals,
     conn: Connection,
     /// The fd of the connection under test, for the accounting after it.
     fd: SimIO.fd_t,
@@ -61,7 +63,9 @@ const Harness = struct {
             on_close,
             on_stream_sent,
             &h.pool,
+            &h.refusals,
         );
+        h.refusals = .{};
         h.fd = 0;
         h.ready = 0;
         h.sent = 0;

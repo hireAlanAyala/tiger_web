@@ -2182,7 +2182,7 @@ test "scaffolded project: a value of 60,000 bytes is written and read back whole
 
 test "scaffolded project: body_max in .tigerweb sets the body limits" {
     // A body of 15,000 bytes is over the scaffold's limit (8,192): the
-    // server closes the connection unread. With `body_max = 20000` in
+    // server answers that it is too large. With `body_max = 20000` in
     // .tigerweb it is read, and the handler gets all of it. A value that
     // is not a number of bytes in the range stops the build. The default
     // (4,096) builds a project with a worker: the framework makes room
@@ -2268,20 +2268,23 @@ test "scaffolded project: body_max in .tigerweb sets the body limits" {
         }
     }
 
-    // The scaffold's 8,192: the connection is closed, nothing answered.
+    // The scaffold's 8,192: the page says it is too large and names the
+    // limit, and the log says which setting it is.
     try dir.writeFile(.{ .sub_path = ".tigerweb", .data = dot_tigerweb });
     {
         var dev = try ProjectServer.start(shell, project);
         defer dev.stop();
 
         try dev.wait_until_serving();
-        if (dev.request(.POST, "/echo", body)) |response| {
-            dev.log_print();
-            const status = @intFromEnum(response.status);
-            std.debug.print("answered {d}: {s}\n", .{ status, response.body });
-            return error.TestUnexpectedResult;
-        } else |_| {}
-        try dev.wait_until_log_count("invalid HTTP request", 1);
+        const over = try dev.request(.POST, "/echo", body);
+        if (over.failure() != .failed) dev.log_print();
+        try std.testing.expectEqual(std.http.Status.ok, over.status);
+        try std.testing.expectEqual(.failed, over.failure().?);
+        for ([_][]const u8{ "What was sent is too large", "At most 8,192 bytes" }) |text| {
+            try std.testing.expect(std.mem.indexOf(u8, over.body, text) != null);
+        }
+        try dev.wait_until_log_count("request too large: a body of 15000 bytes, the limit " ++
+            "is 8192: body_max in .tigerweb sets it", 1);
 
         const short = try dev.request(.POST, "/echo", "{\"text\":\"abc\"}");
         try short.expect_ok();

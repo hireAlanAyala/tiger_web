@@ -835,6 +835,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         pub fn tick(server: *Server) void {
             assertion_stop_check(server);
             server.cross_site_refusals.tick();
+            const too_large = server.refusals.tick(server.connections);
+            if (too_large > 0) {
+                server.tracer.count(.{ .requests_by_failure = .{ .outcome = .failed } }, too_large);
+            }
             const writer = server.failures orelse return;
             const dropped = writer.tick();
             assert(dropped <= writer.dropped);

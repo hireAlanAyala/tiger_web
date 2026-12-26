@@ -34,8 +34,8 @@ pub const Operation = project.Operation;
 pub const Status = project.Status;
 
 /// The most bytes of an HTTP request's body the server reads. A longer
-/// body's connection is closed unanswered (the parser refuses it; the
-/// server does not answer what it did not read). The project's, if it
+/// body is not read: its request is answered that it is too large, with
+/// this limit (`connection_refusal.zig`). The project's, if it
 /// declares one (a TypeScript project's `body_max` in `.tigerweb`
 /// declares both limits), else the framework's default, 4,096.
 ///

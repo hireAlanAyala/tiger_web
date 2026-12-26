@@ -217,7 +217,14 @@ pub fn ServerStreamRendersType(comptime App: type, comptime Server: type) type {
                 // Sent whole within the call: ended, and freed when the
                 // kernel gives its receive back.
                 .closing => {},
-                .free, .receiving, .ready, .sending, .sending_file, .streaming => unreachable,
+                .free,
+                .receiving,
+                .ready,
+                .sending,
+                .sending_file,
+                .refusing,
+                .streaming,
+                => unreachable,
             }
         }
 
