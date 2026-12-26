@@ -20,9 +20,9 @@
 //!   [data]`.
 //!
 //! What a developer's call can pass is refused at that call, class
-//! `limit` (`Declarations::push`, `Writes::push`, `Dispatches::push`);
-//! what is known only once the answer is whole (a frame over
-//! `FRAME_MAX`, route data over the project's body limit) is refused
+//! `limit` (`Declarations::push`, `Writes::push`, `Dispatches::push`,
+//! `items::Page`); what is known only once the answer is whole (a frame
+//! over `FRAME_MAX`, route data over the project's body limit) is refused
 //! here. Nothing is cut but a failure's text.
 
 use crate::failure::{Refusal, text_cut};

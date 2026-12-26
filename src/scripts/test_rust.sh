@@ -12,9 +12,10 @@
 #   3. cargo clippy on the library and its tests, every warning an error
 #   4. cargo test: the unit tests, the vector tests (tests/vectors.rs,
 #      tests/json_vectors.rs, tests/frame_vectors.rs and
-#      tests/value_vectors.rs, against packages/vectors/), the fuzzers
-#      (tests/json_fuzz.rs and tests/boundary_fuzz.rs, their seeds fixed)
-#      and the doc tests, the compile-fail ones among them
+#      tests/value_vectors.rs, against packages/vectors/), html!'s
+#      (tests/html.rs), the fuzzers (tests/json_fuzz.rs and
+#      tests/boundary_fuzz.rs, their seeds fixed) and the doc tests, the
+#      compile-fail ones among them
 #
 # Offline and locked: the crate has no dependency, so nothing is
 # fetched, and a lockfile that is not the committed one fails. The

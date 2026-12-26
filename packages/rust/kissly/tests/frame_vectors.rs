@@ -1,8 +1,10 @@
 //! Every frame of `packages/vectors/frames.json`, which the server's own
 //! builders wrote: each the server sends, decoded by the SDK, its fields
 //! the vector's and built again to the same bytes; each a process sends,
-//! encoded by the SDK from the vector's fields, byte for byte, and read
-//! back by the server's rules. Also `row_sets.bin`, every cell of it.
+//! encoded by the SDK from the vector's fields, byte for byte (a `js`
+//! item, which the SDK writes in its one canonical form, equal as JSON
+//! and read by the server's rules), and read back by the server's rules.
+//! Also `row_sets.bin`, every cell of it.
 
 mod json;
 mod wire;
@@ -16,6 +18,8 @@ use kissly::answer::{
 };
 use kissly::call::{self, Call};
 use kissly::failure::Refusal;
+use kissly::html::Html;
+use kissly::items::{Js, Page, Place, Signals};
 use kissly::protocol_generated::{FailureClass, ItemKind, ProcessRole, QueryMode, ResultFlag};
 use kissly::rows::{Cell, CellType};
 use kissly::value::Value;
@@ -416,16 +420,67 @@ fn dispatches_of(frame: &Fields) -> Dispatches<'static> {
     dispatches
 }
 
-/// The frame's items, each its kind and its bytes.
-fn items_of(frame: &Fields) -> Vec<(ItemKind, String)> {
-    (0..frame.int("handle.item_count"))
-        .map(|index| {
-            let prefix = format!("handle.items[{index}]");
-            let kind = u8::try_from(frame.int(&format!("{prefix}.kind"))).unwrap();
-            let kind = ItemKind::from_value(kind).expect("a kind");
-            (kind, frame.text(&format!("{prefix}.bytes")))
-        })
-        .collect()
+/// The page the SDK writes for the frame's items, each through the call
+/// a render makes.
+fn page_of(frame: &Fields) -> Page {
+    let mut page = Page::new();
+    for index in 0..frame.int("handle.item_count") {
+        let prefix = format!("handle.items[{index}]");
+        let kind =
+            ItemKind::from_value(u8::try_from(frame.int(&format!("{prefix}.kind"))).unwrap());
+        let text = frame.text(&format!("{prefix}.bytes"));
+        let placed = |place: Place| {
+            let (selector, markup) = text.split_once('\n').expect("a selector's line");
+            (place, selector.to_owned(), Html::trusted(markup))
+        };
+        let written = match kind.expect("a kind") {
+            ItemKind::Html => page.html(Html::trusted(text.clone())),
+            ItemKind::Append => placed_write(&mut page, placed(Place::Append)),
+            ItemKind::Prepend => placed_write(&mut page, placed(Place::Prepend)),
+            ItemKind::Before => placed_write(&mut page, placed(Place::Before)),
+            ItemKind::After => placed_write(&mut page, placed(Place::After)),
+            ItemKind::Remove => page.remove(&text),
+            ItemKind::Signals => page.signals(signals_of(&text)),
+            ItemKind::Js => page.run(js_of(&text)),
+        };
+        written.unwrap();
+    }
+    page
+}
+
+fn placed_write(
+    page: &mut Page,
+    (place, selector, markup): (Place, String, Html),
+) -> Result<(), Refusal> {
+    page.html_at(place, &selector, markup)
+}
+
+fn signals_of(text: &str) -> Signals {
+    let document = kissly::json::read(text.as_bytes(), kissly::json::Place::Data).unwrap();
+    let mut signals = Signals::new();
+    for (name, value) in document.root().members().unwrap() {
+        let name = name.str().unwrap();
+        signals = if let Some(flag) = value.bool() {
+            signals.bool(name, flag)
+        } else if let Some(integer) = value.i64() {
+            signals.int(name, integer)
+        } else if let Some(text) = value.str() {
+            signals.text(name, text)
+        } else {
+            signals.float(name, value.f64().unwrap())
+        };
+    }
+    signals
+}
+
+fn js_of(text: &str) -> Js {
+    let document = kissly::json::read(text.as_bytes(), kissly::json::Place::Data).unwrap();
+    let root = document.root();
+    let mut js = Js::new(root.text("code").unwrap());
+    for (name, value) in root.get("values").unwrap().members().unwrap() {
+        js = js.json(name.str().unwrap(), value);
+    }
+    js
 }
 
 fn handle_frame(frame: &Fields, request_id: u64) {
@@ -438,14 +493,42 @@ fn handle_frame(frame: &Fields, request_id: u64) {
         dispatches: dispatches_of(frame),
     };
     // No item: no render ran (a cron's run, a submitted action).
-    let items = items_of(frame);
-    let items: Vec<(ItemKind, &str)> = items
-        .iter()
-        .map(|(kind, text)| (*kind, text.as_str()))
-        .collect();
+    let page = page_of(frame);
+    let items: Vec<(ItemKind, &str)> = if frame.int("handle.item_count") == 0 {
+        Vec::new()
+    } else {
+        let items = page.items().unwrap();
+        items
+            .iter()
+            .map(|item| (item.kind(), item.text()))
+            .collect()
+    };
     let mut out = Vec::new();
     answer::handle(&mut out, request_id, &handle, &items).unwrap();
-    assert!(out == frame.bytes, "{}", frame.name);
+    // The frame as the SDK writes it: the vector's, with a js item's
+    // bytes the SDK's own, which must be the same JSON.
+    let mut expected = frame.bytes.clone();
+    for index in (0..items.len()).rev() {
+        let (kind, ours) = items[index];
+        if kind != ItemKind::Js {
+            continue;
+        }
+        let prefix = format!("handle.items[{index}]");
+        let at = frame.field(&format!("{prefix}.bytes")).get("at").usize();
+        let theirs = frame.bytes(&format!("{prefix}.bytes"));
+        let ours = ours.as_bytes();
+        let a = kissly::json::read(&theirs, kissly::json::Place::Data).unwrap();
+        let b = kissly::json::read(ours, kissly::json::Place::Data).unwrap();
+        assert!(a.root() == b.root(), "{}: the js item, as JSON", frame.name);
+        expected.splice(
+            at - 4..at + theirs.len(),
+            (ours.len() as u32)
+                .to_be_bytes()
+                .into_iter()
+                .chain(ours.iter().copied()),
+        );
+    }
+    assert!(out == expected, "{}", frame.name);
     answer_read_back(frame, &out, false);
 }
 
