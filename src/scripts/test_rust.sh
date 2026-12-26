@@ -14,8 +14,12 @@
 #      tests/json_vectors.rs, tests/frame_vectors.rs and
 #      tests/value_vectors.rs, against packages/vectors/), html!'s
 #      (tests/html.rs), the fuzzers (tests/json_fuzz.rs and
-#      tests/boundary_fuzz.rs, their seeds fixed) and the doc tests, the
-#      compile-fail ones among them
+#      tests/boundary_fuzz.rs, their seeds fixed), what each phase may
+#      not touch (tests/compile_fail.rs, which compiles tests/compile/
+#      with the same rustc) and the doc tests, the compile-fail ones
+#      among them
+#   5. cargo doc of the crate, every rustdoc warning an error (a broken
+#      or private intra-doc link among them)
 #
 # Offline and locked: the crate has no dependency, so nothing is
 # fetched, and a lockfile that is not the committed one fails. The
@@ -65,3 +69,4 @@ target=$root/.zig-cache/kissly-target
 cargo fmt --check
 cargo clippy --offline --locked --all-targets --target-dir "$target" -- -D warnings
 cargo test --offline --locked --target-dir "$target"
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps --target-dir "$target"

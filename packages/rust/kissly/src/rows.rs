@@ -1,9 +1,11 @@
 //! Row sets, as a handle_render CALL and a worker's QUERY_RESULT carry
 //! them (`protocol.zig`, `read_row_set_header`, `read_value`):
 //!
-//!   [column_count: u16 BE] then per column [name_len: u16 BE][name]
-//!   [row_count: u32 BE] then per row, per column, a value: its type tag,
-//!   then its bytes (`Cell`)
+//! ```text
+//! [column_count: u16 BE] then per column [name_len: u16 BE][name]
+//! [row_count: u32 BE] then per row, per column, a value: its type tag,
+//! then its bytes (`Cell`)
+//! ```
 //!
 //! At most `COLUMNS_MAX` columns, each name at most `COLUMN_NAME_MAX`
 //! bytes of UTF-8; an unknown tag, or bytes cut short, and the set is
@@ -236,13 +238,18 @@ impl Cells<'_, '_> {
     }
 }
 
-/// A type a row's field may be: only the SDK's, each read exactly.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A type a row's field may be: only the SDK's, each read exactly. It is
+/// sealed: a project implements it for nothing.
 #[diagnostic::on_unimplemented(
     message = "a row's field cannot be `{Self}`",
     note = "a row's field is an i64 (or i32, u32, u16, u8), an f64, a String, a Vec<u8>, an Id, \
             or an Option of one"
 )]
-pub trait CellType: Sized {
+pub trait CellType: sealed::Sealed + Sized {
     /// The value, or why the cell is not one.
     fn from_cell(cell: Cell<'_>) -> Result<Self, String>;
 }
@@ -253,6 +260,8 @@ fn not_of(cell: Cell<'_>, wanted: &str) -> String {
 
 macro_rules! integer_cell {
     ($($Integer:ty),*) => {$(
+        impl sealed::Sealed for $Integer {}
+
         impl CellType for $Integer {
             fn from_cell(cell: Cell<'_>) -> Result<Self, String> {
                 let Cell::Integer(value) = cell else {
@@ -268,6 +277,8 @@ macro_rules! integer_cell {
 
 integer_cell!(i64, i32, u32, u16, u8);
 
+impl sealed::Sealed for f64 {}
+
 impl CellType for f64 {
     fn from_cell(cell: Cell<'_>) -> Result<Self, String> {
         match cell {
@@ -276,6 +287,8 @@ impl CellType for f64 {
         }
     }
 }
+
+impl sealed::Sealed for String {}
 
 impl CellType for String {
     fn from_cell(cell: Cell<'_>) -> Result<Self, String> {
@@ -289,6 +302,8 @@ impl CellType for String {
     }
 }
 
+impl sealed::Sealed for Vec<u8> {}
+
 impl CellType for Vec<u8> {
     fn from_cell(cell: Cell<'_>) -> Result<Self, String> {
         match cell {
@@ -297,6 +312,8 @@ impl CellType for Vec<u8> {
         }
     }
 }
+
+impl sealed::Sealed for Id {}
 
 /// An id in SQL: text of 32 lowercase hex digits, not all zero.
 impl CellType for Id {
@@ -310,6 +327,8 @@ impl CellType for Id {
         })
     }
 }
+
+impl<T: CellType> sealed::Sealed for Option<T> {}
 
 impl<T: CellType> CellType for Option<T> {
     fn from_cell(cell: Cell<'_>) -> Result<Self, String> {
