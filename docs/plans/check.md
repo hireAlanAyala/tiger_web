@@ -131,9 +131,9 @@ run; and whether the name misleads people who know `Maybe` as a type.
 
 - [x] **Do inferred inputs reach real bugs?** Yes, 2026-12-26, on the
       second try. See "What the test of the inputs found".
-- [ ] **Does the simulated server do what the production server does?**
-      The same recorded requests through both, compared: answers, writes,
-      dispatches, the final database.
+- [x] **Does the simulated server do what the production server does?**
+      Yes, 2026-12-26, for one request at a time. See "What the
+      comparison with production found".
 - [ ] A harness that knows no project (`sim_sidecar_harness.zig` knows
       the shop), carried by the CLI.
 - [ ] Written tests (`action-tests.md`).
@@ -185,6 +185,38 @@ What it does not show:
   the report must name such actions.
 - One small shop, whose fields are named as its columns are.
 - No bug that needs a worker to fail, a crash, or two requests at once.
+
+## What the comparison with production found
+
+`zig build test-production` (`src/sim_production.zig`, before
+`test-project`'s own tests) sends one sequence to the example's real
+server and to the simulated one, with the same handlers behind both, and
+compares every response, every CALL and its answer, the log and the
+whole database, byte for byte. Nothing differed: not in the committed
+sequence, and not in the 10,000 requests the test of the inputs
+recorded, in 50 runs of 200.
+
+What `check` can take from it:
+
+- `src/sim_production_simulated.zig` is a harness that names no shop:
+  the simulated server with a project's own handlers on the pipes. Its
+  cost is one trip through a pipe for each CALL.
+- Two things are the driver's to give, or a run does not repeat: the
+  clock, and the state of the server's random source.
+
+What it does not show, because each step waits for the one before it to
+be done:
+
+- Two requests at once, and a worker that ends while another request
+  runs. The simulation chooses that order; production's is the
+  machine's, so there is nothing to compare it with byte for byte.
+- A page kept open (live updates), a handler or a worker past its time,
+  a request process that dies, and a server that stops with work left.
+  The simulation's own tests cover these.
+- That the server is right. Both sides run the same server and the same
+  handlers, so a mistake in either is the same on both: finding those is
+  what the developers' own asserts and constraints are for, once `check`
+  makes them fire.
 
 ## Beside it
 
