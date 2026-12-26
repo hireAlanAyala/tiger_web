@@ -12,7 +12,8 @@ reader and by the architecture chat; both said build, with changes.
 
 1. **The command is `tiger-web check`**, apart from `build`, so that a
    build stays fast.
-2. **Rules live in `rules.sql`, beside `schema.sql`.** A rule is a query
+2. **Rules live in `rules.sql`, beside `schema.sql`** (later, not in the
+   first version: below). A rule is a query
    that returns the rows that break it: SQL, so it is the same in every
    language and needs no library.
 3. **`before.<table>` is that table as it was one commit before**, so a
@@ -72,9 +73,10 @@ rules for the end of a run were proposed and dropped: a rule about what
 one action should do is that handler written twice, and its place is an
 `assert` in the handler.
 
-Open, for the owner: whether `rules.sql` belongs in the first release, or
-waits until a real application has a rule none of the primitives can hold
-(a total across rows, a step from one state to another).
+**`rules.sql` and `before.` are not in the first version** (the owner,
+2026-12-26). They wait until a real application has a rule none of the
+primitives can hold (a total across rows, a step from one state to
+another). Rulings 2 and 3 say what they are when that day comes.
 
 ## `maybe`: what must be tried
 
@@ -134,10 +136,10 @@ run; and whether the name misleads people who know `Maybe` as a type.
       comparison with production found".
 - [ ] A harness that knows no project (`sim_sidecar_harness.zig` knows
       the shop), carried by the CLI.
+- [ ] Written tests (`action-tests.md`).
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
 - [ ] `maybe`.
-- [ ] `rules.sql`, then `before.`.
 - [ ] Runs that keep going until stopped.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
 
@@ -171,7 +173,8 @@ What it also says:
 
 - **The failure page noticed none of the eight.** Every one was a wrong
   answer that looked right. Without rules `check` would have passed all
-  eight shops, so `rules.sql` is not an extra.
+  eight shops, so what finds such a bug is an `assert`
+  or a constraint the developer wrote.
 - The weakest was a transfer from a product to itself: 8 seeds of 10,
   the last after 9,741 requests. A short run can miss such a bug.
 
@@ -212,4 +215,20 @@ be done:
   The simulation's own tests cover these.
 - That the server is right. Both sides run the same server and the same
   handlers, so a mistake in either is the same on both: finding those is
-  what the developers' own rules are for, once `check` makes them fire.
+  what the developers' own asserts and constraints are for, once `check`
+  makes them fire.
+
+## Beside it
+
+- **Written tests** come first, on the same simulated server and with the
+  same steps: `action-tests.md` (the owner, 2026-12-26).
+- **A refusal that says why** needs nothing new (the owner, 2026-12-26).
+  A route returns null only for a request no page of the project sends.
+  What a person typed is judged in the handle, by a function of the
+  application's that returns a message for each field; the handle answers
+  a status, and the render calls the function again and shows the
+  messages. The example shop checked in the route, and is to be changed.
+  In development, the answer to a request that every route turned away
+  names the action and says so.
+- **Forms that work without JavaScript** are not in MVP 2.0 (the owner,
+  2026-12-26).
