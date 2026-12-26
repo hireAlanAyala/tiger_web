@@ -6,6 +6,22 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#123](https://github.com/hireAlanAyala/tiger_web/pull/123)
+
+  A recorded request written as text carries the answer it was given, so the file says what was
+  sent and what came back, and replay says whether your handlers still answer it so. A folder of
+  such files is a set of tests: `tiger-web replay <folder>` replays each and says which differ.
+
+  - `failures --export=<file>.json` writes the record's answer and the fingerprint of the
+    handlers that gave it, and says the file holds the request's data. `replay <file>.json`
+    compares the answer now with it, byte for byte, as for a record: exit 0 the same, 1 different,
+    with what differs. A text with no answer is run and shown as before.
+  - `tiger-web replay <folder>` reads every `*.json` in it, in the order of their names, refuses
+    the run if any is not a CALL's text, then gives each to a process of its own: a line for each
+    and the counts. Exit 0 every answer the same, 1 one differs, 2 a text refused or none carries
+    an answer.
+  - The text's version is 3. A text of version 2 is read as it was.
+
 - [#112](https://github.com/hireAlanAyala/tiger_web/pull/112)
 
   A server that panics or faults stops, within 5 seconds, on every machine. Before, on 64-bit ARM

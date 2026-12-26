@@ -2061,7 +2061,8 @@ pub const TestHarness = struct {
     /// declares what queries it likes on two trips; the SDK names them
     /// by the scanner's keys), or of the operation with a native Zig
     /// handle. Every other CALL of every sim test with a record is
-    /// written and read back.
+    /// written and read back, and again with its answer when the record
+    /// holds one.
     fn calls_as_text_check(h: *TestHarness) void {
         const writer = &h.failures.?;
         var arena_instance = std.heap.ArenaAllocator.init(h.allocator);
@@ -2086,11 +2087,24 @@ pub const TestHarness = struct {
                 frames,
             )) continue;
             var diagnostic: call_text.Diagnostic = .{};
-            _ = CallText.export_text(arena, frames[0..header.call_len], &diagnostic) catch |err|
+            const call = frames[0..header.call_len];
+            _ = CallText.export_text(arena, call, null, &diagnostic) catch |err|
                 switch (err) {
                     error.OutOfMemory => unreachable,
                     error.Refused => continue,
                 };
+            if (header.answer_len == 0) continue;
+            // With its answer, as `failures --export=<file>.json` writes
+            // it: every answer a record keeps is a RESULT of its CALL.
+            const answer: call_text.Answer = .{
+                .handlers = header.handlers_fingerprint,
+                .result = frames[header.call_len..][0..header.answer_len],
+            };
+            _ = CallText.export_text(arena, call, answer, &diagnostic) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                error.Refused => std.debug.panic("calls_as_text_check: a recorded answer " ++
+                    "refused: {s}", .{diagnostic.message}),
+            };
         }
     }
 

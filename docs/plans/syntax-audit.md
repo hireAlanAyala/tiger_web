@@ -2191,6 +2191,11 @@ answer. Recorded as the verdict:
 
 ### Owed
 
-- Rulings 1 to 6 in `failures`, `replay` and the guide.
+- Rulings 1 to 6 in `failures`, `replay` and the guide. Rulings 3, 4
+  and 5 built 2026-12-26 (text version 3; `call_text.zig`,
+  `replay_command.zig`, `docs/guide/failures.md`, and
+  `decision-failure-record.md`, "A CALL as text"), and ruling 6's line
+  in the export's output. Rulings 1 and 2 owed.
 - A test that a text exported, run and compared gives `same`, and that
-  an edited one gives `different`.
+  an edited one gives `different`. Built 2026-12-26
+  (`project_tests_call_text.zig`, `project_tests_replay_folder.zig`).

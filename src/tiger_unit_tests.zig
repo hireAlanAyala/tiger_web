@@ -300,6 +300,7 @@ const excluded_files = [_][]const u8{
     // Imported by project_tests.zig, in its binary.
     "src/project_tests_fingerprint.zig",
     "src/project_tests_call_text.zig",
+    "src/project_tests_replay_folder.zig",
     "src/project_tests_failure_page.zig",
     "src/project_tests_constraints.zig",
     "src/project_tests_binding.zig",

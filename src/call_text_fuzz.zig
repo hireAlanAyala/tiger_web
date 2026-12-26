@@ -13,6 +13,9 @@
 //!   input: the same bytes.
 //! - Such a frame damaged (bytes changed, cut short, grown): refused, or
 //!   written as text that encodes back to it exactly.
+//! - Each with its answer, two times in three: a RESULT of its request
+//!   id, its data random bytes, once in a while a frame's worth; read
+//!   back, the same answer.
 //! - Such a text damaged (bytes changed to JSON's own characters,
 //!   removed, repeated): refused, or encoded to a frame that is itself
 //!   written as text and encoded back exactly.
@@ -62,15 +65,22 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         const len = try Text.call_encode(arena, frame, &call);
         switch (prng.chances(.{ .valid = 4, .frame_damaged = 3, .text_damaged = 3 })) {
             .valid => {
-                const text = try Text.export_text(arena, frame[0..len], &diagnostic);
-                const again_len = try Text.import_frame(arena, text, again, &diagnostic);
-                assert(std.mem.eql(u8, frame[0..len], again[0..again_len]));
+                const answer = try answer_random(arena, &prng, frame[0..len]);
+                const text = try Text.export_text(arena, frame[0..len], answer, &diagnostic);
+                const imported = try Text.import_frame(arena, text, again, &diagnostic);
+                assert(std.mem.eql(u8, frame[0..len], again[0..imported.len]));
+                assert((answer == null) == (imported.answer == null));
+                if (answer) |given| {
+                    assert(given.handlers == imported.answer.?.handlers);
+                    assert(std.mem.eql(u8, given.result, imported.answer.?.result));
+                    stats.answered += 1;
+                }
                 stats.valid += 1;
                 stats.kinds[@intFromEnum(call.kind)] += 1;
             },
             .frame_damaged => {
                 const damaged_len = frame_damage(&prng, frame, len);
-                if (Text.export_text(arena, frame[0..damaged_len], &diagnostic)) |_| {
+                if (Text.export_text(arena, frame[0..damaged_len], null, &diagnostic)) |_| {
                     stats.frame_accepted += 1;
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -78,12 +88,16 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 }
             },
             .text_damaged => {
-                const text = try Text.export_text(arena, frame[0..len], &diagnostic);
+                const answer = try answer_random(arena, &prng, frame[0..len]);
+                const text = try Text.export_text(arena, frame[0..len], answer, &diagnostic);
                 const damaged = try text_damage(arena, &prng, text);
-                if (Text.import_frame(arena, damaged, again, &diagnostic)) |again_len| {
-                    // What the text says is a CALL the server could send:
-                    // written as text itself, and encoded back exactly.
-                    _ = Text.export_text(arena, again[0..again_len], &diagnostic) catch |err|
+                if (Text.import_frame(arena, damaged, again, &diagnostic)) |imported| {
+                    // What the text says is a CALL the server could send,
+                    // with an answer of it: written as text itself, and
+                    // encoded back exactly.
+                    const again_frame = again[0..imported.len];
+                    const answer_again = imported.answer;
+                    _ = Text.export_text(arena, again_frame, answer_again, &diagnostic) catch |err|
                         switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             error.Refused => std.debug.panic("call_text_fuzz: a frame the " ++
@@ -101,6 +115,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     log.info(
         \\CALL text fuzz done:
         \\  events={} valid={} (route_prefetch={} handle_render={} submitted_prefetch={})
+        \\  valid with an answer={}
         \\  frames damaged: accepted={} refused={}
         \\  texts damaged: accepted={} refused={}
     , .{
@@ -109,6 +124,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         stats.kinds[@intFromEnum(call_text.Kind.route_prefetch)],
         stats.kinds[@intFromEnum(call_text.Kind.handle_render)],
         stats.kinds[@intFromEnum(call_text.Kind.submitted_prefetch)],
+        stats.answered,
         stats.frame_accepted,
         stats.frame_refused,
         stats.text_accepted,
@@ -117,6 +133,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     if (events_max >= 1_000) {
         assert(stats.valid > 0);
         for (stats.kinds) |count| assert(count > 0);
+        assert(stats.answered > 0);
         assert(stats.frame_refused > 0);
         assert(stats.text_refused > 0);
         assert(stats.text_accepted > 0);
@@ -130,6 +147,7 @@ const Stats = struct {
     frame_refused: u64 = 0,
     text_accepted: u64 = 0,
     text_refused: u64 = 0,
+    answered: u64 = 0,
 };
 
 const kinds_count = @typeInfo(call_text.Kind).@"enum".fields.len;
@@ -137,6 +155,34 @@ const kinds_count = @typeInfo(call_text.Kind).@"enum".fields.len;
 comptime {
     // The summary names each kind.
     assert(kinds_count == 3);
+}
+
+/// An answer of the CALL `frame`, or none: a RESULT of its request id,
+/// of a flag a sidecar sends or of any byte (a record keeps an answer
+/// the server refused as it came), with data of random bytes, now and
+/// then the most a frame holds; and the handlers' fingerprint, or 0.
+fn answer_random(arena: std.mem.Allocator, prng: *PRNG, frame: []const u8) !?call_text.Answer {
+    if (prng.chance(PRNG.ratio(1, 3))) return null;
+    const data_max = protocol.frame_max - protocol.result_prefix_size;
+    const data_len: usize = switch (prng.chances(.{ .small = 8, .none = 1, .most = 1 })) {
+        .small => prng.range_inclusive(usize, 1, 64),
+        .none => 0,
+        .most => data_max,
+    };
+    const result = try arena.alloc(u8, protocol.result_prefix_size + data_len);
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
+    const flag: u8 = if (prng.chance(PRNG.ratio(9, 10)))
+        @intFromEnum(prng.enum_uniform(protocol.ResultFlag))
+    else
+        prng.int(u8);
+    const len = protocol.build_result(result, request_id, .success, "").?;
+    assert(len == protocol.result_prefix_size);
+    result[protocol.result_prefix_size - 1] = flag;
+    prng.fill(result[protocol.result_prefix_size..]);
+    return .{
+        .handlers = if (prng.boolean()) 0 else prng.range_inclusive(u128, 1, std.math.maxInt(u128)),
+        .result = result,
+    };
 }
 
 /// A CALL the server could send: within every limit `call_check` holds.

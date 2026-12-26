@@ -71,6 +71,7 @@ Usage:
                       <db or record file> [<reference>]
   tiger-web replay    --handlers=<command> --all <db or record file>
   tiger-web replay    --handlers=<command> <file>.json
+  tiger-web replay    --handlers=<command> <folder>
   tiger-web benchmark [options]
 
 Runtime commands:
@@ -118,8 +119,9 @@ Runtime commands:
              there are several); --export=<file> copies its records to
              a new file of the same format, which failures and replay
              read as given; --export=<file>.json writes one record's
-             CALL as text to read and edit (--call=<n> when there are
-             several). Only reads: safe beside a running server
+             CALL as text to read and edit, with the answer the record
+             holds (--call=<n> when there are several). Only reads:
+             safe beside a running server
   replay     The project's handlers, as they are now, given a record's
              CALLs again (every CALL of the reference, or --call=<n>):
              what they print, then whether they answer as recorded,
@@ -137,9 +139,19 @@ Runtime commands:
              CALL a text says (failures --export=<file>.json, edited
              or not), checked as outside input, encoded and given to
              the handlers: what they print, then their answer
-             decoded. Exit 0: they answered; 1: they refused it (a
-             handler threw, or the SDK's limits); 2: the file was
-             refused, or the handlers could not answer
+             decoded, and, when the text carries an answer, whether
+             it is that one, byte for byte, and what differs. Exit
+             0: the same answer (with none to compare: they
+             answered); 1: another (with none: they refused it, a
+             handler threw or the SDK's limits); 2: the file was
+             refused, or the handlers could not answer. <folder>:
+             every file named *.json in it, in the order of their
+             names, each checked first, then each in a process of its
+             own, the handlers' output held back: a line for each
+             (same, different and what differs, or not compared: it
+             carries no answer), then the counts. Exit 0: every
+             answer the same; 1: one differs, or is not given in
+             10 s; 2: a text was refused, or none carries an answer
   benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
     --port=<n>           The port of the server to load (3000)
     --connections=<n>    Connections held open (128)

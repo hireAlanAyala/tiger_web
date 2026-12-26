@@ -120,7 +120,10 @@ tiger-web replay tiger_web.db 3f9a0c51
 tiger-web replay --call=2 tiger_web.db 3f9a0c51
 tiger-web replay bug.failures
 tiger-web replay --all tiger_web.db
-tiger-web replay bug.json          # a CALL as text, edited or not: its answer decoded; 0 answered, 1 threw, 2 refused
+tiger-web replay bug.json          # a CALL as text, edited or not: its answer decoded, compared with the one it
+                                   # carries (0 same, 1 different); with none, 0 answered, 1 threw; 2 refused
+tiger-web replay cases/            # every *.json in a folder, by name, each in a process of its own:
+                                   # 0 all same, 1 one differs, 2 a text refused or none has an answer
 
 # --- Development commands (zig build targets) ---
 #

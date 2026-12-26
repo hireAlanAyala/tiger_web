@@ -32,6 +32,7 @@ pub const Command = union(enum) {
         \\                      <db or record file> [<reference>]
         \\  tiger-web replay    --handlers=<command> --all <db or record file>
         \\  tiger-web replay    --handlers=<command> <file>.json
+        \\  tiger-web replay    --handlers=<command> <folder>
         \\  tiger-web benchmark [options]
         \\
         \\Runtime commands:
@@ -79,8 +80,9 @@ pub const Command = union(enum) {
         \\             there are several); --export=<file> copies its records to
         \\             a new file of the same format, which failures and replay
         \\             read as given; --export=<file>.json writes one record's
-        \\             CALL as text to read and edit (--call=<n> when there are
-        \\             several). Only reads: safe beside a running server
+        \\             CALL as text to read and edit, with the answer the record
+        \\             holds (--call=<n> when there are several). Only reads:
+        \\             safe beside a running server
         \\  replay     The project's handlers, as they are now, given a record's
         \\             CALLs again (every CALL of the reference, or --call=<n>):
         \\             what they print, then whether they answer as recorded,
@@ -98,9 +100,19 @@ pub const Command = union(enum) {
         \\             CALL a text says (failures --export=<file>.json, edited
         \\             or not), checked as outside input, encoded and given to
         \\             the handlers: what they print, then their answer
-        \\             decoded. Exit 0: they answered; 1: they refused it (a
-        \\             handler threw, or the SDK's limits); 2: the file was
-        \\             refused, or the handlers could not answer
+        \\             decoded, and, when the text carries an answer, whether
+        \\             it is that one, byte for byte, and what differs. Exit
+        \\             0: the same answer (with none to compare: they
+        \\             answered); 1: another (with none: they refused it, a
+        \\             handler threw or the SDK's limits); 2: the file was
+        \\             refused, or the handlers could not answer. <folder>:
+        \\             every file named *.json in it, in the order of their
+        \\             names, each checked first, then each in a process of its
+        \\             own, the handlers' output held back: a line for each
+        \\             (same, different and what differs, or not compared: it
+        \\             carries no answer), then the counts. Exit 0: every
+        \\             answer the same; 1: one differs, or is not given in
+        \\             10 s; 2: a text was refused, or none carries an answer
         \\  benchmark  Closed-loop HTTP load test; emits latency percentiles + throughput
         \\    --port=<n>           The port of the server to load (3000)
         \\    --connections=<n>    Connections held open (128)
@@ -208,8 +220,8 @@ pub const FailuresArgs = struct {
     call: ?u8 = null,
     /// Copy the reference's records (or CALL `call`'s) to a new file of
     /// the record's format, to keep past the ring and replay later; or,
-    /// to a name ending `.json`, write one record's CALL as text, to
-    /// read, edit and replay (`call_text.zig`).
+    /// to a name ending `.json`, write one record's CALL as text, with
+    /// its answer, to read, edit and replay (`call_text.zig`).
     @"export": ?[]const u8 = null,
     @"--": void,
     /// The database the record is beside, or the record's own file.
@@ -232,8 +244,9 @@ pub const ReplayArgs = struct {
     all: bool = false,
     @"--": void,
     /// The database the record is beside, a record's own file (one
-    /// `failures --export` made), or a CALL as text (a name ending
-    /// `.json`, one `failures --export=<file>.json` made).
+    /// `failures --export` made), a CALL as text (a name ending
+    /// `.json`, one `failures --export=<file>.json` made), or a folder of
+    /// CALLs as text (`replay_command.run_folder`).
     path: []const u8,
     /// A record's reference, or at least 8 of its first hex digits. Not
     /// needed for a file that holds one reference's records.

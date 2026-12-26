@@ -716,7 +716,52 @@ is `docs/guide/failures.md`, "Editing a request and running it").
 - **Exit.** 0 when the handlers answered (success, a route declined, a
   reroute), 1 when they refused (a throw, or the SDK's limits), 2 when
   the file is refused or the handlers' process could not answer.
-  Nothing is compared: an edited CALL has no recorded answer.
+  Nothing is compared: an edited CALL has no recorded answer. (Until
+  2026-12-26; since, a text carries its answer: below.)
+- **The answer in the text (2026-12-26, text version 3; piece 16,
+  rulings 3 to 5, `docs/plans/syntax-audit.md`).** An export writes the
+  record's answer beside its CALL, `"answer": {"handlers", "hex"}`: the
+  RESULT frame whole, as hex, and the fingerprint of the handlers that
+  gave it (`null` when the record does not say). Replay of a text that
+  carries one compares the answer now with it, byte for byte, with a
+  record's verdicts and exit codes (0 same, 1 different, 2 refused), and
+  says from the fingerprint whether the handlers changed since; a text
+  with none is run and shown as before, with the exit codes above.
+  Version 2 texts still read: the same shape, with no answer.
+  - *Why the RESULT's bytes, not a decoded form.* Replay compares bytes,
+    and a record keeps an answer as it came, the server's refusal of it
+    included: only the bytes say every answer exactly, and say it once.
+    A readable form beside them would be a second copy to keep in step,
+    and an edit to it would change nothing. Replay and `failures` show
+    the answer decoded.
+  - *What is checked.* At least a RESULT's prefix, at most a frame, the
+    RESULT tag, and the CALL's request id (the server takes no answer of
+    another): a text whose `request_id` was edited is refused, naming
+    both numbers, and an export refuses a record whose answer is not its
+    CALL's, so that every text it writes reads back. `text_size_max`
+    grows by the answer's hex, 2 frames.
+  - *Round trip.* `export_text` asserts the answer reads back too; the
+    fuzzer gives two CALLs in three an answer (some a frame's worth);
+    the sim harness exports every recorded CALL again with its answer,
+    and stops on a refusal.
+- **A folder (2026-12-26, ruling 5).** `replay <folder>` reads every
+  file named `*.json` in it (not a folder inside it; a link to a file is
+  followed), in the order of their names' bytes, at most
+  `folder_texts_max` (4,096). Every text is checked before any runs: one
+  refused refuses the run (2), naming each, because a folder kept as
+  tests must not pass over a broken case. Then each text that carries an
+  answer gets a handlers' process of its own, as `--all` gives each
+  record, for `--all`'s reason (an answer must depend on its CALL alone;
+  a case passes or fails whatever the folder's order), four at once,
+  output held back, 10 s each: a line per text, then the counts. A text
+  with no answer is not run and changes no verdict. Exit 1 when one
+  differs or is late; else 2 when none carries an answer; else 0. No
+  test language of its own, as ruled: the folder is the suite.
+  - *Not built:* writing an answer back (a case whose handler now
+    rightly answers otherwise is exported again from a new record), and
+    `--export-text` and `--raw`'s removal (rulings 1 and 2), each its own
+    change. Ruling 6 is a line of the export's output: the file holds the
+    request's data, and nothing is removed from it.
 - **What the JSON cannot carry**, refused, never dropped: bytes after a
   CALL's args; a row set of rows with no columns (no query returns one,
   and its text would have no frame bytes behind it); row sets that are

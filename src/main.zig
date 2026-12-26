@@ -38,7 +38,7 @@ const FailuresArgs = arguments.FailuresArgs;
 const ReplayArgs = arguments.ReplayArgs;
 const SchemaArgs = arguments.SchemaArgs;
 /// A CALL as text for this build's operations (`failures --export=*.json`,
-/// `replay *.json`).
+/// `replay *.json`, `replay <folder>`).
 const CallText = call_text.CallTextType(call_text.ProjectType(App));
 
 const Server = ServerType(App, IO, App.Storage);
@@ -716,8 +716,9 @@ fn failures_reference_run(
 }
 
 /// `failures --export=<file>.json`: one record's CALL written as text
-/// (`call_text.zig`), to a new file, to read, edit and run with
-/// `tiger-web replay <file>.json`. False when refused, said on stderr.
+/// (`call_text.zig`), with its answer when the record holds one, to a
+/// new file, to read, edit and run with `tiger-web replay <file>.json`.
+/// False when refused, said on stderr.
 fn failures_export_text(
     allocator: std.mem.Allocator,
     source: failure_record.Target,
@@ -733,7 +734,7 @@ fn failures_export_text(
     defer arena_instance.deinit();
 
     const arena = arena_instance.allocator();
-    const call = try replay.call_pick(
+    const picked = try replay.call_pick(
         arena,
         stderr,
         source,
@@ -743,7 +744,12 @@ fn failures_export_text(
         replay_project(),
     ) orelse return false;
     var diagnostic: call_text.Diagnostic = .{};
-    const text = CallText.export_text(arena, call, &diagnostic) catch |err| switch (err) {
+    const text = CallText.export_text(
+        arena,
+        picked.call,
+        picked.answer,
+        &diagnostic,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Refused => {
             try stderr.print("error: {x:0>32}: its CALL cannot be written as text: {s}\n", .{
@@ -763,8 +769,20 @@ fn failures_export_text(
     defer file.close();
 
     try file.writeAll(text);
-    try stdout.print("{s}: the CALL of {x:0>32} as text. Edit it, then run it with: " ++
-        "tiger-web replay {s}\n", .{ export_path, reference, export_path });
+    if (picked.answer == null) {
+        try stdout.print("{s}: the CALL of {x:0>32} as text; its record holds no answer to " ++
+            "compare with. Edit it, then run it with: tiger-web replay {s}\n", .{
+            export_path,
+            reference,
+            export_path,
+        });
+    } else {
+        try stdout.print("{s}: the CALL of {x:0>32} as text, with its answer. Replay it with: " ++
+            "tiger-web replay {s}\n", .{ export_path, reference, export_path });
+    }
+    // Piece 16, ruling 6: nothing is removed from it.
+    try stdout.print("{s} holds the request's data, its users' data in production: clean it " ++
+        "before you share it or keep it as a test\n", .{export_path});
     return true;
 }
 
@@ -829,13 +847,29 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
             "tiger-web replay gives the TypeScript SDK's\n", .{});
         return .refused;
     };
+    const names = replay_project().names;
+    const import = &CallText.import_frame;
+    // A folder, whatever its name: every CALL text in it
+    // (`replay_command.run_folder`).
+    const folder = if (std.fs.cwd().statFile(cli.path)) |stat|
+        stat.kind == .directory
+    else |_|
+        false;
+    if (folder) {
+        if (cli.all or cli.call != null or cli.reference != null) {
+            try stderr.print("error: {s}: a folder is replayed text by text: give no " ++
+                "reference, no --call and no --all\n", .{cli.path});
+            return .refused;
+        }
+        return replay.run_folder(allocator, stdout, cli.path, handlers, names, import);
+    }
     if (std.mem.endsWith(u8, cli.path, ".json")) {
         if (cli.all or cli.call != null or cli.reference != null) {
             try stderr.print("error: {s}: a CALL as text is one CALL: give no reference, no " ++
                 "--call and no --all\n", .{cli.path});
             return .refused;
         }
-        return replay_text_run(allocator, cli.path, handlers);
+        return replay.run_text_file(allocator, stdout, stderr, cli.path, handlers, names, import);
     }
     const path = try record_path(allocator, cli.path);
     const file = std.fs.cwd().openFile(path, .{}) catch |err| {
@@ -869,48 +903,6 @@ fn replay_run(allocator: std.mem.Allocator, cli: ReplayArgs) !@import("replay_co
     } else try replay.sole_reference(source, slot_count, stderr) orelse return .refused;
     const call = cli.call;
     return replay.run(allocator, stdout, source, slot_count, reference, call, handlers, project);
-}
-
-/// `replay <file>.json`: the CALL the text says, read as outside input
-/// and encoded by the server's builders (`call_text.zig`), given to the
-/// handlers (`replay_command.run_text`).
-fn replay_text_run(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    handlers: []const u8,
-) !@import("replay_command.zig").Exit {
-    const replay = @import("replay_command.zig");
-    const stdout = std.io.getStdOut().writer();
-    const stderr = std.io.getStdErr().writer();
-    var arena_instance = std.heap.ArenaAllocator.init(allocator);
-    defer arena_instance.deinit();
-
-    const arena = arena_instance.allocator();
-    // One byte past the most read, so that a text over it is refused by
-    // `import_frame`, which names the limit, and not cut short here.
-    const text = std.fs.cwd().readFileAlloc(arena, path, call_text.text_size_max + 1) catch |err|
-        switch (err) {
-            error.FileTooBig => {
-                try stderr.print("error: {s}: over {d} bytes, the most a CALL's text is " ++
-                    "(text_size_max)\n", .{ path, call_text.text_size_max });
-                return .refused;
-            },
-            else => {
-                try stderr.print("error: {s}: {}\n", .{ path, err });
-                return .refused;
-            },
-        };
-    const frame = try arena.create([protocol.frame_max]u8);
-    var diagnostic: call_text.Diagnostic = .{};
-    const len = CallText.import_frame(arena, text, frame, &diagnostic) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Refused => {
-            try stderr.print("error: {s}: {s}\n", .{ path, diagnostic.message });
-            return .refused;
-        },
-    };
-    try stdout.print("replay {s}\n", .{path});
-    return replay.run_text(allocator, stdout, frame[0..len], handlers, replay_project().names);
 }
 
 /// `tiger-web schema --db=<path> reset`.
