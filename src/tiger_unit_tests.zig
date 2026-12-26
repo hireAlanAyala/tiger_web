@@ -101,6 +101,7 @@ comptime {
     _ = @import("framework/authorizer_test.zig");
     _ = @import("framework/migrations_test.zig");
     _ = @import("framework/database_lock.zig");
+    _ = @import("framework/panic_test.zig");
     _ = @import("schema_command.zig");
     _ = @import("replay.zig");
     _ = @import("state_machine_test.zig");

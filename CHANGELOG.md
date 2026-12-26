@@ -6,6 +6,17 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#112](https://github.com/hireAlanAyala/tiger_web/pull/112)
+
+  A server that panics or faults stops, within 5 seconds, on every machine. Before, on 64-bit ARM
+  Linux, some panics wrote one line of their stack without end: the server kept its port and its
+  database and answered nobody, and nothing started it again because it had not ended. On any
+  machine the same happened when its standard error was a pipe nobody read.
+
+  - The words of a crash have a new line, `stack:`, with the bare addresses, before the functions
+    and lines.
+  - The CLI and `tiger-replay` stop the same way.
+
 - [#111](https://github.com/hireAlanAyala/tiger_web/pull/111)
 
   Every failure says which kind it is, in every language: a throw, a failed `assert`, a limit the
