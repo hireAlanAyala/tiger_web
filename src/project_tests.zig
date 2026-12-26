@@ -779,6 +779,7 @@ const item_name = "project-test-item";
 comptime {
     _ = @import("project_tests_fingerprint.zig");
     _ = @import("project_tests_call_text.zig");
+    _ = @import("project_tests_replay_folder.zig");
     _ = @import("project_tests_failure_page.zig");
     _ = @import("project_tests_constraints.zig");
     _ = @import("project_tests_migrations.zig");

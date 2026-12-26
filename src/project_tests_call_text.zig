@@ -1,12 +1,14 @@
 //! Project tests: a CALL as text, end to end (`call_text.zig`).
 //!
 //! A recorded CALL is written as JSON (`failures --export=<file>.json`),
-//! read and edited as a developer would, and run (`replay <file>.json`):
-//! the server binary encodes it with the builders it sends CALLs with,
-//! and the SDK's replay process answers it through the dispatch the live
-//! sidecar uses. Run unchanged, the answer is the recorded one; with its
+//! with its answer, read and edited as a developer would, and run
+//! (`replay <file>.json`): the server binary encodes it with the
+//! builders it sends CALLs with, and the SDK's replay process answers it
+//! through the dispatch the live sidecar uses. Run unchanged, the answer
+//! is the recorded one, and replay says so (`same`, exit 0); with its
 //! body edited, its status changes; with a row edited, its page; told to
-//! throw, the error and its stack are shown. Every CALL a session
+//! throw, the error and its stack are shown: each `different` from the
+//! answer the text carries (exit 1). Every CALL a session
 //! recorded is written as text, which `export_text` checks encodes back
 //! to its bytes. What is not a CALL is refused, naming the field.
 //!
@@ -30,8 +32,9 @@ const replay_expect = project_tests.replay_expect;
 /// A handler whose status is decided by its body: `passed` for a score
 /// of 50 or more, `low` under it; told `throw`, its handle throws. It
 /// writes a row, so that a decoded answer shows a write, and keeps it
-/// (`keep: true`): either status is a refusal.
-const grade_item_source =
+/// (`keep: true`): either status is a refusal. Run by
+/// `project_tests_replay_folder.zig` too.
+pub const grade_item_source =
     \\import type {
     \\  RouteRequest, RouteResult, HandleContext, WriteDb, RenderContext, Page,
     \\} from "tigerweb-node";
@@ -169,18 +172,28 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
         try std.testing.expect(answer_lines >= 4);
         try replay_expect(replay, 0, &.{
             "replay grade.json\n",
+            "handlers          ",
+            " now (the same)\n",
             "call function     handle_render",
             "answer status     \"passed\"",
             "answer write 1    \"INSERT OR IGNORE INTO items",
             "<p>grade=passed</p>",
+            "same: the answer is the text's, byte for byte (",
         }, &.{});
     }
-    // The body edited: another status.
+    // The body edited: another status, which differs from the answer the
+    // text carries.
     {
         const edited = try replace_one(arena, grade_text, "{\"score\":80}", "{\"score\":10}");
         try dir.writeFile(.{ .sub_path = "grade_low.json", .data = edited });
         const replay = try shell.exec_raw("{cli} replay grade_low.json", .{ .cli = cli_exe });
-        try replay_expect(replay, 0, &.{ "answer status     \"low\"", "<p>grade=low</p>" }, &.{});
+        try replay_expect(replay, 1, &.{
+            "answer status     \"low\"",
+            "<p>grade=low</p>",
+            "different: the answer is not the text's.\n",
+            "  status\n    recorded      \"passed\"\n    now           \"low\"\n",
+            "The handlers are the ones that gave the text's answer: its CALL was edited since",
+        }, &.{});
     }
     // Told to throw: exit 1, the error and its stack in the handler's
     // source.
@@ -197,6 +210,7 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
             "answer flag       failure",
             "grade_item: told to throw\n    at handle (",
             "src/grade_item.ts:",
+            "different: the answer is not the text's.\n",
         }, &.{});
     }
     // A row edited: another page.
@@ -209,11 +223,15 @@ test "scaffolded project: a recorded CALL is written as text, edited and run" {
         try text_expect(list_text, "\"key\": \"items\"");
         try text_expect(list_text, "\"columns\": [\"id\", \"name\"]");
         const replay_same = try shell.exec_raw("{cli} replay list.json", .{ .cli = cli_exe });
-        try replay_expect(replay_same, 0, &.{"<li>kept</li>"}, &.{});
+        try replay_expect(replay_same, 0, &.{ "<li>kept</li>", "same: the answer is" }, &.{});
         const edited = try replace_one(arena, list_text, "\"kept\"]", "\"edited by hand\"]");
         try dir.writeFile(.{ .sub_path = "list_edited.json", .data = edited });
         const replay = try shell.exec_raw("{cli} replay list_edited.json", .{ .cli = cli_exe });
-        try replay_expect(replay, 0, &.{"<li>edited by hand</li>"}, &.{"<li>kept</li>"});
+        try replay_expect(replay, 1, &.{
+            "<li>edited by hand</li>",
+            "different: the answer is not the text's.\n",
+            "page differs from line 1",
+        }, &.{});
     }
 
     try submitted_expect(shell, dir, stamped_record.reference);
@@ -242,7 +260,10 @@ fn submitted_expect(shell: *Shell, dir: std.fs.Dir, reference: u128) !void {
     try std.testing.expect(std.mem.indexOf(u8, text, "\"route\"") == null);
 
     const replay = try shell.exec_raw("{cli} replay stamped.json", .{ .cli = cli_exe });
-    try replay_expect(replay, 0, &.{"call function     submitted_prefetch"}, &.{});
+    try replay_expect(replay, 0, &.{
+        "call function     submitted_prefetch",
+        "same: the answer is the text's",
+    }, &.{});
 
     const visitor = "\"visitor\": \"" ++ item_id ++ "\"";
     const edited = try replace_one(arena, text, "\"visitor\": null", visitor);
@@ -296,7 +317,7 @@ fn refusals_expect(
         .{ "\"body\": {\"score\":80}", body_long, "body: 65536 bytes; the most is" },
         .{ "\"seed\": \"", "\"seed\": \"0", "context.seed: 64 hex digits" },
         .{ "\"method\": \"POST\"", "\"method\": \"post\"", "route.method: \"post\"" },
-        .{ "\"tiger_web_call\": 2,", "\"tiger_web_call\": 2", "not JSON, at line 3" },
+        .{ "\"tiger_web_call\": 3,", "\"tiger_web_call\": 3", "not JSON, at line 3" },
         .{
             "\"dispatch\": null",
             "\"dispatch\": {\"page\": \"" ++ "0" ** 32 ++ "\", \"order\": 1}",
@@ -382,7 +403,7 @@ fn submitted_wait(shell: *Shell, project: []const u8, operation: u16) !void {
     return error.SubmittedNeverRecorded;
 }
 
-fn replace_one(
+pub fn replace_one(
     arena: std.mem.Allocator,
     text: []const u8,
     before: []const u8,
@@ -392,7 +413,7 @@ fn replace_one(
     return std.mem.replaceOwned(u8, arena, text, before, after);
 }
 
-fn text_expect(text: []const u8, expected: []const u8) !void {
+pub fn text_expect(text: []const u8, expected: []const u8) !void {
     if (std.mem.indexOf(u8, text, expected) != null) return;
     std.debug.print("missing {s} in\n{s}\n", .{ expected, text });
     return error.TestUnexpectedResult;

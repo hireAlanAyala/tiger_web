@@ -443,18 +443,34 @@ tiger-web replay lamp.json
 ```
 
 A name ending in `.json` writes one trip as text (`--call=<n>` picks it
-when the request took two). Replay of a `.json` file reads the text as
-it reads anything from outside, encodes it with the code the server
-sends its requests with, and gives it to your handlers through the
-same code as a live request. It compares nothing: an edited request has
-no recorded answer. It shows the request, what your handlers print, and
-their answer decoded: the status, each write with its SQL and
-parameters, each worker dispatched, the session change, and the page in
-full. A handler that throws shows what it threw and its stack.
+when the request took two), with the answer your handlers gave it when
+the record holds one, and which handlers gave it: the file says what
+was sent and what came back. Like the record, it holds the request's
+data and the page your handlers made, its users' data in production:
+clean it before you share it or keep it as a test.
 
-The exit code is 0 when your handlers answered, 1 when they refused the
-request (a handler threw, or the SDK's limits refused its answer), and
-2 when the file was refused or your handlers could not start.
+Replay of a `.json` file reads the text as it reads anything from
+outside, encodes it with the code the server sends its requests with,
+and gives it to your handlers through the same code as a live request.
+It shows the request, what your handlers print, and their answer
+decoded: the status, each write with its SQL and parameters, each
+worker dispatched, the session change, and the page in full. A handler
+that throws shows what it threw and its stack.
+
+When the text carries an answer, replay then compares the answer now
+with it, byte for byte, as it compares a record's, and gives the same
+verdicts: `same`, `same: it fails as the text's answer did`, or
+`different` with what differs and whether your handlers changed since
+they gave it. Unedited, a text gives its answer; edited, it usually
+does not, and the difference is what your edit changed. A text with no
+answer (one you write yourself, or one whose request timed out) has
+nothing to compare: it is run and shown.
+
+The exit code is 0 when the answer is the text's (with no answer to
+compare: when your handlers answered), 1 when it is not (with none: when
+they refused the request, a handler threw or the SDK's limits refused
+its answer), and 2 when the file was refused or your handlers could not
+start.
 
 #### A worked example: the example shop
 
@@ -474,7 +490,7 @@ tiger-web failures --export=lamp.json tiger_web.db b629f562
 
 ```json
 {
-  "tiger_web_call": 2,
+  "tiger_web_call": 3,
   "kind": "handle_render",
   "request_id": 2,
   "operation": "create_product",
@@ -501,11 +517,16 @@ tiger-web failures --export=lamp.json tiger_web.db b629f562
       "columns": ["id"],
       "rows": []
     }
-  ]
+  ],
+  "answer": {
+    "handlers": "9f3a51c0e2d4a0b1c2d3e4f5a6b7c8d9",
+    "hex": "1100000000000000020100..."
+  }
 }
 ```
 
-Run it, and it fails again, with the stack:
+(The answer's `hex` is cut short here.) Run it, and it fails again, with
+the stack, as it did:
 
 ```
 --- the handlers' output ---
@@ -515,6 +536,8 @@ Run it, and it fails again, with the stack:
     ...
 --- end of the handlers' output ---
 answer flag       failure
+...
+same: it fails as the text's answer did, with the same text.
 ```
 
 The body was not JSON, so the text holds it as `body_text`. Replace that
@@ -539,9 +562,16 @@ answer write 1    "INSERT INTO products (id, name, description, price_cents, inv
 answer dispatches 0
 answer items      1
 answer item 1     html 0 bytes
+different: the answer is not the text's.
+  flag
+    recorded      failure
+    now           success
+...
 ```
 
-Nothing was written: replay runs no SQL. To see what the handler does
+The answer is no longer the one the text carries, the failure, so
+replay says `different` and exits 1: that is your edit. Nothing was
+written: replay runs no SQL. To see what the handler does
 when the product exists, give its query a row:
 
 ```json
@@ -568,7 +598,7 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 
 | Field | What it is |
 |---|---|
-| `tiger_web_call` | The text's version: `2` |
+| `tiger_web_call` | The text's version: `3`. A text of version `2`, written before texts carried an answer, is read as it was |
 | `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `submitted_prefetch` (the first trip of an action a worker submitted: its `prefetch`) |
 | `request_id` | The trip's number on the wire. Optional: 1 when left out |
 | `operation` | The action's name. Not in a `route_prefetch`: its `route` decides |
@@ -581,6 +611,7 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 | `body`, `body_text`, `body_hex` | When the CALL carries the request (`route` is not `null`): the request's own body, what `route` reads as `req.body`. Exactly one of them: JSON (sent as `JSON.stringify` writes it, with no spaces), text, or bytes as hex |
 | `data`, `data_text`, `data_hex` | When it does not (the second trip, a cron's run, an action a worker submitted): the action's data, what `prefetch` and `handle` read as `ctx.data`. Exactly one of them, as for `body`. The other name is not a field of such a CALL, and is refused |
 | `rows` | In a `handle_render`: one row set per query of the action's prefetch, in order, each named by its `key` (the name your prefetch returns it under), with its `columns` and `rows` |
+| `answer` | Optional: the answer the trip was given, which replay compares with. `handlers`: the fingerprint of the handlers that gave it, 32 hex digits, or `null` when not known. `hex`: the answer as the sidecar sent it, as hex. An export writes it from the record; it is not meant to be edited by hand |
 
 A cell is an integer, a string (text), `null`, `{"real": 2.5}`,
 `{"blob": "00ff"}` (bytes as hex), `{"text_hex": "fffe"}` (text that is
@@ -599,10 +630,60 @@ request has for rows). A refusal names the field and the limit:
 error: bad.json: operation: "create_products": no action of this build has that name
 ```
 
+An answer is refused when it is not one of this trip: fewer bytes than
+an answer's tag, number and flag, another tag, or the number of another
+trip (`request_id` edited: give it back, or remove the answer).
+
 The text writes the trip exactly: written as text and read back, it is
-the same bytes the server sent. It cannot run one phase alone (`render`
-on rows you write, without `handle`), generate inputs for you, or keep
-a prompt open between runs.
+the same bytes the server sent, and the same answer. It cannot run one
+phase alone (`render` on rows you write, without `handle`), generate
+inputs for you, or keep a prompt open between runs.
+
+### Keeping cases: a folder of texts
+
+A text that carries its answer is a test: replayed, it says whether
+your handlers still answer it as they did. Keep the ones that matter,
+a bug you fixed or a page you care about, in a folder of their own, and
+replay the folder:
+
+```
+tiger-web failures --export=cases/lamp.json tiger_web.db b629f562
+tiger-web failures --export=cases/cart.json tiger_web.db 3f9a0c51
+tiger-web replay cases
+```
+
+Replay reads every file named `*.json` in the folder, in the order of
+their names (a folder inside it is not read), and checks each one
+before any runs: a text it refuses refuses the run, naming it, so a
+case is never passed over. Then each is given to your handlers in a
+node process of its own, as `--all` does, with their output held back,
+and a line is said for each:
+
+```
+same: cases/cart.json
+different: cases/lamp.json
+  the handlers are the ones that gave the text's answer: its CALL was edited since, or a handler depends on something it was not given
+  status
+    recorded      "ok"
+    now           "version_conflict"
+not compared: cases/tried.json: it carries no answer (replay it alone to run it)
+replayed 2 texts of cases: 1 same, 1 different (1 with the text's handlers, 0 with handlers changed since); 1 not compared, carrying no answer
+Each text ran in a process of its own. Replay one alone to see its handlers' output
+and what its answer is now: tiger-web replay cases/<file>.json
+```
+
+A text with no answer is not run, and changes no verdict. The exit code
+is 0 when every text gave its answer, 1 when one did not (or gave none
+in 10 seconds), and 2 when a text was refused, the folder holds none,
+or none carries an answer to compare with. A script or a test run can
+rely on it, as for `--all`.
+
+A case's answer is the one its request was given when it was recorded.
+After you change what a handler should answer, the case says
+`different`: make the request again (`tiger-web dev` records it),
+delete the old case and export the new record in its place, or delete
+the case. Replay writes nothing, not even an answer, and an export
+never writes over a file.
 
 ### Checking that your handlers are deterministic: `--all`
 
