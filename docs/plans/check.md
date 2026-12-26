@@ -20,6 +20,10 @@ reader and by the architecture chat; both said build, with changes.
 4. **`check` fails when it no longer reaches something it used to
    reach.** The list of the statuses reached is committed with the
    project, so a new project does not fail on its first day.
+5. **Users get round-the-clock runs**: `check` can keep going with new
+   seeds until it is stopped, keeping each failing run it finds. The same
+   tool, not a second one. How it is asked for is not ruled. (The
+   framework's own round-the-clock fuzzing stays deferred.)
 
 ```sql
 -- rule: paid stays paid
@@ -47,6 +51,25 @@ WHERE b.payment_status = 'paid' AND a.payment_status != 'paid';
 Left out for now: a table of the workers' runs for rules to read
 (`check_runs`), a check of who owns a row, a ban on ids of all zeros.
 
+## Open: what a rule can see, and when it is run
+
+Asked by the owner, 2026-12-26: is running the rules after every step
+right? Held against the eight bugs of the test below, by reading, not by
+running:
+
+- Running them after every commit is right for rules about what must
+  always hold: a later write can hide a bug (an edit sets the stock a bad
+  transfer broke), and the request that broke the rule is known.
+- It is wrong for what must hold in the end ("no payment is left
+  charging"). Those need to run once, after the quiet end.
+- The tables and `before.` show three of the eight (a finished order
+  cancelled, a total that ignores quantity, orphaned members). Four more
+  need the request too: which action, its answer, who asked, with what.
+  The eighth, a valid request refused, commits nothing.
+
+Proposed, not ruled: a one-row table, `step`, with the request just
+answered, and a second kind of rule for the end of a run.
+
 ## Order
 
 - [x] **Do inferred inputs reach real bugs?** Yes, 2026-12-26, on the
@@ -58,7 +81,8 @@ Left out for now: a table of the workers' runs for rules to read
       the shop), carried by the CLI.
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
-- [ ] `rules.sql`, then `before.`.
+- [ ] `rules.sql`, then `before.` (and `step`, if ruled).
+- [ ] Runs that keep going until stopped.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
 
 ## What the test of the inputs found
